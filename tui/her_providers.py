@@ -280,9 +280,36 @@ class HerProviderScreen(ModalScreen[dict | None]):
             payload["default_reasoning"] = reasoning
         return payload
 
+    def apply_discovered(self, models: list[str]) -> None:
+        """Put discovered models into the form for the operator to confirm.
+
+        Nothing is written here: the Save button submits whatever the form
+        currently holds, so the choice stays visible and editable.
+        """
+
+        if not models:
+            return
+        field = self.query_one("#her-models", Input)
+        if not field.value.strip():
+            field.value = ", ".join(models)
+        default = self.query_one("#her-default-model", Input)
+        if not default.value.strip():
+            default.value = models[0]
+
+    def credential_note(self, probe: dict[str, Any]) -> str:
+        if probe.get("credential_source") != "address_changed":
+            return ""
+        return self.t(
+            "\nThe saved key belongs to the previous address and was not sent "
+            "here; enter the new key or probe without one.",
+            "\n保存的密钥属于原地址，没有发往新地址；请填写新密钥，或不带密钥探测。",
+        )
+
     def report_probe(self, probe: dict[str, Any]) -> None:
+        note = self.credential_note(probe)
         if probe.get("ok"):
             models = probe.get("models") or []
+            self.apply_discovered(models)
             listing = ", ".join(models[:12]) if models else self.t(
                 "no model list", "未返回模型列表"
             )
@@ -291,6 +318,7 @@ class HerProviderScreen(ModalScreen[dict | None]):
                     f"Verified: reachable in {probe.get('latency_ms')} ms. {listing}",
                     f"验证通过：{probe.get('latency_ms')} ms 可达。{listing}",
                 )
+                + note
             )
             return
         state = (
@@ -298,7 +326,7 @@ class HerProviderScreen(ModalScreen[dict | None]):
             if probe.get("reachable")
             else self.t("unreachable", "不可达")
         )
-        self.set_result(f"{state} — {self.error_line(probe)}")
+        self.set_result(f"{state} — {self.error_line(probe)}{note}")
 
     @work(exclusive=True)
     async def probe(self) -> None:
@@ -325,11 +353,22 @@ class HerProviderScreen(ModalScreen[dict | None]):
                     return
                 discovered = probe.get("models") or []
                 if discovered and not payload.get("models"):
-                    payload["models"] = discovered
-                    self.query_one("#her-models", Input).value = ", ".join(discovered)
-                    if not payload.get("default_model"):
-                        payload["default_model"] = discovered[0]
-                        self.query_one("#her-default-model", Input).value = discovered[0]
+                    # Discovery only fills the form: writing the first model
+                    # straight to disk would save a choice nobody confirmed.
+                    self.apply_discovered(discovered)
+                    self.set_result(
+                        self.t(
+                            f"Verified. Discovered {len(discovered)} model(s); "
+                            "review them in the form, then press Save to submit "
+                            "this selection.",
+                            f"验证通过，发现 {len(discovered)} 个模型；"
+                            "请在表单中确认或修改，再按「保存」提交当前选择。",
+                        )
+                        + self.credential_note(probe)
+                    )
+                    return
+                if discovered and not payload.get("default_model"):
+                    self.apply_discovered(discovered)
             if self.editing:
                 result = await self.client.her_provider_update(payload["name"], payload)
             else:
@@ -348,5 +387,7 @@ class HerProviderScreen(ModalScreen[dict | None]):
             )
         finally:
             self.busy = False
-            key_field.value = ""
+            # The key is cleared on save and on cancel, not on every attempt:
+            # discovery stops for confirmation and the operator must not have
+            # to retype the credential to press Save again.
 # HASHI-Fingerprint: hfp_43f49b9ed5be478cabe53dad190e6cd3

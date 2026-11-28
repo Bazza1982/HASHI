@@ -2582,14 +2582,21 @@ class HASHITuiApp(App):
 
     def _her_probe_text(self, probe: dict, name: str = "") -> str:
         prefix = f"{name}: " if name else ""
+        note = ""
+        if probe.get("credential_source") == "address_changed":
+            note = (
+                "\nThe saved key belongs to the previous address and was not sent "
+                "here. Provide the new key (api_key=...) or probe without one."
+            )
         if probe.get("ok"):
             models = probe.get("models") or []
             listing = ", ".join(models[:12]) if models else "no model list advertised"
             return (
-                f"{prefix}verified and reachable ({probe.get('latency_ms')} ms).\n{listing}"
+                f"{prefix}verified and reachable ({probe.get('latency_ms')} ms).\n"
+                f"{listing}{note}"
             )
         state = "reachable, not verified" if probe.get("reachable") else "unreachable"
-        return f"{prefix}{state} — {self._her_error_line(probe)}"
+        return f"{prefix}{state} — {self._her_error_line(probe)}{note}"
 
     def _her_provider_lines(self, providers: list[dict]) -> str:
         if not providers:
@@ -2637,7 +2644,9 @@ class HASHITuiApp(App):
         """
 
         parts = text.split()
-        if not is_her_scope(parts):
+        # A bare ``/config`` shows the same list as ``/config her``; every other
+        # scope keeps its previous routing to the Agent.
+        if not is_her_scope(parts) and len(parts) > 1:
             return False
         chat = self.query_one("#chat-history", ChatHistory)
         self.query_one("#chat-input", ChatInput).value = ""

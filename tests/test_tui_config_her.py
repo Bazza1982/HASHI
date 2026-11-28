@@ -152,6 +152,16 @@ async def test_add_without_arguments_opens_the_masked_form(tmp_path):
         worker = screen.submit(verify=True)
         await worker.wait()
         await pilot.pause()
+        models_field = screen.query_one("#her-models", Input)
+        default_field = screen.query_one("#her-default-model", Input)
+        # Discovery fills the form and stops: nothing is written until the
+        # operator confirms the selection with Save.
+        assert not client.created
+        assert models_field.value == "qwen-72b"
+        assert default_field.value == "qwen-72b"
+        worker = screen.submit(verify=False)
+        await worker.wait()
+        await pilot.pause()
         rendered = _chat_text(app)
 
     assert "sk-form-secret" not in rendered
@@ -159,5 +169,65 @@ async def test_add_without_arguments_opens_the_masked_form(tmp_path):
     assert not sent
     assert client.created and client.created[0]["name"] == "vllm-form"
     assert client.created[0]["api_key"] == "sk-form-secret"
+    assert client.created[0]["models"] == ["qwen-72b"]
+    assert client.created[0]["default_model"] == "qwen-72b"
     assert client.probes[-1]["api_key"] == "sk-form-secret"
+
+
+@pytest.mark.asyncio
+async def test_test_button_fills_the_form_and_writes_nothing(tmp_path):
+    app = _QuietTui(bridge_home=tmp_path, launch_instance_id="HASHI1")
+    client = _ProviderClient()
+    sent: list[tuple] = []
+
+    async def _record_send(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    app._send_message = _record_send
+    app.api = client
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._known_command_names = [*app._known_command_names, "/config"]
+        composer = app.query_one("#chat-input", ChatInput)
+        await app._submit_composer(composer, "/config her add")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, HerProviderScreen)
+        screen.query_one("#her-name", Input).value = "vllm-test"
+        screen.query_one("#her-engine", Select).value = "openai-compatible-api"
+        screen.query_one("#her-base-url", Input).value = "http://10.0.0.9:8000/v1"
+        worker = screen.probe()
+        await worker.wait()
+        await pilot.pause()
+        assert len(client.probes) == 1
+        assert screen.query_one("#her-models", Input).value == "qwen-72b"
+        assert screen.query_one("#her-default-model", Input).value == "qwen-72b"
+        assert not client.created, "Test must never write a Provider"
+        assert isinstance(app.screen, HerProviderScreen), "the form stays open"
+
+    assert not sent
+
+
+@pytest.mark.asyncio
+async def test_bare_config_lists_the_providers(tmp_path):
+    app = _QuietTui(bridge_home=tmp_path, launch_instance_id="HASHI1")
+    client = _ProviderClient()
+    sent: list[tuple] = []
+
+    async def _record_send(*args, **kwargs):
+        sent.append((args, kwargs))
+
+    app._send_message = _record_send
+    app.api = client
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._known_command_names = [*app._known_command_names, "/config"]
+        composer = app.query_one("#chat-input", ChatInput)
+        await app._submit_composer(composer, "/config")
+        await pilot.pause()
+        rendered = _chat_text(app)
+
+    assert "HERV3 Providers (1)" in rendered
+    assert "vllm-lab" in rendered
+    assert not sent, "a bare /config must not be sent to an Agent"
 # HASHI-Fingerprint: hfp_0c01e79cc09d48169b44019b5653ad33

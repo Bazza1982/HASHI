@@ -183,6 +183,15 @@ def normalize_base_url(value: Any, engine: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
+def same_endpoint(left: Any, right: Any, engine: str) -> bool:
+    """True when both values name the same inference endpoint."""
+
+    try:
+        return normalize_base_url(left, engine) == normalize_base_url(right, engine)
+    except HerProviderError:
+        return False
+
+
 def _public_view(name: str, profile: Mapping[str, Any], secrets: Mapping[str, Any]) -> dict[str, Any]:
     reference = str(profile.get("secret") or "").strip()
     return {
@@ -472,6 +481,21 @@ class HerProviderAdminService:
             )
             profile = _clean_profile(supplied, existing=existing, engine=engine)
             api_key = _text(supplied.get("api_key"), "api_key", limit=4096)
+            if (
+                "base_url" in supplied
+                and not api_key
+                and profile.get("secret")
+                and not same_endpoint(
+                    existing.get("base_url"), profile.get("base_url"), engine
+                )
+            ):
+                # The saved key belongs to the old address; keeping it would
+                # send it to the new host on every later request.
+                raise HerProviderError(
+                    "Changing base_url requires the new api_key in the same request",
+                    error_code="credential_address_mismatch",
+                    status_code=400,
+                )
             secrets = self._read_secrets()
             previous_secret = secrets.get(secret_key_for(provider_id))
             if api_key:
@@ -633,15 +657,29 @@ class HerProviderAdminService:
             engine = engine or existing.get("engine")
             base_url = base_url or existing.get("base_url")
             default_model = default_model or existing.get("default_model")
-            if not api_key:
-                profile = self._providers(read_config_json(self.config_path)).get(
-                    normalize_provider_name(provider)
-                ) or {}
+        engine_value = normalize_engine(engine) if engine else "openai-compatible-api"
+        url = normalize_base_url(base_url, engine_value)
+        # A stored key belongs to the address it was saved with. Editing the
+        # address and pressing Test must never hand that key to the new host;
+        # the caller has to supply the new key (or probe without one).
+        credential_source = "request" if api_key else "none"
+        if provider and not api_key:
+            profile = self._providers(read_config_json(self.config_path)).get(
+                normalize_provider_name(provider)
+            ) or {}
+            stored_url = ""
+            try:
+                stored_url = normalize_base_url(profile.get("base_url"), engine_value)
+            except HerProviderError:
+                stored_url = ""
+            if stored_url and stored_url == url:
                 reference = str(profile.get("secret") or "").strip()
                 if reference:
                     api_key = str(self._read_secrets().get(reference) or "")
-        engine_value = normalize_engine(engine) if engine else "openai-compatible-api"
-        url = normalize_base_url(base_url, engine_value)
+                    if api_key:
+                        credential_source = "stored"
+            elif stored_url:
+                credential_source = "address_changed"
         key = str(api_key or "").strip()
         started = time.monotonic()
         headers = {"Accept": "application/json"}
@@ -687,6 +725,7 @@ class HerProviderAdminService:
                         "verified": False,
                         "base_url": url,
                         "engine": engine_value,
+                        "credential_source": credential_source,
                         "error": "Endpoint rejected the credential",
                         "error_code": "provider_auth_rejected",
                         "attempts": attempts,
@@ -703,6 +742,7 @@ class HerProviderAdminService:
                             "verified": False,
                             "base_url": url,
                             "engine": engine_value,
+                            "credential_source": credential_source,
                             "error": (
                                 "Endpoint did not answer"
                                 if root_status is None
@@ -721,6 +761,7 @@ class HerProviderAdminService:
                         "verified": False,
                         "base_url": url,
                         "engine": engine_value,
+                        "credential_source": credential_source,
                         "models": [],
                         "error": (
                             f"Endpoint answered HTTP {root_status} but offered no "
@@ -737,6 +778,7 @@ class HerProviderAdminService:
                 "verified": False,
                 "base_url": url,
                 "engine": engine_value,
+                "credential_source": credential_source,
                 "error": f"Connection failed: {type(exc).__name__}",
                 "error_code": "provider_unreachable",
                 "attempts": attempts,
@@ -748,6 +790,7 @@ class HerProviderAdminService:
             "verified": True,
             "base_url": url,
             "engine": engine_value,
+            "credential_source": credential_source,
             "models": models,
             "model_source": source,
             "discovered": True,

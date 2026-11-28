@@ -534,3 +534,100 @@ async def test_command_refuses_to_save_an_unverified_endpoint(tmp_path):
     assert "nothing was saved" in replies[-1].casefold()
     assert "unverified" in replies[-1].casefold()
     assert service.list_providers() == []
+
+
+@pytest.mark.asyncio
+async def test_stored_key_follows_its_address_not_a_new_destination(tmp_path):
+    """Editing the address must never hand the saved key to the new host."""
+
+    seen: dict[str, list[str | None]] = {"saved": [], "other": []}
+
+    def _handler(bucket: list[str | None]):
+        async def handler(request: web.Request) -> web.Response:
+            bucket.append(request.headers.get("Authorization"))
+            return web.json_response({"data": [{"id": "qwen-72b"}]})
+
+        return handler
+
+    def _app(bucket):
+        app = web.Application()
+        app.router.add_get("/v1/models", _handler(bucket))
+        return app
+
+    runs = []
+    for bucket_name in ("saved", "other"):
+        runner = web.AppRunner(_app(seen[bucket_name]))
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        runs.append((runner, f"http://127.0.0.1:{port}/v1"))
+    try:
+        (_, saved_url), (_, other_url) = runs[0], runs[1]
+        config_path = _write_config(
+            tmp_path,
+            providers={
+                "lab": {
+                    "engine": "openai-compatible-api",
+                    "base_url": saved_url,
+                    "secret": "lab-api_key",
+                }
+            },
+        )
+        secrets_path = tmp_path / "secrets.json"
+        secrets_path.write_text(
+            json.dumps({"lab-api_key": "sk-stored"}), encoding="utf-8"
+        )
+        service = HerProviderAdminService(config_path, secrets_path)
+
+        moved = await service.test_connection(provider="lab", base_url=other_url)
+        assert seen["other"][-1] is None, "the saved key must not reach the new host"
+        assert moved["ok"] is True
+        assert moved["credential_source"] == "address_changed"
+
+        supplied = await service.test_connection(
+            provider="lab", base_url=other_url, api_key="sk-fresh"
+        )
+        assert seen["other"][-1] == "Bearer sk-fresh"
+        assert supplied["credential_source"] == "request"
+
+        unchanged = await service.test_connection(provider="lab")
+        assert seen["saved"][-1] == "Bearer sk-stored"
+        assert unchanged["ok"] is True
+        assert unchanged["credential_source"] == "stored"
+    finally:
+        for runner, _ in runs:
+            await runner.cleanup()
+
+
+def test_update_refuses_to_move_a_stored_key_to_a_new_address(tmp_path):
+    """The save boundary enforces the same invariant as the probe."""
+
+    service, config_path, secrets_path = _service(tmp_path)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen-72b"],
+        }
+    )
+    before = config_path.read_text(encoding="utf-8")
+
+    with pytest.raises(HerProviderError) as excinfo:
+        service.update_provider(
+            "vllm-lab", {"base_url": "http://10.9.9.9:8000/v1"}
+        )
+    assert excinfo.value.error_code == "credential_address_mismatch"
+    assert config_path.read_text(encoding="utf-8") == before
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secrets[secret_key_for("vllm-lab")] == "sk-lab-secret"
+
+    updated = service.update_provider(
+        "vllm-lab",
+        {"base_url": "http://10.9.9.9:8000/v1", "api_key": "sk-new-host"},
+    )
+    assert updated["ok"] is True
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secrets[secret_key_for("vllm-lab")] == "sk-new-host"
