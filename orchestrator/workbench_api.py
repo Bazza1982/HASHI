@@ -787,6 +787,23 @@ class WorkbenchApiServer:
         self.app.router.add_get(
             "/api/backends/catalogue", self.handle_backend_catalogue
         )
+        self.app.router.add_get(
+            "/api/admin/her-providers", self.handle_admin_her_providers
+        )
+        self.app.router.add_post(
+            "/api/admin/her-providers", self.handle_admin_her_provider_create
+        )
+        self.app.router.add_post(
+            "/api/admin/her-providers/test", self.handle_admin_her_provider_test
+        )
+        self.app.router.add_patch(
+            "/api/admin/her-providers/{name}",
+            self.handle_admin_her_provider_update,
+        )
+        self.app.router.add_delete(
+            "/api/admin/her-providers/{name}",
+            self.handle_admin_her_provider_delete,
+        )
         self.app.router.add_get("/api/agents", self.handle_agents)
         self.app.router.add_post(
             "/api/admin/add-agent", self.handle_admin_add_agent
@@ -5464,6 +5481,129 @@ class WorkbenchApiServer:
             }
         )
 
+    # -- HERV3 Provider administration ---------------------------------
+    def _her_provider_service(self):
+        from orchestrator.her_provider_admin import HerProviderAdminService
+
+        secrets_path = (
+            getattr(self.global_config, "secrets_path", None)
+            or Path(self.config_path).parent / "secrets.json"
+        )
+        return HerProviderAdminService(
+            self.config_path,
+            secrets_path,
+            global_config=self.global_config,
+        )
+
+    @staticmethod
+    def _her_provider_error(exc) -> "web.Response":
+        return web.json_response(
+            {"ok": False, "error": str(exc), "error_code": exc.error_code},
+            status=exc.status_code,
+        )
+
+    def _her_provider_auth_failure(self) -> "web.Response":
+        return web.json_response(
+            {"ok": False, "error": "admin auth failed", "error_code": "admin_auth_failed"},
+            status=403,
+        )
+
+    async def _her_provider_payload(self, request):
+        try:
+            payload = await request.json()
+        except Exception:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _her_provider_saved(self, result: dict) -> dict:
+        published = self._her_provider_service().apply_runtime_state(self.secrets)
+        result["runtime_state_refreshed"] = published
+        return result
+
+    async def handle_admin_her_providers(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import HerProviderError
+
+        try:
+            providers = self._her_provider_service().list_providers()
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        return web.json_response(
+            {"ok": True, "providers": providers, "schema_version": 1}
+        )
+
+    async def handle_admin_her_provider_create(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import HerProviderError
+
+        payload = await self._her_provider_payload(request)
+        if payload is None:
+            return web.json_response(
+                {"ok": False, "error": "JSON object is required", "error_code": "invalid_request"},
+                status=400,
+            )
+        try:
+            result = self._her_provider_service().create_provider(payload)
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        return web.json_response(self._her_provider_saved(result), status=201)
+
+    async def handle_admin_her_provider_update(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import HerProviderError
+
+        payload = await self._her_provider_payload(request)
+        if payload is None:
+            return web.json_response(
+                {"ok": False, "error": "JSON object is required", "error_code": "invalid_request"},
+                status=400,
+            )
+        name = request.match_info.get("name", "")
+        try:
+            result = self._her_provider_service().update_provider(name, payload)
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        return web.json_response(self._her_provider_saved(result))
+
+    async def handle_admin_her_provider_delete(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import HerProviderError
+
+        name = request.match_info.get("name", "")
+        try:
+            result = self._her_provider_service().delete_provider(name)
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        self._her_provider_service().apply_runtime_state(self.secrets)
+        return web.json_response(result)
+
+    async def handle_admin_her_provider_test(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import HerProviderError
+
+        payload = await self._her_provider_payload(request)
+        if payload is None:
+            return web.json_response(
+                {"ok": False, "error": "JSON object is required", "error_code": "invalid_request"},
+                status=400,
+            )
+        try:
+            result = await self._her_provider_service().test_connection(
+                engine=payload.get("engine"),
+                base_url=payload.get("base_url"),
+                api_key=payload.get("api_key"),
+                provider=payload.get("provider") or payload.get("name"),
+                default_model=payload.get("default_model"),
+            )
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        return web.json_response(result)
+
     async def handle_backend_catalogue(self, request):
         del request
         public_fields = (
@@ -5530,7 +5670,9 @@ class WorkbenchApiServer:
                         default_model = next(iter(models), "")
                     status = str(raw_profile.get("status") or "stable").strip().lower()
                     public_provider = public_model_provider(provider)
-                    providers[public_provider] = {
+                    provider_id = str(name).strip() or public_provider
+                    providers[provider_id] = {
+                        "provider_id": provider_id,
                         "engine": public_provider,
                         "label": str(provider_entry.get("label") or provider),
                         "models": models,

@@ -3289,6 +3289,7 @@
     "safety.human_scope_note": "以下选项会延长授权范围或时间，请核对后再选择。"
   },
   "commands": {
+    "config": "配置 HERV3 服务商与模型",
     "hashideploy": "拉取最新版本（不自动重启）",
     "getfile": "获取最近文件或指定路径的文件",
     "phone": "语音通话设置",

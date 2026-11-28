@@ -318,8 +318,12 @@ def build_v3_provider_options(
         if engine and engine != HER_V2_ENGINE:
             rows_by_engine.setdefault(engine, []).append(row)
 
-    metadata: dict[str, tuple[str, Mapping[str, Any]]] = {}
-    ordered: list[str] = []
+    # Identity is the Provider id (the configuration key); ``engine`` only names
+    # the inference adapter.  Keying by engine silently dropped every additional
+    # custom Provider that shared ``openai-compatible-api``.
+    entries: list[tuple[str, str, Mapping[str, Any]]] = []
+    configured_ids: list[str] = []
+    configured_engines: list[str] = []
     for raw_name, raw_profile in provider_profiles.items():
         if not isinstance(raw_profile, Mapping):
             continue
@@ -332,21 +336,36 @@ def build_v3_provider_options(
         )
         if not engine or engine == HER_V2_ENGINE:
             continue
-        metadata[engine] = (name, raw_profile)
-        if engine not in ordered:
-            ordered.append(engine)
-    if target.provider not in ordered:
-        ordered.append(target.provider)
+        entries.append((name, engine, raw_profile))
+        if name not in configured_ids:
+            configured_ids.append(name)
+        if engine not in configured_engines:
+            configured_engines.append(engine)
+    target_provider = str(target.provider or "").strip()
+    if (
+        target_provider
+        and target_provider not in configured_ids
+        and target_provider not in configured_engines
+    ):
+        target_engine = canonical_model_provider(target_provider)
+        entries.append((target_provider, target_engine, {}))
+        if target_engine not in configured_engines:
+            configured_engines.append(target_engine)
     for engine in rows_by_engine:
-        if engine not in ordered:
-            ordered.append(engine)
+        if engine not in configured_engines:
+            entries.append((engine.removesuffix("-api"), engine, {}))
+            configured_engines.append(engine)
 
     options: list[dict[str, Any]] = []
     allowed = {canonical_model_provider(value) for value in allowed_providers} if allowed_providers is not None else None
-    for engine in ordered:
-        if allowed is not None and engine not in allowed:
+    rendered: set[str] = set()
+    for provider_id, engine, profile in entries:
+        if allowed is not None and engine not in allowed and provider_id not in allowed:
             continue
-        name, profile = metadata.get(engine, (engine.removesuffix("-api"), {}))
+        if provider_id in rendered:
+            continue
+        rendered.add(provider_id)
+        name = provider_id
         rows = rows_by_engine.get(engine, [])
         values: list[Any] = []
         for source in [*rows, profile]:
@@ -380,7 +399,7 @@ def build_v3_provider_options(
             or get_default_model(engine)
             or next(iter(models), "")
         ).strip()
-        if target.provider == engine and target.model in models:
+        if target_provider in {engine, provider_id} and target.model in models:
             default_model = target.model
         if default_model not in models:
             default_model = next(iter(models), "")
@@ -397,6 +416,7 @@ def build_v3_provider_options(
         options.append(
             {
                 "name": name,
+                "provider_id": name,
                 "engine": engine,
                 "label": get_backend_label(engine),
                 "status": status,

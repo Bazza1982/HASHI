@@ -69,6 +69,18 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         ),
     ),
     CommandSpec(
+        "config",
+        "cmd_config",
+        "Configure HERV3 Providers and models",
+        "models",
+        sensitive=True,
+        guide=CommandGuide(
+            "/config her [add|edit|test|remove] [name=...]",
+            ("her", "add", "edit", "test", "remove"),
+            example="/config her",
+        ),
+    ),
+    CommandSpec(
         "sys",
         "cmd_sys",
         "Manage local/global system prompts",

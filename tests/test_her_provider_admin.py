@@ -1,0 +1,412 @@
+"""HERV3 Provider administration: service, admin API and /config command."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aiohttp import web
+
+from orchestrator.config_json import read_config_json
+from orchestrator.her_provider_admin import (
+    HerProviderAdminService,
+    HerProviderError,
+    secret_key_for,
+)
+
+
+def _write_config(tmp_path: Path, providers: dict | None = None) -> Path:
+    config = {
+        "global": {
+            "her_providers": {
+                "providers": {
+                    "openrouter": {
+                        "engine": "openrouter-api",
+                        "base_url": "https://openrouter.ai/api/v1",
+                        "secret": "openrouter-api_key",
+                    }
+                }
+                if providers is None
+                else providers
+            }
+        },
+        "agents": [],
+    }
+    path = tmp_path / "agents.json"
+    path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+    return path
+
+
+def _service(tmp_path: Path, providers: dict | None = None) -> tuple[HerProviderAdminService, Path, Path]:
+    config_path = _write_config(tmp_path, providers)
+    secrets_path = tmp_path / "secrets.json"
+    secrets_path.write_text(json.dumps({"openrouter-api_key": "sk-original"}), encoding="utf-8")
+    service = HerProviderAdminService(config_path, secrets_path)
+    return service, config_path, secrets_path
+
+
+def test_create_writes_profile_and_isolates_the_key(tmp_path):
+    service, config_path, secrets_path = _service(tmp_path)
+
+    result = service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen-72b", "llama-405b"],
+            "default_model": "qwen-72b",
+            "default_reasoning": "high",
+            "reasoning_style": "openai_effort",
+        }
+    )
+
+    provider = result["provider"]
+    assert provider["name"] == "vllm-lab"
+    assert provider["engine"] == "openai-compatible-api"
+    assert provider["base_url"] == "http://10.0.0.5:8000/v1"
+    assert provider["secret_configured"] is True
+    assert "sk-lab-secret" not in json.dumps(result)
+
+    raw_config = config_path.read_text(encoding="utf-8")
+    raw_secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert "sk-lab-secret" not in raw_config
+    assert raw_secrets[secret_key_for("vllm-lab")] == "sk-lab-secret"
+    profile = read_config_json(config_path)["global"]["her_providers"]["providers"]["vllm-lab"]
+    assert profile["secret"] == secret_key_for("vllm-lab")
+
+
+def test_update_without_key_keeps_the_existing_secret(tmp_path):
+    service, _, secrets_path = _service(tmp_path)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen-72b"],
+        }
+    )
+
+    service.update_provider("vllm-lab", {"models": ["qwen-72b", "qwen-32b"]})
+
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secrets[secret_key_for("vllm-lab")] == "sk-lab-secret"
+    provider = service.get_provider("vllm-lab")
+    assert provider["models"] == ["qwen-72b", "qwen-32b"]
+    assert provider["secret_configured"] is True
+
+
+def test_two_custom_openai_compatible_providers_coexist(tmp_path):
+    service, config_path, _ = _service(tmp_path, providers={})
+    service.create_provider(
+        {
+            "name": "vllm-a",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "models": ["a-model"],
+        }
+    )
+    service.create_provider(
+        {
+            "name": "vllm-b",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.6:8000/v1",
+            "models": ["b-model"],
+        }
+    )
+
+    names = [provider["name"] for provider in service.list_providers()]
+    assert names == ["vllm-a", "vllm-b"]
+    providers = read_config_json(config_path)["global"]["her_providers"]["providers"]
+    assert providers["vllm-a"]["base_url"] != providers["vllm-b"]["base_url"]
+
+    # The effective HERV3 Provider catalogue keeps both, keyed by Provider id.
+    from orchestrator.her_v2.v3_config import HERv3ModelTarget, build_v3_provider_options
+
+    options = build_v3_provider_options(
+        [], providers, HERv3ModelTarget(provider="vllm-a", model="a-model")
+    )
+    ids = {option["name"]: option for option in options}
+    assert set(ids) == {"vllm-a", "vllm-b"}
+    assert ids["vllm-a"]["models"] == ["a-model"]
+    assert ids["vllm-b"]["models"] == ["b-model"]
+    assert ids["vllm-a"]["engine"] == ids["vllm-b"]["engine"] == "openai-compatible-api"
+
+
+def test_delete_removes_only_unreferenced_secret(tmp_path):
+    service, _, secrets_path = _service(tmp_path)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen"],
+        }
+    )
+
+    service.delete_provider("vllm-lab")
+
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secret_key_for("vllm-lab") not in secrets
+    assert secrets["openrouter-api_key"] == "sk-original"
+    assert [provider["name"] for provider in service.list_providers()] == ["openrouter"]
+
+
+def test_validation_rejects_unknown_engine_and_duplicate_name(tmp_path):
+    service, _, _ = _service(tmp_path)
+
+    with pytest.raises(HerProviderError) as bad_engine:
+        service.create_provider(
+            {"name": "weird", "engine": "not-an-engine", "base_url": "http://x:1"}
+        )
+    assert bad_engine.value.error_code == "invalid_provider_engine"
+
+    with pytest.raises(HerProviderError) as duplicate:
+        service.create_provider(
+            {
+                "name": "openrouter",
+                "engine": "openrouter-api",
+                "base_url": "https://example.invalid/v1",
+            }
+        )
+    assert duplicate.value.error_code == "provider_exists"
+
+    with pytest.raises(HerProviderError) as bad_name:
+        service.create_provider(
+            {"name": "Bad Name!", "engine": "openrouter-api", "base_url": "https://x/v1"}
+        )
+    assert bad_name.value.error_code == "invalid_provider_name"
+
+
+def test_conflict_rolls_back_a_newly_written_secret(tmp_path):
+    service, config_path, secrets_path = _service(tmp_path)
+    observed = read_config_json(config_path)
+    # Another writer publishes between our read and our write.
+    config_path.write_text(
+        json.dumps({"global": {"her_providers": {"providers": {}}}, "agents": []}),
+        encoding="utf-8",
+    )
+
+    class _Racing(HerProviderAdminService):
+        def _publish(self, config):  # noqa: D401 - test seam
+            from orchestrator.config_json import ConfigConflictError
+
+            raise ConfigConflictError("changed")
+
+    racing = _Racing(config_path, secrets_path)
+    with pytest.raises(HerProviderError) as conflict:
+        racing.create_provider(
+            {
+                "name": "vllm-lab",
+                "engine": "openai-compatible-api",
+                "base_url": "http://10.0.0.5:8000/v1",
+                "api_key": "sk-lab-secret",
+                "models": ["qwen"],
+            }
+        )
+    assert conflict.value.error_code == "config_conflict"
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secret_key_for("vllm-lab") not in secrets
+    assert observed.revision  # sanity: the snapshot carried a revision
+
+
+@pytest.mark.asyncio
+async def test_connection_discovers_models_and_reports_failures(tmp_path):
+    service, _, _ = _service(tmp_path)
+
+    async def models(request: web.Request) -> web.Response:
+        token = request.headers.get("Authorization")
+        if token != "Bearer sk-test":
+            return web.json_response({"error": "unauthorized"}, status=401)
+        return web.json_response({"data": [{"id": "qwen-72b"}, {"id": "llama-405b"}]})
+
+    app = web.Application()
+    app.router.add_get("/v1/models", models)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        ok = await service.test_connection(
+            engine="openai-compatible-api",
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="sk-test",
+        )
+        assert ok["ok"] is True
+        assert ok["models"] == ["qwen-72b", "llama-405b"]
+        assert ok["model_source"] == "openai_models"
+
+        denied = await service.test_connection(
+            engine="openai-compatible-api",
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key="sk-wrong",
+        )
+        assert denied["ok"] is False
+        assert denied["reachable"] is True
+        assert denied["error_code"] == "provider_auth_rejected"
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_admin_api_crud_and_test_routes(tmp_path):
+    from orchestrator.workbench_api import WorkbenchApiServer
+
+    config_path = _write_config(tmp_path, providers={})
+    server = WorkbenchApiServer(
+        config_path=config_path,
+        global_config=SimpleNamespace(her_providers={"providers": {}}),
+        reconcile_session_runs=False,
+    )
+
+    class _Request:
+        def __init__(self, payload=None, match=None):
+            self._payload = payload
+            self.match_info = match or {}
+            self.headers = {}
+
+        async def json(self):
+            if self._payload is None:
+                raise ValueError("no body")
+            return self._payload
+
+    created = await server.handle_admin_her_provider_create(
+        _Request(
+            {
+                "name": "vllm-lab",
+                "engine": "openai-compatible-api",
+                "base_url": "http://10.0.0.5:8000/v1",
+                "api_key": "sk-lab",
+                "models": ["qwen"],
+            }
+        )
+    )
+    assert created.status == 201
+    body = json.loads(created.text)
+    assert body["provider"]["secret_configured"] is True
+    assert "sk-lab" not in created.text
+    assert body["runtime_state_refreshed"] is True
+
+    listed = await server.handle_admin_her_providers(_Request())
+    payload = json.loads(listed.text)
+    assert [item["name"] for item in payload["providers"]] == ["vllm-lab"]
+
+    updated = await server.handle_admin_her_provider_update(
+        _Request({"status": "disabled"}, match={"name": "vllm-lab"})
+    )
+    assert json.loads(updated.text)["provider"]["status"] == "disabled"
+
+    missing = await server.handle_admin_her_provider_update(
+        _Request({"status": "stable"}, match={"name": "nope"})
+    )
+    assert missing.status == 404
+
+    deleted = await server.handle_admin_her_provider_delete(
+        _Request(match={"name": "vllm-lab"})
+    )
+    assert json.loads(deleted.text)["deleted"] == "vllm-lab"
+
+
+@pytest.mark.asyncio
+async def test_config_command_round_trip(tmp_path):
+    from orchestrator.commands import config_her
+
+    service, config_path, secrets_path = _service(tmp_path, providers={})
+    global_config = SimpleNamespace(config_path=config_path, secrets_path=secrets_path)
+    replies: list[str] = []
+
+    class _Runtime:
+        backend_manager = SimpleNamespace(secrets={})
+
+        def __init__(self):
+            self.global_config = global_config
+
+        def _is_authorized_user(self, user_id):
+            return True
+
+        async def _reply_text(self, update, text, **kwargs):
+            replies.append(text)
+
+    runtime = _Runtime()
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=1))
+
+    await config_her.config_command(
+        runtime, update, SimpleNamespace(args=["her", "add"])
+    )
+    assert "Supported engines" in replies[-1]
+
+    await config_her.config_command(
+        runtime,
+        update,
+        SimpleNamespace(
+            args=[
+                "her",
+                "add",
+                "name=vllm-lab",
+                "engine=openai-compatible-api",
+                "base_url=http://10.0.0.5:8000/v1",
+                "api_key=sk-lab",
+                "models=qwen,llama",
+                "default_model=qwen",
+                "skip_test=yes",
+            ]
+        ),
+    )
+    assert "Saved Provider vllm-lab" in replies[-1]
+    assert service.get_provider("vllm-lab")["models"] == ["qwen", "llama"]
+
+    await config_her.config_command(runtime, update, SimpleNamespace(args=["her"]))
+    assert "vllm-lab" in replies[-1]
+
+    await config_her.config_command(
+        runtime, update, SimpleNamespace(args=["her", "remove", "vllm-lab"])
+    )
+    assert "confirm=yes" in replies[-1]
+
+    await config_her.config_command(
+        runtime,
+        update,
+        SimpleNamespace(args=["her", "remove", "vllm-lab", "confirm=yes"]),
+    )
+    assert "Removed Provider vllm-lab" in replies[-1]
+    assert service.list_providers() == []
+# HASHI-Fingerprint: hfp_c5f5ba4139174f00bb72fe5f78fe938c
+
+
+@pytest.mark.asyncio
+async def test_admin_routes_are_registered(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from orchestrator.workbench_api import WorkbenchApiServer
+
+    config_path = _write_config(tmp_path, providers={})
+    server = WorkbenchApiServer(
+        config_path=config_path,
+        global_config=SimpleNamespace(her_providers={"providers": {}}),
+        reconcile_session_runs=False,
+    )
+    async with TestClient(TestServer(server.app)) as client:
+        listed = await client.get("/api/admin/her-providers")
+        assert listed.status == 200
+        assert (await listed.json())["providers"] == []
+        created = await client.post(
+            "/api/admin/her-providers",
+            json={
+                "name": "vllm-lab",
+                "engine": "openai-compatible-api",
+                "base_url": "http://10.0.0.5:8000/v1",
+                "models": ["qwen"],
+            },
+        )
+        assert created.status == 201
+        tested = await client.post(
+            "/api/admin/her-providers/test",
+            json={"provider": "vllm-lab"},
+        )
+        assert tested.status == 200
+        assert (await tested.json())["ok"] is False

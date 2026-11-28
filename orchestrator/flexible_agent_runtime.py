@@ -7634,6 +7634,12 @@ class FlexibleAgentRuntime:
         args_text = parts[1].strip() if len(parts) > 1 else ""
         await runtime_nudge.handle_nudge_command(self, update, args_text)
 
+    async def cmd_config(self, update: Update, context: Any):
+        """Configure HERV3 Providers through the single admin backend."""
+        from orchestrator.commands import config_her
+
+        await config_her.config_command(self, update, context)
+
     async def cmd_superloop(self, update: Update, context: Any):
         """Create/manage recording-first superloops."""
         if not self._is_authorized_user(update.effective_user.id):
