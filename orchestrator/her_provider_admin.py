@@ -12,6 +12,7 @@ secret *reference* it uses, and every public view reports
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from contextlib import contextmanager
@@ -32,6 +33,8 @@ from orchestrator.flexible_backend_registry import (
     BACKEND_REGISTRY,
     canonical_model_provider,
 )
+
+logger = logging.getLogger(__name__)
 
 PROVIDER_ENGINES: tuple[str, ...] = tuple(
     sorted(
@@ -492,17 +495,46 @@ class HerProviderAdminService:
                 )
             providers.pop(provider_id, None)
             self._store_providers(config, providers)
-            secrets = self._read_secrets()
+            # Publish before touching the credential: if another writer moved
+            # the file, this raises and the Provider still exists, so its key
+            # must still exist too.
+            try:
+                self._publish(config)
+            except ConfigConflictError:
+                raise HerProviderError(
+                    "Configuration changed while deleting; reload and try again",
+                    error_code="config_conflict",
+                    status_code=409,
+                ) from None
             reference = str(profile.get("secret") or "").strip()
             if reference and not self._reference_in_use(providers, reference):
-                secrets.pop(reference, None)
-                self._write_secrets(secrets)
-            self._publish(config)
+                self._discard_secret(reference)
         return {
             "ok": True,
             "deleted": provider_id,
             "requires_worker_restart": True,
         }
+
+    def _discard_secret(self, reference: str) -> None:
+        """Drop one now-unreferenced credential after the Provider is gone.
+
+        The Provider profile is already published away, so a failure here can
+        only leave an orphan secret behind — never a Provider that lost its
+        key.  Report it instead of raising.
+        """
+
+        try:
+            secrets = self._read_secrets()
+            if reference not in secrets:
+                return
+            secrets.pop(reference, None)
+            self._write_secrets(secrets)
+        except Exception as exc:  # noqa: BLE001 - orphan secret is not data loss
+            logger.warning(
+                "HERV3 Provider credential %s left in place after delete: %s",
+                reference,
+                exc,
+            )
 
     def _commit(
         self,
@@ -652,6 +684,7 @@ class HerProviderAdminService:
                     return {
                         "ok": False,
                         "reachable": True,
+                        "verified": False,
                         "base_url": url,
                         "engine": engine_value,
                         "error": "Endpoint rejected the credential",
@@ -660,22 +693,48 @@ class HerProviderAdminService:
                         "latency_ms": int((time.monotonic() - started) * 1000),
                     }
                 if not models:
-                    healthy = await self._probe_root(session, url, headers, attempts)
-                    if not healthy:
+                    root_status = await self._probe_root(
+                        session, url, headers, attempts
+                    )
+                    if root_status is None or root_status >= 500:
                         return {
                             "ok": False,
                             "reachable": False,
+                            "verified": False,
                             "base_url": url,
                             "engine": engine_value,
-                            "error": "Endpoint did not answer",
+                            "error": (
+                                "Endpoint did not answer"
+                                if root_status is None
+                                else f"Endpoint answered HTTP {root_status}"
+                            ),
                             "error_code": "provider_unreachable",
                             "attempts": attempts,
                             "latency_ms": int((time.monotonic() - started) * 1000),
                         }
+                    # An answer on the root address proves the socket is open,
+                    # not that this is an inference service: a static file
+                    # server answering 404 everywhere lands here.
+                    return {
+                        "ok": False,
+                        "reachable": True,
+                        "verified": False,
+                        "base_url": url,
+                        "engine": engine_value,
+                        "models": [],
+                        "error": (
+                            f"Endpoint answered HTTP {root_status} but offered no "
+                            "model list; the inference service is unverified"
+                        ),
+                        "error_code": "provider_not_verified",
+                        "attempts": attempts,
+                        "latency_ms": int((time.monotonic() - started) * 1000),
+                    }
         except (aiohttp.ClientError, TimeoutError) as exc:
             return {
                 "ok": False,
                 "reachable": False,
+                "verified": False,
                 "base_url": url,
                 "engine": engine_value,
                 "error": f"Connection failed: {type(exc).__name__}",
@@ -686,11 +745,12 @@ class HerProviderAdminService:
         return {
             "ok": True,
             "reachable": True,
+            "verified": True,
             "base_url": url,
             "engine": engine_value,
             "models": models,
-            "model_source": source or "root_probe",
-            "discovered": bool(models),
+            "model_source": source,
+            "discovered": True,
             "attempts": attempts,
             "latency_ms": int((time.monotonic() - started) * 1000),
         }
@@ -701,12 +761,14 @@ class HerProviderAdminService:
         url: str,
         headers: Mapping[str, str],
         attempts: list[dict[str, Any]],
-    ) -> bool:
+    ) -> int | None:
+        """Return the root address status, or ``None`` when nothing answered."""
+
         try:
             async with session.get(url, headers=headers, allow_redirects=False) as response:
                 attempts.append({"source": "root", "status": response.status})
-                return response.status < 500
+                return int(response.status)
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             attempts.append({"source": "root", "error": type(exc).__name__})
-            return False
+            return None
 # HASHI-Fingerprint: hfp_2998a109725542fdb280688c3664b2fb

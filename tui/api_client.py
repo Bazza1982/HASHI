@@ -95,6 +95,8 @@ class TuiApiClient:
         self._offsets: dict[str, int | None] = {}
         self._history_generations: dict[str, int] = {}
         self._transcript_resets: set[str] = set()
+        # Local administrator token (same one Workbench uses). Never logged.
+        self.admin_token = ""
 
     @property
     def proxied(self) -> bool:
@@ -113,6 +115,16 @@ class TuiApiClient:
                 "status": response.status,
             }
 
+    def _admin_headers(self) -> dict[str, str]:
+        """Administrator header for the management endpoints.
+
+        Local instances accept loopback calls without a token; governed
+        profiles refuse them, which the caller reports instead of guessing.
+        """
+
+        token = str(getattr(self, "admin_token", "") or "").strip()
+        return {"X-Workbench-Token": token} if token else {}
+
     async def _direct_request(
         self,
         method: str,
@@ -121,6 +133,7 @@ class TuiApiClient:
         json_body: dict | None = None,
         timeout: float = 10,
         pinned_base: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> dict:
         if pinned_base is not None and pinned_base not in self._bases:
             return {"ok": False, "code": "invalid_route", "error": "Unknown local HASHI route"}
@@ -148,8 +161,13 @@ class TuiApiClient:
         first_error_base = ordered_bases[0]
         for base in ordered_bases:
             try:
+                request_kwargs: dict = {"json": json_body}
+                if extra_headers:
+                    request_kwargs["headers"] = dict(extra_headers)
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
-                    async with session.request(method, f"{base}{path}", json=json_body) as response:
+                    async with session.request(
+                        method, f"{base}{path}", **request_kwargs
+                    ) as response:
                         data = await self._read_json_response(response)
                 if response.status >= 400:
                     data.setdefault("ok", False)
@@ -1107,3 +1125,82 @@ class TuiApiClient:
             return False
         self._transcript_resets.discard(agent)
         return True
+
+    # -- HERV3 Provider administration ----------------------------------
+
+    def _admin_unavailable(self) -> dict | None:
+        """Provider administration edits the instance this TUI launched.
+
+        A peer instance reached through the Remote proxy is refused rather
+        than edited through the wrong API.
+        """
+
+        if self.proxied:
+            return {
+                "ok": False,
+                "code": "admin_local_only",
+                "error": (
+                    "Provider configuration runs on the instance you launched; "
+                    "open Workbench or the TUI on the target instance"
+                ),
+            }
+        return None
+
+    async def her_providers(self) -> dict:
+        blocked = self._admin_unavailable()
+        if blocked:
+            return blocked
+        return await self._direct_request(
+            "GET",
+            "/api/admin/her-providers",
+            timeout=15,
+            extra_headers=self._admin_headers(),
+        )
+
+    async def her_provider_create(self, payload: dict) -> dict:
+        blocked = self._admin_unavailable()
+        if blocked:
+            return blocked
+        return await self._direct_request(
+            "POST",
+            "/api/admin/her-providers",
+            json_body=dict(payload),
+            timeout=30,
+            extra_headers=self._admin_headers(),
+        )
+
+    async def her_provider_update(self, name: str, payload: dict) -> dict:
+        blocked = self._admin_unavailable()
+        if blocked:
+            return blocked
+        return await self._direct_request(
+            "PATCH",
+            f"/api/admin/her-providers/{quote(name, safe='')}",
+            json_body=dict(payload),
+            timeout=30,
+            extra_headers=self._admin_headers(),
+        )
+
+    async def her_provider_delete(self, name: str) -> dict:
+        blocked = self._admin_unavailable()
+        if blocked:
+            return blocked
+        return await self._direct_request(
+            "DELETE",
+            f"/api/admin/her-providers/{quote(name, safe='')}",
+            timeout=20,
+            extra_headers=self._admin_headers(),
+        )
+
+    async def her_provider_test(self, payload: dict) -> dict:
+        blocked = self._admin_unavailable()
+        if blocked:
+            return blocked
+        return await self._direct_request(
+            "POST",
+            "/api/admin/her-providers/test",
+            json_body=dict(payload),
+            timeout=25,
+            extra_headers=self._admin_headers(),
+        )
+# HASHI-Fingerprint: hfp_ff0cc15568df495eafca50971c442310

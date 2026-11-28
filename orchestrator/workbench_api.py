@@ -5523,14 +5523,26 @@ class WorkbenchApiServer:
     async def handle_admin_her_providers(self, request):
         if not self._check_admin_auth(request):
             return self._her_provider_auth_failure()
-        from orchestrator.her_provider_admin import HerProviderError
+        from orchestrator.her_provider_admin import (
+            PROVIDER_ENGINES,
+            PROVIDER_STATUSES,
+            REASONING_STYLES,
+            HerProviderError,
+        )
 
         try:
             providers = self._her_provider_service().list_providers()
         except HerProviderError as exc:
             return self._her_provider_error(exc)
         return web.json_response(
-            {"ok": True, "providers": providers, "schema_version": 1}
+            {
+                "ok": True,
+                "providers": providers,
+                "engines": list(PROVIDER_ENGINES),
+                "reasoning_styles": list(REASONING_STYLES),
+                "statuses": list(PROVIDER_STATUSES),
+                "schema_version": 1,
+            }
         )
 
     async def handle_admin_her_provider_create(self, request):

@@ -48,6 +48,15 @@ from tui.attachments import PendingAttachment, TuiAttachmentError, snapshot_byte
 from tui.audio import TuiAudioError, decode_tui_audio, play_ogg_bytes
 from tui.clipboard import copy_to_windows_clipboard, read_windows_clipboard_png
 from tui.command_catalog import load_runtime_command_info
+from tui.her_providers import (
+    HerProviderScreen,
+    admin_token_for,
+    is_her_scope,
+    parse_tokens,
+    provider_payload,
+    redact_secrets,
+    truthy,
+)
 from tui.instances import InstanceResolver, InstanceTarget, load_launch_instance
 from tui.light_onboarding import LightOnboardingPhase, is_onboarding_complete
 from tui.onboarding import (
@@ -873,6 +882,9 @@ class HASHITuiApp(App):
             fallback_base_urls=local_urls[1:],
             expected_instance_id=self.launch_instance_id,
         )
+        # Administrator token for /config her: the same credential Workbench
+        # uses, read from this instance's secrets.json and never logged.
+        self.api.admin_token = admin_token_for(self.bridge_home)
         self._instance_resolver = InstanceResolver(self.bridge_home, local_urls)
         self._instance_switch_lock = asyncio.Lock()
         self._connection_generation = 0
@@ -1864,6 +1876,9 @@ class HASHITuiApp(App):
         if is_command and (normalized == "/log" or normalized.startswith("/log ")):
             self._handle_log_cmd(normalized)
             return
+        if is_command and (normalized == "/config" or normalized.startswith("/config ")):
+            if await self._handle_config_cmd(normalized):
+                return
 
         # Everything else → send to agent
         if not self.gateway_ok:
@@ -1908,7 +1923,7 @@ class HASHITuiApp(App):
                 chat.write(markup("[hashi.error]No active Agents are available on the current instance; nothing was sent.[/]"))
                 return
             input_box.value = ""
-            chat.write(chat_message_renderable("user", "You", normalized))
+            chat.write(chat_message_renderable("user", "You", redact_secrets(normalized)))
             self._play_message_sound("sent")
             self._send_broadcast(
                 normalized,
@@ -1934,7 +1949,7 @@ class HASHITuiApp(App):
                 chat.write(markup("[hashi.error]The pending attachment belonged to an earlier target and was cleared; nothing was sent.[/]"))
                 return
             input_box.value = ""
-            chat.write(chat_message_renderable("user", "You", normalized))
+            chat.write(chat_message_renderable("user", "You", redact_secrets(normalized)))
             self._play_message_sound("sent")
             self._pending_attachment = None
             self._send_attachment_message(
@@ -1950,7 +1965,7 @@ class HASHITuiApp(App):
             )
             return
         input_box.value = ""
-        chat.write(chat_message_renderable("user", "You", normalized))
+        chat.write(chat_message_renderable("user", "You", redact_secrets(normalized)))
         self._play_message_sound("sent")
         self._submission_sequence += 1
         submission_ref = (
@@ -2557,6 +2572,222 @@ class HASHITuiApp(App):
         from tui import rescue_cli
 
         return rescue_cli
+
+    # -- /config her (local, never routed through the agent) -------------
+
+    def _her_error_line(self, payload: dict) -> str:
+        code = str(payload.get("error_code") or payload.get("code") or "failed")
+        detail = str(payload.get("error") or payload.get("message") or "").strip()
+        return f"{code}: {detail}" if detail else code
+
+    def _her_probe_text(self, probe: dict, name: str = "") -> str:
+        prefix = f"{name}: " if name else ""
+        if probe.get("ok"):
+            models = probe.get("models") or []
+            listing = ", ".join(models[:12]) if models else "no model list advertised"
+            return (
+                f"{prefix}verified and reachable ({probe.get('latency_ms')} ms).\n{listing}"
+            )
+        state = "reachable, not verified" if probe.get("reachable") else "unreachable"
+        return f"{prefix}{state} — {self._her_error_line(probe)}"
+
+    def _her_provider_lines(self, providers: list[dict]) -> str:
+        if not providers:
+            return "No HERV3 Provider is configured. Use /config her add."
+        lines = [f"HERV3 Providers ({len(providers)})"]
+        for provider in providers:
+            secret = "key set" if provider.get("secret_configured") else "no key"
+            lines.append(
+                f"• {provider.get('name')} · {provider.get('engine')} · "
+                f"{provider.get('status')} · {secret} · "
+                f"{len(provider.get('models') or [])} model(s) · "
+                f"default {provider.get('default_model') or '-'}\n"
+                f"    {provider.get('base_url') or ''}"
+            )
+        return "\n".join(lines)
+
+    def _her_provider_saved(self, result: dict | None) -> None:
+        """Report the wizard outcome without ever showing the credential."""
+
+        if not result:
+            return
+        chat = self.query_one("#chat-history", ChatHistory)
+        provider = result.get("provider") or {}
+        name = str(provider.get("name") or "")
+        verb = "Added" if result.get("created") else "Updated"
+        state = (
+            " Connectivity was not verified."
+            if not result.get("verified")
+            else ""
+        )
+        chat.write(
+            Text(
+                f"{verb} Provider {name}.{state} "
+                "Workers pick this up after the next restart.",
+                style="hashi.success",
+            )
+        )
+
+    async def _handle_config_cmd(self, text: str) -> bool:
+        """Configure HERV3 Providers through the admin API, never via chat.
+
+        The provider scope is owned here so an API key typed into the composer
+        is neither echoed nor forwarded to an Agent. Other scopes return False
+        and keep their existing routing.
+        """
+
+        parts = text.split()
+        if not is_her_scope(parts):
+            return False
+        chat = self.query_one("#chat-history", ChatHistory)
+        self.query_one("#chat-input", ChatInput).value = ""
+        positional, options = parse_tokens(parts[2:])
+        action = positional[0].casefold() if positional else "list"
+        chat.write(Text(redact_secrets(text), style="hashi.secondary"))
+
+        if action == "add" and len(positional) == 1 and not options:
+            self.push_screen(
+                HerProviderScreen(self.api, language=self._ui_language),
+                self._her_provider_saved,
+            )
+            return True
+
+        if action in {"list", "show"}:
+            listing = await self.api.her_providers()
+            if not listing.get("ok"):
+                chat.write(Text(self._her_error_line(listing), style="hashi.error"))
+                return True
+            chat.write(
+                Text(
+                    self._her_provider_lines(listing.get("providers") or []),
+                    style="hashi.secondary",
+                )
+            )
+            return True
+
+        if action == "test":
+            if len(positional) < 2:
+                chat.write(Text("Usage: /config her test <name>", style="hashi.error"))
+                return True
+            name = positional[1]
+            probe = await self.api.her_provider_test({"provider": name})
+            chat.write(
+                Text(
+                    self._her_probe_text(probe, name),
+                    style="hashi.secondary" if probe.get("ok") else "hashi.error",
+                )
+            )
+            return True
+
+        if action in {"remove", "delete"}:
+            if len(positional) < 2:
+                chat.write(
+                    Text("Usage: /config her remove <name> confirm=yes", style="hashi.error")
+                )
+                return True
+            name = positional[1]
+            if not truthy(options.get("confirm")):
+                chat.write(
+                    Text(
+                        f"Will remove Provider {name}.\n"
+                        f"Re-send: /config her remove {name} confirm=yes",
+                        style="hashi.secondary",
+                    )
+                )
+                return True
+            result = await self.api.her_provider_delete(name)
+            if not result.get("ok"):
+                chat.write(Text(self._her_error_line(result), style="hashi.error"))
+                return True
+            chat.write(
+                Text(
+                    f"Removed Provider {name}. Workers pick this up after the "
+                    "next restart.",
+                    style="hashi.success",
+                )
+            )
+            return True
+
+        if action in {"add", "edit", "update", "set"}:
+            editing = action != "add"
+            payload = provider_payload(options)
+            name = positional[1] if editing and len(positional) > 1 else ""
+            if editing and not name:
+                chat.write(
+                    Text(
+                        "Usage: /config her edit <name> field=value ...",
+                        style="hashi.error",
+                    )
+                )
+                return True
+            if not editing:
+                missing = [
+                    field
+                    for field in ("name", "engine", "base_url")
+                    if not str(payload.get(field) or "").strip()
+                ]
+                if missing:
+                    chat.write(
+                        Text(
+                            "Missing " + ", ".join(missing) + ". "
+                            "Use /config her add for the form, or "
+                            "/config her add name=... engine=... base_url=...",
+                            style="hashi.error",
+                        )
+                    )
+                    return True
+            if not truthy(options.get("skip_test")):
+                probe_payload = {**payload, "provider": name} if editing else payload
+                probe = await self.api.her_provider_test(probe_payload)
+                if not probe.get("ok"):
+                    chat.write(
+                        Text(
+                            self._her_probe_text(probe, name)
+                            + "\nNothing was saved. Re-run with skip_test=yes to "
+                            "save it as unverified.",
+                            style="hashi.error",
+                        )
+                    )
+                    return True
+                discovered = probe.get("models") or []
+                if discovered and not payload.get("models"):
+                    payload["models"] = discovered
+                    payload.setdefault("default_model", discovered[0])
+            result = (
+                await self.api.her_provider_update(name, payload)
+                if editing
+                else await self.api.her_provider_create(payload)
+            )
+            if not result.get("ok"):
+                chat.write(Text(self._her_error_line(result), style="hashi.error"))
+                return True
+            provider = result.get("provider") or payload
+            state = (
+                " Connectivity was not verified."
+                if truthy(options.get("skip_test"))
+                else ""
+            )
+            chat.write(
+                Text(
+                    f"{'Updated' if editing else 'Added'} Provider "
+                    f"{provider.get('name')}.{state} "
+                    "Workers pick this up after the next restart.",
+                    style="hashi.success",
+                )
+            )
+            return True
+
+        chat.write(
+            Text(
+                "/config her — list\n"
+                "/config her add — form (hidden API key)\n"
+                "/config her edit <name> field=value ...\n"
+                "/config her test <name>\n"
+                "/config her remove <name> confirm=yes",
+                style="hashi.secondary",
+            )
+        )
+        return True
 
     def _handle_doctor_cmd(self):
         """Run the local rescue checks without touching the backend."""
@@ -4006,11 +4237,17 @@ Command prefixes autocomplete; unknown commands are never sent to an Agent. Use 
     def _client_for_instance(self, target: InstanceTarget) -> TuiApiClient:
         if target.transport == "direct":
             urls = list(target.workbench_urls)
-            return TuiApiClient(
+            client = TuiApiClient(
                 base_url=urls[0],
                 fallback_base_urls=urls[1:],
                 expected_instance_id=target.instance_id,
             )
+            # Only this instance's own home yields its administrator token; a
+            # peer keeps the client unauthenticated so a 403 is reported
+            # rather than this token being sent to another instance.
+            if str(target.instance_id or "").upper() == str(self.launch_instance_id or "").upper():
+                client.admin_token = admin_token_for(self.bridge_home)
+            return client
         return TuiApiClient(
             remote_url=target.remote_url,
             target_instance=target.instance_id,

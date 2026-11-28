@@ -238,6 +238,7 @@ async def test_connection_discovers_models_and_reports_failures(tmp_path):
             api_key="sk-test",
         )
         assert ok["ok"] is True
+        assert ok["verified"] is True
         assert ok["models"] == ["qwen-72b", "llama-405b"]
         assert ok["model_source"] == "openai_models"
 
@@ -410,3 +411,126 @@ async def test_admin_routes_are_registered(tmp_path):
         )
         assert tested.status == 200
         assert (await tested.json())["ok"] is False
+
+
+def test_delete_conflict_keeps_the_provider_and_its_credential(tmp_path):
+    """A concurrent write must not leave a Provider without its key."""
+
+    service, config_path, secrets_path = _service(tmp_path)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen"],
+        }
+    )
+
+    class _Racing(HerProviderAdminService):
+        def _store_providers(self, config, providers):  # noqa: D401 - test seam
+            super()._store_providers(config, providers)
+            # Another writer publishes between our read and our write.
+            document = json.loads(config_path.read_text(encoding="utf-8"))
+            her = document["global"]["her_providers"]
+            her["providers"]["racer"] = {
+                "engine": "openai-compatible-api",
+                "base_url": "http://10.0.0.9:8000/v1",
+            }
+            config_path.write_text(json.dumps(document), encoding="utf-8")
+
+    racing = _Racing(config_path, secrets_path)
+    with pytest.raises(HerProviderError) as conflict:
+        racing.delete_provider("vllm-lab")
+    assert conflict.value.error_code == "config_conflict"
+
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secrets[secret_key_for("vllm-lab")] == "sk-lab-secret"
+    providers = read_config_json(config_path)["global"]["her_providers"]["providers"]
+    assert providers["vllm-lab"]["secret"] == secret_key_for("vllm-lab")
+
+
+@pytest.mark.asyncio
+async def test_plain_web_server_is_reachable_but_unverified(tmp_path):
+    """HTTP 404 on every route proves a socket, not an inference service."""
+
+    service, _, _ = _service(tmp_path)
+
+    async def everything(request: web.Request) -> web.Response:
+        return web.Response(status=404)
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", everything)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        probe = await service.test_connection(
+            engine="openai-compatible-api",
+            base_url=f"http://127.0.0.1:{port}/v1",
+        )
+    finally:
+        await runner.cleanup()
+
+    assert probe["ok"] is False
+    assert probe["verified"] is False
+    assert probe["reachable"] is True
+    assert probe["error_code"] == "provider_not_verified"
+    assert probe["models"] == []
+
+
+@pytest.mark.asyncio
+async def test_command_refuses_to_save_an_unverified_endpoint(tmp_path):
+    """The /config her add path must not treat a 404 as a healthy endpoint."""
+
+    from orchestrator.commands import config_her
+
+    service, config_path, secrets_path = _service(tmp_path, providers={})
+    global_config = SimpleNamespace(config_path=config_path, secrets_path=secrets_path)
+    replies: list[str] = []
+
+    class _Runtime:
+        backend_manager = SimpleNamespace(secrets={})
+
+        def __init__(self):
+            self.global_config = global_config
+
+        def _is_authorized_user(self, user_id):
+            return True
+
+        async def _reply_text(self, update, text, **kwargs):
+            replies.append(text)
+
+    async def everything(request: web.Request) -> web.Response:
+        return web.Response(status=404)
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", everything)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        await config_her.config_command(
+            _Runtime(),
+            SimpleNamespace(effective_user=SimpleNamespace(id=1)),
+            SimpleNamespace(
+                args=[
+                    "her",
+                    "add",
+                    "name=plain-web",
+                    "engine=openai-compatible-api",
+                    f"base_url=http://127.0.0.1:{port}/v1",
+                    "models=hand-filled",
+                ]
+            ),
+        )
+    finally:
+        await runner.cleanup()
+
+    assert "nothing was saved" in replies[-1].casefold()
+    assert "unverified" in replies[-1].casefold()
+    assert service.list_providers() == []

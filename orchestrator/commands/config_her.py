@@ -31,12 +31,32 @@ USAGE = (
 
 ADD_TEMPLATE = (
     "/config her add name=<provider-id> engine=<engine> base_url=<url> "
-    "api_key=<key> models=<model-a,model-b> default_model=<model-a> "
-    "default_reasoning=<low|medium|high>\n"
+    "models=<model-a,model-b> default_model=<model-a> "
+    "default_reasoning=<low|medium|high> [api_key=...]\n"
     f"Supported engines: {', '.join(PROVIDER_ENGINES)}\n"
     f"reasoning_style: {', '.join(REASONING_STYLES)}\n"
+    "In the TUI, /config her add opens a form and collects api_key in a hidden "
+    "field; never paste a key into a chat window.\n"
     "Leave api_key out for local endpoints (Ollama / LAN) that need no key."
 )
+
+
+def _probe_failure_text(probe: dict[str, Any], tail: str) -> str:
+    """Explain a failed probe without blurring reachable and verified."""
+
+    code = str(probe.get("error_code") or "")
+    detail = str(probe.get("error") or code or "unknown error")
+    if code == "provider_not_verified":
+        return (
+            f"{tail.capitalize()}: {detail}\n"
+            "The address answered but is not confirmed as an inference service. "
+            "Fill models manually and re-run with skip_test=yes to save it as "
+            "unverified."
+        )
+    return (
+        f"{tail.capitalize()}: {detail}\n"
+        "Re-run with skip_test=yes to save anyway."
+    )
 
 
 def _service(runtime: Any) -> HerProviderAdminService:
@@ -168,9 +188,7 @@ async def config_command(runtime: Any, update: Any, context: Any) -> None:  # no
                     await _reply(
                         runtime,
                         update,
-                        "Connectivity test failed; nothing was saved.\n"
-                        f"{probe.get('error') or probe.get('error_code')}\n"
-                        "Re-run with skip_test=yes to save anyway.",
+                        _probe_failure_text(probe, "nothing was saved"),
                     )
                     return
                 discovered = probe.get("models") or []
@@ -179,11 +197,16 @@ async def config_command(runtime: Any, update: Any, context: Any) -> None:  # no
                     payload.setdefault("default_model", discovered[0])
             result = service.create_provider(payload)
             service.apply_runtime_state(getattr(runtime.backend_manager, "secrets", None))
+            state = (
+                " Connectivity was not verified (skip_test)."
+                if _truthy(options.get("skip_test"))
+                else ""
+            )
             await _reply(
                 runtime,
                 update,
                 f"Saved Provider {result['provider']['name']} "
-                f"({result['provider']['engine']}). "
+                f"({result['provider']['engine']}).{state} "
                 "Workers pick this up after the next restart.",
             )
             return
@@ -203,8 +226,9 @@ async def config_command(runtime: Any, update: Any, context: Any) -> None:  # no
                     await _reply(
                         runtime,
                         update,
-                        f"Connectivity test failed for {name}; nothing was saved.\n"
-                        f"{probe.get('error') or probe.get('error_code')}",
+                        _probe_failure_text(
+                            probe, f"nothing was saved for {name}"
+                        ),
                     )
                     return
             result = service.update_provider(name, payload)
@@ -240,13 +264,16 @@ async def config_command(runtime: Any, update: Any, context: Any) -> None:  # no
                 await _reply(
                     runtime,
                     update,
-                    f"{positional[2]}: reachable ({probe.get('latency_ms')} ms).\n{listing}",
+                    f"{positional[2]}: verified and reachable "
+                    f"({probe.get('latency_ms')} ms).\n{listing}",
                 )
             else:
+                reach = "reachable" if probe.get("reachable") else "unreachable"
                 await _reply(
                     runtime,
                     update,
-                    f"{positional[2]}: unreachable — {probe.get('error') or probe.get('error_code')}",
+                    f"{positional[2]}: {reach}, not verified — "
+                    f"{probe.get('error') or probe.get('error_code')}",
                 )
             return
         await _reply(runtime, update, USAGE)
