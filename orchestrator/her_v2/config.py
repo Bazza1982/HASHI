@@ -149,6 +149,17 @@ class ProviderProfile:
             location=f"her_v2.profiles.{self.name}.options",
         )
 
+    @property
+    def provider_id(self) -> str | None:
+        """The configured Provider this profile names, when it names one.
+
+        ``engine`` selects the adapter; this id selects which configured
+        Provider of that adapter supplies the endpoint and credential.
+        """
+
+        value = str(self.options.get("provider_id") or "").strip()
+        return value or None
+
 
 @dataclass(frozen=True)
 class ProviderTarget:

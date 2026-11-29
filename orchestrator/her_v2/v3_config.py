@@ -22,13 +22,25 @@ HER_V3_CONFIGURATION_STATE_KEY = "her_v3_configuration"
 
 @dataclass(frozen=True)
 class HERv3ModelTarget:
-    """The only user-selectable model target in HERV3."""
+    """The only user-selectable model target in HERV3.
+
+    ``provider`` is the inference adapter (engine) and stays the value every
+    adapter-side check uses.  ``provider_id`` is the optional Provider identity
+    — the ``her_providers.providers`` configuration key — which is what makes
+    two differently configured Providers that share one adapter selectable at
+    the same time.  Without it the target keeps the legacy engine-only meaning.
+    """
 
     provider: str
     model: str
+    provider_id: str | None = None
 
     def __post_init__(self) -> None:
-        provider = canonical_model_provider(self.provider)
+        provider_id = str(self.provider_id or "").strip() or None
+        raw_provider = str(self.provider or "").strip()
+        if not raw_provider and provider_id:
+            raw_provider = provider_id
+        provider = canonical_model_provider(raw_provider)
         model = str(self.model or "").strip()
         if not provider or provider == "her-v2":
             raise ValueError("HERV3 target requires a concrete Provider")
@@ -36,6 +48,7 @@ class HERv3ModelTarget:
             raise ValueError("HERV3 target requires a model")
         object.__setattr__(self, "provider", provider)
         object.__setattr__(self, "model", model)
+        object.__setattr__(self, "provider_id", provider_id)
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> "HERv3ModelTarget":
@@ -44,10 +57,34 @@ class HERv3ModelTarget:
         return cls(
             provider=str(raw.get("provider") or raw.get("engine") or "").strip(),
             model=str(raw.get("model") or "").strip(),
+            provider_id=str(raw.get("provider_id") or "").strip() or None,
         )
 
     def to_dict(self) -> dict[str, str]:
-        return {"provider": public_model_provider(self.provider), "model": self.model}
+        payload = {
+            "provider": public_model_provider(self.provider),
+            "model": self.model,
+        }
+        # Legacy payloads stay byte-identical: the id is only written when the
+        # selection actually names one configured Provider.
+        if self.provider_id:
+            payload["provider_id"] = self.provider_id
+        return payload
+
+def _v3_target_is_allowed(
+    engine: str,
+    provider_id: str | None,
+    allowlist_engines: Sequence[str] | None,
+    allowlist_ids: Sequence[str] | None,
+) -> bool:
+    """Accept an allowlist entry spelled as an adapter engine or a Provider id."""
+
+    if allowlist_engines is None:
+        return True
+    if engine in allowlist_engines:
+        return True
+    return bool(provider_id) and provider_id in (allowlist_ids or ())
+
 
 def normalise_v3_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Collapse the old route/stage model matrix to one main model + auxiliary lane."""
@@ -63,11 +100,16 @@ def normalise_v3_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     if raw.get("auxiliary") is not None and not isinstance(raw["auxiliary"], Mapping):
         raise ValueError("HER auxiliary must be an object")
     provider_allowlist = raw.get("v3_provider_allowlist")
+    allowlist_ids: list[str] | None = None
     if provider_allowlist is not None:
         if not isinstance(provider_allowlist, list) or not provider_allowlist or any(
             not isinstance(value, str) or not value.strip() for value in provider_allowlist
         ):
             raise ValueError("HERV3 provider allowlist must be a nonempty list of Providers")
+        # Entries may name an adapter engine or one configured Provider id;
+        # both spellings are accepted and the user's own spelling is kept in
+        # the persisted document.
+        allowlist_ids = [str(value).strip() for value in provider_allowlist]
         provider_allowlist = [canonical_model_provider(value) for value in provider_allowlist]
 
     profiles = raw.get("profiles") or {}
@@ -147,7 +189,12 @@ def normalise_v3_config(raw: Mapping[str, Any]) -> dict[str, Any]:
             if "provider" in candidate_copy:
                 candidate_copy["engine"] = candidate_copy.pop("provider")
             candidate_engine = canonical_model_provider(candidate_copy["engine"])
-            if provider_allowlist is None or candidate_engine in provider_allowlist:
+            if _v3_target_is_allowed(
+                candidate_engine,
+                str(candidate_copy.get("provider_id") or "").strip() or None,
+                provider_allowlist,
+                allowlist_ids,
+            ):
                 auxiliary = candidate_copy
                 auxiliary_origin = "profile"
             else:
@@ -174,8 +221,18 @@ def normalise_v3_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     for profile in (primary, auxiliary):
         if not str(profile.get("engine") or "").strip() or not str(profile.get("model") or "").strip():
             raise ValueError("HERV3 model targets require provider and model")
+        provider_id = str(profile.get("provider_id") or "").strip()
+        if provider_id:
+            profile["provider_id"] = provider_id
+        else:
+            profile.pop("provider_id", None)
         profile["engine"] = canonical_model_provider(profile["engine"])
-        if provider_allowlist is not None and profile["engine"] not in provider_allowlist:
+        if not _v3_target_is_allowed(
+            profile["engine"],
+            provider_id or None,
+            provider_allowlist,
+            allowlist_ids,
+        ):
             raise ValueError("HERV3 model target is outside the configured Provider allowlist")
         for key in ("provider_reasoning", "reasoning_effort", "_native_audio_route"):
             profile.pop(key, None)
@@ -289,6 +346,9 @@ def apply_v3_target(
         current_main = normalise_v3_config(previous)["profiles"]["main"]
     current_main = dict(current_main)
     current_main.update(target.to_dict())
+    if not getattr(target, "provider_id", None):
+        # An engine-only target must not inherit a stale Provider id.
+        current_main.pop("provider_id", None)
     updated["main"] = current_main
     # Normalization preserves a configured auxiliary, or derives it from the
     # new main target when it previously followed main.
@@ -342,6 +402,7 @@ def build_v3_provider_options(
         if engine not in configured_engines:
             configured_engines.append(engine)
     target_provider = str(target.provider or "").strip()
+    target_id = str(getattr(target, "provider_id", "") or "").strip()
     if (
         target_provider
         and target_provider not in configured_ids
@@ -399,7 +460,14 @@ def build_v3_provider_options(
             or get_default_model(engine)
             or next(iter(models), "")
         ).strip()
-        if target_provider in {engine, provider_id} and target.model in models:
+        # The Provider id wins over the engine: two Providers that share one
+        # adapter must not both claim the selected model as their default.
+        matches_target = (
+            provider_id == target_id
+            if target_id
+            else target_provider in {engine, provider_id}
+        )
+        if matches_target and target.model in models:
             default_model = target.model
         if default_model not in models:
             default_model = next(iter(models), "")

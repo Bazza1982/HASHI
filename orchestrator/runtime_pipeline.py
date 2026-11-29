@@ -1309,8 +1309,8 @@ async def build_turn_prompt(runtime, item, *, is_bridge_request: bool) -> TurnPr
             target = runtime.backend_manager.get_her_v3_target()
             her_v3_target_engine = str(getattr(target, "provider", None) or "")
             her_v3_target_model = str(getattr(target, "model", None) or "")
-            option = runtime.backend_manager._her_v3_provider_option(
-                her_v3_target_engine
+            option = runtime.backend_manager._her_v3_provider_option_for_target(
+                target
             )
             if isinstance(option, Mapping) and option.get("pcm_profile") not in (
                 None,

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 from contextlib import contextmanager
@@ -46,6 +47,7 @@ from orchestrator.flexible_backend_registry import (
     HER_V2_ENGINE,
     PROVIDER_ONLY_ENGINE_IDS,
     canonical_backend_engine,
+    canonical_model_provider,
     get_secret_lookup_order,
     public_backend_engine,
 )
@@ -664,10 +666,18 @@ class FlexibleBackendManager:
 
     def _her_v3_provider_option(self, requested: str) -> dict[str, Any] | None:
         value = str(requested or "").strip().casefold()
+        options = self.get_her_v3_provider_options()
+        if value:
+            # An exact Provider id always wins. Several Providers may share one
+            # adapter engine, so an engine match is only a fallback for legacy
+            # engine-only selections.
+            for option in options:
+                if value == str(option.get("provider_id") or "").strip().casefold():
+                    return option
         return next(
             (
                 option
-                for option in self.get_her_v3_provider_options()
+                for option in options
                 if value
                 in {
                     str(option.get("name") or "").casefold(),
@@ -678,10 +688,22 @@ class FlexibleBackendManager:
             None,
         )
 
+    def _her_v3_provider_option_for_target(
+        self, target: Any
+    ) -> dict[str, Any] | None:
+        """Resolve the option a target selects, preferring its Provider id."""
+
+        provider_id = str(getattr(target, "provider_id", "") or "").strip()
+        if provider_id:
+            option = self._her_v3_provider_option(provider_id)
+            if option is not None:
+                return option
+        return self._her_v3_provider_option(str(getattr(target, "provider", "") or ""))
+
     def _validate_her_v3_target(self, target: HERv3ModelTarget) -> None:
         require_level_available(self.privacy_level)
         require_herv3_provider_compatibility(target.provider, self.privacy_level)
-        option = self._her_v3_provider_option(target.provider)
+        option = self._her_v3_provider_option_for_target(target)
         if option is None or not option.get("available"):
             raise ValueError(
                 f"HERV3 Provider {target.provider!r} is unavailable on this instance"
@@ -689,6 +711,14 @@ class FlexibleBackendManager:
         if target.model not in option.get("models", []):
             raise ValueError(
                 f"model {target.model!r} is not available from {target.provider!r}"
+            )
+        configured_engine = canonical_model_provider(
+            str(option.get("engine") or "")
+        )
+        if canonical_model_provider(target.provider) != configured_engine:
+            raise ValueError(
+                f"HERV3 Provider {str(getattr(target, 'provider_id', '') or '')!r} "
+                f"uses adapter {configured_engine!r}, not {target.provider!r}"
             )
 
     def get_her_v3_target(self) -> HERv3ModelTarget:
@@ -719,7 +749,15 @@ class FlexibleBackendManager:
             raise ValueError(str(option.get("reason") or "Provider is unavailable"))
         current = self.get_her_v3_target()
         models = list(option.get("models") or [])
-        if option.get("engine") == current.provider and current.model in models:
+        provider_id = str(option.get("provider_id") or "").strip() or None
+        current_id = str(getattr(current, "provider_id", "") or "").strip()
+        if current_id:
+            # An identified selection only keeps its model for the same Provider.
+            keeps_model = current_id == provider_id
+        else:
+            # Legacy engine-only selection keeps today's behaviour.
+            keeps_model = option.get("engine") == current.provider
+        if keeps_model and current.model in models:
             model = current.model
         else:
             model = str(
@@ -727,13 +765,21 @@ class FlexibleBackendManager:
                 or option.get("fast_model")
                 or next(iter(models), "")
             )
-        target = HERv3ModelTarget(str(option["engine"]), model)
+        target = HERv3ModelTarget(
+            str(option["engine"]),
+            model,
+            provider_id=provider_id,
+        )
         self._validate_her_v3_target(target)
         return target
 
     def prepare_her_v3_model(self, model: str) -> HERv3ModelTarget:
         current = self.get_her_v3_target()
-        target = HERv3ModelTarget(current.provider, model)
+        target = HERv3ModelTarget(
+            current.provider,
+            model,
+            provider_id=getattr(current, "provider_id", None),
+        )
         self._validate_her_v3_target(target)
         return target
 
@@ -1423,9 +1469,28 @@ class FlexibleBackendManager:
                             raise ValueError(
                                 "an exact HERV3 Provider target requires a model"
                             )
+                        # A request-local target names the adapter; carry the
+                        # Provider id when the active selection already resolved
+                        # one for that adapter, so two same-engine Providers do
+                        # not collapse back into the first one.
+                        inherited_provider_id = None
+                        try:
+                            active_target = self.get_her_v3_target()
+                        except (TypeError, ValueError):
+                            active_target = None
+                        if active_target is not None:
+                            active_id = str(
+                                getattr(active_target, "provider_id", "") or ""
+                            ).strip()
+                            if active_id and (
+                                canonical_backend_engine(active_target.provider)
+                                == canonical_backend_engine(target_provider)
+                            ):
+                                inherited_provider_id = active_id
                         selected_target = HERv3ModelTarget(
                             provider=target_provider,
                             model=str(target_model),
+                            provider_id=inherited_provider_id,
                         )
                         self._validate_her_v3_target(selected_target)
                         # This backend is request-local and authorised for one
@@ -1579,24 +1644,56 @@ class FlexibleBackendManager:
         engine: str,
         *,
         target_model: str | None,
+        provider_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Build an internal call config from an instance-level HERV3 Provider."""
+        """Build an internal call config from an instance-level HERV3 Provider.
 
-        option = self._her_v3_provider_option(engine)
+        ``provider_id`` selects one configured Provider exactly. Without it the
+        first Provider that uses the adapter is used, which is the historical
+        behaviour and is only unambiguous while one Provider owns that adapter.
+        """
+
+        requested_id = str(provider_id or "").strip()
+        option = self._her_v3_provider_option(requested_id or engine)
         if option is None or not option.get("available"):
+            if requested_id:
+                # A saved selection whose Provider disappeared must fail loudly
+                # rather than quietly running on a different Provider.
+                raise ValueError(
+                    f"HERV3 Provider {requested_id!r} is no longer configured or "
+                    "is unavailable; select a Provider again"
+                )
             return None
         models = list(option.get("models") or [])
         if target_model and target_model not in models:
             return None
-        profile = next(
-            (
-                raw
-                for name, raw in self._her_provider_profiles().items()
-                if canonical_backend_engine(raw.get("engine") or f"{name}-api")
-                == canonical_backend_engine(engine)
-            ),
-            {},
-        )
+        profiles = self._her_provider_profiles()
+        if requested_id:
+            candidate = profiles.get(requested_id)
+            if not isinstance(candidate, Mapping):
+                raise ValueError(
+                    f"HERV3 Provider {requested_id!r} is no longer configured; "
+                    "select a Provider again"
+                )
+            candidate_engine = canonical_backend_engine(
+                candidate.get("engine") or f"{requested_id}-api"
+            )
+            if candidate_engine != canonical_backend_engine(engine):
+                raise ValueError(
+                    f"HERV3 Provider {requested_id!r} uses adapter "
+                    f"{candidate_engine!r}, not {canonical_backend_engine(engine)!r}"
+                )
+            profile: Mapping[str, Any] = candidate
+        else:
+            profile = next(
+                (
+                    raw
+                    for name, raw in profiles.items()
+                    if canonical_backend_engine(raw.get("engine") or f"{name}-api")
+                    == canonical_backend_engine(engine)
+                ),
+                {},
+            )
         result = dict(profile)
         result.update(
             {
@@ -1609,22 +1706,40 @@ class FlexibleBackendManager:
                 ),
             }
         )
+        if requested_id:
+            result["provider_id"] = requested_id
         return result
 
-    def create_ephemeral_backend(self, engine: str, target_model: str | None = None):
+    def create_ephemeral_backend(
+        self,
+        engine: str,
+        target_model: str | None = None,
+        *,
+        provider_id: str | None = None,
+    ):
         return self._create_ephemeral_backend(
-            engine, target_model=target_model, herv3_provider=False
+            engine,
+            target_model=target_model,
+            herv3_provider=False,
+            provider_id=provider_id,
         )
 
     def create_herv3_provider_backend(
-        self, engine: str, target_model: str | None = None
+        self,
+        engine: str,
+        target_model: str | None = None,
+        *,
+        provider_id: str | None = None,
     ):
         """Create a qualified model Provider solely for a HERV3 invocation."""
 
         if canonical_backend_engine(self.config.active_backend) != HER_V2_ENGINE:
             raise PrivacyPolicyError("HERV3 Provider requires the HERV3 backend")
         return self._create_ephemeral_backend(
-            engine, target_model=target_model, herv3_provider=True
+            engine,
+            target_model=target_model,
+            herv3_provider=True,
+            provider_id=provider_id,
         )
 
     def _create_ephemeral_backend(
@@ -1633,6 +1748,7 @@ class FlexibleBackendManager:
         *,
         target_model: str | None,
         herv3_provider: bool,
+        provider_id: str | None = None,
     ):
         engine = canonical_backend_engine(engine)
         require_level_available(self.privacy_level)
@@ -1642,11 +1758,18 @@ class FlexibleBackendManager:
             else require_backend_compatibility
         )
         compatibility(engine, self.privacy_level)
-        backend_cfg_raw = self._select_backend_cfg(engine, target_model=target_model)
+        # An identified Provider is authoritative: an Agent-level row for the
+        # same adapter must not silently take over its endpoint or credential.
+        backend_cfg_raw = (
+            None
+            if str(provider_id or "").strip()
+            else self._select_backend_cfg(engine, target_model=target_model)
+        )
         if not backend_cfg_raw:
             backend_cfg_raw = self._instance_provider_backend_cfg(
                 engine,
                 target_model=target_model,
+                provider_id=provider_id,
             )
         if not backend_cfg_raw:
             raise ValueError(
