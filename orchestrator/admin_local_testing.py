@@ -120,13 +120,22 @@ class _PublishingCapture:
             source="frontend.command", publication_id=f"{self.update.update_id}:output:{self.index}",
             content_format=content_format, message_context=context,
         )
+        # The receipt carries the generation this rendition was actually written
+        # to.  A delayed notice keeps that publication boundary; otherwise a
+        # /fresh that only advances the shared session would let an old notice
+        # into the new context.
+        published_generation = publication.get("context_generation")
+        if published_generation is None:
+            published_generation = getattr(
+                self.update, "_hashi_session_context_generation", None
+            )
         self.session_binding = {
             "session_id": publication["session_id"],
             "owner_id": publication["owner_id"],
             "surface": publication["surface"],
             "channel_key": publication["channel_key"],
-            "context_generation": getattr(
-                self.update, "_hashi_session_context_generation", None
+            "context_generation": (
+                int(published_generation) if published_generation is not None else None
             ),
         }
         bind = getattr(sent, "_hashi_bind_presentation_message", None)
@@ -168,9 +177,10 @@ class _PublishingCapture:
 
         The synchronous rendition is already over, so the closed capture store is
         never touched and the Session publication is the only source of truth.
-        The target Session is the one this command's own output was published on;
-        a shared primary conversation that moved after the command returned must
-        not receive the notice.
+        The target Session is the one this command's own output was published on,
+        including the context generation it was written to; a shared primary
+        conversation that moved, or a ``/fresh`` that only advanced the same
+        Session, must not receive the notice.
         """
 
         from orchestrator import runtime_delivery, runtime_session

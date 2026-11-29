@@ -233,6 +233,65 @@ async def test_backend_api_command_without_session_id_keeps_its_late_notice(
 
 
 @pytest.mark.asyncio
+async def test_backend_api_late_notice_does_not_cross_a_fresh_generation(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """A /fresh keeps the session id, so the generation fence must hold."""
+
+    runtime = _runtime(tmp_path)
+    store = runtime.session_store
+    primary = store.resolve_primary_session(owner_id=OWNER, agent_id="zelda", establish=True)
+    session_id = primary["session_id"]
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def sync(_runtime, *, chat_id, locale):
+        started.set()
+        await release.wait()
+        return runtime_command_binding.CommandMenuSyncResult(
+            3, 1, ({"code": "request_timeout"}, {"code": "request_timeout"})
+        )
+
+    monkeypatch.setattr(runtime_command_binding, "sync_user_command_menus", sync)
+
+    result = await execute_local_command(
+        runtime,
+        "/language zh-CN",
+        source_channel="workbench_api",
+        session_metadata={
+            "_hashi_owner_id": OWNER,
+            "connector_id": "backend_api",
+            "fc_compatibility_adapter_id": "backend_api.admin_command",
+        },
+        capture_store=_CaptureStore(messages=[]),
+    )
+
+    assert result["ok"] is True
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    # /fresh keeps the session id and only advances the context generation.
+    fresh = store.start_fresh_generation(session_id, reason="user_fresh")
+    assert fresh["context_generation"] == 2
+
+    with caplog.at_level(logging.WARNING):
+        release.set()
+        await asyncio.gather(
+            *tuple(runtime._language_menu_sync_tasks), return_exceptions=True
+        )
+        await asyncio.sleep(0)
+
+    rows = store.messages(session_id, owner_id=OWNER)
+    # The command's own output stays in the context it was published in, and
+    # the late warning never enters the fresh context.
+    assert [row["context_generation"] for row in rows] == [1]
+    assert not [row for row in rows if str(row.get("text", "")).startswith("\u26a0")]
+    # The refusal is recorded rather than left as an unretrieved task error.
+    assert any(
+        "session context changed" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+@pytest.mark.asyncio
 async def test_late_notice_follows_the_published_session_not_the_primary(
     tmp_path,
 ) -> None:
