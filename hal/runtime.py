@@ -12,7 +12,7 @@ by ``hal.language`` and is never re-interpreted at runtime.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from typing import Any, Mapping, Sequence
 
 from hal import compile_hal, entry_matches, HALSyntaxError
@@ -244,17 +244,24 @@ def plan_for_trigger(
                     project, to_stage = _stage_filters(entry)
                     if to_stage is None:
                         to_stage = str((trigger.context or {}).get("to_stage") or "") or None
-                    already = {
-                        str(row.get("card_id")): row.get("revision")
-                        for row in (batch_receipts or ())
-                        if row.get("stage") in (None, "", to_stage)
-                    }
+                    already = _counted_cards(
+                        batch_receipts,
+                        rule_id=str(rule_row.get("rule_id") or ""),
+                        workflow_index=workflow_index,
+                        stage=to_stage,
+                    )
                     counted = _collect_batch(
                         project=project, to_stage=to_stage, cards=cards, already=already
                     )
                     merged = dict(trigger.context or {})
                     merged["stage_count"] = len(counted)
                     merged["batch_cards"] = _readable_batch(counted)
+                    # An aggregate rule only OBSERVES the cards standing in a
+                    # stage: it advances nothing, so running it cannot jump a
+                    # human gate that governs who may MOVE a card there. The
+                    # service keeps such a rule out of the gate's stop, and this
+                    # flag is what lets its dispatch pass the same gate later.
+                    merged["gate_observer"] = True
                     entry_context = merged
                     batch = tuple(
                         (str(card.get("id")), _revision_of(card)) for card in counted
@@ -414,17 +421,50 @@ def _revision_of(card: Mapping[str, Any]) -> int | None:
         return None
 
 
+def _counted_cards(
+    batch_receipts: Sequence[Mapping[str, Any]] | None,
+    *,
+    rule_id: str,
+    workflow_index: int,
+    stage: str | None,
+) -> set[str]:
+    """Cards THIS rule/workflow/stage already counted into an earlier batch.
+
+    The ledger is read for every rule, so the scope must be applied here: one
+    rule's dispatched cards never satisfy another rule's threshold, and the same
+    stage reached by a different workflow is a different batch.
+    """
+    counted: set[str] = set()
+    for row in batch_receipts or ():
+        if str(row.get("rule_id") or "") != rule_id:
+            continue
+        try:
+            if int(row.get("workflow_index")) != int(workflow_index):
+                continue
+        except (TypeError, ValueError):
+            continue
+        if stage is not None and str(row.get("stage") or "") not in ("", stage):
+            continue
+        card_id = str(row.get("card_id") or "")
+        if card_id:
+            counted.add(card_id)
+    return counted
+
+
 def _collect_batch(
     *,
     project: str | None,
     to_stage: str | None,
     cards: Sequence[Mapping[str, Any]],
-    already: Mapping[str, Any],
+    already: set[str],
 ) -> list[Mapping[str, Any]]:
     """Cards waiting in the target stage that no earlier batch counted.
 
-    A card re-entering the stage with a new revision counts again, exactly as
-    the board treats a new revision as new work.
+    Counting is by the card ENTERING the stage, never by its revision: an
+    ordinary edit (a new ``next_step``, a new comment) raises the revision while
+    the card never left the stage, and must not make it count a second time.
+    The service clears a card's ledger row when the board reports it entering
+    the stage again, so a genuine re-entry does count again.
     """
     batch: list[Mapping[str, Any]] = []
     for card in cards:
@@ -436,10 +476,7 @@ def _collect_batch(
         if project and str(card.get("project") or "") != project:
             continue
         if card_id in already:
-            previous = already.get(card_id)
-            current = _revision_of(card)
-            if previous is None or current is None or int(previous) == int(current):
-                continue
+            continue
         batch.append(card)
     batch.sort(key=lambda item: (str(item.get("updated_at") or ""), str(item.get("id"))))
     return batch
@@ -707,6 +744,62 @@ def entry_rules_match(
             if entry_matches(entry, event, current_instance=current_instance):
                 return True
     return False
+
+
+def entry_rule_observers(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    current_instance: str | None = None,
+) -> tuple[bool, bool]:
+    """``(observer_matched, other_matched)`` for this trigger's entry rules.
+
+    An observer rule carries an aggregate (``stage_count``) condition: it counts
+    cards the board already holds and advances none of them. Such a rule cannot
+    jump a human gate, so the gate must not stop it — otherwise "after N cards
+    were merged, run the batch tests" can never fire on a gated ``merged`` stage.
+    Every other rule keeps the gate's full stop.
+    """
+    from hal.language import COUNT_CONDITION_KEYS, _as_conditions
+
+    event = _trigger_as_hal_event(trigger)
+    observer = False
+    other = False
+    for rule_row in rules:
+        if not rule_row.get("enabled"):
+            continue
+        program = rule_row.get("program")
+        if program is None:
+            continue
+        for workflow in program.workflows:
+            if not workflow:
+                continue
+            entry = workflow[0]
+            if entry.event != trigger.event:
+                continue
+            conditions = _as_conditions(entry.conditions)
+            counts = any(condition.key in COUNT_CONDITION_KEYS for condition in conditions)
+            if counts:
+                # The aggregate is computed by the planner, from the board's own
+                # cards, so it cannot be evaluated here. Judge the rule by every
+                # OTHER condition: an observer is "this rule, minus its count".
+                probe = dataclass_replace(
+                    entry,
+                    conditions=tuple(
+                        condition
+                        for condition in conditions
+                        if condition.key not in COUNT_CONDITION_KEYS
+                    ),
+                )
+            else:
+                probe = entry
+            if not entry_matches(probe, event, current_instance=current_instance):
+                continue
+            if counts:
+                observer = True
+            else:
+                other = True
+    return observer, other
 
 
 def halted_execs_for(

@@ -86,6 +86,18 @@ def plan(trigger, cards, receipts=(), rules=None):
     )
 
 
+def ledger_row(card_id: str, stage: str = "merged", *, rule_id: str = "rule-batch",
+               workflow_index: int = 0, revision: int = 1) -> dict:
+    """One stored batch receipt, exactly as the ledger returns it."""
+    return {
+        "rule_id": rule_id,
+        "workflow_index": workflow_index,
+        "card_id": card_id,
+        "revision": revision,
+        "stage": stage,
+    }
+
+
 # --- compile-time contract ---------------------------------------------------
 
 
@@ -147,10 +159,7 @@ def test_third_card_does_not_fire_and_fourth_fires_once():
 
 
 def test_recorded_batch_stops_the_storm_and_the_eighth_card_opens_a_new_one():
-    receipts = [
-        {"card_id": cid, "revision": 1, "stage": "merged"}
-        for cid in ("c1", "c2", "c3", "c4")
-    ]
+    receipts = [ledger_row(cid) for cid in ("c1", "c2", "c3", "c4")]
     cards = [card(f"c{i}") for i in range(1, 8)]  # 4 counted + c5..c7 pending
     creates, _, _ = plan(stage_trigger("c7", seq=7), cards, receipts)
     assert creates == []  # three un-counted cards are below the threshold
@@ -185,12 +194,60 @@ def test_only_the_target_stage_and_project_are_counted():
     assert "c3" not in creates[0].directive.payload
 
 
-def test_rising_revision_counts_again():
-    receipts = [{"card_id": "c1", "revision": 1, "stage": "merged"}]
+def test_an_ordinary_edit_does_not_recount_a_dispatched_card():
+    """Changing the next step raises the revision but never leaves the stage."""
+    receipts = [ledger_row("c1")]
     cards = [card("c1", revision=2), card("c2"), card("c3"), card("c4")]
     creates, _, _ = plan(stage_trigger("c4"), cards, receipts)
+    # c1 was already counted; only c2/c3/c4 are new, so the threshold is unmet.
+    assert creates == []
+
+
+def test_a_card_re_entering_the_stage_counts_again():
+    """A real re-entry clears the ledger row, so the card counts a second time."""
+    card_row = card("c1", revision=9)
+    # The service clears the row when the board reports the card entering the
+    # stage again, which is the only event that proves a re-entry.
+    receipts = [ledger_row("c1", revision=1)]
+    creates, _, _ = plan(stage_trigger("c4"), [card_row, card("c2"), card("c3"), card("c4")],
+                         receipts)
+    assert creates == []
+    creates, _, _ = plan(stage_trigger("c4"), [card_row, card("c2"), card("c3"), card("c4")], [])
     assert len(creates) == 1
-    assert dict(creates[0].batch)["c1"] == 2
+    assert dict(creates[0].batch)["c1"] == 9
+
+
+def test_one_rule_s_batch_never_suppresses_another_rule_s_batch():
+    """The ledger is scoped per rule/workflow/stage, not per card.
+
+    Rule A having dispatched all four cards says nothing about rule B: B must
+    still see its own four un-counted cards and fire. Reading the ledger without
+    the rule scope made B believe it had already dispatched them.
+    """
+    rule_a = rule_row()
+    rule_b = {**rule_row(), "rule_id": "rule-other", "name": "other"}
+    cards = [card(f"c{i}") for i in range(1, 5)]
+    receipts = [ledger_row(cid, rule_id="rule-batch") for cid in ("c1", "c2", "c3", "c4")]
+
+    creates, _, _ = plan(stage_trigger("c4"), cards, receipts, rules=[rule_a])
+    assert creates == []  # rule A really had dispatched them
+
+    creates, _, _ = plan(stage_trigger("c4"), cards, receipts, rules=[rule_b])
+    assert len(creates) == 1  # rule B's own batch is untouched by A's ledger
+    assert creates[0].rule_id == "rule-other"
+    assert creates[0].context["stage_count"] == 4
+
+
+def test_the_same_stage_in_another_workflow_is_a_different_batch():
+    script = """if #whiteboard_stage where [project="Hashi", to_stage="merged", stage_count>=4] then @kqs $prompt "A {stage_count}".
+if #whiteboard_stage where [project="Hashi", to_stage="merged", stage_count>=4] then @mimi $prompt "B {stage_count}".
+"""
+    program = compile_hal(script)
+    rule = {**rule_row(), "program": program}
+    cards = [card(f"c{i}") for i in range(1, 5)]
+    receipts = [ledger_row(cid, workflow_index=0) for cid in ("c1", "c2", "c3", "c4")]
+    creates, _, _ = plan(stage_trigger("c4"), cards, receipts, rules=[rule])
+    assert [intent.workflow_index for intent in creates] == [1]
 
 
 def test_unreadable_board_never_guesses_a_batch():

@@ -1,4 +1,4 @@
-﻿"""HAL v2 whiteboard stage-transition source.
+"""HAL v2 whiteboard stage-transition source.
 
 The board is faked (no network, no live board) but everything else is real: the
 compiler, the planner, the SQLite store, the idempotency keys and the runtime
@@ -212,9 +212,22 @@ class FakePeer:
         return None
 
 
-def make_service(tmp_path, *, board=None, peer=None, feed=None):
+class ManualClock:
+    """Deterministic clock for the bounded prompt-retry backoff."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def make_service(tmp_path, *, board=None, peer=None, feed=None, clock=None, adapter=None):
     store = HalStore(tmp_path / "hal" / "hal_v1.sqlite")
-    adapter = RecordingDispatchAdapter()
+    adapter = adapter if adapter is not None else RecordingDispatchAdapter()
     service = HalService(
         store=store,
         session_store=feed if feed is not None else FakeFeed(),
@@ -222,6 +235,7 @@ def make_service(tmp_path, *, board=None, peer=None, feed=None):
         logger=logging.getLogger("hal.test"),
         peer=peer,
         whiteboard=board,
+        clock=clock,
     )
     return service, adapter
 
@@ -1010,3 +1024,171 @@ def test_a_sync_enable_refuses_to_read_the_board(tmp_path):
 
     assert "enable_rule" in str(excinfo.value)
     assert not service.store.get_rule(OWNER, rule["rule_id"])["enabled"]
+# ------------------------------------------------ Phase 3b review regressions
+
+BATCH_RULE = (
+    "define @@qa = [@ajiao, @mimi].\n"
+    'if #whiteboard_stage where [project="Hashi", to_stage="merged", stage_count>=4] '
+    'then @idle(@@qa) $prompt "batch {stage_count}: {batch_cards}".'
+)
+
+GATED_STAGES = {"merged": {"key": "merged", "human_gate": True}}
+
+
+def merged_batch_service(tmp_path, *, adapter=None, clock=None):
+    board = FakeBoard(stages=GATED_STAGES)
+    service, adapter = make_service(
+        tmp_path,
+        board=board,
+        clock=clock,
+        adapter=adapter if adapter is not None else RecordingDispatchAdapter(),
+    )
+    rule = make_rule(service, BATCH_RULE, name="batch")
+    enable(service, rule)
+    return board, service, adapter, rule
+
+
+def enter_merged(board, service, *card_ids, start=1):
+    """Move each card into merged and let HAL process that transition."""
+    for offset, card_id in enumerate(card_ids):
+        board.append(
+            card_id=card_id,
+            revision=start + offset,
+            to_stage="merged",
+            status="done",
+        )
+        run(service._process_owner(OWNER))
+
+
+def batch_receipts(service, rule):
+    return service.store.list_batch_receipts(OWNER, rule["rule_id"], 0)
+
+
+def test_a_batch_rule_observes_a_human_gated_stage_and_still_dispatches(tmp_path):
+    """Four merged cards must reach the batch test, gate or no gate.
+
+    The gate governs who may MOVE a card into ``merged``; a rule that only counts
+    the cards already standing there advances nothing, so it cannot jump it.
+    """
+    board, service, adapter, _rule = merged_batch_service(tmp_path)
+
+    enter_merged(board, service, "c1", "c2", "c3")
+    assert adapter.prompt_calls == []
+
+    enter_merged(board, service, "c4", start=4)
+
+    assert len(adapter.prompt_calls) == 1
+    call = adapter.prompt_calls[0]
+    assert call["target_agent"] == "ajiao"
+    assert "batch 4:" in call["text"]
+    assert service.store.list_notices(OWNER) == []  # observing is not a stop
+
+
+def test_a_gated_stage_still_stops_a_live_chain(tmp_path):
+    """The observer exemption never turns the gate off for advancing rules."""
+    board = FakeBoard(
+        stages={"merged": {"key": "merged", "human_gate": True},
+                "in_review": {"key": "in_review"}}
+    )
+    service, adapter = make_service(tmp_path, board=board)
+    rule = make_rule(service, CHAIN_RULE, name="chain")
+    enable(service, rule)
+    board.append(card_id=CARD, revision=1, to_stage="in_review")
+    run(service._process_owner(OWNER))
+    assert len(adapter.prompt_calls) == 1
+    assert any(row["state"] == "active" for row in service.store.list_execs(OWNER))
+
+    board.append(card_id=CARD, revision=2, to_stage="merged", status="done")
+    run(service._process_owner(OWNER))
+
+    assert len(adapter.prompt_calls) == 1  # nothing new was dispatched
+    assert all(row["state"] != "active" for row in service.store.list_execs(OWNER))
+    notices = service.store.list_notices(OWNER)
+    assert len(notices) == 1 and "human decision" in notices[0]["detail"]
+
+
+def test_a_queued_idle_pool_keeps_its_candidates_and_dispatches_on_retry(tmp_path):
+    """A busy pool queues; when a member frees up the retry must route to it."""
+    clock = ManualClock()
+    adapter = RecordingDispatchAdapter(idle=set())  # whole pool busy
+    board, service, adapter, _rule = merged_batch_service(
+        tmp_path, adapter=adapter, clock=clock
+    )
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+
+    execs = service.store.list_execs(OWNER)
+    assert len(execs) == 1 and execs[0]["state"] == "active"  # queued, not failed
+    assert adapter.prompt_calls == []
+
+    adapter._idle = None  # ajiao is free again
+    clock.advance(2.0)
+    run(service._process_owner(OWNER))
+
+    assert len(adapter.prompt_calls) == 1
+    assert adapter.prompt_calls[0]["target_agent"] == "ajiao"
+    # Accepted on the retry, so the one-stage workflow completed normally.
+    assert service.store.list_execs(OWNER)[0]["state"] == "completed"
+
+
+def test_a_batch_is_counted_only_once_a_queued_dispatch_succeeds(tmp_path):
+    """The ledger follows the ACCEPTED dispatch, even when it lands on a retry."""
+    clock = ManualClock()
+    adapter = RecordingDispatchAdapter(idle=set())
+    board, service, adapter, rule = merged_batch_service(
+        tmp_path, adapter=adapter, clock=clock
+    )
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+    assert batch_receipts(service, rule) == []  # nothing accepted yet
+
+    adapter._idle = None
+    clock.advance(2.0)
+    run(service._process_owner(OWNER))
+    assert len(adapter.prompt_calls) == 1
+    assert {row["card_id"] for row in batch_receipts(service, rule)} == {
+        "c1", "c2", "c3", "c4",
+    }
+
+    # The fifth card must not re-open a batch over the four already counted.
+    enter_merged(board, service, "c5", start=5)
+    assert len(adapter.prompt_calls) == 1
+
+
+def test_an_ordinary_edit_never_re_counts_a_dispatched_card(tmp_path):
+    """A new next_step raises the revision; it is not a re-entry into the stage."""
+    board, service, adapter, _rule = merged_batch_service(tmp_path)
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+    assert len(adapter.prompt_calls) == 1
+
+    # Two already-counted cards are edited: revision rises, stage unchanged.
+    board.set_card("c1", revision=41, next_step="edited")
+    board.set_card("c2", revision=42, next_step="edited")
+    enter_merged(board, service, "c5", "c6", start=5)
+
+    # Two genuinely new cards are below the threshold: no premature second batch.
+    assert len(adapter.prompt_calls) == 1
+
+
+def test_a_card_that_re_enters_the_stage_counts_again(tmp_path):
+    """Leaving and coming back is new work: the transition clears its row."""
+    board, service, adapter, _rule = merged_batch_service(tmp_path)
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+    assert len(adapter.prompt_calls) == 1
+
+    enter_merged(board, service, "c5", "c6", "c7", start=5)
+    assert len(adapter.prompt_calls) == 1  # three un-counted cards: below 4
+
+    board.append(card_id="c1", revision=50, from_stage="merged", to_stage="in_review")
+    run(service._process_owner(OWNER))
+    board.append(card_id="c1", revision=51, from_stage="in_review", to_stage="merged",
+                 status="done")
+    run(service._process_owner(OWNER))
+
+    assert len(adapter.prompt_calls) == 2
+    second = adapter.prompt_calls[1]["text"]
+    assert "batch 4:" in second
+    for card_id in ("c1", "c5", "c6", "c7"):
+        assert card_id in second

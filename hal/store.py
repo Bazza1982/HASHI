@@ -835,8 +835,9 @@ class HalStore:
     ) -> list[dict[str, Any]]:
         """Cards already counted into a batch of this rule/workflow (and stage)."""
         query = (
-            "SELECT card_id, revision, stage, batch_id, dispatched_at FROM "
-            "hal_batch_receipts WHERE owner_id=? AND rule_id=? AND workflow_index=?"
+            "SELECT card_id, revision, stage, batch_id, dispatched_at, rule_id, "
+            "workflow_index FROM hal_batch_receipts "
+            "WHERE owner_id=? AND rule_id=? AND workflow_index=?"
         )
         params: list[Any] = [owner_id, rule_id, int(workflow_index)]
         if stage is not None:
@@ -884,6 +885,23 @@ class HalStore:
                 written += 1
             self._conn.commit()
         return written
+
+    def clear_batch_receipts_for_card_stage(
+        self, owner_id: str, card_id: str, stage: str
+    ) -> int:
+        """Forget a card's ledger rows for one stage.
+
+        Called when the board reports the card ENTERING that stage again: a
+        genuine re-entry is new work and must count again, while a plain content
+        edit never produces a transition and therefore never clears the row.
+        """
+        with _LOCK:
+            cursor = self._conn.execute(
+                "DELETE FROM hal_batch_receipts WHERE owner_id=? AND card_id=? AND stage=?",
+                (owner_id, str(card_id), str(stage)),
+            )
+            self._conn.commit()
+            return int(cursor.rowcount or 0)
 
     def add_notice(
         self,
