@@ -230,7 +230,18 @@ class MediaServiceSetup:
             raise VoiceSetupError("setup_key_invalid",400)
         document[key] = api_key.strip()
         try:
-            write_config_json(self.current.path,document)
+            # secrets.json: a Core writer running as SYSTEM must carry the
+            # Remote runtime principal, otherwise Remote loses read access to
+            # the credential store it authenticates with.
+            from orchestrator.workbench_auth import resolve_remote_runtime_sids
+
+            write_config_json(
+                self.current.path,
+                document,
+                private_full_control_sids=resolve_remote_runtime_sids(
+                    Path(self.current.path).expanduser().resolve().parent
+                ),
+            )
         except ConfigConflictError as exc:
             raise VoiceSetupError("setup_configuration_changed",409) from exc
         except ConfigDurabilityError as exc:

@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from orchestrator.agent_config_json import write_agent_config_json
 from orchestrator.config_json import (
     ConfigConflictError,
     read_config_json,
-    write_config_json,
 )
 from remote.internet_address import (
     AddressError,
@@ -253,7 +253,9 @@ def update_exchange_config(
             "configuration changed since it was read; reload before editing"
         )
     document[EXCHANGE_CONFIG_KEY] = parsed.public_dict()
-    return write_config_json(
+    # agents.json: publish through the Agent declaration policy so the Remote
+    # runtime keeps its read-only access to the Agent directory.
+    return write_agent_config_json(
         config_path,
         document,
         expected_revision=expected_revision,

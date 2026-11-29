@@ -32,14 +32,23 @@ def _windows_query_phase(stderr: str | bytes | None) -> tuple[str, int]:
     return phase, elapsed_ms
 
 
-def _windows_remote_runtime_sids(root: Path) -> tuple[str, ...]:
+def _windows_remote_runtime_sids(
+    root: Path, instance_id: str | None = None
+) -> tuple[str, ...]:
     """Resolve the exact registered Remote task without machine-wide enumeration."""
 
     if os.name != "nt":
         return ()
     from remote.supervisor_identity import resolve_supervisor_identity
 
-    task_name = resolve_supervisor_identity(root).windows_task_name
+    # Callers publishing a document that is not on disk yet (first
+    # agents.json) name the instance they are publishing for.
+    identity = (
+        resolve_supervisor_identity(root)
+        if instance_id is None
+        else resolve_supervisor_identity(root, instance_id=instance_id)
+    )
+    task_name = identity.windows_task_name
     powershell = (
         Path(os.environ.get("SystemRoot", r"C:\Windows"))
         / "System32"
@@ -149,11 +158,16 @@ Write-QueryPhase 'sid_resolved'
     return (sid.upper(),)
 
 
-def resolve_remote_runtime_sids(root: Path) -> tuple[str, ...]:
+def resolve_remote_runtime_sids(
+    root: Path, *, instance_id: str | None = None
+) -> tuple[str, ...]:
     """Return the registered Remote consumers for private config publication.
 
     Credential writers must carry these principals onto atomic candidates;
     otherwise a writer running under a different account can strand Remote.
+    ``instance_id`` lets a publisher that is creating the root declaration name
+    the instance whose ``HashiRemote-<slug>`` task to query, instead of relying
+    on an agents.json that does not exist yet.
     Resolution failures deliberately propagate before publication.
     """
     if os.name == "nt":
@@ -164,6 +178,13 @@ def resolve_remote_runtime_sids(root: Path) -> tuple[str, ...]:
 
         if not load_settings(root).enabled:
             return ()
+    if instance_id:
+        # The caller-supplied identity is only the authority while the
+        # declaration is not on disk yet; an existing agents.json wins.
+        from remote.supervisor_identity import resolve_supervisor_identity
+
+        if resolve_supervisor_identity(root).source != "agents_json":
+            return _windows_remote_runtime_sids(root, instance_id)
     return _windows_remote_runtime_sids(root)
 
 

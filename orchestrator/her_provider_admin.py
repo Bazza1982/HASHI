@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
+from orchestrator.agent_config_json import write_agent_config_json
 from orchestrator.config_json import (
     ConfigConflictError,
     ConfigDocument,
@@ -739,7 +740,9 @@ class HerProviderAdminService:
 
     def _publish(self, config: ConfigDocument) -> None:
         try:
-            write_config_json(self.config_path, config)
+            # agents.json: publish through the Agent declaration policy so the
+            # Remote runtime keeps its read-only access to the Agent directory.
+            write_agent_config_json(self.config_path, config)
         except ConfigDurabilityError as exc:
             raise HerProviderError(
                 f"Provider configuration was published but durability is unconfirmed: {exc}",
