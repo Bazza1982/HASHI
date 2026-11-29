@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from hal.runtime import (
     EXEC_ACTIVE,
@@ -326,7 +326,6 @@ class HalStore:
         now = _now()
         for row in rows:
             canvas_id = str(row["canvas_id"] or "").strip()
-            node_id = str(row["node_id"] or "").strip()
             if not canvas_id:
                 match = _CANVAS_MIGRATION_KEY.match(str(row["migration_key"] or "").strip())
                 if match:
@@ -579,19 +578,25 @@ class HalStore:
         rule_id: str,
         enabled: bool,
         expected_revision: int | None = None,
+        canvas_binding: tuple[str, str] | None = None,
     ) -> dict[str, Any] | None:
         with _LOCK:
             row = self._conn.execute(
-                "SELECT revision FROM hal_rules WHERE rule_id=? AND owner_id=?",
+                "SELECT revision, canvas_id, node_id FROM hal_rules WHERE rule_id=? AND owner_id=?",
                 (rule_id, owner_id),
             ).fetchone()
             if row is None:
                 return None
+            if canvas_binding is not None and (row["canvas_id"], row["node_id"]) != canvas_binding:
+                # This node no longer owns the rule. Its removal is a no-op.
+                return None
             if expected_revision is not None and int(row["revision"]) != expected_revision:
                 raise HalStoreError("rule revision conflict; refresh before saving")
             self._conn.execute(
-                "UPDATE hal_rules SET enabled=?, updated_at=? WHERE rule_id=? AND owner_id=?",
-                (1 if enabled else 0, _now(), rule_id, owner_id),
+                "UPDATE hal_rules SET enabled=?, updated_at=?, "
+                "node_verified=CASE WHEN ? THEN 0 ELSE node_verified END "
+                "WHERE rule_id=? AND owner_id=?",
+                (1 if enabled else 0, _now(), canvas_binding is not None, rule_id, owner_id),
             )
             self._conn.commit()
             row = self._conn.execute(
@@ -774,27 +779,15 @@ class HalStore:
         self,
         owner_id: str,
         canvas_id: str,
-        node_ids: Iterable[str] | None = None,
+        node_bindings: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Make one canvas the owner's active, open canvas (others go inactive).
-
-        Activation is explicit: switching the visible Canvas makes that
-        Canvas's rules the only ones eligible for dispatch.
-
-        ``node_ids`` is the Canvas's real node list, reported by the only
-        component that owns the document. When it is given, activation also
-        settles every rule's node binding against it, in the SAME transaction:
-        a rule whose node is still on the Canvas is confirmed (and may run),
-        a rule whose node is gone is stopped and explained. A binding HAL has
-        never confirmed can therefore never dispatch, not even before the
-        Canvas has been opened once after an upgrade.
-        """
+        """Activate the Canvas and settle the reported node-to-rule bindings."""
         now = _now()
         with _LOCK:
             verification = None
-            if node_ids is not None:
+            if node_bindings is not None:
                 verification = self._verify_canvas_nodes(
-                    owner_id, canvas_id, node_ids, now
+                    owner_id, canvas_id, node_bindings, now
                 )
             self._conn.execute(
                 "UPDATE hal_canvases SET active=0 WHERE owner_id=? AND canvas_id<>?",
@@ -817,7 +810,7 @@ class HalStore:
         return canvas
 
     def _verify_canvas_nodes(
-        self, owner_id: str, canvas_id: str, node_ids: Iterable[str], now: str
+        self, owner_id: str, canvas_id: str, node_bindings: Mapping[str, str], now: str
     ) -> dict[str, Any]:
         """Confirm or stop every rule bound to ``canvas_id`` against real nodes.
 
@@ -828,9 +821,6 @@ class HalStore:
 
         Caller must already hold ``_LOCK``.
         """
-        present = {
-            str(node).strip() for node in node_ids if str(node or "").strip()
-        }
         rows = self._conn.execute(
             "SELECT rule_id, name, node_id, enabled, node_verified FROM hal_rules "
             "WHERE owner_id=? AND canvas_id=?",
@@ -841,7 +831,7 @@ class HalStore:
         for row in rows:
             rule_id = str(row["rule_id"])
             node_id = str(row["node_id"] or "").strip()
-            if node_id and node_id in present:
+            if node_id and node_bindings.get(node_id) == rule_id:
                 confirmed.append(rule_id)
                 if not int(row["node_verified"] or 0):
                     self._conn.execute(
@@ -850,8 +840,9 @@ class HalStore:
                         (now, rule_id, owner_id),
                     )
                 continue
-            if int(row["node_verified"] or 0) or int(row["enabled"] or 0):
-                stopped.append({"rule_id": rule_id, "name": str(row["name"])})
+            if not (int(row["node_verified"] or 0) or int(row["enabled"] or 0)):
+                continue
+            stopped.append({"rule_id": rule_id, "name": str(row["name"])})
             self._conn.execute(
                 "UPDATE hal_rules SET node_verified=0, enabled=0, updated_at=? "
                 "WHERE rule_id=? AND owner_id=?",
@@ -860,7 +851,7 @@ class HalStore:
             self._conn.execute(
                 "UPDATE hal_workflow_execs SET state='disabled', detail=?, updated_at=? "
                 "WHERE owner_id=? AND rule_id=? AND state='active'",
-                ("canvas node missing; execution settled", now, owner_id, rule_id),
+                ("canvas node binding missing; execution settled", now, owner_id, rule_id),
             )
             self._conn.execute(
                 "INSERT INTO hal_notices "
@@ -869,14 +860,14 @@ class HalStore:
                 (
                     f"hn{uuid.uuid4().hex}",
                     owner_id,
-                    f"规则 {row['name']}（{rule_id}）绑定的节点已不在该画布上，"
+                    f"规则 {row['name']}（{rule_id}）的节点绑定已移除，"
                     "已停用；请在画布上重新绑定节点后再启用。",
                     now,
                 ),
             )
         return {
             "canvas_id": canvas_id,
-            "node_count": len(present),
+            "node_count": len(node_bindings),
             "confirmed_rule_ids": confirmed,
             "stopped_rules": stopped,
         }

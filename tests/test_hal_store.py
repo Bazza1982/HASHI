@@ -478,7 +478,7 @@ def test_node_verification_migration_distrusts_existing_canvas_bindings(tmp_path
         assert rule["node_id"] == "node-1"
         assert rule["node_verified"] == 0, "an inherited binding must not be trusted"
         # Confirming it is an explicit, separate act.
-        s.activate_canvas("user:7", "canvas-1", node_ids=["node-1"])
+        s.activate_canvas("user:7", "canvas-1", node_bindings={"node-1": rule["rule_id"]})
         assert s.get_rule("user:7", "hlbound")["node_verified"] == 1
     finally:
         s.close()
@@ -536,7 +536,10 @@ def test_a_human_reopen_retires_the_queued_takeover_in_one_step(store):
 
 def test_a_takeover_commits_only_from_its_accepted_dispatch_receipt(store):
     """An attempt cannot reopen the budget before the Run confirms acceptance."""
-    rule, _ = store.upsert_rule(owner_id="user:7", name="n", script=SCRIPT)
+    rule, _ = store.upsert_rule(
+        owner_id="user:7", name="n", script=SCRIPT, canvas_id="rework", node_id="node-1",
+    )
+    store.activate_canvas("user:7", "rework")
     store.set_enabled("user:7", rule["rule_id"], True)
     _new_exec(store, rule)
     store.mark_card_escalation_pending(owner_id="user:7", card_id="card-1", exec_id="hx1")

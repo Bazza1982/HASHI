@@ -338,6 +338,7 @@ class HalService:
         enabled: bool,
         expected_revision: int | None = None,
         wb_baseline: int | None = None,
+        canvas_binding: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """Flip a rule's enabled state in one transaction (no network here).
 
@@ -358,8 +359,11 @@ class HalService:
             raise HalStoreError("rule revision conflict; refresh before saving")
         if not enabled:
             updated = self.store.set_enabled(
-                owner_id, rule_id, enabled, expected_revision=expected_revision
+                owner_id, rule_id, enabled, expected_revision=expected_revision,
+                canvas_binding=canvas_binding,
             )
+            if updated is None:
+                raise HalStoreError("rule binding not found")
             # Explicit, consistent settle for unfinished executions: disabling a
             # rule never leaves its in-flight workflows silently active.
             self.store.mark_rule_execs_disabled(
@@ -519,20 +523,13 @@ class HalService:
         self,
         owner_id: str,
         canvas_id: str,
-        node_ids: list[str] | None = None,
+        node_bindings: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Activate one Canvas, confirming its rules against its real nodes.
-
-        ``node_ids`` is the Canvas document's node list. When supplied, the
-        activation also confirms (or stops) each bound rule in the same
-        transaction, so an unconfirmed legacy binding can never dispatch and a
-        binding whose node is gone stops with an explanation instead of
-        vanishing from the UI's point of view.
-        """
+        """Activate a Canvas and verify exact bindings when provided."""
         canvas_id = _canvas_ref(canvas_id, "canvas_id")
         if not canvas_id:
             raise HalStoreError("canvas_id is required")
-        canvas = self.store.activate_canvas(owner_id, canvas_id, node_ids=node_ids)
+        canvas = self.store.activate_canvas(owner_id, canvas_id, node_bindings=node_bindings)
         self._note_rules_changed()
         return canvas
 
@@ -2993,6 +2990,10 @@ async def _handle_hal_rule_toggle(server, request, enabled: bool):
                 expected_revision=expected_revision,
             )
         else:
+            canvas_id = (request.query.get("canvas_id") or "").strip()
+            node_id = (request.query.get("node_id") or "").strip()
+            if bool(canvas_id) != bool(node_id):
+                return web.json_response({"ok": False, "error_code": "canvas_binding_invalid"}, status=400)
             # Disabling never reads the board: an outage must not pin
             # automation on.
             rule = service.set_enabled(
@@ -3000,6 +3001,7 @@ async def _handle_hal_rule_toggle(server, request, enabled: bool):
                 rule_id=rule_id,
                 enabled=False,
                 expected_revision=expected_revision,
+                canvas_binding=(canvas_id, node_id) if canvas_id else None,
             )
     except HalStoreError as exc:
         status = 404 if "not found" in str(exc) else (409 if "revision" in str(exc) else 409)
@@ -3115,13 +3117,7 @@ async def _handle_hal_canvas_action(server, request, action: str):
 
 
 async def handle_hal_canvas_activate(server, request):
-    """Activate a Canvas, optionally confirming its rules against its nodes.
-
-    ``{"nodes": ["node-a", ...]}`` is the Canvas document's node list. When it
-    is present, HAL settles every rule binding against it in the activation
-    transaction; when it is absent HAL activates without confirming anything,
-    so unconfirmed bindings keep not dispatching.
-    """
+    """Activate a Canvas; a legacy list of node IDs alone proves no binding."""
     owner_id, error = _require_auth(server, request)
     if error is not None:
         return error
@@ -3129,47 +3125,25 @@ async def handle_hal_canvas_activate(server, request):
     if error is not None:
         return error
     canvas_id = request.match_info.get("canvas_id")
-    node_ids: list[str] | None = None
+    node_bindings: dict[str, str] | None = None
     if request.can_read_body:
         try:
             payload = await request.json()
-        except Exception:  # noqa: BLE001 - an empty or non-JSON body is "no nodes"
+        except Exception:  # noqa: BLE001 - an empty activation body is supported
             payload = None
-        if isinstance(payload, dict) and "nodes" in payload:
-            raw_nodes = payload.get("nodes")
-            if not isinstance(raw_nodes, list):
+        if isinstance(payload, dict) and "bindings" in payload:
+            raw = payload["bindings"]
+            if not isinstance(raw, dict) or len(raw) > _MAX_CANVAS_NODES or any(
+                not node_id.strip() or len(node_id) > 160
+                or not isinstance(rule_id, str) or not rule_id.strip() or len(rule_id) > 160
+                for node_id, rule_id in raw.items()
+            ):
                 return web.json_response(
-                    {"ok": False, "error_code": "canvas_nodes_invalid",
-                     "detail": "nodes must be a list of node ids"},
-                    status=400,
+                    {"ok": False, "error_code": "canvas_bindings_invalid"}, status=400,
                 )
-            if len(raw_nodes) > _MAX_CANVAS_NODES:
-                return web.json_response(
-                    {"ok": False, "error_code": "canvas_nodes_invalid",
-                     "detail": "too many canvas nodes"},
-                    status=400,
-                )
-            cleaned: list[str] = []
-            for item in raw_nodes:
-                if not isinstance(item, str):
-                    return web.json_response(
-                        {"ok": False, "error_code": "canvas_nodes_invalid",
-                         "detail": "every node id must be a string"},
-                        status=400,
-                    )
-                value = item.strip()
-                if not value:
-                    continue
-                if len(value) > 160:
-                    return web.json_response(
-                        {"ok": False, "error_code": "canvas_nodes_invalid",
-                         "detail": "node id is too long"},
-                        status=400,
-                    )
-                cleaned.append(value)
-            node_ids = cleaned
+            node_bindings = raw
     try:
-        canvas = service.activate_canvas(owner_id, canvas_id, node_ids=node_ids)
+        canvas = service.activate_canvas(owner_id, canvas_id, node_bindings=node_bindings)
     except HalStoreError as exc:
         return web.json_response(
             {"ok": False, "error_code": "hal_store_error", "detail": str(exc)},

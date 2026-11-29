@@ -2010,8 +2010,8 @@ def test_api_delete_rule_guards_the_canvas(tmp_path):
     asyncio.run(scenario())
 
 
-def test_api_activation_confirms_rules_against_the_reported_nodes(tmp_path):
-    """The activate endpoint carries the Canvas's node list, and nothing else does."""
+def test_api_activation_confirms_exact_saved_rule_bindings(tmp_path):
+    """The activate endpoint requires exact bindings to verify legacy rules."""
     _write_legacy_canvas_store(tmp_path / "hal" / "hal_v1.sqlite")
     feed = FakeSessionStore()
     service, adapter = make_service(tmp_path, feed)
@@ -2020,19 +2020,19 @@ def test_api_activation_confirms_rules_against_the_reported_nodes(tmp_path):
     async def scenario():
         async with api_client(server) as client:
             # A malformed node list is refused instead of being ignored.
-            bad = await client.post("/hal/canvases/canvas-1/activate", json={"nodes": "nope"})
+            bad = await client.post("/hal/canvases/canvas-1/activate", json={"bindings": "nope"})
             assert bad.status == 400
-            assert (await bad.json())["error_code"] == "canvas_nodes_invalid"
+            assert (await bad.json())["error_code"] == "canvas_bindings_invalid"
 
-            # No node list: activation only, the binding stays unconfirmed.
-            bare = await client.post("/hal/canvases/canvas-1/activate", json={})
+            # A legacy caller can activate a Canvas without verifying a rule.
+            bare = await client.post("/hal/canvases/canvas-1/activate", json={"nodes": ["node-1"]})
             assert bare.status == 200
             pending = await client.get("/hal/rules")
             assert (await pending.json())["rules"][0]["node_verified"] is False
 
             # With the real node list the same rule is confirmed.
             ok = await client.post(
-                "/hal/canvases/canvas-1/activate", json={"nodes": ["node-1"]},
+                "/hal/canvases/canvas-1/activate", json={"bindings": {"node-1": "hllegacy"}},
             )
             assert ok.status == 200
             payload = await ok.json()
@@ -2231,7 +2231,7 @@ def test_unconfirmed_legacy_binding_never_dispatches_before_the_canvas_opens(tmp
     # Opening the Canvas with its real nodes confirms the binding; dispatch
     # resumes for the same rule without recreating anything.
     activated = service.activate_canvas(
-        "user:7", "canvas-1", node_ids=["node-0", "node-1"],
+        "user:7", "canvas-1", node_bindings={"node-1": "hllegacy"},
     )
     verification = activated["verification"]
     assert verification["confirmed_rule_ids"] == ["hllegacy"]
@@ -2258,7 +2258,7 @@ def test_activation_stops_a_rule_whose_node_is_gone(tmp_path):
     run(service._process_owner("user:7"))
     assert adapter.prompt_calls == []
 
-    activated = service.activate_canvas("user:7", "canvas-1", node_ids=["node-2"])
+    activated = service.activate_canvas("user:7", "canvas-1", node_bindings={"node-1": "another-rule"})
 
     # The node is gone, so the rule must not run once the Canvas is open either.
     feed.add_event(agent_id="lily")
@@ -2276,7 +2276,7 @@ def test_activation_stops_a_rule_whose_node_is_gone(tmp_path):
     assert any(n["kind"] == "canvas_node_missing" for n in notices)
 
     # The rule is stopped, not deleted: restoring the node re-confirms it.
-    service.activate_canvas("user:7", "canvas-1", node_ids=["node-1"])
+    service.activate_canvas("user:7", "canvas-1", node_bindings={"node-1": "hllegacy"})
     assert service.store.get_rule("user:7", "hllegacy")["node_verified"] == 1
 
 
@@ -2292,6 +2292,38 @@ def test_activation_without_a_node_list_does_not_confirm_anything(tmp_path):
     feed.add_event(agent_id="lily")
     run(service._process_owner("user:7"))
     assert adapter.prompt_calls == []
+
+
+def test_undo_disables_the_exact_binding_and_legacy_activation_cannot_restore_it(tmp_path):
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+    server = FakeServer(service)
+    rule = make_rule(service, "user:7", 'if @agent_any #turn_finish then @alice $prompt "hi".')
+    rule_id = rule["rule_id"]
+    service.set_enabled(owner_id="user:7", rule_id=rule_id, enabled=True)
+    path = f"/hal/rules/{rule_id}/disable?canvas_id={rule['canvas_id']}&node_id="
+
+    async def undo():
+        async with api_client(server) as client:
+            assert (await client.post(path + "other-node")).status == 404
+            assert service.store.get_rule("user:7", rule_id)["enabled"] == 1
+            assert (await client.post(path + rule["node_id"])).status == 200
+            legacy = await client.post(
+                f"/hal/canvases/{rule['canvas_id']}/activate", json={"nodes": [rule["node_id"]]},
+            )
+            assert legacy.status == 200
+
+    run(undo())
+    assert service.store.get_rule("user:7", rule_id)["node_verified"] == 0
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert adapter.prompt_calls == []
+
+    service.activate_canvas("user:7", rule["canvas_id"], node_bindings={rule["node_id"]: rule_id})
+    service.set_enabled(owner_id="user:7", rule_id=rule_id, enabled=True)
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert len(adapter.prompt_calls) == 1
 
 
 # HASHI-Fingerprint: hfp_9717a97af9924e26925d98bfde62bb3d
