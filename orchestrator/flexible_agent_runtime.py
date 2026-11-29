@@ -136,6 +136,7 @@ from orchestrator.runtime_effort_options import (
 from orchestrator.memory_index import MemoryIndex
 from orchestrator.memory_search_mode import apply_memory_injection_preferences
 from orchestrator.handoff_builder import HandoffBuilder
+from orchestrator.her_v2.v3_config import resolve_provider_option
 from orchestrator.media_utils import is_image_file, normalize_image_file
 from orchestrator.parked_topics import ParkedTopicStore
 from orchestrator.pcm import load_pcm_document
@@ -3094,9 +3095,7 @@ class FlexibleAgentRuntime:
             row = dict(configured)
             if canonical_backend_engine(row.get("engine")) == HER_V2_ENGINE:
                 target = self.backend_manager.get_her_v3_target()
-                option = self.backend_manager._her_v3_provider_option_for_target(
-                    target
-                )
+                option = resolve_provider_option(self.backend_manager, target)
                 effort = str(configured.get("effort") or "").casefold() or None
                 if effort in {"none", "zero"}:
                     effort = "off"
@@ -9775,7 +9774,7 @@ class FlexibleAgentRuntime:
     def _get_available_models(self) -> list[str]:
         if self.config.active_backend == HER_V2_ENGINE:
             selected = self.backend_manager.get_her_v3_target()
-            option = self.backend_manager._her_v3_provider_option_for_target(selected)
+            option = resolve_provider_option(self.backend_manager, selected)
             return list(option["models"]) if option and option["available"] else []
         return self._get_available_models_for(self.config.active_backend)
 
@@ -9785,7 +9784,7 @@ class FlexibleAgentRuntime:
     ) -> list[str]:
         if engine == HER_V2_ENGINE:
             selected = self.backend_manager.get_her_v3_target()
-            option = self.backend_manager._her_v3_provider_option_for_target(selected)
+            option = resolve_provider_option(self.backend_manager, selected)
             return list(option["models"]) if option and option["available"] else []
         backend_cfg = self._get_backend_cfg(engine)
         return runtime_available_models(engine, backend=backend_cfg)

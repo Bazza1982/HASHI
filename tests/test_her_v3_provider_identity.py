@@ -7,11 +7,14 @@ differently configured Providers into whichever was configured first.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from adapters import her_v2_provider
 from adapters.her_v2_provider import HashiStageProvider
+from orchestrator import runtime_model_selection
 from orchestrator.config import FlexibleAgentConfig, GlobalConfig
 from orchestrator.flexible_backend_manager import FlexibleBackendManager
 from orchestrator.her_v2.config import HERv2Config, ProviderProfile
@@ -26,7 +29,14 @@ MODEL = "qwen3-32b"
 
 
 def _manager(
-    tmp_path, *, allowlist=None, main_provider_id=None, secrets=None
+    tmp_path,
+    *,
+    allowlist=None,
+    main_provider_id=None,
+    secrets=None,
+    providers=None,
+    auxiliary_provider_id=None,
+    agent_level_engine_row=False,
 ) -> FlexibleBackendManager:
     workspace = tmp_path / "agent"
     workspace.mkdir()
@@ -34,47 +44,60 @@ def _manager(
     if main_provider_id:
         main["provider_id"] = main_provider_id
     her_v2: dict = {"main": dict(main)}
+    if auxiliary_provider_id:
+        her_v2["auxiliary"] = {
+            "engine": ENGINE,
+            "model": MODEL,
+            "provider_id": auxiliary_provider_id,
+        }
     if allowlist is not None:
         her_v2["v3_provider_allowlist"] = list(allowlist)
+    allowed_backends: list[dict] = [
+        {
+            "engine": "her-v2",
+            "model": "role-configured",
+            "effort": "high",
+            "her_v2": her_v2,
+        }
+    ]
+    if agent_level_engine_row:
+        # Records the legacy layout the reviewer reproduced: the adapter is
+        # configured only on the Agent, and no instance Provider exists.
+        allowed_backends.append(
+            {"engine": ENGINE, "model": MODEL, "models": [MODEL]}
+        )
     config = FlexibleAgentConfig(
         name="dual-provider-agent",
         workspace_dir=workspace,
         system_md=workspace / "agent.md",
         telegram_token_key="dual-provider-agent",
         active_backend="her-v2",
-        allowed_backends=[
-            {
-                "engine": "her-v2",
-                "model": "role-configured",
-                "effort": "high",
-                "her_v2": her_v2,
-            }
-        ],
+        allowed_backends=allowed_backends,
         project_root=workspace,
     )
+    if providers is None:
+        providers = {
+            "vllm_lan": {
+                "engine": ENGINE,
+                "status": "stable",
+                "models": [MODEL],
+                "base_url": "http://10.0.0.9:8000/v1",
+                "api_key_secret": "her-provider-vllm-lan-key",
+            },
+            "relay_cloud": {
+                "engine": ENGINE,
+                "status": "stable",
+                "models": [MODEL],
+                "base_url": "https://relay.example.net/v1",
+                "api_key_secret": "her-provider-relay-cloud-key",
+            },
+        }
     global_config = GlobalConfig(
         authorized_id=1,
         base_logs_dir=workspace / "logs",
         base_media_dir=workspace / "media",
         project_root=workspace,
-        her_providers={
-            "providers": {
-                "vllm_lan": {
-                    "engine": ENGINE,
-                    "status": "stable",
-                    "models": [MODEL],
-                    "base_url": "http://10.0.0.9:8000/v1",
-                    "api_key_secret": "her-provider-vllm-lan-key",
-                },
-                "relay_cloud": {
-                    "engine": ENGINE,
-                    "status": "stable",
-                    "models": [MODEL],
-                    "base_url": "https://relay.example.net/v1",
-                    "api_key_secret": "her-provider-relay-cloud-key",
-                },
-            }
-        },
+        her_providers={"providers": dict(providers)},
     )
     return FlexibleBackendManager(config, global_config, secrets=dict(secrets or {}))
 
@@ -209,4 +232,179 @@ def test_stage_provider_threads_provider_id_into_backend_creation():
 def test_target_rejects_silent_engine_mismatch():
     with pytest.raises(ValueError):
         HERv3ModelTarget("her-v2", MODEL, provider_id="relay_cloud")
+
+
+def test_legacy_engine_option_is_not_persisted_as_a_provider_id(tmp_path):
+    """A legacy engine-only option must not be saved as a Provider identity.
+
+    Nothing is configured at the instance level, so the only choice is the
+    Agent's own adapter.  Saving that choice must keep working, instead of
+    persisting a synthetic name that later reports "Provider no longer
+    configured".
+    """
+
+    manager = _manager(tmp_path, providers={}, agent_level_engine_row=True)
+
+    options = manager.get_her_v3_provider_options()
+    assert len(options) == 1
+    identity = options[0]["provider_id"] or options[0]["engine"]
+
+    target = manager.prepare_her_v3_provider(identity)
+    assert getattr(target, "provider_id", None) is None
+
+    manager.apply_her_v3_target(target)
+    saved = manager.get_her_v3_target()
+    assert getattr(saved, "provider_id", None) is None
+    assert "provider_id" not in saved.to_dict()
+
+    reselected = manager.prepare_her_v3_provider(identity)
+    assert getattr(reselected, "provider_id", None) is None
+    cfg = manager._instance_provider_backend_cfg(
+        ENGINE, target_model=MODEL, provider_id=reselected.provider_id
+    )
+    assert cfg
+
+
+def test_deleted_provider_is_not_replaced_by_a_same_engine_provider(tmp_path):
+    """A stale Provider id must not fall back to another Provider's option."""
+
+    manager = _manager(
+        tmp_path,
+        main_provider_id="relay_cloud",
+        providers={
+            "vllm_lan": {
+                "engine": ENGINE,
+                "status": "stable",
+                "models": [MODEL],
+                "base_url": "http://10.0.0.9:8000/v1",
+                "api_key_secret": "her-provider-vllm-lan-key",
+            }
+        },
+    )
+    target = manager.get_her_v3_target()
+
+    assert manager._her_v3_provider_option_for_target(target) is None
+    assert runtime_model_selection._her_v3_option_for_target(manager, target) is None
+    with pytest.raises(ValueError):
+        manager._validate_her_v3_target(target)
+    with pytest.raises(ValueError):
+        manager.prepare_her_v3_model(MODEL)
+    # Read paths keep rendering so the user can see the stale choice and
+    # re-select; only selection and execution refuse to proceed.
+    runtime = SimpleNamespace(backend_manager=manager)
+    assert "relay_cloud" in runtime_model_selection.her_v3_provider_menu_text(runtime)
+
+
+def test_temporary_cross_engine_switch_clears_auxiliary_provider_id(tmp_path):
+    """A temporary engine switch overwrites both lanes with the same target."""
+
+    manager = _manager(
+        tmp_path,
+        main_provider_id="relay_cloud",
+        auxiliary_provider_id="relay_cloud",
+        providers={
+            "vllm_lan": {
+                "engine": ENGINE,
+                "status": "stable",
+                "models": [MODEL],
+                "base_url": "http://10.0.0.9:8000/v1",
+                "api_key_secret": "her-provider-vllm-lan-key",
+            },
+            "relay_cloud": {
+                "engine": ENGINE,
+                "status": "stable",
+                "models": [MODEL],
+                "base_url": "https://relay.example.net/v1",
+                "api_key_secret": "her-provider-relay-cloud-key",
+            },
+            "deepseek_cloud": {
+                "engine": "deepseek-api",
+                "status": "stable",
+                "models": ["deepseek-chat"],
+                "base_url": "https://api.deepseek.com",
+                "api_key_secret": "her-provider-deepseek-cloud-key",
+            },
+        },
+    )
+
+    adapter_cfg = manager._build_adapter_config(
+        "her-v2",
+        manager.config.allowed_backends[0],
+        target_provider="deepseek-api",
+        target_model="deepseek-chat",
+    )
+
+    parsed = HERv2Config.from_mapping(adapter_cfg.extra["her_v2"])
+    for lane in ("main", "auxiliary"):
+        assert parsed.profiles[lane].engine == "deepseek-api"
+        assert parsed.profiles[lane].provider_id is None
+
+
+def test_stage_profile_authorisation_is_exact_for_a_named_provider(tmp_path):
+    """A deleted Provider must not authorise a stage on a same-engine peer."""
+
+    manager = _manager(
+        tmp_path,
+        providers={
+            "vllm_lan": {
+                "engine": ENGINE,
+                "status": "stable",
+                "models": [MODEL],
+                "base_url": "http://10.0.0.9:8000/v1",
+                "api_key_secret": "her-provider-vllm-lan-key",
+            }
+        },
+    )
+    stale = ProviderProfile(
+        name="main",
+        engine=ENGINE,
+        model=MODEL,
+        options={"provider_id": "relay_cloud"},
+    )
+    live = ProviderProfile(
+        name="main",
+        engine=ENGINE,
+        model=MODEL,
+        options={"provider_id": "vllm_lan"},
+    )
+
+    assert her_v2_provider._manager_authorises_profile(manager, stale) is False
+    assert her_v2_provider._manager_authorises_profile(manager, live) is True
+
+
+def test_named_provider_never_borrows_the_adapter_credential(tmp_path):
+    """A named Provider resolves only its own credential slot."""
+
+    manager = _manager(
+        tmp_path,
+        secrets={"openai-compatible-api_key": "generic-key"},
+    )
+    cfg = manager._instance_provider_backend_cfg(
+        ENGINE, target_model=MODEL, provider_id="relay_cloud"
+    )
+
+    with pytest.raises(ValueError):
+        manager._resolve_api_key(ENGINE, cfg)
+
+
+def test_named_provider_without_a_credential_stays_keyless(tmp_path):
+    """No configured credential means no credential, not the adapter's key."""
+
+    manager = _manager(
+        tmp_path,
+        secrets={"openai-compatible-api_key": "generic-key"},
+        providers={
+            "vllm_lan": {
+                "engine": ENGINE,
+                "status": "stable",
+                "models": [MODEL],
+                "base_url": "http://10.0.0.9:8000/v1",
+            }
+        },
+    )
+    cfg = manager._instance_provider_backend_cfg(
+        ENGINE, target_model=MODEL, provider_id="vllm_lan"
+    )
+
+    assert manager._resolve_api_key(ENGINE, cfg) is None
 # HASHI-Fingerprint: hfp_29847c8e7e4e4c1f900c43deb80b46a4

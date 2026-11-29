@@ -32,6 +32,7 @@ from orchestrator.command_ui import card_title
 from orchestrator.canonical_audit import CanonicalAuditConfigurationError
 from orchestrator.flexible_backend_registry import canonical_backend_engine
 from orchestrator.frontend_delivery import telegram_mirror_allowed_for_run
+from orchestrator.her_v2.v3_config import resolve_provider_option
 from orchestrator.memory_plus_mode import (
     extract_memory_plus_update_details,
     is_memory_plus_enabled,
@@ -1309,8 +1310,9 @@ async def build_turn_prompt(runtime, item, *, is_bridge_request: bool) -> TurnPr
             target = runtime.backend_manager.get_her_v3_target()
             her_v3_target_engine = str(getattr(target, "provider", None) or "")
             her_v3_target_model = str(getattr(target, "model", None) or "")
-            option = runtime.backend_manager._her_v3_provider_option_for_target(
-                target
+            option = resolve_provider_option(
+                runtime.backend_manager,
+                target,
             )
             if isinstance(option, Mapping) and option.get("pcm_profile") not in (
                 None,

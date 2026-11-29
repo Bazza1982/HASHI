@@ -706,9 +706,14 @@ def _manager_authorises_profile(manager: Any, profile: ProviderProfile) -> bool:
     if not callable(option_getter):
         option_getter = getattr(manager, "_her_v2_provider_option", None)
     if callable(option_getter):
-        # Prefer the exact Provider so an authorisation check cannot pass on a
-        # different Provider that happens to share the same adapter engine.
-        option = option_getter(_profile_provider_id(profile) or profile.engine)
+        # An identified profile is authorised only by its exact Provider, so a
+        # check cannot pass on a different Provider that shares the adapter.
+        provider_id = _profile_provider_id(profile)
+        exact_getter = getattr(manager, "_her_v3_provider_option_by_id", None)
+        if provider_id and callable(exact_getter):
+            option = exact_getter(provider_id)
+        else:
+            option = option_getter(provider_id or profile.engine)
         return bool(
             option
             and option.get("available")

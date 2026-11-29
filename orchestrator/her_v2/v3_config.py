@@ -326,6 +326,44 @@ def resolve_v3_target(
     return HERv3ModelTarget.from_mapping(main)
 
 
+def resolve_provider_option(
+    manager: Any,
+    target: HERv3ModelTarget,
+) -> Mapping[str, Any] | None:
+    """Resolve the Provider option a target selects, for every entry point.
+
+    One shared resolver keeps identity handling in a single place: a manager
+    that understands Provider ids answers exactly, and a host or test double
+    that only knows adapters still resolves by adapter instead of failing.
+    """
+
+    precise = getattr(manager, "_her_v3_provider_option_for_target", None)
+    if callable(precise):
+        return precise(target)
+    legacy = getattr(manager, "_her_v3_provider_option", None)
+    if not callable(legacy):
+        return None
+    return legacy(str(getattr(target, "provider", "") or ""))
+
+
+def apply_target_to_profile(
+    profile: Mapping[str, Any] | None,
+    target: HERv3ModelTarget,
+) -> dict[str, Any]:
+    """Write one complete target into a profile, clearing a stale Provider id.
+
+    Used for the main lane and for the auxiliary lane of a temporary target, so
+    both always describe the same Provider selection.
+    """
+
+    updated = dict(profile or {})
+    updated.update(target.to_dict())
+    if not getattr(target, "provider_id", None):
+        # An engine-only target must not inherit a stale Provider id.
+        updated.pop("provider_id", None)
+    return updated
+
+
 def apply_v3_target(
     raw: Mapping[str, Any],
     target: HERv3ModelTarget,
@@ -344,12 +382,7 @@ def apply_v3_target(
         previous = dict(updated)
         previous.pop("v3_provider_allowlist", None)
         current_main = normalise_v3_config(previous)["profiles"]["main"]
-    current_main = dict(current_main)
-    current_main.update(target.to_dict())
-    if not getattr(target, "provider_id", None):
-        # An engine-only target must not inherit a stale Provider id.
-        current_main.pop("provider_id", None)
-    updated["main"] = current_main
+    updated["main"] = apply_target_to_profile(current_main, target)
     # Normalization preserves a configured auxiliary, or derives it from the
     # new main target when it previously followed main.
     return normalise_v3_config(updated)
@@ -381,7 +414,12 @@ def build_v3_provider_options(
     # Identity is the Provider id (the configuration key); ``engine`` only names
     # the inference adapter.  Keying by engine silently dropped every additional
     # custom Provider that shared ``openai-compatible-api``.
-    entries: list[tuple[str, str, Mapping[str, Any]]] = []
+    # ``configured`` distinguishes a real instance Provider — whose
+    # configuration key is the identity that may be persisted — from an
+    # adapter-only entry synthesised for a legacy engine selection.  A
+    # synthesised name must never be saved as a Provider id: nothing would
+    # resolve it later.
+    entries: list[tuple[str, str, Mapping[str, Any], bool]] = []
     configured_ids: list[str] = []
     configured_engines: list[str] = []
     for raw_name, raw_profile in provider_profiles.items():
@@ -396,7 +434,7 @@ def build_v3_provider_options(
         )
         if not engine or engine == HER_V2_ENGINE:
             continue
-        entries.append((name, engine, raw_profile))
+        entries.append((name, engine, raw_profile, True))
         if name not in configured_ids:
             configured_ids.append(name)
         if engine not in configured_engines:
@@ -409,18 +447,20 @@ def build_v3_provider_options(
         and target_provider not in configured_engines
     ):
         target_engine = canonical_model_provider(target_provider)
-        entries.append((target_provider, target_engine, {}))
+        entries.append((target_provider, target_engine, {}, False))
         if target_engine not in configured_engines:
             configured_engines.append(target_engine)
     for engine in rows_by_engine:
         if engine not in configured_engines:
-            entries.append((engine.removesuffix("-api"), engine, {}))
+            # Adapter-only entry: the Agent configured this adapter itself and
+            # there is no instance Provider behind it.
+            entries.append((engine.removesuffix("-api"), engine, {}, False))
             configured_engines.append(engine)
 
     options: list[dict[str, Any]] = []
     allowed = {canonical_model_provider(value) for value in allowed_providers} if allowed_providers is not None else None
     rendered: set[str] = set()
-    for provider_id, engine, profile in entries:
+    for provider_id, engine, profile, configured in entries:
         if allowed is not None and engine not in allowed and provider_id not in allowed:
             continue
         if provider_id in rendered:
@@ -484,7 +524,11 @@ def build_v3_provider_options(
         options.append(
             {
                 "name": name,
-                "provider_id": name,
+                # Only a configured Provider has a persistable identity; the
+                # adapter-only entries stay engine-named so a legacy selection
+                # keeps resolving through the original entry.
+                "provider_id": name if configured else None,
+                "configured": configured,
                 "engine": engine,
                 "label": get_backend_label(engine),
                 "status": status,

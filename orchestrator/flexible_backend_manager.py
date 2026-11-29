@@ -55,6 +55,7 @@ from orchestrator.her_v2.config import HERv2Config
 from orchestrator.her_v2.v3_config import (
     HER_V3_CONFIGURATION_STATE_KEY,
     HERv3ModelTarget,
+    apply_target_to_profile,
     apply_v3_target,
     build_v3_provider_options,
     resolve_v3_target,
@@ -688,16 +689,30 @@ class FlexibleBackendManager:
             None,
         )
 
+    def _her_v3_provider_option_by_id(self, provider_id: str) -> dict[str, Any] | None:
+        """Resolve one configured Provider by its exact id, never by adapter."""
+
+        value = str(provider_id or "").strip().casefold()
+        if not value:
+            return None
+        for option in self.get_her_v3_provider_options():
+            if value == str(option.get("provider_id") or "").strip().casefold():
+                return option
+        return None
+
     def _her_v3_provider_option_for_target(
         self, target: Any
     ) -> dict[str, Any] | None:
-        """Resolve the option a target selects, preferring its Provider id."""
+        """Resolve the option a target selects.
+
+        An identified target is exact: a Provider that merely shares the same
+        adapter engine is a different Provider, not a substitute.  Only a
+        legacy engine-only target keeps the adapter-level lookup.
+        """
 
         provider_id = str(getattr(target, "provider_id", "") or "").strip()
         if provider_id:
-            option = self._her_v3_provider_option(provider_id)
-            if option is not None:
-                return option
+            return self._her_v3_provider_option_by_id(provider_id)
         return self._her_v3_provider_option(str(getattr(target, "provider", "") or ""))
 
     def _validate_her_v3_target(self, target: HERv3ModelTarget) -> None:
@@ -705,6 +720,12 @@ class FlexibleBackendManager:
         require_herv3_provider_compatibility(target.provider, self.privacy_level)
         option = self._her_v3_provider_option_for_target(target)
         if option is None or not option.get("available"):
+            provider_id = str(getattr(target, "provider_id", "") or "").strip()
+            if provider_id and option is None:
+                raise ValueError(
+                    f"HERV3 Provider {provider_id!r} is no longer configured; "
+                    "select a Provider again"
+                )
             raise ValueError(
                 f"HERV3 Provider {target.provider!r} is unavailable on this instance"
             )
@@ -722,24 +743,47 @@ class FlexibleBackendManager:
             )
 
     def get_her_v3_target(self) -> HERv3ModelTarget:
+        override = self._her_v3_configuration_override
         try:
-            target = resolve_v3_target(
-                self._her_v3_base_config(),
-                self._her_v3_configuration_override,
-            )
+            target = resolve_v3_target(self._her_v3_base_config(), override)
             self._validate_her_v3_target(target)
             return target
         except (TypeError, ValueError) as exc:
-            if self._her_v3_configuration_override is None:
-                raise
-            self.logger.warning(
-                "Ignoring invalid persisted HERV3 model target: %s",
-                exc,
-            )
-            self._her_v3_configuration_override = None
-            target = resolve_v3_target(self._her_v3_base_config())
-            self._validate_her_v3_target(target)
-            return target
+            if override is not None:
+                self.logger.warning(
+                    "Ignoring invalid persisted HERV3 model target: %s",
+                    exc,
+                )
+                self._her_v3_configuration_override = None
+                target = resolve_v3_target(self._her_v3_base_config())
+                self._validate_her_v3_target(target)
+                return target
+            expired_id = self._her_v3_expired_provider_id()
+            if expired_id:
+                # The saved selection survives for reading so the menus can
+                # show what is selected and ask for a new choice; every write
+                # or execution path validates strictly and refuses.
+                self.logger.warning(
+                    "HERV3 saved Provider %r is no longer configured; "
+                    "select a Provider again",
+                    expired_id,
+                )
+                return resolve_v3_target(self._her_v3_base_config())
+            raise
+
+    def _her_v3_expired_provider_id(self) -> str:
+        """Return the saved Provider id when it no longer resolves, else ''."""
+
+        try:
+            saved = resolve_v3_target(self._her_v3_base_config())
+        except (TypeError, ValueError):
+            return ""
+        provider_id = str(getattr(saved, "provider_id", "") or "").strip()
+        if not provider_id:
+            return ""
+        if self._her_v3_provider_option_by_id(provider_id) is not None:
+            return ""
+        return provider_id
 
     def prepare_her_v3_provider(self, provider: str) -> HERv3ModelTarget:
         option = self._her_v3_provider_option(provider)
@@ -1457,6 +1501,9 @@ class FlexibleBackendManager:
         backend_extra.pop("models", None)
         backend_extra.pop("default_model", None)
         backend_extra.pop("available_models", None)
+        # Provider identity selects the endpoint and credential here; it is not
+        # an adapter option and must not leak into the adapter's extras.
+        backend_extra.pop("provider_id", None)
         backend_scope = backend_cfg_raw.get("access_scope", self.config.access_scope)
         backend_extra.pop("access_scope", None)
         extra = {**agent_extra, **backend_extra}
@@ -1498,14 +1545,13 @@ class FlexibleBackendManager:
                         # auxiliary profile that could execute a different
                         # Provider/model during the temporary HERV3 Turn.
                         raw_her_v2 = deepcopy(raw_her_v2)
-                        auxiliary = raw_her_v2.get("auxiliary")
-                        auxiliary = (
-                            dict(auxiliary)
-                            if isinstance(auxiliary, dict)
-                            else {}
+                        # Both lanes describe the same temporary target, so the
+                        # auxiliary lane cannot keep an id that no longer
+                        # applies to the Provider being called.
+                        raw_her_v2["auxiliary"] = apply_target_to_profile(
+                            raw_her_v2.get("auxiliary"),
+                            selected_target,
                         )
-                        auxiliary.update(selected_target.to_dict())
-                        raw_her_v2["auxiliary"] = auxiliary
                     else:
                         selected_target = self.get_her_v3_target()
                     extra["her_v2"] = apply_v3_target(
@@ -1885,11 +1931,29 @@ class FlexibleBackendManager:
         engine: str,
         backend_cfg_raw: dict[str, Any] | None = None,
     ) -> Optional[Any]:
+        cfg = backend_cfg_raw or {}
         explicit_secret = str(
-            (backend_cfg_raw or {}).get("api_key_secret")
-            or (backend_cfg_raw or {}).get("secret")
-            or ""
+            cfg.get("api_key_secret") or cfg.get("secret") or ""
         ).strip()
+        provider_id = str(cfg.get("provider_id") or "").strip()
+        if provider_id:
+            # A configured Provider owns its credential slot. Borrowing the
+            # adapter's generic key would silently authenticate the selected
+            # address with another Provider's credential.
+            if not explicit_secret:
+                return None
+            api_key = self.secrets.get(explicit_secret)
+            if not api_key:
+                raise ValueError(
+                    f"HERV3 Provider {provider_id!r} references secret "
+                    f"{explicit_secret!r}, which is not configured"
+                )
+            self.logger.info(
+                "Resolved API key for %s via configured secret '%s'",
+                provider_id,
+                explicit_secret,
+            )
+            return api_key
         if explicit_secret:
             api_key = self.secrets.get(explicit_secret)
             if api_key:

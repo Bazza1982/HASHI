@@ -27,6 +27,7 @@ from orchestrator.runtime_effort_options import (
     get_available_efforts, model_is_allowed, normalize_effort,
 )
 from orchestrator.her_v2.models import Route, effort_display_label
+from orchestrator.her_v2.v3_config import resolve_provider_option
 
 HER_V2_STAGE_ROUTE_ORDER = (
     Route.DIRECT,
@@ -261,13 +262,7 @@ def _her_v3_option_identity(option) -> str:
 def _her_v3_option_for_target(manager, target):
     """Resolve a target's Provider option, tolerating injected managers."""
 
-    getter = getattr(manager, "_her_v3_provider_option_for_target", None)
-    if callable(getter):
-        return getter(target)
-    fallback = getattr(manager, "_her_v3_provider_option", None)
-    if not callable(fallback):
-        return None
-    return fallback(str(getattr(target, "provider", "") or ""))
+    return resolve_provider_option(manager, target)
 
 
 def _her_v3_target_identity(target) -> str:
