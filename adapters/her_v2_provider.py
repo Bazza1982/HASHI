@@ -685,6 +685,54 @@ def _registry_is_read_only(registry: Any, tool_name: str) -> bool:
     return bool(callable(probe) and probe(tool_name) is True)
 
 
+def _profile_provider_id(profile: Any) -> str | None:
+    """Return the configured Provider id a stage profile selects, if any."""
+
+    value = getattr(profile, "provider_id", None)
+    if value is None:
+        options = getattr(profile, "options", None) or {}
+        try:
+            value = options.get("provider_id")
+        except AttributeError:
+            value = None
+    text = str(value or "").strip()
+    return text or None
+
+
+def _provider_authorisation_error(manager: Any, profile: ProviderProfile) -> str:
+    """Explain why a stage profile is not authorised, naming its Provider.
+
+    A saved selection keeps its identity after its Provider is deleted or
+    stops serving the saved model, so the reason has to say which Provider
+    went away and that a new one must be chosen.  The previous generic
+    "not configured" text left an ordinary request with no recoverable
+    instruction.  This reuses exactly the lookup that authorises a profile.
+    """
+
+    provider_id = _profile_provider_id(profile)
+    if not provider_id:
+        return (
+            f"profile {profile.name!r} provider/model is not configured on this "
+            "HASHI instance"
+        )
+    exact_getter = getattr(manager, "_her_v3_provider_option_by_id", None)
+    option = exact_getter(provider_id) if callable(exact_getter) else None
+    if option is None:
+        return (
+            f"saved HERV3 Provider {provider_id!r} is no longer configured; "
+            "select a Provider again"
+        )
+    if not option.get("available"):
+        return (
+            f"saved HERV3 Provider {provider_id!r} is unavailable on this "
+            "instance; select a Provider again"
+        )
+    return (
+        f"saved HERV3 Provider {provider_id!r} no longer serves model "
+        f"{profile.model!r}; select a Provider again"
+    )
+
+
 def _manager_authorises_profile(manager: Any, profile: ProviderProfile) -> bool:
     """Accept provider/model targets configured at the HASHI instance level."""
 
@@ -692,7 +740,14 @@ def _manager_authorises_profile(manager: Any, profile: ProviderProfile) -> bool:
     if not callable(option_getter):
         option_getter = getattr(manager, "_her_v2_provider_option", None)
     if callable(option_getter):
-        option = option_getter(profile.engine)
+        # An identified profile is authorised only by its exact Provider, so a
+        # check cannot pass on a different Provider that shares the adapter.
+        provider_id = _profile_provider_id(profile)
+        exact_getter = getattr(manager, "_her_v3_provider_option_by_id", None)
+        if provider_id and callable(exact_getter):
+            option = exact_getter(provider_id)
+        else:
+            option = option_getter(provider_id or profile.engine)
         return bool(
             option
             and option.get("available")
@@ -3125,7 +3180,14 @@ class HashiStageProvider(StageProvider):
         self._provider_fallback_routes: dict[str, set[str]] = {}
         self._provider_fallback_costs: dict[str, float | None] = {}
 
-    def _create_provider_backend(self, engine: str, *, target_model: str):
+    def _create_provider_backend(
+        self,
+        engine: str,
+        *,
+        target_model: str,
+        provider_id: str | None = None,
+    ):
+        provider_id = str(provider_id or "").strip() or None
         if int(getattr(self.backend_manager, "privacy_level", 1)) == 2:
             create_qualified = getattr(
                 self.backend_manager, "create_herv3_provider_backend", None
@@ -3136,10 +3198,43 @@ class HashiStageProvider(StageProvider):
                     retryable=False,
                     code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR,
                 )
-            return create_qualified(engine, target_model=target_model)
-        return self.backend_manager.create_ephemeral_backend(
-            engine, target_model=target_model
-        )
+            if provider_id is None:
+                return create_qualified(engine, target_model=target_model)
+            try:
+                return create_qualified(
+                    engine, target_model=target_model, provider_id=provider_id
+                )
+            except TypeError:
+                if provider_id is None:
+                    raise
+                # A host/injected manager that predates Provider identity can
+                # only be addressed by adapter; say so instead of pretending
+                # the exact Provider was honoured.
+                self.logger.warning(
+                    "Provider identity %r could not be passed to the qualified "
+                    "Provider gate; falling back to adapter %r",
+                    provider_id,
+                    engine,
+                )
+                return create_qualified(engine, target_model=target_model)
+        if provider_id is None:
+            return self.backend_manager.create_ephemeral_backend(
+                engine, target_model=target_model
+            )
+        try:
+            return self.backend_manager.create_ephemeral_backend(
+                engine, target_model=target_model, provider_id=provider_id
+            )
+        except TypeError:
+            self.logger.warning(
+                "Provider identity %r could not be passed to the backend manager; "
+                "falling back to adapter %r",
+                provider_id,
+                engine,
+            )
+            return self.backend_manager.create_ephemeral_backend(
+                engine, target_model=target_model
+            )
 
     def bind_commentary_port(self, commentary: CommentaryPort | None) -> None:
         """Bind the typed Persona lane for provider-authored commentary."""
@@ -4236,7 +4331,9 @@ class HashiStageProvider(StageProvider):
 
         try:
             backend = self._create_provider_backend(
-                profile.engine, target_model=profile.model
+                profile.engine,
+                target_model=profile.model,
+                provider_id=_profile_provider_id(profile),
             )
         except Exception as exc:
             raise StageInvocationError(
@@ -5321,7 +5418,9 @@ class HashiStageProvider(StageProvider):
         visual_fallback_error = ""
         try:
             backend = self._create_provider_backend(
-                profile.engine, target_model=profile.model
+                profile.engine,
+                target_model=profile.model,
+                provider_id=_profile_provider_id(profile),
             )
         except Exception as exc:
             raise StageInvocationError(
@@ -7322,7 +7421,9 @@ class HashiStageProvider(StageProvider):
         backend = None
         try:
             backend = self._create_provider_backend(
-                profile.engine, target_model=profile.model
+                profile.engine,
+                target_model=profile.model,
+                provider_id=_profile_provider_id(profile),
             )
             self._track_active_backend(backend)
             backend_extra = dict(getattr(backend.config, "extra", None) or {})

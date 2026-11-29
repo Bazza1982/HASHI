@@ -522,6 +522,7 @@
     "menu.provider.effect": "After a provider is chosen, requests go through it; use /model to change the model and /effort for the reasoning level.",
     "menu.provider.choose": "Choose a model provider below.",
     "menu.provider.none": "No usable model provider is configured on this instance.",
+    "menu.provider.selection_expired": "The saved provider {provider} no longer exists — choose a provider again.",
     "menu.provider.her_only": "<code>/provider</code> is available only for <code>her-v3</code>",
     "menu.provider.unchanged": "No backend, provider, model slot, or reasoning setting was changed.",
     "menu.provider.use_her": "Use <code>/backend her-v3</code> first.",

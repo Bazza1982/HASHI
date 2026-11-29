@@ -27,6 +27,7 @@ from orchestrator.runtime_effort_options import (
     get_available_efforts, model_is_allowed, normalize_effort,
 )
 from orchestrator.her_v2.models import Route, effort_display_label
+from orchestrator.her_v2.v3_config import resolve_provider_option
 
 HER_V2_STAGE_ROUTE_ORDER = (
     Route.DIRECT,
@@ -252,39 +253,83 @@ def her_v3_model_menu_text(runtime) -> str:
     )
 
 
+def _her_v3_option_identity(option) -> str:
+    """The value that names this choice: the Provider id, else the engine."""
+
+    return str(option.get("provider_id") or option.get("engine") or "").strip()
+
+
+def _her_v3_option_for_target(manager, target):
+    """Resolve a target's Provider option, tolerating injected managers."""
+
+    return resolve_provider_option(manager, target)
+
+
+def _her_v3_target_identity(target) -> str:
+    return str(
+        getattr(target, "provider_id", "") or getattr(target, "provider", "") or ""
+    ).strip()
+
+
+def _her_v3_provider_labels(options) -> list[str]:
+    """Label options, disambiguating the ones that share an adapter engine."""
+
+    engines = [
+        str(option.get("engine") or "").strip().casefold() for option in options
+    ]
+    labels: list[str] = []
+    for option, engine in zip(options, engines):
+        base = str(option.get("label") or option.get("engine") or "unknown")
+        identity = _her_v3_option_identity(option)
+        if engines.count(engine) > 1 and identity:
+            labels.append(f"{base} · {identity}")
+        else:
+            labels.append(base)
+    return labels
+
+
 def her_v3_provider_menu_text(runtime) -> str:
     target = runtime.backend_manager.get_her_v3_target()
+    options = runtime.backend_manager.get_her_v3_provider_options()
+    labels = _her_v3_provider_labels(options)
     available: list[str] = []
     unavailable: list[tuple[str, str]] = []
-    for option in runtime.backend_manager.get_her_v3_provider_options():
-        label = str(option.get("label") or option.get("engine") or "unknown")
+    for option, label in zip(options, labels):
         if option.get("available"):
             available.append(label)
         else:
             unavailable.append((label, str(option.get("reason") or "unavailable")))
+    # A saved selection keeps its Provider id after that Provider is removed,
+    # so name it as unusable instead of showing it like a working choice.
+    expired_provider = ""
+    current_identity = _her_v3_target_identity(target)
+    if str(getattr(target, "provider_id", "") or "").strip():
+        if _her_v3_option_for_target(runtime.backend_manager, target) is None:
+            expired_provider = current_identity
     return runtime_menu_views.her_v3_provider_menu_text(
-        current_provider=target.provider,
+        current_provider=current_identity,
         available=available,
         unavailable=unavailable,
+        selection_expired=expired_provider,
     )
 
 
 def her_v3_provider_keyboard(runtime) -> InlineKeyboardMarkup:
     target = runtime.backend_manager.get_her_v3_target()
+    options = runtime.backend_manager.get_her_v3_provider_options()
+    labels = _her_v3_provider_labels(options)
+    current_identity = _her_v3_target_identity(target).casefold()
     buttons: list[list[InlineKeyboardButton]] = []
-    for index, option in enumerate(
-        runtime.backend_manager.get_her_v3_provider_options()
-    ):
-        engine = str(option.get("engine") or "")
-        label = str(option.get("label") or engine)
-        token = _her_v2_callback_token(engine)
+    for index, (option, label) in enumerate(zip(options, labels)):
+        identity = _her_v3_option_identity(option)
+        token = _her_v2_callback_token(identity)
         if option.get("available"):
             callback = her_v3_callback_data(
                 HER_V3_CALLBACK_PROVIDER,
                 index,
                 token,
             )
-            label = selected_label(label, engine == target.provider)
+            label = selected_label(label, identity.casefold() == current_identity)
         else:
             callback = her_v3_callback_data(
                 HER_V3_CALLBACK_PROVIDER_LOCKED,
@@ -299,7 +344,7 @@ def her_v3_provider_keyboard(runtime) -> InlineKeyboardMarkup:
 
 def her_v3_model_keyboard(runtime) -> InlineKeyboardMarkup:
     target = runtime.backend_manager.get_her_v3_target()
-    option = runtime.backend_manager._her_v3_provider_option(target.provider)
+    option = _her_v3_option_for_target(runtime.backend_manager, target)
     models = list(option.get("models") or []) if option else []
     buttons = [
         [
@@ -1799,10 +1844,10 @@ async def callback_model(runtime, update, context: Any) -> None:
             _, raw_index, token = data.split(":", 2)
             options = runtime.backend_manager.get_her_v3_provider_options()
             _index, option = _her_v2_indexed_choice(options, raw_index)
-            engine = str(option.get("engine") or "")
-            if token != _her_v2_callback_token(engine):
+            identity = _her_v3_option_identity(option)
+            if token != _her_v2_callback_token(identity):
                 raise ValueError(ui_language.tr("model.menu.stale"))
-            target = runtime.backend_manager.prepare_her_v3_provider(engine)
+            target = runtime.backend_manager.prepare_her_v3_provider(identity)
             error = apply_her_v3_target(runtime, target)
             if error:
                 await query.answer(error, show_alert=True)
@@ -1815,9 +1860,7 @@ async def callback_model(runtime, update, context: Any) -> None:
         elif data.startswith(f"{HER_V3_CALLBACK_MODEL}:"):
             _, raw_index, token = data.split(":", 2)
             current = runtime.backend_manager.get_her_v3_target()
-            option = runtime.backend_manager._her_v3_provider_option(
-                current.provider
-            )
+            option = _her_v3_option_for_target(runtime.backend_manager, current)
             models = list(option.get("models") or []) if option else []
             _index, model = _her_v2_indexed_choice(models, raw_index)
             if token != _her_v2_callback_token(model):

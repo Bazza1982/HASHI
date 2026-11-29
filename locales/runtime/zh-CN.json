@@ -522,6 +522,7 @@
     "menu.provider.effect": "选择服务方后，后续请求都用它调用模型；要换具体模型请用 /model，推理档位用 /effort。",
     "menu.provider.choose": "请在下方选择模型服务方。",
     "menu.provider.none": "此实例还没有配置可用的模型服务方。",
+    "menu.provider.selection_expired": "已保存的服务方 {provider} 已不存在，请重新选择。",
     "menu.provider.her_only": "<code>/provider</code> 仅适用于 <code>her-v3</code>",
     "menu.provider.unchanged": "后端、服务方、模型和推理设置均未更改。",
     "menu.provider.use_her": "请先使用 <code>/backend her-v3</code>。",

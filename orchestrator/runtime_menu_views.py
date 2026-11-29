@@ -602,6 +602,7 @@ def her_v3_provider_menu_text(
     current_provider: str,
     available: list[str],
     unavailable: list[tuple[str, str]],
+    selection_expired: str = "",
 ) -> str:
     facts = [
         _fact("common.backend", "<code>her-v3</code>"),
@@ -610,6 +611,13 @@ def her_v3_provider_menu_text(
             f"<code>{len(available)}</code>",
         ),
     ]
+    if selection_expired:
+        facts.append(
+            _tr(
+                "menu.provider.selection_expired",
+                provider=html.escape(selection_expired),
+            )
+        )
     if unavailable:
         facts.append(
             _label("menu.provider.unavailable_label")
