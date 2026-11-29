@@ -202,6 +202,18 @@ def _classify(
             status,
             "A Codex file mutation tool could not validate its target path or expected content.",
         )
+    if "already has an active writer" in lowered:
+        # Codex stores a per-thread write lock next to its state.  A desktop
+        # app (or any other Codex process) holding that lock is a local
+        # concurrency condition, not a provider failure: replaying the same
+        # thread cannot succeed until the other writer releases it.
+        return (
+            "CODEX_THREAD_WRITER_BUSY",
+            False,
+            status,
+            "The Codex thread is locked by another Codex process that is still "
+            "using it.",
+        )
     if any(
         token in signal
         for token in (
@@ -457,3 +469,4 @@ def parse_codex_failure(
         retry_after_s=retry_after_s,
         description=description,
     )
+# HASHI-Fingerprint: hfp_cc885021cb5a49a1aa315e5d5a53992a

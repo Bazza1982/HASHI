@@ -791,6 +791,12 @@ def format_backend_error_for_user(
         )
     elif error_code == "PROVIDER_BAD_REQUEST":
         lines.append(ui_language.tr("error.action_bad_request", locale=selected))
+    elif error_code == "CODEX_THREAD_WRITER_BUSY":
+        # The fix is local and non-retryable: release the other writer or
+        # start a fresh session.  Retry guidance would be wrong here.
+        lines.append(
+            ui_language.tr("error.action_codex_thread_busy", locale=selected)
+        )
     elif context.get("error_retryable") is True and not replay_blocked:
         lines.append(ui_language.tr("error.action_retryable", locale=selected))
 

@@ -838,6 +838,7 @@
     "error.action_newer_runtime": "建议：已安装的 {runtime} 不支持此模型。请升级 {runtime}，或将此后端切换到当前 {runtime} 支持的模型。",
     "error.action_unsupported_model": "建议：当前 {runtime} 不支持此模型。请升级 {runtime}，或切换到受支持的模型。",
     "error.action_bad_request": "建议：后端认为本次请求无效；原样重试通常无法解决问题，请先查看本轮请求的诊断记录。",
+    "error.action_codex_thread_busy": "建议：这个 Codex 线程正被另一个 Codex 进程占用（常见原因是 Codex 桌面端打开了同一个会话）。请关闭占用该线程的客户端或会话后重试，或直接发送 /new 开启新会话。",
     "error.action_retryable": "建议：这可能是临时故障。请先确认任务是否已部分完成，再在安全的情况下重试。",
     "error.warning_partial_execution": "注意：已记录到工具活动，任务可能已部分执行。重试前请先检查生成的文件和其他更改。",
     "error.confirmed_reads": "已确认：{count} 次只读工具调用成功完成。",
