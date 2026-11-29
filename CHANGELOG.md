@@ -51,6 +51,10 @@ included since the v4 Beta, migration steps and publication limits.
 
 ### Added
 
+- HAL context event `#rework_exhausted`: the takeover workflow HAL raises on the
+  board transition that exhausts a card's rework round budget, with the same
+  `where` conditions and card variables as `#whiteboard_stage`. One automatic
+  takeover per card between human interventions, stored in `hal_v1.sqlite`.
 - Opt-in native Ollama chat with exact-model context/output budgets, native
   tokenizer admission probes, explicit idle residency and request timing evidence.
 - Exact-model binary Ollama reasoning controls using native `think`, with
@@ -97,6 +101,16 @@ included since the v4 Beta, migration steps and publication limits.
   legacy adapter input compatibility and instance restrictions.
 - Preserve the primary backend terminal error when a secondary error-notification
   delivery fails.
+- Count HAL rework rounds in COMPLETE round trips: `max_rounds = N` now dispatches
+  the first N `changes_requested -> rework -> resubmit` cycles and refuses only
+  the (N+1)-th return. `round` starts at 1 and rises per rework entry, so the old
+  `round >= max_rounds` comparison threw away two of the three trips a budget of
+  3 was meant to buy.
+- Reopen a HAL card's rework budget when a trusted human intervenes: the board's
+  own verified owner moving the card, or a human instruction reaching the card's
+  current implementer outside HAL. The board's historical `round` stays the audit
+  record; HAL moves only its per-card baseline, and automation-dispatched runs
+  never reopen anything.
 
 See [the Ollama decision](docs/HERV3_OLLAMA_CONTEXT_PILOT.md) for configuration,
 measured capacity reduction, historical canaries and remaining performance limits.

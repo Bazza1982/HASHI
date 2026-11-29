@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 from hal import compile_hal, entry_matches, HALSyntaxError
 from hal.language import resolve_prompt, resolve_role_target, source_matches
 from hal.event_source import (
+    EVENT_REWORK_EXHAUSTED,
     EVENT_SYSTEM_IDLE,
     EVENT_WHITEBOARD_STAGE,
     SOURCE_WHITEBOARD,
@@ -255,7 +256,10 @@ def plan_for_trigger(
                 entry = workflow[0]
                 entry_context = trigger.context
                 batch: tuple[tuple[str, int | None], ...] = ()
-                if _batch_conditions(entry) and trigger.event == EVENT_WHITEBOARD_STAGE:
+                if _batch_conditions(entry) and trigger.event in (
+                    EVENT_WHITEBOARD_STAGE,
+                    EVENT_REWORK_EXHAUSTED,
+                ):
                     if cards is None:
                         # The board could not be read: a count would be a guess,
                         # and guessing here would either storm or silently drop.
@@ -701,11 +705,58 @@ def whiteboard_halt_reason(trigger: HalTrigger) -> str | None:
     return None
 
 
+def rework_round_trips_spent(round_no: Any, baseline: Any) -> int | None:
+    """How many COMPLETE rework round trips this batch has already spent.
+
+    The board's ``round`` starts at 1 and rises by one every time a card enters
+    a stage the definition marks ``counts_round``. So ``round == 1`` means "no
+    rework yet", ``round == 2`` means "one complete round trip is behind us".
+    A budget of N therefore buys round 2..N+1, and only the transition that
+    would land on ``round == N+2`` is over budget.
+
+    ``baseline`` is the round this batch started at. HAL keeps its own baseline
+    per card so a trusted human intervention can open a NEW batch without
+    touching the board's historical ``round`` (which stays the audit record).
+    Without a stored baseline the card's own start (1) applies, so history
+    still counts: a card already at round 9 with a budget of 3 is over budget
+    before HAL ever dispatches anything.
+    """
+    # ``bool`` is an ``int``; a JSON true/false is never a round number.
+    if isinstance(round_no, bool) or isinstance(baseline, bool):
+        return None
+    if not isinstance(round_no, int):
+        return None
+    start = baseline if isinstance(baseline, int) else 1
+    return round_no - start
+
+
+def rework_budget_exhausted(
+    round_no: Any, max_rounds: Any, baseline: Any = None
+) -> bool:
+    """True when the whole budget is spent: the NEXT round trip is refused.
+
+    ``spent == max_rounds`` already means "the fuse is closed", because the
+    next return would be trip N+1. This is the predicate a human intervention
+    is judged by (a stopped card is the one worth reopening), while
+    ``rework_budget_reason`` judges an ALREADY SPENT transition and therefore
+    refuses only at ``spent > max_rounds``.
+    """
+    if isinstance(max_rounds, bool) or not isinstance(max_rounds, int):
+        return False
+    if max_rounds <= 0:
+        return False  # a non-positive budget means "no cap", never "closed"
+    spent = rework_round_trips_spent(round_no, baseline)
+    if spent is None:
+        return False
+    return spent >= max_rounds
+
+
 def rework_budget_reason(
     stage: str,
     entry: Mapping[str, Any] | None,
     round_no: Any,
     max_rounds: Any,
+    baseline: Any = None,
 ) -> str | None:
     """The board's rework budget for ONE stage/round/max triple, or None.
 
@@ -715,18 +766,25 @@ def rework_budget_reason(
     table marks ``counts_round`` spends a rework round, so a forward move at
     the budget boundary still dispatches; an exhausted rework stage stops the
     chain from whichever path notices it first.
+
+    ``max_rounds = N`` buys N COMPLETE round trips: the first N ``changes
+    requested -> rework -> resubmit`` cycles all dispatch, and only the
+    (N+1)-th return is refused. Counting raw ``round`` against the budget is
+    the off-by-one this replaced (with ``round`` starting at 1, ``round >=
+    max_rounds`` threw away the last two trips).
     """
     if not entry or not entry.get("counts_round"):
         return None
-    # ``bool`` is an ``int``; a JSON true/false is never a round number.
-    if isinstance(round_no, bool) or isinstance(max_rounds, bool):
+    if isinstance(max_rounds, bool) or not isinstance(max_rounds, int):
         return None
-    if not isinstance(round_no, int) or not isinstance(max_rounds, int):
-        return None
-    if max_rounds <= 0 or round_no < max_rounds:
+    if max_rounds <= 0:
+        return None  # a non-positive budget means "no cap", never "closed"
+    spent = rework_round_trips_spent(round_no, baseline)
+    if spent is None or spent <= max_rounds:
         return None
     return (
-        f"rework stage {stage} reached max_rounds {max_rounds} at round {round_no}; "
+        f"rework stage {stage} spent {spent} complete round trip(s) of "
+        f"max_rounds {max_rounds} at round {round_no}; "
         "refusing another rework cycle"
     )
 
@@ -771,6 +829,81 @@ def entry_rules_match(
             if entry_matches(entry, event, current_instance=current_instance):
                 return True
     return False
+
+
+def escalation_rules_for(rules: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The rules that hold at least one ``#rework_exhausted`` workflow.
+
+    Kept separate so the service can decide "an automatic takeover is
+    configured" before it touches any state, and so the same rule set is then
+    used for the dispatch plan.
+    """
+    selected: list[Mapping[str, Any]] = []
+    for rule_row in rules:
+        program = rule_row.get("program")
+        if program is None:
+            continue
+        if any(workflow and workflow[0].event == EVENT_REWORK_EXHAUSTED for workflow in program.workflows):
+            selected.append(rule_row)
+    return selected
+
+
+def escalation_creates(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    current_instance: str | None = None,
+    cards: Sequence[Mapping[str, Any]] | None = None,
+    batch_receipts: Sequence[Mapping[str, Any]] | None = None,
+    batch_reserved: Sequence[Mapping[str, Any]] | None = None,
+) -> list[CreateIntent]:
+    """The takeover workflows that would REALLY start from this exhausted card.
+
+    This is not a second, weaker matcher: it runs the very same
+    :func:`plan_for_trigger` the dispatcher runs, with the same aggregated
+    context (``stage_count`` included) and the same batch ledger. That is the
+    only way a pre-check and the dispatch can never disagree about a condition
+    — a rule the planner would refuse can no longer look "matching" here, and a
+    ``stage_count`` takeover can no longer be planned but never dispatched.
+
+    The result is ordered by rule load order and then workflow index, so the
+    caller that dispatches the FIRST intent picks the same takeover every time,
+    and one card never receives two competing rescues.
+    """
+    creates, _advances, _hints = plan_for_trigger(
+        trigger,
+        rules,
+        (),
+        (),
+        set(),
+        current_instance=current_instance,
+        cards=cards,
+        batch_receipts=batch_receipts,
+        batch_reserved=batch_reserved,
+    )
+    return creates
+
+
+def escalation_workflows_match(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    current_instance: str | None = None,
+    cards: Sequence[Mapping[str, Any]] | None = None,
+    batch_receipts: Sequence[Mapping[str, Any]] | None = None,
+    batch_reserved: Sequence[Mapping[str, Any]] | None = None,
+) -> bool:
+    """Would an enabled takeover workflow start from this exhausted card?"""
+    return bool(
+        escalation_creates(
+            trigger,
+            rules,
+            current_instance=current_instance,
+            cards=cards,
+            batch_receipts=batch_receipts,
+            batch_reserved=batch_reserved,
+        )
+    )
 
 
 def entry_rule_observers(
@@ -959,11 +1092,16 @@ def unavailable_wait_detail(event_name: str) -> str | None:
 
 
 def rule_waits_for_whiteboard(program) -> bool:
-    """True when any entry rule of this program starts on a board transition."""
+    """True when any entry rule of this program starts on a board transition.
+
+    The derived ``#rework_exhausted`` entry counts too: it is raised by HAL on a
+    board transition, so the rule needs the same board endpoint and the same
+    per-rule board enable baseline as a ``#whiteboard_stage`` entry.
+    """
     if program is None:
         return False
     for workflow in program.workflows:
-        if workflow and workflow[0].event == EVENT_WHITEBOARD_STAGE:
+        if workflow and workflow[0].event in (EVENT_WHITEBOARD_STAGE, EVENT_REWORK_EXHAUSTED):
             return True
     return False
 

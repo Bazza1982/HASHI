@@ -1,4 +1,4 @@
-"""HAL service end-to-end: real feed SQL projection + recording dispatcher.
+﻿"""HAL service end-to-end: real feed SQL projection + recording dispatcher.
 
 These tests run the actual ``orchestrator.automation_events.terminal_events_page``
 SQL against a minimal in-memory Session schema, so cursor handling, owner scope,
@@ -35,7 +35,7 @@ CREATE TABLE automation_event_index (
     created_at TEXT, agent_id TEXT, owner_id TEXT
 );
 CREATE TABLE sessions (session_id TEXT PRIMARY KEY, status TEXT);
-CREATE TABLE runs (run_id TEXT PRIMARY KEY, idempotency_key TEXT, session_id TEXT);
+CREATE TABLE runs (run_id TEXT PRIMARY KEY, idempotency_key TEXT, session_id TEXT, source TEXT DEFAULT '', message_context_json TEXT DEFAULT '{}');
 """
 
 

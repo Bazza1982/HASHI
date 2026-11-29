@@ -10,6 +10,7 @@ from typing import Any
 from aiohttp import web
 
 from hal.dispatch import DispatchResult, classify_dispatch_error
+from orchestrator.automation_events import hal_takeover_round
 from orchestrator.agent_move.remote_client import (
     AgentMoveRemoteError,
     candidate_remote_base_urls,
@@ -34,6 +35,7 @@ class HalPeerClient:
 
     def _call(
         self, target: str, agent: str, key: str, *, text: str | None = None,
+        takeover_round: int | None = None,
     ) -> dict[str, Any]:
         from orchestrator.runtime_remote import load_instances
         from orchestrator.version_remote import resolve_instance_entry
@@ -62,6 +64,8 @@ class HalPeerClient:
         }
         if text is not None:
             body["text"] = text
+            if takeover_round is not None:
+                body["hal_takeover_round"] = takeover_round
         for base_url in candidates:
             sent_prompt = False
             try:
@@ -96,14 +100,22 @@ class HalPeerClient:
                 break
         raise RemoteTerminalUnavailable(f"HAL peer @{target} unavailable or identity could not be verified")
 
-    async def dispatch_prompt(self, target: str, agent: str, text: str, key: str) -> DispatchResult:
+    async def dispatch_prompt(
+        self, target: str, agent: str, text: str, key: str, *, takeover_round: int | None = None,
+    ) -> DispatchResult:
         try:
-            result = await asyncio.to_thread(self._call, target, agent, key, text=text)
+            result = await asyncio.to_thread(
+                self._call, target, agent, key, text=text, takeover_round=takeover_round,
+            )
         except RemoteTerminalUnavailable as exc:
             return DispatchResult(False, True, str(exc))
         run_id = result.get("run_id")
         if result.get("accepted") is True and isinstance(run_id, str) and run_id:
-            return DispatchResult(True, False, f"Run {run_id} accepted on @{target.upper()}")
+            round_number = hal_takeover_round(result.get("hal_takeover_round"))
+            return DispatchResult(
+                True, False, f"Run {run_id} accepted on @{target.upper()}",
+                evidence={"hal_takeover_round": round_number} if round_number is not None else None,
+            )
         return DispatchResult(
             False, result.get("retryable") is True,
             f"HAL peer @{target.upper()}: {result.get('error_code') or 'run receipt unavailable'}",
@@ -175,12 +187,16 @@ async def handle_hal_peer_request(server, owner_id: str, body: bytes) -> web.Res
             server.session_store.ensure_agent_activity_session,
             owner_id=owner_id, agent_id=agent,
         )
+        metadata = {
+            "session_id": session["session_id"], "owner_id": owner_id,
+            "session_surface": AGENT_ACTIVITY_SURFACE, "origin": "hal",
+        }
+        round_number = hal_takeover_round(payload.get("hal_takeover_round"))
+        if round_number is not None:
+            metadata["hal_takeover_round"] = round_number
         request_id = await runtime.enqueue_api_text(
             text, source="hal", chat_id=None, deliver_to_telegram=False, idempotency_key=key,
-            request_metadata={
-                "session_id": session["session_id"], "owner_id": owner_id,
-                "session_surface": AGENT_ACTIVITY_SURFACE, "origin": "hal",
-            },
+            request_metadata=metadata,
         )
         if not request_id:
             raise SessionConflict("HAL Run was not admitted")
@@ -193,4 +209,8 @@ async def handle_hal_peer_request(server, owner_id: str, body: bytes) -> web.Res
         return web.json_response({**reply, "accepted": False, "retryable": transient, "error_code": kind})
     if run["session_id"] != session["session_id"] or run["idempotency_key"] != key:
         return web.json_response({**reply, "accepted": False, "error_code": "run_receipt_mismatch"})
-    return web.json_response({**reply, "accepted": True, "run_id": run["run_id"]})
+    reply.update(accepted=True, run_id=run["run_id"])
+    accepted_round = hal_takeover_round(run["message_context"].get("hal_takeover_round"))
+    if accepted_round is not None:
+        reply["hal_takeover_round"] = accepted_round
+    return web.json_response(reply)

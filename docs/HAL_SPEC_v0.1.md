@@ -263,3 +263,115 @@ if #hashideploy_finish then /reboot max.
 ---
 
 **规范原则：由语言作者定义语言；实现方只负责忠实执行、验证与提供简洁 UI。**
+---
+
+## 9. Rework round trips, human intervention and the takeover event (v4)
+
+This section is written in English because it pins exact arithmetic that must be
+readable next to the code; it does not replace the Chinese sections above.
+
+### 9.1 `max_rounds = N` buys N COMPLETE round trips
+
+The board starts a card at `round = 1` and raises `round` by one each time the
+card enters a stage the definition marks `counts_round` (`changes_requested` in
+the shipped definition). So:
+
+| `changes_requested` return | board `round` | verdict with `max_rounds = N` |
+|---|---|---|
+| 1st | 2 | dispatch |
+| ... | ... | dispatch |
+| N-th | N+1 | dispatch |
+| (N+1)-th | N+2 | refused: `refusing another rework cycle` |
+
+The old rule compared raw `round` against `max_rounds` (`round >= max_rounds`)
+and therefore stopped long before the N-th return. `max_rounds <= 0` keeps its
+meaning: no cap, never "closed". A forward move (a stage that does not
+`counts_round`) is never budgeted, at any round.
+
+### 9.2 A trusted human intervention reopens a closed budget
+
+HAL keeps its own per-card baseline in `hal_v1.sqlite` (`hal_card_rework`). The
+board's `round` is never rewritten: it stays the audit record. Two signals
+reopen a card whose budget is already closed (`spent >= max_rounds`), by moving
+the baseline to the card's current round, which buys a fresh N complete trips:
+
+1. **Board side.** A transition whose authenticated actor is the board's human
+   owner. The shared LAN account every client writes is NOT a person: its
+   `actor_display` is a self-declared label and never reopens anything.
+2. **Run side.** A Run on the card's current implementer whose frozen PAO
+   source and sender identify a person or their client. This includes Agent
+   Presence and valid external clients. HASHI system sources, Agent senders,
+   unknown provenance, and automation Run keys (`hal:` / `hea:`) do not reopen
+   budgets. The Run need not name a card. A card with budget remaining is left
+   alone.
+
+Reopening also clears the one-shot takeover latch, and it RETIRES the takeover
+queued by the closed fuse in the same durable step: the queue row is dropped and
+its execution is settled, so a rescue that was already scheduled can never come
+back after its backoff, take the card away from the human, or commit a baseline
+over the new batch. A Run dispatched by HAL (`hal:` / `hea:` idempotency keys)
+never reopens anything.
+
+### 9.3 `#rework_exhausted` and the one automatic takeover
+
+`#rework_exhausted` is a derived context event: HAL raises it itself on the
+transition that spends trip N+1, carrying the same card context as
+`#whiteboard_stage` (so every `where` condition - `project`, `implementer`,
+`implementer in @@team`, `reviewer`, ... - and every card variable works).
+
+```hal
+if #rework_exhausted then @mimi@HASHI4 $prompt "白板卡片 {card_id}（项目：{project}，PR：{pr_url}，原实施者：{implementer}，原评审：{reviewer}）已达返工往返上限。请你接管修复，将 implementer 改为 @mimi@HASHI4（保留原 reviewer 不变），修完推送后切回 in_review".
+```
+
+- The exhausted card's own remediation is NOT dispatched; the chain stops and the
+  humans hear it on the card.
+- `stage_count` and every other `where` condition are judged by the SAME
+  planner the dispatcher runs, with the same aggregated context and batch
+  ledger. A takeover rule can never look "matching" to a pre-check and then be
+  refused (or silently skipped) at dispatch.
+- ONE takeover per card: when several workflows match, HAL dispatches the FIRST
+  in rule-load order and then workflow order, logs the ambiguity, and sends
+  nothing else. Two rescues would edit the same branch in parallel.
+- A takeover is QUEUED first and COMMITTED only when its dispatch is ACCEPTED
+  (a receipt exists). Until then the budget stays closed and only that queued
+  execution may pass the fuse; a takeover that is refused permanently is
+  dropped without spending the one shot, so the card stays stopped instead of
+  silently reopening the original lane.
+- Acceptance is proven EITHER by the live dispatch response OR by a durable
+  terminal Run carrying the same idempotency key (the prompt timed out on the
+  wire but really landed). Both proofs run through the same idempotent commit,
+  so a rescue is opened exactly once however its acceptance was learned.
+- A queued takeover is the ONE execution a closed fuse holds the card for: a
+  later return on the same card settles every other execution but leaves it
+  alive and retrying, and the stop notice reports the queue's REAL state
+  instead of a snapshot taken before those halts.
+- The dispatched receipt and the takeover commit are two separate writes. The
+  recovery pass closes that window from the other side: an already dispatched
+  receipt commits the takeover it proves BEFORE the stage advances. A crash
+  between the two can therefore never leave a live queue row beside an unspent
+  one-shot, which the rescuer's first return would answer with a SECOND rescue.
+- If a matching takeover rule exists and the card has not escalated since the
+  last human intervention, the accepted takeover records `escalated = true` and
+  opens a new batch of N complete round trips for the rescuer. The batch starts
+  at the board round carried by the attempt that first created the accepted
+  Run. Each attempt sends its current round, and PAO freezes that round on the
+  new Run. Retrying with the same key returns the existing Run and its original
+  round. If no earlier attempt created the Run, the retry's round applies.
+- The live dispatch response and the durable terminal Run both report this
+  same round. HAL saves it with the dispatched receipt before opening the new
+  budget, so a late response, board outage, or restart cannot move the start.
+  An accepted legacy receipt without a round uses the known board round for a
+  first dispatch, or the frozen trigger round for a replay or recovery. HAL
+  can reopen the budget without resending that takeover. Permanent dispatch
+  failure keeps the existing budget closed and is reported as a failure with
+  no retry for that dispatch.
+- A SECOND exhaustion never escalates again: it stops for a human decision, and
+  the stop notice says the automatic escalation was already used.
+- Only the owner's intervention (9.2) re-arms the takeover.
+
+### 9.4 Why the board default matters
+
+`max_rounds` is board configuration, resolved card -> project -> global and read
+live on every judgement. HAL never invents a floor: raising the global default
+to 5 is a board change, and it is what turns `max_rounds = 5` into five complete
+round trips under this contract.

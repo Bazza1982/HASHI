@@ -681,6 +681,14 @@ def accept_request(
         if explicit_expected_generation is not None
         else int(session["context_generation"])
     )
+    if source == "hal" and str(idempotency_key or "").startswith("hal:"):
+        from orchestrator.automation_events import hal_takeover_round
+
+        round_number = hal_takeover_round(metadata.get("hal_takeover_round"))
+        if round_number is not None:
+            message_context = dict(message_context) if isinstance(message_context, Mapping) else {}
+            message_context["hal_takeover_round"] = round_number
+
     from orchestrator.fingerprint.runtime import admission_policy
     accepted = ensure_store(runtime).accept_run(
         session_id=session["session_id"],
@@ -704,11 +712,7 @@ def accept_request(
             if isinstance(metadata.get("response_preferences"), Mapping)
             else None
         ),
-        message_context=(
-            metadata.get("message_context_snapshot")
-            if isinstance(metadata.get("message_context_snapshot"), Mapping)
-            else None
-        ),
+        message_context=message_context if isinstance(message_context, Mapping) else None,
         delivery_route=(
             metadata.get("_run_delivery_route")
             if isinstance(metadata.get("_run_delivery_route"), Mapping)

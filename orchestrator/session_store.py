@@ -4918,6 +4918,10 @@ class SessionStore:
                 "message_context": dict(message_context or {}),
                 "delivery_route": dict(delivery_route or {}),
             }
+            if source == "hal" and str(idempotency_key).startswith("hal:"):
+                # A delivery retry can observe a later board round. The first
+                # accepted Run retains its round, which is not prompt intent.
+                digest_payload["message_context"].pop("hal_takeover_round", None)
             legacy_digest_payload = dict(digest_payload)
             legacy_digest_payload["content"] = blocks
             legacy_digest_payload["attachments"] = legacy_attachment_fingerprints
