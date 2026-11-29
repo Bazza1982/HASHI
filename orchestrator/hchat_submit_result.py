@@ -117,6 +117,7 @@ def record_hchat_rejection(payload: dict, *, status: int = 0, terminal: bool = T
         "reply_correlation_missing": "correlation_failed", "reply_correlation_mismatch": "correlation_failed",
         "delivery_rejected": "backend_refused", "invalid_message": "backend_refused",
         "handshake_rejected": "backend_refused", "handshake_incompatible": "capability_missing",
+        "directory_unavailable": "remote_directory_unavailable",
     }
     reason = causes.get(code) if isinstance(code, str) else None
     explicit = body.get("accepted", payload.get("accepted"))
@@ -166,3 +167,4 @@ def record_hchat_group(results: list[HChatSubmission]) -> None:
     if capture is not None:
         capture.result = HChatSubmission(any(item.handled for item in results), "group_result", None,
             next((item.failure for item in results if item.failure), None), tuple(results))
+# HASHI-Fingerprint: hfp_2a6d2213ef584d99b8c31a132b51696b

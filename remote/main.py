@@ -308,15 +308,33 @@ def _load_remote_config(hashi_root: Path) -> dict:
     return {"server": server, "security": security, "discovery": discovery}
 
 
+_AGENTS_CONFIG_ALERT_WINDOW_SECONDS = 300
+_AGENTS_CONFIG_ALERTS: dict[str, float] = {}
+
+
 def _load_agents_config(hashi_root: Path) -> dict:
     """Load agents.json to get instance info."""
     path = hashi_root / "agents.json"
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            pass
-    return {}
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        # Startup continues without an agent directory, so say why instead of
+        # leaving the caller to guess (and rate-limit the message: this runs on
+        # every start and during config reloads).
+        key = str(path)
+        now = time.time()
+        last = _AGENTS_CONFIG_ALERTS.get(key)
+        if last is None or (now - last) >= _AGENTS_CONFIG_ALERT_WINDOW_SECONDS:
+            _AGENTS_CONFIG_ALERTS[key] = now
+            logger.warning(
+                "agents.json could not be read: path=%s detail=%s:%s",
+                path,
+                type(exc).__name__,
+                getattr(exc, "errno", ""),
+            )
+        return {}
 
 
 def _resolve_configured_remote_port(hashi_root: Path, config: dict | None = None) -> int:
