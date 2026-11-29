@@ -1098,6 +1098,24 @@ class WorkbenchApiServer:
             async def hal_rule_disable(request):
                 return await hal_service.handle_hal_rule_disable(self, request)
 
+            async def hal_rule_delete(request):
+                return await hal_service.handle_hal_rule_delete(self, request)
+
+            async def hal_canvases_get(request):
+                return await hal_service.handle_hal_canvases_get(self, request)
+
+            async def hal_canvas_activate(request):
+                return await hal_service.handle_hal_canvas_activate(self, request)
+
+            async def hal_canvas_open(request):
+                return await hal_service.handle_hal_canvas_open(self, request)
+
+            async def hal_canvas_close(request):
+                return await hal_service.handle_hal_canvas_close(self, request)
+
+            async def hal_canvas_delete(request):
+                return await hal_service.handle_hal_canvas_delete(self, request)
+
             async def hal_runs_get(request):
                 return await hal_service.handle_hal_runs_get(self, request)
 
@@ -1130,6 +1148,28 @@ class WorkbenchApiServer:
             )
             self.app.router.add_post(
                 "/api/v1/hal/rules/{rule_id}/disable", session_handler(hal_rule_disable)
+            )
+            self.app.router.add_delete(
+                "/api/v1/hal/rules/{rule_id}", session_handler(hal_rule_delete)
+            )
+            self.app.router.add_get(
+                "/api/v1/hal/canvases", session_handler(hal_canvases_get)
+            )
+            self.app.router.add_post(
+                "/api/v1/hal/canvases/{canvas_id}/activate",
+                session_handler(hal_canvas_activate),
+            )
+            self.app.router.add_post(
+                "/api/v1/hal/canvases/{canvas_id}/open",
+                session_handler(hal_canvas_open),
+            )
+            self.app.router.add_post(
+                "/api/v1/hal/canvases/{canvas_id}/close",
+                session_handler(hal_canvas_close),
+            )
+            self.app.router.add_delete(
+                "/api/v1/hal/canvases/{canvas_id}",
+                session_handler(hal_canvas_delete),
             )
             self.app.router.add_get(
                 "/api/v1/hal/runs", session_handler(hal_runs_get)

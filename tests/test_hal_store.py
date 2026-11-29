@@ -285,4 +285,61 @@ def test_migration_key_schema_migration_on_existing_store(tmp_path):
         assert found2["rule_id"] == rule["rule_id"]
     finally:
         s.close()
+def test_canvas_migration_disables_orphans_and_backfills_bindings(tmp_path):
+    """Opening an old store enforces: no enabled rule outside a Canvas.
+
+    A rule with a Canvas migration key keeps running and gains canvas_id/node_id;
+    an enabled rule with no Canvas provenance is stopped (not deleted) and a
+    notice explains why. The active Canvas is adopted once from the surviving
+    enabled rule.
+    """
+    import sqlite3
+
+    path = tmp_path / "hal" / "hal_v1.sqlite"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE hal_rules (
+            rule_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
+            name TEXT NOT NULL, script TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            enable_cursor INTEGER, wb_enable_cursor INTEGER,
+            migration_key TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        """
+    )
+    now = "2026-11-29T00:00:00Z"
+    conn.execute(
+        "INSERT INTO hal_rules (rule_id, owner_id, name, script, revision, enabled, "
+        "migration_key, created_at, updated_at) VALUES (?,?,?,?,1,1,?,?,?)",
+        ("hlkept", "user:7", "kept", SCRIPT, "canvas:canvas-1:node-1", now, now),
+    )
+    conn.execute(
+        "INSERT INTO hal_rules (rule_id, owner_id, name, script, revision, enabled, "
+        "migration_key, created_at, updated_at) VALUES (?,?,?,?,1,1,?,?,?)",
+        ("hlorphan", "user:7", "orphan", SCRIPT, None, now, now),
+    )
+    conn.commit()
+    conn.close()
+
+    s = HalStore(path)
+    try:
+        kept = s.get_rule("user:7", "hlkept")
+        orphan = s.get_rule("user:7", "hlorphan")
+        assert kept["canvas_id"] == "canvas-1"
+        assert kept["node_id"] == "node-1"
+        assert kept["enabled"] == 1
+        assert orphan["enabled"] == 0
+        assert orphan["canvas_id"] is None
+        assert s.active_canvas_id("user:7") == "canvas-1"
+        assert s.list_canvases("user:7")[0]["canvas_id"] == "canvas-1"
+        notices = s.list_notices("user:7")
+        assert any(n["kind"] == "canvas_orphan_disabled" for n in notices)
+    finally:
+        s.close()
+
+
 # HASHI-Fingerprint: hfp_1a8547dce6b446f69a5d6009ef471ff1

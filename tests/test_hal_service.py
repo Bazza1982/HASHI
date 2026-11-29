@@ -25,7 +25,22 @@ from hal import compile_hal
 from hal.dispatch import DispatchResult, RecordingDispatchAdapter
 from hal.event_source import HalTrigger
 from hal.runtime import DispatchDirective
-from hal.service import HalService, handle_hal_rules_get, handle_hal_rules_post, handle_hal_status, handle_hal_validate, handle_hal_rule_enable, handle_hal_rule_disable, handle_hal_runs_get
+from hal.service import (
+    HalService,
+    handle_hal_canvas_activate,
+    handle_hal_canvas_close,
+    handle_hal_canvas_delete,
+    handle_hal_canvas_open,
+    handle_hal_canvases_get,
+    handle_hal_rule_delete,
+    handle_hal_rule_disable,
+    handle_hal_rule_enable,
+    handle_hal_rules_get,
+    handle_hal_rules_post,
+    handle_hal_runs_get,
+    handle_hal_status,
+    handle_hal_validate,
+)
 from hal.store import HalStore, HalStoreError
 
 SCHEMA = """
@@ -120,8 +135,27 @@ class FakeClock:
         self.now += seconds
 
 
-def make_rule(service, owner_id, script, name="rule", rule_id=None):
-    return service.upsert_rule(owner_id=owner_id, name=name, script=script, rule_id=rule_id)[0]
+TEST_CANVAS_ID = "test-canvas"
+
+
+def make_rule(
+    service, owner_id, script, name="rule", rule_id=None, canvas_id=TEST_CANVAS_ID,
+):
+    """Create a rule on a Canvas and make that Canvas active.
+
+    HAL no longer enables a rule outside an open, active Canvas, so the
+    service-level tests must create their rules the same way the Canvas does.
+    """
+    rule = service.upsert_rule(
+        owner_id=owner_id,
+        name=name,
+        script=script,
+        rule_id=rule_id,
+        canvas_id=canvas_id,
+        node_id=f"node-{canvas_id}",
+    )[0]
+    service.activate_canvas(owner_id, canvas_id)
+    return rule
 
 
 def run(coro):
@@ -347,7 +381,10 @@ def test_ambiguous_command_never_retries_after_interruption(tmp_path):
         exec_id="hx1", stage=0, idempotency_key="hal:hx1:0", kind="native_command",
         target=None, payload="/reboot max", state="unknown", detail=None,
     )
-    run(service._recover_executions("user:7", [], {"hx1": service.store.get_exec("user:7", "hx1")}, {(("hx1", 0)): service.store.get_receipt("hx1", 0)}))
+    run(service._recover_executions(
+        "user:7", [rule], {"hx1": service.store.get_exec("user:7", "hx1")},
+        {(("hx1", 0)): service.store.get_receipt("hx1", 0)},
+    ))
     assert adapter.command_calls == []  # never re-executed
     execs = service.store.list_execs("user:7")
     assert execs[0]["state"] == "failed"
@@ -858,6 +895,12 @@ def api_client(server: FakeServer):
     app.router.add_post("/hal/rules", lambda r: handle_hal_rules_post(server, r))
     app.router.add_post("/hal/rules/{rule_id}/enable", lambda r: handle_hal_rule_enable(server, r))
     app.router.add_post("/hal/rules/{rule_id}/disable", lambda r: handle_hal_rule_disable(server, r))
+    app.router.add_delete("/hal/rules/{rule_id}", lambda r: handle_hal_rule_delete(server, r))
+    app.router.add_get("/hal/canvases", lambda r: handle_hal_canvases_get(server, r))
+    app.router.add_post("/hal/canvases/{canvas_id}/activate", lambda r: handle_hal_canvas_activate(server, r))
+    app.router.add_post("/hal/canvases/{canvas_id}/open", lambda r: handle_hal_canvas_open(server, r))
+    app.router.add_post("/hal/canvases/{canvas_id}/close", lambda r: handle_hal_canvas_close(server, r))
+    app.router.add_delete("/hal/canvases/{canvas_id}", lambda r: handle_hal_canvas_delete(server, r))
     app.router.add_get("/hal/runs", lambda r: handle_hal_runs_get(server, r))
     return TestClient(TestServer(app))
 
@@ -900,12 +943,18 @@ def test_api_rule_lifecycle_and_revision_conflict(tmp_path):
 
     async def scenario():
         async with api_client(server) as client:
-            response = await client.post("/hal/rules", json={"name": "n1", "script": script})
+            response = await client.post("/hal/rules", json={
+                "name": "n1", "script": script,
+                "canvas_id": TEST_CANVAS_ID, "node_id": "node-api-1",
+            })
             payload = await response.json()
             assert response.status == 201
             rule_id = payload["rule"]["rule_id"]
             assert payload["rule"]["revision"] == 1
             assert payload["rule"]["enabled"] is False
+            assert payload["rule"]["canvas_id"] == TEST_CANVAS_ID
+            activated = await client.post(f"/hal/canvases/{TEST_CANVAS_ID}/activate", json={})
+            assert activated.status == 200
 
             # Enable works for available entry events (script revision unchanged).
             response = await client.post(f"/hal/rules/{rule_id}/enable", json={})
@@ -1650,7 +1699,9 @@ def test_migration_key_create_is_idempotent_and_non_destructive(tmp_path):
 
     rule1, created1 = service.upsert_rule(
         owner_id="user:7", name="migrated", script=script, migration_key=key,
+        canvas_id=TEST_CANVAS_ID, node_id="node-migration-key",
     )
+    service.activate_canvas("user:7", TEST_CANVAS_ID)
     assert created1 is True
     assert rule1["migration_key"] == key
     assert rule1["enabled"] == 0
@@ -1817,4 +1868,146 @@ def test_failed_publish_keeps_serving_the_legacy_store(tmp_path, monkeypatch):
     assert _read_store(legacy) == ["rule-1"]
     assert not target.exists()
     assert not list(target.parent.glob("*.tmp"))
+# ------------------------------------------------ Canvas ownership (047ef2b1)
+
+
+def test_enable_requires_an_open_active_canvas(tmp_path):
+    """A rule outside a Canvas, or on a non-active/closed Canvas, cannot run."""
+    feed = FakeSessionStore()
+    service, _ = make_service(tmp_path, feed)
+    script = 'if @agent_any #turn_finish then @alice $prompt "hi".'
+
+    # No canvas at all: a draft may exist, but enabling is refused.
+    bare, _ = service.upsert_rule(owner_id="user:7", name="bare", script=script)
+    with pytest.raises(HalStoreError) as excinfo:
+        service.set_enabled(owner_id="user:7", rule_id=bare["rule_id"], enabled=True)
+    assert "no canvas binding" in str(excinfo.value)
+
+    # Bound to a canvas that is not the active one: still refused.
+    bound, _ = service.upsert_rule(
+        owner_id="user:7", name="bound", script=script, rule_id=bare["rule_id"],
+        expected_revision=1, canvas_id="canvas-b", node_id="node-b",
+    )
+    with pytest.raises(HalStoreError) as excinfo:
+        service.set_enabled(owner_id="user:7", rule_id=bound["rule_id"], enabled=True)
+    assert "not the active Canvas" in str(excinfo.value)
+
+    # Activating its Canvas makes the very same rule enable-able.
+    service.activate_canvas("user:7", "canvas-b")
+    enabled = service.set_enabled(
+        owner_id="user:7", rule_id=bound["rule_id"], enabled=True,
+    )
+    assert enabled["enabled"] == 1
+    assert enabled["canvas_id"] == "canvas-b"
+
+
+def test_only_the_active_canvas_dispatches(tmp_path):
+    """Two canvases, two rules: switching the active Canvas switches dispatch."""
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+    script = 'if @agent_any #turn_finish then @alice $prompt "hi".'
+    first = make_rule(service, "user:7", script, name="first", canvas_id="canvas-a")
+    service.set_enabled(owner_id="user:7", rule_id=first["rule_id"], enabled=True)
+    second = make_rule(service, "user:7", script, name="second", canvas_id="canvas-b")
+    service.set_enabled(owner_id="user:7", rule_id=second["rule_id"], enabled=True)
+
+    service.activate_canvas("user:7", "canvas-b")
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert len(adapter.prompt_calls) == 1
+    execs = service.store.list_active_execs("user:7") + service.store.list_execs("user:7")
+    assert {row["rule_id"] for row in execs} == {second["rule_id"]}
+
+    service.activate_canvas("user:7", "canvas-a")
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert len(adapter.prompt_calls) == 2
+    all_execs = service.store.list_execs("user:7")
+    assert {row["rule_id"] for row in all_execs} == {
+        first["rule_id"], second["rule_id"],
+    }
+
+
+def test_close_canvas_stops_dispatch_and_settles_inflight(tmp_path):
+    """Closing a Canvas stops its rules and never leaves an execution running."""
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+    script = (
+        'if @agent_any #turn_finish then @alice $prompt "start"; '
+        'if @alice@TESTINST #turn_finish then @bob $prompt "next".'
+    )
+    rule = make_rule(service, "user:7", script, canvas_id="canvas-c")
+    service.set_enabled(owner_id="user:7", rule_id=rule["rule_id"], enabled=True)
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert len(adapter.prompt_calls) == 1
+    execs = service.store.list_execs("user:7")
+    assert execs[0]["state"] == "active"
+    exec_id = execs[0]["exec_id"]
+
+    service.close_canvas("user:7", "canvas-c")
+    assert service.store.get_exec("user:7", exec_id)["state"] == "disabled"
+
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert len(adapter.prompt_calls) == 1  # closed Canvas contributed nothing
+
+
+def test_delete_rule_removes_it_and_settles_inflight(tmp_path):
+    """Deleting a Canvas node's rule leaves no rule and no running execution."""
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+    rule = make_rule(service, "user:7", 'if @agent_any #turn_finish then @alice $prompt "hi".')
+    service.set_enabled(owner_id="user:7", rule_id=rule["rule_id"], enabled=True)
+    _prompt_exec(service, rule)
+
+    with pytest.raises(HalStoreError):
+        service.delete_rule("user:7", rule["rule_id"], canvas_id="another-canvas")
+
+    removed = service.delete_rule("user:7", rule["rule_id"], canvas_id=TEST_CANVAS_ID)
+    assert removed["rule_id"] == rule["rule_id"]
+    assert service.store.get_rule("user:7", rule["rule_id"]) is None
+    assert service.store.get_exec("user:7", "hx1")["state"] == "disabled"
+
+
+def test_delete_canvas_removes_every_bound_rule(tmp_path):
+    feed = FakeSessionStore()
+    service, _ = make_service(tmp_path, feed)
+    script = 'if @agent_any #turn_finish then @alice $prompt "hi".'
+    one = make_rule(service, "user:7", script, name="one", canvas_id="canvas-d")
+    two = make_rule(service, "user:7", script, name="two", canvas_id="canvas-d")
+    service.set_enabled(owner_id="user:7", rule_id=one["rule_id"], enabled=True)
+    service.set_enabled(owner_id="user:7", rule_id=two["rule_id"], enabled=True)
+
+    assert service.delete_canvas("user:7", "canvas-d") == 2
+    assert service.store.get_rule("user:7", one["rule_id"]) is None
+    assert service.store.get_rule("user:7", two["rule_id"]) is None
+    assert service.store.get_canvas("user:7", "canvas-d") is None
+
+
+def test_api_delete_rule_guards_the_canvas(tmp_path):
+    feed = FakeSessionStore()
+    service, _ = make_service(tmp_path, feed)
+    server = FakeServer(service)
+    script = 'if @agent_any #turn_finish then @alice $prompt "hi".'
+
+    async def scenario():
+        async with api_client(server) as client:
+            created = await client.post("/hal/rules", json={
+                "name": "n1", "script": script,
+                "canvas_id": TEST_CANVAS_ID, "node_id": "node-api-delete",
+            })
+            rule_id = (await created.json())["rule"]["rule_id"]
+            wrong = await client.delete(f"/hal/rules/{rule_id}?canvas_id=other-canvas")
+            assert wrong.status == 409
+            still_there = await client.get("/hal/rules")
+            assert len((await still_there.json())["rules"]) == 1
+            deleted = await client.delete(f"/hal/rules/{rule_id}?canvas_id={TEST_CANVAS_ID}")
+            assert deleted.status == 200
+            gone = await client.get("/hal/rules")
+            assert (await gone.json())["rules"] == []
+
+    asyncio.run(scenario())
+
+
 # HASHI-Fingerprint: hfp_9717a97af9924e26925d98bfde62bb3d

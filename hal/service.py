@@ -18,6 +18,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -81,6 +82,16 @@ def _retry_backoff(attempts: int) -> float:
     return min(RETRY_BASE_SECONDS * (2.0 ** max(0, attempts - 1)), RETRY_MAX_SECONDS)
 
 SCHEMA_ID = "hashi.hal/v1"
+_CANVAS_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$")
+
+
+def _canvas_ref(value: str | None, field: str) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if not _CANVAS_REF.match(text):
+        raise HalStoreError(f"{field} is invalid")
+    return text
 
 
 class HalService:
@@ -111,14 +122,27 @@ class HalService:
 
     # ------------------------------------------------------------------ API
 
-    def status(self) -> dict[str, Any]:
+    def status(self, owner_id: str | None = None) -> dict[str, Any]:
         enabled = self.store.enabled_rule_count()
+        active_canvas = None
+        canvases: list[dict[str, Any]] = []
+        if owner_id:
+            active_canvas = self.store.active_canvas_id(owner_id)
+            canvases = self.store.list_canvases(owner_id)
+        dispatchable = sum(
+            int(canvas.get("enabled_count") or 0)
+            for canvas in canvases
+            if canvas.get("active") and str(canvas.get("state")) == "open"
+        ) if owner_id else None
         return {
             "ok": True,
             "schema": SCHEMA_ID,
             "available": True,
             "instance_id": getattr(self.session_store, "instance_id", None),
             "enabled_rule_count": enabled,
+            "active_canvas_id": active_canvas,
+            "canvas_count": len(canvases) if owner_id else None,
+            "dispatchable_rule_count": dispatchable,
             "runtime_loop_running": self._loop_task is not None and not self._loop_task.done(),
             "event_availability": {
                 event: {
@@ -149,16 +173,36 @@ class HalService:
         rule_id: str | None = None,
         expected_revision: int | None = None,
         migration_key: str | None = None,
+        canvas_id: str | None = None,
+        node_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         result = validate_script(script)
         if not result["ok"]:
             raise HalStoreError(result["error"] or "invalid HAL script")
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        node_id = _canvas_ref(node_id, "node_id")
+        if node_id and not canvas_id:
+            bound = self.store.get_rule(owner_id, rule_id) if rule_id else None
+            canvas_id = str(bound.get("canvas_id") or "").strip() if bound else None
+            if not canvas_id:
+                raise HalStoreError("canvas_id is required when node_id is given")
+        if canvas_id:
+            # The rule's canvas must exist in the lifecycle registry before a
+            # rule can point at it; this does not change the active canvas.
+            self.store.ensure_canvas(owner_id, canvas_id)
         # Idempotent migration create: a repeated create for the same source HEA
         # rule + target instance returns the SAME draft unchanged — it never
         # bumps revision, overwrites user edits, or disables an enabled rule.
         if rule_id is None and migration_key:
             existing = self.store.find_rule_by_migration_key(owner_id, migration_key)
             if existing is not None:
+                # Idempotent migration must also repair a legacy draft with no
+                # Canvas binding: the rule is visible on this Canvas, so bind it
+                # here rather than leaving a draft that can never be enabled.
+                if canvas_id and not str(existing.get("canvas_id") or "").strip():
+                    existing = self.store.set_rule_canvas(
+                        owner_id, str(existing["rule_id"]), canvas_id, node_id,
+                    ) or existing
                 return existing, False
         rule, created = self.store.upsert_rule(
             owner_id=owner_id,
@@ -167,6 +211,8 @@ class HalService:
             rule_id=rule_id,
             expected_revision=expected_revision,
             migration_key=migration_key,
+            canvas_id=canvas_id,
+            node_id=node_id,
         )
         if not created:
             # Saving a modification returns the rule to draft (disabled); settle
@@ -175,6 +221,26 @@ class HalService:
                 owner_id, rule["rule_id"], "rule saved as a new draft; execution settled"
             )
         return rule, created
+
+    def _canvas_binding_reason(self, rule: Mapping[str, Any]) -> str | None:
+        """Why this rule may not run, or None when its canvas is eligible.
+
+        The Canvas is the single source of truth: no rule runs unless it is
+        bound to a canvas, that canvas is open, and it is the owner's active
+        canvas. Only one canvas dispatches at a time, so switching canvases
+        can never leave another canvas's automation running behind it.
+        """
+        canvas_id = str(rule.get("canvas_id") or "").strip()
+        if not canvas_id:
+            return "rule has no canvas binding; save it on a Canvas before enabling"
+        canvas = self.store.get_canvas(str(rule.get("owner_id") or ""), canvas_id)
+        if canvas is None:
+            return "the rule's canvas is not registered; reopen the Canvas before enabling"
+        if str(canvas.get("state") or "") != "open":
+            return "the rule's canvas is closed; reopen the Canvas before enabling"
+        if not bool(canvas.get("active")):
+            return "the rule's canvas is not the active Canvas; open that Canvas before enabling"
+        return None
 
     async def enable_rule(
         self,
@@ -197,6 +263,9 @@ class HalService:
         # must never spend a board round-trip, and must never move a baseline.
         if expected_revision is not None and int(rule["revision"]) != expected_revision:
             raise HalStoreError("rule revision conflict; refresh before saving")
+        reason = self._canvas_binding_reason(rule)
+        if reason:
+            raise HalStoreError(reason)
         wb_baseline: int | None = None
         if _script_has_whiteboard_entry(rule["script"]):
             if self.whiteboard is None:
@@ -257,6 +326,9 @@ class HalService:
             return updated
 
         # --- enable path ---
+        reason = self._canvas_binding_reason(rule)
+        if reason:
+            raise HalStoreError(reason)
         result = validate_script(rule["script"])
         if not result["ok"]:
             raise HalStoreError(f"stored script no longer compiles: {result['error']}")
@@ -328,6 +400,8 @@ class HalService:
                 "script": rule["script"],
                 "revision": rule["revision"],
                 "enabled": bool(rule["enabled"]),
+                "canvas_id": rule.get("canvas_id"),
+                "node_id": rule.get("node_id"),
                 "created_at": rule["created_at"],
                 "updated_at": rule["updated_at"],
             }
@@ -386,6 +460,60 @@ class HalService:
         task = self._loop_task
         if task is not None and not task.done():
             task.cancel()
+
+    # --- canvas lifecycle ------------------------------------------------
+
+    def list_canvases(self, owner_id: str) -> list[dict[str, Any]]:
+        return self.store.list_canvases(owner_id)
+
+    def active_canvas(self, owner_id: str) -> str | None:
+        return self.store.active_canvas_id(owner_id)
+
+    def activate_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        if not canvas_id:
+            raise HalStoreError("canvas_id is required")
+        canvas = self.store.activate_canvas(owner_id, canvas_id)
+        self._note_rules_changed()
+        return canvas
+
+    def close_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        if not canvas_id:
+            raise HalStoreError("canvas_id is required")
+        # Settle in-flight executions first: a closed canvas must not keep
+        # dispatching through an already-created execution.
+        for rule in self.store.list_rules(owner_id):
+            if str(rule.get("canvas_id") or "").strip() == canvas_id:
+                self.store.mark_rule_execs_disabled(
+                    owner_id, str(rule["rule_id"]), "canvas closed; execution settled"
+                )
+        canvas = self.store.close_canvas(owner_id, canvas_id)
+        self._note_rules_changed()
+        return canvas
+
+    def delete_canvas(self, owner_id: str, canvas_id: str) -> int:
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        if not canvas_id:
+            raise HalStoreError("canvas_id is required")
+        removed = self.store.delete_canvas(owner_id, canvas_id)
+        self._note_rules_changed()
+        return removed
+
+    def delete_rule(
+        self, owner_id: str, rule_id: str, canvas_id: str | None = None
+    ) -> dict[str, Any]:
+        rule = self.store.get_rule(owner_id, rule_id)
+        if rule is None:
+            raise HalStoreError("rule not found")
+        expected_canvas = _canvas_ref(canvas_id, "canvas_id")
+        if expected_canvas:
+            bound = str(rule.get("canvas_id") or "").strip()
+            if bound != expected_canvas:
+                raise HalStoreError("rule does not belong to this canvas")
+        self.store.delete_rule(owner_id, rule_id)
+        self._note_rules_changed()
+        return rule
 
     def _note_rules_changed(self) -> None:
         if self._stopping:
@@ -481,6 +609,10 @@ class HalService:
             except (ValueError, KeyError, TypeError):
                 row["program"] = None
         execs = [row for row in execs if row.get("program") is not None]
+        # Canvas isolation also covers already-created executions: a workflow
+        # belonging to a rule that is not on the active canvas must not resume.
+        active_rule_ids = {str(rule["rule_id"]) for rule in rules}
+        execs = [row for row in execs if str(row.get("rule_id")) in active_rule_ids]
         execs_by_id = {str(e["exec_id"]): e for e in execs}
         receipts = await self._load_receipts(execs)
         consumed: dict[str, set[str]] = {}
@@ -512,6 +644,7 @@ class HalService:
             except (ValueError, KeyError, TypeError):
                 row["program"] = None
         execs = [row for row in execs if row.get("program") is not None]
+        execs = [row for row in execs if str(row.get("rule_id")) in active_rule_ids]
         execs_by_id = {str(e["exec_id"]): e for e in execs}
         receipts = await self._load_receipts(execs)
 
@@ -973,9 +1106,17 @@ class HalService:
 
     async def _load_enabled_rules(self, owner_id: str) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self.store.list_rules, owner_id)
+        # Canvas isolation: only the owner's active, open canvas dispatches.
+        # A closed or merely inactive canvas never contributes a rule, even
+        # when its rules are still enabled in storage.
+        active_canvas = await asyncio.to_thread(self.store.active_canvas_id, owner_id)
+        if not active_canvas:
+            return []
         loaded = []
         for row in rows:
             if not row["enabled"]:
+                continue
+            if str(row.get("canvas_id") or "").strip() != active_canvas:
                 continue
             try:
                 program = compile_hal(row["script"])
@@ -1549,6 +1690,13 @@ class HalService:
         """
         from hal.runtime import DispatchDirective
 
+        # Only executions of rules loaded for the active canvas may recover;
+        # an execution on another canvas is paused, not silently resumed.
+        active_rule_ids = {str(rule["rule_id"]) for rule in rules}
+        execs_by_id = {
+            exec_id: row for exec_id, row in execs_by_id.items()
+            if str(row.get("rule_id")) in active_rule_ids
+        }
         did_work = False
         now = self._clock()
         for exec_row in execs_by_id.values():
@@ -1723,8 +1871,11 @@ class HalService:
         0.1s fast loop).
         """
         execs = await asyncio.to_thread(self.store.list_active_execs, owner_id)
+        active_rule_ids = {str(rule["rule_id"]) for rule in rules}
         loaded: list[dict[str, Any]] = []
         for e in execs:
+            if str(e.get("rule_id")) not in active_rule_ids:
+                continue
             try:
                 e["program"] = program_from_json(json.loads(e["program_blob"]))
             except (ValueError, KeyError, TypeError):
@@ -2169,7 +2320,7 @@ async def handle_hal_status(server, request):
     service, error = _service_or_503(server)
     if error is not None:
         return error
-    return web.json_response(service.status(), headers={"Cache-Control": "no-store"})
+    return web.json_response(service.status(owner_id), headers={"Cache-Control": "no-store"})
 
 
 async def handle_hal_notices(server, request):
@@ -2253,6 +2404,8 @@ async def handle_hal_rules_post(server, request):
         rule_id = payload.get("rule_id")
         expected_revision = payload.get("expected_revision")
         migration_key = payload.get("migration_key")
+        canvas_id = payload.get("canvas_id")
+        node_id = payload.get("node_id")
         enable = bool(payload.get("enabled"))
         if not isinstance(name, str) or not isinstance(script, str):
             return web.json_response(
@@ -2262,6 +2415,11 @@ async def handle_hal_rules_post(server, request):
             return web.json_response(
                 {"ok": False, "error_code": "invalid_rule_id"}, status=400
             )
+        for value, field in ((canvas_id, "canvas_id"), (node_id, "node_id")):
+            if value is not None and not isinstance(value, str):
+                return web.json_response(
+                    {"ok": False, "error_code": f"invalid_{field}"}, status=400
+                )
         if migration_key is not None:
             if not isinstance(migration_key, str) or not migration_key.strip():
                 return web.json_response(
@@ -2285,6 +2443,8 @@ async def handle_hal_rules_post(server, request):
             rule_id=rule_id,
             expected_revision=expected_revision,
             migration_key=migration_key if rule_id is None else None,
+            canvas_id=canvas_id,
+            node_id=node_id,
         )
         if enable:
             await service.enable_rule(owner_id=owner_id, rule_id=rule["rule_id"])
@@ -2305,6 +2465,8 @@ async def handle_hal_rules_post(server, request):
                 "script": rule["script"],
                 "revision": rule["revision"],
                 "enabled": bool(rule["enabled"]),
+                "canvas_id": rule.get("canvas_id"),
+                "node_id": rule.get("node_id"),
                 "created_at": rule["created_at"],
                 "updated_at": rule["updated_at"],
             },
@@ -2381,6 +2543,134 @@ async def _handle_hal_rule_toggle(server, request, enabled: bool):
                 "enabled": bool(rule["enabled"]),
             },
         }
+    )
+
+
+async def handle_hal_rule_delete(server, request):
+    """Delete one rule together with its Canvas node binding.
+
+    Deleting the Canvas node must call this endpoint: the rule is settled and
+    removed, so no automation keeps running after its visible node is gone.
+    A supplied canvas_id is a hard guard against deleting a rule that belongs
+    to a different Canvas.
+    """
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    rule_id = request.match_info.get("rule_id")
+    canvas_id = (request.query.get("canvas_id") or "").strip() or None
+    try:
+        rule = service.delete_rule(owner_id, rule_id, canvas_id)
+    except HalStoreError as exc:
+        status = 404 if "not found" in str(exc) else 409
+        return web.json_response(
+            {"ok": False, "error_code": "hal_store_error", "detail": str(exc)},
+            status=status,
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "deleted": True,
+            "rule_id": rule["rule_id"],
+            "name": rule["name"],
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_hal_canvases_get(server, request):
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "active_canvas_id": service.active_canvas(owner_id),
+            "canvases": service.list_canvases(owner_id),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def _handle_hal_canvas_action(server, request, action: str):
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    canvas_id = request.match_info.get("canvas_id")
+    try:
+        if action == "activate":
+            canvas = service.activate_canvas(owner_id, canvas_id)
+        elif action == "open":
+            canvas = service.store.ensure_canvas(owner_id, canvas_id)
+        elif action == "close":
+            canvas = service.close_canvas(owner_id, canvas_id)
+        else:  # pragma: no cover - routes only register the three actions
+            return web.json_response(
+                {"ok": False, "error_code": "unknown_canvas_action"}, status=404
+            )
+    except HalStoreError as exc:
+        return web.json_response(
+            {"ok": False, "error_code": "hal_store_error", "detail": str(exc)},
+            status=400,
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "canvas": canvas,
+            "active_canvas_id": service.active_canvas(owner_id),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_hal_canvas_activate(server, request):
+    return await _handle_hal_canvas_action(server, request, "activate")
+
+
+async def handle_hal_canvas_open(server, request):
+    return await _handle_hal_canvas_action(server, request, "open")
+
+
+async def handle_hal_canvas_close(server, request):
+    return await _handle_hal_canvas_action(server, request, "close")
+
+
+async def handle_hal_canvas_delete(server, request):
+    """Delete a Canvas and every rule bound to it (explicit destruction)."""
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    canvas_id = request.match_info.get("canvas_id")
+    try:
+        removed = service.delete_canvas(owner_id, canvas_id)
+    except HalStoreError as exc:
+        return web.json_response(
+            {"ok": False, "error_code": "hal_store_error", "detail": str(exc)},
+            status=400,
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "canvas_id": canvas_id,
+            "deleted_rule_count": removed,
+        },
+        headers={"Cache-Control": "no-store"},
     )
 
 

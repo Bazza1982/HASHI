@@ -240,8 +240,16 @@ def make_service(tmp_path, *, board=None, peer=None, feed=None, clock=None, adap
     return service, adapter
 
 
+TEST_CANVAS = "test-canvas"
+
+
 def make_rule(service, script, name="rule"):
-    return service.upsert_rule(owner_id=OWNER, name=name, script=script)[0]
+    rule = service.upsert_rule(
+        owner_id=OWNER, name=name, script=script,
+        canvas_id=TEST_CANVAS, node_id=f"node-{name}",
+    )[0]
+    service.activate_canvas(OWNER, TEST_CANVAS)
+    return rule
 
 
 def enable(service, rule):

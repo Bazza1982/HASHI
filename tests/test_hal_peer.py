@@ -67,7 +67,9 @@ def test_peer_credential_failure_keeps_the_local_hal_loop_running(tmp_path, monk
         rule, _ = service.upsert_rule(
             owner_id=owner, name=target,
             script=f'if @temp@HALTEST-A #turn_finish then @temp@{target} $prompt "{target}".',
+            canvas_id="peer-canvas", node_id=f"node-{target}",
         )
+        service.activate_canvas(owner, "peer-canvas")
         service.set_enabled(owner_id=owner, rule_id=rule["rule_id"], enabled=True)
 
     session = store.ensure_default_session(owner_id=owner, agent_id="temp")
@@ -167,7 +169,9 @@ def test_authenticated_relay_recovers_after_disconnect_without_duplicate_dispatc
                             'if @temp@HALTEST-A #turn_finish then @temp@HALTEST-B $prompt "review"; '
                             'if @temp@HALTEST-B #turn_finish then @temp@HALTEST-A $prompt "finish".'
                         ),
+                        canvas_id="peer-canvas", node_id="node-round-trip",
                     )
+                    service.activate_canvas(owner, "peer-canvas")
                     service.set_enabled(owner_id=owner, rule_id=rule["rule_id"], enabled=True)
                     session = source.ensure_default_session(owner_id=owner, agent_id="temp")
                     initial = source.accept_run(
@@ -209,3 +213,4 @@ def test_authenticated_relay_recovers_after_disconnect_without_duplicate_dispatc
                     await asyncio.to_thread(thread.join, 5)
 
     asyncio.run(scenario())
+# HASHI-Fingerprint: hfp_c6b9ed4750544d29adc033e5f6af2ec7
