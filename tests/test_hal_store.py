@@ -424,4 +424,64 @@ def test_canvas_migration_disables_orphans_and_backfills_bindings(tmp_path):
         s.close()
 
 
+def test_node_verification_migration_distrusts_existing_canvas_bindings(tmp_path):
+    """An instance that already ran the Canvas migration must not trust it.
+
+    That build backfilled ``canvas_id``/``node_id`` from the migration key
+    without ever seeing the node, so the upgrade to this version has to mark
+    every one of those bindings unconfirmed — including the ones that already
+    look fully bound.
+    """
+    import sqlite3
+
+    path = tmp_path / "hal" / "hal_v1.sqlite"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE hal_rules (
+            rule_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
+            name TEXT NOT NULL, script TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            enable_cursor INTEGER, wb_enable_cursor INTEGER,
+            migration_key TEXT, canvas_id TEXT, node_id TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE hal_canvases (
+            owner_id TEXT NOT NULL, canvas_id TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'open', active INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL, PRIMARY KEY (owner_id, canvas_id)
+        );
+        """
+    )
+    now = "2026-11-29T00:00:00Z"
+    conn.execute(
+        "INSERT INTO hal_rules (rule_id, owner_id, name, script, revision, enabled, "
+        "migration_key, canvas_id, node_id, created_at, updated_at) "
+        "VALUES (?,?,?,?,1,1,?,?,?,?,?)",
+        ("hlbound", "user:7", "bound", SCRIPT, "canvas:canvas-1:node-1",
+         "canvas-1", "node-1", now, now),
+    )
+    conn.execute(
+        "INSERT INTO hal_canvases (owner_id, canvas_id, state, active, updated_at) "
+        "VALUES ('user:7','canvas-1','open',1,?)",
+        (now,),
+    )
+    conn.commit()
+    conn.close()
+
+    s = HalStore(path)
+    try:
+        rule = s.get_rule("user:7", "hlbound")
+        assert rule["canvas_id"] == "canvas-1"
+        assert rule["node_id"] == "node-1"
+        assert rule["node_verified"] == 0, "an inherited binding must not be trusted"
+        # Confirming it is an explicit, separate act.
+        s.activate_canvas("user:7", "canvas-1", node_ids=["node-1"])
+        assert s.get_rule("user:7", "hlbound")["node_verified"] == 1
+    finally:
+        s.close()
+
+
 # HASHI-Fingerprint: hfp_1a8547dce6b446f69a5d6009ef471ff1

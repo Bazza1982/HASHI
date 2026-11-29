@@ -82,6 +82,9 @@ def _retry_backoff(attempts: int) -> float:
     return min(RETRY_BASE_SECONDS * (2.0 ** max(0, attempts - 1)), RETRY_MAX_SECONDS)
 
 SCHEMA_ID = "hashi.hal/v1"
+# One Canvas document cannot exceed this many nodes; the activation node list
+# is bounded the same way so a malformed request cannot inflate the transaction.
+_MAX_CANVAS_NODES = 2000
 _CANVAS_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$")
 
 
@@ -238,6 +241,15 @@ class HalService:
         # and dispatches invisibly (the Canvas is supposed to be the whole set).
         if not str(rule.get("node_id") or "").strip():
             return "rule is not bound to a Canvas node; save it on a node before enabling"
+        # A node id is not proof the node exists: a legacy binding came from a
+        # migration key, and that node may have been deleted before the
+        # upgrade. Only a Canvas activation that reports its real node list can
+        # confirm a binding; until then the rule may not run.
+        if not int(rule.get("node_verified") or 0):
+            return (
+                "the rule's Canvas node is not confirmed yet; open the Canvas it "
+                "belongs to once so HAL can verify the node still exists"
+            )
         canvas = self.store.get_canvas(str(rule.get("owner_id") or ""), canvas_id)
         if canvas is None:
             return "the rule's canvas is not registered; reopen the Canvas before enabling"
@@ -407,6 +419,9 @@ class HalService:
                 "enabled": bool(rule["enabled"]),
                 "canvas_id": rule.get("canvas_id"),
                 "node_id": rule.get("node_id"),
+                # False means HAL has not confirmed this binding against the
+                # Canvas's real node list, so the rule cannot run yet.
+                "node_verified": bool(rule.get("node_verified")),
                 "created_at": rule["created_at"],
                 "updated_at": rule["updated_at"],
             }
@@ -474,11 +489,24 @@ class HalService:
     def active_canvas(self, owner_id: str) -> str | None:
         return self.store.active_canvas_id(owner_id)
 
-    def activate_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+    def activate_canvas(
+        self,
+        owner_id: str,
+        canvas_id: str,
+        node_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Activate one Canvas, confirming its rules against its real nodes.
+
+        ``node_ids`` is the Canvas document's node list. When supplied, the
+        activation also confirms (or stops) each bound rule in the same
+        transaction, so an unconfirmed legacy binding can never dispatch and a
+        binding whose node is gone stops with an explanation instead of
+        vanishing from the UI's point of view.
+        """
         canvas_id = _canvas_ref(canvas_id, "canvas_id")
         if not canvas_id:
             raise HalStoreError("canvas_id is required")
-        canvas = self.store.activate_canvas(owner_id, canvas_id)
+        canvas = self.store.activate_canvas(owner_id, canvas_id, node_ids=node_ids)
         self._note_rules_changed()
         return canvas
 
@@ -1134,6 +1162,10 @@ class HalService:
             # dispatch, even if a legacy row still says enabled. The atomic
             # admission below repeats this check inside the dispatch transaction.
             if not str(row.get("node_id") or "").strip():
+                continue
+            # An unconfirmed binding is a claim, not a node: it must never
+            # dispatch, even while its Canvas is open and active.
+            if not int(row.get("node_verified") or 0):
                 continue
             try:
                 program = compile_hal(row["script"])
@@ -2484,6 +2516,7 @@ async def handle_hal_rules_post(server, request):
                 "enabled": bool(rule["enabled"]),
                 "canvas_id": rule.get("canvas_id"),
                 "node_id": rule.get("node_id"),
+                "node_verified": bool(rule.get("node_verified")),
                 "created_at": rule["created_at"],
                 "updated_at": rule["updated_at"],
             },
@@ -2626,13 +2659,13 @@ async def _handle_hal_canvas_action(server, request, action: str):
         return error
     canvas_id = request.match_info.get("canvas_id")
     try:
-        if action == "activate":
-            canvas = service.activate_canvas(owner_id, canvas_id)
-        elif action == "open":
+        # Activation has its own handler: it also settles rule bindings against
+        # the Canvas's real node list, so it must not share this path.
+        if action == "open":
             canvas = service.open_canvas(owner_id, canvas_id)
         elif action == "close":
             canvas = service.close_canvas(owner_id, canvas_id)
-        else:  # pragma: no cover - routes only register the three actions
+        else:  # pragma: no cover - routes only register the two actions
             return web.json_response(
                 {"ok": False, "error_code": "unknown_canvas_action"}, status=404
             )
@@ -2653,7 +2686,75 @@ async def _handle_hal_canvas_action(server, request, action: str):
 
 
 async def handle_hal_canvas_activate(server, request):
-    return await _handle_hal_canvas_action(server, request, "activate")
+    """Activate a Canvas, optionally confirming its rules against its nodes.
+
+    ``{"nodes": ["node-a", ...]}`` is the Canvas document's node list. When it
+    is present, HAL settles every rule binding against it in the activation
+    transaction; when it is absent HAL activates without confirming anything,
+    so unconfirmed bindings keep not dispatching.
+    """
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    canvas_id = request.match_info.get("canvas_id")
+    node_ids: list[str] | None = None
+    if request.can_read_body:
+        try:
+            payload = await request.json()
+        except Exception:  # noqa: BLE001 - an empty or non-JSON body is "no nodes"
+            payload = None
+        if isinstance(payload, dict) and "nodes" in payload:
+            raw_nodes = payload.get("nodes")
+            if not isinstance(raw_nodes, list):
+                return web.json_response(
+                    {"ok": False, "error_code": "canvas_nodes_invalid",
+                     "detail": "nodes must be a list of node ids"},
+                    status=400,
+                )
+            if len(raw_nodes) > _MAX_CANVAS_NODES:
+                return web.json_response(
+                    {"ok": False, "error_code": "canvas_nodes_invalid",
+                     "detail": "too many canvas nodes"},
+                    status=400,
+                )
+            cleaned: list[str] = []
+            for item in raw_nodes:
+                if not isinstance(item, str):
+                    return web.json_response(
+                        {"ok": False, "error_code": "canvas_nodes_invalid",
+                         "detail": "every node id must be a string"},
+                        status=400,
+                    )
+                value = item.strip()
+                if not value:
+                    continue
+                if len(value) > 160:
+                    return web.json_response(
+                        {"ok": False, "error_code": "canvas_nodes_invalid",
+                         "detail": "node id is too long"},
+                        status=400,
+                    )
+                cleaned.append(value)
+            node_ids = cleaned
+    try:
+        canvas = service.activate_canvas(owner_id, canvas_id, node_ids=node_ids)
+    except HalStoreError as exc:
+        return web.json_response(
+            {"ok": False, "error_code": "hal_store_error", "detail": str(exc)},
+            status=400,
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "canvas": canvas,
+            "active_canvas_id": service.active_canvas(owner_id),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def handle_hal_canvas_open(server, request):

@@ -2010,6 +2010,43 @@ def test_api_delete_rule_guards_the_canvas(tmp_path):
     asyncio.run(scenario())
 
 
+def test_api_activation_confirms_rules_against_the_reported_nodes(tmp_path):
+    """The activate endpoint carries the Canvas's node list, and nothing else does."""
+    _write_legacy_canvas_store(tmp_path / "hal" / "hal_v1.sqlite")
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+    server = FakeServer(service)
+
+    async def scenario():
+        async with api_client(server) as client:
+            # A malformed node list is refused instead of being ignored.
+            bad = await client.post("/hal/canvases/canvas-1/activate", json={"nodes": "nope"})
+            assert bad.status == 400
+            assert (await bad.json())["error_code"] == "canvas_nodes_invalid"
+
+            # No node list: activation only, the binding stays unconfirmed.
+            bare = await client.post("/hal/canvases/canvas-1/activate", json={})
+            assert bare.status == 200
+            pending = await client.get("/hal/rules")
+            assert (await pending.json())["rules"][0]["node_verified"] is False
+
+            # With the real node list the same rule is confirmed.
+            ok = await client.post(
+                "/hal/canvases/canvas-1/activate", json={"nodes": ["node-1"]},
+            )
+            assert ok.status == 200
+            payload = await ok.json()
+            assert payload["canvas"]["verification"]["confirmed_rule_ids"] == ["hllegacy"]
+            confirmed = await client.get("/hal/rules")
+            assert (await confirmed.json())["rules"][0]["node_verified"] is True
+
+    asyncio.run(scenario())
+    run(service._process_owner("user:7"))  # adopt the live feed position
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert len(adapter.prompt_calls) == 1
+
+
 def test_restart_keeps_a_closed_canvas_stopped(tmp_path):
     """Round-1 P1: reopening the store must not resume a closed Canvas."""
     path = tmp_path / "hal" / "hal_v1.sqlite"
@@ -2115,6 +2152,143 @@ def test_rule_without_a_canvas_node_cannot_enable_or_dispatch(tmp_path):
     # A legacy row enabled without a node (state the UI can no longer produce)
     # must not dispatch either.
     service.store.set_enabled("user:7", bare["rule_id"], True)
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert adapter.prompt_calls == []
+
+
+def _write_legacy_canvas_store(path, *, rule_id="hllegacy", node_id="node-1",
+                               canvas_id="canvas-1"):
+    """Write a pre-Canvas store whose rule names its node only in the key."""
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE hal_rules (
+            rule_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
+            name TEXT NOT NULL, script TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            enable_cursor INTEGER, wb_enable_cursor INTEGER,
+            migration_key TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        """
+    )
+    now = "2026-11-29T00:00:00Z"
+    conn.execute(
+        "INSERT INTO hal_rules (rule_id, owner_id, name, script, revision, enabled, "
+        "migration_key, created_at, updated_at) VALUES (?,?,?,?,1,1,?,?,?)",
+        (
+            rule_id, "user:7", "legacy",
+            'if @agent_any #turn_finish then @alice $prompt "hi".',
+            f"canvas:{canvas_id}:{node_id}", now, now,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_unconfirmed_legacy_binding_never_dispatches_before_the_canvas_opens(tmp_path):
+    """Round-3 P1: an inferred node binding is a claim, not a live node.
+
+    The upgrade backfills canvas_id/node_id from the migration key, but the
+    node it names may already be deleted. Until a Canvas activation reports the
+    Canvas's real nodes, that rule must not dispatch — and it must not be
+    silently destroyed either: opening the Canvas with the node present brings
+    it back.
+    """
+    _write_legacy_canvas_store(tmp_path / "hal" / "hal_v1.sqlite")
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+
+    migrated = service.store.get_rule("user:7", "hllegacy")
+    # The upgrade adopted canvas-1 as the active Canvas, so the rule looks
+    # runnable from every older check — only the missing confirmation blocks it.
+    assert service.store.active_canvas_id("user:7") == "canvas-1"
+
+    # The upgrade happened on a running instance: one pass adopts the feed
+    # position, and the next event is the first one a legacy rule could see.
+    run(service._process_owner("user:7"))
+
+    # The behaviour that matters first: no dispatch before the Canvas is opened.
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert adapter.prompt_calls == []
+    assert service.store.list_execs("user:7") == []
+
+    assert migrated["canvas_id"] == "canvas-1"
+    assert migrated["node_id"] == "node-1"
+    assert migrated["enabled"] == 1
+    assert migrated["node_verified"] == 0
+
+    with pytest.raises(HalStoreError) as excinfo:
+        service.set_enabled(owner_id="user:7", rule_id="hllegacy", enabled=True)
+    assert "not confirmed" in str(excinfo.value)
+
+    # Opening the Canvas with its real nodes confirms the binding; dispatch
+    # resumes for the same rule without recreating anything.
+    activated = service.activate_canvas(
+        "user:7", "canvas-1", node_ids=["node-0", "node-1"],
+    )
+    verification = activated["verification"]
+    assert verification["confirmed_rule_ids"] == ["hllegacy"]
+    assert verification["stopped_rules"] == []
+    assert service.store.get_rule("user:7", "hllegacy")["node_verified"] == 1
+
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert len(adapter.prompt_calls) == 1
+
+
+def test_activation_stops_a_rule_whose_node_is_gone(tmp_path):
+    """Round-3 P1: opening the Canvas proves the node is gone and stops the rule."""
+    _write_legacy_canvas_store(tmp_path / "hal" / "hal_v1.sqlite")
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+
+    # One pass adopts the live feed position, as on the upgraded instance.
+    run(service._process_owner("user:7"))
+
+    # The reviewer's case: the node was deleted before the upgrade and the
+    # Workbench never opened this Canvas. Nothing may dispatch.
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert adapter.prompt_calls == []
+
+    activated = service.activate_canvas("user:7", "canvas-1", node_ids=["node-2"])
+
+    # The node is gone, so the rule must not run once the Canvas is open either.
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert adapter.prompt_calls == []
+
+    verification = activated["verification"]
+    assert verification["confirmed_rule_ids"] == []
+    assert [item["rule_id"] for item in verification["stopped_rules"]] == ["hllegacy"]
+
+    rule = service.store.get_rule("user:7", "hllegacy")
+    assert rule["enabled"] == 0
+    assert rule["node_verified"] == 0
+    notices = service.store.list_notices("user:7")
+    assert any(n["kind"] == "canvas_node_missing" for n in notices)
+
+    # The rule is stopped, not deleted: restoring the node re-confirms it.
+    service.activate_canvas("user:7", "canvas-1", node_ids=["node-1"])
+    assert service.store.get_rule("user:7", "hllegacy")["node_verified"] == 1
+
+
+def test_activation_without_a_node_list_does_not_confirm_anything(tmp_path):
+    """A caller that sends no nodes cannot silently bless every binding."""
+    _write_legacy_canvas_store(tmp_path / "hal" / "hal_v1.sqlite")
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+
+    activated = service.activate_canvas("user:7", "canvas-1")
+    assert "verification" not in activated
+    assert service.store.get_rule("user:7", "hllegacy")["node_verified"] == 0
     feed.add_event(agent_id="lily")
     run(service._process_owner("user:7"))
     assert adapter.prompt_calls == []
