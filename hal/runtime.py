@@ -105,6 +105,7 @@ def validate_script(script: str) -> dict[str, Any]:
             "line": exc.line,
             "column": exc.column,
             "workflows": [],
+            "teams": [],
             "diagnostics": [],
         }
     workflows = []
@@ -121,7 +122,7 @@ def validate_script(script: str) -> dict[str, Any]:
                     "source_agent": rule.source_agent,
                     "action_kind": rule.action.kind,
                     "action_target": rule.action.target,
-                    "conditions": [{"key": key, "value": value} for key, value in rule.conditions],
+                    "conditions": [condition_summary(item) for item in rule.conditions],
                     "entry": stage_index == 0,
                     "event_available": available,
                     "event_source": reason,
@@ -167,6 +168,10 @@ def validate_script(script: str) -> dict[str, Any]:
         "line": None,
         "column": None,
         "workflows": workflows,
+        "teams": [
+            {"name": name, "members": list(members)}
+            for name, members in getattr(program, "teams", ())
+        ],
         "diagnostics": diagnostics,
     }
 
@@ -637,6 +642,37 @@ def rule_waits_for_whiteboard(program) -> bool:
     return False
 
 
+def condition_summary(condition) -> dict[str, Any]:
+    """One condition for the validate response; ``in`` keeps its members."""
+    return {
+        "key": condition.key,
+        "op": condition.op,
+        "value": condition.value,
+        "team": condition.team,
+        "members": list(condition.members),
+    }
+
+
+def condition_to_json(condition) -> list[Any]:
+    """Frozen shape: ``key="value"`` keeps the legacy [key, value] pair."""
+    if condition.op == "equals":
+        return [condition.key, condition.value]
+    return [condition.key, condition.op, condition.team or "", list(condition.members)]
+
+
+def condition_from_json(item) -> Any:
+    from hal.language import HALCondition
+
+    if isinstance(item, (list, tuple)) and len(item) == 2:
+        return HALCondition(key=str(item[0]), op="equals", value=str(item[1]))
+    return HALCondition(
+        key=str(item[0]),
+        op=str(item[1]),
+        team=str(item[2]) or None,
+        members=tuple(str(member) for member in item[3]) if len(item) > 3 else (),
+    )
+
+
 def program_to_json(program) -> list[Any]:
     """Freeze a compiled program so an execution keeps its creating revision."""
     return [
@@ -649,7 +685,7 @@ def program_to_json(program) -> list[Any]:
                 "action_value": rule.action.value,
                 "terminator": rule.terminator,
                 "line": rule.line,
-                "conditions": [list(pair) for pair in rule.conditions],
+                "conditions": [condition_to_json(item) for item in rule.conditions],
             }
             for rule in workflow
         ]
@@ -675,8 +711,8 @@ def program_from_json(blob: Any):
                 terminator=item["terminator"],
                 line=int(item["line"]),
                 conditions=tuple(
-                    (str(pair[0]), str(pair[1]))
-                    for pair in item.get("conditions") or ()
+                    condition_from_json(entry)
+                    for entry in item.get("conditions") or ()
                 ),
             )
             for item in workflow

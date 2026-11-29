@@ -143,7 +143,7 @@ if #whiteboard_stage where [project="Hashi", to_stage="in_review"] then
 if @agent_any #turn_finish then @{implementer} $prompt "【整改】{card_id}：{next_step}".
 ```
 
-- **条件**：`where [key="value", ...]`，可用键为 `project`、`from_stage`、`to_stage`、`category`，取值来自事件本身；阶段名是作者数据，代码里不写死，白板新增自定义阶段无需改 HAL。
+- **条件**：`where [key="value", ...]`，可用键为 `project`、`from_stage`、`to_stage`、`category`，取值来自事件本身；阶段名是作者数据，代码里不写死，白板新增自定义阶段无需改 HAL。角色字段见 §3.7。
 - **变量**：`{card_id}`、`{work_key}`、`{project}`、`{from_stage}`、`{to_stage}`、`{revision}`、`{round}`、`{max_rounds}`、`{implementer}`、`{reviewer}`、`{tester}`、`{pr_url}`、`{head_sha}`、`{last_verdict}`、`{test_env}`、`{next_step}`。
 - **角色路由**：`@{reviewer}` / `@{implementer}` / `@{tester}` 取卡片上该字段的值；写 `yun` 即本实例，写 `yun@hashi6` 走既有点对点通道。字段为空时如实失败，不猜测接收人。
 - **幂等**：同一张卡的同一 `revision` 只派发一次（键为 `<card_id>:rev:<revision>`）。
@@ -152,6 +152,24 @@ if @agent_any #turn_finish then @{implementer} $prompt "【整改】{card_id}：
 - **游标**：启用规则时只记下当前白板位置，不重放历史；与 Agent Run 事件游标互相独立。出现缺口（事件已被清理）时按白板契约改读卡片当前状态，缺口之前的跃迁无法重放也不假装重放。
 - **阶段表**：门禁与返工预算的判定每次都读白板的当前定义，不使用缓存——白板主人随时可以改定义，旧表会让自动化穿过刚加上的门禁。
 - **配置**：`HASHI_HAL_WHITEBOARD_URL`（默认 `http://127.0.0.1:4417`，设为空字符串即停用该事件源）、`HASHI_HAL_WHITEBOARD_TOKEN`（`key` 模式下的 Bearer 令牌）。
+
+### 3.7 逻辑分组 `@@team` 与按角色过滤（v3a）
+
+多条并行 Lane 共用同一项目时，用 `define` 把一组 Agent 命名，再按卡片上的角色字段过滤：
+
+```hal
+define @@lane2 = [@may@HASHI4, @lin_yueru@HASHI4].
+if #whiteboard_stage where [implementer in @@lane2, to_stage="in_review"] then @lin_yueru@HASHI4 $prompt "卡片 {card_id} 待复审，HEAD {head_sha}".
+if #whiteboard_stage where [reviewer in @@lane2, to_stage="changes_requested"] then @may@HASHI4 $prompt "卡片 {card_id} 需整改（第 {round}/{max_rounds} 轮）".
+```
+
+- **声明**：`define @@name = [成员, ...].`，组名格式 `@@[A-Za-z_][A-Za-z0-9_-]*`，成员为 `@agent` 或 `@agent@instance`，至少一个。同一组名不得重复声明；引用未声明的组在编译期报错（带行号/列号）。作用域是本脚本，不含 `define` 的旧脚本语义完全不变。
+- **角色条件键**：`implementer`、`reviewer`、`tester`、`actor`，可与 `project`、`from_stage`、`to_stage`、`category` 自由组合，全部 AND。
+- **两种写法**：`implementer="may"`（等价比较）与 `implementer in @@lane2`（成员归属）；`in` 只用于角色字段。
+- **身份归一化（防手抖）**：角色字段比较的是归一化后的 Agent 基本名——去掉前导 `@` 与 `@instance` 后缀、忽略大小写。因此卡片上写成 `may`、`@may@HASHI4`、甚至误写成 `may@HASHI7` 都能命中 `@may@HASHI4` 这条规则，不会因为手抖漏触发。空值永不匹配；事件里缺少该字段也永不匹配。
+- **Lane 隔离**：各组员集合互不相交时，一条跃迁只会命中本 Lane 的规则；归一化只吸收后缀差异，不会把一个 Agent 变成另一个 Agent。
+- **冻结**：`in @@team` 的成员在编译期展开并随执行冻结，之后修改脚本里的组定义不会改变已在跑的执行。
+- **诊断**：`/api/hal/validate` 的返回包含 `teams` 摘要（组名与成员），条件里带 `op`（`equals`/`in`）、`team` 与 `members`。
 
 ## 4. `.` 与 `;`：最重要的执行规则
 
