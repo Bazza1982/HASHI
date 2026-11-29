@@ -74,7 +74,7 @@ def rule_row(script: str = BATCH) -> dict:
     }
 
 
-def plan(trigger, cards, receipts=(), rules=None):
+def plan(trigger, cards, receipts=(), rules=None, reserved=()):
     return plan_for_trigger(
         trigger,
         rules if rules is not None else [rule_row()],
@@ -83,6 +83,7 @@ def plan(trigger, cards, receipts=(), rules=None):
         set(),
         cards=cards,
         batch_receipts=list(receipts),
+        batch_reserved=list(reserved),
     )
 
 
@@ -129,6 +130,27 @@ def test_idle_target_requires_a_declared_team():
     with pytest.raises(HALSyntaxError) as excinfo:
         compile_hal('if #whiteboard_stage then @idle(@@ghost) $prompt "x".')
     assert "@@ghost" in str(excinfo.value)
+
+
+def test_inline_idle_pool_compiles_and_freezes_its_members():
+    """``@idle([@a, @b@HASHI4])`` is the card's original inline form."""
+    program = compile_hal(
+        'if #whiteboard_stage where [to_stage="merged", stage_count>=4] '
+        'then @idle([@qa, @b@HASHI4]) $prompt "inline {stage_count}".'
+    )
+    action = program.workflows[0][0].action
+    assert action.target == "@idle([@qa, @b@HASHI4])"
+    assert action.idle_team is None
+    assert action.idle_members == ("@qa", "@b@HASHI4")
+
+
+@pytest.mark.parametrize("inner", ["", "@qa,", "qa", "@qa, qa b"])
+def test_inline_idle_pool_rejects_invalid_members(inner):
+    """The inline form shares the team form's member validation, not its own."""
+    with pytest.raises(HALSyntaxError):
+        compile_hal(
+            'if #whiteboard_stage then @idle([' + inner + ']) $prompt "x".'
+        )
 
 
 def test_idle_target_freezes_team_members():
@@ -252,6 +274,24 @@ if #whiteboard_stage where [project="Hashi", to_stage="merged", stage_count>=4] 
 
 def test_unreadable_board_never_guesses_a_batch():
     creates, _, _ = plan(stage_trigger(), None)
+    assert creates == []
+
+
+def test_a_waiting_batch_reserves_its_cards_from_a_new_batch():
+    """A queued batch has no ledger rows yet; its cards still must not re-count.
+
+    Without the reservation the fifth card sees five un-counted cards and opens
+    a second, overlapping batch while the first is still waiting.
+    """
+    cards = [card(f"c{i}") for i in range(1, 6)]
+    reserved = [ledger_row(cid) for cid in ("c1", "c2", "c3", "c4")]
+
+    creates, _, _ = plan(stage_trigger("c5", seq=5), cards, reserved=reserved)
+    assert creates == []  # c1..c4 are held by the waiting batch, leaving one
+
+    # Once the waiting batch is accepted it becomes a ledger row; the held set
+    # simply moves from reservation to ledger and the threshold is still unmet.
+    creates, _, _ = plan(stage_trigger("c5", seq=5), cards, receipts=reserved)
     assert creates == []
 
 

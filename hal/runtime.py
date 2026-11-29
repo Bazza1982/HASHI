@@ -198,6 +198,7 @@ def plan_for_trigger(
     current_instance: str | None = None,
     cards: Sequence[Mapping[str, Any]] | None = None,
     batch_receipts: Sequence[Mapping[str, Any]] | None = None,
+    batch_reserved: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[list[CreateIntent], list[AdvanceIntent], list[Hint]]:
     """Compute deterministic intents for one trigger. No side effects.
 
@@ -205,6 +206,12 @@ def plan_for_trigger(
     already counted into earlier batches of this rule. Both are only needed for
     ``stage_count`` aggregation; without them such a rule cannot match, because
     the count would be a guess.
+
+    ``batch_reserved`` are cards held by a batch that is still waiting (its
+    dispatch was queued, not accepted). Counting only accepted batches let a
+    fifth card build a second, overlapping batch while the first was still
+    queued; a reservation keeps those cards out of any new batch until the
+    waiting one is accepted (ledger) or terminates (released).
     """
     creates: list[CreateIntent] = []
     advances: list[AdvanceIntent] = []
@@ -246,6 +253,12 @@ def plan_for_trigger(
                         to_stage = str((trigger.context or {}).get("to_stage") or "") or None
                     already = _counted_cards(
                         batch_receipts,
+                        rule_id=str(rule_row.get("rule_id") or ""),
+                        workflow_index=workflow_index,
+                        stage=to_stage,
+                    )
+                    already |= _counted_cards(
+                        batch_reserved,
                         rule_id=str(rule_row.get("rule_id") or ""),
                         workflow_index=workflow_index,
                         stage=to_stage,
@@ -428,11 +441,13 @@ def _counted_cards(
     workflow_index: int,
     stage: str | None,
 ) -> set[str]:
-    """Cards THIS rule/workflow/stage already counted into an earlier batch.
+    """Cards THIS rule/workflow/stage already holds: counted or still waiting.
 
     The ledger is read for every rule, so the scope must be applied here: one
     rule's dispatched cards never satisfy another rule's threshold, and the same
-    stage reached by a different workflow is a different batch.
+    stage reached by a different workflow is a different batch. Waiting batches
+    arrive in the same shape (they are built from the active executions' frozen
+    context), so one filter serves both.
     """
     counted: set[str] = set()
     for row in batch_receipts or ():
@@ -762,11 +777,12 @@ def entry_rule_observers(
     """
     from hal.language import COUNT_CONDITION_KEYS, _as_conditions
 
-    event = _trigger_as_hal_event(trigger)
-    observer = False
+    observers = observer_rules_for(trigger, rules, current_instance=current_instance)
+    observer_ids = {id(rule) for rule in observers}
     other = False
+    event = _trigger_as_hal_event(trigger)
     for rule_row in rules:
-        if not rule_row.get("enabled"):
+        if not rule_row.get("enabled") or id(rule_row) in observer_ids:
             continue
         program = rule_row.get("program")
         if program is None:
@@ -777,29 +793,60 @@ def entry_rule_observers(
             entry = workflow[0]
             if entry.event != trigger.event:
                 continue
-            conditions = _as_conditions(entry.conditions)
-            counts = any(condition.key in COUNT_CONDITION_KEYS for condition in conditions)
-            if counts:
-                # The aggregate is computed by the planner, from the board's own
-                # cards, so it cannot be evaluated here. Judge the rule by every
-                # OTHER condition: an observer is "this rule, minus its count".
-                probe = dataclass_replace(
-                    entry,
-                    conditions=tuple(
-                        condition
-                        for condition in conditions
-                        if condition.key not in COUNT_CONDITION_KEYS
-                    ),
-                )
-            else:
-                probe = entry
-            if not entry_matches(probe, event, current_instance=current_instance):
-                continue
-            if counts:
-                observer = True
-            else:
+            if entry_matches(entry, event, current_instance=current_instance):
                 other = True
-    return observer, other
+    return bool(observers), other
+
+
+def observer_rules_for(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    current_instance: str | None = None,
+) -> list[Mapping[str, Any]]:
+    """The aggregate rules this trigger matches, judged WITHOUT their count.
+
+    An observer counts cards the board already holds, so the gate cannot stop it
+    — but neither can a same-stage ordinary rule sharing the event suppress it.
+    Returning the rules (not just a boolean) lets the service dispatch exactly
+    these while the ordinary rules keep the gate's full stop.
+    """
+    from hal.language import COUNT_CONDITION_KEYS, _as_conditions
+
+    event = _trigger_as_hal_event(trigger)
+    observers: list[Mapping[str, Any]] = []
+    for rule_row in rules:
+        if not rule_row.get("enabled"):
+            continue
+        program = rule_row.get("program")
+        if program is None:
+            continue
+        counts = any(
+            _batch_conditions(workflow[0]) for workflow in program.workflows if workflow
+        )
+        if not counts:
+            continue
+        for workflow in program.workflows:
+            if not workflow:
+                continue
+            entry = workflow[0]
+            if entry.event != trigger.event:
+                continue
+            # The aggregate is computed by the planner, from the board's own
+            # cards, so it cannot be evaluated here. Judge the rule by every
+            # OTHER condition: an observer is "this rule, minus its count".
+            probe = dataclass_replace(
+                entry,
+                conditions=tuple(
+                    condition
+                    for condition in _as_conditions(entry.conditions)
+                    if condition.key not in COUNT_CONDITION_KEYS
+                ),
+            )
+            if entry_matches(probe, event, current_instance=current_instance):
+                observers.append(rule_row)
+                break
+    return observers
 
 
 def halted_execs_for(

@@ -24,7 +24,8 @@ CONTEXT_EVENTS = frozenset({"#whiteboard_stage"})
 AGENT = r"@[A-Za-z_][A-Za-z0-9_-]*(?:@[A-Za-z_][A-Za-z0-9_-]*)?"
 ROLE_TARGET = re.compile(r"^@\{(?P<role>[a-z_]+)\}$")
 TARGET = (
-    rf"(?:{AGENT}|@\{{[a-z_]+\}}|@idle\(@@[A-Za-z_][A-Za-z0-9_-]*\))"
+    rf"(?:{AGENT}|@\{{[a-z_]+\}}|@idle\(@@[A-Za-z_][A-Za-z0-9_-]*\)"
+    rf"|@idle\(\[[^\]]*\]\))"
 )
 WHEN = re.compile(
     rf"^if\s+(?:(?P<agent>{AGENT})\s+)?(?P<event>\#[a-z_]+)"
@@ -56,9 +57,11 @@ COUNT_OPERATORS = {">=": "count_ge", "==": "count_eq", ">": "count_gt"}
 ROLE_CONDITION_KEYS = frozenset({"implementer", "reviewer", "tester", "actor"})
 TEAM = r"@@[A-Za-z_][A-Za-z0-9_-]*"
 TEAM_NAME = re.compile(rf"^{TEAM}$")
-# ``@idle(@@team)`` routes to the first idle member of a declared team. The
-# membership is frozen at compile time; only the busy check is live.
+# ``@idle(@@team)`` routes to the first idle member of a declared team; the
+# inline form ``@idle([@a, @b@HASHI4])`` names the candidates directly. Both
+# freeze their membership at compile time; only the busy check is live.
 IDLE_TEAM_TARGET = re.compile(rf"^@idle\((?P<team>{TEAM})\)$")
+IDLE_LIST_TARGET = re.compile(r"^@idle\(\[(?P<inner>[^\]]*)\]\)$")
 DEFINE = re.compile(
     rf"^define\s+(?P<name>{TEAM})\s*=\s*\[(?P<inner>[^\]]*)\]$",
     re.S,
@@ -277,27 +280,39 @@ def parse_team_definitions(
         name = match.group("name")
         if name in teams:
             raise _fail(source, position, f"HAL team already defined: {name}")
-        raw_members = [part.strip() for part in match.group("inner").split(",")]
-        members: list[str] = []
-        for member in raw_members:
-            if not member:
-                raise _fail(
-                    source, position,
-                    f"HAL team {name} must list Agent identities such as @may@HASHI4",
-                )
-            if not re.fullmatch(AGENT, member):
-                raise _fail(
-                    source, position,
-                    f"Invalid HAL team member in {name}: {member} "
-                    "(expected @agent or @agent@instance)",
-                )
-            if member not in members:
-                members.append(member)
-        if not members:
-            raise _fail(source, position, f"HAL team {name} needs at least one member")
-        teams[name] = tuple(members)
+        teams[name] = parse_agent_members(
+            source, position, match.group("inner"), label=f"HAL team {name}"
+        )
         definitions.add(index)
     return teams, definitions
+
+
+def parse_agent_members(
+    source: str, position: int, inner: str, *, label: str
+) -> tuple[str, ...]:
+    """Validate one comma-separated member list into frozen Agent identities.
+
+    Shared by ``define @@team = [...]`` and the inline ``@idle([...])`` form so
+    both accept exactly the same members and reject the same typos.
+    """
+    members: list[str] = []
+    for member in (part.strip() for part in inner.split(",")):
+        if not member:
+            raise _fail(
+                source, position,
+                f"{label} must list Agent identities such as @may@HASHI4",
+            )
+        if not re.fullmatch(AGENT, member):
+            raise _fail(
+                source, position,
+                f"Invalid HAL team member in {label}: {member} "
+                "(expected @agent or @agent@instance)",
+            )
+        if member not in members:
+            members.append(member)
+    if not members:
+        raise _fail(source, position, f"{label} needs at least one member")
+    return tuple(members)
 
 
 def _fail(source: str, position: int, message: str) -> HALSyntaxError:
@@ -401,6 +416,7 @@ def compile_hal(source: str) -> HALProgram:
                         f"({', '.join(sorted(CONTEXT_EVENTS))})",
                     )
             idle = IDLE_TEAM_TARGET.fullmatch(target)
+            idle_list = IDLE_LIST_TARGET.fullmatch(target)
             body = prompt.group("body")
             if card_context:
                 unknown = sorted({name for name in VAR.findall(body) if name not in PROMPT_VARS})
@@ -422,6 +438,17 @@ def compile_hal(source: str) -> HALProgram:
                     raise _fail(source, position, f"Team {team} has no members to route to")
                 action = HALAction(
                     "prompt", target, body, idle_team=team, idle_members=members
+                )
+            elif idle_list is not None:
+                action_offset = source.find(action_text, position)
+                members = parse_agent_members(
+                    source,
+                    action_offset if action_offset >= 0 else position,
+                    idle_list.group("inner"),
+                    label="@idle inline list",
+                )
+                action = HALAction(
+                    "prompt", target, body, idle_team=None, idle_members=members
                 )
             else:
                 action = HALAction("prompt", target, body)

@@ -887,19 +887,34 @@ class HalStore:
         return written
 
     def clear_batch_receipts_for_card_stage(
-        self, owner_id: str, card_id: str, stage: str
+        self,
+        owner_id: str,
+        card_id: str,
+        stage: str,
+        *,
+        entered_revision: int | None = None,
     ) -> int:
         """Forget a card's ledger rows for one stage.
 
         Called when the board reports the card ENTERING that stage again: a
         genuine re-entry is new work and must count again, while a plain content
         edit never produces a transition and therefore never clears the row.
+
+        ``entered_revision`` makes the entry identity explicit. A whole page of
+        transitions can be processed after the board already shows every card in
+        the stage, so the rows written for the batch carry revisions the older
+        events in that same page also describe. Only an entry NEWER than the
+        counted one (``revision`` is monotonically increasing per card) is a
+        real re-entry; an equal or older revision belongs to the batch that
+        already counted it and must not delete its own ledger.
         """
+        query = "DELETE FROM hal_batch_receipts WHERE owner_id=? AND card_id=? AND stage=?"
+        params: list[Any] = [owner_id, str(card_id), str(stage)]
+        if entered_revision is not None:
+            query += " AND (revision IS NULL OR revision < ?)"
+            params.append(int(entered_revision))
         with _LOCK:
-            cursor = self._conn.execute(
-                "DELETE FROM hal_batch_receipts WHERE owner_id=? AND card_id=? AND stage=?",
-                (owner_id, str(card_id), str(stage)),
-            )
+            cursor = self._conn.execute(query, tuple(params))
             self._conn.commit()
             return int(cursor.rowcount or 0)
 
