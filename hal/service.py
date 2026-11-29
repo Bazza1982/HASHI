@@ -775,8 +775,22 @@ class HalService:
                 # did not take a protective action: a human-gated move nobody
                 # automated is ordinary traffic, not an automation stop.
                 return False
+            # A queued takeover is the ONE execution the closed budget is
+            # holding the card for. Settling it here would strand the card with
+            # a spent fuse and no rescuer, while the board still reported that a
+            # receipt was awaited — the retry would simply never happen.
+            queued_exec = ""
+            if guard_kind == "budget":
+                queued = await asyncio.to_thread(
+                    self.store.get_card_escalation,
+                    owner_id,
+                    str(context.get("card_id") or ""),
+                )
+                queued_exec = str((queued or {}).get("exec_id") or "")
             stopped = 0
             for halt in halts:
+                if queued_exec and halt.exec_id == queued_exec:
+                    continue
                 if await asyncio.to_thread(
                     self.store.fail_exec_if_active,
                     owner_id=owner_id,
@@ -788,8 +802,13 @@ class HalService:
             # settle the very execution it just started.
             escalated = False
             if guard_kind == "budget":
+                # Judged from the STORE's current activity, never from the
+                # snapshot taken before the halts above: a takeover this pass
+                # just settled would otherwise be reported as "awaiting a
+                # receipt" forever.
+                live = await self._load_active_execs(owner_id)
                 note, escalated = await self._maybe_escalate(
-                    owner_id, trigger, rules, active
+                    owner_id, trigger, rules, live
                 )
                 if note:
                     reason = f"{reason}{note}"
@@ -889,13 +908,20 @@ class HalService:
         record = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
         if not rework_budget_exhausted(round_no, max_rounds, (record or {}).get("baseline")):
             return False
-        await asyncio.to_thread(
-            self.store.open_rework_batch,
+        # The queued takeover belonged to the CLOSED fuse. Reopening the batch
+        # retires it in the same transaction: an old, already-scheduled rescue
+        # must never take the card back or commit a baseline over the human's.
+        retired = await asyncio.to_thread(
+            self.store.reopen_rework_batch,
             owner_id=owner_id,
             card_id=card_id,
             baseline=int(round_no),
-            escalated=False,
         )
+        if retired:
+            self.logger.info(
+                "HAL retired the queued takeover %s of card %s: %s",
+                retired, card_id, reason,
+            )
         self.logger.info(
             "HAL reopened the rework budget of card %s at round %s: %s",
             card_id, round_no, reason,
@@ -2215,6 +2241,13 @@ class HalService:
             state=RECEIPT_DISPATCHED,
             detail=f"prompt accepted ({outcome} run observed)",
         )
+        # A proven acceptance is a proven acceptance, however it was learned:
+        # the live response and this durable terminal receipt go through the
+        # SAME idempotent commit, so a takeover that timed out on the wire still
+        # opens its batch and spends its one shot exactly once. Skipping it here
+        # left the queue row alive with the one-shot unspent, and the rescuer's
+        # very first return then dispatched a SECOND takeover.
+        await self._commit_escalation_if_queued(owner_id, exec_row)
         program = program_from_json(json.loads(exec_row["program_blob"]))
         workflow = program.workflows[int(exec_row["workflow_index"])]
         next_stage, state = stage_after_dispatch(stage, len(workflow))

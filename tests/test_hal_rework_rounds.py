@@ -57,6 +57,34 @@ STAGE_COUNT_TAKEOVER_RULE = (
 )
 
 
+class TimingOutTakeoverAdapter(RecordingDispatchAdapter):
+    """Records every dispatch, but the FIRST rescue attempt times out on the wire.
+
+    The prompt may still have landed (that is the point of the timeout), so the
+    retry carries the same idempotency key and later attempts are accepted.
+    """
+
+    def __init__(self, target: str):
+        super().__init__()
+        self.target = str(target).casefold().lstrip("@")
+        self.timed_out = False
+
+    async def dispatch_prompt(self, *, target_agent, text, idempotency_key, exec_id, stage):
+        result = await super().dispatch_prompt(
+            target_agent=target_agent,
+            text=text,
+            idempotency_key=idempotency_key,
+            exec_id=exec_id,
+            stage=stage,
+        )
+        if not self.timed_out and str(target_agent).casefold().lstrip("@") == self.target:
+            self.timed_out = True
+            return DispatchResult(
+                accepted=False, transient=True, detail="response timed out"
+            )
+        return result
+
+
 class RefusingTakeoverAdapter(RecordingDispatchAdapter):
     """Records every dispatch, but permanently refuses one target."""
 
@@ -218,7 +246,7 @@ class RealFeed:
             )
 
 
-def make_service(tmp_path, *, board, feed=None, adapter=None):
+def make_service(tmp_path, *, board, feed=None, adapter=None, clock=None):
     store = HalStore(tmp_path / "hal" / "hal_v1.sqlite")
     adapter = adapter or RecordingDispatchAdapter()
     service = HalService(
@@ -227,6 +255,7 @@ def make_service(tmp_path, *, board, feed=None, adapter=None):
         dispatch=adapter,
         logger=logging.getLogger("hal.test"),
         whiteboard=board,
+        clock=clock,
     )
     return service, adapter
 
@@ -713,6 +742,142 @@ def test_a_refused_takeover_spends_nothing_and_keeps_the_fuse_closed(tmp_path):
     board.append(card_id=CARD, revision=6, to_stage="changes_requested", round=5, max_rounds=1)
     run(service._process_owner(OWNER))
     assert displaced(adapter).count("lily") == 2
+
+
+def _queue_a_timed_out_takeover(board, service):
+    """Exhaust a one-trip budget so ONE rescue is queued, its first attempt
+    timing out on the wire. Returns ``(exec_id, idempotency_key)``."""
+    board.append(card_id=CARD, revision=2, to_stage="changes_requested", round=2, max_rounds=1)
+    run(service._process_owner(OWNER))
+    board.append(card_id=CARD, revision=3, to_stage="changes_requested", round=3, max_rounds=1)
+    run(service._process_owner(OWNER))
+    queued = service.store.get_card_escalation(OWNER, CARD)
+    assert queued is not None, "a timed-out takeover must stay queued for retry"
+    exec_id = str(queued["exec_id"])
+    receipt = service.store.get_receipt(exec_id, 0)
+    assert receipt is not None and receipt["state"] == "pending_retry"
+    return exec_id, str(receipt["idempotency_key"])
+
+
+def test_a_takeover_first_seen_on_the_durable_feed_commits_its_batch(tmp_path):
+    """A rescue that timed out on the wire but really landed is not reordered.
+
+    The durable Run receipt proves the acceptance. Recovered acceptances must
+    go through the SAME idempotent commit as live ones: otherwise the batch
+    stays closed, the queue row stays alive, and the rescuer's very first
+    return orders a SECOND takeover for the same exhaustion.
+    """
+    board = FakeBoard(stages=BUDGET_STAGES)
+    adapter = TimingOutTakeoverAdapter("mimi")
+    feed = RealFeed(tmp_path / "sessions.db")
+    service, _adapter = make_service(tmp_path, board=board, feed=feed.store, adapter=adapter)
+    enable(service, make_rule(service, REWORK_RULE, name="rework"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
+
+    exec_id, key = _queue_a_timed_out_takeover(board, service)
+
+    # The Run behind that timeout DID complete: the feed is the proof.
+    feed.add_event(agent_id="mimi", key=key)
+    run(service._process_owner(OWNER))
+
+    record = service.store.get_card_rework(OWNER, CARD)
+    assert record is not None and record["escalated"] is True and record["baseline"] == 3
+    assert service.store.get_card_escalation(OWNER, CARD) is None
+    assert service.store.get_exec(OWNER, exec_id)["state"] == "completed"
+
+    # The rescuer resubmits, gets one more return, and gets the REWORK prompt —
+    # not a second rescue for an exhaustion that was already answered.
+    board.append(card_id=CARD, revision=4, from_stage="changes_requested",
+                 to_stage="in_review", round=3, max_rounds=1, implementer="mimi")
+    run(service._process_owner(OWNER))
+    board.append(card_id=CARD, revision=5, to_stage="changes_requested",
+                 round=4, max_rounds=1, implementer="mimi")
+    run(service._process_owner(OWNER))
+
+    takeovers = [call for call in adapter.prompt_calls if "take over" in call["text"]]
+    assert len(takeovers) == 1
+    assert adapter.prompt_calls[-1]["target_agent"] == "mimi"
+    assert "rework card-1" in adapter.prompt_calls[-1]["text"]
+
+
+def test_a_later_return_never_strands_the_queued_takeover(tmp_path):
+    """The retry the closed budget waits for must survive the next return.
+
+    A later return on the same card settled EVERY live execution — including
+    the queued rescue — and then reported "awaiting a receipt" from the
+    pre-stop snapshot. Nothing was left to retry, so the card sat waiting for a
+    prompt that could never come.
+    """
+    now = [1000.0]
+    board = FakeBoard(stages=BUDGET_STAGES)
+    adapter = TimingOutTakeoverAdapter("mimi")
+    service, _adapter = make_service(
+        tmp_path, board=board, adapter=adapter, clock=lambda: now[0]
+    )
+    enable(service, make_rule(service, REWORK_RULE, name="rework"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
+
+    exec_id, _key = _queue_a_timed_out_takeover(board, service)
+
+    board.append(card_id=CARD, revision=4, to_stage="changes_requested", round=4, max_rounds=1)
+    run(service._process_owner(OWNER))
+
+    # Still alive and still the one execution the fused budget holds the card
+    # for: the retry is merely waiting for its backoff.
+    assert service.store.get_exec(OWNER, exec_id)["state"] == "active"
+    assert (service.store.get_card_escalation(OWNER, CARD) or {}).get("exec_id") == exec_id
+
+    now[0] += 120
+    run(service._process_owner(OWNER))
+
+    record = service.store.get_card_rework(OWNER, CARD)
+    assert record is not None and record["escalated"] is True
+    assert service.store.get_card_escalation(OWNER, CARD) is None
+    assert service.store.get_exec(OWNER, exec_id)["state"] == "completed"
+
+
+def test_a_human_reopen_retires_the_queued_takeover(tmp_path):
+    """A human reopening the budget takes the old rescue down with it.
+
+    The queue row belonged to the CLOSED fuse. Left alive, the already
+    scheduled execution came back after its backoff, took the card away from
+    the human and committed a baseline over the new batch.
+    """
+    now = [1000.0]
+    board = FakeBoard(stages=BUDGET_STAGES)
+    adapter = TimingOutTakeoverAdapter("mimi")
+    service, _adapter = make_service(
+        tmp_path, board=board, adapter=adapter, clock=lambda: now[0]
+    )
+    enable(service, make_rule(service, REWORK_RULE, name="rework"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
+
+    exec_id, _key = _queue_a_timed_out_takeover(board, service)
+
+    board.append(card_id=CARD, revision=4, from_stage="changes_requested",
+                 to_stage="working", round=3, max_rounds=1, actor="human-owner")
+    run(service._process_owner(OWNER))
+
+    record = service.store.get_card_rework(OWNER, CARD)
+    assert record is not None and record["escalated"] is False and record["baseline"] == 3
+    assert service.store.get_card_escalation(OWNER, CARD) is None
+    assert service.store.get_exec(OWNER, exec_id)["state"] == "failed"
+
+    # Long after its backoff the retired rescue still never comes back.
+    now[0] += 3600
+    run(service._process_owner(OWNER))
+    attempts = [call for call in adapter.prompt_calls if call["exec_id"] == exec_id]
+    assert len(attempts) == 1
+    assert service.store.get_exec(OWNER, exec_id)["state"] == "failed"
+
+    # The human's batch is intact: the next return goes to the implementer and
+    # does not re-arm the one-shot.
+    board.append(card_id=CARD, revision=5, to_stage="changes_requested", round=4, max_rounds=1)
+    run(service._process_owner(OWNER))
+    assert adapter.prompt_calls[-1]["target_agent"] == "lily"
+    assert "rework card-1" in adapter.prompt_calls[-1]["text"]
+    record = service.store.get_card_rework(OWNER, CARD)
+    assert record is not None and record["escalated"] is False and record["baseline"] == 3
 
 
 # --------------------------------------------------------------------- language

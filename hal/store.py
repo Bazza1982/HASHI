@@ -1087,6 +1087,58 @@ class HalStore:
             )
             self._conn.commit()
 
+    def reopen_rework_batch(
+        self, *, owner_id: str, card_id: str, baseline: int
+    ) -> str | None:
+        """A trusted human reopened a closed budget: retire the takeover with it.
+
+        The queue row belongs to the CLOSED fuse: it is the rescue dispatched by
+        the exhaustion the human just overrode. Keeping it would let an old,
+        already-scheduled execution take the card back and spend the new batch.
+        All three writes are ONE transaction, so a crash can never leave a
+        reopened batch beside a live rescue, nor a dropped queue row beside an
+        execution that would still be delivered. Returns the exec id that was
+        retired (``None`` when nothing was queued).
+        """
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return None
+        now = _now()
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT exec_id FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
+            ).fetchone()
+            retired = str(row["exec_id"]) if row is not None else None
+            self._conn.execute(
+                "INSERT INTO hal_card_rework "
+                "(owner_id, card_id, baseline, escalated, escalated_at, updated_at) "
+                "VALUES (?,?,?,0,NULL,?) "
+                "ON CONFLICT(owner_id, card_id) DO UPDATE SET "
+                "baseline=excluded.baseline, escalated=0, escalated_at=NULL, "
+                "updated_at=excluded.updated_at",
+                (owner_id, card_id, int(baseline), now),
+            )
+            if retired:
+                self._conn.execute(
+                    "DELETE FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                    (owner_id, card_id),
+                )
+                self._conn.execute(
+                    "UPDATE hal_workflow_execs SET state=?, detail=?, updated_at=? "
+                    "WHERE exec_id=? AND owner_id=? AND state=?",
+                    (
+                        EXEC_FAILED,
+                        "superseded: a trusted human reopened the rework budget",
+                        now,
+                        retired,
+                        owner_id,
+                        EXEC_ACTIVE,
+                    ),
+                )
+            self._conn.commit()
+        return retired
+
     def add_notice(
         self,
         *,

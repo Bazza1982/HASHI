@@ -310,8 +310,12 @@ the baseline to the card's current round, which buys a fresh N complete trips:
    link; a card still inside its budget is left alone, so an unrelated chat
    cannot inflate a healthy budget.
 
-Reopening also clears the one-shot takeover latch. A Run dispatched by HAL
-(`hal:` / `hea:` idempotency keys) never reopens anything.
+Reopening also clears the one-shot takeover latch, and it RETIRES the takeover
+queued by the closed fuse in the same durable step: the queue row is dropped and
+its execution is settled, so a rescue that was already scheduled can never come
+back after its backoff, take the card away from the human, or commit a baseline
+over the new batch. A Run dispatched by HAL (`hal:` / `hea:` idempotency keys)
+never reopens anything.
 
 ### 9.3 `#rework_exhausted` and the one automatic takeover
 
@@ -338,6 +342,14 @@ if #rework_exhausted then @mimi@HASHI4 $prompt "白板卡片 {card_id}（项目�
   execution may pass the fuse; a takeover that is refused permanently is
   dropped without spending the one shot, so the card stays stopped instead of
   silently reopening the original lane.
+- Acceptance is proven EITHER by the live dispatch response OR by a durable
+  terminal Run carrying the same idempotency key (the prompt timed out on the
+  wire but really landed). Both proofs run through the same idempotent commit,
+  so a rescue is opened exactly once however its acceptance was learned.
+- A queued takeover is the ONE execution a closed fuse holds the card for: a
+  later return on the same card settles every other execution but leaves it
+  alive and retrying, and the stop notice reports the queue's REAL state
+  instead of a snapshot taken before those halts.
 - If a matching takeover rule exists and the card has not escalated since the
   last human intervention, the accepted takeover records `escalated = true` and
   opens a new batch of N complete round trips for the rescuer.

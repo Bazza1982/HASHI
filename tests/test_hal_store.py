@@ -313,3 +313,23 @@ def test_card_rework_batch_is_created_updated_and_cleared(store):
     assert store.get_card_rework("user:8", "card-1") is None
     store.open_rework_batch(owner_id="user:7", card_id="  ", baseline=1)
     assert store.get_card_rework("user:7", "  ") is None
+
+
+def test_a_human_reopen_retires_the_queued_takeover_in_one_step(store):
+    """The new batch and the old rescue never exist side by side."""
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=3, escalated=True)
+    store.mark_card_escalation_pending(
+        owner_id="user:7", card_id="card-1", exec_id="hx-queued"
+    )
+
+    retired = store.reopen_rework_batch(owner_id="user:7", card_id="card-1", baseline=7)
+
+    assert retired == "hx-queued"
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 7 and record["escalated"] is False
+    assert record["escalated_at"] is None
+    assert store.get_card_escalation("user:7", "card-1") is None
+
+    # Nothing queued: the reopen is still a plain reopen of the batch.
+    assert store.reopen_rework_batch(owner_id="user:7", card_id="card-1", baseline=9) is None
+    assert store.get_card_rework("user:7", "card-1")["baseline"] == 9
