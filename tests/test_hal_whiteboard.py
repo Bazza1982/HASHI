@@ -1339,3 +1339,72 @@ def test_a_card_that_re_enters_the_stage_counts_again(tmp_path):
     assert "batch 4:" in second
     for card_id in ("c1", "c5", "c6", "c7"):
         assert card_id in second
+
+
+def test_a_halted_live_chain_never_suppresses_the_batch_test(tmp_path):
+    """Card 4 still running its old review flow must not hide its own batch.
+
+    The gate stopping that live chain and the batch test starting are two
+    separate judgments made from the same event: keeping the stop must never
+    swallow the observer's dispatch, or the merged cards wait for a later
+    board change that may never come.
+    """
+    board = FakeBoard(
+        stages={
+            "merged": {"key": "merged", "human_gate": True},
+            "in_review": {"key": "in_review"},
+        }
+    )
+    service, adapter = make_service(tmp_path, board=board)
+    enable(service, make_rule(service, CHAIN_RULE, name="chain"))
+    batch = make_rule(service, BATCH_RULE, name="batch")
+    enable(service, batch)
+
+    for offset, card_id in enumerate(("c1", "c2", "c3"), start=1):
+        board.append(card_id=card_id, revision=offset, to_stage="merged", status="done")
+        run(service._process_owner(OWNER))
+    assert adapter.prompt_calls == []
+
+    # Card 4 enters review: its reviewer run is the "old review flow" still live.
+    board.append(card_id="c4", revision=4, to_stage="in_review")
+    run(service._process_owner(OWNER))
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["may"]
+
+    # It then moves to the gated stage: the chain stops, the batch starts.
+    board.append(card_id="c4", revision=5, to_stage="merged", status="done")
+    run(service._process_owner(OWNER))
+
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["may", "ajiao"]
+    assert "batch 4:" in adapter.prompt_calls[-1]["text"]
+    assert service.store.list_batch_receipts(OWNER, batch["rule_id"], 0)
+    assert all(row["state"] != "active" for row in service.store.list_execs(OWNER))
+    notices = service.store.list_notices(OWNER)
+    assert notices and any("human decision" in row["detail"] for row in notices)
+
+
+def test_the_stop_comment_is_readable_chinese(tmp_path):
+    """The comment posted to the board must carry the real copy, not mojibake."""
+    board = FakeBoard(stages={"merged": {"key": "merged", "human_gate": True}})
+    service, adapter = make_service(tmp_path, board=board)
+    rule = make_rule(
+        service,
+        'if #whiteboard_stage where [to_stage="merged"] then @{reviewer} $prompt "merge it".',
+    )
+    enable(service, rule)
+    board.append(
+        card_id=CARD, revision=7, from_stage="in_review", to_stage="merged",
+        status="done", round=2, max_rounds=3,
+    )
+
+    run(service._process_owner(OWNER))
+
+    assert len(board.comments) == 1
+    body = board.comments[0][1]
+    assert body == (
+        "**HAL 停止自动接力**：自动接力已停止："
+        "stage merged requires a human decision。"
+        f"卡片 {CARD}（Hashi，in_review → merged，第 2/3 轮）"
+    )
+    assert "\ufffd" not in body
+    assert "è‡" not in body
+    assert "â€" not in body

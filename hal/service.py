@@ -153,7 +153,7 @@ class HalService:
         if not result["ok"]:
             raise HalStoreError(result["error"] or "invalid HAL script")
         # Idempotent migration create: a repeated create for the same source HEA
-        # rule + target instance returns the SAME draft unchanged â€” it never
+        # rule + target instance returns the SAME draft unchanged — it never
         # bumps revision, overwrites user edits, or disables an enabled rule.
         if rule_id is None and migration_key:
             existing = self.store.find_rule_by_migration_key(owner_id, migration_key)
@@ -441,7 +441,7 @@ class HalService:
             board_activity = await self._process_whiteboard(owner_id)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 â€” the board must never kill the loop
+        except Exception as exc:  # noqa: BLE001 — the board must never kill the loop
             self.logger.warning("HAL whiteboard pass failed for %s: %s", owner_id, exc)
             board_activity = False
         return feed_activity or board_activity
@@ -458,7 +458,7 @@ class HalService:
             new_cursor = page.get("next_cursor", cursor)
             has_more = bool(page.get("has_more"))
             reset = bool(page.get("reset_required"))
-        except Exception as exc:  # noqa: BLE001 â€” feed outage must never kill the loop
+        except Exception as exc:  # noqa: BLE001 — feed outage must never kill the loop
             self.logger.warning("HAL feed read failed for %s: %s", owner_id, exc)
             return False
 
@@ -498,7 +498,7 @@ class HalService:
         # and the stage advance leaves a dispatched-but-not-advanced stage whose
         # correlated completion event may already be persisted in this feed page.
         # Repair the stage first so the event matches the correct (advanced)
-        # stage â€” never the stale one â€” and a dispatched stage is never
+        # stage — never the stale one — and a dispatched stage is never
         # re-executed. The cursor is advanced only after this repair.
         if await self._recover_executions(owner_id, rules, execs_by_id, receipts):
             activity = True
@@ -607,7 +607,7 @@ class HalService:
             # A human gate governs who may MOVE a card into the stage. A rule
             # that only counts the cards already standing there (``stage_count``)
             # advances nothing and therefore cannot jump the approval, so it runs
-            # exactly as it does on an ungated stage â€” even when an ordinary rule
+            # exactly as it does on an ungated stage — even when an ordinary rule
             # matches the same transition. That ordinary rule keeps the gate's
             # full stop; only the observer is evaluated independently.
             observer_rules = observer_rules_for(
@@ -620,45 +620,56 @@ class HalService:
                 current_instance=self._current_instance_id() or None,
             )
             halts = halted_execs_for(trigger, list(active.values()), reason=reason)
-            observer_activity = False
-            if observer_rules and not halts:
-                observer_receipts = await self._load_receipts(list(active.values()))
-                observer_activity = await self._apply_trigger(
-                    owner_id,
-                    trigger,
-                    list(observer_rules),
-                    active,
-                    observer_receipts,
-                    {},
-                )
+            stopped = 0
+            halted_ids: set[str] = set()
+            for halt in halts:
+                halted_ids.add(halt.exec_id)
+                if await asyncio.to_thread(
+                    self.store.fail_exec_if_active,
+                    owner_id=owner_id,
+                    exec_id=halt.exec_id,
+                    detail=f"stopped by the board: {reason}",
+                ):
+                    stopped += 1
             if halts:
-                stopped = 0
-                for halt in halts:
-                    if await asyncio.to_thread(
-                        self.store.fail_exec_if_active,
-                        owner_id=owner_id,
-                        exec_id=halt.exec_id,
-                        detail=f"stopped by the board: {reason}",
-                    ):
-                        stopped += 1
                 await self._notify_stop(owner_id, context, reason)
                 self.logger.info(
                     "HAL stopped %s execution(s) for card %s: %s",
                     stopped, context.get("card_id"), reason,
                 )
-                return bool(stopped) or observer_activity
             if other_matched:
                 # The ordinary rule would MOVE this card into the gated stage:
                 # it is blocked and recorded exactly as before, while the
-                # observer above already got its own dispatch.
+                # observer below still gets its own dispatch.
                 await self._notify_stop(owner_id, context, reason)
                 self.logger.info(
                     "HAL gate blocked an advancing rule for card %s: %s",
                     context.get("card_id"), reason,
                 )
-                return True
+            # The observer is judged INDEPENDENTLY of the stop above: a live
+            # chain halted here proves the gate still stops advancing rules, and
+            # says nothing about a rule that only counts the cards already
+            # standing in the stage. Its batch must still start on this event,
+            # otherwise the merged cards wait for some later board change.
+            observer_activity = False
             if observer_rules:
-                return observer_activity
+                observer_execs = {
+                    exec_id: row
+                    for exec_id, row in active.items()
+                    if exec_id not in halted_ids
+                }
+                observer_receipts = await self._load_receipts(
+                    list(observer_execs.values())
+                )
+                observer_activity = await self._apply_trigger(
+                    owner_id,
+                    trigger,
+                    list(observer_rules),
+                    observer_execs,
+                    observer_receipts,
+                    {},
+                )
+            return observer_activity or bool(stopped) or other_matched
         if reason:
             # The resolved reason is authoritative: the budget and the stage
             # table are judged here, so a stop this helper cannot re-derive must
@@ -761,8 +772,8 @@ class HalService:
         The card document already carries the board's own ``stage_category``,
         ``stage``, ``round`` and effective ``max_rounds``, projected with the
         project's definition at read time, so a fused card is visible without a
-        second round-trip. Two facts are not carried by the card â€” the human
-        gate flag and whether its current stage spends a rework round â€” so the
+        second round-trip. Two facts are not carried by the card — the human
+        gate flag and whether its current stage spends a rework round — so the
         stage table is read for them; when that read fails the answer is "not
         confirmed" and the caller HOLDS the chain instead of guessing.
 
@@ -771,7 +782,7 @@ class HalService:
         rework round (``changes_requested`` at ``round == max_rounds``) must
         not receive one more remediation, whether the stop is noticed by the
         event, by the pre-dispatch check or by the post-gap resync. A forward
-        stage at the same round stays dispatchable â€” it spends no round.
+        stage at the same round stays dispatchable — it spends no round.
         """
         stage = str(card.get("stage") or "")
         if not stage:
@@ -918,10 +929,10 @@ class HalService:
         card_id = str(context.get("card_id") or "") or None
         revision = context.get("revision")
         detail = (
-            f"è‡ªåŠ¨æŽ¥åŠ›å·²åœæ­¢ï¼š{reason}ã€‚å¡ç‰‡ {card_id or '?'}"
-            f"ï¼ˆ{context.get('project') or '?'}ï¼Œ{context.get('from_stage') or '?'}"
-            f" â†’ {context.get('to_stage') or '?'}ï¼Œ"
-            f"ç¬¬ {context.get('round') or '?'}/{context.get('max_rounds') or '?'} è½®ï¼‰"
+            f"自动接力已停止：{reason}。卡片 {card_id or '?'}"
+            f"（{context.get('project') or '?'}，{context.get('from_stage') or '?'}"
+            f" → {context.get('to_stage') or '?'}，"
+            f"第 {context.get('round') or '?'}/{context.get('max_rounds') or '?'} 轮）"
         )
         notice_id = f"hal:{card_id}:rev:{revision}:halted" if card_id else None
         created = await asyncio.to_thread(
@@ -938,9 +949,9 @@ class HalService:
             return
         try:
             posted, info = await self.whiteboard.post_comment(
-                card_id, f"**HAL åœæ­¢è‡ªåŠ¨æŽ¥åŠ›**ï¼š{detail}"
+                card_id, f"**HAL 停止自动接力**：{detail}"
             )
-        except Exception as exc:  # noqa: BLE001 â€” a failed comment never hides the stop
+        except Exception as exc:  # noqa: BLE001 — a failed comment never hides the stop
             posted, info = False, f"{type(exc).__name__}: {exc}"
         await asyncio.to_thread(
             self.store.mark_notice_delivered,
@@ -956,7 +967,7 @@ class HalService:
                 continue
             try:
                 program = compile_hal(row["script"])
-            except Exception as exc:  # noqa: BLE001 â€” stored scripts must not crash the loop
+            except Exception as exc:  # noqa: BLE001 — stored scripts must not crash the loop
                 self.logger.error("HAL rule %s failed to compile: %s", row["rule_id"], exc)
                 continue
             row["program"] = program
@@ -1134,7 +1145,7 @@ class HalService:
             try:
                 board = await self.whiteboard.cards()
                 cards = [card for card in board.values() if isinstance(card, dict)]
-            except Exception as exc:  # noqa: BLE001 â€” a batch count is never guessed
+            except Exception as exc:  # noqa: BLE001 — a batch count is never guessed
                 self.logger.warning("HAL could not read the board for a batch count: %s", exc)
                 cards = None
         if cards is None:
@@ -1262,7 +1273,7 @@ class HalService:
         """Dispatch one stage once; crash-safe and never double-executing."""
         # One choke point for the board's veto: creates, dependent advances and
         # every recovery retry all pass through here, so a card the board has
-        # already stopped can never receive one more prompt â€” regardless of
+        # already stopped can never receive one more prompt — regardless of
         # whether the Run feed or the board pass happens to run first.
         if not await self._card_allows_dispatch(owner_id, exec_row):
             return False
@@ -1652,7 +1663,7 @@ class HalService:
             # Rebuild from the FROZEN program, not from the receipt alone: the
             # receipt stores the raw target (``@idle(@@team)``), and a directive
             # made only of receipt fields loses the pool's candidate list, so
-            # the retry could never route once a member went idle â€” it would
+            # the retry could never route once a member went idle — it would
             # fail trying to mail a literal "idle" target. The reconstruction is
             # deterministic per (exec, stage), so the idempotency key still
             # matches and no accepted side effect can be repeated.
@@ -1874,7 +1885,7 @@ def _batch_reservations(execs: Any) -> list[dict[str, Any]]:
     """Cards held by batches that are still waiting, in ledger-row shape.
 
     A queued batch (idle pool busy) has an ACTIVE execution whose frozen context
-    carries the cards it selected, but no ledger rows yet â€” rows are written
+    carries the cards it selected, but no ledger rows yet — rows are written
     only once the dispatch is accepted. Without this, the fifth card would
     build a second overlapping batch while the first still waited, and both
     would dispatch when the pool freed up.
@@ -1938,7 +1949,7 @@ def _script_has_whiteboard_entry(script: str) -> bool:
     """Compile-and-check, used before enabling a rule."""
     try:
         return rule_waits_for_whiteboard(compile_hal(script))
-    except Exception:  # noqa: BLE001 â€” an uncompilable script is rejected earlier
+    except Exception:  # noqa: BLE001 — an uncompilable script is rejected earlier
         return False
 
 
@@ -2015,7 +2026,7 @@ def _migrate_legacy_store(legacy: Path, target: Path, logger) -> Path:
             return target
         os.replace(temp, target)
         temp = None
-    except Exception as exc:  # noqa: BLE001 â€” migration must never disable HAL
+    except Exception as exc:  # noqa: BLE001 — migration must never disable HAL
         if logger is not None:
             logger.warning(
                 "HAL store migration failed (%s: %s); keeping legacy store at %s",
@@ -2081,7 +2092,7 @@ def ensure_service(server) -> HalService | None:
             logger=logger,
         )
         server._hal_service = service
-    except Exception as exc:  # noqa: BLE001 â€” HAL must never break the gateway
+    except Exception as exc:  # noqa: BLE001 — HAL must never break the gateway
         logger = getattr(server, "logger", None) or logging.getLogger("hal.service")
         logger.warning("HAL service unavailable: %s: %s", type(exc).__name__, exc)
         server._hal_service = None
