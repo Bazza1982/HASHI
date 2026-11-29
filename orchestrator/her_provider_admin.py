@@ -351,6 +351,7 @@ def _clean_profile(payload: Mapping[str, Any], *, existing: Mapping[str, Any] | 
         "reasoning_style",
         "status",
         "api_key",
+        "clear_secret",
     }
     if unknown:
         raise HerProviderError(
@@ -545,6 +546,25 @@ class HerProviderAdminService:
             )
             profile = _clean_profile(supplied, existing=existing, engine=engine)
             api_key = _text(supplied.get("api_key"), "api_key", limit=4096)
+            clear_secret = supplied.get("clear_secret")
+            if clear_secret is not None and not isinstance(clear_secret, bool):
+                raise HerProviderError(
+                    "clear_secret must be a boolean",
+                    error_code="invalid_provider",
+                    status_code=400,
+                )
+            if clear_secret and api_key:
+                raise HerProviderError(
+                    "clear_secret cannot be combined with api_key",
+                    error_code="invalid_provider",
+                    status_code=400,
+                )
+            if clear_secret:
+                # An explicit clear publishes a Provider with no credential and
+                # the slot is retired afterwards, only when nothing else still
+                # resolves it.  An empty ``api_key`` is not a clear: it means
+                # "keep the stored key".
+                profile.pop("secret", None)
             if (
                 "base_url" in supplied
                 and not api_key

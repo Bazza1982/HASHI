@@ -837,3 +837,76 @@ def test_same_name_rebuild_keeps_the_slot_an_agent_still_resolves(tmp_path):
     assert rebuilt["secret"] != original_slot
     assert rebuilt["secret"].startswith(secret_key_for("vllm-lab"))
     assert after[rebuilt["secret"]] == "sk-rebuilt"
+
+
+def test_clear_secret_publishes_a_provider_without_a_credential(tmp_path):
+    service, _, secrets_path = _service(tmp_path)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen"],
+        }
+    )
+
+    service.update_provider("vllm-lab", {"clear_secret": True})
+
+    assert service.get_provider("vllm-lab")["secret_configured"] is False
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secret_key_for("vllm-lab") not in secrets
+
+
+def test_clear_secret_keeps_a_slot_something_else_still_resolves(tmp_path):
+    service, config_path, secrets_path = _service(tmp_path)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-lab-secret",
+        }
+    )
+    slot = secret_key_for("vllm-lab")
+    document = read_config_json(config_path)
+    document["agents"] = [
+        {"name": "helper", "api_key_secret": slot, "allowed_backends": []}
+    ]
+    config_path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+    service.update_provider("vllm-lab", {"clear_secret": True})
+
+    assert service.get_provider("vllm-lab")["secret_configured"] is False
+    # The Provider dropped its reference; the credential itself is shared and
+    # must survive for the Agent that still resolves it.
+    assert json.loads(secrets_path.read_text(encoding="utf-8"))[slot] == "sk-lab-secret"
+
+
+def test_clear_secret_rejects_a_key_in_the_same_request(tmp_path):
+    from orchestrator.her_provider_admin import HerProviderError
+
+    service, _, secrets_path = _service(tmp_path)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-lab-secret",
+        }
+    )
+
+    try:
+        service.update_provider(
+            "vllm-lab", {"clear_secret": True, "api_key": "sk-new"}
+        )
+    except HerProviderError as exc:
+        assert exc.status_code == 400
+    else:  # pragma: no cover - the guard must reject this shape
+        raise AssertionError("clear_secret with api_key must be refused")
+
+    assert service.get_provider("vllm-lab")["secret_configured"] is True
+    assert (
+        json.loads(secrets_path.read_text(encoding="utf-8"))[secret_key_for("vllm-lab")]
+        == "sk-lab-secret"
+    )
