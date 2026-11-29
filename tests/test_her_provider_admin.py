@@ -781,3 +781,59 @@ def test_rotation_keeps_a_slot_referenced_by_an_agent_backend(tmp_path):
         "vllm-lab"
     ]
     assert after[profile["secret"]] == "sk-new"
+
+
+def test_same_name_rebuild_keeps_the_slot_an_agent_still_resolves(tmp_path):
+    """Recreating a deleted Provider must not overwrite a surviving slot.
+
+    Deleting keeps a slot that an Agent backend still resolves.  Rebuilding a
+    Provider under the same name used to claim that exact slot and write the
+    new key into it, silently changing the credential the Agent reads.
+    """
+
+    service, config_path, secrets_path = _service(tmp_path, providers={})
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-old",
+        }
+    )
+    document = read_config_json(config_path)
+    original_slot = document["global"]["her_providers"]["providers"]["vllm-lab"][
+        "secret"
+    ]
+    assert original_slot == secret_key_for("vllm-lab")
+    document["agents"] = [
+        {
+            "name": "helper",
+            "engine": "openai-compatible-api",
+            "api_key_secret": original_slot,
+            "allowed_backends": [],
+        }
+    ]
+    config_path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+    service.delete_provider("vllm-lab")
+    assert (
+        json.loads(secrets_path.read_text(encoding="utf-8"))[original_slot] == "sk-old"
+    )
+
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.9:8000/v1",
+            "api_key": "sk-rebuilt",
+        }
+    )
+
+    after = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert after[original_slot] == "sk-old"
+    rebuilt = read_config_json(config_path)["global"]["her_providers"]["providers"][
+        "vllm-lab"
+    ]
+    assert rebuilt["secret"] != original_slot
+    assert rebuilt["secret"].startswith(secret_key_for("vllm-lab"))
+    assert after[rebuilt["secret"]] == "sk-rebuilt"

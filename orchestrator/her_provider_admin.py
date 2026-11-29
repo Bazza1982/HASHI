@@ -499,6 +499,16 @@ class HerProviderAdminService:
                 )
             secrets = self._read_secrets()
             reference = secret_key_for(provider_id)
+            if api_key and (
+                reference in secrets
+                or self._reference_in_use(config, providers, reference)
+            ):
+                # The slot this name owns already holds a credential something
+                # else may still resolve — typically an Agent's
+                # ``api_key_secret`` left behind by a Provider deleted under
+                # the same name.  Claim a fresh slot instead of overwriting a
+                # key that is still in service.
+                reference = staged_secret_key(provider_id)
             previous_secret = secrets.get(reference)
             if api_key:
                 profile["secret"] = reference
