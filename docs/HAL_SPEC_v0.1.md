@@ -298,17 +298,12 @@ the baseline to the card's current round, which buys a fresh N complete trips:
 1. **Board side.** A transition whose authenticated actor is the board's human
    owner. The shared LAN account every client writes is NOT a person: its
    `actor_display` is a self-declared label and never reopens anything.
-2. **Run side.** A Run on the card's CURRENT implementer whose provenance is a
-   PERSON. Provenance is judged POSITIVELY, never by "no automation prefix":
-   the Run must come from a registered conversation surface (`telegram`,
-   `tui`, `session-api`, `workbench`, `whatsapp`, `api`, ...), its frozen
-   admission context must say the sender was `human_or_client`, and its
-   idempotency key must not be an automation one (`hal:` / `hea:`). A
-   `scheduler-recovery-question:` Run, a cron/background job, a peer Agent
-   bridge, or any Run whose source this instance does not know is NOT a person.
-   The feed carries no card reference, so the implementer is the only honest
-   link; a card still inside its budget is left alone, so an unrelated chat
-   cannot inflate a healthy budget.
+2. **Run side.** A Run on the card's current implementer whose frozen PAO
+   source and sender identify a person or their client. This includes Agent
+   Presence and valid external clients. HASHI system sources, Agent senders,
+   unknown provenance, and automation Run keys (`hal:` / `hea:`) do not reopen
+   budgets. The Run need not name a card. A card with budget remaining is left
+   alone.
 
 Reopening also clears the one-shot takeover latch, and it RETIRES the takeover
 queued by the closed fuse in the same durable step: the queue row is dropped and
@@ -365,9 +360,11 @@ if #rework_exhausted then @mimi@HASHI4 $prompt "白板卡片 {card_id}（项目�
 - The live dispatch response and the durable terminal Run both report this
   same round. HAL saves it with the dispatched receipt before opening the new
   budget, so a late response, board outage, or restart cannot move the start.
-  If a legacy Run or receipt lacks this evidence, the budget stays closed and
-  the queue remains in place to prevent a second rescue. A human can reopen it
-  as described in 9.2.
+  An accepted legacy receipt without a round uses the known board round for a
+  first dispatch, or the frozen trigger round for a replay or recovery. HAL
+  can reopen the budget without resending that takeover. Permanent dispatch
+  failure keeps the existing budget closed and is reported as a failure with
+  no retry for that dispatch.
 - A SECOND exhaustion never escalates again: it stops for a human decision, and
   the stop notice says the automatic escalation was already used.
 - Only the owner's intervention (9.2) re-arms the takeover.

@@ -37,22 +37,22 @@ def _run_context(raw: Any) -> Mapping:
     return value if isinstance(value, Mapping) else {}
 
 
-def _sender_kind(raw: Any) -> str:
-    """The Run's own sender kind, read from its frozen admission context.
-
-    ``human_or_client`` / ``system`` / ... is written when the Run is admitted
-    and never rewritten, so it is real evidence of WHO asked for the turn.
-    A missing, unreadable or empty value returns ``""`` — unknown provenance,
-    which consumers must treat as "not a person" rather than assuming one.
-    Only the kind is projected: no prompt text, no sender labels.
-    """
-    sender = _run_context(raw).get("sender")
-    if not isinstance(sender, Mapping):
-        return ""
-    return str(sender.get("kind") or "").strip()
+def _run_provenance(raw: Any, *, include_message_source: bool = False) -> dict[str, str]:
+    """Project the sender and, for in-process consumers, the frozen source ID."""
+    context = _run_context(raw)
+    sender = context.get("sender")
+    sender_kind = str(sender.get("kind") or "").strip() if isinstance(sender, Mapping) else ""
+    provenance = {"sender_kind": sender_kind}
+    if include_message_source:
+        source = context.get("message_source")
+        if isinstance(source, Mapping):
+            provenance["message_source_id"] = str(source.get("id") or "").strip()
+    return provenance
 
 
-def terminal_events_page(store, *, owner_id: str, after: int, limit: int = 50) -> dict:
+def terminal_events_page(
+    store, *, owner_id: str, after: int, limit: int = 50, include_message_source: bool = False,
+) -> dict:
     """Read committed events across an owner's Sessions with one DB query window."""
     if not isinstance(after, int) or after < -1:
         raise ValueError("after must be -1 or a non-negative integer")
@@ -115,7 +115,7 @@ def terminal_events_page(store, *, owner_id: str, after: int, limit: int = 50) -
             # Provenance, so a consumer can tell a person from the runtime
             # itself WITHOUT inferring it from the absence of a prefix.
             "run_source": str(row["run_source"] or ""),
-            "sender_kind": _sender_kind(row["run_context"]),
+            **_run_provenance(row["run_context"], include_message_source=include_message_source),
         }
         for row in selected
     ]
@@ -167,7 +167,7 @@ def terminal_event_for_key(store, *, owner_id: str, run_idempotency_key: str) ->
         "run_idempotency_key": str(row["run_idempotency_key"] or ""),
         "automation_origin": str(row["run_idempotency_key"]).startswith(("hea:", "hal:")),
         "run_source": str(row["run_source"] or ""),
-        "sender_kind": _sender_kind(row["run_context"]),
+        **_run_provenance(row["run_context"]),
     }
     if event["run_source"] == "hal" and run_idempotency_key.startswith("hal:"):
         round_number = hal_takeover_round(_run_context(row["run_context"]).get("hal_takeover_round"))

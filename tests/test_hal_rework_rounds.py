@@ -20,9 +20,14 @@ import pytest
 from hal import HALSyntaxError, compile_hal, event_availability, validate_script
 from hal.dispatch import DispatchResult, GatewayDispatchAdapter, RecordingDispatchAdapter
 from hal.runtime import rework_budget_exhausted, rework_budget_reason
-from hal.service import HalService, trusted_human_run
+from hal.service import HalService, _feed_page, trusted_human_run
 from hal.store import HalStore
-from orchestrator.automation_events import terminal_events_page
+from orchestrator.message_context import (
+    AGENTPRESENCE_AUTHENTICATED_METADATA_KEY,
+    MESSAGE_SOURCE_CLAIM_METADATA_KEY,
+    MESSAGE_SOURCE_RESERVED_METADATA_KEY,
+    build_message_context_snapshot,
+)
 from orchestrator.runtime_session import accept_request
 
 OWNER = "user:7"
@@ -252,7 +257,7 @@ class RealFeed:
 
     Provenance tests must not be judged by a stand-in that "looks like" a feed:
     the Scheduler negative control and the human positive control both go
-    through ``terminal_events_page`` here, which is exactly what HAL reads.
+    through HAL's real terminal-event projection here.
     """
 
     def __init__(self, path):
@@ -278,9 +283,20 @@ class RealFeed:
         sender_kind: str | None = "human_or_client",
         kind: str = "run.completed",
         takeover_round: int | None = None,
+        metadata=None,
     ) -> None:
         session_id = self._session(agent_id)
-        context = {} if sender_kind is None else {"sender": {"kind": sender_kind}}
+        context = build_message_context_snapshot(
+            SimpleNamespace(),
+            source=source,
+            chat_id=7 if source == "telegram" else None,
+            prompt="do the thing",
+            metadata=metadata,
+        )
+        if sender_kind is None:
+            context.pop("sender")
+        elif sender_kind != "human_or_client":
+            context["sender"]["kind"] = sender_kind
         if takeover_round is not None:
             assert source == "hal"
             context["hal_takeover_round"] = takeover_round
@@ -466,7 +482,8 @@ def test_an_unverified_lan_label_never_reopens_the_batch(tmp_path):
     assert len(service.store.list_notices(OWNER)) == 2
 
 
-def test_hal_own_dispatch_never_reopens_but_a_human_instruction_does(tmp_path):
+@pytest.mark.parametrize("source", ["telegram", "agentpresence", "new-client"])
+def test_hal_own_dispatch_never_reopens_but_a_human_instruction_does(tmp_path, source):
     """An automation-origin Run is HAL's own traffic; a person's run is not."""
     board = FakeBoard(stages=BUDGET_STAGES)
     feed = RealFeed(tmp_path / "sessions.db")
@@ -479,8 +496,18 @@ def test_hal_own_dispatch_never_reopens_but_a_human_instruction_does(tmp_path):
     run(service._process_owner(OWNER))
     assert service.store.get_card_rework(OWNER, CARD) is None
 
-    # A person reaches the card's current implementer from Telegram: reopen.
-    feed.add_event(agent_id="lily", key="telegram:20261130-1", source="telegram")
+    # The ingress source fact, including an authenticated Agent Presence
+    # connector or a declared external one, comes from the real PAO snapshot.
+    metadata = None
+    if source == "agentpresence":
+        metadata = {
+            MESSAGE_SOURCE_RESERVED_METADATA_KEY: "agentpresence",
+            AGENTPRESENCE_AUTHENTICATED_METADATA_KEY: True,
+            "session_surface": "agentpresence",
+        }
+    elif source == "new-client":
+        metadata = {MESSAGE_SOURCE_CLAIM_METADATA_KEY: {"id": source}}
+    feed.add_event(agent_id="lily", key=f"{source}:20261130-1", source=source, metadata=metadata)
     run(service._process_owner(OWNER))
 
     record = service.store.get_card_rework(OWNER, CARD)
@@ -523,19 +550,23 @@ def test_the_real_projection_labels_who_asked(tmp_path):
     feed.add_event(agent_id="lily", key="telegram:11", source="telegram")
     feed.add_event(agent_id="lily", key="mystery:3", source="mystery-service", sender_kind=None)
 
-    page = terminal_events_page(feed.store, owner_id=OWNER, after=0, limit=10)
+    page = _feed_page(feed.store, OWNER, after=0, limit=10)
     scheduler_event, human_event, unknown_event = page["events"]
 
     assert scheduler_event["run_source"] == "scheduler:recovery-conversation"
     assert scheduler_event["sender_kind"] == "system"
+    assert scheduler_event["message_source_id"] == "hashi.internal"
     assert human_event["run_source"] == "telegram"
+    assert human_event["message_source_id"] == "telegram"
     assert human_event["sender_kind"] == "human_or_client"
     # A Run admitted without a readable sender keeps an EMPTY kind: unknown.
     assert unknown_event["sender_kind"] == ""
+    assert unknown_event["message_source_id"] == "unknown"
 
     assert trusted_human_run(scheduler_event) is False
     assert trusted_human_run(human_event) is True
-    assert trusted_human_run(unknown_event) is False  # unregistered source
+    assert trusted_human_run(unknown_event) is False
+    assert trusted_human_run({**scheduler_event, "sender_kind": "human_or_client"}) is False
     # ... and an unregistered SENDER on a registered source is still unknown.
     assert trusted_human_run({**human_event, "sender_kind": ""}) is False
     # HAL's own traffic stays excluded even when everything else lines up.
@@ -572,7 +603,7 @@ def test_a_scheduler_recovery_question_never_reopens_the_fuse(tmp_path):
 
 
 def test_an_unknown_source_never_reopens_the_fuse(tmp_path):
-    """A Run from a surface this instance does not know is NOT a person."""
+    """An unresolved source or absent sender does not prove human input."""
     board = FakeBoard(stages=BUDGET_STAGES)
     feed = RealFeed(tmp_path / "sessions.db")
     service, adapter = make_service(tmp_path, board=board, feed=feed.store)
@@ -782,7 +813,9 @@ def test_a_refused_takeover_spends_nothing_and_keeps_the_fuse_closed(tmp_path):
     assert displaced(adapter) == ["lily", "mimi"]
     assert service.store.get_card_rework(OWNER, CARD) is None
     assert service.store.get_card_escalation(OWNER, CARD) is None
-    assert "not accepted yet" in service.store.list_notices(OWNER)[-1]["detail"]
+    detail = service.store.list_notices(OWNER)[-1]["detail"]
+    assert "dispatch failed" in detail
+    assert "will not be retried" in detail
 
     # The original lane stays closed: another return never reaches the
     # implementer again.
@@ -1193,40 +1226,65 @@ def test_the_accepted_batch_keeps_its_round_through_a_board_blink(tmp_path):
     assert len({call["exec_id"] for call in takeovers}) == 1
 
 
-def test_a_legacy_queue_row_never_orders_a_second_rescue(tmp_path):
-    """A delivered rescue nobody can date waits for a human, it does not repeat.
-
-    A queue row written before the start round was recorded has no evidence to
-    commit with. Refusing the commit is honest — but dropping the row afterwards
-    would dispatch a SECOND rescue for an exhaustion that was already answered.
-    """
+@pytest.mark.parametrize("settlement", ["live", "terminal", "previously-settled"])
+def test_a_legacy_takeover_opens_the_budget_without_dispatching_twice(tmp_path, settlement):
     board = FakeBoard(stages=BUDGET_STAGES)
-    adapter = TimingOutTakeoverAdapter("mimi")
     feed = RealFeed(tmp_path / "sessions.db")
+    now = [1000.0]
+
+    class LegacyAdapter(TimingOutTakeoverAdapter):
+        async def dispatch_prompt(self, **kwargs):
+            result = await super().dispatch_prompt(**kwargs)
+            if kwargs.get("takeover_round") is not None and result.accepted:
+                return DispatchResult(True, False, "old endpoint accepted the Run")
+            return result
+
+    adapter = LegacyAdapter("mimi")
     service, _adapter = make_service(
-        tmp_path, board=board, feed=feed.store, adapter=adapter
+        tmp_path, board=board, feed=feed.store, adapter=adapter, clock=lambda: now[0],
     )
     enable(service, make_rule(service, REWORK_RULE, name="rework"))
     enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
-
     exec_id, key = _queue_a_timed_out_takeover(board, service)
-    # An older Run was accepted before it could carry the takeover round.
-    feed.add_event(agent_id="mimi", key=key, source="hal")
-    run(service._process_owner(OWNER))
 
-    # Nothing was guessed: no batch, no spent one-shot, the row still queued.
-    assert service.store.get_card_rework(OWNER, CARD) is None
-    assert (service.store.get_card_escalation(OWNER, CARD) or {}).get("exec_id") == exec_id
-    assert service.store.get_exec(OWNER, exec_id)["state"] == "completed"
+    revision = 4
+    if settlement == "terminal":
+        feed.add_event(agent_id="mimi", key=key, source="hal")
+        run(service._process_owner(OWNER))
+    elif settlement == "live":
+        board.append(card_id=CARD, revision=revision, from_stage="changes_requested",
+                     to_stage="in_review", round=4, max_rounds=1, implementer="mimi")
+        run(service._process_owner(OWNER))
+        revision += 1
+        now[0] += 120
+        run(service._process_owner(OWNER))
+    else:
+        receipt = service.store.get_receipt(exec_id, 0)
+        service.store.upsert_receipt(
+            exec_id=exec_id, stage=0, idempotency_key=key, kind="prompt",
+            target=receipt["target"], payload=receipt["payload"],
+            state="dispatched", detail="old endpoint accepted the Run",
+        )
+        service.store.advance_exec_if_active(
+            owner_id=OWNER, exec_id=exec_id, stage=1, state="completed",
+        )
 
-    # A further return must NOT order a second rescue for the same exhaustion.
-    board.append(card_id=CARD, revision=4, to_stage="changes_requested",
+    board.append(card_id=CARD, revision=revision, to_stage="changes_requested",
                  round=4, max_rounds=1, implementer="mimi")
     run(service._process_owner(OWNER))
+    record = service.store.get_card_rework(OWNER, CARD)
+    assert record is not None and record["baseline"] == 3 and record["escalated"] is True
+    assert service.store.get_card_escalation(OWNER, CARD) is None
+    assert service.store.get_exec(OWNER, exec_id)["state"] == "completed"
 
+    board.append(card_id=CARD, revision=revision + 1, to_stage="changes_requested",
+                 round=5, max_rounds=1, implementer="mimi")
+    run(service._process_owner(OWNER))
     takeovers = [call for call in adapter.prompt_calls if "take over" in call["text"]]
-    assert len({call["exec_id"] for call in takeovers}) == 1
-    assert service.store.get_card_rework(OWNER, CARD) is None
+    assert [call["idempotency_key"] for call in takeovers] == [key] * (2 if settlement == "live" else 1)
+    assert [call["target_agent"] for call in adapter.prompt_calls if "rework " in call["text"]] == [
+        "lily", "mimi",
+    ]
 
 
 def test_a_human_reopen_retires_the_queued_takeover(tmp_path):

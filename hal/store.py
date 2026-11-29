@@ -1079,19 +1079,20 @@ class HalStore:
             return int(cursor.rowcount or 0)
 
     def commit_card_escalation(
-        self, *, owner_id: str, card_id: str, exec_id: str
+        self, *, owner_id: str, card_id: str, exec_id: str, fallback_round: int | None = None,
     ) -> str:
         """The takeover was ACCEPTED: open its batch and spend the one shot.
 
         Use the round from the Run that actually accepted the prompt. A retry
-        may return that same Run after the board round has moved on.
+        may return that same Run after the board round has moved on. Older
+        receipts without a round can use the frozen trigger round.
 
         Both writes happen in ONE transaction, so a crash can never leave the
         card with a reopened budget and an unspent takeover (or the reverse).
 
         Returns ``committed``, ``not_queued`` (nothing to commit), ``stale``
-        (the queue row belongs to another execution) or ``unbound`` (accepted
-        without recorded evidence — the batch stays closed for a human).
+        (the queue row belongs to another execution) or ``unbound`` (no
+        dispatched receipt or usable round).
         """
         card_id = str(card_id or "").strip()
         exec_id = str(exec_id or "").strip()
@@ -1100,7 +1101,8 @@ class HalStore:
         now = _now()
         with _LOCK:
             row = self._conn.execute(
-                "SELECT q.exec_id, d.accepted_round FROM hal_card_escalation AS q "
+                "SELECT q.exec_id, d.exec_id AS dispatched, d.accepted_round "
+                "FROM hal_card_escalation AS q "
                 "LEFT JOIN hal_dispatch_receipts AS d "
                 "ON d.exec_id=q.exec_id AND d.stage=0 AND d.state=? "
                 "WHERE q.owner_id=? AND q.card_id=?",
@@ -1110,7 +1112,11 @@ class HalStore:
                 return "not_queued"
             if str(row["exec_id"]) != exec_id:
                 return "stale"
+            if row["dispatched"] is None:
+                return "unbound"
             start = hal_takeover_round(row["accepted_round"])
+            if start is None:
+                start = hal_takeover_round(fallback_round)
             if start is None:
                 return "unbound"
             self._conn.execute(
