@@ -29,12 +29,12 @@ from orchestrator.config_json import (
     ConfigDocument,
     ConfigDurabilityError,
     read_config_json,
-    write_config_json,
 )
 from orchestrator.flexible_backend_registry import (
     BACKEND_REGISTRY,
     canonical_model_provider,
 )
+from orchestrator.secret_config_json import write_secrets_json
 
 logger = logging.getLogger(__name__)
 
@@ -415,7 +415,10 @@ class HerProviderAdminService:
         return dict(providers) if isinstance(providers, Mapping) else {}
 
     def _write_secrets(self, document: ConfigDocument) -> None:
-        write_config_json(
+        # Only a publication resolves the Remote runtime principal, and only
+        # here: reading the configuration (list, get, test) never publishes and
+        # must not wait on a Task Scheduler query.
+        write_secrets_json(
             self.secrets_path,
             document,
             private_full_control_sids=self.private_full_control_sids,

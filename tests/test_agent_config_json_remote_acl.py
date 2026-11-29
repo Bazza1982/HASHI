@@ -223,4 +223,150 @@ def test_media_setup_saves_secrets_with_the_remote_principal():
         )
 
 
+def _publishes_for(calls, filename):
+    """A candidate is ``.<name>.<random>.tmp`` until it replaces the target."""
+
+    return [call for call in calls if f".{filename}." in call["path"].name]
+
+
+def test_provider_secret_publish_keeps_the_remote_reader_as_read_only(
+    tmp_path, protect_calls, remote_resolution
+):
+    """`/config her` and the admin API share this write; it must bind Remote."""
+
+    from orchestrator.her_provider_admin import HerProviderAdminService
+
+    path = tmp_path / "agents.json"
+    write_agent_config_json(path, _document())
+    service = HerProviderAdminService(path, tmp_path / "secrets.json")
+
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen-72b"],
+            "default_model": "qwen-72b",
+        }
+    )
+
+    secret_publishes = _publishes_for(protect_calls, "secrets.json")
+    assert len(secret_publishes) == 1
+    assert secret_publishes[0]["additional_read_sids"] == (REMOTE_SID,)
+    assert secret_publishes[0]["additional_full_control_sids"] == ()
+    stored = read_config_json(tmp_path / "secrets.json")
+    assert "sk-lab-secret" in [stored.get(key) for key in stored]
+
+
+def test_secrets_publish_merges_caller_readers(
+    tmp_path, protect_calls, remote_resolution
+):
+    from orchestrator.secret_config_json import write_secrets_json
+
+    path = tmp_path / "secrets.json"
+
+    write_secrets_json(
+        path, {"workbench_admin_token": "t"}, private_read_sids=(EXTRA_READER_SID,)
+    )
+
+    assert protect_calls[-1]["additional_read_sids"] == (
+        REMOTE_SID,
+        EXTRA_READER_SID,
+    )
+
+
+def test_reading_providers_never_queries_the_task_scheduler(
+    tmp_path, protect_calls, remote_resolution, monkeypatch
+):
+    """List and get publish nothing, so they must not depend on that query."""
+
+    from orchestrator.her_provider_admin import (
+        HerProviderAdminService,
+        HerProviderError,
+    )
+
+    path = tmp_path / "agents.json"
+    write_agent_config_json(path, _document())
+    service = HerProviderAdminService(path, tmp_path / "secrets.json")
+
+    def explode(root, *, instance_id=None):
+        raise AssertionError("a read-only request resolved Remote principals")
+
+    monkeypatch.setattr(workbench_auth, "resolve_remote_runtime_sids", explode)
+
+    assert service.list_providers() == []
+    with pytest.raises(HerProviderError):
+        service.get_provider("absent")
+
+
+def test_secret_publish_refuses_when_the_reader_cannot_be_resolved(
+    tmp_path, protect_calls, remote_resolution, monkeypatch
+):
+    """A failed lookup fails the save: never publish without the reader."""
+
+    from orchestrator.her_provider_admin import HerProviderAdminService
+
+    path = tmp_path / "agents.json"
+    write_agent_config_json(path, _document())
+    secrets_path = tmp_path / "secrets.json"
+    service = HerProviderAdminService(path, secrets_path)
+
+    def fail(root, *, instance_id=None):
+        raise RuntimeError("scheduler unavailable")
+
+    monkeypatch.setattr(workbench_auth, "resolve_remote_runtime_sids", fail)
+
+    with pytest.raises(RuntimeError):
+        service.create_provider(
+            {
+                "name": "vllm-lab",
+                "engine": "openai-compatible-api",
+                "base_url": "http://10.0.0.5:8000",
+                "api_key": "sk-lab-secret",
+                "models": ["qwen-72b"],
+                "default_model": "qwen-72b",
+            }
+        )
+
+    assert not secrets_path.exists()
+
+
+def test_admin_provider_service_construction_never_queries_the_scheduler(
+    tmp_path, monkeypatch
+):
+    """The HTTP surface builds this service per request; a query would gate it."""
+
+    from types import SimpleNamespace
+
+    from orchestrator.workbench_api import WorkbenchApiServer
+
+    def explode(root, *, instance_id=None):
+        raise AssertionError("service construction resolved Remote principals")
+
+    monkeypatch.setattr(workbench_auth, "resolve_remote_runtime_sids", explode)
+    stub = SimpleNamespace(
+        config_path=tmp_path / "agents.json",
+        global_config=SimpleNamespace(secrets_path=tmp_path / "secrets.json"),
+    )
+
+    service = WorkbenchApiServer._her_provider_service(stub)
+
+    assert service.secrets_path.name == "secrets.json"
+
+
+def test_provider_admin_publishes_credentials_through_the_funnel():
+    source = (ORCHESTRATOR / "her_provider_admin.py").read_text(encoding="utf-8-sig")
+    assert "write_secrets_json" in source
+    tree = ast.parse(source)
+    offenders = [
+        f"her_provider_admin.py:{node.lineno}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (getattr(node.func, "id", None) or getattr(node.func, "attr", None))
+        == "write_config_json"
+    ]
+    assert offenders == []
+
+
 # HASHI-Fingerprint: hfp_0c1b9b7f2ad24c6e9e0b6f0f5b2f9a31

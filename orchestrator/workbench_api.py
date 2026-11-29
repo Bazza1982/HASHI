@@ -5484,21 +5484,20 @@ class WorkbenchApiServer:
     # -- HERV3 Provider administration ---------------------------------
     def _her_provider_service(self):
         from orchestrator.her_provider_admin import HerProviderAdminService
-        from orchestrator.workbench_auth import resolve_remote_runtime_sids
 
         secrets_path = (
             getattr(self.global_config, "secrets_path", None)
             or Path(self.config_path).parent / "secrets.json"
         )
-        # Provider credentials live in secrets.json; the Remote runtime reads
-        # it to authenticate, so every publish must carry its principal.
+        # Nothing Windows-specific is resolved while building the service.
+        # Listing Providers and testing an address publish nothing, so they
+        # must not wait on — or fail with — a Task Scheduler query; the
+        # secrets.json publication funnel resolves the Remote reader itself,
+        # at the moment a credential is actually written.
         return HerProviderAdminService(
             self.config_path,
             secrets_path,
             global_config=self.global_config,
-            private_full_control_sids=resolve_remote_runtime_sids(
-                Path(self.config_path).expanduser().resolve().parent
-            ),
         )
 
     @staticmethod
