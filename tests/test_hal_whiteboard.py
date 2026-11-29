@@ -1,4 +1,4 @@
-"""HAL v2 whiteboard stage-transition source.
+﻿"""HAL v2 whiteboard stage-transition source.
 
 The board is faked (no network, no live board) but everything else is real: the
 compiler, the planner, the SQLite store, the idempotency keys and the runtime
@@ -161,7 +161,7 @@ class FakeFeed:
                 created_at TEXT, agent_id TEXT, owner_id TEXT
             );
             CREATE TABLE sessions (session_id TEXT PRIMARY KEY, status TEXT);
-            CREATE TABLE runs (run_id TEXT PRIMARY KEY, idempotency_key TEXT, session_id TEXT);
+            CREATE TABLE runs (run_id TEXT PRIMARY KEY, idempotency_key TEXT, session_id TEXT, source TEXT DEFAULT '', message_context_json TEXT DEFAULT '{}');
             """
         )
 

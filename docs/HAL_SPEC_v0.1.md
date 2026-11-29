@@ -298,10 +298,17 @@ the baseline to the card's current round, which buys a fresh N complete trips:
 1. **Board side.** A transition whose authenticated actor is the board's human
    owner. The shared LAN account every client writes is NOT a person: its
    `actor_display` is a self-declared label and never reopens anything.
-2. **Run side.** A Run on the card's CURRENT implementer that HAL did not
-   dispatch. The Run feed carries no card reference, so the implementer is the
-   only honest link; a card still inside its budget is left alone, so an
-   unrelated chat cannot inflate a healthy budget.
+2. **Run side.** A Run on the card's CURRENT implementer whose provenance is a
+   PERSON. Provenance is judged POSITIVELY, never by "no automation prefix":
+   the Run must come from a registered conversation surface (`telegram`,
+   `tui`, `session-api`, `workbench`, `whatsapp`, `api`, ...), its frozen
+   admission context must say the sender was `human_or_client`, and its
+   idempotency key must not be an automation one (`hal:` / `hea:`). A
+   `scheduler-recovery-question:` Run, a cron/background job, a peer Agent
+   bridge, or any Run whose source this instance does not know is NOT a person.
+   The feed carries no card reference, so the implementer is the only honest
+   link; a card still inside its budget is left alone, so an unrelated chat
+   cannot inflate a healthy budget.
 
 Reopening also clears the one-shot takeover latch. A Run dispatched by HAL
 (`hal:` / `hea:` idempotency keys) never reopens anything.
@@ -319,8 +326,20 @@ if #rework_exhausted then @mimi@HASHI4 $prompt "白板卡片 {card_id}（项目�
 
 - The exhausted card's own remediation is NOT dispatched; the chain stops and the
   humans hear it on the card.
+- `stage_count` and every other `where` condition are judged by the SAME
+  planner the dispatcher runs, with the same aggregated context and batch
+  ledger. A takeover rule can never look "matching" to a pre-check and then be
+  refused (or silently skipped) at dispatch.
+- ONE takeover per card: when several workflows match, HAL dispatches the FIRST
+  in rule-load order and then workflow order, logs the ambiguity, and sends
+  nothing else. Two rescues would edit the same branch in parallel.
+- A takeover is QUEUED first and COMMITTED only when its dispatch is ACCEPTED
+  (a receipt exists). Until then the budget stays closed and only that queued
+  execution may pass the fuse; a takeover that is refused permanently is
+  dropped without spending the one shot, so the card stays stopped instead of
+  silently reopening the original lane.
 - If a matching takeover rule exists and the card has not escalated since the
-  last human intervention, HAL dispatches it ONCE, records `escalated = true` and
+  last human intervention, the accepted takeover records `escalated = true` and
   opens a new batch of N complete round trips for the rescuer.
 - A SECOND exhaustion never escalates again: it stops for a human decision, and
   the stop notice says the automatic escalation was already used.

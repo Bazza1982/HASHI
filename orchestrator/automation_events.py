@@ -10,6 +10,9 @@ cannot silently rewind or skip new events.
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import Mapping
+from typing import Any
 
 from aiohttp import web
 
@@ -19,6 +22,29 @@ EVENT_KINDS = {
 }
 MAX_LIMIT = 100
 MAX_WAIT_SECONDS = 12
+
+
+def _sender_kind(raw: Any) -> str:
+    """The Run's own sender kind, read from its frozen admission context.
+
+    ``human_or_client`` / ``system`` / ... is written when the Run is admitted
+    and never rewritten, so it is real evidence of WHO asked for the turn.
+    A missing, unreadable or empty value returns ``""`` — unknown provenance,
+    which consumers must treat as "not a person" rather than assuming one.
+    Only the kind is projected: no prompt text, no sender labels.
+    """
+    if not raw:
+        return ""
+    try:
+        context = json.loads(raw)
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(context, Mapping):
+        return ""
+    sender = context.get("sender")
+    if not isinstance(sender, Mapping):
+        return ""
+    return str(sender.get("kind") or "").strip()
 
 
 def terminal_events_page(store, *, owner_id: str, after: int, limit: int = 50) -> dict:
@@ -52,7 +78,9 @@ def terminal_events_page(store, *, owner_id: str, after: int, limit: int = 50) -
         rows = connection.execute(
             """SELECT i.feed_id AS cursor, i.event_id, i.run_id, i.session_id,
                       i.kind, i.created_at, i.agent_id,
-                      COALESCE(r.idempotency_key, '') AS run_idempotency_key
+                      COALESCE(r.idempotency_key, '') AS run_idempotency_key,
+                      COALESCE(r.source, '') AS run_source,
+                      COALESCE(r.message_context_json, '{}') AS run_context
                FROM automation_event_index AS i
                JOIN sessions AS s ON s.session_id = i.session_id
                LEFT JOIN runs AS r ON r.run_id = i.run_id
@@ -79,6 +107,10 @@ def terminal_events_page(store, *, owner_id: str, after: int, limit: int = 50) -
             # Keep prefixes in sync with hal/event_source.py.
             "run_idempotency_key": str(row["run_idempotency_key"] or ""),
             "automation_origin": str(row["run_idempotency_key"]).startswith(("hea:", "hal:")),
+            # Provenance, so a consumer can tell a person from the runtime
+            # itself WITHOUT inferring it from the absence of a prefix.
+            "run_source": str(row["run_source"] or ""),
+            "sender_kind": _sender_kind(row["run_context"]),
         }
         for row in selected
     ]
@@ -105,7 +137,9 @@ def terminal_event_for_key(store, *, owner_id: str, run_idempotency_key: str) ->
         row = connection.execute(
             """SELECT i.feed_id AS cursor, i.event_id, i.run_id, i.session_id,
                       i.kind, i.created_at, i.agent_id,
-                      COALESCE(r.idempotency_key, '') AS run_idempotency_key
+                      COALESCE(r.idempotency_key, '') AS run_idempotency_key,
+                      COALESCE(r.source, '') AS run_source,
+                      COALESCE(r.message_context_json, '{}') AS run_context
                FROM runs AS r
                JOIN automation_event_index AS i ON i.run_id = r.run_id
                JOIN sessions AS s ON s.session_id = i.session_id
@@ -127,6 +161,8 @@ def terminal_event_for_key(store, *, owner_id: str, run_idempotency_key: str) ->
         "occurred_at": str(row["created_at"]),
         "run_idempotency_key": str(row["run_idempotency_key"] or ""),
         "automation_origin": str(row["run_idempotency_key"]).startswith(("hea:", "hal:")),
+        "run_source": str(row["run_source"] or ""),
+        "sender_kind": _sender_kind(row["run_context"]),
     }
 
 

@@ -13,16 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
-import threading
 
 import pytest
 
 from hal import HALSyntaxError, compile_hal, event_availability, validate_script
-from hal.dispatch import RecordingDispatchAdapter
+from hal.dispatch import DispatchResult, RecordingDispatchAdapter
 from hal.runtime import rework_budget_exhausted, rework_budget_reason
-from hal.service import HalService
+from hal.service import HalService, trusted_human_run
 from hal.store import HalStore
+from orchestrator.automation_events import terminal_events_page
 
 OWNER = "user:7"
 CARD = "card-1"
@@ -43,6 +42,41 @@ TAKEOVER_RULE = (
     'if #rework_exhausted where [project="Hashi"] then @mimi@HASHI4 '
     '$prompt "take over {card_id} (implementer {implementer}, reviewer {reviewer})".'
 )
+
+RESCUE_RULE = (
+    'if #rework_exhausted where [project="Hashi"] then @rescue@HASHI4 '
+    '$prompt "rescue {card_id}".'
+)
+
+# A takeover that only fires when the board's own aggregate is satisfied. The
+# ordinary board rules use the same ``stage_count``; the exhausted rule must
+# judge it identically or it silently never fires.
+STAGE_COUNT_TAKEOVER_RULE = (
+    'if #rework_exhausted where [project="Hashi", stage_count>=1] then @mimi@HASHI4 '
+    '$prompt "batch rescue {stage_count} for {card_id}".'
+)
+
+
+class RefusingTakeoverAdapter(RecordingDispatchAdapter):
+    """Records every dispatch, but permanently refuses one target."""
+
+    def __init__(self, refused: str):
+        super().__init__()
+        self.refused = str(refused).casefold()
+
+    async def dispatch_prompt(self, *, target_agent, text, idempotency_key, exec_id, stage):
+        result = await super().dispatch_prompt(
+            target_agent=target_agent,
+            text=text,
+            idempotency_key=idempotency_key,
+            exec_id=exec_id,
+            stage=stage,
+        )
+        if str(target_agent).casefold() == self.refused:
+            return DispatchResult(
+                accepted=False, transient=False, detail="no live runtime for the rescuer"
+            )
+        return result
 
 
 # --------------------------------------------------------------------- harness
@@ -129,64 +163,67 @@ class FakeBoard:
         return True, "comment posted"
 
 
-class FakeFeed:
-    """Minimal Run feed: only the terminal events these tests need."""
+class RealFeed:
+    """The REAL SessionStore and the REAL terminal-event projection.
 
-    def __init__(self, instance_id=INSTANCE):
-        self.instance_id = instance_id
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(":memory:", check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(
-            """
-            CREATE TABLE automation_event_index (
-                feed_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_id TEXT, run_id TEXT, session_id TEXT, kind TEXT,
-                created_at TEXT, agent_id TEXT, owner_id TEXT
-            );
-            CREATE TABLE sessions (session_id TEXT PRIMARY KEY, status TEXT);
-            CREATE TABLE runs (run_id TEXT PRIMARY KEY, idempotency_key TEXT, session_id TEXT);
-            """
+    Provenance tests must not be judged by a stand-in that "looks like" a feed:
+    the Scheduler negative control and the human positive control both go
+    through ``terminal_events_page`` here, which is exactly what HAL reads.
+    """
+
+    def __init__(self, path):
+        from orchestrator.session_store import SessionStore
+
+        self.store = SessionStore(path, instance_id=INSTANCE)
+        self._sessions: dict[str, str] = {}
+
+    def _session(self, agent: str) -> str:
+        if agent not in self._sessions:
+            session = self.store.resolve_primary_session(
+                owner_id=OWNER, agent_id=agent, establish=True
+            )
+            self._sessions[agent] = session["session_id"]
+        return self._sessions[agent]
+
+    def add_event(
+        self,
+        *,
+        agent_id: str,
+        key: str,
+        source: str = "telegram",
+        sender_kind: str | None = "human_or_client",
+        kind: str = "run.completed",
+    ) -> None:
+        session_id = self._session(agent_id)
+        context = {} if sender_kind is None else {"sender": {"kind": sender_kind}}
+        accepted = self.store.accept_run(
+            session_id=session_id,
+            owner_id=OWNER,
+            agent_id=agent_id,
+            request_id=f"req-{key}",
+            text="do the thing",
+            source=source,
+            idempotency_key=key,
+            message_context=context,
         )
-
-    def _connection(self):
-        class _Ctx:
-            def __init__(self, conn):
-                self.conn = conn
-
-            def __enter__(self):
-                return self.conn
-
-            def __exit__(self, *exc):
-                return False
-
-        return _Ctx(self._conn)
-
-    def add_event(self, *, agent_id: str, key: str, kind: str = "run.completed") -> None:
-        run_id = f"run-{key}"
-        with self._lock, self._connection() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO sessions(session_id,status) VALUES('s1','idle')"
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO runs(run_id,idempotency_key,session_id) "
-                "VALUES(?,?,'s1')",
-                (run_id, key),
-            )
-            conn.execute(
-                "INSERT INTO automation_event_index"
-                "(event_id,run_id,session_id,kind,created_at,agent_id,owner_id) "
-                "VALUES(?,?,'s1',?,'2026-11-30T00:00:00Z',?,?)",
-                (f"evt-{key}", run_id, kind, agent_id, OWNER),
+        with self.store._lock, self.store._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self.store._append_event(
+                connection,
+                session_id=session_id,
+                run_id=accepted.run_id,
+                kind=kind,
+                status="completed" if kind == "run.completed" else "failed",
+                phase="terminal",
             )
 
 
-def make_service(tmp_path, *, board, feed=None):
+def make_service(tmp_path, *, board, feed=None, adapter=None):
     store = HalStore(tmp_path / "hal" / "hal_v1.sqlite")
-    adapter = RecordingDispatchAdapter()
+    adapter = adapter or RecordingDispatchAdapter()
     service = HalService(
         store=store,
-        session_store=feed if feed is not None else FakeFeed(),
+        session_store=feed if feed is not None else RealFeed(tmp_path / "sessions.db").store,
         dispatch=adapter,
         logger=logging.getLogger("hal.test"),
         whiteboard=board,
@@ -341,20 +378,20 @@ def test_an_unverified_lan_label_never_reopens_the_batch(tmp_path):
 
 
 def test_hal_own_dispatch_never_reopens_but_a_human_instruction_does(tmp_path):
-    """An automation-origin Run is HAL's own traffic; a human Run is not."""
+    """An automation-origin Run is HAL's own traffic; a person's run is not."""
     board = FakeBoard(stages=BUDGET_STAGES)
-    feed = FakeFeed()
-    service, adapter = make_service(tmp_path, board=board, feed=feed)
+    feed = RealFeed(tmp_path / "sessions.db")
+    service, adapter = make_service(tmp_path, board=board, feed=feed.store)
     enable(service, make_rule(service, REWORK_RULE))
     _exhaust_two_round_trips(board, service, adapter)
 
     # HAL's own dispatched Run completes: nothing is reopened.
-    feed.add_event(agent_id="lily", key="hal:hx0123456789abcdef:0")
+    feed.add_event(agent_id="lily", key="hal:hx0123456789abcdef:0", source="hal")
     run(service._process_owner(OWNER))
     assert service.store.get_card_rework(OWNER, CARD) is None
 
-    # A human instruction reaches the card's current implementer: reopen.
-    feed.add_event(agent_id="lily", key="session-run-20261130")
+    # A person reaches the card's current implementer from Telegram: reopen.
+    feed.add_event(agent_id="lily", key="telegram:20261130-1", source="telegram")
     run(service._process_owner(OWNER))
 
     record = service.store.get_card_rework(OWNER, CARD)
@@ -368,17 +405,100 @@ def test_hal_own_dispatch_never_reopens_but_a_human_instruction_does(tmp_path):
 def test_a_human_instruction_never_inflates_a_healthy_budget(tmp_path):
     """A card still inside its budget is not reopened by an unrelated chat."""
     board = FakeBoard(stages=BUDGET_STAGES)
-    feed = FakeFeed()
-    service, adapter = make_service(tmp_path, board=board, feed=feed)
+    feed = RealFeed(tmp_path / "sessions.db")
+    service, adapter = make_service(tmp_path, board=board, feed=feed.store)
     enable(service, make_rule(service, REWORK_RULE))
 
     board.append(card_id=CARD, revision=1, to_stage="changes_requested", round=2, max_rounds=3)
     run(service._process_owner(OWNER))
     assert displaced(adapter) == ["lily"]
 
-    feed.add_event(agent_id="lily", key="session-run-1")
+    feed.add_event(agent_id="lily", key="telegram:1", source="telegram")
     run(service._process_owner(OWNER))
 
+    assert service.store.get_card_rework(OWNER, CARD) is None
+
+
+# ------------------------------------------------------- provenance of a Run
+
+
+def test_the_real_projection_labels_who_asked(tmp_path):
+    """The feed HAL reads projects the Run's source AND its sender kind."""
+    feed = RealFeed(tmp_path / "sessions.db")
+    feed.add_event(
+        agent_id="lily",
+        key="scheduler-recovery-question:batch-1",
+        source="scheduler:recovery-conversation",
+        sender_kind="system",
+    )
+    feed.add_event(agent_id="lily", key="telegram:11", source="telegram")
+    feed.add_event(agent_id="lily", key="mystery:3", source="mystery-service", sender_kind=None)
+
+    page = terminal_events_page(feed.store, owner_id=OWNER, after=0, limit=10)
+    scheduler_event, human_event, unknown_event = page["events"]
+
+    assert scheduler_event["run_source"] == "scheduler:recovery-conversation"
+    assert scheduler_event["sender_kind"] == "system"
+    assert human_event["run_source"] == "telegram"
+    assert human_event["sender_kind"] == "human_or_client"
+    # A Run admitted without a readable sender keeps an EMPTY kind: unknown.
+    assert unknown_event["sender_kind"] == ""
+
+    assert trusted_human_run(scheduler_event) is False
+    assert trusted_human_run(human_event) is True
+    assert trusted_human_run(unknown_event) is False  # unregistered source
+    # ... and an unregistered SENDER on a registered source is still unknown.
+    assert trusted_human_run({**human_event, "sender_kind": ""}) is False
+    # HAL's own traffic stays excluded even when everything else lines up.
+    assert trusted_human_run({**human_event, "automation_origin": True}) is False
+
+
+def test_a_scheduler_recovery_question_never_reopens_the_fuse(tmp_path):
+    """The Scheduler's recovery prompt is automation, not a person.
+
+    Its Run carries ``scheduler-recovery-question:`` as the idempotency key and
+    no ``hal:``/``hea:`` prefix, which is exactly why "no automation prefix
+    means human" cleared a closed fuse. The fuse must hold.
+    """
+    board = FakeBoard(stages=BUDGET_STAGES)
+    feed = RealFeed(tmp_path / "sessions.db")
+    service, adapter = make_service(tmp_path, board=board, feed=feed.store)
+    enable(service, make_rule(service, REWORK_RULE))
+    _exhaust_two_round_trips(board, service, adapter)
+
+    feed.add_event(
+        agent_id="lily",
+        key="scheduler-recovery-question:batch-1",
+        source="scheduler:recovery-conversation",
+        sender_kind="system",
+    )
+    run(service._process_owner(OWNER))
+    assert service.store.get_card_rework(OWNER, CARD) is None
+
+    # The chain is still fused: the next return is not sent to the implementer.
+    board.append(card_id=CARD, revision=5, to_stage="changes_requested", round=5, max_rounds=2)
+    run(service._process_owner(OWNER))
+    assert displaced(adapter) == ["lily", "lily"]
+    assert len(service.store.list_notices(OWNER)) == 2
+
+
+def test_an_unknown_source_never_reopens_the_fuse(tmp_path):
+    """A Run from a surface this instance does not know is NOT a person."""
+    board = FakeBoard(stages=BUDGET_STAGES)
+    feed = RealFeed(tmp_path / "sessions.db")
+    service, adapter = make_service(tmp_path, board=board, feed=feed.store)
+    enable(service, make_rule(service, REWORK_RULE))
+    _exhaust_two_round_trips(board, service, adapter)
+
+    feed.add_event(
+        agent_id="lily", key="future-automation:1", source="future-automation"
+    )
+    run(service._process_owner(OWNER))
+    assert service.store.get_card_rework(OWNER, CARD) is None
+
+    # A registered surface with no readable sender is still not evidence.
+    feed.add_event(agent_id="lily", key="telegram:999", source="telegram", sender_kind=None)
+    run(service._process_owner(OWNER))
     assert service.store.get_card_rework(OWNER, CARD) is None
 
 
@@ -498,6 +618,101 @@ def test_no_takeover_rule_means_the_stop_is_just_a_stop(tmp_path):
     assert displaced(adapter) == ["lily"]
     notices = service.store.list_notices(OWNER)
     assert len(notices) == 1 and "escalation" not in notices[0]["detail"]
+
+
+def test_a_card_gets_exactly_one_takeover_when_two_rules_match(tmp_path):
+    """Two matching takeover workflows must never both grab the same card.
+
+    They would edit the same branch in parallel, so the service dispatches the
+    FIRST match in a defined order and nothing else.
+    """
+    board = FakeBoard(stages=BUDGET_STAGES)
+    service, adapter = make_service(tmp_path, board=board)
+    enable(service, make_rule(service, REWORK_RULE, name="rework"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover-mimi"))
+    enable(service, make_rule(service, RESCUE_RULE, name="takeover-rescue"))
+
+    board.append(card_id=CARD, revision=2, to_stage="changes_requested", round=2, max_rounds=1)
+    run(service._process_owner(OWNER))
+    board.append(card_id=CARD, revision=3, to_stage="changes_requested", round=3, max_rounds=1)
+    run(service._process_owner(OWNER))
+
+    rescue_calls = [
+        call for call in adapter.prompt_calls
+        if "take over" in call["text"] or "rescue" in call["text"]
+    ]
+    assert len(rescue_calls) == 1
+    assert displaced(adapter) == ["lily", rescue_calls[0]["target_agent"]]
+
+
+def test_a_stage_count_takeover_is_matched_by_the_planner_that_dispatches_it(tmp_path):
+    """``stage_count`` works on ``#rework_exhausted`` exactly as on the board.
+
+    The old pre-check matched the raw event with no aggregate, so the same
+    condition that a board rule honours found nothing here and the takeover
+    never fired.
+    """
+    board = FakeBoard(stages=BUDGET_STAGES)
+    service, adapter = make_service(tmp_path, board=board)
+    enable(service, make_rule(service, REWORK_RULE, name="rework"))
+    enable(service, make_rule(service, STAGE_COUNT_TAKEOVER_RULE, name="takeover"))
+
+    board.append(card_id=CARD, revision=2, to_stage="changes_requested", round=2, max_rounds=1)
+    run(service._process_owner(OWNER))
+    assert displaced(adapter) == ["lily"]
+
+    board.append(card_id=CARD, revision=3, to_stage="changes_requested", round=3, max_rounds=1)
+    run(service._process_owner(OWNER))
+
+    assert displaced(adapter) == ["lily", "mimi"]
+    assert "batch rescue 1" in adapter.prompt_calls[1]["text"]
+
+
+def test_a_refused_takeover_spends_nothing_and_keeps_the_fuse_closed(tmp_path):
+    """A takeover that never landed must not look like one that did.
+
+    The old code opened the new batch and set ``escalated`` BEFORE dispatching,
+    so a permanently refused takeover left the card with a spent one-shot and a
+    reopened lane. Now nothing is committed until a receipt proves acceptance.
+    """
+    board = FakeBoard(stages=BUDGET_STAGES)
+    adapter = RefusingTakeoverAdapter("mimi")
+    service, _adapter = make_service(tmp_path, board=board, adapter=adapter)
+    enable(service, make_rule(service, REWORK_RULE, name="rework"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
+
+    board.append(card_id=CARD, revision=2, to_stage="changes_requested", round=2, max_rounds=1)
+    run(service._process_owner(OWNER))
+    assert displaced(adapter) == ["lily"]
+
+    board.append(card_id=CARD, revision=3, to_stage="changes_requested", round=3, max_rounds=1)
+    run(service._process_owner(OWNER))
+
+    # The rescue was attempted and refused: no batch, no spent one-shot, and no
+    # queue row left behind.
+    assert displaced(adapter) == ["lily", "mimi"]
+    assert service.store.get_card_rework(OWNER, CARD) is None
+    assert service.store.get_card_escalation(OWNER, CARD) is None
+    assert "not accepted yet" in service.store.list_notices(OWNER)[-1]["detail"]
+
+    # The original lane stays closed: another return never reaches the
+    # implementer again.
+    board.append(card_id=CARD, revision=4, to_stage="changes_requested", round=4, max_rounds=1)
+    run(service._process_owner(OWNER))
+    assert displaced(adapter).count("lily") == 1
+
+    # A person intervening still recovers the card.
+    board.append(
+        card_id=CARD, revision=5, from_stage="changes_requested", to_stage="working",
+        round=4, max_rounds=1, actor="human-owner",
+    )
+    run(service._process_owner(OWNER))
+    record = service.store.get_card_rework(OWNER, CARD)
+    assert record is not None and record["baseline"] == 4
+
+    board.append(card_id=CARD, revision=6, to_stage="changes_requested", round=5, max_rounds=1)
+    run(service._process_owner(OWNER))
+    assert displaced(adapter).count("lily") == 2
 
 
 # --------------------------------------------------------------------- language

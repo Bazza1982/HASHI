@@ -145,6 +145,19 @@ CREATE TABLE IF NOT EXISTS hal_card_rework (
     updated_at   TEXT NOT NULL,
     PRIMARY KEY (owner_id, card_id)
 );
+
+-- One QUEUED automatic takeover per card. A takeover is committed to
+-- hal_card_rework (new baseline + ``escalated``) only once its dispatch was
+-- ACCEPTED; until then this row is what lets exactly that execution past the
+-- fuse it is trying to relieve. A takeover that is rejected forever leaves no
+-- row behind: the one-shot stays unspent and the original fuse stays closed.
+CREATE TABLE IF NOT EXISTS hal_card_escalation (
+    owner_id   TEXT NOT NULL,
+    card_id    TEXT NOT NULL,
+    exec_id    TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, card_id)
+);
 """
 
 
@@ -993,6 +1006,84 @@ class HalStore:
                     None if escalated is None else (1 if escalated else 0),
                     escalated_at,
                 ),
+            )
+            self._conn.commit()
+
+    def get_card_escalation(self, owner_id: str, card_id: str) -> dict[str, Any] | None:
+        """The takeover QUEUED for this card, or ``None`` when none is pending."""
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return None
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT owner_id, card_id, exec_id, created_at "
+                "FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def mark_card_escalation_pending(
+        self, *, owner_id: str, card_id: str, exec_id: str
+    ) -> None:
+        """Queue ONE takeover for this card.
+
+        This writes only the queue row: the rework baseline and the
+        ``escalated`` flag are untouched, so a takeover that is never accepted
+        spends nothing and reopens nothing.
+        """
+        card_id = str(card_id or "").strip()
+        exec_id = str(exec_id or "").strip()
+        if not card_id or not exec_id:
+            return
+        now = _now()
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_card_escalation (owner_id, card_id, exec_id, created_at) "
+                "VALUES (?,?,?,?) "
+                "ON CONFLICT(owner_id, card_id) DO UPDATE SET "
+                "exec_id=excluded.exec_id, created_at=excluded.created_at",
+                (owner_id, card_id, exec_id, now),
+            )
+            self._conn.commit()
+
+    def clear_card_escalation(self, owner_id: str, card_id: str) -> int:
+        """Drop the queue row (accepted, or the attempt died)."""
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return 0
+        with _LOCK:
+            cursor = self._conn.execute(
+                "DELETE FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
+            )
+            self._conn.commit()
+            return int(cursor.rowcount or 0)
+
+    def commit_card_escalation(
+        self, *, owner_id: str, card_id: str, baseline: int
+    ) -> None:
+        """The takeover was ACCEPTED: open its batch and spend the one shot.
+
+        Both writes happen in ONE transaction, so a crash can never leave the
+        card with a reopened budget and an unspent takeover (or the reverse).
+        """
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return
+        now = _now()
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_card_rework "
+                "(owner_id, card_id, baseline, escalated, escalated_at, updated_at) "
+                "VALUES (?,?,?,1,?,?) "
+                "ON CONFLICT(owner_id, card_id) DO UPDATE SET "
+                "baseline=excluded.baseline, escalated=1, "
+                "escalated_at=excluded.escalated_at, updated_at=excluded.updated_at",
+                (owner_id, card_id, int(baseline), now, now),
+            )
+            self._conn.execute(
+                "DELETE FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
             )
             self._conn.commit()
 

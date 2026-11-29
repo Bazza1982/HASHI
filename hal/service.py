@@ -41,7 +41,6 @@ from hal.language import agent_base_name
 from hal.runtime import (
     EXEC_ACTIVE,
     EXEC_COMPLETED,
-    EXEC_FAILED,
     EXEC_UNVERIFIED,
     RECEIPT_DISPATCHED,
     RECEIPT_FAILED,
@@ -50,8 +49,8 @@ from hal.runtime import (
     program_from_json,
     plan_for_trigger,
     advancing_workflows_match,
+    escalation_creates,
     escalation_rules_for,
-    escalation_workflows_match,
     entry_rules_match,
     observer_workflows_for,
     halted_execs_for,
@@ -80,6 +79,55 @@ MAX_PAGE_EVENTS = 100
 # key is not the owner either. Extend this set only with identities the board
 # authenticates to a real person.
 HUMAN_BOARD_ACTORS = frozenset({"human-owner"})
+
+# Run sources that ARE a person talking to the Agent: the conversation surfaces
+# this instance serves. Positive list on purpose — a source nobody registered
+# here (a scheduler, a cron slot, a background job, a peer Agent bridge, a new
+# automation feature) is UNKNOWN provenance and never reopens a budget. Being
+# absent from this set is the safe outcome: the card simply stays stopped until
+# a person intervenes on the board, which is always possible.
+HUMAN_RUN_SOURCES = frozenset(
+    {
+        "telegram",
+        "telegram.command",
+        "tui",
+        "whatsapp",
+        "session-api",
+        "session_api",
+        "workbench",
+        "workbench_ui_chat",
+        "api",
+        "backend_api",
+        "desktop",
+    }
+)
+
+# The sender kind the runtimes write at admission for a person (or the client
+# acting for one). The runtime's own turns carry ``system``; anything else is
+# not evidence of a human.
+HUMAN_SENDER_KINDS = frozenset({"human", "human_or_client"})
+
+
+def trusted_human_run(event: Mapping[str, Any]) -> bool:
+    """Is this terminal Run evidence that a PERSON instructed the Agent?
+
+    All three checks are positive and independent, so a single mislabeled
+    field cannot reopen a fuse:
+
+    1. the Run was not dispatched by automation (``hal:`` / ``hea:``),
+    2. its source is a registered conversation surface (``HUMAN_RUN_SOURCES``),
+    3. its frozen admission context says the sender was a person.
+
+    Unknown source, unknown sender kind or an absent context is NOT a person.
+    The old rule ("anything without an automation prefix is human") is exactly
+    what let a ``scheduler-recovery-question:`` Run clear a closed fuse.
+    """
+    if event.get("automation_origin"):
+        return False
+    source = str(event.get("run_source") or "").strip().casefold()
+    if source not in HUMAN_RUN_SOURCES:
+        return False
+    return str(event.get("sender_kind") or "").strip().casefold() in HUMAN_SENDER_KINDS
 
 # Bounded transient-prompt retry: a failed dispatch is deferred with an
 # exponential backoff and never retried more than a small number of times, so a
@@ -740,7 +788,9 @@ class HalService:
             # settle the very execution it just started.
             escalated = False
             if guard_kind == "budget":
-                note, escalated = await self._maybe_escalate(owner_id, trigger, rules)
+                note, escalated = await self._maybe_escalate(
+                    owner_id, trigger, rules, active
+                )
                 if note:
                     reason = f"{reason}{note}"
             await self._notify_stop(owner_id, context, reason)
@@ -884,18 +934,18 @@ class HalService:
         """A human instruction to the implementer reopens a closed budget.
 
         The Run feed carries no card reference, so the honest link is the Agent
-        the instruction reached: the card's CURRENT implementer. Only a run the
-        human started counts — an automation-dispatched run (``hal:``/``hea:``)
-        is HAL's own traffic and must never reset anything — and only a card
-        whose budget is already closed, so an unrelated chat cannot inflate a
-        healthy budget.
+        the instruction reached: the card's CURRENT implementer. ONLY a run that
+        :func:`trusted_human_run` accepts counts — HAL's own traffic, a
+        scheduler's recovery question and any Run whose provenance this runtime
+        does not recognise are all excluded — and only a card whose budget is
+        already closed, so an unrelated chat cannot inflate a healthy budget.
         """
         if self.whiteboard is None:
             return False
         agents = {
             agent_base_name(event.get("agent_id"))
             for event in events
-            if not event.get("automation_origin")
+            if trusted_human_run(event)
         }
         agents.discard("")
         if not agents:
@@ -922,13 +972,25 @@ class HalService:
         return reopened > 0
 
     async def _maybe_escalate(
-        self, owner_id: str, trigger: HalTrigger, rules: list[dict[str, Any]]
+        self,
+        owner_id: str,
+        trigger: HalTrigger,
+        rules: list[dict[str, Any]],
+        active: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> tuple[str | None, bool]:
         """One automatic takeover per card, and only while it is still unspent.
 
-        Returns ``(note, dispatched)``. ``note`` is appended to the stop reason
-        so the humans hear either that a takeover went out or that one could
-        not; a second exhaustion NEVER escalates again — it stops for a human.
+        Three states are kept apart on purpose:
+
+        * QUEUED — this pass selected exactly ONE takeover workflow and wrote
+          its execution id to the queue. Nothing about the budget changed yet;
+          the queue row is what lets that one execution past the fuse.
+        * ACCEPTED — the dispatcher took the prompt. Only THEN is the new batch
+          opened and the one-shot spent (see ``_dispatch_stage``).
+        * REFUSED — the prompt never landed: the queue row is dropped, the batch
+          is untouched, and the fuse stays closed exactly as the board left it.
+
+        A second exhaustion NEVER escalates again — it stops for a human.
         """
         if self.whiteboard is None:
             return None, False
@@ -942,38 +1004,112 @@ class HalService:
                 "; the one automatic escalation was already used, so a human decision is required",
                 False,
             )
+        current = dict(active or {})
+        queued = await asyncio.to_thread(self.store.get_card_escalation, owner_id, card_id)
+        if queued is not None:
+            if str(queued.get("exec_id") or "") in current:
+                return (
+                    "; the automatic escalation is queued and still awaiting a receipt, "
+                    "so the budget stays closed until it is accepted",
+                    False,
+                )
+            # The queued attempt is gone without having been accepted. Nothing
+            # was spent (no baseline move, ``escalated`` still 0), so drop the
+            # dead queue row and let this exhaustion try again.
+            await asyncio.to_thread(self.store.clear_card_escalation, owner_id, card_id)
         escalation_rules = escalation_rules_for(rules)
         if not escalation_rules:
             return None, False
         escalation_trigger = dataclasses.replace(trigger, event=EVENT_REWORK_EXHAUSTED)
-        if not escalation_workflows_match(
+        # The pre-check IS the planner. A separate matcher could disagree with
+        # the dispatch about ``stage_count`` (or anything else) and either open
+        # a batch for a takeover that never fires or fire two of them.
+        cards, batch_receipts = await self._batch_inputs(
+            owner_id, escalation_trigger, escalation_rules
+        )
+        creates = await asyncio.to_thread(
+            escalation_creates,
             escalation_trigger,
             escalation_rules,
             current_instance=self._current_instance_id() or None,
-        ):
+            cards=cards,
+            batch_receipts=batch_receipts,
+            batch_reserved=_batch_reservations(current.values()),
+        )
+        if not creates:
             return None, False
-        # Open the new batch BEFORE dispatching: the per-dispatch board check
-        # would otherwise refuse the takeover for the same exhausted budget it
-        # is meant to relieve, and ``escalated`` is the one-shot latch.
+        chosen = creates[0]
+        if len(creates) > 1:
+            self.logger.warning(
+                "HAL takeover for card %s matches %s workflows; dispatching only "
+                "rule %s workflow %s so the card has exactly one rescue",
+                card_id,
+                len(creates),
+                chosen.rule_id,
+                chosen.workflow_index,
+            )
+        await asyncio.to_thread(
+            self.store.mark_card_escalation_pending,
+            owner_id=owner_id,
+            card_id=card_id,
+            exec_id=chosen.exec_id,
+        )
+        receipts = await self._load_receipts(list(current.values()))
+        await self._apply_trigger(
+            owner_id,
+            escalation_trigger,
+            escalation_rules,
+            current,
+            receipts,
+            {},
+            only_workflows={chosen.rule_id: {chosen.workflow_index}},
+        )
+        committed = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
+        if committed and committed.get("escalated"):
+            self.logger.info("HAL escalated card %s after an exhausted rework budget", card_id)
+            return "; one automatic escalation was dispatched", True
+        still_active = await asyncio.to_thread(self.store.list_active_execs, owner_id)
+        if chosen.exec_id not in {str(row["exec_id"]) for row in still_active}:
+            # The dispatch was refused outright: nothing was accepted, so the
+            # queue row must not linger. The one-shot is still unspent and the
+            # fuse still holds.
+            await asyncio.to_thread(self.store.clear_card_escalation, owner_id, card_id)
+        self.logger.warning(
+            "HAL takeover for card %s was not accepted; the budget stays closed", card_id
+        )
+        return (
+            "; the automatic escalation was not accepted yet, so the budget stays "
+            "closed and the queued takeover is retried",
+            False,
+        )
+
+    async def _commit_escalation_if_queued(
+        self, owner_id: str, exec_row: Mapping[str, Any]
+    ) -> None:
+        """Spend the one shot for an ACCEPTED takeover, in one transaction.
+
+        Called from the single choke point where acceptance is known, so the
+        queue row, the new baseline and ``escalated`` can never disagree: a
+        takeover that was never accepted leaves all three untouched, and one
+        accepted on a retry commits like one accepted on the first attempt.
+        """
+        context = exec_context(exec_row) or {}
+        card_id = str(context.get("card_id") or "")
+        if not card_id:
+            return
+        queued = await asyncio.to_thread(
+            self.store.get_card_escalation, owner_id, card_id
+        )
+        if queued is None or str(queued.get("exec_id") or "") != str(exec_row.get("exec_id")):
+            return
         round_no = context.get("round")
         baseline = round_no if isinstance(round_no, int) and not isinstance(round_no, bool) else 1
         await asyncio.to_thread(
-            self.store.open_rework_batch,
+            self.store.commit_card_escalation,
             owner_id=owner_id,
             card_id=card_id,
             baseline=int(baseline),
-            escalated=True,
         )
-        active = await self._load_active_execs(owner_id)
-        receipts = await self._load_receipts(list(active.values()))
-        dispatched = await self._apply_trigger(
-            owner_id, escalation_trigger, escalation_rules, active, receipts, {}
-        )
-        if not dispatched:
-            self.logger.warning("HAL takeover for card %s could not be dispatched", card_id)
-            return "; the automatic escalation could not be dispatched", False
-        self.logger.info("HAL escalated card %s after an exhausted rework budget", card_id)
-        return "; one automatic escalation was dispatched", True
 
     async def _card_stop_state(
         self, owner_id: str, card: Mapping[str, Any], project: str
@@ -1049,6 +1185,15 @@ class HalService:
         kind, reason, confirmed = await self._card_stop_state(owner_id, card, project)
         if reason is None:
             return True
+        if kind == "budget":
+            queued = await asyncio.to_thread(
+                self.store.get_card_escalation, owner_id, card_id
+            )
+            if str((queued or {}).get("exec_id") or "") == str(exec_row.get("exec_id")):
+                # The queued automatic takeover is precisely the dispatch the
+                # closed fuse is holding the card for. Only IT may pass; every
+                # other execution on this card is still stopped below.
+                return True
         if kind == "gate" and context.get("gate_observer"):
             # This execution only observes the cards standing on the gate stage;
             # it advances nothing, so the gate has nothing to protect here. The
@@ -1076,6 +1221,8 @@ class HalService:
         on the event is recorded and posted once, not twice.
         """
         active = await self._load_active_execs(owner_id)
+        queued = await asyncio.to_thread(self.store.get_card_escalation, owner_id, card_id)
+        queued_exec = str((queued or {}).get("exec_id") or "")
         stopped = 0
         context: Mapping[str, Any] = {}
         for exec_row in active.values():
@@ -1084,6 +1231,11 @@ class HalService:
                 continue
             if not context:
                 context = row_context
+            if queued_exec and str(exec_row.get("exec_id")) == queued_exec:
+                # The automatic takeover the closed budget is holding the card
+                # for: stopping it here would strand the card with a spent fuse
+                # and no rescuer.
+                continue
             if await asyncio.to_thread(
                 self.store.fail_exec_if_active,
                 owner_id=owner_id,
@@ -1566,6 +1718,11 @@ class HalService:
             result = await self._command_result(exec_row, directive)
 
         if result.accepted:
+            # A queued automatic takeover becomes real HERE and only here: the
+            # receipt proves the prompt landed, so the second batch and the
+            # one-shot are committed together (and a retry commits exactly like
+            # the first attempt).
+            await self._commit_escalation_if_queued(owner_id, exec_row)
             if stage == 0:
                 # Count the batch only now that the dispatch was ACCEPTED, and
                 # at this single choke point so a batch accepted on a recovery

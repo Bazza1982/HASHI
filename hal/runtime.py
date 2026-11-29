@@ -256,7 +256,10 @@ def plan_for_trigger(
                 entry = workflow[0]
                 entry_context = trigger.context
                 batch: tuple[tuple[str, int | None], ...] = ()
-                if _batch_conditions(entry) and trigger.event == EVENT_WHITEBOARD_STAGE:
+                if _batch_conditions(entry) and trigger.event in (
+                    EVENT_WHITEBOARD_STAGE,
+                    EVENT_REWORK_EXHAUSTED,
+                ):
                     if cards is None:
                         # The board could not be read: a count would be a guess,
                         # and guessing here would either storm or silently drop.
@@ -845,41 +848,62 @@ def escalation_rules_for(rules: Sequence[Mapping[str, Any]]) -> list[Mapping[str
     return selected
 
 
+def escalation_creates(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    current_instance: str | None = None,
+    cards: Sequence[Mapping[str, Any]] | None = None,
+    batch_receipts: Sequence[Mapping[str, Any]] | None = None,
+    batch_reserved: Sequence[Mapping[str, Any]] | None = None,
+) -> list[CreateIntent]:
+    """The takeover workflows that would REALLY start from this exhausted card.
+
+    This is not a second, weaker matcher: it runs the very same
+    :func:`plan_for_trigger` the dispatcher runs, with the same aggregated
+    context (``stage_count`` included) and the same batch ledger. That is the
+    only way a pre-check and the dispatch can never disagree about a condition
+    — a rule the planner would refuse can no longer look "matching" here, and a
+    ``stage_count`` takeover can no longer be planned but never dispatched.
+
+    The result is ordered by rule load order and then workflow index, so the
+    caller that dispatches the FIRST intent picks the same takeover every time,
+    and one card never receives two competing rescues.
+    """
+    creates, _advances, _hints = plan_for_trigger(
+        trigger,
+        rules,
+        (),
+        (),
+        set(),
+        current_instance=current_instance,
+        cards=cards,
+        batch_receipts=batch_receipts,
+        batch_reserved=batch_reserved,
+    )
+    return creates
+
+
 def escalation_workflows_match(
     trigger: HalTrigger,
     rules: Sequence[Mapping[str, Any]],
     *,
     current_instance: str | None = None,
+    cards: Sequence[Mapping[str, Any]] | None = None,
+    batch_receipts: Sequence[Mapping[str, Any]] | None = None,
+    batch_reserved: Sequence[Mapping[str, Any]] | None = None,
 ) -> bool:
-    """Would an enabled takeover workflow start from this exhausted card?
-
-    Mirrors the entry pass of :func:`plan_for_trigger` (including the per-rule
-    board enable baseline) so the service never opens a new round-trip batch
-    for a takeover that would not actually be dispatched.
-    """
-    event = _trigger_as_hal_event(trigger)
-    for rule_row in rules:
-        if not rule_row.get("enabled"):
-            continue
-        enable_cursor = rule_row.get("wb_enable_cursor")
-        if (
-            enable_cursor is not None
-            and trigger.feed_cursor is not None
-            and int(trigger.feed_cursor) <= int(enable_cursor)
-        ):
-            continue
-        program = rule_row.get("program")
-        if program is None:
-            continue
-        for workflow in program.workflows:
-            if not workflow:
-                continue
-            entry = workflow[0]
-            if entry.event != EVENT_REWORK_EXHAUSTED:
-                continue
-            if entry_matches(entry, event, current_instance=current_instance):
-                return True
-    return False
+    """Would an enabled takeover workflow start from this exhausted card?"""
+    return bool(
+        escalation_creates(
+            trigger,
+            rules,
+            current_instance=current_instance,
+            cards=cards,
+            batch_receipts=batch_receipts,
+            batch_reserved=batch_reserved,
+        )
+    )
 
 
 def entry_rule_observers(
