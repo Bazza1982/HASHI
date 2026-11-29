@@ -416,6 +416,14 @@ class _FrontendSettingsRequest:
         return dict(self._payload)
 
 
+class FrontendReadBusy(RuntimeError):
+    """Bounded frontend database capacity was exhausted; the read was not run."""
+
+    def __init__(self, operation: str):
+        super().__init__(f"frontend read capacity reached for {operation}")
+        self.operation = operation
+
+
 class WorkbenchApiServer:
     TRANSFER_ACCEPT_PREFIX = "TRANSFER_ACCEPTED "
     FORK_ACCEPT_PREFIX = "FORK_ACCEPTED "
@@ -1383,6 +1391,47 @@ class WorkbenchApiServer:
             return web.json_response(data,headers={'Cache-Control':'no-store'})
         except (ValueError,TypeError):
             return web.json_response({'ok':False,'error_code':'diagnostic_limit_invalid'},status=400)
+
+    async def _frontend_read(self, operation, function, *args, **kwargs):
+        """Run a frontend read on the bounded database executor, never the loop.
+
+        SessionStore takes one process-wide re-entrant lock for every
+        transaction and keeps a 30s busy timeout, so calling it inline from an
+        aiohttp handler stalls *every* route in the process while one writer
+        holds the lock. Reads are idempotent, so exhausted admission capacity is
+        reported instead of being queued behind the event loop.
+        """
+
+        from orchestrator.frontend_database import (
+            DatabaseWorkBusy,
+            run_database_work,
+        )
+
+        try:
+            return await run_database_work(
+                function,
+                *args,
+                _db_role="backend_api",
+                _db_instance=self.session_store.instance_id,
+                _db_operation=operation,
+                **kwargs,
+            )
+        except DatabaseWorkBusy as exc:
+            raise FrontendReadBusy(operation) from exc
+
+    @staticmethod
+    def _frontend_read_busy_response(exc):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "frontend database capacity reached",
+                "error_code": "frontend_read_busy",
+                "operation": exc.operation,
+                "retry_after_ms": 250,
+            },
+            status=503,
+            headers={"Cache-Control": "no-store", "Retry-After": "1"},
+        )
 
     async def _question_work(self, operation, **scope):
         from orchestrator.frontend_database import run_database_work
@@ -7610,7 +7659,9 @@ class WorkbenchApiServer:
                 status=401,
             )
         try:
-            run = self.session_store.get_run_by_request(
+            run = await self._frontend_read(
+                "frontend.run.by_request",
+                self.session_store.get_run_by_request,
                 request_id,
                 owner_id=owner_id,
                 agent_id=name,
@@ -7624,6 +7675,8 @@ class WorkbenchApiServer:
                 },
                 status=404,
             )
+        except FrontendReadBusy as exc:
+            return self._frontend_read_busy_response(exc)
         if callable(poll_activity):
             result = await poll_activity(
                 request_id,
@@ -7643,13 +7696,18 @@ class WorkbenchApiServer:
             "agent_id": run["agent_id"],
             "context_generation": int(run["context_generation"]),
         }
-        failure = (
-            self.session_store.request_failure_detail(
-                request_id, owner_id=owner_id, agent_id=name,
-            )
-            if result.get("state") == "failed" or run.get("state") == "failed"
-            else None
-        )
+        failure = None
+        if result.get("state") == "failed" or run.get("state") == "failed":
+            try:
+                failure = await self._frontend_read(
+                    "frontend.run.failure_detail",
+                    self.session_store.request_failure_detail,
+                    request_id,
+                    owner_id=owner_id,
+                    agent_id=name,
+                )
+            except FrontendReadBusy as exc:
+                return self._frontend_read_busy_response(exc)
         if result.get("ok"):
             result = _public_request_activity(runtime, result)
             result.update(identity)
@@ -11044,7 +11102,9 @@ class WorkbenchApiServer:
                 channel_key=channel_key,
             )
             session_id = request.match_info["session_id"]
-            feed = poll_frontend_feed(
+            feed = await self._frontend_read(
+                "frontend.feed.poll",
+                poll_frontend_feed,
                 self.session_store,
                 session_id,
                 owner_id=owner,
@@ -11073,7 +11133,9 @@ class WorkbenchApiServer:
                     ephemeral_replay_complete=False,
                     ephemeral_gap=True,
                 )
-                run = self.session_store.get_run_by_request(
+                run = await self._frontend_read(
+                    "frontend.run.by_request",
+                    self.session_store.get_run_by_request,
                     request_id,
                     owner_id=owner,
                 )
@@ -11144,40 +11206,17 @@ class WorkbenchApiServer:
                         ephemeral_epoch=current_epoch,
                         ephemeral_reset=epoch_reset,
                     )
-            accepted_event_ids: list[str] = []
             worker_id = f"feed:{connector_id}:{endpoint_id}"
-            for event in feed["durable_events"]:
-                claims = self.session_store.claim_delivery_outbox(
-                    session_id=session_id,
-                    owner_id=owner,
-                    worker_id=worker_id,
-                    event_id=event["event_id"],
-                    connector_id=connector_id,
-                    endpoint_id=endpoint_id,
-                    limit=1,
-                    lease_seconds=30,
-                )
-                if not claims:
-                    continue
-                claim = claims[0]
-                self.session_store.record_frontend_delivery_receipt(
-                    session_id=session_id,
-                    owner_id=owner,
-                    receipt={
-                        "type": "hashi.delivery-receipt",
-                        "version": 1,
-                        "event_id": event["event_id"],
-                        "endpoint_id": endpoint_id,
-                        "status": "accepted",
-                        "proof": None,
-                    },
-                )
-                self.session_store.complete_delivery_outbox(
-                    outbox_id=claim["outbox_id"],
-                    lease_token=claim["lease_token"],
-                    status="completed",
-                )
-                accepted_event_ids.append(event["event_id"])
+            accepted_event_ids = await self._frontend_read(
+                "frontend.feed.deliveries",
+                self._confirm_feed_deliveries,
+                session_id=session_id,
+                owner_id=owner,
+                events=feed["durable_events"],
+                connector_id=connector_id,
+                endpoint_id=endpoint_id,
+                worker_id=worker_id,
+            )
             return web.json_response(
                 {
                     "ok": True,
@@ -11188,8 +11227,61 @@ class WorkbenchApiServer:
                     "accepted_event_ids": accepted_event_ids,
                 }
             )
+        except FrontendReadBusy as exc:
+            return self._frontend_read_busy_response(exc)
         except Exception as exc:
             return self._v1_error(exc)
+
+    def _confirm_feed_deliveries(
+        self,
+        *,
+        session_id: str,
+        owner_id: str,
+        events: list,
+        connector_id: str,
+        endpoint_id: str,
+        worker_id: str,
+    ) -> list[str]:
+        """Claim, receipt and complete every delivered event in one bounded call.
+
+        Previously this ran 3 transactions per event directly on the event
+        loop; a 200-event history meant 600 loop-blocking transactions.
+        """
+
+        accepted: list[str] = []
+        for event in events:
+            claims = self.session_store.claim_delivery_outbox(
+                session_id=session_id,
+                owner_id=owner_id,
+                worker_id=worker_id,
+                event_id=event["event_id"],
+                connector_id=connector_id,
+                endpoint_id=endpoint_id,
+                limit=1,
+                lease_seconds=30,
+            )
+            if not claims:
+                continue
+            claim = claims[0]
+            self.session_store.record_frontend_delivery_receipt(
+                session_id=session_id,
+                owner_id=owner_id,
+                receipt={
+                    "type": "hashi.delivery-receipt",
+                    "version": 1,
+                    "event_id": event["event_id"],
+                    "endpoint_id": endpoint_id,
+                    "status": "accepted",
+                    "proof": None,
+                },
+            )
+            self.session_store.complete_delivery_outbox(
+                outbox_id=claim["outbox_id"],
+                lease_token=claim["lease_token"],
+                status="completed",
+            )
+            accepted.append(event["event_id"])
+        return accepted
 
     async def handle_v1_event_consumer_create(self, request):
         owner = self._v1_owner_id(request)
