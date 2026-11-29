@@ -367,7 +367,7 @@ def test_clear_reports_the_result_and_survives_a_restart(tmp_path: Path):
 
     from orchestrator.workbench_auth import ensure_local_api_credential
 
-    reprovisioned = ensure_local_api_credential(stored, profile="personal")
+    reprovisioned = ensure_local_api_credential(stored, profile="personal", instance_root=tmp_path)
     assert "hashi_remote_shared_token" not in reprovisioned
 
 
