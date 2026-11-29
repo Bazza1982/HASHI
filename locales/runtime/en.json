@@ -838,6 +838,7 @@
     "error.action_newer_runtime": "Action: this model is not supported by the installed {runtime}. Upgrade {runtime} or switch this backend to a model your current {runtime} supports.",
     "error.action_unsupported_model": "Action: this model is not supported by the current {runtime}. Upgrade {runtime} or switch to a supported model.",
     "error.action_bad_request": "Action: the backend rejected this request as invalid. Retrying it unchanged is unlikely to help; inspect this request's diagnostic record first.",
+    "error.action_codex_thread_busy": "Action: this Codex thread is in use by another Codex process (usually the Codex desktop app has the same session open). Close the client or session holding this thread, then retry, or send /new to start a new session.",
     "error.action_retryable": "Action: this appears to be a temporary failure. Check whether the task partially completed, then retry if it is safe to do so.",
     "error.warning_partial_execution": "Warning: tool activity was recorded, so the task may have partially completed. Check generated files and other changes before retrying.",
     "error.confirmed_reads": "Confirmed: {count} read-only tool result(s) completed successfully.",

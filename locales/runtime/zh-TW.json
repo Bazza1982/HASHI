@@ -838,6 +838,7 @@
     "error.action_newer_runtime": "建議：已安裝的 {runtime} 不支援此模型。請升級 {runtime}，或將此後端切換到目前 {runtime} 支援的模型。",
     "error.action_unsupported_model": "建議：目前 {runtime} 不支援此模型。請升級 {runtime}，或切換到受支援的模型。",
     "error.action_bad_request": "建議：後端認為本次請求無效；原樣重試通常無法解決問題，請先檢視本輪請求的診斷記錄。",
+    "error.action_codex_thread_busy": "建議：這個 Codex 執行緒正被另一個 Codex 程序佔用（常見原因是 Codex 桌面端開啟了同一個會話）。請關閉佔用該執行緒的用戶端或會話後重試，或直接傳送 /new 開啟新會話。",
     "error.action_retryable": "建議：這可能是臨時故障。請先確認任務是否已部分完成，再在安全的情況下重試。",
     "error.warning_partial_execution": "注意：已記錄到工具活動，任務可能已部分執行。重試前請先檢查生成的檔案和其他更改。",
     "error.confirmed_reads": "已確認：{count} 次只讀工具呼叫成功完成。",
