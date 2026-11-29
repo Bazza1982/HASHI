@@ -24,6 +24,7 @@ from hal.runtime import (
     RECEIPT_FAILED,
     program_to_json,
 )
+from orchestrator.automation_events import hal_takeover_round
 
 _LOCK = threading.Lock()
 _WAL_PRAGMAS = ("PRAGMA journal_mode=WAL;", "PRAGMA synchronous=NORMAL;")
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS hal_dispatch_receipts (
     detail          TEXT,
     attempts        INTEGER NOT NULL DEFAULT 0,
     next_retry_at   REAL,
+    accepted_round  INTEGER,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
     PRIMARY KEY (exec_id, stage)
@@ -151,6 +153,35 @@ CREATE TABLE IF NOT EXISTS hal_batch_receipts (
 );
 CREATE INDEX IF NOT EXISTS idx_hal_batch_rule
     ON hal_batch_receipts(owner_id, rule_id, workflow_index, stage);
+
+-- Rework round-trip bookkeeping per card (one row per live card HAL has judged).
+-- ``baseline`` is the board round this batch started at, so the board's own
+-- historical ``round`` stays the audit record while HAL still counts only the
+-- trips of the CURRENT unattended stretch. ``escalated`` remembers that the one
+-- automatic takeover was already spent, so a second exhaustion stops instead of
+-- escalating again.
+CREATE TABLE IF NOT EXISTS hal_card_rework (
+    owner_id     TEXT NOT NULL,
+    card_id      TEXT NOT NULL,
+    baseline     INTEGER NOT NULL,
+    escalated    INTEGER NOT NULL DEFAULT 0,
+    escalated_at TEXT,
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (owner_id, card_id)
+);
+
+-- One QUEUED automatic takeover per card. A takeover is committed to
+-- hal_card_rework (new baseline + ``escalated``) only once its dispatch was
+-- ACCEPTED; until then this row is what lets exactly that execution past the
+-- fuse it is trying to relieve. A takeover that is rejected forever leaves no
+-- row behind: the one-shot stays unspent and the original fuse stays closed.
+CREATE TABLE IF NOT EXISTS hal_card_escalation (
+    owner_id   TEXT NOT NULL,
+    card_id    TEXT NOT NULL,
+    exec_id    TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, card_id)
+);
 """
 
 
@@ -401,7 +432,7 @@ class HalStore:
         )
 
     def _migrate_receipt_retry(self) -> None:
-        """Add bounded-retry bookkeeping to pre-existing receipt stores."""
+        """Add retry bookkeeping and accepted takeover evidence to older stores."""
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(hal_dispatch_receipts)")}
         if "attempts" not in cols:
             self._conn.execute(
@@ -410,6 +441,10 @@ class HalStore:
         if "next_retry_at" not in cols:
             self._conn.execute(
                 "ALTER TABLE hal_dispatch_receipts ADD COLUMN next_retry_at REAL"
+            )
+        if "accepted_round" not in cols:
+            self._conn.execute(
+                "ALTER TABLE hal_dispatch_receipts ADD COLUMN accepted_round INTEGER"
             )
 
     def close(self):
@@ -1161,17 +1196,28 @@ class HalStore:
         detail: str | None,
         attempts: int | None = None,
         next_retry_at: float | None = None,
+        accepted_round: int | None = None,
     ) -> None:
         """Persist a dispatch receipt.
 
         ``attempts`` and ``next_retry_at`` are only written when explicitly
         supplied; omitted values leave the existing bookkeeping untouched so a
-        pre-dispatch state write can never reset a retry counter.
+        pre-dispatch state write can never reset a retry counter. The first
+        accepted takeover round is preserved with the dispatched receipt.
         """
         now = _now()
         attempts_val = 0 if attempts is None else int(attempts)
         next_retry_val = None if next_retry_at is None else float(next_retry_at)
+        accepted_round = (
+            hal_takeover_round(accepted_round)
+            if stage == 0 and kind == "prompt" and state == RECEIPT_DISPATCHED
+            else None
+        )
         update_extra = []
+        if accepted_round is not None:
+            update_extra.append(
+                "accepted_round=COALESCE(hal_dispatch_receipts.accepted_round, excluded.accepted_round)"
+            )
         if attempts is not None:
             update_extra.append("attempts=excluded.attempts")
         if next_retry_at is not None:
@@ -1184,8 +1230,8 @@ class HalStore:
             self._conn.execute(
                 "INSERT INTO hal_dispatch_receipts (exec_id, stage, idempotency_key, "
                 "kind, target, payload, state, detail, attempts, next_retry_at, "
-                "created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                "accepted_round, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 f"ON CONFLICT(exec_id, stage) DO UPDATE SET {conflict}",
                 (
                     exec_id,
@@ -1198,6 +1244,7 @@ class HalStore:
                     detail,
                     attempts_val,
                     next_retry_val,
+                    accepted_round,
                     now,
                     now,
                 ),
@@ -1456,6 +1503,228 @@ class HalStore:
             cursor = self._conn.execute(query, tuple(params))
             self._conn.commit()
             return int(cursor.rowcount or 0)
+
+    def get_card_rework(self, owner_id: str, card_id: str) -> dict[str, Any] | None:
+        """This card's rework batch (baseline round + escalation flag) or None."""
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return None
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT owner_id, card_id, baseline, escalated, escalated_at, updated_at "
+                "FROM hal_card_rework WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
+            ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        record["escalated"] = bool(record.get("escalated"))
+        return record
+
+    def open_rework_batch(
+        self,
+        *,
+        owner_id: str,
+        card_id: str,
+        baseline: int,
+        escalated: bool | None = None,
+    ) -> None:
+        """Start a new round-trip batch for one card.
+
+        ``baseline`` is the board round the batch starts at: the trips that
+        follow are ``baseline + 1 .. baseline + max_rounds``. ``escalated`` is
+        written only when given, so reopening a batch after a human
+        intervention can clear the flag while an escalation can set it.
+        """
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return
+        now = _now()
+        escalated_at = now if escalated else None
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_card_rework "
+                "(owner_id, card_id, baseline, escalated, escalated_at, updated_at) "
+                "VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(owner_id, card_id) DO UPDATE SET "
+                "baseline=excluded.baseline, "
+                "escalated=COALESCE(?, hal_card_rework.escalated), "
+                "escalated_at=CASE WHEN ? IS NULL THEN hal_card_rework.escalated_at "
+                "ELSE ? END, "
+                "updated_at=excluded.updated_at",
+                (
+                    owner_id,
+                    card_id,
+                    int(baseline),
+                    1 if escalated else 0,
+                    escalated_at,
+                    now,
+                    None if escalated is None else (1 if escalated else 0),
+                    None if escalated is None else (1 if escalated else 0),
+                    escalated_at,
+                ),
+            )
+            self._conn.commit()
+
+    def get_card_escalation(self, owner_id: str, card_id: str) -> dict[str, Any] | None:
+        """The takeover QUEUED for this card, or ``None`` when none is pending."""
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return None
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT owner_id, card_id, exec_id, created_at "
+                "FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def mark_card_escalation_pending(
+        self, *, owner_id: str, card_id: str, exec_id: str
+    ) -> None:
+        """Queue ONE takeover for this card.
+
+        This writes only the queue row: the rework baseline and the
+        ``escalated`` flag are untouched, so a takeover that is never accepted
+        spends nothing and reopens nothing.
+        """
+        card_id = str(card_id or "").strip()
+        exec_id = str(exec_id or "").strip()
+        if not card_id or not exec_id:
+            return
+        now = _now()
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_card_escalation "
+                "(owner_id, card_id, exec_id, created_at) "
+                "VALUES (?,?,?,?) "
+                "ON CONFLICT(owner_id, card_id) DO UPDATE SET "
+                "exec_id=excluded.exec_id, created_at=excluded.created_at",
+                (owner_id, card_id, exec_id, now),
+            )
+            self._conn.commit()
+
+    def clear_card_escalation(self, owner_id: str, card_id: str) -> int:
+        """Drop the queue row (accepted, or the attempt died)."""
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return 0
+        with _LOCK:
+            cursor = self._conn.execute(
+                "DELETE FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
+            )
+            self._conn.commit()
+            return int(cursor.rowcount or 0)
+
+    def commit_card_escalation(
+        self, *, owner_id: str, card_id: str, exec_id: str, fallback_round: int | None = None,
+    ) -> str:
+        """The takeover was ACCEPTED: open its batch and spend the one shot.
+
+        Use the round from the Run that actually accepted the prompt. A retry
+        may return that same Run after the board round has moved on. Older
+        receipts without a round can use the frozen trigger round.
+
+        Both writes happen in ONE transaction, so a crash can never leave the
+        card with a reopened budget and an unspent takeover (or the reverse).
+
+        Returns ``committed``, ``not_queued`` (nothing to commit), ``stale``
+        (the queue row belongs to another execution) or ``unbound`` (no
+        dispatched receipt or usable round).
+        """
+        card_id = str(card_id or "").strip()
+        exec_id = str(exec_id or "").strip()
+        if not card_id or not exec_id:
+            return "not_queued"
+        now = _now()
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT q.exec_id, d.exec_id AS dispatched, d.accepted_round "
+                "FROM hal_card_escalation AS q "
+                "LEFT JOIN hal_dispatch_receipts AS d "
+                "ON d.exec_id=q.exec_id AND d.stage=0 AND d.state=? "
+                "WHERE q.owner_id=? AND q.card_id=?",
+                (RECEIPT_DISPATCHED, owner_id, card_id),
+            ).fetchone()
+            if row is None:
+                return "not_queued"
+            if str(row["exec_id"]) != exec_id:
+                return "stale"
+            if row["dispatched"] is None:
+                return "unbound"
+            start = hal_takeover_round(row["accepted_round"])
+            if start is None:
+                start = hal_takeover_round(fallback_round)
+            if start is None:
+                return "unbound"
+            self._conn.execute(
+                "INSERT INTO hal_card_rework "
+                "(owner_id, card_id, baseline, escalated, escalated_at, updated_at) "
+                "VALUES (?,?,?,1,?,?) "
+                "ON CONFLICT(owner_id, card_id) DO UPDATE SET "
+                "baseline=excluded.baseline, escalated=1, "
+                "escalated_at=excluded.escalated_at, updated_at=excluded.updated_at",
+                (owner_id, card_id, int(start), now, now),
+            )
+            self._conn.execute(
+                "DELETE FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
+            )
+            self._conn.commit()
+        return "committed"
+
+    def reopen_rework_batch(
+        self, *, owner_id: str, card_id: str, baseline: int
+    ) -> str | None:
+        """A trusted human reopened a closed budget: retire the takeover with it.
+
+        The queue row belongs to the CLOSED fuse: it is the rescue dispatched by
+        the exhaustion the human just overrode. Keeping it would let an old,
+        already-scheduled execution take the card back and spend the new batch.
+        All three writes are ONE transaction, so a crash can never leave a
+        reopened batch beside a live rescue, nor a dropped queue row beside an
+        execution that would still be delivered. Returns the exec id that was
+        retired (``None`` when nothing was queued).
+        """
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return None
+        now = _now()
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT exec_id FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
+            ).fetchone()
+            retired = str(row["exec_id"]) if row is not None else None
+            self._conn.execute(
+                "INSERT INTO hal_card_rework "
+                "(owner_id, card_id, baseline, escalated, escalated_at, updated_at) "
+                "VALUES (?,?,?,0,NULL,?) "
+                "ON CONFLICT(owner_id, card_id) DO UPDATE SET "
+                "baseline=excluded.baseline, escalated=0, escalated_at=NULL, "
+                "updated_at=excluded.updated_at",
+                (owner_id, card_id, int(baseline), now),
+            )
+            if retired:
+                self._conn.execute(
+                    "DELETE FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
+                    (owner_id, card_id),
+                )
+                self._conn.execute(
+                    "UPDATE hal_workflow_execs SET state=?, detail=?, updated_at=? "
+                    "WHERE exec_id=? AND owner_id=? AND state=?",
+                    (
+                        EXEC_FAILED,
+                        "superseded: a trusted human reopened the rework budget",
+                        now,
+                        retired,
+                        owner_id,
+                        EXEC_ACTIVE,
+                    ),
+                )
+            self._conn.commit()
+        return retired
 
     def add_notice(
         self,

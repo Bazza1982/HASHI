@@ -17,10 +17,14 @@ EVENTS = frozenset({
     # Whiteboard stage-transition feed (Phase 2). Stage names are author data,
     # never compiled-in: only this event token is fixed.
     "#whiteboard_stage",
+    # Derived by HAL itself when a card's rework round budget is exhausted and
+    # one automatic takeover is still allowed. Never produced by the feed: the
+    # card context comes from the transition that spent the last round.
+    "#rework_exhausted",
 })
 # Events whose triggers carry a whiteboard card context. Conditions and prompt
 # variables are only meaningful for these.
-CONTEXT_EVENTS = frozenset({"#whiteboard_stage"})
+CONTEXT_EVENTS = frozenset({"#whiteboard_stage", "#rework_exhausted"})
 AGENT = r"@[A-Za-z_][A-Za-z0-9_-]*(?:@[A-Za-z_][A-Za-z0-9_-]*)?"
 ROLE_TARGET = re.compile(r"^@\{(?P<role>[a-z_]+)\}$")
 TARGET = (

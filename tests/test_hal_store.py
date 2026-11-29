@@ -485,3 +485,105 @@ def test_node_verification_migration_distrusts_existing_canvas_bindings(tmp_path
 
 
 # HASHI-Fingerprint: hfp_1a8547dce6b446f69a5d6009ef471ff1
+
+def test_card_rework_batch_is_created_updated_and_cleared(store):
+    """The per-card batch: baseline moves, the escalation latch is one-shot."""
+    assert store.get_card_rework("user:7", "card-1") is None
+
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=1)
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 1 and record["escalated"] is False
+
+    # An escalation sets the latch and opens the rescuer's batch.
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=4, escalated=True)
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 4 and record["escalated"] is True
+    assert record["escalated_at"]
+
+    # A plain reopen keeps the latch unless it is explicitly cleared, and an
+    # owner intervention clears both the baseline and the latch.
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=5)
+    assert store.get_card_rework("user:7", "card-1")["escalated"] is True
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=6, escalated=False)
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 6 and record["escalated"] is False
+
+    # Cards are scoped per owner and an empty id never becomes a row.
+    assert store.get_card_rework("user:8", "card-1") is None
+    store.open_rework_batch(owner_id="user:7", card_id="  ", baseline=1)
+    assert store.get_card_rework("user:7", "  ") is None
+
+
+def test_a_human_reopen_retires_the_queued_takeover_in_one_step(store):
+    """The new batch and the old rescue never exist side by side."""
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=3, escalated=True)
+    store.mark_card_escalation_pending(
+        owner_id="user:7", card_id="card-1", exec_id="hx-queued"
+    )
+
+    retired = store.reopen_rework_batch(owner_id="user:7", card_id="card-1", baseline=7)
+
+    assert retired == "hx-queued"
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 7 and record["escalated"] is False
+    assert record["escalated_at"] is None
+    assert store.get_card_escalation("user:7", "card-1") is None
+
+    # Nothing queued: the reopen is still a plain reopen of the batch.
+    assert store.reopen_rework_batch(owner_id="user:7", card_id="card-1", baseline=9) is None
+    assert store.get_card_rework("user:7", "card-1")["baseline"] == 9
+
+
+def test_a_takeover_commits_only_from_its_accepted_dispatch_receipt(store):
+    """An attempt cannot reopen the budget before the Run confirms acceptance."""
+    rule, _ = store.upsert_rule(owner_id="user:7", name="n", script=SCRIPT)
+    store.set_enabled("user:7", rule["rule_id"], True)
+    _new_exec(store, rule)
+    store.mark_card_escalation_pending(owner_id="user:7", card_id="card-1", exec_id="hx1")
+
+    # Accepted, but nothing recorded WHERE it started: refuse, write nothing.
+    assert (
+        store.commit_card_escalation(owner_id="user:7", card_id="card-1", exec_id="hx1")
+        == "unbound"
+    )
+    assert store.get_card_rework("user:7", "card-1") is None
+    assert (store.get_card_escalation("user:7", "card-1") or {}).get("exec_id") == "hx1"
+
+    # The pending receipt alone cannot reopen the budget.
+    assert store.admit_stage_dispatch(
+        owner_id="user:7", rule_id=rule["rule_id"], exec_id="hx1", stage=0,
+        idempotency_key="hal:hx1:0", kind="prompt", target="@mimi", payload="hi",
+        pre_state="pending",
+    ) == "admitted"
+    assert (
+        store.commit_card_escalation(owner_id="user:7", card_id="card-1", exec_id="hx1")
+        == "unbound"
+    )
+    for round_number in (4, 5):
+        store.upsert_receipt(
+            exec_id="hx1", stage=0, idempotency_key="hal:hx1:0", kind="prompt",
+            target="@mimi", payload="hi", state="dispatched", detail="accepted",
+            accepted_round=round_number,
+        )
+    assert store.get_receipt("hx1", 0)["accepted_round"] == 4
+
+    # A different execution can never spend it.
+    assert (
+        store.commit_card_escalation(owner_id="user:7", card_id="card-1", exec_id="hx-other")
+        == "stale"
+    )
+
+    assert (
+        store.commit_card_escalation(owner_id="user:7", card_id="card-1", exec_id="hx1")
+        == "committed"
+    )
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 4 and record["escalated"] is True
+    assert store.get_card_escalation("user:7", "card-1") is None
+
+    # Re-queueing another execution never inherits the previous start line.
+    store.mark_card_escalation_pending(owner_id="user:7", card_id="card-1", exec_id="hx2")
+    assert (
+        store.commit_card_escalation(owner_id="user:7", card_id="card-1", exec_id="hx2")
+        == "unbound"
+    )

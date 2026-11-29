@@ -18,6 +18,7 @@ from hal.dispatch import GatewayDispatchAdapter
 from hal.peer import HalPeerClient, RemoteTerminalUnavailable
 from hal.service import HalService, handle_hal_peer
 from hal.store import HalStore
+from orchestrator.runtime_session import accept_request
 from orchestrator.session_store import SessionStore
 from remote.api.server import create_app
 from remote.security.pairing import PairingManager
@@ -28,18 +29,22 @@ class SessionRuntime:
     """Runs are admitted through the real SessionStore; finish is test-driven."""
 
     def __init__(self, store, owner):
-        self.store = store
-        self.owner = owner
+        self.session_store = store
+        self.global_config = SimpleNamespace(owner_scope_id=owner)
+        self.name = "temp"
         self.accepted = []
 
-    async def enqueue_api_text(self, text, *, source, idempotency_key, request_metadata, **_):
-        session_id = request_metadata.get("session_id")
-        if not session_id:
-            session_id = self.store.ensure_default_session(owner_id=self.owner, agent_id="temp")["session_id"]
-        accepted = self.store.accept_run(
-            session_id=session_id, owner_id=self.owner,
-            agent_id="temp", request_id=str(uuid4()), text=text,
-            source=source, idempotency_key=idempotency_key,
+    async def enqueue_api_text(
+        self, text, *, source, chat_id, idempotency_key, request_metadata, **_,
+    ):
+        if idempotency_key == "hal:legacy-takeover:0":
+            # The older receiver knows the prompt and key but ignores the round.
+            request_metadata = dict(request_metadata)
+            request_metadata.pop("hal_takeover_round", None)
+        _, accepted, *_ = accept_request(
+            self, request_id=str(uuid4()), chat_id=chat_id, prompt=text,
+            source=source, request_metadata=request_metadata, request_content=None,
+            idempotency_key=idempotency_key,
         )
         if not accepted.replayed:
             self.accepted.append(accepted.request_id)
@@ -208,6 +213,23 @@ def test_authenticated_relay_recovers_after_disconnect_without_duplicate_dispatc
                     assert [receipt["target_instance"].upper() for receipt in result["receipts"]] == ["HALTEST-B", "HALTEST-A"]
                     final = source.get_run_by_request(home_runtime.accepted[0], owner_id=owner, agent_id="temp")
                     assert final["idempotency_key"] == result["receipts"][1]["idempotency_key"]
+
+                    for key, expected_round in (("hal:takeover:0", 3), ("hal:legacy-takeover:0", None)):
+                        previous = len(target_runtime.accepted)
+                        first = await peer.dispatch_prompt(
+                            "haltest-b", "temp", "take over", key, takeover_round=3,
+                        )
+                        replay = await peer.dispatch_prompt(
+                            "haltest-b", "temp", "take over", key, takeover_round=4,
+                        )
+                        assert first.accepted and replay.accepted
+                        expected = {"hal_takeover_round": 3} if expected_round is not None else None
+                        assert first.evidence == replay.evidence == expected
+                        assert first.detail == replay.detail
+                        assert len(target_runtime.accepted) == previous + 1
+                        target.finish_request(target_runtime.accepted[-1], success=True, assistant_text="done")
+                        terminal = await peer.terminal_event("haltest-b", "temp", key)
+                        assert terminal.get("hal_takeover_round") == expected_round
                 finally:
                     remote.should_exit = True
                     await asyncio.to_thread(thread.join, 5)

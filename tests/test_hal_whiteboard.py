@@ -1,4 +1,4 @@
-"""HAL v2 whiteboard stage-transition source.
+﻿"""HAL v2 whiteboard stage-transition source.
 
 The board is faked (no network, no live board) but everything else is real: the
 compiler, the planner, the SQLite store, the idempotency keys and the runtime
@@ -161,7 +161,7 @@ class FakeFeed:
                 created_at TEXT, agent_id TEXT, owner_id TEXT
             );
             CREATE TABLE sessions (session_id TEXT PRIMARY KEY, status TEXT);
-            CREATE TABLE runs (run_id TEXT PRIMARY KEY, idempotency_key TEXT, session_id TEXT);
+            CREATE TABLE runs (run_id TEXT PRIMARY KEY, idempotency_key TEXT, session_id TEXT, source TEXT DEFAULT '', message_context_json TEXT DEFAULT '{}');
             """
         )
 
@@ -639,11 +639,18 @@ def test_exhausted_rework_budget_stops_but_a_forward_move_is_legal(tmp_path):
     assert len(adapter.prompt_calls) == 1
     assert service.store.list_notices(OWNER) == []
 
-    # Entering another rework round does not.
+    # max_rounds=1 buys ONE complete round trip: the first return (round 2)
+    # still dispatches the remediation.
     board.append(card_id=CARD, revision=31, to_stage="changes_requested", round=2, max_rounds=1)
     run(service._process_owner(OWNER))
+    assert len(adapter.prompt_calls) == 2
+    assert service.store.list_notices(OWNER) == []
 
-    assert len(adapter.prompt_calls) == 1
+    # Only the SECOND return (round 3, trip 2 of a 1-trip budget) is refused.
+    board.append(card_id=CARD, revision=32, to_stage="changes_requested", round=3, max_rounds=1)
+    run(service._process_owner(OWNER))
+
+    assert len(adapter.prompt_calls) == 2
     notices = service.store.list_notices(OWNER)
     assert len(notices) == 1 and "refusing another rework cycle" in notices[0]["detail"]
 
@@ -815,8 +822,17 @@ def test_an_exhausted_rework_budget_settles_the_live_chain(tmp_path):
     run(service._process_owner(OWNER))
     assert any(row["state"] == "active" for row in service.store.list_execs(OWNER))
 
+    # The one complete round trip this budget buys is dispatched normally.
     board.append(
         card_id=CARD, revision=2, to_stage="changes_requested", round=2, max_rounds=1,
+    )
+    run(service._process_owner(OWNER))
+    assert any(row["state"] == "active" for row in service.store.list_execs(OWNER))
+    assert service.store.list_notices(OWNER) == []
+
+    # The return after it is over budget and settles the live chain.
+    board.append(
+        card_id=CARD, revision=3, to_stage="changes_requested", round=3, max_rounds=1,
     )
     run(service._process_owner(OWNER))
 
@@ -835,10 +851,10 @@ def test_a_reviewer_finish_cannot_dispatch_into_an_exhausted_rework_card(tmp_pat
     """The review's first case: the Run feed is read before the board.
 
     The reviewer completes in the same pass in which the board records the
-    rework move that spends the last round. Before the pre-dispatch check used
-    the SAME budget rule as the transition guard, the remediation reached the
-    implementer and only then did the stop appear. Now nothing is dispatched,
-    the live chain is settled and the stop is reported exactly once.
+    rework move that spends one trip TOO MANY. Before the pre-dispatch check
+    used the SAME budget rule as the transition guard, the remediation reached
+    the implementer and only then did the stop appear. Now nothing is
+    dispatched, the live chain is settled and the stop is reported exactly once.
     """
     board = FakeBoard(stages=BUDGET_STAGES)
     feed = FakeFeed()
@@ -846,18 +862,19 @@ def test_a_reviewer_finish_cannot_dispatch_into_an_exhausted_rework_card(tmp_pat
     rule = make_rule(service, CHAIN_RULE)
     enable(service, rule)
 
-    # Round 1 of 2: the forward move at the budget boundary is legal.
+    # Round 3 of max_rounds=2: both complete round trips are already spent, so
+    # this forward move is at the budget boundary and still legal.
     board.append(
-        card_id=CARD, revision=1, to_stage="in_review", round=1, max_rounds=2,
+        card_id=CARD, revision=1, to_stage="in_review", round=3, max_rounds=2,
     )
     run(service._process_owner(OWNER))
     assert [call["target_agent"] for call in adapter.prompt_calls] == ["may"]
 
-    # Same pass: the reviewer finishes AND the board records the second
-    # rework round, which is the last one the budget allows.
+    # Same pass: the reviewer finishes AND the board records the THIRD return,
+    # which is one round trip past what a budget of 2 buys.
     board.append(
         card_id=CARD, revision=2, from_stage="in_review",
-        to_stage="changes_requested", round=2, max_rounds=2, category="active",
+        to_stage="changes_requested", round=4, max_rounds=2, category="active",
     )
     feed.add_event(agent_id="may", key=adapter.prompt_calls[0]["idempotency_key"])
 
@@ -892,11 +909,12 @@ def test_a_pruned_budget_transition_stops_from_the_card(tmp_path):
     run(service._process_owner(OWNER))
     assert any(row["state"] == "active" for row in service.store.list_execs(OWNER))
 
-    # The board moved into the last rework round inside the pruned window:
-    # no transition document is deliverable any more.
+    # The board recorded a return PAST the budget inside the pruned window:
+    # no transition document is deliverable any more (round 4 is the third
+    # round trip, one more than a budget of 2 buys).
     board.set_card(
         CARD, stage="changes_requested", stage_category="active",
-        round=2, max_rounds=2,
+        round=4, max_rounds=2,
     )
     board.gap = {"after": 1, "until": 1, "skipped": 1}
 
