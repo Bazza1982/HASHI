@@ -630,4 +630,87 @@ def test_update_refuses_to_move_a_stored_key_to_a_new_address(tmp_path):
     )
     assert updated["ok"] is True
     secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
-    assert secrets[secret_key_for("vllm-lab")] == "sk-new-host"
+    # The rotated key lives in the slot the profile now points at, and the
+    # superseded slot is retired instead of being overwritten in place.
+    reference = read_config_json(config_path)["global"]["her_providers"][
+        "providers"
+    ]["vllm-lab"]["secret"]
+    assert secrets[reference] == "sk-new-host"
+    assert "sk-lab-secret" not in secrets.values()
+    assert secret_key_for("vllm-lab") not in secrets
+
+
+def test_failed_publish_keeps_the_original_address_and_its_key(tmp_path):
+    """A save that never publishes must not swap the credential underneath."""
+
+    service, config_path, secrets_path = _service(tmp_path)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen-72b"],
+        }
+    )
+    before = config_path.read_text(encoding="utf-8")
+
+    class _Failing(HerProviderAdminService):
+        def _publish(self, config):  # noqa: D401 - test seam
+            raise OSError("disk full")
+
+    failing = _Failing(config_path, secrets_path)
+    with pytest.raises(OSError):
+        failing.update_provider(
+            "vllm-lab",
+            {"base_url": "http://10.9.9.9:8000/v1", "api_key": "sk-new-host"},
+        )
+
+    assert config_path.read_text(encoding="utf-8") == before
+    providers = read_config_json(config_path)["global"]["her_providers"]["providers"]
+    reference = providers["vllm-lab"]["secret"]
+    assert reference == secret_key_for("vllm-lab")
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secrets[reference] == "sk-lab-secret"
+    assert "sk-new-host" not in secrets.values()
+
+
+def test_durability_warning_keeps_the_key_that_matches_the_new_address(tmp_path):
+    """os.replace already happened, so the new key belongs to the new address."""
+
+    service, config_path, secrets_path = _service(tmp_path)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen-72b"],
+        }
+    )
+
+    class _Unconfirmed(HerProviderAdminService):
+        def _publish(self, config):  # noqa: D401 - test seam
+            from orchestrator.config_json import write_config_json
+
+            write_config_json(self.config_path, config)
+            raise HerProviderError(
+                "published, durability unconfirmed",
+                error_code="config_durability_unconfirmed",
+                status_code=500,
+            )
+
+    unconfirmed = _Unconfirmed(config_path, secrets_path)
+    with pytest.raises(HerProviderError) as excinfo:
+        unconfirmed.update_provider(
+            "vllm-lab",
+            {"base_url": "http://10.9.9.9:8000/v1", "api_key": "sk-new-host"},
+        )
+    assert excinfo.value.error_code == "config_durability_unconfirmed"
+
+    providers = read_config_json(config_path)["global"]["her_providers"]["providers"]
+    profile = providers["vllm-lab"]
+    assert profile["base_url"].startswith("http://10.9.9.9")
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert secrets[profile["secret"]] == "sk-new-host"
+    assert "sk-lab-secret" not in secrets.values()

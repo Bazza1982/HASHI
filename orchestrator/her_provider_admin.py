@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -70,6 +71,17 @@ def secret_key_for(provider_id: str) -> str:
     """Return the credential slot a Provider owns in ``secrets.json``."""
 
     return f"her-provider-{provider_id}{_SECRET_SUFFIX}"
+
+
+def staged_secret_key(provider_id: str) -> str:
+    """Return a fresh credential slot to rotate a Provider key into.
+
+    Writing the new key into its own slot leaves the superseded credential
+    untouched until the new address is on disk, so a save that never publishes
+    cannot leave the original address paired with the new key.
+    """
+
+    return f"{secret_key_for(provider_id)}-{uuid.uuid4().hex[:10]}"
 
 
 def _text(value: Any, field: str, *, required: bool = False, limit: int = _MAX_TEXT) -> str:
@@ -454,10 +466,20 @@ class HerProviderAdminService:
                     status_code=409,
                 )
             secrets = self._read_secrets()
-            previous_secret = secrets.get(secret_key_for(provider_id))
+            reference = secret_key_for(provider_id)
+            previous_secret = secrets.get(reference)
             if api_key:
-                profile["secret"] = secret_key_for(provider_id)
-            self._commit(config, providers, provider_id, profile, secrets, api_key, previous_secret)
+                profile["secret"] = reference
+            self._commit(
+                config,
+                providers,
+                provider_id,
+                profile,
+                secrets,
+                api_key,
+                previous_secret,
+                reference,
+            )
         return self._result(provider_id, created=True)
 
     def update_provider(self, name: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -497,12 +519,26 @@ class HerProviderAdminService:
                     status_code=400,
                 )
             secrets = self._read_secrets()
-            previous_secret = secrets.get(secret_key_for(provider_id))
+            previous_reference = str(existing.get("secret") or "").strip()
+            previous_secret = (
+                secrets.get(previous_reference) if previous_reference else None
+            )
             if api_key:
-                profile["secret"] = secret_key_for(provider_id)
+                # Rotate into a fresh slot: the superseded credential stays
+                # usable until the new address is actually published.
+                profile["secret"] = staged_secret_key(provider_id)
             elif "api_key" in supplied and not api_key and not profile.get("secret"):
                 profile.pop("secret", None)
-            self._commit(config, providers, provider_id, profile, secrets, api_key, previous_secret)
+            self._commit(
+                config,
+                providers,
+                provider_id,
+                profile,
+                secrets,
+                api_key,
+                previous_secret,
+                previous_reference,
+            )
         return self._result(provider_id, created=False)
 
     def delete_provider(self, name: str) -> dict[str, Any]:
@@ -569,32 +605,75 @@ class HerProviderAdminService:
         secrets: ConfigDocument,
         api_key: str,
         previous_secret: Any,
+        previous_reference: str = "",
     ) -> None:
         reference = str(profile.get("secret") or "").strip()
+        providers[provider_id] = profile
+        # In-memory only, and it can still reject the payload: do it before a
+        # credential is written so a rejected save changes nothing on disk.
+        self._store_providers(config, providers)
         secret_written = False
         if api_key and reference:
             secrets[reference] = api_key
             self._write_secrets(secrets)
             secret_written = True
-        providers[provider_id] = profile
-        self._store_providers(config, providers)
+        superseded = previous_reference.strip()
         try:
             self._publish(config)
-        except ConfigConflictError:
-            if secret_written:
-                if previous_secret is None:
-                    secrets.pop(reference, None)
-                else:
-                    secrets[reference] = previous_secret
-                try:
-                    self._write_secrets(secrets)
-                except Exception:
-                    pass
-            raise HerProviderError(
-                "Configuration changed while saving; reload and try again",
-                error_code="config_conflict",
-                status_code=409,
-            ) from None
+        except Exception as exc:
+            # "Published, durability unconfirmed" means os.replace already
+            # happened: the new credential belongs to the address now on disk,
+            # so it must stay.  Every other failure published nothing, and the
+            # pair must go back to the state it had before this call.
+            if getattr(exc, "error_code", "") == "config_durability_unconfirmed":
+                if (
+                    superseded
+                    and superseded != reference
+                    and not self._reference_in_use(providers, superseded)
+                ):
+                    self._discard_secret(superseded)
+            elif secret_written:
+                self._restore_secret(reference, previous_reference, previous_secret)
+            if isinstance(exc, ConfigConflictError):
+                raise HerProviderError(
+                    "Configuration changed while saving; reload and try again",
+                    error_code="config_conflict",
+                    status_code=409,
+                ) from None
+            raise
+        if (
+            superseded
+            and superseded != reference
+            and not self._reference_in_use(providers, superseded)
+        ):
+            # The rotation landed; the slot it replaced is now unreferenced.
+            self._discard_secret(superseded)
+
+    def _restore_secret(
+        self, reference: str, previous_reference: str, previous_secret: Any
+    ) -> None:
+        """Undo the credential written by a save that never published.
+
+        A rotation writes into a fresh slot, so dropping that slot puts the
+        pair back exactly as it was: the old address keeps the old key.
+        """
+
+        try:
+            secrets = self._read_secrets()
+            if reference != previous_reference or previous_secret is None:
+                if reference not in secrets:
+                    return
+                secrets.pop(reference, None)
+            else:
+                secrets[reference] = previous_secret
+            self._write_secrets(secrets)
+        except Exception as exc:  # noqa: BLE001 - the save error must surface
+            logger.warning(
+                "HERV3 Provider credential %s could not be restored after a "
+                "failed save: %s",
+                reference,
+                exc,
+            )
 
     def _publish(self, config: ConfigDocument) -> None:
         try:
