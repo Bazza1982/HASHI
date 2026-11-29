@@ -54,6 +54,11 @@ PROVIDER_STATUSES: tuple[str, ...] = ("stable", "provisional", "disabled")
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 _SECRET_SUFFIX = "_api_key"
+# Slot names HERV3 owns.  Anything outside this namespace belongs to another
+# consumer (plain engines resolve conventional slots such as
+# ``deepseek-api_key``) and must never be deleted by Provider administration.
+_SECRET_NAMESPACE = "her-provider-"
+_REFERENCE_KEYS = frozenset({"secret", "api_key_secret", "credential_ref", "secret_ref"})
 _MAX_MODELS = 500
 _MAX_TEXT = 400
 
@@ -82,6 +87,33 @@ def staged_secret_key(provider_id: str) -> str:
     """
 
     return f"{secret_key_for(provider_id)}-{uuid.uuid4().hex[:10]}"
+
+
+def _document_references(document: Any, reference: str) -> bool:
+    """Return True when any credential field in the document names ``reference``.
+
+    Walks the whole instance document because a credential slot is shared: an
+    agent backend block (``secret`` / ``api_key_secret``) or any other engine
+    config may resolve the same slot the HERV3 Provider used to own.
+    """
+
+    stack: list[Any] = [document]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                if (
+                    isinstance(key, str)
+                    and key.strip() in _REFERENCE_KEYS
+                    and isinstance(value, str)
+                    and value.strip() == reference
+                ):
+                    return True
+                if isinstance(value, (Mapping, list, tuple)):
+                    stack.append(value)
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+    return False
 
 
 def _text(value: Any, field: str, *, required: bool = False, limit: int = _MAX_TEXT) -> str:
@@ -567,7 +599,7 @@ class HerProviderAdminService:
                     status_code=409,
                 ) from None
             reference = str(profile.get("secret") or "").strip()
-            if reference and not self._reference_in_use(providers, reference):
+            if reference and not self._reference_in_use(config, providers, reference):
                 self._discard_secret(reference)
         return {
             "ok": True,
@@ -629,7 +661,7 @@ class HerProviderAdminService:
                 if (
                     superseded
                     and superseded != reference
-                    and not self._reference_in_use(providers, superseded)
+                    and not self._reference_in_use(config, providers, superseded)
                 ):
                     self._discard_secret(superseded)
             elif secret_written:
@@ -644,7 +676,7 @@ class HerProviderAdminService:
         if (
             superseded
             and superseded != reference
-            and not self._reference_in_use(providers, superseded)
+            and not self._reference_in_use(config, providers, superseded)
         ):
             # The rotation landed; the slot it replaced is now unreferenced.
             self._discard_secret(superseded)
@@ -701,13 +733,37 @@ class HerProviderAdminService:
         her["providers"] = {name: dict(value) for name, value in providers.items()}
         global_section["her_providers"] = her
 
-    @staticmethod
-    def _reference_in_use(providers: Mapping[str, Any], reference: str) -> bool:
-        return any(
+    def _reference_in_use(
+        self, config: Mapping[str, Any], providers: Mapping[str, Any], reference: str
+    ) -> bool:
+        """Return True when a credential slot must survive this change.
+
+        A slot may only be discarded when nothing else can resolve it.  Three
+        ways a slot stays in use:
+
+        1. another HERV3 Provider profile still points at it;
+        2. anything else in the instance document points at it (agent backend
+           blocks use ``secret`` / ``api_key_secret``, e.g. a non-HERV3 engine
+           keeping the same credential);
+        3. the slot is not one HERV3 created.  Legacy and conventional slots
+           (``deepseek-api_key``, ``openrouter-api_key``) are resolved by the
+           plain engines through ``get_secret_lookup_order``, so rotating the
+           HERV3 Provider must never delete them.
+        """
+
+        if not reference:
+            return True
+        if any(
             str((profile or {}).get("secret") or "").strip() == reference
             for profile in providers.values()
             if isinstance(profile, Mapping)
-        )
+        ):
+            return True
+        if _document_references(config, reference):
+            return True
+        return not reference.startswith(_SECRET_NAMESPACE)
+
+
 
     def _result(self, provider_id: str, *, created: bool) -> dict[str, Any]:
         view = self.get_provider(provider_id)

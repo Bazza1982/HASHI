@@ -714,3 +714,70 @@ def test_durability_warning_keeps_the_key_that_matches_the_new_address(tmp_path)
     secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
     assert secrets[profile["secret"]] == "sk-new-host"
     assert "sk-lab-secret" not in secrets.values()
+
+
+def test_rotation_keeps_a_secret_shared_with_a_plain_engine(tmp_path):
+    """Rotating the HERV3 key must not delete the slot a plain engine resolves.
+
+    The documented DeepSeek setup stores the credential in ``deepseek-api_key``,
+    which ``get_secret_lookup_order('deepseek-api')`` also reads.  Only the
+    HERV3 Provider rotates; the plain engine keeps its key.
+    """
+
+    providers = {
+        "deepseek": {
+            "engine": "deepseek-api",
+            "base_url": "https://api.deepseek.com/v1",
+            "secret": "deepseek-api_key",
+        }
+    }
+    service, config_path, secrets_path = _service(tmp_path, providers=providers)
+    secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+    secrets["deepseek-api_key"] = "sk-shared-deepseek"
+    secrets_path.write_text(json.dumps(secrets), encoding="utf-8")
+
+    service.update_provider("deepseek", {"api_key": "sk-rotated-herv3"})
+
+    after = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert after["deepseek-api_key"] == "sk-shared-deepseek"
+    profile = read_config_json(config_path)["global"]["her_providers"]["providers"][
+        "deepseek"
+    ]
+    assert profile["secret"].startswith(secret_key_for("deepseek"))
+    assert after[profile["secret"]] == "sk-rotated-herv3"
+
+
+def test_rotation_keeps_a_slot_referenced_by_an_agent_backend(tmp_path):
+    """A slot another agent backend points at survives the rotation too."""
+
+    providers = {}
+    service, config_path, secrets_path = _service(tmp_path, providers=providers)
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000/v1",
+            "api_key": "sk-old",
+        }
+    )
+    document = read_config_json(config_path)
+    providers = document["global"]["her_providers"]["providers"]
+    slot = providers["vllm-lab"]["secret"]
+    document["agents"] = [
+        {
+            "name": "helper",
+            "engine": "openai-compatible-api",
+            "api_key_secret": slot,
+            "allowed_backends": [],
+        }
+    ]
+    config_path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+
+    service.update_provider("vllm-lab", {"api_key": "sk-new"})
+
+    after = json.loads(secrets_path.read_text(encoding="utf-8"))
+    assert after[slot] == "sk-old"
+    profile = read_config_json(config_path)["global"]["her_providers"]["providers"][
+        "vllm-lab"
+    ]
+    assert after[profile["secret"]] == "sk-new"
