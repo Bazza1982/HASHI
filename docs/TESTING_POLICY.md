@@ -140,13 +140,11 @@ contract, live, platform, and deliberate real-wall-clock checks:
 python -m pytest -q tests -m "not contract and not live and not platform and not real_wall_clock"
 ```
 
-Run it only for:
-
-- a stable cross-domain or major release candidate (not every routine small release);
-- changes to global dependencies, interpreter/ABI, test collection or shared
-  fixtures; pure project-description/URL edits do not qualify;
-- a broad refactor whose affected owners cannot be bounded reliably;
-- an explicit user or release-gate request.
+The designated CI Agent schedules this suite as part of full CI according to
+[the CI policy](../.github/CI_POLICY.md). Outside routine or release runs, ask
+for it on the Whiteboard task card if global dependencies, interpreter/ABI,
+shared test fixtures, or a broad refactor leave risks that focused checks
+cannot cover.
 
 Passing this suite does not validate real credentials, external providers,
 browser state, PostgreSQL, Windows-only behavior, or live adoption. Running
@@ -176,7 +174,7 @@ python -m pytest -q tests -m live
 | Shared runtime/registry | focused test plus core gate | ownership spans otherwise unrelated components |
 | Python/Core/Function Worker | runtime contract, generation, JSON protocol, supervisor, reboot rollback, then Core gate | any fingerprint, IPC, or lifecycle boundary changed |
 | Deployment asset | native parser, renderer, or dedicated workflow | preparing a deployment release |
-| Test config/fixture | core gate plus offline product suite | always, because collection semantics changed |
+| Test config/fixture | owning collection checks plus core gate | request the offline product suite if shared collection semantics changed |
 | Live system | focused offline proof first | then only the explicitly authorized canary |
 
 ## Collection boundaries
@@ -215,9 +213,8 @@ exercised.
 
 ## Hosted execution selection
 
-See [CI policy](../.github/CI_POLICY.md). Fast Core/authority protections remain
-required. A local focused result is valid evidence for its actual inputs; it
-does not manufacture a required GitHub status. Ordinary labels recheck approval
-only. Full regression is explicit for major/unbounded candidates, not a side
-effect of broad path names. Keep final combined-tree verification and cancel
-obsolete candidates; do not repeat feature push and PR product checks.
+Follow [the CI policy](../.github/CI_POLICY.md) for GitHub Actions, full CI
+scheduling, and exception requests. Keep fast Core and authority protections,
+verify the final combined tree, and report local evidence and required GitHub
+statuses separately. Cancel obsolete candidates and avoid repeating the same
+product checks on feature branch pushes and their PRs.
