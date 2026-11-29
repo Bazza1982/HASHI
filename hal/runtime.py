@@ -52,6 +52,10 @@ class DispatchDirective:
     # Set when the action cannot be rendered (e.g. unbound @agent_trigger on a
     # system event). The service fails the stage honestly instead of dispatching.
     unbound_reason: str | None = None
+    # ``@idle(@@team)`` candidates in team order. The service picks the first
+    # one that is live and idle; it never falls back to an Agent outside this
+    # tuple, so a busy pool queues instead of leaking work.
+    idle_members: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,10 @@ class CreateIntent:
     # Event context frozen onto the execution so later stages render the same
     # card data and role routing as the entry stage.
     context: Mapping[str, Any] | None = None
+    # ``(card_id, revision)`` already counted into this batch. The service
+    # records them only after the dispatch is accepted, so a failed dispatch
+    # does not silently burn four cards.
+    batch: tuple[tuple[str, int | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -188,8 +196,16 @@ def plan_for_trigger(
     consumed: set[tuple[str, str]],
     *,
     current_instance: str | None = None,
+    cards: Sequence[Mapping[str, Any]] | None = None,
+    batch_receipts: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[list[CreateIntent], list[AdvanceIntent], list[Hint]]:
-    """Compute deterministic intents for one trigger. No side effects."""
+    """Compute deterministic intents for one trigger. No side effects.
+
+    ``cards`` is the board's live card list and ``batch_receipts`` the cards
+    already counted into earlier batches of this rule. Both are only needed for
+    ``stage_count`` aggregation; without them such a rule cannot match, because
+    the count would be a guess.
+    """
     creates: list[CreateIntent] = []
     advances: list[AdvanceIntent] = []
     hints: list[Hint] = []
@@ -218,9 +234,34 @@ def plan_for_trigger(
             program = rule_row["program"]
             for workflow_index, workflow in enumerate(program.workflows):
                 entry = workflow[0]
+                entry_context = trigger.context
+                batch: tuple[tuple[str, int | None], ...] = ()
+                if _batch_conditions(entry) and trigger.event == EVENT_WHITEBOARD_STAGE:
+                    if cards is None:
+                        # The board could not be read: a count would be a guess,
+                        # and guessing here would either storm or silently drop.
+                        continue
+                    project, to_stage = _stage_filters(entry)
+                    if to_stage is None:
+                        to_stage = str((trigger.context or {}).get("to_stage") or "") or None
+                    already = {
+                        str(row.get("card_id")): row.get("revision")
+                        for row in (batch_receipts or ())
+                        if row.get("stage") in (None, "", to_stage)
+                    }
+                    counted = _collect_batch(
+                        project=project, to_stage=to_stage, cards=cards, already=already
+                    )
+                    merged = dict(trigger.context or {})
+                    merged["stage_count"] = len(counted)
+                    merged["batch_cards"] = _readable_batch(counted)
+                    entry_context = merged
+                    batch = tuple(
+                        (str(card.get("id")), _revision_of(card)) for card in counted
+                    )
                 if not entry_matches(
                     entry,
-                    _trigger_as_hal_event(trigger),
+                    _trigger_as_hal_event(trigger, entry_context),
                     current_instance=current_instance,
                 ):
                     continue
@@ -234,7 +275,7 @@ def plan_for_trigger(
                     stage=0,
                     action=entry.action,
                     agent_trigger=trigger.agent_identity,
-                    context=trigger.context,
+                    context=entry_context,
                 )
                 creates.append(
                     CreateIntent(
@@ -252,7 +293,8 @@ def plan_for_trigger(
                             workflow_index,
                             str(trigger.feed_event_id or ""),
                         ),
-                        context=trigger.context,
+                        context=entry_context,
+                        batch=batch,
                     )
                 )
 
@@ -324,15 +366,98 @@ def plan_for_trigger(
 
 _AGENT_EVENTS = frozenset({"#turn_finish", "#turn_error"})
 
+# Aggregate comparison operators understood by the matcher / serializer.
+_COUNT_OPS = frozenset({"count_ge", "count_gt", "count_eq"})
 
-def _trigger_as_hal_event(trigger: HalTrigger):
+
+def _trigger_as_hal_event(trigger: HalTrigger, context: Mapping[str, Any] | None = None):
     from hal.language import HALEvent
 
     return HALEvent(
         name=trigger.event,
         agent_identity=trigger.agent_identity,
-        context=trigger.context,
+        context=trigger.context if context is None else context,
     )
+
+
+def _batch_conditions(rule) -> tuple[Any, ...]:
+    """The numeric aggregate conditions of one rule (empty for all others)."""
+    from hal.language import COUNT_CONDITION_KEYS, _as_conditions
+
+    return tuple(
+        condition
+        for condition in _as_conditions(rule.conditions)
+        if condition.key in COUNT_CONDITION_KEYS
+    )
+
+
+def _stage_filters(rule) -> tuple[str | None, str | None]:
+    """The ``project`` / ``to_stage`` the batch is counted from, if declared."""
+    from hal.language import _as_conditions
+
+    project: str | None = None
+    to_stage: str | None = None
+    for condition in _as_conditions(rule.conditions):
+        if condition.op != "equals":
+            continue
+        if condition.key == "project":
+            project = condition.value
+        elif condition.key == "to_stage":
+            to_stage = condition.value
+    return project, to_stage
+
+
+def _revision_of(card: Mapping[str, Any]) -> int | None:
+    try:
+        return int(card.get("revision"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _collect_batch(
+    *,
+    project: str | None,
+    to_stage: str | None,
+    cards: Sequence[Mapping[str, Any]],
+    already: Mapping[str, Any],
+) -> list[Mapping[str, Any]]:
+    """Cards waiting in the target stage that no earlier batch counted.
+
+    A card re-entering the stage with a new revision counts again, exactly as
+    the board treats a new revision as new work.
+    """
+    batch: list[Mapping[str, Any]] = []
+    for card in cards:
+        card_id = str(card.get("id") or "")
+        if not card_id:
+            continue
+        if to_stage and str(card.get("stage") or "") != to_stage:
+            continue
+        if project and str(card.get("project") or "") != project:
+            continue
+        if card_id in already:
+            previous = already.get(card_id)
+            current = _revision_of(card)
+            if previous is None or current is None or int(previous) == int(current):
+                continue
+        batch.append(card)
+    batch.sort(key=lambda item: (str(item.get("updated_at") or ""), str(item.get("id"))))
+    return batch
+
+
+def _readable_batch(batch: Sequence[Mapping[str, Any]]) -> str:
+    """One compact line per card: id, work key, PR and short HEAD."""
+    lines: list[str] = []
+    for card in batch:
+        head = str(card.get("head_sha") or "")
+        parts = [
+            str(card.get("id") or ""),
+            str(card.get("work_key") or ""),
+            str(card.get("pr_url") or ""),
+            head[:12],
+        ]
+        lines.append(" | ".join(part for part in parts if part))
+    return "; ".join(lines)
 
 
 def _trigger_kind(trigger: HalTrigger) -> str:
@@ -402,6 +527,7 @@ def _directive_for(
         payload=payload,
         idempotency_key=f"hal:{exec_id}:{stage}",
         unbound_reason=unbound_reason,
+        idle_members=tuple(getattr(action, "idle_members", ()) or ()),
     )
 
 
@@ -657,6 +783,10 @@ def condition_to_json(condition) -> list[Any]:
     """Frozen shape: ``key="value"`` keeps the legacy [key, value] pair."""
     if condition.op == "equals":
         return [condition.key, condition.value]
+    if condition.op in _COUNT_OPS:
+        # Numeric threshold kept explicitly: a frozen execution must not lose
+        # the aggregate it was created with.
+        return [condition.key, condition.op, "", [], condition.value]
     return [condition.key, condition.op, condition.team or "", list(condition.members)]
 
 
@@ -665,9 +795,11 @@ def condition_from_json(item) -> Any:
 
     if isinstance(item, (list, tuple)) and len(item) == 2:
         return HALCondition(key=str(item[0]), op="equals", value=str(item[1]))
+    value = str(item[4]) if len(item) > 4 and item[4] is not None else ""
     return HALCondition(
         key=str(item[0]),
         op=str(item[1]),
+        value=value,
         team=str(item[2]) or None,
         members=tuple(str(member) for member in item[3]) if len(item) > 3 else (),
     )
@@ -683,6 +815,8 @@ def program_to_json(program) -> list[Any]:
                 "action_kind": rule.action.kind,
                 "action_target": rule.action.target,
                 "action_value": rule.action.value,
+                "action_idle_team": getattr(rule.action, "idle_team", None),
+                "action_idle_members": list(getattr(rule.action, "idle_members", ()) or ()),
                 "terminator": rule.terminator,
                 "line": rule.line,
                 "conditions": [condition_to_json(item) for item in rule.conditions],
@@ -707,6 +841,8 @@ def program_from_json(blob: Any):
                     kind=item["action_kind"],
                     target=item["action_target"],
                     value=item["action_value"],
+                    idle_team=item.get("action_idle_team"),
+                    idle_members=tuple(item.get("action_idle_members") or ()),
                 ),
                 terminator=item["terminator"],
                 line=int(item["line"]),

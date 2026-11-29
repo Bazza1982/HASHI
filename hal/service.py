@@ -22,7 +22,7 @@ import sqlite3
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from aiohttp import web
 
@@ -31,6 +31,7 @@ from hal.dispatch import DispatchAdapter, DispatchResult, resolve_agent_target, 
 from hal.peer import RemoteTerminalUnavailable, handle_hal_peer_request
 from hal.event_source import (
     EVENT_WHITEBOARD_STAGE,
+    SOURCE_WHITEBOARD,
     HalTrigger,
     feed_event_hal_event,
     whiteboard_event_trigger,
@@ -902,6 +903,7 @@ class HalService:
         consumed: dict[str, set[str]],
     ) -> bool:
         activity = False
+        cards, batch_receipts = await self._batch_inputs(owner_id, trigger, rules)
         creates, advances, hints = await asyncio.to_thread(
             plan_for_trigger,
             trigger,
@@ -910,6 +912,8 @@ class HalService:
             list(receipts.values()),
             _flatten_consumed(consumed),
             current_instance=self._current_instance_id() or None,
+            cards=cards,
+            batch_receipts=batch_receipts,
         )
         # A rule disabled concurrently (between the rule load and this dispatch)
         # must not fire again. Re-check the store's enabled state for exactly the
@@ -965,6 +969,18 @@ class HalService:
                 continue
             if await self._dispatch_stage(owner_id, exec_row, intent.directive, rules, receipts):
                 activity = True
+                if intent.batch:
+                    # Count these cards only AFTER the dispatch was accepted: a
+                    # failed dispatch must not silently burn a whole batch.
+                    await asyncio.to_thread(
+                        self.store.record_batch,
+                        owner_id=owner_id,
+                        rule_id=intent.rule_id,
+                        workflow_index=intent.workflow_index,
+                        stage=str((intent.context or {}).get("to_stage") or ""),
+                        batch_id=intent.exec_id,
+                        cards=intent.batch,
+                    )
         for intent in advances:
             if intent.exec_id not in execs_by_id:
                 continue
@@ -985,10 +1001,106 @@ class HalService:
     def _current_instance_id(self) -> str:
         return str(getattr(self.session_store, "instance_id", "") or "")
 
+    async def _batch_inputs(
+        self,
+        owner_id: str,
+        trigger,
+        rules: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]]]:
+        """Live board cards + this rule family's batch ledger, when needed.
+
+        Read once per trigger. Only ``stage_count`` rules need it, so a normal
+        rule never pays for a board sweep. An unreadable board yields
+        ``cards=None`` and the planner then refuses to guess a batch.
+        """
+        from hal.language import COUNT_CONDITION_KEYS, _as_conditions
+
+        if trigger.source != SOURCE_WHITEBOARD:
+            return None, []
+        uses_batch = False
+        for rule in rules:
+            program = rule.get("program")
+            if program is None:
+                continue
+            for workflow in program.workflows:
+                if any(
+                    condition.key in COUNT_CONDITION_KEYS
+                    for stage_rule in workflow
+                    for condition in _as_conditions(stage_rule.conditions)
+                ):
+                    uses_batch = True
+                    break
+            if uses_batch:
+                break
+        if not uses_batch:
+            return None, []
+        cards: list[dict[str, Any]] | None = None
+        if self.whiteboard is not None:
+            try:
+                board = await self.whiteboard.cards()
+                cards = [card for card in board.values() if isinstance(card, dict)]
+            except Exception as exc:  # noqa: BLE001 — a batch count is never guessed
+                self.logger.warning("HAL could not read the board for a batch count: %s", exc)
+                cards = None
+        if cards is None:
+            return None, []
+        batch_receipts: list[dict[str, Any]] = []
+        for rule in rules:
+            program = rule.get("program")
+            if program is None or not rule.get("enabled"):
+                continue
+            for workflow_index in range(len(program.workflows)):
+                batch_receipts.extend(
+                    await asyncio.to_thread(
+                        self.store.list_batch_receipts,
+                        owner_id,
+                        str(rule["rule_id"]),
+                        workflow_index,
+                    )
+                )
+        return cards, batch_receipts
+
+    def _resolve_idle_target(self, members: Sequence[str]) -> str | None:
+        """Pick the first idle, locally observable member of an idle pool."""
+        current = self._current_instance_id().casefold()
+        local: list[str] = []
+        for spec in members:
+            name, instance = split_agent_spec(spec)
+            if not name:
+                continue
+            if instance and instance != current:
+                # A remote Agent's busy state is not observable from here; never
+                # claim it is idle and never substitute someone outside the pool.
+                continue
+            local.append(name)
+        if not local:
+            return None
+        pick = getattr(self.dispatch, "pick_idle_member", None)
+        if pick is None:
+            return None
+        chosen = pick(tuple(local))
+        return f"@{chosen}" if chosen else None
+
     async def _prompt_result(
         self, owner_id: str, exec_row: Mapping[str, Any], directive, exec_id: str, stage: int
     ) -> DispatchResult:
         target = directive.target
+        idle_members = tuple(getattr(directive, "idle_members", ()) or ())
+        if idle_members:
+            target = self._resolve_idle_target(idle_members)
+            if target is None:
+                # Safe queueing: the stage is deferred and retried with the same
+                # idempotency key. Work never leaks to an Agent outside the pool
+                # and is never silently dropped.
+                return DispatchResult(
+                    accepted=False,
+                    transient=True,
+                    detail=(
+                        "idle pool "
+                        + ", ".join(idle_members)
+                        + " has no member that is live and idle; queued for a later retry"
+                    ),
+                )
         if target == "@agent_trigger":
             target = exec_row.get("trigger_agent") or None
             if not target:

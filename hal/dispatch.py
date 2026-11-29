@@ -13,7 +13,7 @@ import asyncio
 import builtins
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 from orchestrator.function_worker_protocol import (
     FunctionWorkerDisconnected,
@@ -126,6 +126,14 @@ class DispatchAdapter:
     def ready_for_events(self) -> bool:
         return True
 
+    def pick_idle_member(self, members: Sequence[str]) -> str | None:
+        """First member (in given order) that is live and not busy, else None.
+
+        ``None`` means "the whole pool is busy": the caller queues the stage
+        instead of routing outside the pool.
+        """
+        return None
+
     async def dispatch_prompt(
         self,
         *,
@@ -194,6 +202,34 @@ class GatewayDispatchAdapter(DispatchAdapter):
         return bool(getattr(application, "_shared_committed", True)) and not getattr(
             application, "_handoff_draining", False
         )
+
+    def pick_idle_member(self, members: Sequence[str]) -> str | None:
+        """First live, non-busy member in team order.
+
+        Reuses the existing busy predicate (``_agent_is_busy``) instead of
+        inventing a second notion of "busy". A member with no live runtime on
+        this instance is skipped, never silently replaced by another Agent.
+        """
+        from orchestrator.runtime_control import _agent_is_busy
+
+        runtimes = self._server._runtime_map()
+        if not runtimes:
+            return None
+        for spec in members:
+            name, _instance = split_agent_spec(spec)
+            if not name:
+                continue
+            runtime = runtimes.get(name)
+            if runtime is None:
+                continue
+            try:
+                if _agent_is_busy(runtime):
+                    continue
+            except Exception:  # noqa: BLE001 — unreadable state is not idle
+                self._logger.warning("HAL idle check failed for @%s", name, exc_info=True)
+                continue
+            return spec
+        return None
 
     def _runtime_for(self, agent_name: str | None):
         runtimes = self._server._runtime_map()
@@ -330,12 +366,26 @@ class RecordingDispatchAdapter(DispatchAdapter):
         prompts: dict | None = None,
         commands: dict | None = None,
         prompt_script=None,
+        idle: set[str] | None = None,
     ):
         self.prompt_calls: list[dict[str, Any]] = []
         self.command_calls: list[dict[str, Any]] = []
         self._prompt_results = prompts or {}
         self._command_results = commands or {}
         self._prompt_script = prompt_script
+        # ``None`` = every member idle (default); a set names the idle ones.
+        self._idle = None if idle is None else {name.casefold().lstrip("@") for name in idle}
+
+    def pick_idle_member(self, members: Sequence[str]) -> str | None:
+        if not members:
+            return None
+        if self._idle is None:
+            return members[0]
+        for spec in members:
+            name, _instance = split_agent_spec(spec)
+            if name and name in self._idle:
+                return spec
+        return None
 
     async def dispatch_prompt(
         self,

@@ -172,6 +172,22 @@ if #whiteboard_stage where [reviewer in @@lane2, to_stage="changes_requested"] t
 - **冻结**：`in @@team` 的成员在编译期展开并随执行冻结，之后修改脚本里的组定义不会改变已在跑的执行。
 - **诊断**：`/api/hal/validate` 的返回包含 `teams` 摘要（组名与成员），条件里带 `op`（`equals`/`in`）、`team` 与 `members`。
 
+### 3.8 批量聚合与空闲池路由（v3b）
+
+卡片一张张到位时，不必每来一张就派一次活：按「该阶段已积攒多少张卡」触发一次批量处理，并把活分给组里第一个空闲的人。
+
+```hal
+define @@qa_pool = [@ajiao@HASHI4, @mimi@HASHI4].
+if #whiteboard_stage where [project="Hashi", to_stage="merged", stage_count>=4] then @idle(@@qa_pool) $prompt "本批 {stage_count} 张卡待测：{batch_cards}" .
+```
+
+- **`stage_count` 聚合条件**：只支持数值比较 `>=`、`==`、`>`，阈值必须是正整数；写成 `stage_count="4"`、`stage_count>=0`、`stage_count in @@team` 都在编译期报错，**不会静默不匹配**。只允许用于 `#whiteboard_stage`（其他事件没有「该阶段有多少张卡」这个概念）。
+- **计数口径**：统计当前停在「本条规则声明的 `to_stage`」（未声明时用事件本身的 `to_stage`）、且属于「本条规则声明的 `project`」（未声明则不限项目）的卡片；已进入本批次账本的卡不重复计数。**计数永远来自白板实时读取**：读不到白板时该规则本轮不匹配，不做猜测。
+- **模板变量**：`{stage_count}` 是本批张数；`{batch_cards}` 是每张卡一行的紧凑清单（卡片 ID、work_key、PR 链接、短 HEAD），按 `updated_at` 排序。
+- **防重复轰炸账本**：`hal_batch_receipts` 以 `(owner, rule_id, workflow_index, stage, card_id)` 为主键，记录每张卡被计入哪一批、当时的 revision。1→2→3 张不触发，第 4 张触发一次并记账；5/6/7 张不触发，第 8 张才开第二批。**只在该批派发被接受之后才记账**——派发失败的批次不会白白吞掉四张卡。同一张卡被移出该阶段后带着新 revision 再次进入时，按新工作重新计入。
+- **`@idle(@@team)` 路由**：按 `@@team` 的声明顺序挑第一个「在线且空闲」的成员；忙碌判断复用运行时既有的 busy 判据，不另立一套。池内全部忙碌时**排队**（沿用既有的瞬时失败重试，幂等键不变），**绝不静默丢单，也绝不派给池外的人**。本实例无法观测的成员（`@name@其他实例`）一律跳过而不假定其空闲。
+- **Lane 隔离**：每条规则只引用自己 Lane 的组，`@idle` 的候选集合在编译期冻结，跨 Lane 不可能互相串台。
+
 ## 4. `.` 与 `;`：最重要的执行规则
 
 ### `.` — 独立条件工作流的结束
