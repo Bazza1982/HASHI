@@ -23,17 +23,18 @@ from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
+from orchestrator.agent_config_json import write_agent_config_json
 from orchestrator.config_json import (
     ConfigConflictError,
     ConfigDocument,
     ConfigDurabilityError,
     read_config_json,
-    write_config_json,
 )
 from orchestrator.flexible_backend_registry import (
     BACKEND_REGISTRY,
     canonical_model_provider,
 )
+from orchestrator.secret_config_json import write_secrets_json
 
 logger = logging.getLogger(__name__)
 
@@ -392,11 +393,29 @@ class HerProviderAdminService:
         *,
         global_config: Any = None,
         private_full_control_sids: Iterable[str] = (),
+        instance_root: str | Path | None = None,
+        instance_id: str | None = None,
     ):
         self.config_path = Path(config_path).expanduser()
         self.secrets_path = Path(secrets_path).expanduser()
         self.global_config = global_config
         self.private_full_control_sids = tuple(private_full_control_sids)
+        # The instance these credentials serve — never the directory the file
+        # happens to sit in. The supported legacy layout keeps secrets.json
+        # outside the instance directory, where resolving Remote from the
+        # file's own directory names a task that does not exist and the
+        # publication silently misses the running account.
+        configured_root = instance_root or getattr(global_config, "bridge_home", None)
+        self.instance_root = (
+            Path(configured_root).expanduser()
+            if configured_root
+            else self.config_path.parent
+        )
+        self.instance_id = (
+            instance_id
+            if instance_id is not None
+            else getattr(global_config, "instance_id", None)
+        )
 
     # -- documents -------------------------------------------------------
     def _read_secrets(self) -> ConfigDocument:
@@ -414,9 +433,14 @@ class HerProviderAdminService:
         return dict(providers) if isinstance(providers, Mapping) else {}
 
     def _write_secrets(self, document: ConfigDocument) -> None:
-        write_config_json(
+        # Only a publication resolves the Remote runtime principal, and only
+        # here: reading the configuration (list, get, test) never publishes and
+        # must not wait on a Task Scheduler query.
+        write_secrets_json(
             self.secrets_path,
             document,
+            instance_root=self.instance_root,
+            instance_id=self.instance_id,
             private_full_control_sids=self.private_full_control_sids,
         )
 
@@ -739,7 +763,9 @@ class HerProviderAdminService:
 
     def _publish(self, config: ConfigDocument) -> None:
         try:
-            write_config_json(self.config_path, config)
+            # agents.json: publish through the Agent declaration policy so the
+            # Remote runtime keeps its read-only access to the Agent directory.
+            write_agent_config_json(self.config_path, config)
         except ConfigDurabilityError as exc:
             raise HerProviderError(
                 f"Provider configuration was published but durability is unconfirmed: {exc}",

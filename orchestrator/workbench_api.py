@@ -5489,6 +5489,11 @@ class WorkbenchApiServer:
             getattr(self.global_config, "secrets_path", None)
             or Path(self.config_path).parent / "secrets.json"
         )
+        # Nothing Windows-specific is resolved while building the service.
+        # Listing Providers and testing an address publish nothing, so they
+        # must not wait on — or fail with — a Task Scheduler query; the
+        # secrets.json publication funnel resolves the Remote reader itself,
+        # at the moment a credential is actually written.
         return HerProviderAdminService(
             self.config_path,
             secrets_path,
