@@ -119,19 +119,29 @@ Remote discovery remains visible on the LAN. Pairing is approved in one click,
 then protected operations require the issued bearer token, which expires after
 seven days; the LAN itself is not treated as authenticated.
 
-Build from the HASHI repository root with **CPython 3.12**:
+Build from the HASHI repository root with **CPython 3.12 (x64)** in a native
+Windows PowerShell window:
 
-```bash
-py -3.12 packaging/portable_windows/build.py \
-  --expected-revision <full-commit-id> \
+```powershell
+# 1. List the installed interpreters and their paths.
+py -0p
+
+# 2. Run the builder with that CPython 3.12 x64 interpreter path explicitly.
+& "<CPython 3.12 x64 path>" packaging\portable_windows\build.py `
+  --expected-revision <full-commit-id> `
   --expected-tree <full-tree-id>
 ```
 
 The builder itself must run on CPython 3.12 (x64). The pinned standalone
 runtime, the standard dependency lock and the Function hashes lock are all
 3.12-only, so any other interpreter is refused immediately with an actionable
-message instead of failing later at the runtime-contract check. On Windows the
-`py -3.12` launcher selects the approved interpreter explicitly.
+message instead of failing later at the runtime-contract check.
+
+`py -3.12 ...` only works when the launcher itself can select that install.
+`py -0p` also lists runtimes registered by other distributions (for example
+Astral/uv); the launcher cannot start those by tag, and `py -3.12` exits with
+code 103 instead. In that case pass the path printed by `py -0p` directly, as
+shown above.
 
 The builder uses an existing `7z`/`7zz` command when one is available. On a
 Windows host without 7-Zip, it downloads the hash-pinned official 7-Zip MSI

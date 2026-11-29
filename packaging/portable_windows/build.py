@@ -289,6 +289,12 @@ IGNORED_SOURCE_NAMES = {
 # so they are excluded by rule rather than by an ever-growing path list.
 TEST_DIRECTORY_NAMES = frozenset({"tests", "test"})
 PRUNED_TEST_FILE_PATTERNS = ("windows_test_*.py",)
+# Test-only entrypoints that do not follow the `tests`/`windows_test_*` naming
+# convention.  `windows_service_probe.py` is the opt-in native SCM qualification
+# probe and imports the pruned `windows_test_*` helpers at module scope, so a
+# published copy could never be imported.  The repository keeps the probe for
+# qualification runs; the image must not carry it.
+PRUNED_TEST_SOURCE_FILES = frozenset({"scripts/permissions/windows_service_probe.py"})
 # Only these pinned distributions ship test payloads large enough to matter.
 # Their public modules (`numpy.testing`, `sympy.testing`) are never touched.
 RUNTIME_THIRD_PARTY_TEST_PACKAGES = ("numpy", "sympy")
@@ -317,9 +323,15 @@ def require_supported_build_interpreter(
             "the Portable Windows builder must run on CPython "
             f"{expected}: the pinned standalone runtime, the standard lock and "
             "the Function hashes lock are all 3.12-only. This interpreter is "
-            f"{sys.version.split()[0]} ({sys.executable}). Re-run it with "
-            "CPython 3.12, for example:\n"
-            "  py -3.12 packaging/portable_windows/build.py --output <dir>"
+            f"{sys.version.split()[0]} ({sys.executable}). List the installed "
+            "interpreters with `py -0p`, then run the builder with the CPython "
+            "3.12 x64 interpreter path explicitly (native PowerShell):\n"
+            "  & \"<CPython 3.12 x64 path>\" packaging\\portable_windows\\build.py "
+            "--expected-revision <commit> --expected-tree <tree>\n"
+            "`py -3.12 ...` only works when the launcher can select that "
+            "install: it exits with code 103 when the 3.12 runtime was "
+            "registered by another distribution (for example Astral/uv), so "
+            "use the interpreter path printed by `py -0p` instead."
         )
 
 
@@ -401,9 +413,18 @@ def is_test_source_path(relative: Path | str) -> bool:
     path = Path(str(relative).replace("\\", "/"))
     if any(part.lower() in TEST_DIRECTORY_NAMES for part in path.parts[:-1]):
         return True
-    return any(
+    if any(
         fnmatch.fnmatchcase(path.name, pattern)
         for pattern in PRUNED_TEST_FILE_PATTERNS
+    ):
+        return True
+    # The source allowlist is relative to the repository root while the image
+    # gate sees `app/hashi/...` paths, so match the confirmed test-only entries
+    # at either position and never depend on a caller-supplied prefix.
+    posix = path.as_posix().lower()
+    return any(
+        posix == entry or posix.endswith("/" + entry)
+        for entry in PRUNED_TEST_SOURCE_FILES
     )
 
 

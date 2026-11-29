@@ -84,6 +84,16 @@ def test_allowlist_excludes_nested_tests_and_windows_test_helpers(
         assert helper not in allowlisted
 
 
+def test_allowlist_excludes_the_windows_service_qualification_probe(
+    allowlisted: set[str],
+) -> None:
+    """The probe imports the pruned windows_test_* helpers at module scope."""
+
+    probe = "scripts/permissions/windows_service_probe.py"
+    assert (REPO_ROOT / probe).is_file(), f"{probe} must stay in the repository"
+    assert probe not in allowlisted
+
+
 def test_runtime_payloads_are_still_allowlisted(allowlisted: set[str]) -> None:
     for required in (
         "orchestrator/function_generation.py",
@@ -100,11 +110,16 @@ def test_test_path_detection_is_precise(builder: types.ModuleType) -> None:
         "skills/vision/tests/test_vision.py",
         "somepkg/tests/helper.py",
         "scripts/permissions/windows_test_identity.py",
+        "scripts/permissions/windows_service_probe.py",
+        # The image gate inspects `app/hashi/...` paths; the shared rule must
+        # recognise the same test-only entrypoint there too.
+        "app/hashi/scripts/permissions/windows_service_probe.py",
     )
     kept = (
         "orchestrator/function_generation.py",
         "hal/service.py",
         "scripts/permissions/windows_script_probe.py",
+        "scripts/permissions/windows_lpac_probe.py",
         "tests_helpers/runtime_note.md",
     )
     for relative in excluded:
@@ -150,7 +165,25 @@ def test_builder_refuses_a_non_312_interpreter(builder: types.ModuleType) -> Non
         builder.require_supported_build_interpreter((3, 14))
     message = str(error.value)
     assert "CPython 3.12" in message
-    assert "py -3.12" in message
+    # The advice must be runnable on a machine whose 3.12 runtime was
+    # registered by another distribution, where `py -3.12` exits with 103.
+    assert "py -0p" in message
+    assert "103" in message
+    assert '& "<CPython 3.12 x64 path>"' in message
+
+
+def test_readme_build_command_runs_in_native_powershell() -> None:
+    readme = (
+        REPO_ROOT / "packaging" / "portable_windows" / "README.md"
+    ).read_text(encoding="utf-8")
+    section = readme.split("Build from the HASHI repository root", 1)[1]
+    fence, body = section.split("```")[1].split("\n", 1)
+    assert fence.strip() == "powershell"
+    normalized = body.replace("\r\n", "\n")
+    assert "\\\n" not in normalized, "PowerShell has no backslash continuation"
+    assert "packaging\\portable_windows\\build.py `\n" in normalized
+    assert "py -0p" in section
+    assert "103" in section
 
 
 def test_builder_children_never_inherit_a_host_python_selection(
