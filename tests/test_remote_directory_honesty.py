@@ -224,7 +224,9 @@ class _PeerRegistryStub:
         return [self._peer]
 
 
-def _directory_client(tmp_path: Path, stub: _DirectoryStub) -> tuple[TestClient, str]:
+def _directory_client(
+    tmp_path: Path, stub, *, raise_server_exceptions: bool = True
+) -> tuple[TestClient, str]:
     token = "shared-secret"
     (tmp_path / "secrets.json").write_text(
         json.dumps({"hashi_remote_shared_token": token}), encoding="utf-8"
@@ -238,10 +240,13 @@ def _directory_client(tmp_path: Path, stub: _DirectoryStub) -> tuple[TestClient,
         hashi_root=str(tmp_path),
         workbench_port=18800,
     )
-    return TestClient(app), token
+    return (
+        TestClient(app, raise_server_exceptions=raise_server_exceptions),
+        token,
+    )
 
 
-def _directory_headers(token: str) -> dict:
+def _directory_headers(token: str, *, nonce: str = "directory-honesty-1") -> dict:
     return build_auth_headers(
         shared_token=token,
         method="GET",
@@ -249,7 +254,7 @@ def _directory_headers(token: str) -> dict:
         from_instance="HASHI2",
         body_bytes=b"",
         timestamp=int(time.time()),
-        nonce="directory-honesty-1",
+        nonce=nonce,
     )
 
 
@@ -421,3 +426,179 @@ def test_hchat_records_degraded_directory_without_blocking_delivery(monkeypatch)
     assert agents == ["lily"]
     assert diagnostics and diagnostics[0]["problem"] == "directory_degraded"
     assert diagnostics[0]["error_code"] == "permission_denied"
+
+
+class _DelegatingDirectory:
+    """Drive the real ProtocolManager through the app's protocol-manager seam."""
+
+    def __init__(self, manager: ProtocolManager):
+        self._manager = manager
+
+    def get_local_agents_snapshot(self):
+        return self._manager.get_local_agents_snapshot()
+
+    def get_local_agent_directory_state(self):
+        return self._manager.get_local_agent_directory_state()
+
+    def get_protocol_status(self):
+        return {"protocol_version": "2.0", "capabilities": []}
+
+    def get_peer_view(self, peer):
+        return {"instance_id": peer.instance_id}
+
+    def _local_network_profile(self):
+        return {}
+
+    def handle_handshake(self, payload: dict) -> dict:
+        return {"status": "handshake_accept", "instance_id": "HASHI_LOCAL"}
+
+    async def handle_protocol_message(self, payload: dict):
+        return 202, {"ok": True}
+
+
+def _deny_stat(target: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail stat() on one path the way a denied agents.json does on Windows."""
+
+    real_stat = Path.stat
+
+    def _stat(self, *args, **kwargs):
+        if self == target:
+            raise PermissionError(13, "Access is denied", str(self))
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _stat)
+
+
+def test_protocol_directory_answers_503_when_stat_is_denied(tmp_path, monkeypatch):
+    (tmp_path / "agents.json").write_text(json.dumps({"agents": []}), encoding="utf-8")
+    manager = _bare_manager(tmp_path, core_online=True)
+    _deny_stat(tmp_path / "agents.json", monkeypatch)
+    client, token = _directory_client(
+        tmp_path, _DelegatingDirectory(manager), raise_server_exceptions=False
+    )
+
+    response = client.get("/protocol/directory", headers=_directory_headers(token))
+
+    assert response.status_code == 503, response.text
+    body = response.json()
+    assert body["error_code"] == "directory_unavailable"
+    assert body["directory_state"] == "config_unreadable"
+    assert body["directory_error_code"] == "permission_denied"
+    assert body["retryable"] is True
+
+
+def _deny_reads_of(target: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail reading one path the way a denied agents.json does on Windows."""
+
+    real_read_text = Path.read_text
+
+    def _read_text(self, *args, **kwargs):
+        if self == target:
+            raise PermissionError(13, "Access is denied", str(self))
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _read_text)
+
+
+def test_startup_reports_denied_agents_json_instead_of_raising(
+    tmp_path, monkeypatch, caplog
+):
+    from remote import main as remote_main
+
+    path = tmp_path / "agents.json"
+    path.write_text(json.dumps({"agents": [{"name": "lily"}]}), encoding="utf-8")
+    _deny_reads_of(path, monkeypatch)
+    remote_main._AGENTS_CONFIG_ALERTS.clear()
+
+    with caplog.at_level(logging.WARNING):
+        first = remote_main._load_agents_config(tmp_path)
+        second = remote_main._load_agents_config(tmp_path)
+
+    assert first == {}
+    assert second == {}
+    warnings = [
+        record
+        for record in caplog.records
+        if "agents.json could not be read" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "PermissionError" in warnings[0].getMessage()
+
+
+def test_startup_treats_an_absent_agents_json_as_a_normal_first_run(
+    tmp_path, caplog
+):
+    from remote import main as remote_main
+
+    remote_main._AGENTS_CONFIG_ALERTS.clear()
+
+    with caplog.at_level(logging.WARNING):
+        result = remote_main._load_agents_config(tmp_path)
+
+    assert result == {}
+    assert not [
+        record
+        for record in caplog.records
+        if "agents.json could not be read" in record.getMessage()
+    ]
+
+
+def test_corrupt_directory_structure_is_never_cached_as_fresh(tmp_path):
+    (tmp_path / "agents.json").write_text(
+        json.dumps({"agents": None}), encoding="utf-8"
+    )
+    manager = _bare_manager(tmp_path, core_online=True)
+    client, token = _directory_client(tmp_path, _DelegatingDirectory(manager))
+
+    responses = [
+        client.get(
+            "/protocol/directory",
+            headers=_directory_headers(token, nonce=f"corrupt-structure-{index}"),
+        )
+        for index in range(2)
+    ]
+
+    for response in responses:
+        assert response.status_code == 503, response.text
+        body = response.json()
+        assert body["directory_state"] == "config_unreadable"
+        assert body["directory_error_code"] == "invalid_json"
+        assert body["agents"] == []
+    assert manager._last_agent_file_signature is None
+    assert not getattr(manager, "_last_agent_snapshot_version", "")
+
+
+def test_corrupt_directory_structure_projects_the_last_good_snapshot_as_stale(
+    tmp_path,
+):
+    path = tmp_path / "agents.json"
+    path.write_text(
+        json.dumps({"agents": [{"name": "lily", "is_active": True}]}),
+        encoding="utf-8",
+    )
+    manager = _bare_manager(tmp_path, core_online=True)
+    assert [item["agent_name"] for item in ProtocolManager.get_local_agents_snapshot(manager)] == [
+        "lily"
+    ]
+
+    path.write_text(json.dumps({"agents": None}), encoding="utf-8")
+    snapshot = ProtocolManager.get_local_agents_snapshot(manager)
+
+    assert [item["agent_name"] for item in snapshot] == ["lily"]
+    assert snapshot[0]["directory_state"] == "stale"
+    state = _directory_state(manager)
+    assert state["directory_state"] == "stale"
+    assert state["error_code"] == "invalid_json"
+
+
+def test_agent_entry_without_a_name_is_reported_as_a_directory_fault(tmp_path):
+    (tmp_path / "agents.json").write_text(
+        json.dumps({"agents": [{"display_name": "nameless"}]}), encoding="utf-8"
+    )
+    manager = _bare_manager(tmp_path, core_online=True)
+
+    assert ProtocolManager.get_local_agents_snapshot(manager) == []
+
+    state = _directory_state(manager)
+    assert state["directory_state"] == "config_unreadable"
+    assert state["error_code"] == "invalid_json"

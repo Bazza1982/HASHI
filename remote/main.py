@@ -312,29 +312,41 @@ _AGENTS_CONFIG_ALERT_WINDOW_SECONDS = 300
 _AGENTS_CONFIG_ALERTS: dict[str, float] = {}
 
 
+def _note_agents_config_failure(path: Path, exc: BaseException) -> None:
+    """Say why the startup directory is unusable, at most once per window."""
+    key = str(path)
+    now = time.time()
+    last = _AGENTS_CONFIG_ALERTS.get(key)
+    if last is not None and (now - last) < _AGENTS_CONFIG_ALERT_WINDOW_SECONDS:
+        return
+    _AGENTS_CONFIG_ALERTS[key] = now
+    logger.warning(
+        "agents.json could not be read: path=%s detail=%s:%s",
+        path,
+        type(exc).__name__,
+        getattr(exc, "errno", ""),
+    )
+
+
 def _load_agents_config(hashi_root: Path) -> dict:
-    """Load agents.json to get instance info."""
+    """Load agents.json to get instance info.
+
+    Startup continues without an agent directory, so a file we cannot stat or
+    read must be reported here instead of escaping as a crash; a file that is
+    simply absent is a normal first run.
+    """
     path = hashi_root / "agents.json"
-    if not path.exists():
-        return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except Exception as exc:
-        # Startup continues without an agent directory, so say why instead of
-        # leaving the caller to guess (and rate-limit the message: this runs on
-        # every start and during config reloads).
-        key = str(path)
-        now = time.time()
-        last = _AGENTS_CONFIG_ALERTS.get(key)
-        if last is None or (now - last) >= _AGENTS_CONFIG_ALERT_WINDOW_SECONDS:
-            _AGENTS_CONFIG_ALERTS[key] = now
-            logger.warning(
-                "agents.json could not be read: path=%s detail=%s:%s",
-                path,
-                type(exc).__name__,
-                getattr(exc, "errno", ""),
-            )
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
         return {}
+    except Exception as exc:
+        _note_agents_config_failure(path, exc)
+        return {}
+    if not isinstance(data, dict):
+        _note_agents_config_failure(path, TypeError(f"root is {type(data).__name__}"))
+        return {}
+    return data
 
 
 def _resolve_configured_remote_port(hashi_root: Path, config: dict | None = None) -> int:
