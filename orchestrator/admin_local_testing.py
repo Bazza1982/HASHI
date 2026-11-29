@@ -88,6 +88,10 @@ class _PublishingCapture:
         self.runtime, self.store, self.update = runtime, store, update
         self.active = True
         self.index = 0
+        # The Session this command's own rendition was published on.  Late
+        # notices follow this binding instead of re-resolving the route, which
+        # would follow a shared primary conversation that moved in the meantime.
+        self.session_binding: dict[str, Any] | None = None
 
     async def capture_reply(self, text, **kwargs):
         return await self.capture_send(self.update.effective_chat.id, text, **kwargs)
@@ -116,6 +120,15 @@ class _PublishingCapture:
             source="frontend.command", publication_id=f"{self.update.update_id}:output:{self.index}",
             content_format=content_format, message_context=context,
         )
+        self.session_binding = {
+            "session_id": publication["session_id"],
+            "owner_id": publication["owner_id"],
+            "surface": publication["surface"],
+            "channel_key": publication["channel_key"],
+            "context_generation": getattr(
+                self.update, "_hashi_session_context_generation", None
+            ),
+        }
         bind = getattr(sent, "_hashi_bind_presentation_message", None)
         if callable(bind):
             bind(publication)
@@ -155,6 +168,9 @@ class _PublishingCapture:
 
         The synchronous rendition is already over, so the closed capture store is
         never touched and the Session publication is the only source of truth.
+        The target Session is the one this command's own output was published on;
+        a shared primary conversation that moved after the command returned must
+        not receive the notice.
         """
 
         from orchestrator import runtime_delivery, runtime_session
@@ -176,6 +192,7 @@ class _PublishingCapture:
             publication_id=publication_id,
             content_format=content_format,
             message_context=context,
+            session_binding=self.session_binding,
         )
 
 

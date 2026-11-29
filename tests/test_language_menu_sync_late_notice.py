@@ -167,6 +167,115 @@ async def test_native_reply_path_is_unaffected_by_a_late_local_notice(
 
 
 @pytest.mark.asyncio
+async def test_backend_api_command_without_session_id_keeps_its_late_notice(
+    tmp_path, monkeypatch
+) -> None:
+    """The compat entry passes no session id; a primary switch must not reroute it."""
+
+    runtime = _runtime(tmp_path)
+    store = runtime.session_store
+    first = store.resolve_primary_session(owner_id=OWNER, agent_id="zelda", establish=True)
+    second = store.create_session(owner_id=OWNER, agent_id="zelda")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def sync(_runtime, *, chat_id, locale):
+        started.set()
+        await release.wait()
+        # The user moves the shared main conversation while the sync is running.
+        store.bind_channel(
+            owner_id=OWNER,
+            agent_id="zelda",
+            surface="conversation",
+            channel_key="main",
+            session_id=second["session_id"],
+        )
+        return runtime_command_binding.CommandMenuSyncResult(
+            3, 1, ({"code": "request_timeout"}, {"code": "request_timeout"})
+        )
+
+    monkeypatch.setattr(runtime_command_binding, "sync_user_command_menus", sync)
+
+    result = await execute_local_command(
+        runtime,
+        "/language zh-CN",
+        source_channel="workbench_api",
+        session_metadata={
+            "_hashi_owner_id": OWNER,
+            "connector_id": "backend_api",
+            "fc_compatibility_adapter_id": "backend_api.admin_command",
+        },
+        capture_store=_CaptureStore(messages=[]),
+    )
+
+    assert result["ok"] is True
+    assert ui_language.saved_user_locales(runtime) == {"42": "zh-CN"}
+    await asyncio.wait_for(started.wait(), timeout=5)
+    # The command already returned: the background sync is still blocked.
+    assert not release.is_set()
+
+    release.set()
+    await asyncio.gather(*tuple(runtime._language_menu_sync_tasks))
+    assert (
+        store.resolve_primary_session(owner_id=OWNER, agent_id="zelda")["session_id"]
+        == second["session_id"]
+    )
+
+    def warnings(session_id):
+        return [
+            row
+            for row in store.messages(session_id, owner_id=OWNER)
+            if str(row.get("text", "")).startswith("\u26a0")
+        ]
+
+    assert len(warnings(first["session_id"])) == 1
+    assert warnings(second["session_id"]) == []
+
+
+@pytest.mark.asyncio
+async def test_late_notice_follows_the_published_session_not_the_primary(
+    tmp_path,
+) -> None:
+    runtime = _runtime(tmp_path)
+    store = runtime.session_store
+    first = store.resolve_primary_session(owner_id=OWNER, agent_id="zelda", establish=True)
+    second = store.create_session(owner_id=OWNER, agent_id="zelda")
+    update = _FakeUpdate(
+        42,
+        42,
+        _CaptureStore(messages=[]),
+        "/language",
+        session_metadata={
+            "_hashi_owner_id": OWNER,
+            "session_surface": "workbench",
+            "session_channel_key": "default",
+        },
+    )
+    capture = _PublishingCapture(runtime, update.message._store, update)
+    update.message._store = capture
+    update._hashi_local_command_capture = capture
+
+    await capture.capture_send(42, "menu saved")
+    capture.active = False
+    store.bind_channel(
+        owner_id=OWNER,
+        agent_id="zelda",
+        surface="conversation",
+        channel_key="main",
+        session_id=second["session_id"],
+    )
+
+    await runtime._reply_text(update, "\u26a0 late", _late_publication_id="late-1")
+    await runtime._reply_text(update, "\u26a0 late", _late_publication_id="late-1")
+
+    assert [row["text"] for row in store.messages(first["session_id"], owner_id=OWNER)] == [
+        "menu saved",
+        "\u26a0 late",
+    ]
+    assert store.messages(second["session_id"], owner_id=OWNER) == []
+
+
+@pytest.mark.asyncio
 async def test_background_failure_is_retrieved_and_logged(tmp_path, monkeypatch, caplog) -> None:
     async def sync(_runtime, *, chat_id, locale):
         raise RuntimeError("telegram menu endpoint exploded")

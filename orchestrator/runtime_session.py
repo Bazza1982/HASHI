@@ -1145,10 +1145,25 @@ def publish_frontend_message_for_update(
     content_format: str = "plain-text",
     presentation_channel: str = "command",
     message_context: Mapping[str, Any] | None = None,
+    session_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     surface, channel_key, resolved_owner, explicit_session_id = (
         _update_session_route(runtime, update)
     )
+    expected_generation = getattr(update, "_hashi_session_context_generation", None)
+    if isinstance(session_binding, Mapping):
+        # A command that already returned keeps the Session its own rendition was
+        # published on, even when the shared primary conversation moved on while
+        # its background work was still running.
+        surface = str(session_binding.get("surface") or surface)
+        channel_key = str(session_binding.get("channel_key") or channel_key)
+        resolved_owner = str(session_binding.get("owner_id") or resolved_owner)
+        explicit_session_id = (
+            str(session_binding.get("session_id") or "") or explicit_session_id
+        )
+        expected_generation = session_binding.get(
+            "context_generation", expected_generation
+        )
     frozen_route = None
     if getattr(update, "_hashi_origin_only", False):
         from orchestrator.frontend_delivery import freeze_run_delivery_route
@@ -1169,8 +1184,10 @@ def publish_frontend_message_for_update(
         content_format=content_format,
         presentation_channel=presentation_channel,
         message_context=message_context,
-        expected_context_generation=getattr(update, "_hashi_session_context_generation", None),
+        expected_context_generation=expected_generation,
     )
+
+
 def record_frontend_message_for_update(
     runtime: Any,
     update: Any,
