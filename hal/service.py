@@ -1033,10 +1033,25 @@ class HalService:
         current = dict(active or {})
         queued = await asyncio.to_thread(self.store.get_card_escalation, owner_id, card_id)
         if queued is not None:
-            if str(queued.get("exec_id") or "") in current:
+            queued_exec = str(queued.get("exec_id") or "")
+            if queued_exec in current:
                 return (
                     "; the automatic escalation is queued and still awaiting a receipt, "
                     "so the budget stays closed until it is accepted",
+                    False,
+                )
+            delivered = await asyncio.to_thread(self.store.get_exec, owner_id, queued_exec)
+            if str((delivered or {}).get("state") or "") in (
+                EXEC_COMPLETED,
+                EXEC_UNVERIFIED,
+            ):
+                # The rescue WAS delivered; only its batch could not be dated
+                # (no recorded start round). Dropping the row would order a
+                # SECOND rescue for an exhaustion that was already answered, so
+                # the card waits for a human instead.
+                return (
+                    "; the automatic escalation was delivered but its start round is "
+                    "unrecorded, so a human decision is required",
                     False,
                 )
             # The queued attempt is gone without having been accepted. Nothing
@@ -1122,56 +1137,36 @@ class HalService:
         commits exactly like one accepted on the first attempt, and a crash
         between the receipt write and this commit is repaired by the next pass
         instead of surfacing as a second rescue.
+
+        The batch's start line comes from the queue row alone — the round that
+        was recorded when THIS dispatch was admitted — so every acceptance path
+        opens the same batch no matter how late it learns. A row with no
+        recorded round (written before the evidence existed) is left untouched:
+        the fuse stays closed and a human decides, rather than the card being
+        handed a batch dated by guesswork.
         """
         context = exec_context(exec_row) or {}
         card_id = str(context.get("card_id") or "")
         if not card_id:
             return
-        queued = await asyncio.to_thread(
-            self.store.get_card_escalation, owner_id, card_id
-        )
-        if queued is None or str(queued.get("exec_id") or "") != str(exec_row.get("exec_id")):
-            return
-        baseline = await self._takeover_start_round(card_id, context)
-        await asyncio.to_thread(
+        status = await asyncio.to_thread(
             self.store.commit_card_escalation,
             owner_id=owner_id,
             card_id=card_id,
-            baseline=int(baseline),
+            exec_id=str(exec_row.get("exec_id") or ""),
         )
-
-    async def _takeover_start_round(
-        self, card_id: str, context: Mapping[str, Any]
-    ) -> int:
-        """The round the ACCEPTED takeover really starts at, for its new batch.
-
-        The batch must open where the takeover begins, not where it was queued:
-        a rescue can sit in backoff while the card takes further returns, and
-        charging those rounds to the rescuer would fuse its brand-new batch on
-        its very first return (N=1: spent 2 of 1 before any remediation
-        shipped). The card's CURRENT round is the only honest start line; the
-        round frozen into the trigger remains the fallback when the board
-        cannot be read — never looser than the old behaviour.
-        """
-        frozen = context.get("round")
-        fallback = frozen if isinstance(frozen, int) and not isinstance(frozen, bool) else 1
-        if self.whiteboard is None:
-            return fallback
-        try:
-            card = await self.whiteboard.card(card_id)
-        except Exception as exc:  # noqa: BLE001 — a board outage must not strand the commit
-            self.logger.warning(
-                "HAL could not read card %s when opening the takeover batch (%s); "
-                "falling back to the queued round %s",
+        if status == "committed":
+            self.logger.info(
+                "HAL opened the takeover batch for card %s from its recorded "
+                "dispatch round",
                 card_id,
-                exc,
-                fallback,
             )
-            return fallback
-        current = (card or {}).get("round")
-        if isinstance(current, int) and not isinstance(current, bool):
-            return max(fallback, current)
-        return fallback
+        elif status == "unbound":
+            self.logger.warning(
+                "HAL accepted a takeover for card %s with no recorded start round; "
+                "the batch stays closed until a human reopens it",
+                card_id,
+            )
 
     async def _card_stop_state(
         self, owner_id: str, card: Mapping[str, Any], project: str
@@ -1221,7 +1216,7 @@ class HalService:
 
     async def _card_allows_dispatch(
         self, owner_id: str, exec_row: Mapping[str, Any]
-    ) -> bool:
+    ) -> tuple[bool, Mapping[str, Any] | None]:
         """May this execution dispatch now? The card, not the feed, decides.
 
         The Run feed is processed before the board on every pass, so a reviewer
@@ -1229,24 +1224,28 @@ class HalService:
         otherwise dispatch the remediation first and only then process the stop.
         Holding when the board cannot answer keeps the chain intact (its
         receipt/stage are untouched) and retries on a later pass.
+
+        Returns ``(allowed, card)``. The card is the document this verdict was
+        read from — the very same snapshot the caller records as a takeover's
+        start line, so the veto and the evidence can never disagree.
         """
         if self.whiteboard is None:
-            return True
+            return True, None
         context = exec_context(exec_row) or {}
         card_id = str(context.get("card_id") or "")
         if not card_id:
-            return True  # an independent Run rule owns no card and is untouched
+            return (True, None)  # an independent Run rule owns no card
         try:
             card = await self.whiteboard.card(card_id)
         except Exception as exc:  # noqa: BLE001
             self.logger.warning(
                 "HAL holding card %s chain: card state unreadable (%s)", card_id, exc
             )
-            return False
+            return False, None
         project = str(card.get("project") or context.get("project") or "")
         kind, reason, confirmed = await self._card_stop_state(owner_id, card, project)
         if reason is None:
-            return True
+            return True, card
         if kind == "budget":
             queued = await asyncio.to_thread(
                 self.store.get_card_escalation, owner_id, card_id
@@ -1255,17 +1254,17 @@ class HalService:
                 # The queued automatic takeover is precisely the dispatch the
                 # closed fuse is holding the card for. Only IT may pass; every
                 # other execution on this card is still stopped below.
-                return True
+                return True, card
         if kind == "gate" and context.get("gate_observer"):
             # This execution only observes the cards standing on the gate stage;
             # it advances nothing, so the gate has nothing to protect here. The
             # approval still governs every MOVE into that stage.
-            return True
+            return True, card
         if not confirmed:
             self.logger.warning("HAL holding card %s chain: %s", card_id, reason)
-            return False
+            return False, card
         await self._stop_card_chain(owner_id, card_id, reason, card=card)
-        return False
+        return False, card
 
     async def _stop_card_chain(
         self,
@@ -1709,7 +1708,8 @@ class HalService:
         # every recovery retry all pass through here, so a card the board has
         # already stopped can never receive one more prompt — regardless of
         # whether the Run feed or the board pass happens to run first.
-        if not await self._card_allows_dispatch(owner_id, exec_row):
+        allowed, card = await self._card_allows_dispatch(owner_id, exec_row)
+        if not allowed:
             return False
         exec_id = directive.exec_id
         stage = directive.stage
@@ -1754,6 +1754,34 @@ class HalService:
             )
             return False
 
+        # Evidence for a queued automatic takeover: the round the card stands at
+        # in the SAME snapshot that just authorized this dispatch. It rides in
+        # admission's transaction, so "this attempt was admitted" and "the round
+        # its batch starts at" are one fact. A late receipt then cannot re-date
+        # the batch to a later round, and a board outage after acceptance cannot
+        # pin it back to the round it was queued at. Without that evidence the
+        # takeover is held rather than sent: a rescue nobody can date would have
+        # to be guessed at commit time, which is exactly the bug.
+        escalation_evidence: tuple[str, int] | None = None
+        context = exec_context(exec_row) or {}
+        evidence_card_id = str(context.get("card_id") or "")
+        if evidence_card_id and stage == 0:
+            queued = await asyncio.to_thread(
+                self.store.get_card_escalation, owner_id, evidence_card_id
+            )
+            if queued is not None and str(queued.get("exec_id") or "") == str(exec_id):
+                start_round = (card or {}).get("round")
+                if isinstance(start_round, int) and not isinstance(start_round, bool):
+                    escalation_evidence = (evidence_card_id, int(start_round))
+                else:
+                    self.logger.warning(
+                        "HAL holding takeover exec %s: card %s carries no usable "
+                        "round to open its new batch",
+                        exec_id,
+                        evidence_card_id,
+                    )
+                    return False
+
         # Atomic admission: rule-enabled + exec-active + pre-state receipt in
         # ONE transaction. A concurrent disable can no longer land between the
         # state check and the receipt write, so "disable returned" implies "no
@@ -1770,6 +1798,7 @@ class HalService:
             target=directive.target,
             payload=directive.payload,
             pre_state=pre_state,
+            escalation_evidence=escalation_evidence,
         )
         if admission != "admitted":
             return False

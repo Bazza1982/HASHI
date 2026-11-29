@@ -333,3 +333,55 @@ def test_a_human_reopen_retires_the_queued_takeover_in_one_step(store):
     # Nothing queued: the reopen is still a plain reopen of the batch.
     assert store.reopen_rework_batch(owner_id="user:7", card_id="card-1", baseline=9) is None
     assert store.get_card_rework("user:7", "card-1")["baseline"] == 9
+
+
+def test_a_takeover_commits_only_from_the_round_its_dispatch_was_admitted_at(store):
+    """The queue row owns the start line; a row without one never commits.
+
+    Reading the card at commit time is what let a late receipt re-date the
+    batch (and a board blink pin it back). The round now rides in the same
+    transaction as the admitted receipt, and a row that never got one is
+    refused instead of guessed at.
+    """
+    rule, _ = store.upsert_rule(owner_id="user:7", name="n", script=SCRIPT)
+    store.set_enabled("user:7", rule["rule_id"], True)
+    _new_exec(store, rule)
+    store.mark_card_escalation_pending(owner_id="user:7", card_id="card-1", exec_id="hx1")
+
+    # Accepted, but nothing recorded WHERE it started: refuse, write nothing.
+    assert (
+        store.commit_card_escalation(owner_id="user:7", card_id="card-1", exec_id="hx1")
+        == "unbound"
+    )
+    assert store.get_card_rework("user:7", "card-1") is None
+    assert (store.get_card_escalation("user:7", "card-1") or {}).get("exec_id") == "hx1"
+
+    # The admitted dispatch writes the round inside the receipt's transaction.
+    assert store.admit_stage_dispatch(
+        owner_id="user:7", rule_id=rule["rule_id"], exec_id="hx1", stage=0,
+        idempotency_key="hal:hx1:0", kind="prompt", target="@mimi", payload="hi",
+        pre_state="pending", escalation_evidence=("card-1", 4),
+    ) == "admitted"
+    assert store.get_card_escalation("user:7", "card-1")["dispatch_round"] == 4
+
+    # A different execution can never spend it.
+    assert (
+        store.commit_card_escalation(owner_id="user:7", card_id="card-1", exec_id="hx-other")
+        == "stale"
+    )
+
+    assert (
+        store.commit_card_escalation(owner_id="user:7", card_id="card-1", exec_id="hx1")
+        == "committed"
+    )
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 4 and record["escalated"] is True
+    assert store.get_card_escalation("user:7", "card-1") is None
+
+    # Re-queueing another execution never inherits the previous start line.
+    store.mark_card_escalation_pending(owner_id="user:7", card_id="card-1", exec_id="hx2")
+    assert store.get_card_escalation("user:7", "card-1")["dispatch_round"] is None
+    assert (
+        store.commit_card_escalation(owner_id="user:7", card_id="card-1", exec_id="hx2")
+        == "unbound"
+    )

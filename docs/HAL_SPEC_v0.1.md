@@ -358,10 +358,18 @@ if #rework_exhausted then @mimi@HASHI4 $prompt "白板卡片 {card_id}（项目�
 - If a matching takeover rule exists and the card has not escalated since the
   last human intervention, the accepted takeover records `escalated = true` and
   opens a new batch of N complete round trips for the rescuer. The batch starts
-  at the round the card stands at when the ACCEPTANCE lands, not the round
-  frozen when the rescue was queued: a rescue that waits out a retry backoff
-  while the card takes further returns must not inherit those rounds as spent
-  budget (with N=1 that fused the rescuer before its first remediation).
+  at the round the card stood at when that dispatch was ADMITTED — the round
+  is written into the queue row inside the same transaction as the pending
+  receipt, so an admitted attempt and its start line are one fact. It is never
+  re-read later: a late receipt would otherwise find the card further along and
+  hand the rescuer rounds it never lived through (N=1 got two rework prompts),
+  while a board blink at commit time would pin the batch back to the round the
+  rescue was queued at (N=1 fused before a single remediation shipped). Because
+  the evidence rides in the admission transaction, every acceptance path — live
+  response, durable terminal receipt, crash recovery — commits the same batch.
+  A queue row with no recorded round is refused rather than guessed at: the
+  fuse stays closed, the row is kept, and a later exhaustion never orders a
+  second rescue; the card waits for a human.
 - A SECOND exhaustion never escalates again: it stops for a human decision, and
   the stop notice says the automatic escalation was already used.
 - Only the owner's intervention (9.2) re-arms the takeover.
