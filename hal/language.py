@@ -34,10 +34,24 @@ PROMPT = re.compile(rf"^(?P<target>{TARGET})\s+\$prompt\s+\"(?P<body>[^\"]*)\"$"
 COMMAND = re.compile(r"^/[A-Za-z_][A-Za-z0-9_-]*(?:\s+[^\r\n\"]+)?$")
 UNBOUND = re.compile(r"@agent_trigger(?![A-Za-z0-9_-])")
 
-# Author-selectable condition keys for ``where [...]``. Values are compared
-# exactly against the event document, so a whiteboard that adds a new stage key
-# needs no HAL change.
-CONDITION_KEYS = frozenset({"project", "from_stage", "to_stage", "category"})
+# Author-selectable condition keys for ``where [...]``. Stage/scope values are
+# compared exactly against the event document, so a whiteboard that adds a new
+# stage key needs no HAL change.
+CONDITION_KEYS = frozenset({
+    "project", "from_stage", "to_stage", "category",
+    # Card role fields (Phase 3a). Compared by normalised Agent base name so a
+    # hand-typed ``may`` / ``may@HASHI7`` / ``@may@HASHI4`` all agree.
+    "implementer", "reviewer", "tester", "actor",
+})
+# Condition keys that name an Agent. Only these are normalised and only these
+# may use the ``in @@team`` membership operator.
+ROLE_CONDITION_KEYS = frozenset({"implementer", "reviewer", "tester", "actor"})
+TEAM = r"@@[A-Za-z_][A-Za-z0-9_-]*"
+TEAM_NAME = re.compile(rf"^{TEAM}$")
+DEFINE = re.compile(
+    rf"^define\s+(?P<name>{TEAM})\s*=\s*\[(?P<inner>[^\]]*)\]$",
+    re.S,
+)
 # Card roles a prompt may be routed to. The value comes from the card itself.
 ROLE_TARGETS = frozenset({"implementer", "reviewer", "tester"})
 # Prompt variables available on a context event. Names are fixed here; the
@@ -68,21 +82,39 @@ class HALAction:
 
 
 @dataclass(frozen=True)
+class HALCondition:
+    """One ``where`` condition: ``key="value"`` or ``role in @@team``.
+
+    Team membership is expanded at compile time, so a frozen execution keeps
+    the membership it was created with and matching needs no team lookup.
+    """
+
+    key: str
+    op: str = "equals"  # 'equals' | 'in'
+    value: str = ""
+    team: str | None = None
+    members: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class HALRule:
     source_agent: str | None
     event: str
     action: HALAction
     terminator: str
     line: int
-    # ``where [key="value", ...]`` pairs, compared exactly against the event
-    # context. Empty for rules that match on the event token alone.
-    conditions: tuple[tuple[str, str], ...] = ()
+    # ``where [...]`` conditions, compared against the event context. Empty for
+    # rules that match on the event token alone. Legacy frozen programs store
+    # (key, value) pairs; ``conditions_match`` accepts both shapes.
+    conditions: tuple[HALCondition, ...] = ()
 
 
 @dataclass(frozen=True)
 class HALProgram:
     # Each tuple is one workflow. Only its first rule is an independent entry.
     workflows: tuple[tuple[HALRule, ...], ...]
+    # ``define @@team = [...]`` declarations, in script order.
+    teams: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,32 +148,112 @@ def _split_conditions(inner: str) -> list[str]:
 
 
 _CONDITION_PAIR = re.compile(r'^(?P<key>[a-z_]+)\s*=\s*"(?P<value>[^"]*)"$')
+_CONDITION_IN = re.compile(rf"^(?P<key>[a-z_]+)\s+in\s+(?P<team>{TEAM})$")
 
 
-def parse_conditions(source: str, position: int, text: str) -> tuple[tuple[str, str], ...]:
-    """Parse ``[key="value", ...]`` explicitly; never guess at a near miss."""
+def parse_conditions(
+    source: str,
+    position: int,
+    text: str,
+    *,
+    teams: Mapping[str, tuple[str, ...]] | None = None,
+) -> tuple[HALCondition, ...]:
+    """Parse ``[key="value", role in @@team, ...]``; never guess at a near miss."""
     try:
         parts = _split_conditions(text[1:-1])
     except ValueError:
         raise _fail(source, position, "Unclosed string in HAL where clause") from None
     if not parts:
         raise _fail(source, position, "Empty HAL where clause")
-    pairs: list[tuple[str, str]] = []
+    defined = teams or {}
+    conditions: list[HALCondition] = []
     for part in parts:
-        match = _CONDITION_PAIR.fullmatch(part)
-        if not match:
+        equality = _CONDITION_PAIR.fullmatch(part)
+        membership = None if equality else _CONDITION_IN.fullmatch(part)
+        if equality is None and membership is None:
             raise _fail(
                 source, position,
-                'HAL where conditions must be key="value" pairs separated by commas',
+                'HAL where conditions must be key="value" pairs or '
+                "'role in @@team' separated by commas",
             )
+        match = equality or membership
         key = match.group("key")
         if key not in CONDITION_KEYS:
             raise _fail(
                 source, position,
                 f"Unknown HAL condition key: {key} (allowed: {', '.join(sorted(CONDITION_KEYS))})",
             )
-        pairs.append((key, match.group("value")))
-    return tuple(pairs)
+        if membership is not None:
+            if key not in ROLE_CONDITION_KEYS:
+                raise _fail(
+                    source, position,
+                    f"HAL 'in' conditions need an Agent field "
+                    f"({', '.join(sorted(ROLE_CONDITION_KEYS))}), not {key}",
+                )
+            team = membership.group("team")
+            if team not in defined:
+                known = ", ".join(defined) if defined else "none defined"
+                raise _fail(
+                    source, position,
+                    f"Undefined HAL team: {team} (defined teams: {known})",
+                )
+            conditions.append(
+                HALCondition(key=key, op="in", team=team, members=defined[team])
+            )
+            continue
+        conditions.append(HALCondition(key=key, op="equals", value=equality.group("value")))
+    return tuple(conditions)
+
+
+def parse_team_definitions(
+    source: str,
+    statements: Sequence[tuple[str, str, int]],
+) -> tuple[dict[str, tuple[str, ...]], set[int]]:
+    """Collect ``define @@team = [...]`` declarations before any rule compiles.
+
+    Returns the team table plus the indexes of the statements that were
+    definitions, so the rule pass can skip them. Duplicates and malformed
+    members are named
+    explicitly: a silently ignored definition would route work to the wrong Lane.
+    """
+    teams: dict[str, tuple[str, ...]] = {}
+    definitions: set[int] = set()
+    for index, (sentence, _terminator, position) in enumerate(statements):
+        if not sentence.lower().startswith("define"):
+            continue
+        # ``position`` is the raw slice start, which may sit on the previous
+        # line's newline; report the definition's own line and column.
+        position += len(source[position:]) - len(source[position:].lstrip())
+        match = DEFINE.fullmatch(sentence)
+        if match is None:
+            raise _fail(
+                source, position,
+                "HAL team definition must read 'define @@name = [@agent, @agent@instance]'",
+            )
+        name = match.group("name")
+        if name in teams:
+            raise _fail(source, position, f"HAL team already defined: {name}")
+        raw_members = [part.strip() for part in match.group("inner").split(",")]
+        members: list[str] = []
+        for member in raw_members:
+            if not member:
+                raise _fail(
+                    source, position,
+                    f"HAL team {name} must list Agent identities such as @may@HASHI4",
+                )
+            if not re.fullmatch(AGENT, member):
+                raise _fail(
+                    source, position,
+                    f"Invalid HAL team member in {name}: {member} "
+                    "(expected @agent or @agent@instance)",
+                )
+            if member not in members:
+                members.append(member)
+        if not members:
+            raise _fail(source, position, f"HAL team {name} needs at least one member")
+        teams[name] = tuple(members)
+        definitions.add(index)
+    return teams, definitions
 
 
 def _fail(source: str, position: int, message: str) -> HALSyntaxError:
@@ -181,9 +293,13 @@ def compile_hal(source: str) -> HALProgram:
 
     Unsupported semantics are intentional errors (never 'parse as no-op').
     """
+    statements = list(_statements(source))
+    teams, definitions = parse_team_definitions(source, statements)
     chains: list[tuple[HALRule, ...]] = []
     chain: list[HALRule] = []
-    for sentence, terminator, position in _statements(source):
+    for index, (sentence, terminator, position) in enumerate(statements):
+        if index in definitions:
+            continue
         match = WHEN.fullmatch(sentence)
         if not match:
             raise _fail(source, position, "Expected 'if [@agent] #event then action'")
@@ -207,7 +323,9 @@ def compile_hal(source: str) -> HALProgram:
                 f"{event} is not an Agent event; declare no source Agent and route in the action",
             )
         conditions = (
-            parse_conditions(source, position + match.start("where"), where)
+            parse_conditions(
+                source, position + match.start("where"), where, teams=teams
+            )
             if where is not None else ()
         )
         # A dependent stage of a whiteboard workflow still renders the card
@@ -262,7 +380,7 @@ def compile_hal(source: str) -> HALProgram:
             chain = []
     if chain:
         raise _fail(source, len(source), "Trailing ';' requires another dependent 'if' rule")
-    return HALProgram(tuple(chains))
+    return HALProgram(tuple(chains), tuple(teams.items()))
 
 
 def entry_matches(
@@ -287,12 +405,58 @@ def entry_matches(
     )
 
 
+def agent_base_name(value: Any) -> str:
+    """Normalised Agent name: no leading ``@``, no ``@instance`` suffix, folded.
+
+    Cards are often hand-edited, so ``may``, ``@may@HASHI4`` and a stray
+    ``may@HASHI7`` must all name the same Agent. An empty value never matches.
+    """
+    text = str(value or "").strip()
+    if text.startswith("@"):
+        text = text[1:]
+    return text.split("@", 1)[0].strip().casefold()
+
+
+def _as_conditions(conditions: Sequence[Any]) -> tuple[HALCondition, ...]:
+    """Accept compiled conditions and the legacy (key, value) frozen shape."""
+    resolved: list[HALCondition] = []
+    for item in conditions or ():
+        if isinstance(item, HALCondition):
+            resolved.append(item)
+            continue
+        pair = tuple(item)
+        if len(pair) == 2:
+            resolved.append(HALCondition(key=str(pair[0]), op="equals", value=str(pair[1])))
+            continue
+        team = str(pair[2]) if len(pair) > 2 and pair[2] else None
+        members = tuple(str(member) for member in pair[3]) if len(pair) > 3 else ()
+        resolved.append(
+            HALCondition(key=str(pair[0]), op=str(pair[1]), team=team, members=members)
+        )
+    return tuple(resolved)
+
+
+def role_condition_matches(condition: HALCondition, actual: Any) -> bool:
+    """Compare one Agent field by normalised base name; empty never matches."""
+    base = agent_base_name(actual)
+    if not base:
+        return False
+    if condition.op == "in":
+        return any(
+            agent_base_name(member) == base for member in condition.members
+        )
+    expected = agent_base_name(condition.value)
+    return bool(expected) and base == expected
+
+
 def conditions_match(
-    conditions: Sequence[tuple[str, str]],
+    conditions: Sequence[Any],
     context: Mapping[str, Any] | None,
 ) -> bool:
-    """Exact, case-sensitive comparison against the event document.
+    """Compare ``where`` conditions against the event document (AND semantics).
 
+    Stage/scope keys stay exact and case-sensitive. Agent fields compare by
+    normalised base name, so a hand-typed instance suffix cannot silence a Lane.
     A declared condition whose key the event does not carry never matches, so a
     typo or an absent field cannot silently widen the rule.
     """
@@ -300,13 +464,19 @@ def conditions_match(
         return True
     if context is None:
         return False
-    for key, expected in conditions:
-        if key not in context:
+    for condition in _as_conditions(conditions):
+        if condition.key not in context:
             return False
-        actual = context.get(key)
+        actual = context.get(condition.key)
         if isinstance(actual, bool) or actual is None:
             return False
-        if str(actual) != expected:
+        if condition.key in ROLE_CONDITION_KEYS:
+            if not role_condition_matches(condition, actual):
+                return False
+            continue
+        if condition.op != "equals":
+            return False
+        if str(actual) != condition.value:
             return False
     return True
 
