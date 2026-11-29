@@ -798,7 +798,11 @@ class ProtocolManager:
             has_cache=bool(cache),
             error_code=error_code,
         )
-        if directory_state == "config_unreadable":
+        # Warn on the actual read error, not on the derived state: a directory
+        # that degrades to ``stale`` behind a usable cache is still a fault
+        # worth seeing. Only a genuinely absent file on a first run stays
+        # quiet -- once a directory has been read, its disappearance is news.
+        if error_code != "missing" or cache:
             self._note_directory_read_failure(
                 path=agents_path,
                 error_code=error_code,

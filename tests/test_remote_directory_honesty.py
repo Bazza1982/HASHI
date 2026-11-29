@@ -602,3 +602,77 @@ def test_agent_entry_without_a_name_is_reported_as_a_directory_fault(tmp_path):
     state = _directory_state(manager)
     assert state["directory_state"] == "config_unreadable"
     assert state["error_code"] == "invalid_json"
+
+
+def test_cached_directory_still_warns_when_reads_become_denied(
+    tmp_path, monkeypatch, caplog
+):
+    """A degraded-but-usable cache must not silence a live permission fault."""
+
+    (tmp_path / "agents.json").write_text(
+        json.dumps({"agents": [{"name": "lily", "is_active": True}]}), encoding="utf-8"
+    )
+    manager = _bare_manager(tmp_path, core_online=True)
+    assert [
+        item["agent_name"] for item in ProtocolManager.get_local_agents_snapshot(manager)
+    ] == ["lily"]
+
+    _deny_reads(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="remote.protocol_manager"):
+        snapshots = [
+            ProtocolManager.get_local_agents_snapshot(manager, refresh=True)
+            for _ in range(3)
+        ]
+
+    for snapshot in snapshots:
+        assert [item["agent_name"] for item in snapshot] == ["lily"]
+        assert snapshot[0]["directory_state"] == "stale"
+    state = _directory_state(manager)
+    assert state["directory_state"] == "stale"
+    assert state["error_code"] == "permission_denied"
+
+    warnings = [
+        record for record in caplog.records if "Agent directory unreadable" in record.getMessage()
+    ]
+    assert len(warnings) == 1, [record.getMessage() for record in warnings]
+    message = warnings[0].getMessage()
+    assert "permission_denied" in message
+    assert "state=stale" in message
+
+
+def test_directory_vanishing_after_a_good_read_is_reported(tmp_path, caplog):
+    """A directory that existed and then disappeared is news, not a first run."""
+
+    path = tmp_path / "agents.json"
+    path.write_text(
+        json.dumps({"agents": [{"name": "lily", "is_active": True}]}), encoding="utf-8"
+    )
+    manager = _bare_manager(tmp_path, core_online=True)
+    ProtocolManager.get_local_agents_snapshot(manager)
+
+    path.unlink()
+    with caplog.at_level(logging.WARNING, logger="remote.protocol_manager"):
+        snapshot = ProtocolManager.get_local_agents_snapshot(manager)
+
+    assert [item["agent_name"] for item in snapshot] == ["lily"]
+    state = _directory_state(manager)
+    assert state["directory_state"] == "stale"
+    assert state["error_code"] == "missing"
+    warnings = [
+        record for record in caplog.records if "Agent directory unreadable" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+def test_first_run_without_a_directory_stays_quiet(tmp_path, caplog):
+    """Nothing was ever readable, so there is no fault to announce yet."""
+
+    manager = _bare_manager(tmp_path, core_online=True)
+
+    with caplog.at_level(logging.WARNING, logger="remote.protocol_manager"):
+        ProtocolManager.get_local_agents_snapshot(manager)
+
+    assert _directory_state(manager)["directory_state"] == "config_missing"
+    assert not [
+        record for record in caplog.records if "Agent directory unreadable" in record.getMessage()
+    ]
