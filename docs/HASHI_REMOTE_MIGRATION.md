@@ -161,6 +161,32 @@ offline. This is intentionally not applied to `platform=wsl` peers, because WSL
 same-host deployments often depend on unique ports such as HASHI1 `8766` and
 HASHI2 `8767`.
 
+## Directory Failure Semantics
+
+`/protocol/directory` reports the health of the local agent directory instead of
+pretending an unreadable file is an empty one.
+
+- `200` with `ok: true` and `agents` means the directory was read successfully.
+  `agent_directory.directory_state` is `fresh` (Core online) or `stale` (Core
+  offline, cached data).
+- `200` with `degraded: true` and `agent_directory.error_code` means the answer
+  comes from the last good snapshot because the current file cannot be read.
+- `503` with `error_code: "directory_unavailable"`, `directory_state`
+  (`config_unreadable` or `config_missing`), `directory_error_code`
+  (`permission_denied`, `invalid_json`, `read_error`, `missing`), and
+  `retryable: true` means there is no trustworthy snapshot at all.
+- `directory_state: "core_offline"` stays reserved for Core being down with no
+  usable data. A permission or parse failure never reports it.
+- `/protocol/message` answers `503 directory_unavailable` while the directory is
+  not trustworthy, and only reports `404 target_agent_not_found` after the
+  directory was actually read.
+- A failed read never becomes the new baseline. A corrupt `agents.json` keeps
+  failing on every poll until it is repaired, instead of turning into a "fresh"
+  empty directory on the second look.
+
+Peers that predate this contract treat the `503` as a retryable failure and keep
+their legacy `/protocol/agents` fallback.
+
 ## Troubleshooting
 
 - `discovery-only`: set `HASHI_REMOTE_SHARED_TOKEN` or

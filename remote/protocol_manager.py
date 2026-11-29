@@ -652,12 +652,109 @@ class ProtocolManager:
         """
         return hashlib.sha256(raw).hexdigest()[:16]
 
-    def _agent_directory_state(self, *, agents_readable: bool, core_online: bool, has_cache: bool) -> str:
-        if core_online and agents_readable:
-            return "fresh"
-        if agents_readable or has_cache:
+    _DIRECTORY_ALERT_WINDOW_SECONDS = 300
+    _TRUSTWORTHY_DIRECTORY_STATES = frozenset({"fresh", "stale"})
+
+    @staticmethod
+    def _describe_os_error(exc: BaseException) -> str:
+        parts = [type(exc).__name__]
+        errno_value = getattr(exc, "errno", None)
+        if errno_value is not None:
+            parts.append(f"errno={errno_value}")
+        winerror = getattr(exc, "winerror", None)
+        if winerror is not None:
+            parts.append(f"winerror={winerror}")
+        return " ".join(parts)
+
+    @classmethod
+    def _classify_directory_read_error(cls, exc: BaseException) -> tuple[str, str]:
+        """Map an agents.json read failure onto a stable, non-sensitive code."""
+        if isinstance(exc, PermissionError):
+            return "permission_denied", cls._describe_os_error(exc)
+        if isinstance(exc, FileNotFoundError):
+            return "missing", cls._describe_os_error(exc)
+        if isinstance(exc, json.JSONDecodeError):
+            return "invalid_json", f"JSONDecodeError line={exc.lineno} column={exc.colno}"
+        if isinstance(exc, UnicodeDecodeError):
+            return "invalid_json", f"UnicodeDecodeError reason={exc.reason}"
+        if isinstance(exc, (TypeError, KeyError)):
+            # Readable file, unusable directory structure. Report it as an
+            # unreadable configuration instead of a valid empty directory.
+            return "invalid_json", f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, OSError):
+            return "read_error", cls._describe_os_error(exc)
+        return "read_error", type(exc).__name__
+
+    def _agent_directory_state(
+        self,
+        *,
+        agents_readable: bool,
+        core_online: bool,
+        has_cache: bool,
+        error_code: str = "",
+    ) -> str:
+        """Name the directory state by its real cause.
+
+        ``core_offline`` is reserved for "Core is down and we hold no data".
+        A read failure while Core answers must never masquerade as that.
+        """
+        if agents_readable:
+            return "fresh" if core_online else "stale"
+        if has_cache:
             return "stale"
+        if core_online:
+            return "config_missing" if error_code == "missing" else "config_unreadable"
         return "core_offline"
+
+    def _agent_directory_meta(
+        self,
+        *,
+        version: str,
+        directory_state: str,
+        error_code: str = "",
+        detail: str = "",
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "version": version,
+            "directory_state": directory_state,
+            "updated_at": int(time.time()),
+        }
+        if error_code:
+            meta["error_code"] = error_code
+            meta["error_detail"] = detail
+            meta["retryable"] = True
+        return meta
+
+    def _note_directory_read_failure(
+        self,
+        *,
+        path: Path,
+        error_code: str,
+        detail: str,
+        directory_state: str,
+    ) -> None:
+        """Warn about an unreadable directory at most once per window."""
+        key = (str(path), error_code, directory_state)
+        now = time.time()
+        alerts = getattr(self, "_directory_alert_state", None)
+        if alerts is None:
+            alerts = self._directory_alert_state = {}
+        entry = dict(alerts.get(key) or {})
+        suppressed = int(entry.get("suppressed") or 0)
+        last_logged_at = float(entry.get("last_logged_at") or 0.0)
+        if last_logged_at and (now - last_logged_at) < self._DIRECTORY_ALERT_WINDOW_SECONDS:
+            entry["suppressed"] = suppressed + 1
+            alerts[key] = entry
+            return
+        alerts[key] = {"last_logged_at": now, "suppressed": 0}
+        logger.warning(
+            "Agent directory unreadable: state=%s error_code=%s path=%s detail=%s suppressed_since_last_warning=%d",
+            directory_state,
+            error_code,
+            path,
+            detail,
+            suppressed,
+        )
 
     def get_local_agent_directory_state(self) -> dict[str, Any]:
         if not hasattr(self, "_agent_snapshot_meta"):
@@ -680,6 +777,114 @@ class ProtocolManager:
             )
         )
 
+    def _publish_directory_read_failure(
+        self,
+        *,
+        agents_path: Path,
+        error_code: str,
+        detail: str,
+        core_online: bool,
+        cache: list[dict],
+    ) -> list[dict]:
+        """Report a directory we could not read without adopting it as baseline.
+
+        Nothing from a failed read may become the new signature: otherwise the
+        next call would take the fast path and call a corrupt file ``fresh``.
+        """
+        self._last_agent_file_signature = None
+        directory_state = self._agent_directory_state(
+            agents_readable=False,
+            core_online=core_online,
+            has_cache=bool(cache),
+            error_code=error_code,
+        )
+        # Warn on the actual read error, not on the derived state: a directory
+        # that degrades to ``stale`` behind a usable cache is still a fault
+        # worth seeing. Only a genuinely absent file on a first run stays
+        # quiet -- once a directory has been read, its disappearance is news.
+        if error_code != "missing" or cache:
+            self._note_directory_read_failure(
+                path=agents_path,
+                error_code=error_code,
+                detail=detail,
+                directory_state=directory_state,
+            )
+        snapshot = [dict(item, directory_state=directory_state) for item in cache]
+        self._agent_snapshot_meta = self._agent_directory_meta(
+            version=getattr(self, "_last_agent_snapshot_version", ""),
+            directory_state=directory_state,
+            error_code="" if directory_state == "core_offline" else error_code,
+            detail=detail,
+        )
+        self._last_agent_directory_state = directory_state
+        return snapshot
+
+    def _project_cached_snapshot(
+        self,
+        cache: list[dict],
+        *,
+        core_online: bool,
+        version: str,
+        signature: tuple[int, int],
+    ) -> list[dict]:
+        """Reuse a snapshot whose content this process already verified."""
+        self._last_agent_file_signature = signature
+        self._last_agent_snapshot_version = version
+        directory_state = self._agent_directory_state(
+            agents_readable=True, core_online=core_online, has_cache=True
+        )
+        snapshot = [dict(item, directory_state=directory_state) for item in cache]
+        self._agent_snapshot_cache = snapshot
+        self._agent_snapshot_meta = {
+            "version": version,
+            "directory_state": directory_state,
+            "updated_at": int(time.time()),
+        }
+        self._last_agent_directory_state = directory_state
+        return snapshot
+
+    @staticmethod
+    def _build_agent_snapshot(
+        data: Any,
+        *,
+        version: str,
+        directory_state: str,
+        instance_id: str,
+    ) -> list[dict]:
+        """Project agents.json, rejecting a directory we cannot trust.
+
+        Structure is validated here so a malformed file fails as a directory
+        read fault instead of escaping the handler as an unstructured 500.
+        """
+        if not isinstance(data, dict):
+            raise TypeError("agents.json root is not an object")
+        agents = data.get("agents", [])
+        if agents is None:
+            raise TypeError("agents field is null")
+        if not isinstance(agents, list):
+            raise TypeError(f"agents field is {type(agents).__name__}, not a list")
+        snapshot: list[dict] = []
+        for agent in agents:
+            if not isinstance(agent, dict):
+                raise TypeError("agent entry is not an object")
+            name = agent.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise TypeError("agent entry has no usable name")
+            if not agent.get("is_active", True):
+                continue
+            snapshot.append(
+                {
+                    "agent_name": name,
+                    "agent_address": f"{name}@{instance_id.lower()}",
+                    "display_name": agent.get("display_name", name),
+                    "is_active": True,
+                    "directory_state": directory_state,
+                    "updated_at": int(time.time()),
+                    "agent_snapshot_version": version,
+                }
+            )
+        return snapshot
+
     def get_local_agents_snapshot(self, *, refresh: bool = False) -> list[dict]:
         if not getattr(self, "_hashi_root", None):
             self._agent_snapshot_meta = {"version": "", "directory_state": "core_offline", "updated_at": int(time.time())}
@@ -687,97 +892,93 @@ class ProtocolManager:
         agents_path = self._hashi_root / "agents.json"
         core_online = self._core_online()
         cache = list(getattr(self, "_agent_snapshot_cache", []) or [])
-        if not agents_path.exists():
-            self._last_agent_file_signature = None
-            directory_state = self._agent_directory_state(agents_readable=False, core_online=core_online, has_cache=bool(cache))
-            snapshot = [dict(item, directory_state=directory_state) for item in cache]
-            self._agent_snapshot_meta = {
-                "version": getattr(self, "_last_agent_snapshot_version", ""),
-                "directory_state": directory_state,
-                "updated_at": int(time.time()),
-            }
-            return snapshot
+        # Path.exists() propagates a denied stat() on supported Pythons, so ask
+        # for the metadata directly and classify whatever comes back: a denied
+        # location is not a missing file.
         try:
             stat = agents_path.stat()
-            signature = (int(stat.st_mtime_ns), int(stat.st_size))
-            last_version = getattr(self, "_last_agent_snapshot_version", "")
-            if (
-                not refresh
-                and signature == getattr(self, "_last_agent_file_signature", None)
-                and last_version
-            ):
-                directory_state = self._agent_directory_state(
-                    agents_readable=True,
-                    core_online=core_online,
-                    has_cache=True,
-                )
-                snapshot = [
-                    dict(item, directory_state=directory_state) for item in cache
-                ]
-                self._agent_snapshot_cache = snapshot
-                self._agent_snapshot_meta = {
-                    "version": last_version,
-                    "directory_state": directory_state,
-                    "updated_at": int(time.time()),
-                }
-                return snapshot
+        except Exception as exc:
+            error_code, detail = self._classify_directory_read_error(exc)
+            return self._publish_directory_read_failure(
+                agents_path=agents_path,
+                error_code=error_code,
+                detail=detail,
+                core_online=core_online,
+                cache=cache,
+            )
+        signature = (int(stat.st_mtime_ns), int(stat.st_size))
+        last_version = getattr(self, "_last_agent_snapshot_version", "")
+        if (
+            not refresh
+            and signature == getattr(self, "_last_agent_file_signature", None)
+            and last_version
+        ):
+            return self._project_cached_snapshot(
+                cache, core_online=core_online, version=last_version, signature=signature
+            )
+        try:
             raw = agents_path.read_bytes()
             self._count_activity("agent_snapshot_file_reads")
             version = self._agent_snapshot_version(raw)
             if refresh and last_version and version == last_version:
                 # Owner refresh verified the content is unchanged: project the
                 # cached snapshot without re-parsing JSON.
-                directory_state = self._agent_directory_state(
-                    agents_readable=True,
-                    core_online=core_online,
-                    has_cache=True,
+                return self._project_cached_snapshot(
+                    cache, core_online=core_online, version=version, signature=signature
                 )
-                snapshot = [
-                    dict(item, directory_state=directory_state) for item in cache
-                ]
-                self._agent_snapshot_cache = snapshot
-                self._agent_snapshot_meta = {
-                    "version": version,
-                    "directory_state": directory_state,
-                    "updated_at": int(time.time()),
-                }
-                return snapshot
             data = json.loads(raw.decode("utf-8-sig"))
-        except Exception:
-            directory_state = self._agent_directory_state(agents_readable=False, core_online=core_online, has_cache=bool(cache))
-            snapshot = [dict(item, directory_state=directory_state) for item in cache]
-            self._agent_snapshot_meta = {
-                "version": getattr(self, "_last_agent_snapshot_version", ""),
-                "directory_state": directory_state,
-                "updated_at": int(time.time()),
-            }
-            return snapshot
+            directory_state = self._agent_directory_state(
+                agents_readable=True, core_online=core_online, has_cache=bool(cache)
+            )
+            snapshot = self._build_agent_snapshot(
+                data,
+                version=version,
+                directory_state=directory_state,
+                instance_id=str(self._instance_info.get("instance_id", "HASHI")),
+            )
+        except Exception as exc:
+            error_code, detail = self._classify_directory_read_error(exc)
+            return self._publish_directory_read_failure(
+                agents_path=agents_path,
+                error_code=error_code,
+                detail=detail,
+                core_online=core_online,
+                cache=cache,
+            )
+        # Publish the new baseline only after the whole directory parsed.
         self._last_agent_file_signature = signature
         self._last_agent_snapshot_version = version
-        directory_state = self._agent_directory_state(agents_readable=True, core_online=core_online, has_cache=bool(cache))
-        snapshot = []
-        for agent in data.get("agents", []):
-            if not agent.get("is_active", True):
-                continue
-            snapshot.append(
-                {
-                    "agent_name": agent["name"],
-                    "agent_address": f"{agent['name']}@{str(self._instance_info.get('instance_id', 'HASHI')).lower()}",
-                    "display_name": agent.get("display_name", agent["name"]),
-                    "is_active": True,
-                    "directory_state": directory_state,
-                    "updated_at": int(time.time()),
-                    "agent_snapshot_version": version,
-                }
-            )
-        self._last_agent_snapshot_version = version
         self._agent_snapshot_cache = [dict(item) for item in snapshot]
-        self._agent_snapshot_meta = {
-            "version": version,
-            "directory_state": directory_state,
-            "updated_at": int(time.time()),
-        }
+        self._agent_snapshot_meta = self._agent_directory_meta(
+            version=version,
+            directory_state=directory_state,
+        )
+        self._last_agent_directory_state = directory_state
         return snapshot
+
+    def local_agent_directory_is_trustworthy(self) -> bool:
+        """Whether the cached projection may answer "this agent does not exist"."""
+        state = str(
+            self.get_cached_local_agent_directory_state().get("directory_state") or ""
+        )
+        return state in self._TRUSTWORTHY_DIRECTORY_STATES
+
+    def _directory_unavailable_error(self, *, payload: dict) -> dict:
+        """503 body for "the local directory cannot answer right now"."""
+        directory = self.get_cached_local_agent_directory_state()
+        directory_state = str(directory.get("directory_state") or "unknown")
+        instance_id = str(self._instance_info.get("instance_id") or "")
+        error = self._error_payload(
+            "directory_unavailable",
+            f"Agent directory on {instance_id} is not readable ({directory_state}); retry once it recovers",
+            retryable=True,
+            payload=payload,
+        )
+        error["body"]["details"] = {
+            "directory_state": directory_state,
+            "directory_error_code": str(directory.get("error_code") or ""),
+        }
+        return error
 
     def _refresh_local_agent_snapshot_if_changed(self) -> bool:
         if not getattr(self, "_hashi_root", None):
@@ -1767,6 +1968,11 @@ class ProtocolManager:
 
         local_agents = {item["agent_name"] for item in self.get_local_agents_snapshot()}
         if to_agent not in local_agents:
+            # "No such agent" is only a valid answer when the directory behind
+            # the lookup is readable. Otherwise report the real fault so the
+            # sender retries instead of dropping the message as undeliverable.
+            if not self.local_agent_directory_is_trustworthy():
+                return 503, self._directory_unavailable_error(payload=payload)
             from orchestrator.agent_move.service import moved_agent_destination
 
             moved = moved_agent_destination(self._hashi_root, to_agent)
@@ -2284,6 +2490,11 @@ class ProtocolManager:
 
         local_agents = {item["agent_name"] for item in self.get_local_agents_snapshot()}
         if to_agent not in local_agents:
+            # "No such agent" is only a valid answer when the directory behind
+            # the lookup is readable. Otherwise report the real fault so the
+            # sender retries instead of dropping the message as undeliverable.
+            if not self.local_agent_directory_is_trustworthy():
+                return 503, self._directory_unavailable_error(payload=payload)
             from orchestrator.agent_move.service import moved_agent_destination
 
             moved = moved_agent_destination(self._hashi_root, to_agent)

@@ -988,6 +988,9 @@ is:
    - non-empty `agents` when local agents are online
    - `agent_directory`
    - `trusted_view: true` for loopback or authenticated callers
+   - `503` with `error_code: "directory_unavailable"` when the local directory
+     cannot be read. That is a fault report, not an empty directory; see
+     "Directory Failure Semantics" in `docs/HASHI_REMOTE_MIGRATION.md`.
 
 5. Refresh peer liveness:
 

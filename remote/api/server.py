@@ -4502,11 +4502,33 @@ def create_app(
         authenticated = try_authenticate_request(request, allow_loopback=True)
         if not authenticated:
             return JSONResponse(status_code=401, content={"ok": False, "error": "auth_required", "code": "auth_required"})
+        agents = _protocol_manager.get_local_agents_snapshot()
+        agent_directory = _protocol_manager.get_local_agent_directory_state()
+        directory_state = str((agent_directory or {}).get("directory_state") or "")
+        # An empty list is only a truthful answer when the directory is actually
+        # readable. When it is not, say so instead of pretending "no agents".
+        if directory_state in {"config_unreadable", "config_missing"} and not agents:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "error": "directory_unavailable",
+                    "error_code": "directory_unavailable",
+                    "directory_state": directory_state,
+                    "directory_error_code": str(
+                        (agent_directory or {}).get("error_code") or ""
+                    ),
+                    "instance_id": _instance_info.get("instance_id"),
+                    "retryable": True,
+                    "agents": [],
+                },
+            )
         return {
             "ok": True,
             "instance_id": _instance_info.get("instance_id"),
-            "agents": _protocol_manager.get_local_agents_snapshot(),
-            "agent_directory": _protocol_manager.get_local_agent_directory_state(),
+            "agents": agents,
+            "agent_directory": agent_directory,
+            "degraded": bool((agent_directory or {}).get("error_code")),
             "trusted_view": True,
         }
 

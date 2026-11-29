@@ -585,7 +585,84 @@ def _load_remote_agents(instance_id: str, instance_info: dict) -> list[str]:
         return []
 
 
-def _load_remote_agents_live(instance_info: dict) -> list[str]:
+_UNTRUSTWORTHY_DIRECTORY_STATES = frozenset({"config_unreadable", "config_missing", "core_offline"})
+
+
+def _note_remote_directory_problem(
+    diagnostics: list[dict] | None,
+    *,
+    instance_id: str,
+    host: str,
+    problem: str,
+    detail: str = "",
+    directory_state: str = "",
+    error_code: str = "",
+    status_code: int | None = None,
+) -> None:
+    """Remember why a peer could not answer with its agent directory."""
+    if diagnostics is None:
+        return
+    diagnostics.append(
+        {
+            "instance_id": str(instance_id or "").strip().upper(),
+            "host": host,
+            "problem": problem,
+            "detail": detail,
+            "directory_state": directory_state,
+            "error_code": error_code,
+            "status_code": status_code,
+        }
+    )
+
+
+def _report_remote_directory_faults(
+    to_agent: str, diagnostics: list[dict] | None
+) -> bool:
+    """Explain a remote directory fault instead of claiming the agent is missing."""
+    faults = [
+        item
+        for item in (diagnostics or [])
+        if item.get("problem") in {"directory_unavailable", "directory_degraded"}
+    ]
+    if not faults:
+        return False
+    for item in faults:
+        facts = [f"directory_state={item.get('directory_state') or 'unknown'}"]
+        if item.get("error_code"):
+            facts.append(f"error_code={item['error_code']}")
+        if item.get("status_code"):
+            facts.append(f"HTTP {item['status_code']}")
+        print(
+            f"❌ Cannot locate {to_agent}: instance {item.get('instance_id') or '?'} "
+            f"could not read its agent directory ({', '.join(facts)}).",
+            file=sys.stderr,
+        )
+    print(
+        "❌ Remote agent directory unavailable - this is not 'agent not found'. "
+        "Fix that instance's agents.json readability (permissions), then retry.",
+        file=sys.stderr,
+    )
+    return True
+
+
+def _read_http_error_body(exc: HTTPError) -> dict:
+    try:
+        raw = exc.read()
+    except Exception:
+        return {}
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _load_remote_agents_live(
+    instance_info: dict,
+    *,
+    instance_id: str = "",
+    diagnostics: list[dict] | None = None,
+) -> list[str]:
     remote_port = instance_info.get("remote_port")
     if not remote_port:
         return []
@@ -595,6 +672,7 @@ def _load_remote_agents_live(instance_info: dict) -> list[str]:
         url = f"http://{host}:{int(remote_port)}/protocol/directory"
         cfg = _load_config()
         source_instance = _normalize_instance_id(_get_instance_id(cfg))
+        peer_instance = instance_id or str(instance_info.get("instance_id") or "")
         try:
             req = urllib_request.Request(
                 url,
@@ -611,13 +689,62 @@ def _load_remote_agents_live(instance_info: dict) -> list[str]:
             )
             with urllib_request.urlopen(req, timeout=3) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
+            directory = body.get("agent_directory")
+            directory = directory if isinstance(directory, dict) else {}
+            directory_state = str(directory.get("directory_state") or "")
+            if directory_state in _UNTRUSTWORTHY_DIRECTORY_STATES or directory.get("error_code"):
+                _note_remote_directory_problem(
+                    diagnostics,
+                    instance_id=peer_instance,
+                    host=host,
+                    problem="directory_degraded",
+                    detail=f"/protocol/directory reported {directory_state}",
+                    directory_state=directory_state,
+                    error_code=str(directory.get("error_code") or ""),
+                )
             return [
                 str(agent.get("agent_name") or agent.get("name") or agent.get("id") or "").strip().lower()
                 for agent in body.get("agents", [])
                 if agent.get("is_active", True) and str(agent.get("agent_name") or agent.get("name") or agent.get("id") or "").strip()
             ]
-        except Exception:
-            pass
+        except HTTPError as exc:
+            status = int(getattr(exc, "code", 0) or 0)
+            payload = _read_http_error_body(exc)
+            error_code = str(
+                payload.get("error_code") or payload.get("error") or ""
+            )
+            if status == 503 and error_code == "directory_unavailable":
+                # The peer answered, but it cannot read its own directory.
+                # Falling back to /protocol/agents would return the same empty
+                # truth, so stop here and report the real cause upwards.
+                _note_remote_directory_problem(
+                    diagnostics,
+                    instance_id=peer_instance,
+                    host=host,
+                    problem="directory_unavailable",
+                    detail="remote agent directory is not readable",
+                    directory_state=str(payload.get("directory_state") or ""),
+                    error_code=str(payload.get("directory_error_code") or ""),
+                    status_code=status,
+                )
+                return []
+            if status != 404:
+                _note_remote_directory_problem(
+                    diagnostics,
+                    instance_id=peer_instance,
+                    host=host,
+                    problem="directory_request_failed",
+                    detail=f"HTTP {status}",
+                    status_code=status,
+                )
+        except Exception as exc:
+            _note_remote_directory_problem(
+                diagnostics,
+                instance_id=instance_id or str(instance_info.get("instance_id") or ""),
+                host=host,
+                problem="directory_request_failed",
+                detail=type(exc).__name__,
+            )
     url = f"http://{host}:{int(remote_port)}/protocol/agents"
     try:
         headers = {}
@@ -678,9 +805,16 @@ def _load_remote_agents_workbench(
     return []
 
 
-def _remote_agent_names(instance_id: str, instance_info: dict) -> list[str]:
+def _remote_agent_names(
+    instance_id: str,
+    instance_info: dict,
+    *,
+    diagnostics: list[dict] | None = None,
+) -> list[str]:
     return (
-        _load_remote_agents_live(instance_info)
+        _load_remote_agents_live(
+            instance_info, instance_id=instance_id, diagnostics=diagnostics
+        )
         or _load_remote_agents_workbench(instance_id, instance_info)
         or _load_remote_agents(instance_id, instance_info)
     )
@@ -926,6 +1060,8 @@ def _find_remote_instance(
     target_agent: str,
     local_instance_id: str,
     target_instance: str | None = None,
+    *,
+    diagnostics: list[dict] | None = None,
 ) -> dict | None:
     instances = _load_instances()
     candidates = []
@@ -942,7 +1078,10 @@ def _find_remote_instance(
         if not wb_port:
             continue
 
-        agents = _remote_agent_names(inst_id, inst_info)
+        if diagnostics is None:
+            agents = _remote_agent_names(inst_id, inst_info)
+        else:
+            agents = _remote_agent_names(inst_id, inst_info, diagnostics=diagnostics)
         matches = target_agent.lower() in agents
 
         if not matches:
@@ -2112,7 +2251,13 @@ def _send_hchat(
             return True
         print("⚠️ Contacts cache route failed, falling back to discovery...", file=sys.stderr)
 
-    remote = _find_remote_instance(to_agent, instance_id, target_instance=target_instance)
+    directory_diagnostics: list[dict] = []
+    remote = _find_remote_instance(
+        to_agent,
+        instance_id,
+        target_instance=target_instance,
+        diagnostics=directory_diagnostics,
+    )
     if remote:
         print(f"ℹ️ {to_agent} found on {remote['instance_id']} ({remote['host']})", file=sys.stderr)
         if _deliver_remote_route(
@@ -2133,6 +2278,9 @@ def _send_hchat(
             return True
         print(f"❌ Remote delivery to {remote['instance_id']} failed.", file=sys.stderr)
         return False
+
+    if _report_remote_directory_faults(to_agent, directory_diagnostics):
+        return record_hchat_failure(reason="remote_directory_unavailable", phase="scope", preserve=True)
 
     if target_instance:
         print(f"❌ Failed to deliver to {to_agent}@{target_instance}. Target instance may be offline.", file=sys.stderr)
@@ -2473,3 +2621,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+# HASHI-Fingerprint: hfp_c070d149ab4b471bbb3bfc2035deb48a
