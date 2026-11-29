@@ -1762,6 +1762,12 @@ class HalService:
         # pin it back to the round it was queued at. Without that evidence the
         # takeover is held rather than sent: a rescue nobody can date would have
         # to be guessed at commit time, which is exactly the bug.
+        #
+        # A RETRY re-dates the evidence to its own round, because a retry is only
+        # issued when no attempt is proven to have landed, and the shared
+        # idempotency key cannot say which attempt a Run belongs to. The last
+        # attempt actually issued is therefore the honest start line, and it is
+        # the one the rescuer takes over at.
         escalation_evidence: tuple[str, int] | None = None
         context = exec_context(exec_row) or {}
         evidence_card_id = str(context.get("card_id") or "")

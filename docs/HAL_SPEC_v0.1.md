@@ -370,6 +370,10 @@ if #rework_exhausted then @mimi@HASHI4 $prompt "白板卡片 {card_id}（项目�
   A queue row with no recorded round is refused rather than guessed at: the
   fuse stays closed, the row is kept, and a later exhaustion never orders a
   second rescue; the card waits for a human.
+- A RETRY re-dates the evidence to the round it is issued at: a retry only
+  happens when no attempt is proven to have landed, and the shared idempotency
+  key cannot attribute a Run to one attempt. The last dispatch actually issued
+  is the line the rescuer takes over at.
 - A SECOND exhaustion never escalates again: it stops for a human decision, and
   the stop notice says the automatic escalation was already used.
 - Only the owner's intervention (9.2) re-arms the takeover.
