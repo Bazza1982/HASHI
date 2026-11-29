@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,6 +63,46 @@ MEDIA_RUNTIME_LOCKS = {
 ALLOWLISTED_LOCK_RELATIVES = frozenset(
     (STANDARD_LOCK_RELATIVE, Path(_CORE_RUNTIME_POLICY.standard_lock),
      Path("constraints/functions-py312.hashes.lock"), *MEDIA_RUNTIME_LOCKS.values())
+)
+
+
+# Every one of these must exist physically or inside a sealed payload set.
+# `app/hashi/hal/service.py` is listed because Function generation hard-requires
+# the `hal.service` entrypoint; losing `hal/` from the source allowlist breaks
+# the whole build at the sealing step.
+REQUIRED_IMAGE_PATHS = (
+    "runtime/core/python.exe",
+    "runtime/functions/python.exe",
+    "runtime/role-capsule.json",
+    "runtime/bin/ffmpeg.exe",
+    "data/portable-instance.json",
+    "app/hashi/__main__.py",
+    "app/hashi/main.py",
+    "app/hashi/pyproject.toml",
+    "app/hashi/requirements-privacy.txt",
+    "app/hashi/scripts/provision_privacy_runtime.py",
+    f"app/hashi/{_RUNTIME_POLICY.standard_lock}",
+    "app/hashi/tui.py",
+    "app/hashi/tui/assets/sounds/soft_chat_send.wav",
+    "app/hashi/tui/assets/sounds/soft_chat_receive.wav",
+    "app/hashi/exp/loader.py",
+    "app/hashi/hal/service.py",
+    "app/hashi/voice_models/piper/zh_CN-huayan-medium.onnx",
+    "app/hashi/hashi_assets/ocr/bin/windows-x86_64/tesseract.exe",
+    "Install_HASHI_On_This_PC.bat",
+    "Update_HASHI_On_This_PC.bat",
+    "Rollback_HASHI_On_This_PC.bat",
+    "Uninstall_HASHI_From_This_PC.bat",
+    "Enable_Privacy_Level2_On_This_PC.bat",
+    "launcher/Install-To-PC.ps1",
+    "launcher/Bootstrap-Elevated.ps1",
+    "launcher/Elevated-Entry.ps1",
+    "launcher/Uninstall-From-PC.ps1",
+    "launcher/Rollback-Previous.ps1",
+    "launcher/Common.ps1",
+    "launcher/Start-TUI.ps1",
+    "launcher/Stop-HASHI.ps1",
+    "launcher/Enable-Privacy-Level2.ps1",
 )
 
 
@@ -144,6 +186,7 @@ SOURCE_DIRS = (
     "apps",
     "browser_gateway",
     "flow",
+    "hal",
     "hashi_assets",
     "locales",
     "nagare",
@@ -240,10 +283,44 @@ IGNORED_SOURCE_NAMES = {
     "recordings",
     "runs",
 }
+# A published portable image is a runtime distribution, never a development
+# checkout.  Nested `tests` directories and the Windows permission test helpers
+# are the only development payloads that the allowlist directories still carry,
+# so they are excluded by rule rather than by an ever-growing path list.
+TEST_DIRECTORY_NAMES = frozenset({"tests", "test"})
+PRUNED_TEST_FILE_PATTERNS = ("windows_test_*.py",)
+# Only these pinned distributions ship test payloads large enough to matter.
+# Their public modules (`numpy.testing`, `sympy.testing`) are never touched.
+RUNTIME_THIRD_PARTY_TEST_PACKAGES = ("numpy", "sympy")
+# The standalone runtime, the standard lock and the Function hashes lock are
+# all CPython 3.12-only, so the builder itself must run on CPython 3.12.
+REQUIRED_BUILD_PYTHON = (3, 12)
 
 
 def status(message: str) -> None:
     print(f"[portable] {message}", flush=True)
+
+
+def require_supported_build_interpreter(
+    version_info: tuple[int, ...] | None = None,
+) -> None:
+    """Refuse to build with an interpreter the pinned runtime cannot match."""
+
+    actual = (
+        tuple(sys.version_info[:2])
+        if version_info is None
+        else tuple(version_info)[:2]
+    )
+    if actual != REQUIRED_BUILD_PYTHON:
+        expected = "{0}.{1}.x".format(*REQUIRED_BUILD_PYTHON)
+        raise RuntimeError(
+            "the Portable Windows builder must run on CPython "
+            f"{expected}: the pinned standalone runtime, the standard lock and "
+            "the Function hashes lock are all 3.12-only. This interpreter is "
+            f"{sys.version.split()[0]} ({sys.executable}). Re-run it with "
+            "CPython 3.12, for example:\n"
+            "  py -3.12 packaging/portable_windows/build.py --output <dir>"
+        )
 
 
 def sha256_file(path: Path) -> str:
@@ -254,6 +331,22 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def build_child_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for builder children, with host Python selection removed.
+
+    An inherited ``PYTHONHOME``/``PYTHONPATH`` makes the bundled standalone
+    interpreter load the building host's standard library, so the runtime
+    contract check would validate the wrong interpreter and report every locked
+    dependency as missing.  The pinned image runtime must be the only one under
+    test.
+    """
+
+    env = dict(os.environ if environ is None else environ)
+    for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP"):
+        env.pop(key, None)
+    return env
+
+
 def run(argv: list[str], *, cwd: Path | None = None) -> None:
     status(
         "run: "
@@ -262,7 +355,7 @@ def run(argv: list[str], *, cwd: Path | None = None) -> None:
             for index, value in enumerate(argv)
         )
     )
-    subprocess.run(argv, cwd=cwd, check=True)
+    subprocess.run(argv, cwd=cwd, check=True, env=build_child_env())
 
 
 def download(asset: Asset, cache: Path) -> Path:
@@ -302,9 +395,23 @@ def remove_path(path: Path) -> None:
         path.unlink()
 
 
+def is_test_source_path(relative: Path | str) -> bool:
+    """True for development test payloads that must never reach the image."""
+
+    path = Path(str(relative).replace("\\", "/"))
+    if any(part.lower() in TEST_DIRECTORY_NAMES for part in path.parts[:-1]):
+        return True
+    return any(
+        fnmatch.fnmatchcase(path.name, pattern)
+        for pattern in PRUNED_TEST_FILE_PATTERNS
+    )
+
+
 def ignored_tracked_source(relative: Path) -> bool:
     if relative in ALLOWLISTED_LOCK_RELATIVES:
         return False
+    if is_test_source_path(relative):
+        return True
     for part in relative.parts:
         if (
             part in IGNORED_SOURCE_NAMES
@@ -315,9 +422,10 @@ def ignored_tracked_source(relative: Path) -> bool:
     return False
 
 
-def copy_hashi_source(destination: Path) -> None:
-    status("copy allowlisted, Git-tracked HASHI source")
-    destination.mkdir(parents=True, exist_ok=True)
+def enumerate_allowlisted_source(root: Path | None = None) -> list[Path]:
+    """Return the exact, ordered allowlisted Git-tracked source paths."""
+
+    root = HASHI_ROOT if root is None else Path(root)
     requested = (
         *SOURCE_DIRS,
         *ROOT_SOURCE_FILES,
@@ -325,7 +433,7 @@ def copy_hashi_source(destination: Path) -> None:
         *RUNTIME_POLICY_FILES,
     )
     result = subprocess.run(
-        ["git", "-C", str(HASHI_ROOT), "ls-files", "-z", "--", *requested],
+        ["git", "-C", str(root), "ls-files", "-z", "--", *requested],
         check=False,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -342,6 +450,7 @@ def copy_hashi_source(destination: Path) -> None:
         raise RuntimeError("Git-tracked portable source set is empty")
 
     pruned = tuple(Path(value) for value in PRUNED_SOURCE_PATHS)
+    selected: list[Path] = []
     for relative in tracked:
         if relative.is_absolute() or ".." in relative.parts:
             raise RuntimeError(f"unsafe Git-tracked source path: {relative}")
@@ -349,6 +458,14 @@ def copy_hashi_source(destination: Path) -> None:
             continue
         if any(relative == item or item in relative.parents for item in pruned):
             continue
+        selected.append(relative)
+    return selected
+
+
+def copy_hashi_source(destination: Path) -> None:
+    status("copy allowlisted, Git-tracked HASHI source")
+    destination.mkdir(parents=True, exist_ok=True)
+    for relative in enumerate_allowlisted_source():
         source = HASHI_ROOT / relative
         if source.is_symlink() or not source.is_file():
             raise RuntimeError(
@@ -640,12 +757,45 @@ def install_python_dependencies(runtime_python: Path) -> None:
             str(HERE / "requirements.lock"),
         ]
     )
+    pruned = prune_runtime_third_party_tests(site_packages)
+    if pruned:
+        status(f"pruned {pruned} third-party test directories from the runtime")
     for cache_dir in site_packages.rglob("__pycache__"):
         if cache_dir.is_dir():
             shutil.rmtree(cache_dir)
     for compiled in site_packages.rglob("*.py[co]"):
         compiled.unlink()
     remove_path(site_packages / "bin")
+
+
+def prune_runtime_third_party_tests(site_packages: Path) -> int:
+    """Remove test-only payloads from the pinned third-party distributions.
+
+    The image has a hard 957 MB budget, and NumPy/SymPy ship thousands of test
+    modules that no runtime path imports.  Only the distributions named in
+    RUNTIME_THIRD_PARTY_TEST_PACKAGES are visited, and only directories whose
+    own name is exactly ``tests``/``test`` are removed.  Public modules such as
+    ``numpy.testing`` and ``sympy.testing`` stay available.
+    """
+
+    removed = 0
+    for distribution in RUNTIME_THIRD_PARTY_TEST_PACKAGES:
+        root = site_packages / distribution
+        if root.is_symlink() or not root.is_dir():
+            continue
+        pending = [root]
+        while pending:
+            directory = pending.pop()
+            for entry in os.scandir(directory):
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                candidate = Path(entry.path)
+                if candidate.name.lower() in TEST_DIRECTORY_NAMES:
+                    shutil.rmtree(candidate)
+                    removed += 1
+                    continue
+                pending.append(candidate)
+    return removed
 
 
 def materialize_model_cache(staging: Path) -> int:
@@ -741,6 +891,9 @@ def install_media_helpers(staging: Path, app_hashi: Path, cache: Path) -> None:
             "-r", str(app_hashi / MEDIA_RUNTIME_LOCKS[kind])
         ])
         run(install)
+        pruned = prune_runtime_third_party_tests(runtime / "Lib" / "site-packages")
+        if pruned:
+            status(f"pruned {pruned} third-party test directories from {kind}")
         command = [str(runtime / "python.exe"), "-I", "-B", str(app_hashi / "orchestrator" / worker)]
         probe = ["--probe", "--edge-only"] if kind == "tts" else ["--probe"]
         run(command + probe)
@@ -1288,41 +1441,27 @@ def validate_image(image_root: Path) -> None:
                if (image_root / relative).exists() or relative in logical_files]
     if present:
         raise RuntimeError(f"forbidden portable components are present: {present}")
-    required = (
-        "runtime/core/python.exe",
-        "runtime/functions/python.exe",
-        "runtime/role-capsule.json",
-        "runtime/bin/ffmpeg.exe",
-        "data/portable-instance.json",
-        "app/hashi/__main__.py",
-        "app/hashi/main.py",
-        "app/hashi/pyproject.toml",
-        "app/hashi/requirements-privacy.txt",
-        "app/hashi/scripts/provision_privacy_runtime.py",
-        f"app/hashi/{_RUNTIME_POLICY.standard_lock}",
-        "app/hashi/tui.py",
-        "app/hashi/tui/assets/sounds/soft_chat_send.wav",
-        "app/hashi/tui/assets/sounds/soft_chat_receive.wav",
-        "app/hashi/exp/loader.py",
-        "app/hashi/voice_models/piper/zh_CN-huayan-medium.onnx",
-        "app/hashi/hashi_assets/ocr/bin/windows-x86_64/tesseract.exe",
-        "Install_HASHI_On_This_PC.bat",
-        "Update_HASHI_On_This_PC.bat",
-        "Rollback_HASHI_On_This_PC.bat",
-        "Uninstall_HASHI_From_This_PC.bat",
-        "Enable_Privacy_Level2_On_This_PC.bat",
-        "launcher/Install-To-PC.ps1",
-        "launcher/Bootstrap-Elevated.ps1",
-        "launcher/Elevated-Entry.ps1",
-        "launcher/Uninstall-From-PC.ps1",
-        "launcher/Rollback-Previous.ps1",
-        "launcher/Common.ps1",
-        "launcher/Start-TUI.ps1",
-        "launcher/Stop-HASHI.ps1",
-        "launcher/Enable-Privacy-Level2.ps1",
+    shipped_source = {
+        path.relative_to(image_root).as_posix()
+        for path in app_hashi.rglob("*")
+        if path.is_file()
+    }
+    shipped_source.update(
+        relative for relative in logical_files if relative.startswith("app/hashi/")
     )
+    # Only HASHI's own distributed source is policed here.  Pinned third-party
+    # wheels keep their own test modules apart from the pruned set, and they are
+    # never part of the Core/Functions source contract.
+    leaked_tests = sorted(
+        relative for relative in shipped_source if is_test_source_path(relative)
+    )
+    if leaked_tests:
+        raise RuntimeError(
+            "portable image contains development test payloads: "
+            + ", ".join(leaked_tests[:20])
+        )
     missing = [
-        relative for relative in required
+        relative for relative in REQUIRED_IMAGE_PATHS
         if not (image_root / relative).is_file() and relative not in logical_files
     ]
     if missing:
@@ -1557,6 +1696,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     try:
+        require_supported_build_interpreter()
         build(parse_args(argv))
     except (
         OSError,
