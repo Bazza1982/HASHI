@@ -47,8 +47,9 @@ from hal.runtime import (
     directive_for_exec_stage,
     program_from_json,
     plan_for_trigger,
+    advancing_workflows_match,
     entry_rules_match,
-    observer_rules_for,
+    observer_workflows_for,
     halted_execs_for,
     rework_budget_reason,
     rule_waits_for_whiteboard,
@@ -610,13 +611,23 @@ class HalService:
             # exactly as it does on an ungated stage — even when an ordinary rule
             # matches the same transition. That ordinary rule keeps the gate's
             # full stop; only the observer is evaluated independently.
-            observer_rules = observer_rules_for(
+            # The exemption is per WORKFLOW: one script may hold both an
+            # advancing workflow and a counting one, and only the counting one
+            # may pass the gate. Advancing workflows in the same script keep the
+            # full stop (and must not be dispatched, then failed, as a side
+            # effect of running the whole script through the observer path).
+            observer_workflows = observer_workflows_for(
                 trigger, rules, current_instance=self._current_instance_id() or None
             )
-            observer_ids = {id(rule) for rule in observer_rules}
-            other_matched = entry_rules_match(
+            observer_rules = [
+                rule
+                for rule in rules
+                if str(rule.get("rule_id") or "") in observer_workflows
+            ]
+            other_matched = advancing_workflows_match(
                 trigger,
-                [rule for rule in rules if id(rule) not in observer_ids],
+                rules,
+                observer_workflows,
                 current_instance=self._current_instance_id() or None,
             )
             halts = halted_execs_for(trigger, list(active.values()), reason=reason)
@@ -668,6 +679,7 @@ class HalService:
                     observer_execs,
                     observer_receipts,
                     {},
+                    only_workflows=observer_workflows,
                 )
             return observer_activity or bool(stopped) or other_matched
         if reason:
@@ -989,6 +1001,7 @@ class HalService:
         execs_by_id: dict[str, dict[str, Any]],
         receipts: dict[tuple[str, int], dict[str, Any]],
         consumed: dict[str, set[str]],
+        only_workflows: dict[str, set[int]] | None = None,
     ) -> bool:
         activity = False
         cards, batch_receipts = await self._batch_inputs(owner_id, trigger, rules)
@@ -1003,6 +1016,7 @@ class HalService:
             cards=cards,
             batch_receipts=batch_receipts,
             batch_reserved=_batch_reservations(execs_by_id.values()),
+            only_workflows=only_workflows,
         )
         # A rule disabled concurrently (between the rule load and this dispatch)
         # must not fire again. Re-check the store's enabled state for exactly the

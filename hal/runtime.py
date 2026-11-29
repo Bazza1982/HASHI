@@ -199,6 +199,7 @@ def plan_for_trigger(
     cards: Sequence[Mapping[str, Any]] | None = None,
     batch_receipts: Sequence[Mapping[str, Any]] | None = None,
     batch_reserved: Sequence[Mapping[str, Any]] | None = None,
+    only_workflows: Mapping[str, set[int]] | None = None,
 ) -> tuple[list[CreateIntent], list[AdvanceIntent], list[Hint]]:
     """Compute deterministic intents for one trigger. No side effects.
 
@@ -212,6 +213,12 @@ def plan_for_trigger(
     fifth card build a second, overlapping batch while the first was still
     queued; a reservation keeps those cards out of any new batch until the
     waiting one is accepted (ledger) or terminates (released).
+
+    ``only_workflows`` restricts ENTRY matching to the given
+    ``{rule_id: {workflow_index}}`` set. The service uses it to run just the
+    observing workflows of a mixed script past a human gate, while the advancing
+    workflows of that same script stay blocked. Indices are kept as declared,
+    so batch ledger rows written from this plan still match later plans.
     """
     creates: list[CreateIntent] = []
     advances: list[AdvanceIntent] = []
@@ -239,7 +246,12 @@ def plan_for_trigger(
             ):
                 continue
             program = rule_row["program"]
+            allowed = None
+            if only_workflows is not None:
+                allowed = only_workflows.get(str(rule_row.get("rule_id") or ""), set())
             for workflow_index, workflow in enumerate(program.workflows):
+                if allowed is not None and workflow_index not in allowed:
+                    continue
                 entry = workflow[0]
                 entry_context = trigger.context
                 batch: tuple[tuple[str, int | None], ...] = ()
@@ -798,43 +810,43 @@ def entry_rule_observers(
     return bool(observers), other
 
 
-def observer_rules_for(
+def observer_workflows_for(
     trigger: HalTrigger,
     rules: Sequence[Mapping[str, Any]],
     *,
     current_instance: str | None = None,
-) -> list[Mapping[str, Any]]:
-    """The aggregate rules this trigger matches, judged WITHOUT their count.
+) -> dict[str, set[int]]:
+    """The aggregate WORKFLOWS this trigger matches, judged WITHOUT their count.
 
     An observer counts cards the board already holds, so the gate cannot stop it
     — but neither can a same-stage ordinary rule sharing the event suppress it.
-    Returning the rules (not just a boolean) lets the service dispatch exactly
-    these while the ordinary rules keep the gate's full stop.
+    The unit of that exemption is the WORKFLOW, not the rule: one script may hold
+    both an advancing workflow and a counting one, and only the counting one may
+    pass the gate. Returning ``{rule_id: {workflow_index, ...}}`` lets the
+    service hand exactly those workflows to the planner while the advancing
+    workflow in the same script keeps the gate's full stop.
     """
     from hal.language import COUNT_CONDITION_KEYS, _as_conditions
 
     event = _trigger_as_hal_event(trigger)
-    observers: list[Mapping[str, Any]] = []
+    observers: dict[str, set[int]] = {}
     for rule_row in rules:
         if not rule_row.get("enabled"):
             continue
         program = rule_row.get("program")
         if program is None:
             continue
-        counts = any(
-            _batch_conditions(workflow[0]) for workflow in program.workflows if workflow
-        )
-        if not counts:
-            continue
-        for workflow in program.workflows:
+        for index, workflow in enumerate(program.workflows):
             if not workflow:
                 continue
             entry = workflow[0]
             if entry.event != trigger.event:
                 continue
+            if not _batch_conditions(entry):
+                continue  # only a counting workflow observes; others still move
             # The aggregate is computed by the planner, from the board's own
-            # cards, so it cannot be evaluated here. Judge the rule by every
-            # OTHER condition: an observer is "this rule, minus its count".
+            # cards, so it cannot be evaluated here. Judge the workflow by every
+            # OTHER condition: an observer is "this entry, minus its count".
             probe = dataclass_replace(
                 entry,
                 conditions=tuple(
@@ -844,9 +856,57 @@ def observer_rules_for(
                 ),
             )
             if entry_matches(probe, event, current_instance=current_instance):
-                observers.append(rule_row)
-                break
+                observers.setdefault(str(rule_row.get("rule_id") or ""), set()).add(index)
     return observers
+
+
+def observer_rules_for(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    current_instance: str | None = None,
+) -> list[Mapping[str, Any]]:
+    """The rules carrying at least one observing workflow, in declared order."""
+    workflows = observer_workflows_for(
+        trigger, rules, current_instance=current_instance
+    )
+    return [
+        rule_row
+        for rule_row in rules
+        if str(rule_row.get("rule_id") or "") in workflows
+    ]
+
+
+def advancing_workflows_match(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    observer_workflows: Mapping[str, set[int]],
+    *,
+    current_instance: str | None = None,
+) -> bool:
+    """Would any enabled NON-observing workflow start from this trigger?
+
+    A mixed script can hold an advancing workflow beside a counting one. The
+    counting workflow passes the gate; the advancing workflow in the same script
+    still does not, so it is what decides whether the gate has something to stop.
+    """
+    event = _trigger_as_hal_event(trigger)
+    for rule_row in rules:
+        if not rule_row.get("enabled"):
+            continue
+        program = rule_row.get("program")
+        if program is None:
+            continue
+        observing = observer_workflows.get(str(rule_row.get("rule_id") or ""), set())
+        for index, workflow in enumerate(program.workflows):
+            if not workflow or index in observing:
+                continue
+            entry = workflow[0]
+            if entry.event != trigger.event:
+                continue
+            if entry_matches(entry, event, current_instance=current_instance):
+                return True
+    return False
 
 
 def halted_execs_for(

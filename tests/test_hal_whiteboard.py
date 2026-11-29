@@ -1408,3 +1408,36 @@ def test_the_stop_comment_is_readable_chinese(tmp_path):
     assert "\ufffd" not in body
     assert "è‡" not in body
     assert "â€" not in body
+
+
+def test_a_mixed_script_blocks_its_advancing_workflow_but_runs_its_batch(tmp_path):
+    """The exemption is per workflow: one script, one blocked, one dispatched.
+
+    Running the whole script through the observer path dispatched the advancing
+    workflow past the gate and left a FAILED execution behind for a card the gate
+    had just refused. Only the counting workflow may pass here.
+    """
+    board = FakeBoard(stages=GATED_STAGES)
+    service, adapter = make_service(tmp_path, board=board)
+    rule = make_rule(
+        service,
+        'define @@qa = [@ajiao, @mimi].\n'
+        'if #whiteboard_stage where [project="Hashi", to_stage="merged"] '
+        'then @may $prompt "advance {card_id}".\n'
+        'if #whiteboard_stage where [project="Hashi", to_stage="merged", '
+        'stage_count>=4] then @idle(@@qa) $prompt "batch {stage_count}: {batch_cards}".',
+        name="mixed",
+    )
+    enable(service, rule)
+
+    for offset, card_id in enumerate(("c1", "c2", "c3", "c4"), start=1):
+        board.append(card_id=card_id, revision=offset, to_stage="merged", status="done")
+    run(service._process_owner(OWNER))
+
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["ajiao"]
+    assert "batch 4:" in adapter.prompt_calls[0]["text"]
+    execs = service.store.list_execs(OWNER)
+    assert execs and all(row["state"] == "completed" for row in execs)
+    assert all("board" not in (row.get("detail") or "") for row in execs)
+    notices = service.store.list_notices(OWNER)
+    assert notices and any("human decision" in row["detail"] for row in notices)
