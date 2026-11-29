@@ -6198,6 +6198,39 @@ class WorkbenchApiServer:
                  agent_id, global_change=True), **snapshot}
         )
 
+    def _reconcile_startup_health(self, reason: str) -> None:
+        """Recompute the published startup/connector health after a runtime change.
+
+        The credential and ingress projections are refreshed by the removal
+        path itself, but the startup issues that the Agent overview and the
+        terminal summary read are a separate projection owned by
+        ``StartupManager.reconcile_connector_status``. Without this call a
+        committed removal keeps advertising a connector that is already gone.
+        The recomputation is idempotent and only re-renders when degradation
+        actually flips, so it is safe to call on every successful removal.
+        """
+        # Mirror the supervisor's guard: while a handoff is draining or a
+        # connector activation is still in flight the startup health is owned
+        # by that lifecycle, and an out-of-band recompute would race it.
+        if getattr(self.orchestrator, "_handoff_draining", False):
+            return
+        if getattr(self.orchestrator, "_connector_activation_pending", False):
+            return
+        startup = getattr(self.orchestrator, "startup_manager", None)
+        reconcile = getattr(startup, "reconcile_connector_status", None)
+        if not callable(reconcile):
+            return
+        try:
+            reconcile()
+        except Exception as exc:
+            # The credential/stop change is already committed; a health view
+            # failure must never turn it into a retryable failure.
+            logger.warning(
+                "Startup health reconcile after %s failed: error_type=%s",
+                reason,
+                type(exc).__name__,
+            )
+
     async def _refresh_telegram_status_projection(self) -> None:
         """Refresh the in-memory summary after a committed config change."""
         workers = getattr(self.orchestrator, "function_workers", None)
@@ -6454,6 +6487,11 @@ class WorkbenchApiServer:
             else:
                 result["warning_code"] = "runtime_disconnect_unconfirmed"
         await self._refresh_telegram_status_projection()
+        # The credential is gone, so the previous agent_telegram_unavailable
+        # issue is now stale. Re-derive it from the live ingress instead of
+        # leaving the Agent overview and the terminal summary degraded until
+        # some unrelated connector event happens to refresh them.
+        self._reconcile_startup_health("telegram_disconnect")
         logger.info(
             "telegram_credential.disconnected agent_name=%s disconnected=%s runtime_active=%s",
             result["agent_id"],
@@ -17359,6 +17397,10 @@ class WorkbenchApiServer:
                 {"ok": False, "error": "agent is required"}, status=400
             )
         ok, message = await self.orchestrator.stop_agent(str(agent_name))
+        if ok:
+            # A stopped Agent is no longer a running runtime, so the health
+            # projection must stop reporting it as online/connected.
+            self._reconcile_startup_health("agent_stop")
         status = 200 if ok else 400
         return web.json_response(
             {"ok": ok, "agent": agent_name, "message": message}, status=status
