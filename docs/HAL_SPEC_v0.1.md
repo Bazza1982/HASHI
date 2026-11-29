@@ -350,9 +350,18 @@ if #rework_exhausted then @mimi@HASHI4 $prompt "白板卡片 {card_id}（项目�
   later return on the same card settles every other execution but leaves it
   alive and retrying, and the stop notice reports the queue's REAL state
   instead of a snapshot taken before those halts.
+- The dispatched receipt and the takeover commit are two separate writes. The
+  recovery pass closes that window from the other side: an already dispatched
+  receipt commits the takeover it proves BEFORE the stage advances. A crash
+  between the two can therefore never leave a live queue row beside an unspent
+  one-shot, which the rescuer's first return would answer with a SECOND rescue.
 - If a matching takeover rule exists and the card has not escalated since the
   last human intervention, the accepted takeover records `escalated = true` and
-  opens a new batch of N complete round trips for the rescuer.
+  opens a new batch of N complete round trips for the rescuer. The batch starts
+  at the round the card stands at when the ACCEPTANCE lands, not the round
+  frozen when the rescue was queued: a rescue that waits out a retry backoff
+  while the card takes further returns must not inherit those rounds as spent
+  budget (with N=1 that fused the rescuer before its first remediation).
 - A SECOND exhaustion never escalates again: it stops for a human decision, and
   the stop notice says the automatic escalation was already used.
 - Only the owner's intervention (9.2) re-arms the takeover.

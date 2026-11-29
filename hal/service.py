@@ -1114,10 +1114,14 @@ class HalService:
     ) -> None:
         """Spend the one shot for an ACCEPTED takeover, in one transaction.
 
-        Called from the single choke point where acceptance is known, so the
-        queue row, the new baseline and ``escalated`` can never disagree: a
-        takeover that was never accepted leaves all three untouched, and one
-        accepted on a retry commits like one accepted on the first attempt.
+        Called from every place that learns about the acceptance — the live
+        dispatch response, a terminal Run receipt and the crash recovery that
+        re-reads an already dispatched receipt — so the queue row, the new
+        baseline and ``escalated`` can never disagree: a takeover that was
+        never accepted leaves all three untouched, one accepted on a retry
+        commits exactly like one accepted on the first attempt, and a crash
+        between the receipt write and this commit is repaired by the next pass
+        instead of surfacing as a second rescue.
         """
         context = exec_context(exec_row) or {}
         card_id = str(context.get("card_id") or "")
@@ -1128,14 +1132,46 @@ class HalService:
         )
         if queued is None or str(queued.get("exec_id") or "") != str(exec_row.get("exec_id")):
             return
-        round_no = context.get("round")
-        baseline = round_no if isinstance(round_no, int) and not isinstance(round_no, bool) else 1
+        baseline = await self._takeover_start_round(card_id, context)
         await asyncio.to_thread(
             self.store.commit_card_escalation,
             owner_id=owner_id,
             card_id=card_id,
             baseline=int(baseline),
         )
+
+    async def _takeover_start_round(
+        self, card_id: str, context: Mapping[str, Any]
+    ) -> int:
+        """The round the ACCEPTED takeover really starts at, for its new batch.
+
+        The batch must open where the takeover begins, not where it was queued:
+        a rescue can sit in backoff while the card takes further returns, and
+        charging those rounds to the rescuer would fuse its brand-new batch on
+        its very first return (N=1: spent 2 of 1 before any remediation
+        shipped). The card's CURRENT round is the only honest start line; the
+        round frozen into the trigger remains the fallback when the board
+        cannot be read — never looser than the old behaviour.
+        """
+        frozen = context.get("round")
+        fallback = frozen if isinstance(frozen, int) and not isinstance(frozen, bool) else 1
+        if self.whiteboard is None:
+            return fallback
+        try:
+            card = await self.whiteboard.card(card_id)
+        except Exception as exc:  # noqa: BLE001 — a board outage must not strand the commit
+            self.logger.warning(
+                "HAL could not read card %s when opening the takeover batch (%s); "
+                "falling back to the queued round %s",
+                card_id,
+                exc,
+                fallback,
+            )
+            return fallback
+        current = (card or {}).get("round")
+        if isinstance(current, int) and not isinstance(current, bool):
+            return max(fallback, current)
+        return fallback
 
     async def _card_stop_state(
         self, owner_id: str, card: Mapping[str, Any], project: str
@@ -1899,6 +1935,15 @@ class HalService:
             )
             return
         if receipt["state"] == RECEIPT_DISPATCHED:
+            # A dispatched receipt PROVES the prompt was accepted; for a
+            # takeover that proof is its acceptance. The batch and the
+            # one-shot must be committed BEFORE the stage advances, or a crash
+            # between the receipt write and the commit strands a dispatched
+            # receipt beside a live queue row and an unspent one-shot — and the
+            # rescuer's first return then orders a SECOND takeover. The commit
+            # is idempotent (no queue row, no effect), so the live path and
+            # this crash-recovery path can both run it.
+            await self._commit_escalation_if_queued(owner_id, exec_row)
             next_stage, state = stage_after_dispatch(stage, len(workflow))
             detail = None
             if receipt.get("kind") == "native_command" and state == EXEC_COMPLETED:
