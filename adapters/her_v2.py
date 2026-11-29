@@ -25,6 +25,7 @@ from adapters.her_v2_provider import (
     _ConfiguredFinalStyleRenderer,
     _ConfiguredPersonaPackager,
     _manager_authorises_profile,
+    _provider_authorisation_error,
     _provider_exception_error,
     _UnboundedToolRegistry,
 )
@@ -250,6 +251,10 @@ class HERv2Adapter(BaseBackend):
         self._pending_delivery_receipts: dict[str, dict[str, Any]] = {}
         self._recorded_delivery_ids: set[str] = set()
         self._initialized = False
+        # The manager turns this into the failure receipt an ordinary request
+        # receives; an empty value reduces every cause to
+        # "initialize() returned false".
+        self.last_initialize_error = ""
         self.effort = "medium"
         self._session_id: str | None = None
         self._session_coordinator: HerBackendSessionCoordinator | None = None
@@ -1041,6 +1046,7 @@ class HERv2Adapter(BaseBackend):
         return None
 
     async def initialize(self) -> bool:
+        self.last_initialize_error = ""
         try:
             raw = self._extra.get("her_v2")
             if not isinstance(raw, Mapping):
@@ -1089,8 +1095,12 @@ class HERv2Adapter(BaseBackend):
                             "as an internal HERV3 Provider; use hashi-api for GPT models"
                         )
                     if not _manager_authorises_profile(manager, profile):
+                        # Name the Provider and the recovery step: a saved
+                        # selection outlives a deleted Provider, so a generic
+                        # "not configured" text left ordinary requests with
+                        # nothing to act on.
                         raise HERv2ConfigurationError(
-                            f"profile {profile.name!r} provider/model is not configured on this HASHI instance"
+                            _provider_authorisation_error(manager, profile)
                         )
 
             services = getattr(self.config, "_her_v3_session_services", None)
@@ -1209,6 +1219,9 @@ class HERv2Adapter(BaseBackend):
         ) as exc:
             self.logger.error("HERV3 initialization failed: %s", exc)
             self._initialized = False
+            # Keep the reason for the caller: the manager reads it back and
+            # composes the receipt the requesting Session actually sees.
+            self.last_initialize_error = str(exc).strip() or type(exc).__name__
             return False
 
     def commentary_effective_mode(self, mode: str) -> str:

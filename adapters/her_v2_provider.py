@@ -699,6 +699,40 @@ def _profile_provider_id(profile: Any) -> str | None:
     return text or None
 
 
+def _provider_authorisation_error(manager: Any, profile: ProviderProfile) -> str:
+    """Explain why a stage profile is not authorised, naming its Provider.
+
+    A saved selection keeps its identity after its Provider is deleted or
+    stops serving the saved model, so the reason has to say which Provider
+    went away and that a new one must be chosen.  The previous generic
+    "not configured" text left an ordinary request with no recoverable
+    instruction.  This reuses exactly the lookup that authorises a profile.
+    """
+
+    provider_id = _profile_provider_id(profile)
+    if not provider_id:
+        return (
+            f"profile {profile.name!r} provider/model is not configured on this "
+            "HASHI instance"
+        )
+    exact_getter = getattr(manager, "_her_v3_provider_option_by_id", None)
+    option = exact_getter(provider_id) if callable(exact_getter) else None
+    if option is None:
+        return (
+            f"saved HERV3 Provider {provider_id!r} is no longer configured; "
+            "select a Provider again"
+        )
+    if not option.get("available"):
+        return (
+            f"saved HERV3 Provider {provider_id!r} is unavailable on this "
+            "instance; select a Provider again"
+        )
+    return (
+        f"saved HERV3 Provider {provider_id!r} no longer serves model "
+        f"{profile.model!r}; select a Provider again"
+    )
+
+
 def _manager_authorises_profile(manager: Any, profile: ProviderProfile) -> bool:
     """Accept provider/model targets configured at the HASHI instance level."""
 

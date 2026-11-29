@@ -14,7 +14,7 @@ import pytest
 
 from adapters import her_v2_provider
 from adapters.her_v2_provider import HashiStageProvider
-from orchestrator import runtime_model_selection, ui_language
+from orchestrator import runtime_execution, runtime_model_selection, ui_language
 from orchestrator.config import FlexibleAgentConfig, GlobalConfig
 from orchestrator.flexible_backend_manager import FlexibleBackendManager
 from orchestrator.her_v2.config import HERv2Config, ProviderProfile
@@ -499,6 +499,99 @@ def test_saved_selection_keeps_its_provider_when_its_model_disappears(tmp_path):
     assert target.model == MODEL
     with pytest.raises(ValueError, match="not available"):
         reloaded.prepare_her_v3_model(MODEL)
+
+
+def test_authorisation_error_names_the_provider_and_the_remedy(tmp_path):
+    """Every refused profile explains itself well enough to act on."""
+
+    manager = _manager(tmp_path)
+    deleted = ProviderProfile(
+        name="main", engine=ENGINE, model=MODEL, options={"provider_id": "relay_gone"}
+    )
+    stale_model = ProviderProfile(
+        name="main",
+        engine=ENGINE,
+        model="qwen4-72b",
+        options={"provider_id": "relay_cloud"},
+    )
+    legacy = ProviderProfile(name="main", engine="openrouter-api", model=MODEL)
+
+    deleted_text = her_v2_provider._provider_authorisation_error(manager, deleted)
+    assert "relay_gone" in deleted_text
+    assert "select a Provider again" in deleted_text
+
+    model_text = her_v2_provider._provider_authorisation_error(manager, stale_model)
+    assert "relay_cloud" in model_text
+    assert "qwen4-72b" in model_text
+    assert "select a Provider again" in model_text
+
+    # A legacy engine-only profile keeps the wording it always had.
+    assert "not configured" in her_v2_provider._provider_authorisation_error(
+        manager, legacy
+    )
+
+
+@pytest.mark.anyio
+async def test_deleted_saved_provider_is_named_in_the_session_failure_receipt(tmp_path):
+    """A normal request must learn which Provider failed and how to recover.
+
+    The reviewer's reproduction: save ``relay_cloud``, delete it, reload, then
+    let an ordinary request run.  The Session receipt said only
+    "initialize() returned false", so neither the request nor the operator
+    could tell that a saved Provider had gone and that a new one must be
+    chosen.  ``create_execution`` is the real admission path whose message is
+    copied verbatim into the terminal failure receipt.
+    """
+
+    secrets = {"her-provider-vllm-lan-key": "sk-lan"}
+    manager = _manager(tmp_path, main_provider_id="vllm_lan", secrets=secrets)
+    manager.apply_her_v3_target(manager.prepare_her_v3_provider("relay_cloud"))
+
+    manager.global_config.her_providers = {
+        "providers": {
+            "vllm_lan": {
+                "engine": ENGINE,
+                "status": "stable",
+                "models": [MODEL],
+                "base_url": "http://10.0.0.9:8000/v1",
+                "api_key_secret": "her-provider-vllm-lan-key",
+            }
+        }
+    }
+    manager.config.allowed_backends[0]["her_v2"]["v3_provider_allowlist"] = [
+        "vllm_lan"
+    ]
+    reloaded = FlexibleBackendManager(
+        manager.config, manager.global_config, secrets=secrets
+    )
+    runtime = SimpleNamespace(
+        config=reloaded.config,
+        backend_manager=reloaded,
+        context_assembler=None,
+        _session_executions={},
+    )
+    item = SimpleNamespace(
+        session_id="session-1", request_id="request-1", context_generation=None
+    )
+
+    with pytest.raises(RuntimeError) as failure:
+        await runtime_execution.create_execution(
+            runtime, item, runtime_execution.snapshot(runtime)
+        )
+
+    message = str(failure.value)
+    assert "relay_cloud" in message
+    assert "select a Provider again" in message
+    assert "initialize() returned false" not in message
+
+    # Re-selecting a live Provider must clear the stale identity and let the
+    # next admission build a backend again.
+    reloaded.apply_her_v3_target(reloaded.prepare_her_v3_provider("vllm_lan"))
+    runtime._session_executions.clear()
+    execution = await runtime_execution.create_execution(
+        runtime, item, runtime_execution.snapshot(runtime)
+    )
+    assert execution.values["backend_manager"].current_backend is not None
 
 
 # HASHI-Fingerprint: hfp_29847c8e7e4e4c1f900c43deb80b46a4
