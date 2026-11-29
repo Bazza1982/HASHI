@@ -12,7 +12,7 @@ by ``hal.language`` and is never re-interpreted at runtime.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from typing import Any, Mapping, Sequence
 
 from hal import compile_hal, entry_matches, HALSyntaxError
@@ -52,6 +52,10 @@ class DispatchDirective:
     # Set when the action cannot be rendered (e.g. unbound @agent_trigger on a
     # system event). The service fails the stage honestly instead of dispatching.
     unbound_reason: str | None = None
+    # ``@idle(@@team)`` candidates in team order. The service picks the first
+    # one that is live and idle; it never falls back to an Agent outside this
+    # tuple, so a busy pool queues instead of leaking work.
+    idle_members: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,10 @@ class CreateIntent:
     # Event context frozen onto the execution so later stages render the same
     # card data and role routing as the entry stage.
     context: Mapping[str, Any] | None = None
+    # ``(card_id, revision)`` already counted into this batch. The service
+    # records them only after the dispatch is accepted, so a failed dispatch
+    # does not silently burn four cards.
+    batch: tuple[tuple[str, int | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -188,8 +196,30 @@ def plan_for_trigger(
     consumed: set[tuple[str, str]],
     *,
     current_instance: str | None = None,
+    cards: Sequence[Mapping[str, Any]] | None = None,
+    batch_receipts: Sequence[Mapping[str, Any]] | None = None,
+    batch_reserved: Sequence[Mapping[str, Any]] | None = None,
+    only_workflows: Mapping[str, set[int]] | None = None,
 ) -> tuple[list[CreateIntent], list[AdvanceIntent], list[Hint]]:
-    """Compute deterministic intents for one trigger. No side effects."""
+    """Compute deterministic intents for one trigger. No side effects.
+
+    ``cards`` is the board's live card list and ``batch_receipts`` the cards
+    already counted into earlier batches of this rule. Both are only needed for
+    ``stage_count`` aggregation; without them such a rule cannot match, because
+    the count would be a guess.
+
+    ``batch_reserved`` are cards held by a batch that is still waiting (its
+    dispatch was queued, not accepted). Counting only accepted batches let a
+    fifth card build a second, overlapping batch while the first was still
+    queued; a reservation keeps those cards out of any new batch until the
+    waiting one is accepted (ledger) or terminates (released).
+
+    ``only_workflows`` restricts ENTRY matching to the given
+    ``{rule_id: {workflow_index}}`` set. The service uses it to run just the
+    observing workflows of a mixed script past a human gate, while the advancing
+    workflows of that same script stay blocked. Indices are kept as declared,
+    so batch ledger rows written from this plan still match later plans.
+    """
     creates: list[CreateIntent] = []
     advances: list[AdvanceIntent] = []
     hints: list[Hint] = []
@@ -216,11 +246,54 @@ def plan_for_trigger(
             ):
                 continue
             program = rule_row["program"]
+            allowed = None
+            if only_workflows is not None:
+                allowed = only_workflows.get(str(rule_row.get("rule_id") or ""), set())
             for workflow_index, workflow in enumerate(program.workflows):
+                if allowed is not None and workflow_index not in allowed:
+                    continue
                 entry = workflow[0]
+                entry_context = trigger.context
+                batch: tuple[tuple[str, int | None], ...] = ()
+                if _batch_conditions(entry) and trigger.event == EVENT_WHITEBOARD_STAGE:
+                    if cards is None:
+                        # The board could not be read: a count would be a guess,
+                        # and guessing here would either storm or silently drop.
+                        continue
+                    project, to_stage = _stage_filters(entry)
+                    if to_stage is None:
+                        to_stage = str((trigger.context or {}).get("to_stage") or "") or None
+                    already = _counted_cards(
+                        batch_receipts,
+                        rule_id=str(rule_row.get("rule_id") or ""),
+                        workflow_index=workflow_index,
+                        stage=to_stage,
+                    )
+                    already |= _counted_cards(
+                        batch_reserved,
+                        rule_id=str(rule_row.get("rule_id") or ""),
+                        workflow_index=workflow_index,
+                        stage=to_stage,
+                    )
+                    counted = _collect_batch(
+                        project=project, to_stage=to_stage, cards=cards, already=already
+                    )
+                    merged = dict(trigger.context or {})
+                    merged["stage_count"] = len(counted)
+                    merged["batch_cards"] = _readable_batch(counted)
+                    # An aggregate rule only OBSERVES the cards standing in a
+                    # stage: it advances nothing, so running it cannot jump a
+                    # human gate that governs who may MOVE a card there. The
+                    # service keeps such a rule out of the gate's stop, and this
+                    # flag is what lets its dispatch pass the same gate later.
+                    merged["gate_observer"] = True
+                    entry_context = merged
+                    batch = tuple(
+                        (str(card.get("id")), _revision_of(card)) for card in counted
+                    )
                 if not entry_matches(
                     entry,
-                    _trigger_as_hal_event(trigger),
+                    _trigger_as_hal_event(trigger, entry_context),
                     current_instance=current_instance,
                 ):
                     continue
@@ -234,7 +307,7 @@ def plan_for_trigger(
                     stage=0,
                     action=entry.action,
                     agent_trigger=trigger.agent_identity,
-                    context=trigger.context,
+                    context=entry_context,
                 )
                 creates.append(
                     CreateIntent(
@@ -252,7 +325,8 @@ def plan_for_trigger(
                             workflow_index,
                             str(trigger.feed_event_id or ""),
                         ),
-                        context=trigger.context,
+                        context=entry_context,
+                        batch=batch,
                     )
                 )
 
@@ -324,15 +398,130 @@ def plan_for_trigger(
 
 _AGENT_EVENTS = frozenset({"#turn_finish", "#turn_error"})
 
+# Aggregate comparison operators understood by the matcher / serializer.
+_COUNT_OPS = frozenset({"count_ge", "count_gt", "count_eq"})
 
-def _trigger_as_hal_event(trigger: HalTrigger):
+
+def _trigger_as_hal_event(trigger: HalTrigger, context: Mapping[str, Any] | None = None):
     from hal.language import HALEvent
 
     return HALEvent(
         name=trigger.event,
         agent_identity=trigger.agent_identity,
-        context=trigger.context,
+        context=trigger.context if context is None else context,
     )
+
+
+def _batch_conditions(rule) -> tuple[Any, ...]:
+    """The numeric aggregate conditions of one rule (empty for all others)."""
+    from hal.language import COUNT_CONDITION_KEYS, _as_conditions
+
+    return tuple(
+        condition
+        for condition in _as_conditions(rule.conditions)
+        if condition.key in COUNT_CONDITION_KEYS
+    )
+
+
+def _stage_filters(rule) -> tuple[str | None, str | None]:
+    """The ``project`` / ``to_stage`` the batch is counted from, if declared."""
+    from hal.language import _as_conditions
+
+    project: str | None = None
+    to_stage: str | None = None
+    for condition in _as_conditions(rule.conditions):
+        if condition.op != "equals":
+            continue
+        if condition.key == "project":
+            project = condition.value
+        elif condition.key == "to_stage":
+            to_stage = condition.value
+    return project, to_stage
+
+
+def _revision_of(card: Mapping[str, Any]) -> int | None:
+    try:
+        return int(card.get("revision"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _counted_cards(
+    batch_receipts: Sequence[Mapping[str, Any]] | None,
+    *,
+    rule_id: str,
+    workflow_index: int,
+    stage: str | None,
+) -> set[str]:
+    """Cards THIS rule/workflow/stage already holds: counted or still waiting.
+
+    The ledger is read for every rule, so the scope must be applied here: one
+    rule's dispatched cards never satisfy another rule's threshold, and the same
+    stage reached by a different workflow is a different batch. Waiting batches
+    arrive in the same shape (they are built from the active executions' frozen
+    context), so one filter serves both.
+    """
+    counted: set[str] = set()
+    for row in batch_receipts or ():
+        if str(row.get("rule_id") or "") != rule_id:
+            continue
+        try:
+            if int(row.get("workflow_index")) != int(workflow_index):
+                continue
+        except (TypeError, ValueError):
+            continue
+        if stage is not None and str(row.get("stage") or "") not in ("", stage):
+            continue
+        card_id = str(row.get("card_id") or "")
+        if card_id:
+            counted.add(card_id)
+    return counted
+
+
+def _collect_batch(
+    *,
+    project: str | None,
+    to_stage: str | None,
+    cards: Sequence[Mapping[str, Any]],
+    already: set[str],
+) -> list[Mapping[str, Any]]:
+    """Cards waiting in the target stage that no earlier batch counted.
+
+    Counting is by the card ENTERING the stage, never by its revision: an
+    ordinary edit (a new ``next_step``, a new comment) raises the revision while
+    the card never left the stage, and must not make it count a second time.
+    The service clears a card's ledger row when the board reports it entering
+    the stage again, so a genuine re-entry does count again.
+    """
+    batch: list[Mapping[str, Any]] = []
+    for card in cards:
+        card_id = str(card.get("id") or "")
+        if not card_id:
+            continue
+        if to_stage and str(card.get("stage") or "") != to_stage:
+            continue
+        if project and str(card.get("project") or "") != project:
+            continue
+        if card_id in already:
+            continue
+        batch.append(card)
+    batch.sort(key=lambda item: (str(item.get("updated_at") or ""), str(item.get("id"))))
+    return batch
+
+
+def _readable_batch(batch: Sequence[Mapping[str, Any]]) -> str:
+    """One compact line per card: id, work key, PR and short HEAD."""
+    lines: list[str] = []
+    for card in batch:
+        head = str(card.get("head_sha") or "")
+        parts = [
+            str(card.get("id") or ""),
+            str(card.get("work_key") or ""),
+            str(card.get("pr_url") or ""),
+            head[:12],
+        ]
+        lines.append(" | ".join(part for part in parts if part))
+    return "; ".join(lines)
 
 
 def _trigger_kind(trigger: HalTrigger) -> str:
@@ -402,6 +591,7 @@ def _directive_for(
         payload=payload,
         idempotency_key=f"hal:{exec_id}:{stage}",
         unbound_reason=unbound_reason,
+        idle_members=tuple(getattr(action, "idle_members", ()) or ()),
     )
 
 
@@ -583,6 +773,142 @@ def entry_rules_match(
     return False
 
 
+def entry_rule_observers(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    current_instance: str | None = None,
+) -> tuple[bool, bool]:
+    """``(observer_matched, other_matched)`` for this trigger's entry rules.
+
+    An observer rule carries an aggregate (``stage_count``) condition: it counts
+    cards the board already holds and advances none of them. Such a rule cannot
+    jump a human gate, so the gate must not stop it — otherwise "after N cards
+    were merged, run the batch tests" can never fire on a gated ``merged`` stage.
+    Every other rule keeps the gate's full stop.
+    """
+    from hal.language import COUNT_CONDITION_KEYS, _as_conditions
+
+    observers = observer_rules_for(trigger, rules, current_instance=current_instance)
+    observer_ids = {id(rule) for rule in observers}
+    other = False
+    event = _trigger_as_hal_event(trigger)
+    for rule_row in rules:
+        if not rule_row.get("enabled") or id(rule_row) in observer_ids:
+            continue
+        program = rule_row.get("program")
+        if program is None:
+            continue
+        for workflow in program.workflows:
+            if not workflow:
+                continue
+            entry = workflow[0]
+            if entry.event != trigger.event:
+                continue
+            if entry_matches(entry, event, current_instance=current_instance):
+                other = True
+    return bool(observers), other
+
+
+def observer_workflows_for(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    current_instance: str | None = None,
+) -> dict[str, set[int]]:
+    """The aggregate WORKFLOWS this trigger matches, judged WITHOUT their count.
+
+    An observer counts cards the board already holds, so the gate cannot stop it
+    — but neither can a same-stage ordinary rule sharing the event suppress it.
+    The unit of that exemption is the WORKFLOW, not the rule: one script may hold
+    both an advancing workflow and a counting one, and only the counting one may
+    pass the gate. Returning ``{rule_id: {workflow_index, ...}}`` lets the
+    service hand exactly those workflows to the planner while the advancing
+    workflow in the same script keeps the gate's full stop.
+    """
+    from hal.language import COUNT_CONDITION_KEYS, _as_conditions
+
+    event = _trigger_as_hal_event(trigger)
+    observers: dict[str, set[int]] = {}
+    for rule_row in rules:
+        if not rule_row.get("enabled"):
+            continue
+        program = rule_row.get("program")
+        if program is None:
+            continue
+        for index, workflow in enumerate(program.workflows):
+            if not workflow:
+                continue
+            entry = workflow[0]
+            if entry.event != trigger.event:
+                continue
+            if not _batch_conditions(entry):
+                continue  # only a counting workflow observes; others still move
+            # The aggregate is computed by the planner, from the board's own
+            # cards, so it cannot be evaluated here. Judge the workflow by every
+            # OTHER condition: an observer is "this entry, minus its count".
+            probe = dataclass_replace(
+                entry,
+                conditions=tuple(
+                    condition
+                    for condition in _as_conditions(entry.conditions)
+                    if condition.key not in COUNT_CONDITION_KEYS
+                ),
+            )
+            if entry_matches(probe, event, current_instance=current_instance):
+                observers.setdefault(str(rule_row.get("rule_id") or ""), set()).add(index)
+    return observers
+
+
+def observer_rules_for(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    current_instance: str | None = None,
+) -> list[Mapping[str, Any]]:
+    """The rules carrying at least one observing workflow, in declared order."""
+    workflows = observer_workflows_for(
+        trigger, rules, current_instance=current_instance
+    )
+    return [
+        rule_row
+        for rule_row in rules
+        if str(rule_row.get("rule_id") or "") in workflows
+    ]
+
+
+def advancing_workflows_match(
+    trigger: HalTrigger,
+    rules: Sequence[Mapping[str, Any]],
+    observer_workflows: Mapping[str, set[int]],
+    *,
+    current_instance: str | None = None,
+) -> bool:
+    """Would any enabled NON-observing workflow start from this trigger?
+
+    A mixed script can hold an advancing workflow beside a counting one. The
+    counting workflow passes the gate; the advancing workflow in the same script
+    still does not, so it is what decides whether the gate has something to stop.
+    """
+    event = _trigger_as_hal_event(trigger)
+    for rule_row in rules:
+        if not rule_row.get("enabled"):
+            continue
+        program = rule_row.get("program")
+        if program is None:
+            continue
+        observing = observer_workflows.get(str(rule_row.get("rule_id") or ""), set())
+        for index, workflow in enumerate(program.workflows):
+            if not workflow or index in observing:
+                continue
+            entry = workflow[0]
+            if entry.event != trigger.event:
+                continue
+            if entry_matches(entry, event, current_instance=current_instance):
+                return True
+    return False
+
+
 def halted_execs_for(
     trigger: HalTrigger,
     execs: Sequence[Mapping[str, Any]],
@@ -657,6 +983,10 @@ def condition_to_json(condition) -> list[Any]:
     """Frozen shape: ``key="value"`` keeps the legacy [key, value] pair."""
     if condition.op == "equals":
         return [condition.key, condition.value]
+    if condition.op in _COUNT_OPS:
+        # Numeric threshold kept explicitly: a frozen execution must not lose
+        # the aggregate it was created with.
+        return [condition.key, condition.op, "", [], condition.value]
     return [condition.key, condition.op, condition.team or "", list(condition.members)]
 
 
@@ -665,9 +995,11 @@ def condition_from_json(item) -> Any:
 
     if isinstance(item, (list, tuple)) and len(item) == 2:
         return HALCondition(key=str(item[0]), op="equals", value=str(item[1]))
+    value = str(item[4]) if len(item) > 4 and item[4] is not None else ""
     return HALCondition(
         key=str(item[0]),
         op=str(item[1]),
+        value=value,
         team=str(item[2]) or None,
         members=tuple(str(member) for member in item[3]) if len(item) > 3 else (),
     )
@@ -683,6 +1015,8 @@ def program_to_json(program) -> list[Any]:
                 "action_kind": rule.action.kind,
                 "action_target": rule.action.target,
                 "action_value": rule.action.value,
+                "action_idle_team": getattr(rule.action, "idle_team", None),
+                "action_idle_members": list(getattr(rule.action, "idle_members", ()) or ()),
                 "terminator": rule.terminator,
                 "line": rule.line,
                 "conditions": [condition_to_json(item) for item in rule.conditions],
@@ -707,6 +1041,8 @@ def program_from_json(blob: Any):
                     kind=item["action_kind"],
                     target=item["action_target"],
                     value=item["action_value"],
+                    idle_team=item.get("action_idle_team"),
+                    idle_members=tuple(item.get("action_idle_members") or ()),
                 ),
                 terminator=item["terminator"],
                 line=int(item["line"]),

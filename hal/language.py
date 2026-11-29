@@ -23,7 +23,10 @@ EVENTS = frozenset({
 CONTEXT_EVENTS = frozenset({"#whiteboard_stage"})
 AGENT = r"@[A-Za-z_][A-Za-z0-9_-]*(?:@[A-Za-z_][A-Za-z0-9_-]*)?"
 ROLE_TARGET = re.compile(r"^@\{(?P<role>[a-z_]+)\}$")
-TARGET = rf"(?:{AGENT}|@\{{[a-z_]+\}})"
+TARGET = (
+    rf"(?:{AGENT}|@\{{[a-z_]+\}}|@idle\(@@[A-Za-z_][A-Za-z0-9_-]*\)"
+    rf"|@idle\(\[[^\]]*\]\))"
+)
 WHEN = re.compile(
     rf"^if\s+(?:(?P<agent>{AGENT})\s+)?(?P<event>\#[a-z_]+)"
     r"(?:\s+where\s+(?P<where>\[[^\]]*\]))?"
@@ -42,12 +45,23 @@ CONDITION_KEYS = frozenset({
     # Card role fields (Phase 3a). Compared by normalised Agent base name so a
     # hand-typed ``may`` / ``may@HASHI7`` / ``@may@HASHI4`` all agree.
     "implementer", "reviewer", "tester", "actor",
+    # Board-wide aggregate (Phase 3b); only the numeric operators below.
+    "stage_count",
 })
+# Aggregate keys compare a number, never a string. Kept separate so
+# ``stage_count="4"`` stays an explicit error instead of a silent no-match.
+COUNT_CONDITION_KEYS = frozenset({"stage_count"})
+COUNT_OPERATORS = {">=": "count_ge", "==": "count_eq", ">": "count_gt"}
 # Condition keys that name an Agent. Only these are normalised and only these
 # may use the ``in @@team`` membership operator.
 ROLE_CONDITION_KEYS = frozenset({"implementer", "reviewer", "tester", "actor"})
 TEAM = r"@@[A-Za-z_][A-Za-z0-9_-]*"
 TEAM_NAME = re.compile(rf"^{TEAM}$")
+# ``@idle(@@team)`` routes to the first idle member of a declared team; the
+# inline form ``@idle([@a, @b@HASHI4])`` names the candidates directly. Both
+# freeze their membership at compile time; only the busy check is live.
+IDLE_TEAM_TARGET = re.compile(rf"^@idle\((?P<team>{TEAM})\)$")
+IDLE_LIST_TARGET = re.compile(r"^@idle\(\[(?P<inner>[^\]]*)\]\)$")
 DEFINE = re.compile(
     rf"^define\s+(?P<name>{TEAM})\s*=\s*\[(?P<inner>[^\]]*)\]$",
     re.S,
@@ -60,6 +74,9 @@ PROMPT_VARS = frozenset({
     "card_id", "work_key", "project", "from_stage", "to_stage", "revision",
     "round", "max_rounds", "implementer", "reviewer", "tester", "pr_url",
     "head_sha", "last_verdict", "test_env", "next_step",
+    # Batch aggregate (Phase 3b): the size of this batch and its readable card
+    # list, computed from the board at dispatch time.
+    "stage_count", "batch_cards",
 })
 VAR = re.compile(r"\{([a-z_]+)\}")
 
@@ -79,6 +96,10 @@ class HALAction:
     kind: str  # 'prompt' | 'native_command'
     target: str | None = None
     value: str = ""
+    # ``@idle(@@team)``: the team name plus its members frozen at compile time,
+    # so a later edit of the script cannot re-route a running execution.
+    idle_team: str | None = None
+    idle_members: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -149,6 +170,11 @@ def _split_conditions(inner: str) -> list[str]:
 
 _CONDITION_PAIR = re.compile(r'^(?P<key>[a-z_]+)\s*=\s*"(?P<value>[^"]*)"$')
 _CONDITION_IN = re.compile(rf"^(?P<key>[a-z_]+)\s+in\s+(?P<team>{TEAM})$")
+# ``stage_count>=4`` / ``==4`` / ``>4``: a positive integer threshold, never a
+# string comparison.
+_CONDITION_COUNT = re.compile(
+    r"^(?P<key>stage_count)\s*(?P<op>>=|==|>)\s*(?P<value>[0-9]+)$"
+)
 
 
 def parse_conditions(
@@ -170,18 +196,39 @@ def parse_conditions(
     for part in parts:
         equality = _CONDITION_PAIR.fullmatch(part)
         membership = None if equality else _CONDITION_IN.fullmatch(part)
-        if equality is None and membership is None:
+        aggregate = None if (equality or membership) else _CONDITION_COUNT.fullmatch(part)
+        if equality is None and membership is None and aggregate is None:
             raise _fail(
                 source, position,
-                'HAL where conditions must be key="value" pairs or '
-                "'role in @@team' separated by commas",
+                'HAL where conditions must be key="value" pairs, '
+                "'role in @@team' or 'stage_count>=N' separated by commas",
             )
-        match = equality or membership
+        match = equality or membership or aggregate
         key = match.group("key")
         if key not in CONDITION_KEYS:
             raise _fail(
                 source, position,
                 f"Unknown HAL condition key: {key} (allowed: {', '.join(sorted(CONDITION_KEYS))})",
+            )
+        if aggregate is not None:
+            threshold = int(aggregate.group("value"))
+            if threshold < 1:
+                raise _fail(
+                    source, position,
+                    "HAL stage_count threshold must be a positive integer (>=1)",
+                )
+            conditions.append(
+                HALCondition(
+                    key=key,
+                    op=COUNT_OPERATORS[aggregate.group("op")],
+                    value=str(threshold),
+                )
+            )
+            continue
+        if key in COUNT_CONDITION_KEYS:
+            raise _fail(
+                source, position,
+                f"HAL {key} needs a numeric comparison (>=, ==, >), not a string value or team",
             )
         if membership is not None:
             if key not in ROLE_CONDITION_KEYS:
@@ -233,27 +280,39 @@ def parse_team_definitions(
         name = match.group("name")
         if name in teams:
             raise _fail(source, position, f"HAL team already defined: {name}")
-        raw_members = [part.strip() for part in match.group("inner").split(",")]
-        members: list[str] = []
-        for member in raw_members:
-            if not member:
-                raise _fail(
-                    source, position,
-                    f"HAL team {name} must list Agent identities such as @may@HASHI4",
-                )
-            if not re.fullmatch(AGENT, member):
-                raise _fail(
-                    source, position,
-                    f"Invalid HAL team member in {name}: {member} "
-                    "(expected @agent or @agent@instance)",
-                )
-            if member not in members:
-                members.append(member)
-        if not members:
-            raise _fail(source, position, f"HAL team {name} needs at least one member")
-        teams[name] = tuple(members)
+        teams[name] = parse_agent_members(
+            source, position, match.group("inner"), label=f"HAL team {name}"
+        )
         definitions.add(index)
     return teams, definitions
+
+
+def parse_agent_members(
+    source: str, position: int, inner: str, *, label: str
+) -> tuple[str, ...]:
+    """Validate one comma-separated member list into frozen Agent identities.
+
+    Shared by ``define @@team = [...]`` and the inline ``@idle([...])`` form so
+    both accept exactly the same members and reject the same typos.
+    """
+    members: list[str] = []
+    for member in (part.strip() for part in inner.split(",")):
+        if not member:
+            raise _fail(
+                source, position,
+                f"{label} must list Agent identities such as @may@HASHI4",
+            )
+        if not re.fullmatch(AGENT, member):
+            raise _fail(
+                source, position,
+                f"Invalid HAL team member in {label}: {member} "
+                "(expected @agent or @agent@instance)",
+            )
+        if member not in members:
+            members.append(member)
+    if not members:
+        raise _fail(source, position, f"{label} needs at least one member")
+    return tuple(members)
 
 
 def _fail(source: str, position: int, message: str) -> HALSyntaxError:
@@ -356,6 +415,8 @@ def compile_hal(source: str) -> HALProgram:
                         f"role target {target} needs a card context entry "
                         f"({', '.join(sorted(CONTEXT_EVENTS))})",
                     )
+            idle = IDLE_TEAM_TARGET.fullmatch(target)
+            idle_list = IDLE_LIST_TARGET.fullmatch(target)
             body = prompt.group("body")
             if card_context:
                 unknown = sorted({name for name in VAR.findall(body) if name not in PROMPT_VARS})
@@ -364,7 +425,33 @@ def compile_hal(source: str) -> HALProgram:
                         source, position,
                         f"Unknown HAL prompt variable(s): {', '.join(unknown)}",
                     )
-            action = HALAction("prompt", target, body)
+            if idle is not None:
+                team = idle.group("team")
+                if team not in teams:
+                    known = ", ".join(teams) if teams else "none defined"
+                    raise _fail(
+                        source, position,
+                        f"Undefined HAL team: {team} (defined teams: {known})",
+                    )
+                members = tuple(teams[team])
+                if not members:
+                    raise _fail(source, position, f"Team {team} has no members to route to")
+                action = HALAction(
+                    "prompt", target, body, idle_team=team, idle_members=members
+                )
+            elif idle_list is not None:
+                action_offset = source.find(action_text, position)
+                members = parse_agent_members(
+                    source,
+                    action_offset if action_offset >= 0 else position,
+                    idle_list.group("inner"),
+                    label="@idle inline list",
+                )
+                action = HALAction(
+                    "prompt", target, body, idle_team=None, idle_members=members
+                )
+            else:
+                action = HALAction("prompt", target, body)
         elif action_text.startswith("/"):
             if not COMMAND.fullmatch(action_text):
                 raise _fail(source, position, "Invalid native HASHI command syntax")
@@ -470,6 +557,23 @@ def conditions_match(
         actual = context.get(condition.key)
         if isinstance(actual, bool) or actual is None:
             return False
+        if condition.key in COUNT_CONDITION_KEYS:
+            if condition.op not in {"count_ge", "count_gt", "count_eq"}:
+                return False
+            try:
+                counted = int(actual)
+                threshold = int(condition.value or 0)
+            except (TypeError, ValueError):
+                return False
+            if condition.op == "count_ge":
+                ok = counted >= threshold
+            elif condition.op == "count_gt":
+                ok = counted > threshold
+            else:
+                ok = counted == threshold
+            if not ok:
+                return False
+            continue
         if condition.key in ROLE_CONDITION_KEYS:
             if not role_condition_matches(condition, actual):
                 return False

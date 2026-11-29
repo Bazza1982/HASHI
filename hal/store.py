@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from hal.runtime import (
     EXEC_ACTIVE,
@@ -111,6 +111,24 @@ CREATE TABLE IF NOT EXISTS hal_notices (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_hal_notices_owner ON hal_notices(owner_id, created_at);
+
+-- Batch ledger (Phase 3b): which cards were already counted into a dispatched
+-- batch of one (rule, workflow, stage). Written only after the dispatch was
+-- accepted, so a failed dispatch never burns four cards. A card re-entering the
+-- stage with a new revision updates its row and counts again.
+CREATE TABLE IF NOT EXISTS hal_batch_receipts (
+    owner_id       TEXT NOT NULL,
+    rule_id        TEXT NOT NULL,
+    workflow_index INTEGER NOT NULL,
+    stage          TEXT NOT NULL,
+    card_id        TEXT NOT NULL,
+    revision       INTEGER,
+    batch_id       TEXT NOT NULL,
+    dispatched_at  TEXT NOT NULL,
+    PRIMARY KEY (owner_id, rule_id, workflow_index, stage, card_id)
+);
+CREATE INDEX IF NOT EXISTS idx_hal_batch_rule
+    ON hal_batch_receipts(owner_id, rule_id, workflow_index, stage);
 """
 
 
@@ -807,6 +825,98 @@ class HalStore:
                 (owner_id, int(cursor)),
             )
             self._conn.commit()
+
+    def list_batch_receipts(
+        self,
+        owner_id: str,
+        rule_id: str,
+        workflow_index: int,
+        stage: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Cards already counted into a batch of this rule/workflow (and stage)."""
+        query = (
+            "SELECT card_id, revision, stage, batch_id, dispatched_at, rule_id, "
+            "workflow_index FROM hal_batch_receipts "
+            "WHERE owner_id=? AND rule_id=? AND workflow_index=?"
+        )
+        params: list[Any] = [owner_id, rule_id, int(workflow_index)]
+        if stage is not None:
+            query += " AND stage=?"
+            params.append(str(stage))
+        with _LOCK:
+            rows = self._conn.execute(query, tuple(params)).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_batch(
+        self,
+        *,
+        owner_id: str,
+        rule_id: str,
+        workflow_index: int,
+        stage: str,
+        batch_id: str,
+        cards: Sequence[tuple[str, int | None]],
+    ) -> int:
+        """Remember the cards of one dispatched batch. Returns rows written."""
+        now = _now()
+        written = 0
+        with _LOCK:
+            for card_id, revision in cards:
+                if not str(card_id or "").strip():
+                    continue
+                self._conn.execute(
+                    "INSERT INTO hal_batch_receipts (owner_id, rule_id, "
+                    "workflow_index, stage, card_id, revision, batch_id, "
+                    "dispatched_at) VALUES (?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(owner_id, rule_id, workflow_index, stage, card_id) "
+                    "DO UPDATE SET revision=excluded.revision, "
+                    "batch_id=excluded.batch_id, dispatched_at=excluded.dispatched_at",
+                    (
+                        owner_id,
+                        rule_id,
+                        int(workflow_index),
+                        str(stage),
+                        str(card_id),
+                        None if revision is None else int(revision),
+                        str(batch_id),
+                        now,
+                    ),
+                )
+                written += 1
+            self._conn.commit()
+        return written
+
+    def clear_batch_receipts_for_card_stage(
+        self,
+        owner_id: str,
+        card_id: str,
+        stage: str,
+        *,
+        entered_revision: int | None = None,
+    ) -> int:
+        """Forget a card's ledger rows for one stage.
+
+        Called when the board reports the card ENTERING that stage again: a
+        genuine re-entry is new work and must count again, while a plain content
+        edit never produces a transition and therefore never clears the row.
+
+        ``entered_revision`` makes the entry identity explicit. A whole page of
+        transitions can be processed after the board already shows every card in
+        the stage, so the rows written for the batch carry revisions the older
+        events in that same page also describe. Only an entry NEWER than the
+        counted one (``revision`` is monotonically increasing per card) is a
+        real re-entry; an equal or older revision belongs to the batch that
+        already counted it and must not delete its own ledger.
+        """
+        query = "DELETE FROM hal_batch_receipts WHERE owner_id=? AND card_id=? AND stage=?"
+        params: list[Any] = [owner_id, str(card_id), str(stage)]
+        if entered_revision is not None:
+            query += " AND (revision IS NULL OR revision < ?)"
+            params.append(int(entered_revision))
+        with _LOCK:
+            cursor = self._conn.execute(query, tuple(params))
+            self._conn.commit()
+            return int(cursor.rowcount or 0)
 
     def add_notice(
         self,

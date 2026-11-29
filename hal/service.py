@@ -22,7 +22,7 @@ import sqlite3
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from aiohttp import web
 
@@ -31,6 +31,7 @@ from hal.dispatch import DispatchAdapter, DispatchResult, resolve_agent_target, 
 from hal.peer import RemoteTerminalUnavailable, handle_hal_peer_request
 from hal.event_source import (
     EVENT_WHITEBOARD_STAGE,
+    SOURCE_WHITEBOARD,
     HalTrigger,
     feed_event_hal_event,
     whiteboard_event_trigger,
@@ -46,7 +47,9 @@ from hal.runtime import (
     directive_for_exec_stage,
     program_from_json,
     plan_for_trigger,
+    advancing_workflows_match,
     entry_rules_match,
+    observer_workflows_for,
     halted_execs_for,
     rework_budget_reason,
     rule_waits_for_whiteboard,
@@ -586,17 +589,99 @@ class HalService:
     ) -> bool:
         """Stop the chain when the board says so, otherwise plan normally."""
         context = dict(trigger.context or {})
+        # A transition INTO a stage is the moment a card re-enters it. Only that
+        # event clears the card's batch row: a plain content edit raises the
+        # revision without a transition and must never re-count the card.
+        await self._forget_stage_entry(owner_id, context)
         # The guard verdict is read from the board's own stage table. Its reason
         # is kept verbatim: "the table could not be read", "this stage is
         # human-gated" and "this rework is over budget" are different facts and
         # must not be merged into one.
-        guard_reason, guard_exceptional = await self._board_guard(context)
-        if guard_reason and "human decision" in guard_reason:
+        guard_kind, guard_reason, guard_exceptional = await self._board_guard(context)
+        if guard_kind == "gate":
             context["human_gate"] = True
         trigger = dataclasses.replace(trigger, context=context)
 
         active = await self._load_active_execs(owner_id)
         reason = guard_reason or whiteboard_halt_reason(trigger)
+        if reason and guard_kind == "gate":
+            # A human gate governs who may MOVE a card into the stage. A rule
+            # that only counts the cards already standing there (``stage_count``)
+            # advances nothing and therefore cannot jump the approval, so it runs
+            # exactly as it does on an ungated stage — even when an ordinary rule
+            # matches the same transition. That ordinary rule keeps the gate's
+            # full stop; only the observer is evaluated independently.
+            # The exemption is per WORKFLOW: one script may hold both an
+            # advancing workflow and a counting one, and only the counting one
+            # may pass the gate. Advancing workflows in the same script keep the
+            # full stop (and must not be dispatched, then failed, as a side
+            # effect of running the whole script through the observer path).
+            observer_workflows = observer_workflows_for(
+                trigger, rules, current_instance=self._current_instance_id() or None
+            )
+            observer_rules = [
+                rule
+                for rule in rules
+                if str(rule.get("rule_id") or "") in observer_workflows
+            ]
+            other_matched = advancing_workflows_match(
+                trigger,
+                rules,
+                observer_workflows,
+                current_instance=self._current_instance_id() or None,
+            )
+            halts = halted_execs_for(trigger, list(active.values()), reason=reason)
+            stopped = 0
+            halted_ids: set[str] = set()
+            for halt in halts:
+                halted_ids.add(halt.exec_id)
+                if await asyncio.to_thread(
+                    self.store.fail_exec_if_active,
+                    owner_id=owner_id,
+                    exec_id=halt.exec_id,
+                    detail=f"stopped by the board: {reason}",
+                ):
+                    stopped += 1
+            if halts:
+                await self._notify_stop(owner_id, context, reason)
+                self.logger.info(
+                    "HAL stopped %s execution(s) for card %s: %s",
+                    stopped, context.get("card_id"), reason,
+                )
+            if other_matched:
+                # The ordinary rule would MOVE this card into the gated stage:
+                # it is blocked and recorded exactly as before, while the
+                # observer below still gets its own dispatch.
+                await self._notify_stop(owner_id, context, reason)
+                self.logger.info(
+                    "HAL gate blocked an advancing rule for card %s: %s",
+                    context.get("card_id"), reason,
+                )
+            # The observer is judged INDEPENDENTLY of the stop above: a live
+            # chain halted here proves the gate still stops advancing rules, and
+            # says nothing about a rule that only counts the cards already
+            # standing in the stage. Its batch must still start on this event,
+            # otherwise the merged cards wait for some later board change.
+            observer_activity = False
+            if observer_rules:
+                observer_execs = {
+                    exec_id: row
+                    for exec_id, row in active.items()
+                    if exec_id not in halted_ids
+                }
+                observer_receipts = await self._load_receipts(
+                    list(observer_execs.values())
+                )
+                observer_activity = await self._apply_trigger(
+                    owner_id,
+                    trigger,
+                    list(observer_rules),
+                    observer_execs,
+                    observer_receipts,
+                    {},
+                    only_workflows=observer_workflows,
+                )
+            return observer_activity or bool(stopped) or other_matched
         if reason:
             # The resolved reason is authoritative: the budget and the stage
             # table are judged here, so a stop this helper cannot re-derive must
@@ -650,40 +735,51 @@ class HalService:
             if row.get("program") is not None
         }
 
-    async def _board_guard(self, context: Mapping[str, Any]) -> tuple[str | None, bool]:
+    async def _board_guard(
+        self, context: Mapping[str, Any]
+    ) -> tuple[str | None, str | None, bool]:
         """Reasons the board's own stage table forbids continuing here.
 
-        Returns ``(reason, exceptional)``. The table decides two things HAL must
-        not re-derive: whether the destination is human-gated, and whether this
-        move spends a rework round the budget cannot afford. A forward move at
-        the budget boundary is legal, so only rework destinations are checked.
+        Returns ``(kind, reason, exceptional)``. The table decides two things
+        HAL must not re-derive: whether the destination is human-gated, and
+        whether this move spends a rework round the budget cannot afford. A
+        forward move at the budget boundary is legal, so only rework
+        destinations are checked.
+
+        ``kind`` separates the two: a gate forbids MOVING a card here and leaves
+        observation alone, while an exhausted budget or an unreadable table
+        stops the chain outright.
         """
         project = str(context.get("project") or "")
         stage = str(context.get("to_stage") or "")
         if not stage:
-            return None, False
+            return None, None, False
         try:
             stages = await self.whiteboard.stages(project)
         except Exception as exc:  # noqa: BLE001
             # Firing work into a stage we cannot classify would bypass a gate we
             # simply failed to see, so an unreadable table stops the chain.
-            return f"whiteboard stage table unavailable ({exc}); refusing to auto-advance", True
+            return (
+                "unavailable",
+                f"whiteboard stage table unavailable ({exc}); refusing to auto-advance",
+                True,
+            )
         entry = stages.get(stage)
         if entry is None:
-            return None, False
+            return None, None, False
         if entry.get("human_gate"):
-            return f"stage {stage} requires a human decision", False
+            return "gate", f"stage {stage} requires a human decision", False
         budget = rework_budget_reason(
             stage, entry, context.get("round"), context.get("max_rounds")
         )
         if budget:
-            return budget, True
-        return None, False
+            return "budget", budget, True
+        return None, None, False
 
     async def _card_stop_state(
         self, card: Mapping[str, Any], project: str
-    ) -> tuple[str | None, bool]:
-        """(stop reason, confirmed) from the card's CURRENT board projection.
+    ) -> tuple[str | None, str | None, bool]:
+        """(kind, stop reason, confirmed) from the card's CURRENT projection.
 
         The card document already carries the board's own ``stage_category``,
         ``stage``, ``round`` and effective ``max_rounds``, projected with the
@@ -702,22 +798,22 @@ class HalService:
         """
         stage = str(card.get("stage") or "")
         if not stage:
-            return None, True
+            return None, None, True
         if str(card.get("stage_category") or "") == "halted":
-            return f"card is on halted stage {stage}", True
+            return "halted", f"card is on halted stage {stage}", True
         try:
             stages = await self.whiteboard.stages(project)
         except Exception as exc:  # noqa: BLE001
-            return f"whiteboard stage table unavailable ({exc})", False
+            return "unavailable", f"whiteboard stage table unavailable ({exc})", False
         entry = stages.get(stage)
         if entry is not None and entry.get("human_gate"):
-            return f"stage {stage} requires a human decision", True
+            return "gate", f"stage {stage} requires a human decision", True
         budget = rework_budget_reason(
             stage, entry, card.get("round"), card.get("max_rounds")
         )
         if budget:
-            return budget, True
-        return None, True
+            return "budget", budget, True
+        return None, None, True
 
     async def _card_allows_dispatch(
         self, owner_id: str, exec_row: Mapping[str, Any]
@@ -744,8 +840,13 @@ class HalService:
             )
             return False
         project = str(card.get("project") or context.get("project") or "")
-        reason, confirmed = await self._card_stop_state(card, project)
+        kind, reason, confirmed = await self._card_stop_state(card, project)
         if reason is None:
+            return True
+        if kind == "gate" and context.get("gate_observer"):
+            # This execution only observes the cards standing on the gate stage;
+            # it advances nothing, so the gate has nothing to protect here. The
+            # approval still governs every MOVE into that stage.
             return True
         if not confirmed:
             self.logger.warning("HAL holding card %s chain: %s", card_id, reason)
@@ -828,7 +929,7 @@ class HalService:
                 continue
             seen.add(card_id)
             project = str(card.get("project") or context.get("project") or "")
-            reason, confirmed = await self._card_stop_state(card, project)
+            _kind, reason, confirmed = await self._card_stop_state(card, project)
             if reason is None or not confirmed:
                 continue
             await self._stop_card_chain(owner_id, card_id, reason, card=card)
@@ -900,8 +1001,10 @@ class HalService:
         execs_by_id: dict[str, dict[str, Any]],
         receipts: dict[tuple[str, int], dict[str, Any]],
         consumed: dict[str, set[str]],
+        only_workflows: dict[str, set[int]] | None = None,
     ) -> bool:
         activity = False
+        cards, batch_receipts = await self._batch_inputs(owner_id, trigger, rules)
         creates, advances, hints = await asyncio.to_thread(
             plan_for_trigger,
             trigger,
@@ -910,6 +1013,10 @@ class HalService:
             list(receipts.values()),
             _flatten_consumed(consumed),
             current_instance=self._current_instance_id() or None,
+            cards=cards,
+            batch_receipts=batch_receipts,
+            batch_reserved=_batch_reservations(execs_by_id.values()),
+            only_workflows=only_workflows,
         )
         # A rule disabled concurrently (between the rule load and this dispatch)
         # must not fire again. Re-check the store's enabled state for exactly the
@@ -948,10 +1055,7 @@ class HalService:
                 trigger_kind=intent.trigger_kind,
                 program_blob=_program_for_rule(rules, intent.rule_id),
                 detail=None,
-                context_blob=(
-                    json.dumps(dict(intent.context), ensure_ascii=False)
-                    if intent.context is not None else None
-                ),
+                context_blob=_exec_context_blob(intent),
             )
             exec_row = await asyncio.to_thread(self.store.get_exec, owner_id, intent.exec_id)
             if exec_row is None:
@@ -985,10 +1089,138 @@ class HalService:
     def _current_instance_id(self) -> str:
         return str(getattr(self.session_store, "instance_id", "") or "")
 
+    async def _forget_stage_entry(
+        self, owner_id: str, context: Mapping[str, Any]
+    ) -> None:
+        """Let a card that ENTERS a stage again count into a new batch.
+
+        The board emits one transition document per move, so this is the only
+        honest evidence of a re-entry. An ordinary edit (a new next_step or a
+        comment) raises the card revision with no transition, never reaches
+        here, and therefore never re-counts the card.
+        """
+        card_id = str(context.get("card_id") or "")
+        stage = str(context.get("to_stage") or "")
+        if not card_id or not stage:
+            return
+        # The entry's own revision is the identity of THIS entry. A page can
+        # deliver four transitions after the board already shows all four cards
+        # in the stage, so the rows written by the batch carry those same
+        # revisions; comparing them keeps the older events in the page from
+        # deleting the ledger the batch just wrote (only a strictly newer entry
+        # is a re-entry).
+        try:
+            entered_revision = int(context.get("revision"))
+        except (TypeError, ValueError):
+            entered_revision = None
+        await asyncio.to_thread(
+            self.store.clear_batch_receipts_for_card_stage,
+            owner_id,
+            card_id,
+            stage,
+            entered_revision=entered_revision,
+        )
+
+    async def _batch_inputs(
+        self,
+        owner_id: str,
+        trigger,
+        rules: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]]]:
+        """Live board cards + this rule family's batch ledger, when needed.
+
+        Read once per trigger. Only ``stage_count`` rules need it, so a normal
+        rule never pays for a board sweep. An unreadable board yields
+        ``cards=None`` and the planner then refuses to guess a batch.
+        """
+        from hal.language import COUNT_CONDITION_KEYS, _as_conditions
+
+        if trigger.source != SOURCE_WHITEBOARD:
+            return None, []
+        uses_batch = False
+        for rule in rules:
+            program = rule.get("program")
+            if program is None:
+                continue
+            for workflow in program.workflows:
+                if any(
+                    condition.key in COUNT_CONDITION_KEYS
+                    for stage_rule in workflow
+                    for condition in _as_conditions(stage_rule.conditions)
+                ):
+                    uses_batch = True
+                    break
+            if uses_batch:
+                break
+        if not uses_batch:
+            return None, []
+        cards: list[dict[str, Any]] | None = None
+        if self.whiteboard is not None:
+            try:
+                board = await self.whiteboard.cards()
+                cards = [card for card in board.values() if isinstance(card, dict)]
+            except Exception as exc:  # noqa: BLE001 — a batch count is never guessed
+                self.logger.warning("HAL could not read the board for a batch count: %s", exc)
+                cards = None
+        if cards is None:
+            return None, []
+        batch_receipts: list[dict[str, Any]] = []
+        for rule in rules:
+            program = rule.get("program")
+            if program is None or not rule.get("enabled"):
+                continue
+            for workflow_index in range(len(program.workflows)):
+                batch_receipts.extend(
+                    await asyncio.to_thread(
+                        self.store.list_batch_receipts,
+                        owner_id,
+                        str(rule["rule_id"]),
+                        workflow_index,
+                    )
+                )
+        return cards, batch_receipts
+
+    def _resolve_idle_target(self, members: Sequence[str]) -> str | None:
+        """Pick the first idle, locally observable member of an idle pool."""
+        current = self._current_instance_id().casefold()
+        local: list[str] = []
+        for spec in members:
+            name, instance = split_agent_spec(spec)
+            if not name:
+                continue
+            if instance and instance != current:
+                # A remote Agent's busy state is not observable from here; never
+                # claim it is idle and never substitute someone outside the pool.
+                continue
+            local.append(name)
+        if not local:
+            return None
+        pick = getattr(self.dispatch, "pick_idle_member", None)
+        if pick is None:
+            return None
+        chosen = pick(tuple(local))
+        return f"@{chosen}" if chosen else None
+
     async def _prompt_result(
         self, owner_id: str, exec_row: Mapping[str, Any], directive, exec_id: str, stage: int
     ) -> DispatchResult:
         target = directive.target
+        idle_members = tuple(getattr(directive, "idle_members", ()) or ())
+        if idle_members:
+            target = self._resolve_idle_target(idle_members)
+            if target is None:
+                # Safe queueing: the stage is deferred and retried with the same
+                # idempotency key. Work never leaks to an Agent outside the pool
+                # and is never silently dropped.
+                return DispatchResult(
+                    accepted=False,
+                    transient=True,
+                    detail=(
+                        "idle pool "
+                        + ", ".join(idle_members)
+                        + " has no member that is live and idle; queued for a later retry"
+                    ),
+                )
         if target == "@agent_trigger":
             target = exec_row.get("trigger_agent") or None
             if not target:
@@ -1128,6 +1360,12 @@ class HalService:
             result = await self._command_result(exec_row, directive)
 
         if result.accepted:
+            if stage == 0:
+                # Count the batch only now that the dispatch was ACCEPTED, and
+                # at this single choke point so a batch accepted on a recovery
+                # retry is recorded exactly like one accepted on first try. A
+                # failed dispatch still burns nothing.
+                await self._record_batch_receipts(owner_id, exec_row)
             # Preserve the true dispatch receipt even if a concurrent disable
             # settled the execution while the adapter was in flight.
             await asyncio.to_thread(
@@ -1210,6 +1448,33 @@ class HalService:
                 detail=result.detail,
             )
         return False
+
+    async def _record_batch_receipts(
+        self, owner_id: str, exec_row: Mapping[str, Any]
+    ) -> int:
+        """Write this execution's batch into the ledger (after acceptance)."""
+        context = exec_context(exec_row) or {}
+        batch = context.get("batch")
+        stage = str(context.get("to_stage") or "")
+        if not isinstance(batch, list) or not batch or not stage:
+            return 0
+        cards: list[tuple[str, int | None]] = []
+        for pair in batch:
+            if not isinstance(pair, (list, tuple)) or not pair:
+                continue
+            revision = pair[1] if len(pair) > 1 else None
+            cards.append((str(pair[0]), revision if isinstance(revision, int) else None))
+        if not cards:
+            return 0
+        return await asyncio.to_thread(
+            self.store.record_batch,
+            owner_id=owner_id,
+            rule_id=str(exec_row["rule_id"]),
+            workflow_index=int(exec_row["workflow_index"]),
+            stage=stage,
+            batch_id=str(exec_row["exec_id"]),
+            cards=cards,
+        )
 
     async def _reconcile(
         self,
@@ -1409,14 +1674,23 @@ class HalService:
             next_retry_at = receipt.get("next_retry_at")
             if next_retry_at is not None and float(next_retry_at) > now:
                 continue
-            directive = DispatchDirective(
-                exec_id=exec_row["exec_id"],
-                stage=stage,
-                kind=receipt["kind"],
-                target=receipt["target"],
-                payload=receipt["payload"],
-                idempotency_key=receipt["idempotency_key"],
-            )
+            # Rebuild from the FROZEN program, not from the receipt alone: the
+            # receipt stores the raw target (``@idle(@@team)``), and a directive
+            # made only of receipt fields loses the pool's candidate list, so
+            # the retry could never route once a member went idle — it would
+            # fail trying to mail a literal "idle" target. The reconstruction is
+            # deterministic per (exec, stage), so the idempotency key still
+            # matches and no accepted side effect can be repeated.
+            directive = directive_for_exec_stage(exec_row)
+            if directive is None or directive.idempotency_key != receipt["idempotency_key"]:
+                directive = DispatchDirective(
+                    exec_id=exec_row["exec_id"],
+                    stage=stage,
+                    kind=receipt["kind"],
+                    target=receipt["target"],
+                    payload=receipt["payload"],
+                    idempotency_key=receipt["idempotency_key"],
+                )
             await self._dispatch_stage(owner_id, exec_row, directive, rules, receipts)
             did_work = True
         if await self._recover_dependent_stages(owner_id, rules):
@@ -1621,11 +1895,64 @@ def _flatten_consumed(consumed: dict[str, set[str]]) -> set[tuple[str, str]]:
     return out
 
 
+def _batch_reservations(execs: Any) -> list[dict[str, Any]]:
+    """Cards held by batches that are still waiting, in ledger-row shape.
+
+    A queued batch (idle pool busy) has an ACTIVE execution whose frozen context
+    carries the cards it selected, but no ledger rows yet — rows are written
+    only once the dispatch is accepted. Without this, the fifth card would
+    build a second overlapping batch while the first still waited, and both
+    would dispatch when the pool freed up.
+
+    Reservations are derived, never stored: an accepted batch becomes ledger
+    rows, and a batch that settles (fails) simply stops being active, which
+    releases its cards.
+    """
+    reserved: list[dict[str, Any]] = []
+    for exec_row in execs:
+        if str(exec_row.get("state") or "") != "active":
+            continue
+        context = exec_context(exec_row) or {}
+        batch = context.get("batch")
+        stage = str(context.get("to_stage") or "")
+        if not isinstance(batch, list) or not stage:
+            continue
+        for pair in batch:
+            if not isinstance(pair, (list, tuple)) or not pair:
+                continue
+            reserved.append(
+                {
+                    "rule_id": str(exec_row.get("rule_id") or ""),
+                    "workflow_index": int(exec_row.get("workflow_index") or 0),
+                    "stage": stage,
+                    "card_id": str(pair[0]),
+                }
+            )
+    return reserved
+
+
 def _program_for_rule(rules: list[dict[str, Any]], rule_id: str):
     for rule in rules:
         if str(rule["rule_id"]) == str(rule_id):
             return rule["program"]
     return None
+
+
+def _exec_context_blob(intent) -> str | None:
+    """The frozen card context, with the batch membership persisted on it.
+
+    The ledger must be written when the dispatch is finally ACCEPTED, which can
+    happen on a retry pass long after the intent was planned, so the batch
+    travels with the execution instead of living only in memory.
+    """
+    context = intent.context
+    batch = tuple(getattr(intent, "batch", ()) or ())
+    if context is None and not batch:
+        return None
+    blob = dict(context or {})
+    if batch:
+        blob["batch"] = [[str(card_id), revision] for card_id, revision in batch]
+    return json.dumps(blob, ensure_ascii=False)
 
 
 def _rule_waits_for_whiteboard(program) -> bool:

@@ -1,4 +1,4 @@
-﻿"""HAL v2 whiteboard stage-transition source.
+"""HAL v2 whiteboard stage-transition source.
 
 The board is faked (no network, no live board) but everything else is real: the
 compiler, the planner, the SQLite store, the idempotency keys and the runtime
@@ -212,9 +212,22 @@ class FakePeer:
         return None
 
 
-def make_service(tmp_path, *, board=None, peer=None, feed=None):
+class ManualClock:
+    """Deterministic clock for the bounded prompt-retry backoff."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def make_service(tmp_path, *, board=None, peer=None, feed=None, clock=None, adapter=None):
     store = HalStore(tmp_path / "hal" / "hal_v1.sqlite")
-    adapter = RecordingDispatchAdapter()
+    adapter = adapter if adapter is not None else RecordingDispatchAdapter()
     service = HalService(
         store=store,
         session_store=feed if feed is not None else FakeFeed(),
@@ -222,6 +235,7 @@ def make_service(tmp_path, *, board=None, peer=None, feed=None):
         logger=logging.getLogger("hal.test"),
         peer=peer,
         whiteboard=board,
+        clock=clock,
     )
     return service, adapter
 
@@ -1010,3 +1024,420 @@ def test_a_sync_enable_refuses_to_read_the_board(tmp_path):
 
     assert "enable_rule" in str(excinfo.value)
     assert not service.store.get_rule(OWNER, rule["rule_id"])["enabled"]
+# ------------------------------------------------ Phase 3b review regressions
+
+BATCH_RULE = (
+    "define @@qa = [@ajiao, @mimi].\n"
+    'if #whiteboard_stage where [project="Hashi", to_stage="merged", stage_count>=4] '
+    'then @idle(@@qa) $prompt "batch {stage_count}: {batch_cards}".'
+)
+
+GATED_STAGES = {"merged": {"key": "merged", "human_gate": True}}
+
+
+def merged_batch_service(tmp_path, *, adapter=None, clock=None):
+    board = FakeBoard(stages=GATED_STAGES)
+    service, adapter = make_service(
+        tmp_path,
+        board=board,
+        clock=clock,
+        adapter=adapter if adapter is not None else RecordingDispatchAdapter(),
+    )
+    rule = make_rule(service, BATCH_RULE, name="batch")
+    enable(service, rule)
+    return board, service, adapter, rule
+
+
+def enter_merged(board, service, *card_ids, start=1):
+    """Move each card into merged and let HAL process that transition."""
+    for offset, card_id in enumerate(card_ids):
+        board.append(
+            card_id=card_id,
+            revision=start + offset,
+            to_stage="merged",
+            status="done",
+        )
+        run(service._process_owner(OWNER))
+
+
+def batch_receipts(service, rule):
+    return service.store.list_batch_receipts(OWNER, rule["rule_id"], 0)
+
+
+def test_a_batch_rule_observes_a_human_gated_stage_and_still_dispatches(tmp_path):
+    """Four merged cards must reach the batch test, gate or no gate.
+
+    The gate governs who may MOVE a card into ``merged``; a rule that only counts
+    the cards already standing there advances nothing, so it cannot jump it.
+    """
+    board, service, adapter, _rule = merged_batch_service(tmp_path)
+
+    enter_merged(board, service, "c1", "c2", "c3")
+    assert adapter.prompt_calls == []
+
+    enter_merged(board, service, "c4", start=4)
+
+    assert len(adapter.prompt_calls) == 1
+    call = adapter.prompt_calls[0]
+    assert call["target_agent"] == "ajiao"
+    assert "batch 4:" in call["text"]
+    assert service.store.list_notices(OWNER) == []  # observing is not a stop
+
+
+def test_a_gated_stage_still_stops_a_live_chain(tmp_path):
+    """The observer exemption never turns the gate off for advancing rules."""
+    board = FakeBoard(
+        stages={"merged": {"key": "merged", "human_gate": True},
+                "in_review": {"key": "in_review"}}
+    )
+    service, adapter = make_service(tmp_path, board=board)
+    rule = make_rule(service, CHAIN_RULE, name="chain")
+    enable(service, rule)
+    board.append(card_id=CARD, revision=1, to_stage="in_review")
+    run(service._process_owner(OWNER))
+    assert len(adapter.prompt_calls) == 1
+    assert any(row["state"] == "active" for row in service.store.list_execs(OWNER))
+
+    board.append(card_id=CARD, revision=2, to_stage="merged", status="done")
+    run(service._process_owner(OWNER))
+
+    assert len(adapter.prompt_calls) == 1  # nothing new was dispatched
+    assert all(row["state"] != "active" for row in service.store.list_execs(OWNER))
+    notices = service.store.list_notices(OWNER)
+    assert len(notices) == 1 and "human decision" in notices[0]["detail"]
+
+
+def test_a_queued_idle_pool_keeps_its_candidates_and_dispatches_on_retry(tmp_path):
+    """A busy pool queues; when a member frees up the retry must route to it."""
+    clock = ManualClock()
+    adapter = RecordingDispatchAdapter(idle=set())  # whole pool busy
+    board, service, adapter, _rule = merged_batch_service(
+        tmp_path, adapter=adapter, clock=clock
+    )
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+
+    execs = service.store.list_execs(OWNER)
+    assert len(execs) == 1 and execs[0]["state"] == "active"  # queued, not failed
+    assert adapter.prompt_calls == []
+
+    adapter._idle = None  # ajiao is free again
+    clock.advance(2.0)
+    run(service._process_owner(OWNER))
+
+    assert len(adapter.prompt_calls) == 1
+    assert adapter.prompt_calls[0]["target_agent"] == "ajiao"
+    # Accepted on the retry, so the one-stage workflow completed normally.
+    assert service.store.list_execs(OWNER)[0]["state"] == "completed"
+
+
+def test_a_batch_is_counted_only_once_a_queued_dispatch_succeeds(tmp_path):
+    """The ledger follows the ACCEPTED dispatch, even when it lands on a retry."""
+    clock = ManualClock()
+    adapter = RecordingDispatchAdapter(idle=set())
+    board, service, adapter, rule = merged_batch_service(
+        tmp_path, adapter=adapter, clock=clock
+    )
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+    assert batch_receipts(service, rule) == []  # nothing accepted yet
+
+    adapter._idle = None
+    clock.advance(2.0)
+    run(service._process_owner(OWNER))
+    assert len(adapter.prompt_calls) == 1
+    assert {row["card_id"] for row in batch_receipts(service, rule)} == {
+        "c1", "c2", "c3", "c4",
+    }
+
+    # The fifth card must not re-open a batch over the four already counted.
+    enter_merged(board, service, "c5", start=5)
+    assert len(adapter.prompt_calls) == 1
+
+
+def test_a_page_of_transitions_never_deletes_the_batch_it_just_wrote(tmp_path):
+    """Four transitions in one page: the later three are not re-entries.
+
+    The batch is computed from the board's snapshot, which already shows every
+    card in the stage, so each row carries the revision the older events in the
+    same page also describe. Clearing on any transition deleted three rows and
+    let the fifth card open a second batch over c2..c5.
+    """
+    board, service, adapter, rule = merged_batch_service(tmp_path)
+
+    for offset, card_id in enumerate(("c1", "c2", "c3", "c4"), start=1):
+        board.append(card_id=card_id, revision=offset, to_stage="merged", status="done")
+    run(service._process_owner(OWNER))
+
+    assert len(adapter.prompt_calls) == 1
+    assert {row["card_id"] for row in batch_receipts(service, rule)} == {
+        "c1", "c2", "c3", "c4",
+    }
+
+    board.append(card_id="c5", revision=5, to_stage="merged", status="done")
+    run(service._process_owner(OWNER))
+    assert len(adapter.prompt_calls) == 1  # one new card is below the threshold
+
+
+def test_a_waiting_batch_holds_its_cards_so_a_fifth_cannot_open_a_second(tmp_path):
+    """While the pool is busy the queued batch owns its four cards."""
+    clock = ManualClock()
+    adapter = RecordingDispatchAdapter(idle=set())  # whole pool busy
+    board, service, adapter, rule = merged_batch_service(
+        tmp_path, adapter=adapter, clock=clock
+    )
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+    assert batch_receipts(service, rule) == []  # queued, not accepted
+
+    enter_merged(board, service, "c5", start=5)
+
+    execs = service.store.list_execs(OWNER)
+    assert len(execs) == 1, "the fifth card must not build a second batch"
+    assert execs[0]["state"] == "active"
+    assert adapter.prompt_calls == []
+
+    adapter._idle = None  # the pool frees up
+    clock.advance(2.0)
+    run(service._process_owner(OWNER))
+
+    assert len(adapter.prompt_calls) == 1
+    assert "batch 4:" in adapter.prompt_calls[0]["text"]
+    assert {row["card_id"] for row in batch_receipts(service, rule)} == {
+        "c1", "c2", "c3", "c4",
+    }
+
+
+def test_a_settled_batch_stops_reserving_its_cards(tmp_path):
+    """Reservations are derived from live batches; a failed one releases them."""
+    from hal.service import _batch_reservations
+
+    clock = ManualClock()
+    adapter = RecordingDispatchAdapter(idle=set())
+    board, service, adapter, _rule = merged_batch_service(
+        tmp_path, adapter=adapter, clock=clock
+    )
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+
+    active = service.store.list_active_execs(OWNER)
+    assert {row["card_id"] for row in _batch_reservations(active)} == {
+        "c1", "c2", "c3", "c4",
+    }
+
+    assert service.store.fail_exec_if_active(
+        owner_id=OWNER, exec_id=active[0]["exec_id"], detail="pool never freed"
+    )
+    assert _batch_reservations(service.store.list_active_execs(OWNER)) == []
+
+
+def test_a_same_stage_ordinary_rule_never_suppresses_the_batch_test(tmp_path):
+    """The gate blocks the advancing rule, not the rule that only counts."""
+    board = FakeBoard(stages=GATED_STAGES)
+    service, adapter = make_service(tmp_path, board=board)
+    ordinary = make_rule(
+        service,
+        'if #whiteboard_stage where [project="Hashi", to_stage="merged"] '
+        'then @mimi $prompt "advance {card_id}".',
+        name="ordinary",
+    )
+    enable(service, ordinary)
+    batch = make_rule(service, BATCH_RULE, name="batch")
+    enable(service, batch)
+
+    for offset, card_id in enumerate(("c1", "c2", "c3", "c4"), start=1):
+        board.append(card_id=card_id, revision=offset, to_stage="merged", status="done")
+    run(service._process_owner(OWNER))
+
+    # Exactly the batch test ran; the ordinary rule was held by the gate.
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["ajiao"]
+    assert "batch 4:" in adapter.prompt_calls[0]["text"]
+    notices = service.store.list_notices(OWNER)
+    assert notices and all("human decision" in row["detail"] for row in notices)
+    assert service.store.list_batch_receipts(OWNER, batch["rule_id"], 0)
+
+
+def test_only_a_newer_entry_clears_a_counted_card(tmp_path):
+    """Re-entry is proven by a newer revision, not by any transition."""
+    board, service, adapter, rule = merged_batch_service(tmp_path)
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+    assert len(batch_receipts(service, rule)) == 4
+
+    # The same revision re-delivered is not a new entry.
+    run(
+        service._apply_whiteboard_trigger(
+            OWNER,
+            whiteboard_event_trigger(
+                {
+                    "card_id": "c1",
+                    "revision": 1,
+                    "to_stage": "merged",
+                    "project": "Hashi",
+                    "seq": 99,
+                }
+            ),
+            [],
+        )
+    )
+    assert len(batch_receipts(service, rule)) == 4
+
+    # A genuinely newer entry clears only that card's row.
+    run(
+        service._apply_whiteboard_trigger(
+            OWNER,
+            whiteboard_event_trigger(
+                {
+                    "card_id": "c1",
+                    "revision": 80,
+                    "to_stage": "merged",
+                    "project": "Hashi",
+                    "seq": 100,
+                }
+            ),
+            [],
+        )
+    )
+    assert {row["card_id"] for row in batch_receipts(service, rule)} == {
+        "c2", "c3", "c4",
+    }
+
+
+def test_an_ordinary_edit_never_re_counts_a_dispatched_card(tmp_path):
+    """A new next_step raises the revision; it is not a re-entry into the stage."""
+    board, service, adapter, _rule = merged_batch_service(tmp_path)
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+    assert len(adapter.prompt_calls) == 1
+
+    # Two already-counted cards are edited: revision rises, stage unchanged.
+    board.set_card("c1", revision=41, next_step="edited")
+    board.set_card("c2", revision=42, next_step="edited")
+    enter_merged(board, service, "c5", "c6", start=5)
+
+    # Two genuinely new cards are below the threshold: no premature second batch.
+    assert len(adapter.prompt_calls) == 1
+
+
+def test_a_card_that_re_enters_the_stage_counts_again(tmp_path):
+    """Leaving and coming back is new work: the transition clears its row."""
+    board, service, adapter, _rule = merged_batch_service(tmp_path)
+
+    enter_merged(board, service, "c1", "c2", "c3", "c4")
+    assert len(adapter.prompt_calls) == 1
+
+    enter_merged(board, service, "c5", "c6", "c7", start=5)
+    assert len(adapter.prompt_calls) == 1  # three un-counted cards: below 4
+
+    board.append(card_id="c1", revision=50, from_stage="merged", to_stage="in_review")
+    run(service._process_owner(OWNER))
+    board.append(card_id="c1", revision=51, from_stage="in_review", to_stage="merged",
+                 status="done")
+    run(service._process_owner(OWNER))
+
+    assert len(adapter.prompt_calls) == 2
+    second = adapter.prompt_calls[1]["text"]
+    assert "batch 4:" in second
+    for card_id in ("c1", "c5", "c6", "c7"):
+        assert card_id in second
+
+
+def test_a_halted_live_chain_never_suppresses_the_batch_test(tmp_path):
+    """Card 4 still running its old review flow must not hide its own batch.
+
+    The gate stopping that live chain and the batch test starting are two
+    separate judgments made from the same event: keeping the stop must never
+    swallow the observer's dispatch, or the merged cards wait for a later
+    board change that may never come.
+    """
+    board = FakeBoard(
+        stages={
+            "merged": {"key": "merged", "human_gate": True},
+            "in_review": {"key": "in_review"},
+        }
+    )
+    service, adapter = make_service(tmp_path, board=board)
+    enable(service, make_rule(service, CHAIN_RULE, name="chain"))
+    batch = make_rule(service, BATCH_RULE, name="batch")
+    enable(service, batch)
+
+    for offset, card_id in enumerate(("c1", "c2", "c3"), start=1):
+        board.append(card_id=card_id, revision=offset, to_stage="merged", status="done")
+        run(service._process_owner(OWNER))
+    assert adapter.prompt_calls == []
+
+    # Card 4 enters review: its reviewer run is the "old review flow" still live.
+    board.append(card_id="c4", revision=4, to_stage="in_review")
+    run(service._process_owner(OWNER))
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["may"]
+
+    # It then moves to the gated stage: the chain stops, the batch starts.
+    board.append(card_id="c4", revision=5, to_stage="merged", status="done")
+    run(service._process_owner(OWNER))
+
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["may", "ajiao"]
+    assert "batch 4:" in adapter.prompt_calls[-1]["text"]
+    assert service.store.list_batch_receipts(OWNER, batch["rule_id"], 0)
+    assert all(row["state"] != "active" for row in service.store.list_execs(OWNER))
+    notices = service.store.list_notices(OWNER)
+    assert notices and any("human decision" in row["detail"] for row in notices)
+
+
+def test_the_stop_comment_is_readable_chinese(tmp_path):
+    """The comment posted to the board must carry the real copy, not mojibake."""
+    board = FakeBoard(stages={"merged": {"key": "merged", "human_gate": True}})
+    service, adapter = make_service(tmp_path, board=board)
+    rule = make_rule(
+        service,
+        'if #whiteboard_stage where [to_stage="merged"] then @{reviewer} $prompt "merge it".',
+    )
+    enable(service, rule)
+    board.append(
+        card_id=CARD, revision=7, from_stage="in_review", to_stage="merged",
+        status="done", round=2, max_rounds=3,
+    )
+
+    run(service._process_owner(OWNER))
+
+    assert len(board.comments) == 1
+    body = board.comments[0][1]
+    assert body == (
+        "**HAL 停止自动接力**：自动接力已停止："
+        "stage merged requires a human decision。"
+        f"卡片 {CARD}（Hashi，in_review → merged，第 2/3 轮）"
+    )
+    assert "\ufffd" not in body
+    assert "è‡" not in body
+    assert "â€" not in body
+
+
+def test_a_mixed_script_blocks_its_advancing_workflow_but_runs_its_batch(tmp_path):
+    """The exemption is per workflow: one script, one blocked, one dispatched.
+
+    Running the whole script through the observer path dispatched the advancing
+    workflow past the gate and left a FAILED execution behind for a card the gate
+    had just refused. Only the counting workflow may pass here.
+    """
+    board = FakeBoard(stages=GATED_STAGES)
+    service, adapter = make_service(tmp_path, board=board)
+    rule = make_rule(
+        service,
+        'define @@qa = [@ajiao, @mimi].\n'
+        'if #whiteboard_stage where [project="Hashi", to_stage="merged"] '
+        'then @may $prompt "advance {card_id}".\n'
+        'if #whiteboard_stage where [project="Hashi", to_stage="merged", '
+        'stage_count>=4] then @idle(@@qa) $prompt "batch {stage_count}: {batch_cards}".',
+        name="mixed",
+    )
+    enable(service, rule)
+
+    for offset, card_id in enumerate(("c1", "c2", "c3", "c4"), start=1):
+        board.append(card_id=card_id, revision=offset, to_stage="merged", status="done")
+    run(service._process_owner(OWNER))
+
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["ajiao"]
+    assert "batch 4:" in adapter.prompt_calls[0]["text"]
+    execs = service.store.list_execs(OWNER)
+    assert execs and all(row["state"] == "completed" for row in execs)
+    assert all("board" not in (row.get("detail") or "") for row in execs)
+    notices = service.store.list_notices(OWNER)
+    assert notices and any("human decision" in row["detail"] for row in notices)
