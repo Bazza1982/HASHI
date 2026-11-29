@@ -2168,9 +2168,13 @@ class FlexibleAgentRuntime:
                         await self.enqueue_request(chat_id, prompt, "startup", "Startup bootstrap", silent=True)
 
     async def _reply_text(self, update: Update, text: str, **kwargs):
-        from orchestrator.admin_local_testing import local_command_capture
+        from orchestrator.admin_local_testing import (
+            local_command_capture,
+            local_command_late_capture,
+        )
         from orchestrator.telegram_delivery_errors import telegram_request_not_submitted
 
+        late_publication_id = kwargs.pop("_late_publication_id", None)
         capture = local_command_capture(self)
         if capture is not None:
             sent = await capture.capture_send(update.effective_chat.id, text, **kwargs)
@@ -2189,6 +2193,27 @@ class FlexibleAgentRuntime:
                 }
             )
             return sent
+        late_capture = local_command_late_capture(self, update)
+        if late_capture is not None:
+            # The command already returned its response: its synchronous
+            # rendition is closed. Publish the late notice on the same Session
+            # route with a stable id instead of writing into that dead capture.
+            late_parse_mode = str(kwargs.get("parse_mode") or "").strip().casefold()
+            late_content_format = (
+                "telegram-html"
+                if late_parse_mode == "html"
+                else "markdown"
+                if late_parse_mode in {"markdown", "markdownv2"}
+                else "plain-text"
+            )
+            stable_id = late_publication_id or "late_" + hashlib.sha256(
+                f"{getattr(update, 'update_id', '')}\0{text}".encode("utf-8")
+            ).hexdigest()
+            return await late_capture.publish_late_notice(
+                text,
+                publication_id=stable_id,
+                content_format=late_content_format,
+            )
         from orchestrator.telegram_silent import suppressed
 
         if suppressed(self):
@@ -4820,7 +4845,12 @@ class FlexibleAgentRuntime:
                     cause=ui_language.tr(cause_key, locale=locale),
                     count=result.failure_count,
                 )
-                await self._reply_text(update, f"⚠️ {warning}")
+                await self._reply_text(
+                    update,
+                    f"⚠️ {warning}",
+                    _late_publication_id="%s:language-menu:%s"
+                    % (getattr(update, "update_id", "") or "local", generation),
+                )
 
         tasks = getattr(self, "_language_menu_sync_tasks", None)
         if not isinstance(tasks, set):
@@ -4828,7 +4858,24 @@ class FlexibleAgentRuntime:
             self._language_menu_sync_tasks = tasks
         task = asyncio.create_task(run(), name=f"language-menu-sync:{key}:{generation}")
         tasks.add(task)
-        task.add_done_callback(tasks.discard)
+
+        def finished(done: asyncio.Task) -> None:
+            tasks.discard(done)
+            if done.cancelled():
+                return
+            failure = done.exception()
+            if failure is None:
+                return
+            getattr(
+                self, "logger", logging.getLogger("FlexRuntime.LanguageMenuSync")
+            ).warning(
+                "Language menu sync for chat %s failed after the command returned (%s): %s",
+                key,
+                type(failure).__name__,
+                failure,
+            )
+
+        task.add_done_callback(finished)
 
     async def cmd_language(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
