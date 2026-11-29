@@ -14,7 +14,7 @@ import pytest
 
 from adapters import her_v2_provider
 from adapters.her_v2_provider import HashiStageProvider
-from orchestrator import runtime_model_selection
+from orchestrator import runtime_model_selection, ui_language
 from orchestrator.config import FlexibleAgentConfig, GlobalConfig
 from orchestrator.flexible_backend_manager import FlexibleBackendManager
 from orchestrator.her_v2.config import HERv2Config, ProviderProfile
@@ -407,4 +407,98 @@ def test_named_provider_without_a_credential_stays_keyless(tmp_path):
     )
 
     assert manager._resolve_api_key(ENGINE, cfg) is None
+
+
+def test_deleted_saved_provider_keeps_its_identity_after_reload(tmp_path):
+    """A saved Provider removed afterwards must never be swapped silently.
+
+    The reviewer's reproduction: /config saves ``relay_cloud``, the Provider is
+    deleted, the manager reloads, and the next normal run used ``vllm_lan``
+    (the configured default) while the menu showed it as the current choice.
+    """
+
+    secrets = {"her-provider-vllm-lan-key": "sk-lan"}
+    manager = _manager(tmp_path, main_provider_id="vllm_lan", secrets=secrets)
+    manager.apply_her_v3_target(manager.prepare_her_v3_provider("relay_cloud"))
+
+    # The Provider is removed from the instance and from the allowlist.
+    survivors = {"vllm_lan": {
+        "engine": ENGINE,
+        "status": "stable",
+        "models": [MODEL],
+        "base_url": "http://10.0.0.9:8000/v1",
+        "api_key_secret": "her-provider-vllm-lan-key",
+    }}
+    manager.global_config.her_providers = {"providers": survivors}
+    manager.config.allowed_backends[0]["her_v2"]["v3_provider_allowlist"] = [
+        "vllm_lan"
+    ]
+    reloaded = FlexibleBackendManager(
+        manager.config, manager.global_config, secrets=secrets
+    )
+
+    target = reloaded.get_her_v3_target()
+    assert target.provider_id == "relay_cloud"
+    assert target.provider == ENGINE
+    assert target.model == MODEL
+
+    runtime = SimpleNamespace(backend_manager=reloaded)
+    menu = runtime_model_selection.her_v3_provider_menu_text(runtime)
+    assert "relay_cloud" in menu
+    assert (
+        ui_language.tr("menu.provider.selection_expired", provider="relay_cloud")
+        in menu
+    )
+
+    # The normal backend build keeps the saved identity in both lanes, so the
+    # call fails with an explanation instead of running on another Provider.
+    adapter_cfg = reloaded._build_adapter_config(
+        "her-v2", reloaded.config.allowed_backends[0]
+    )
+    parsed = HERv2Config.from_mapping(adapter_cfg.extra["her_v2"])
+    assert parsed.profiles["main"].provider_id == "relay_cloud"
+    assert parsed.profiles["auxiliary"].provider_id == "relay_cloud"
+    with pytest.raises(ValueError, match="relay_cloud"):
+        reloaded.create_herv3_provider_backend(
+            ENGINE, target_model=MODEL, provider_id="relay_cloud"
+        )
+
+    # Choosing a live Provider again clears the stale identity.
+    reloaded.apply_her_v3_target(reloaded.prepare_her_v3_provider("vllm_lan"))
+    recovered = reloaded.get_her_v3_target()
+    assert recovered.provider_id == "vllm_lan"
+    assert reloaded.create_herv3_provider_backend(
+        ENGINE, target_model=MODEL, provider_id="vllm_lan"
+    ) is not None
+
+
+def test_saved_selection_keeps_its_provider_when_its_model_disappears(tmp_path):
+    """An unusable saved selection never switches to another Provider."""
+
+    manager = _manager(
+        tmp_path,
+        main_provider_id="vllm_lan",
+        allowlist=["vllm_lan", "relay_cloud"],
+    )
+    manager.apply_her_v3_target(manager.prepare_her_v3_provider("relay_cloud"))
+
+    # The Provider stays configured but stops serving the saved model.
+    manager.global_config.her_providers["providers"]["relay_cloud"] = {
+        "engine": ENGINE,
+        "status": "stable",
+        "models": ["qwen4-72b"],
+        "base_url": "https://relay.example.net/v1",
+        "api_key_secret": "her-provider-relay-cloud-key",
+    }
+    reloaded = FlexibleBackendManager(
+        manager.config, manager.global_config, secrets={}
+    )
+
+    target = reloaded.get_her_v3_target()
+    assert target.provider_id == "relay_cloud"
+    assert target.model == MODEL
+    with pytest.raises(ValueError, match="not available"):
+        reloaded.prepare_her_v3_model(MODEL)
+
+
 # HASHI-Fingerprint: hfp_29847c8e7e4e4c1f900c43deb80b46a4

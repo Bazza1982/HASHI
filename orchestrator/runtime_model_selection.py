@@ -299,10 +299,18 @@ def her_v3_provider_menu_text(runtime) -> str:
             available.append(label)
         else:
             unavailable.append((label, str(option.get("reason") or "unavailable")))
+    # A saved selection keeps its Provider id after that Provider is removed,
+    # so name it as unusable instead of showing it like a working choice.
+    expired_provider = ""
+    current_identity = _her_v3_target_identity(target)
+    if str(getattr(target, "provider_id", "") or "").strip():
+        if _her_v3_option_for_target(runtime.backend_manager, target) is None:
+            expired_provider = current_identity
     return runtime_menu_views.her_v3_provider_menu_text(
-        current_provider=_her_v3_target_identity(target),
+        current_provider=current_identity,
         available=available,
         unavailable=unavailable,
+        selection_expired=expired_provider,
     )
 
 

@@ -742,6 +742,17 @@ class FlexibleBackendManager:
                 f"uses adapter {configured_engine!r}, not {target.provider!r}"
             )
 
+    def _her_v3_saved_target(self) -> HERv3ModelTarget | None:
+        """Resolve exactly what the user last saved; ``None`` when unreadable."""
+
+        try:
+            return resolve_v3_target(
+                self._her_v3_base_config(),
+                self._her_v3_configuration_override,
+            )
+        except (TypeError, ValueError):
+            return None
+
     def get_her_v3_target(self) -> HERv3ModelTarget:
         override = self._her_v3_configuration_override
         try:
@@ -749,6 +760,20 @@ class FlexibleBackendManager:
             self._validate_her_v3_target(target)
             return target
         except (TypeError, ValueError) as exc:
+            saved = self._her_v3_saved_target()
+            provider_id = str(getattr(saved, "provider_id", "") or "").strip()
+            if provider_id:
+                # A saved selection keeps its identity when it can no longer
+                # run: menus show that Provider, and every write or call
+                # resolves the identity exactly and refuses by name. Switching
+                # to another Provider here is what hid a deleted Provider.
+                self.logger.warning(
+                    "HERV3 saved Provider %r cannot be used: %s; "
+                    "select a Provider again",
+                    provider_id,
+                    exc,
+                )
+                return saved
             if override is not None:
                 self.logger.warning(
                     "Ignoring invalid persisted HERV3 model target: %s",
@@ -758,32 +783,34 @@ class FlexibleBackendManager:
                 target = resolve_v3_target(self._her_v3_base_config())
                 self._validate_her_v3_target(target)
                 return target
-            expired_id = self._her_v3_expired_provider_id()
-            if expired_id:
-                # The saved selection survives for reading so the menus can
-                # show what is selected and ask for a new choice; every write
-                # or execution path validates strictly and refuses.
-                self.logger.warning(
-                    "HERV3 saved Provider %r is no longer configured; "
-                    "select a Provider again",
-                    expired_id,
-                )
-                return resolve_v3_target(self._her_v3_base_config())
             raise
 
-    def _her_v3_expired_provider_id(self) -> str:
-        """Return the saved Provider id when it no longer resolves, else ''."""
+    def _her_v3_runtime_projection(
+        self,
+        raw: Mapping[str, Any],
+        target: HERv3ModelTarget,
+    ) -> dict[str, Any]:
+        """Write one target into the adapter config without losing identity.
 
-        try:
-            saved = resolve_v3_target(self._her_v3_base_config())
-        except (TypeError, ValueError):
-            return ""
-        provider_id = str(getattr(saved, "provider_id", "") or "").strip()
-        if not provider_id:
-            return ""
-        if self._her_v3_provider_option_by_id(provider_id) is not None:
-            return ""
-        return provider_id
+        A saved selection whose Provider has been removed keeps its id in both
+        lanes so the adapter refuses the call with an explanation. Normalising
+        that projection would otherwise reject the id (it left the allowlist
+        with its Provider) and the adapter would silently run on the first
+        remaining Provider instead. The widened allowlist lives only in this
+        throwaway projection; the stored configuration is untouched.
+        """
+
+        provider_id = str(getattr(target, "provider_id", "") or "").strip()
+        if (
+            not provider_id
+            or self._her_v3_provider_option_by_id(provider_id) is not None
+        ):
+            return apply_v3_target(raw, target)
+        projected = deepcopy(dict(raw))
+        allowlist = projected.get("v3_provider_allowlist")
+        if isinstance(allowlist, (list, tuple)):
+            projected["v3_provider_allowlist"] = [*allowlist, provider_id]
+        return apply_v3_target(projected, target)
 
     def prepare_her_v3_provider(self, provider: str) -> HERv3ModelTarget:
         option = self._her_v3_provider_option(provider)
@@ -1533,6 +1560,9 @@ class FlexibleBackendManager:
                                 canonical_backend_engine(active_target.provider)
                                 == canonical_backend_engine(target_provider)
                             ):
+                                # An expired identity inherits too: the call
+                                # then refuses by name instead of quietly
+                                # running on another Provider.
                                 inherited_provider_id = active_id
                         selected_target = HERv3ModelTarget(
                             provider=target_provider,
@@ -1554,7 +1584,7 @@ class FlexibleBackendManager:
                         )
                     else:
                         selected_target = self.get_her_v3_target()
-                    extra["her_v2"] = apply_v3_target(
+                    extra["her_v2"] = self._her_v3_runtime_projection(
                         raw_her_v2,
                         selected_target,
                     )
