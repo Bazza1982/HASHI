@@ -13,15 +13,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
 
 import pytest
 
 from hal import HALSyntaxError, compile_hal, event_availability, validate_script
-from hal.dispatch import DispatchResult, RecordingDispatchAdapter
+from hal.dispatch import DispatchResult, GatewayDispatchAdapter, RecordingDispatchAdapter
 from hal.runtime import rework_budget_exhausted, rework_budget_reason
 from hal.service import HalService, trusted_human_run
 from hal.store import HalStore
 from orchestrator.automation_events import terminal_events_page
+from orchestrator.runtime_session import accept_request
 
 OWNER = "user:7"
 CARD = "card-1"
@@ -69,13 +71,16 @@ class TimingOutTakeoverAdapter(RecordingDispatchAdapter):
         self.target = str(target).casefold().lstrip("@")
         self.timed_out = False
 
-    async def dispatch_prompt(self, *, target_agent, text, idempotency_key, exec_id, stage):
+    async def dispatch_prompt(
+        self, *, target_agent, text, idempotency_key, exec_id, stage, takeover_round=None,
+    ):
         result = await super().dispatch_prompt(
             target_agent=target_agent,
             text=text,
             idempotency_key=idempotency_key,
             exec_id=exec_id,
             stage=stage,
+            takeover_round=takeover_round,
         )
         if not self.timed_out and str(target_agent).casefold().lstrip("@") == self.target:
             self.timed_out = True
@@ -92,13 +97,16 @@ class RefusingTakeoverAdapter(RecordingDispatchAdapter):
         super().__init__()
         self.refused = str(refused).casefold()
 
-    async def dispatch_prompt(self, *, target_agent, text, idempotency_key, exec_id, stage):
+    async def dispatch_prompt(
+        self, *, target_agent, text, idempotency_key, exec_id, stage, takeover_round=None,
+    ):
         result = await super().dispatch_prompt(
             target_agent=target_agent,
             text=text,
             idempotency_key=idempotency_key,
             exec_id=exec_id,
             stage=stage,
+            takeover_round=takeover_round,
         )
         if str(target_agent).casefold() == self.refused:
             return DispatchResult(
@@ -120,13 +128,16 @@ class BoardBlinkOnAcceptanceAdapter(TimingOutTakeoverAdapter):
         self.board = board
         self.armed = False
 
-    async def dispatch_prompt(self, *, target_agent, text, idempotency_key, exec_id, stage):
+    async def dispatch_prompt(
+        self, *, target_agent, text, idempotency_key, exec_id, stage, takeover_round=None,
+    ):
         result = await super().dispatch_prompt(
             target_agent=target_agent,
             text=text,
             idempotency_key=idempotency_key,
             exec_id=exec_id,
             stage=stage,
+            takeover_round=takeover_round,
         )
         if (
             result.accepted
@@ -266,9 +277,13 @@ class RealFeed:
         source: str = "telegram",
         sender_kind: str | None = "human_or_client",
         kind: str = "run.completed",
+        takeover_round: int | None = None,
     ) -> None:
         session_id = self._session(agent_id)
         context = {} if sender_kind is None else {"sender": {"kind": sender_kind}}
+        if takeover_round is not None:
+            assert source == "hal"
+            context["hal_takeover_round"] = takeover_round
         accepted = self.store.accept_run(
             session_id=session_id,
             owner_id=OWNER,
@@ -822,7 +837,7 @@ def test_a_takeover_first_seen_on_the_durable_feed_commits_its_batch(tmp_path):
     exec_id, key = _queue_a_timed_out_takeover(board, service)
 
     # The Run behind that timeout DID complete: the feed is the proof.
-    feed.add_event(agent_id="mimi", key=key)
+    feed.add_event(agent_id="mimi", key=key, source="hal", takeover_round=3)
     run(service._process_owner(OWNER))
 
     record = service.store.get_card_rework(OWNER, CARD)
@@ -913,13 +928,14 @@ def test_a_receipt_that_outlived_the_crash_still_commits_the_takeover(tmp_path):
         payload=pending["payload"],
         state="dispatched",
         detail="prompt accepted (completed run observed)",
+        accepted_round=3,
     )
     assert service.store.get_card_rework(OWNER, CARD) is None
     assert (service.store.get_card_escalation(OWNER, CARD) or {}).get("exec_id") == exec_id
 
     # Restart on the SAME databases: the dispatched receipt must first repair
     # the takeover it proves, and only then advance the execution.
-    feed.add_event(agent_id="mimi", key=key)
+    feed.add_event(agent_id="mimi", key=key, source="hal", takeover_round=3)
     restarted, _ = make_service(tmp_path, board=board, feed=feed.store, adapter=adapter)
     run(restarted._process_owner(OWNER))
 
@@ -993,6 +1009,87 @@ def test_a_retry_accepted_later_opens_the_batch_where_the_takeover_started(tmp_p
     assert len(takeover_execs) == 1
 
 
+@pytest.mark.parametrize("first_landed", [True, False])
+def test_same_key_retry_uses_the_run_that_first_accepted(tmp_path, first_landed):
+    board = FakeBoard(stages=BUDGET_STAGES)
+    feed = RealFeed(tmp_path / "sessions.db")
+    now = [1000.0]
+    admissions = []
+
+    class Runtime:
+        name = "mimi"
+        global_config = SimpleNamespace(owner_scope_id=OWNER)
+        session_store = feed.store
+
+        async def enqueue_api_text(self, text, *, source, chat_id, idempotency_key,
+                                   request_metadata, **_):
+            attempt = len(admissions) + 1
+            if first_landed or attempt > 1:
+                _, accepted, *_ = accept_request(
+                    self, request_id=f"rescue-{attempt}", chat_id=chat_id, prompt=text,
+                    source=source, request_metadata=request_metadata, request_content=None,
+                    idempotency_key=idempotency_key,
+                )
+            else:
+                accepted = None
+            admissions.append((request_metadata["hal_takeover_round"], accepted))
+            if attempt == 1:
+                raise TimeoutError("takeover dispatch timed out")
+            return accepted.request_id
+
+    gateway = GatewayDispatchAdapter(SimpleNamespace(
+        _runtime_map=lambda: {"mimi": Runtime()}, session_store=feed.store,
+    ))
+
+    class TakeoverAdapter(RecordingDispatchAdapter):
+        async def dispatch_prompt(self, *, target_agent, text, idempotency_key, exec_id,
+                                  stage, takeover_round=None):
+            kwargs = dict(target_agent=target_agent, text=text, idempotency_key=idempotency_key,
+                          exec_id=exec_id, stage=stage, takeover_round=takeover_round)
+            if takeover_round is not None:
+                return await gateway.dispatch_prompt(**kwargs)
+            return await super().dispatch_prompt(**kwargs)
+
+    adapter = TakeoverAdapter()
+    service, _ = make_service(
+        tmp_path, board=board, feed=feed.store, adapter=adapter, clock=lambda: now[0],
+    )
+    enable(service, make_rule(service, REWORK_RULE, name="rework"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
+    exec_id, key = _queue_a_timed_out_takeover(board, service)
+
+    board.append(card_id=CARD, revision=4, to_stage="changes_requested", round=4,
+                 max_rounds=1, implementer="mimi")
+    run(service._process_owner(OWNER))
+    now[0] += 120
+    run(service._process_owner(OWNER))
+
+    (first_round, first), (retry_round, retry) = admissions
+    assert (first_round, retry_round) == (3, 4)
+    assert retry.replayed is first_landed
+    if first_landed:
+        assert first.run_id == retry.run_id
+    stored_run = feed.store.get_run_by_request(retry.request_id, owner_id=OWNER, agent_id="mimi")
+    assert stored_run["idempotency_key"] == key
+    baseline = 3 if first_landed else 4
+    assert stored_run["message_context"]["hal_takeover_round"] == baseline
+    assert service.store.get_receipt(exec_id, 0)["accepted_round"] == baseline
+    assert service.store.get_card_rework(OWNER, CARD)["baseline"] == baseline
+
+    for revision, round_number in enumerate((baseline + 1, baseline + 2), start=5):
+        board.append(card_id=CARD, revision=2 * revision, from_stage="changes_requested",
+                     to_stage="in_review", round=round_number - 1, max_rounds=1, implementer="mimi")
+        run(service._process_owner(OWNER))
+        board.append(card_id=CARD, revision=2 * revision + 1, to_stage="changes_requested",
+                     round=round_number, max_rounds=1, implementer="mimi")
+        run(service._process_owner(OWNER))
+
+    assert [c["target_agent"] for c in adapter.prompt_calls if "rework " in c["text"]] == [
+        "lily", "mimi",
+    ]
+    assert len(admissions) == 2
+
+
 def test_a_late_receipt_opens_the_batch_where_the_prompt_was_sent(tmp_path):
     """A rescue sent at round 3 keeps round 3 as its start line, however late
     HAL learns that it landed.
@@ -1020,7 +1117,7 @@ def test_a_late_receipt_opens_the_batch_where_the_prompt_was_sent(tmp_path):
     board.append(card_id=CARD, revision=5, to_stage="changes_requested",
                  round=4, max_rounds=1, implementer="mimi")
 
-    feed.add_event(agent_id="mimi", key=key)
+    feed.add_event(agent_id="mimi", key=key, source="hal", takeover_round=3)
     run(service._process_owner(OWNER))
 
     record = service.store.get_card_rework(OWNER, CARD)
@@ -1113,15 +1210,8 @@ def test_a_legacy_queue_row_never_orders_a_second_rescue(tmp_path):
     enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
 
     exec_id, key = _queue_a_timed_out_takeover(board, service)
-    # The row predates the evidence column: accepted, but undateable.
-    with service.store._conn:
-        service.store._conn.execute(
-            "UPDATE hal_card_escalation SET dispatch_round=NULL "
-            "WHERE owner_id=? AND card_id=?",
-            (OWNER, CARD),
-        )
-
-    feed.add_event(agent_id="mimi", key=key)
+    # An older Run was accepted before it could carry the takeover round.
+    feed.add_event(agent_id="mimi", key=key, source="hal")
     run(service._process_owner(OWNER))
 
     # Nothing was guessed: no batch, no spent one-shot, the row still queued.

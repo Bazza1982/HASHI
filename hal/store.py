@@ -23,6 +23,7 @@ from hal.runtime import (
     RECEIPT_FAILED,
     program_to_json,
 )
+from orchestrator.automation_events import hal_takeover_round
 
 _LOCK = threading.Lock()
 _WAL_PRAGMAS = ("PRAGMA journal_mode=WAL;", "PRAGMA synchronous=NORMAL;")
@@ -76,6 +77,7 @@ CREATE TABLE IF NOT EXISTS hal_dispatch_receipts (
     detail          TEXT,
     attempts        INTEGER NOT NULL DEFAULT 0,
     next_retry_at   REAL,
+    accepted_round  INTEGER,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL,
     PRIMARY KEY (exec_id, stage)
@@ -151,17 +153,11 @@ CREATE TABLE IF NOT EXISTS hal_card_rework (
 -- ACCEPTED; until then this row is what lets exactly that execution past the
 -- fuse it is trying to relieve. A takeover that is rejected forever leaves no
 -- row behind: the one-shot stays unspent and the original fuse stays closed.
--- ``dispatch_round`` is the card round observed when the dispatch was ADMITTED.
--- It is the only start line the new batch may use: re-reading the card later
--- (late receipt) over-credits the rescuer, and reading it after a board outage
--- under-credits. Written in the same transaction as the pending receipt, so a
--- crash can never leave an admitted attempt without its evidence.
 CREATE TABLE IF NOT EXISTS hal_card_escalation (
     owner_id   TEXT NOT NULL,
     card_id    TEXT NOT NULL,
     exec_id    TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    dispatch_round INTEGER,
     PRIMARY KEY (owner_id, card_id)
 );
 """
@@ -190,7 +186,6 @@ class HalStore:
             self._migrate_rule_migration_key()
             self._migrate_receipt_retry()
             self._migrate_whiteboard_source()
-            self._migrate_escalation_dispatch_round()
             self._conn.commit()
 
     def _migrate_exec_dedupe_index(self) -> None:
@@ -261,27 +256,8 @@ class HalStore:
             "ON hal_rules(owner_id, migration_key)"
         )
 
-    def _migrate_escalation_dispatch_round(self) -> None:
-        """Add the dispatch-round evidence to pre-existing takeover queues.
-
-        A queue row written by an older version has no recorded round. Such a
-        row can still be committed the old way only by guessing a start line,
-        so it is left ``NULL``: the commit refuses it and the card waits for a
-        human instead of being handed a batch nobody can date.
-
-        Caller must already hold ``_LOCK`` (this runs inside ``__init__``).
-        """
-        cols = {
-            row["name"]
-            for row in self._conn.execute("PRAGMA table_info(hal_card_escalation)")
-        }
-        if "dispatch_round" not in cols:
-            self._conn.execute(
-                "ALTER TABLE hal_card_escalation ADD COLUMN dispatch_round INTEGER"
-            )
-
     def _migrate_receipt_retry(self) -> None:
-        """Add bounded-retry bookkeeping to pre-existing receipt stores."""
+        """Add retry bookkeeping and accepted takeover evidence to older stores."""
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(hal_dispatch_receipts)")}
         if "attempts" not in cols:
             self._conn.execute(
@@ -290,6 +266,10 @@ class HalStore:
         if "next_retry_at" not in cols:
             self._conn.execute(
                 "ALTER TABLE hal_dispatch_receipts ADD COLUMN next_retry_at REAL"
+            )
+        if "accepted_round" not in cols:
+            self._conn.execute(
+                "ALTER TABLE hal_dispatch_receipts ADD COLUMN accepted_round INTEGER"
             )
 
     def close(self):
@@ -703,17 +683,28 @@ class HalStore:
         detail: str | None,
         attempts: int | None = None,
         next_retry_at: float | None = None,
+        accepted_round: int | None = None,
     ) -> None:
         """Persist a dispatch receipt.
 
         ``attempts`` and ``next_retry_at`` are only written when explicitly
         supplied; omitted values leave the existing bookkeeping untouched so a
-        pre-dispatch state write can never reset a retry counter.
+        pre-dispatch state write can never reset a retry counter. The first
+        accepted takeover round is preserved with the dispatched receipt.
         """
         now = _now()
         attempts_val = 0 if attempts is None else int(attempts)
         next_retry_val = None if next_retry_at is None else float(next_retry_at)
+        accepted_round = (
+            hal_takeover_round(accepted_round)
+            if stage == 0 and kind == "prompt" and state == RECEIPT_DISPATCHED
+            else None
+        )
         update_extra = []
+        if accepted_round is not None:
+            update_extra.append(
+                "accepted_round=COALESCE(hal_dispatch_receipts.accepted_round, excluded.accepted_round)"
+            )
         if attempts is not None:
             update_extra.append("attempts=excluded.attempts")
         if next_retry_at is not None:
@@ -726,8 +717,8 @@ class HalStore:
             self._conn.execute(
                 "INSERT INTO hal_dispatch_receipts (exec_id, stage, idempotency_key, "
                 "kind, target, payload, state, detail, attempts, next_retry_at, "
-                "created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                "accepted_round, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 f"ON CONFLICT(exec_id, stage) DO UPDATE SET {conflict}",
                 (
                     exec_id,
@@ -740,6 +731,7 @@ class HalStore:
                     detail,
                     attempts_val,
                     next_retry_val,
+                    accepted_round,
                     now,
                     now,
                 ),
@@ -759,7 +751,6 @@ class HalStore:
         payload: str,
         pre_state: str,
         detail: str | None = None,
-        escalation_evidence: tuple[str, int] | None = None,
     ) -> str:
         """Atomically admit one stage dispatch.
 
@@ -767,12 +758,6 @@ class HalStore:
         and the execution is still active, then write the pre-dispatch receipt.
         This closes the window where a concurrent disable lands between the
         state check and the receipt write.
-
-        ``escalation_evidence`` is ``(card_id, round)`` when this dispatch IS
-        the queued automatic takeover. The round is written into the queue row
-        inside the SAME transaction as the receipt: an admitted attempt and the
-        round it starts at are then one fact, so no crash can leave a takeover
-        whose start line has to be guessed later.
 
         Returns one of ``admitted``, ``rule_disabled``, ``exec_not_active`` or
         ``already_terminal``. A terminal (dispatched/failed) receipt is never
@@ -820,13 +805,6 @@ class HalStore:
                     now,
                 ),
             )
-            if escalation_evidence is not None:
-                esc_card, esc_round = escalation_evidence
-                self._conn.execute(
-                    "UPDATE hal_card_escalation SET dispatch_round=? "
-                    "WHERE owner_id=? AND card_id=? AND exec_id=?",
-                    (int(esc_round), owner_id, str(esc_card), exec_id),
-                )
             self._conn.commit()
             return "admitted"
 
@@ -1056,7 +1034,7 @@ class HalStore:
             return None
         with _LOCK:
             row = self._conn.execute(
-                "SELECT owner_id, card_id, exec_id, created_at, dispatch_round "
+                "SELECT owner_id, card_id, exec_id, created_at "
                 "FROM hal_card_escalation WHERE owner_id=? AND card_id=?",
                 (owner_id, card_id),
             ).fetchone()
@@ -1079,11 +1057,10 @@ class HalStore:
         with _LOCK:
             self._conn.execute(
                 "INSERT INTO hal_card_escalation "
-                "(owner_id, card_id, exec_id, created_at, dispatch_round) "
-                "VALUES (?,?,?,?,NULL) "
+                "(owner_id, card_id, exec_id, created_at) "
+                "VALUES (?,?,?,?) "
                 "ON CONFLICT(owner_id, card_id) DO UPDATE SET "
-                "exec_id=excluded.exec_id, created_at=excluded.created_at, "
-                "dispatch_round=NULL",
+                "exec_id=excluded.exec_id, created_at=excluded.created_at",
                 (owner_id, card_id, exec_id, now),
             )
             self._conn.commit()
@@ -1106,12 +1083,8 @@ class HalStore:
     ) -> str:
         """The takeover was ACCEPTED: open its batch and spend the one shot.
 
-        The start line is the round recorded when that very dispatch was
-        admitted, read from the queue row in the same transaction that opens
-        the batch. It is deliberately NOT re-read from the board here: a late
-        receipt would find the card further along and hand the rescuer rounds
-        it never lived through, and a board outage at commit time would pin the
-        batch back to the round it was queued at.
+        Use the round from the Run that actually accepted the prompt. A retry
+        may return that same Run after the board round has moved on.
 
         Both writes happen in ONE transaction, so a crash can never leave the
         card with a reopened budget and an unspent takeover (or the reverse).
@@ -1127,16 +1100,18 @@ class HalStore:
         now = _now()
         with _LOCK:
             row = self._conn.execute(
-                "SELECT exec_id, dispatch_round FROM hal_card_escalation "
-                "WHERE owner_id=? AND card_id=?",
-                (owner_id, card_id),
+                "SELECT q.exec_id, d.accepted_round FROM hal_card_escalation AS q "
+                "LEFT JOIN hal_dispatch_receipts AS d "
+                "ON d.exec_id=q.exec_id AND d.stage=0 AND d.state=? "
+                "WHERE q.owner_id=? AND q.card_id=?",
+                (RECEIPT_DISPATCHED, owner_id, card_id),
             ).fetchone()
             if row is None:
                 return "not_queued"
             if str(row["exec_id"]) != exec_id:
                 return "stale"
-            start = row["dispatch_round"]
-            if start is None or isinstance(start, bool) or not isinstance(start, int):
+            start = hal_takeover_round(row["accepted_round"])
+            if start is None:
                 return "unbound"
             self._conn.execute(
                 "INSERT INTO hal_card_rework "

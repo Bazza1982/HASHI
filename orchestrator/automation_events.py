@@ -24,6 +24,19 @@ MAX_LIMIT = 100
 MAX_WAIT_SECONDS = 12
 
 
+def hal_takeover_round(value: Any) -> int | None:
+    """Validate the board round carried by an accepted HAL Run."""
+    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+
+def _run_context(raw: Any) -> Mapping:
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, Mapping) else {}
+
+
 def _sender_kind(raw: Any) -> str:
     """The Run's own sender kind, read from its frozen admission context.
 
@@ -33,15 +46,7 @@ def _sender_kind(raw: Any) -> str:
     which consumers must treat as "not a person" rather than assuming one.
     Only the kind is projected: no prompt text, no sender labels.
     """
-    if not raw:
-        return ""
-    try:
-        context = json.loads(raw)
-    except (TypeError, ValueError):
-        return ""
-    if not isinstance(context, Mapping):
-        return ""
-    sender = context.get("sender")
+    sender = _run_context(raw).get("sender")
     if not isinstance(sender, Mapping):
         return ""
     return str(sender.get("kind") or "").strip()
@@ -151,7 +156,7 @@ def terminal_event_for_key(store, *, owner_id: str, run_idempotency_key: str) ->
         ).fetchone()
     if row is None:
         return None
-    return {
+    event = {
         "cursor": int(row["cursor"]),
         "event_id": str(row["event_id"]),
         "type": EVENT_KINDS[str(row["kind"])],
@@ -164,6 +169,11 @@ def terminal_event_for_key(store, *, owner_id: str, run_idempotency_key: str) ->
         "run_source": str(row["run_source"] or ""),
         "sender_kind": _sender_kind(row["run_context"]),
     }
+    if event["run_source"] == "hal" and run_idempotency_key.startswith("hal:"):
+        round_number = hal_takeover_round(_run_context(row["run_context"]).get("hal_takeover_round"))
+        if round_number is not None:
+            event["hal_takeover_round"] = round_number
+    return event
 
 
 async def handle_automation_events(server, request):

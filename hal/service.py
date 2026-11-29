@@ -64,6 +64,7 @@ from hal.runtime import (
     whiteboard_stop_is_exceptional,
 )
 from hal.store import HalStore, HalStoreError
+from orchestrator.automation_events import hal_takeover_round
 
 RECEIPT_PENDING = "pending_retry"
 RECEIPT_UNKNOWN = "unknown"
@@ -1138,12 +1139,8 @@ class HalService:
         between the receipt write and this commit is repaired by the next pass
         instead of surfacing as a second rescue.
 
-        The batch's start line comes from the queue row alone — the round that
-        was recorded when THIS dispatch was admitted — so every acceptance path
-        opens the same batch no matter how late it learns. A row with no
-        recorded round (written before the evidence existed) is left untouched:
-        the fuse stays closed and a human decides, rather than the card being
-        handed a batch dated by guesswork.
+        The dispatched receipt carries the Run's original acceptance round.
+        A receipt without a round leaves the budget closed for human recovery.
         """
         context = exec_context(exec_row) or {}
         card_id = str(context.get("card_id") or "")
@@ -1621,7 +1618,8 @@ class HalService:
         return f"@{chosen}" if chosen else None
 
     async def _prompt_result(
-        self, owner_id: str, exec_row: Mapping[str, Any], directive, exec_id: str, stage: int
+        self, owner_id: str, exec_row: Mapping[str, Any], directive, exec_id: str, stage: int,
+        *, takeover_round: int | None = None,
     ) -> DispatchResult:
         target = directive.target
         idle_members = tuple(getattr(directive, "idle_members", ()) or ())
@@ -1650,11 +1648,12 @@ class HalService:
                 )
         target_name, instance = split_agent_spec(target)
         current = self._current_instance_id().casefold()
+        takeover = {"takeover_round": takeover_round} if takeover_round is not None else {}
         if target_name and instance and instance != current and self.peer is not None:
             if owner_id.startswith("enterprise:"):
                 return DispatchResult(False, False, "cross-instance HAL requires the instance owner")
             return await self.peer.dispatch_prompt(
-                instance, target_name, directive.payload, directive.idempotency_key,
+                instance, target_name, directive.payload, directive.idempotency_key, **takeover,
             )
         name, error = resolve_agent_target(target, current)
         if error:
@@ -1665,6 +1664,7 @@ class HalService:
             idempotency_key=directive.idempotency_key,
             exec_id=exec_id,
             stage=stage,
+            **takeover,
         )
 
     async def _command_result(
@@ -1754,21 +1754,9 @@ class HalService:
             )
             return False
 
-        # Evidence for a queued automatic takeover: the round the card stands at
-        # in the SAME snapshot that just authorized this dispatch. It rides in
-        # admission's transaction, so "this attempt was admitted" and "the round
-        # its batch starts at" are one fact. A late receipt then cannot re-date
-        # the batch to a later round, and a board outage after acceptance cannot
-        # pin it back to the round it was queued at. Without that evidence the
-        # takeover is held rather than sent: a rescue nobody can date would have
-        # to be guessed at commit time, which is exactly the bug.
-        #
-        # A RETRY re-dates the evidence to its own round, because a retry is only
-        # issued when no attempt is proven to have landed, and the shared
-        # idempotency key cannot say which attempt a Run belongs to. The last
-        # attempt actually issued is therefore the honest start line, and it is
-        # the one the rescuer takes over at.
-        escalation_evidence: tuple[str, int] | None = None
+        # Send the round from the card snapshot that authorized this attempt.
+        # The target Run freezes it only if this attempt is the first accepted.
+        takeover_round = None
         context = exec_context(exec_row) or {}
         evidence_card_id = str(context.get("card_id") or "")
         if evidence_card_id and stage == 0:
@@ -1776,10 +1764,8 @@ class HalService:
                 self.store.get_card_escalation, owner_id, evidence_card_id
             )
             if queued is not None and str(queued.get("exec_id") or "") == str(exec_id):
-                start_round = (card or {}).get("round")
-                if isinstance(start_round, int) and not isinstance(start_round, bool):
-                    escalation_evidence = (evidence_card_id, int(start_round))
-                else:
+                takeover_round = hal_takeover_round((card or {}).get("round"))
+                if takeover_round is None:
                     self.logger.warning(
                         "HAL holding takeover exec %s: card %s carries no usable "
                         "round to open its new batch",
@@ -1804,22 +1790,18 @@ class HalService:
             target=directive.target,
             payload=directive.payload,
             pre_state=pre_state,
-            escalation_evidence=escalation_evidence,
         )
         if admission != "admitted":
             return False
 
         if directive.kind == "prompt":
-            result = await self._prompt_result(owner_id, exec_row, directive, exec_id, stage)
+            result = await self._prompt_result(
+                owner_id, exec_row, directive, exec_id, stage, takeover_round=takeover_round,
+            )
         else:
             result = await self._command_result(exec_row, directive)
 
         if result.accepted:
-            # A queued automatic takeover becomes real HERE and only here: the
-            # receipt proves the prompt landed, so the second batch and the
-            # one-shot are committed together (and a retry commits exactly like
-            # the first attempt).
-            await self._commit_escalation_if_queued(owner_id, exec_row)
             if stage == 0:
                 # Count the batch only now that the dispatch was ACCEPTED, and
                 # at this single choke point so a batch accepted on a recovery
@@ -1838,7 +1820,12 @@ class HalService:
                 payload=directive.payload,
                 state=RECEIPT_DISPATCHED,
                 detail=result.detail,
+                accepted_round=(
+                    (result.evidence or {}).get("hal_takeover_round")
+                    if takeover_round is not None else None
+                ),
             )
+            await self._commit_escalation_if_queued(owner_id, exec_row)
             program = program_from_json(json.loads(exec_row["program_blob"]))
             workflow = program.workflows[int(exec_row["workflow_index"])]
             next_stage, state = stage_after_dispatch(stage, len(workflow))
@@ -2320,6 +2307,7 @@ class HalService:
             payload=receipt["payload"],
             state=RECEIPT_DISPATCHED,
             detail=f"prompt accepted ({outcome} run observed)",
+            accepted_round=terminal.get("hal_takeover_round"),
         )
         # A proven acceptance is a proven acceptance, however it was learned:
         # the live response and this durable terminal receipt go through the
