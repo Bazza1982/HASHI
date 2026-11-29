@@ -55,6 +55,7 @@ async def test_backend_catalogue_exposes_public_selectable_registry(tmp_path):
         "privacy_levels": [0, 1, 2],
         "providers": {
             "deepseek": {
+                "provider_id": "deepseek",
                 "engine": "deepseek",
                 "label": "deepseek",
                 "models": ["deepseek-flash", "deepseek-v4-pro"],
@@ -276,3 +277,4 @@ def test_offline_herv3_metadata_preserves_provider_model_policy(tmp_path):
     assert public["efforts"] == ["enabled", "off"]
     assert public["effort"] == "enabled"
     assert "her_v2" not in public
+# HASHI-Fingerprint: hfp_3d28725db3834f17b97e147822427bfe

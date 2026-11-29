@@ -99,7 +99,10 @@ def build_effective_backend_catalogue(rows, profiles, *, availability=None, priv
                     provider_ok, provider_reason = False, "privacy_incompatible"
                 available = bool(option["available"] and provider_ok)
                 public_provider = public_model_provider(provider)
-                providers[public_provider] = {**option, "engine": public_provider, "available": available,
+                provider_id = str(
+                    option.get("provider_id") or option.get("name") or public_provider
+                ).strip() or public_provider
+                providers[provider_id] = {**option, "provider_id": provider_id, "engine": public_provider, "available": available,
                     "reason": None if available else provider_reason or "provider_unavailable",
                     "model_efforts": {model: get_available_efforts(provider, model, allowed_backends=rows, provider=True)
                                       for model in option["models"]}}
@@ -160,11 +163,23 @@ def runtime_backend_catalogue(runtime):
         if her:
             # Current runtime Provider choices also include its persisted target,
             # configured allowlist and dynamic privacy gate.
-            live_options = {option["engine"]: option for option in manager.get_her_v3_provider_options()}
-            for engine, option in her["providers"].items():
-                live = live_options.get(canonical_model_provider(engine))
+            live_options: dict[str, dict] = {}
+            for live_option in manager.get_her_v3_provider_options():
+                for key in (
+                    live_option.get("provider_id"),
+                    live_option.get("name"),
+                    live_option.get("engine"),
+                ):
+                    text = str(key or "").strip().casefold()
+                    if text:
+                        live_options.setdefault(text, live_option)
+            for provider_key, option in her["providers"].items():
+                live = live_options.get(str(provider_key).strip().casefold()) or live_options.get(
+                    canonical_model_provider(provider_key).strip().casefold()
+                )
                 if not live or not live.get("available"):
                     option.update(available=False, reason="provider_unavailable")
         return {"ok": True, "backends": backends}
     except (ValueError, TypeError, KeyError):
         return {"ok": False, "error_code": "backend_catalogue_unavailable", "backends": {}}
+# HASHI-Fingerprint: hfp_f6c28c8f3a0a4a54a0d1560d7c1f0e69
