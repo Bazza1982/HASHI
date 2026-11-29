@@ -9,6 +9,7 @@ module-level lock keeps concurrent requests honest.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -27,6 +28,9 @@ from orchestrator.automation_events import hal_takeover_round
 
 _LOCK = threading.Lock()
 _WAL_PRAGMAS = ("PRAGMA journal_mode=WAL;", "PRAGMA synchronous=NORMAL;")
+# Canvas node binding encoded by the Workbench HAL panel. Only the shape is
+# trusted here: the Canvas document remains the authority on node existence.
+_CANVAS_MIGRATION_KEY = re.compile(r"^canvas:([^:]+):(.+)$", re.DOTALL)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS hal_rules (
@@ -39,10 +43,28 @@ CREATE TABLE IF NOT EXISTS hal_rules (
     enable_cursor INTEGER,
     wb_enable_cursor INTEGER,
     migration_key TEXT,
+    canvas_id    TEXT,
+    node_id      TEXT,
+    node_verified INTEGER NOT NULL DEFAULT 1,
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_hal_rules_owner ON hal_rules(owner_id);
+
+-- Canvas ownership and lifecycle for HAL rules. The Canvas is the single
+-- source of truth: a rule may only run while its canvas is open and is the
+-- owner's active canvas. Closing a canvas stops its rules without destroying
+-- them; deleting a canvas removes them explicitly.
+CREATE TABLE IF NOT EXISTS hal_canvases (
+    owner_id  TEXT NOT NULL,
+    canvas_id TEXT NOT NULL,
+    state     TEXT NOT NULL DEFAULT 'open',
+    active    INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, canvas_id)
+);
+CREATE INDEX IF NOT EXISTS idx_hal_canvases_active
+    ON hal_canvases(owner_id, active, state);
 
 CREATE TABLE IF NOT EXISTS hal_workflow_execs (
     exec_id          TEXT PRIMARY KEY,
@@ -180,12 +202,23 @@ class HalStore:
         with _LOCK:
             for pragma in _WAL_PRAGMAS:
                 self._conn.execute(pragma)
+            # Read BEFORE the schema script creates the table: only the single
+            # migration that introduces the Canvas registry may pick an active
+            # Canvas on the operator's behalf. Doing it on every start would
+            # silently reopen a Canvas the operator had closed.
+            canvas_registry_existed = bool(
+                self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hal_canvases'"
+                ).fetchone()
+            )
             self._conn.executescript(_SCHEMA)
             self._migrate_exec_dedupe_index()
             self._migrate_rule_enable_cursor()
             self._migrate_rule_migration_key()
             self._migrate_receipt_retry()
             self._migrate_whiteboard_source()
+            self._migrate_rule_canvas_binding(adopt_active=not canvas_registry_existed)
+            self._migrate_rule_node_verification()
             self._conn.commit()
 
     def _migrate_exec_dedupe_index(self) -> None:
@@ -256,6 +289,147 @@ class HalStore:
             "ON hal_rules(owner_id, migration_key)"
         )
 
+    def _migrate_rule_canvas_binding(self, *, adopt_active: bool = False) -> None:
+        """Add canvas ownership and enforce "no enabled rule outside a canvas".
+
+        The Canvas is the single source of truth for HAL rules. Pre-existing
+        rules gain ``canvas_id``/``node_id`` from their migration key
+        (``canvas:<canvas_id>:<node_id>``) when one is present. A legacy rule
+        with NO canvas provenance cannot be seen or edited on any canvas, so it
+        is stopped (kept as a draft) and a notice records why; it is never
+        silently deleted.
+
+        ``adopt_active`` is true only on the migration that first introduces
+        the Canvas registry. It adopts the owner's active canvas once from the
+        most recently updated enabled rule. Later starts pass ``False``: a
+        Canvas the operator closed must stay closed (opening it again is an
+        explicit action), and a restart must never quietly resume dispatch.
+
+        Caller must already hold ``_LOCK`` (this runs inside ``__init__``).
+        """
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(hal_rules)")}
+        if "canvas_id" not in cols:
+            self._conn.execute("ALTER TABLE hal_rules ADD COLUMN canvas_id TEXT")
+        if "node_id" not in cols:
+            self._conn.execute("ALTER TABLE hal_rules ADD COLUMN node_id TEXT")
+        # Created here (not in _SCHEMA) so it is only built after the column
+        # exists on both fresh and pre-existing stores.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_hal_rules_canvas "
+            "ON hal_rules(owner_id, canvas_id)"
+        )
+
+        rows = self._conn.execute(
+            "SELECT rule_id, owner_id, name, enabled, migration_key, canvas_id, "
+            "node_id, created_at, updated_at FROM hal_rules"
+        ).fetchall()
+        now = _now()
+        for row in rows:
+            canvas_id = str(row["canvas_id"] or "").strip()
+            if not canvas_id:
+                match = _CANVAS_MIGRATION_KEY.match(str(row["migration_key"] or "").strip())
+                if match:
+                    candidate_canvas, candidate_node = match.group(1).strip(), match.group(2).strip()
+                    if (
+                        candidate_canvas
+                        and candidate_node
+                        and len(candidate_canvas) <= 160
+                        and len(candidate_node) <= 160
+                    ):
+                        self._conn.execute(
+                            "UPDATE hal_rules SET canvas_id=?, node_id=? "
+                            "WHERE rule_id=? AND owner_id=? AND canvas_id IS NULL",
+                            (candidate_canvas, candidate_node, row["rule_id"], row["owner_id"]),
+                        )
+                        canvas_id = candidate_canvas
+            if canvas_id:
+                self._conn.execute(
+                    "INSERT INTO hal_canvases (owner_id, canvas_id, state, active, updated_at) "
+                    "VALUES (?,?,'open',0,?) "
+                    "ON CONFLICT(owner_id, canvas_id) DO NOTHING",
+                    (row["owner_id"], canvas_id, now),
+                )
+
+        orphans = self._conn.execute(
+            "SELECT rule_id, owner_id, name FROM hal_rules "
+            "WHERE enabled=1 AND (canvas_id IS NULL OR TRIM(canvas_id)='')"
+        ).fetchall()
+        for row in orphans:
+            self._conn.execute(
+                "UPDATE hal_rules SET enabled=0, updated_at=? WHERE rule_id=? AND owner_id=?",
+                (now, row["rule_id"], row["owner_id"]),
+            )
+            self._conn.execute(
+                "INSERT INTO hal_notices "
+                "(notice_id, owner_id, card_id, kind, detail, delivered, created_at) "
+                "VALUES (?,?,NULL,'canvas_orphan_disabled',?,NULL,?)",
+                (
+                    f"hn{uuid.uuid4().hex}",
+                    row["owner_id"],
+                    f"规则 {row['name']}（{row['rule_id']}）没有画布归属，"
+                    "升级时已停用；请在画布上重新绑定后再启用。",
+                    now,
+                ),
+            )
+
+        if not adopt_active:
+            # The registry already existed: the active Canvas (if any) is the
+            # operator's recorded choice, and a closed Canvas stays closed.
+            return
+
+        owners = {row["owner_id"] for row in rows if row["enabled"]}
+        for owner_id in owners:
+            current = self._conn.execute(
+                "SELECT 1 FROM hal_canvases WHERE owner_id=? AND active=1 AND state='open'",
+                (owner_id,),
+            ).fetchone()
+            if current is not None:
+                continue
+            candidate = self._conn.execute(
+                "SELECT canvas_id FROM hal_rules WHERE owner_id=? AND enabled=1 "
+                "AND canvas_id IS NOT NULL AND TRIM(canvas_id)<>'' "
+                "ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+                (owner_id,),
+            ).fetchone()
+            if candidate is None:
+                continue
+            self._conn.execute(
+                "UPDATE hal_canvases SET active=0 WHERE owner_id=?", (owner_id,)
+            )
+            self._conn.execute(
+                "INSERT INTO hal_canvases (owner_id, canvas_id, state, active, updated_at) "
+                "VALUES (?,?,'open',1,?) ON CONFLICT(owner_id, canvas_id) DO UPDATE SET "
+                "state='open', active=1, updated_at=excluded.updated_at",
+                (owner_id, candidate["canvas_id"], now),
+            )
+
+    def _migrate_rule_node_verification(self) -> None:
+        """Add per-rule Canvas-node confirmation and distrust every legacy binding.
+
+        A pre-existing rule's ``canvas_id``/``node_id`` was inferred from its
+        migration key, so HAL never saw that node on the Canvas: it may have
+        been deleted before the upgrade. This one-time migration marks every
+        already-bound rule as UNCONFIRMED (0). An unconfirmed rule cannot be
+        enabled or dispatched until its Canvas is activated with the Canvas's
+        real node list, which confirms the rules whose node still exists and
+        stops the ones whose node is gone.
+
+        Rules created or bound through the API afterwards are confirmed by
+        their caller (the Canvas owns the nodes), so the column defaults to 1.
+
+        Caller must already hold ``_LOCK`` (this runs inside ``__init__``).
+        """
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(hal_rules)")}
+        if "node_verified" in cols:
+            return
+        self._conn.execute(
+            "ALTER TABLE hal_rules ADD COLUMN node_verified INTEGER NOT NULL DEFAULT 1"
+        )
+        self._conn.execute(
+            "UPDATE hal_rules SET node_verified=0 "
+            "WHERE canvas_id IS NOT NULL AND TRIM(canvas_id)<>''"
+        )
+
     def _migrate_receipt_retry(self) -> None:
         """Add retry bookkeeping and accepted takeover evidence to older stores."""
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(hal_dispatch_receipts)")}
@@ -290,12 +464,16 @@ class HalStore:
         rule_id: str | None = None,
         expected_revision: int | None = None,
         migration_key: str | None = None,
+        canvas_id: str | None = None,
+        node_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         name = (name or "").strip()
         if not name:
             raise HalStoreError("rule name is required")
         if not (script or "").strip():
             raise HalStoreError("rule script is required")
+        canvas_id = (canvas_id or "").strip() or None
+        node_id = (node_id or "").strip() or None
         now = _now()
         with _LOCK:
             created = False
@@ -304,32 +482,62 @@ class HalStore:
                 created = True
                 self._conn.execute(
                     "INSERT INTO hal_rules (rule_id, owner_id, name, script, revision, "
-                    "enabled, migration_key, created_at, updated_at) "
-                    "VALUES (?,?,?,?,1,0,?,?,?)",
-                    (rule_id, owner_id, name, script, migration_key, now, now),
+                    "enabled, migration_key, canvas_id, node_id, node_verified, "
+                    "created_at, updated_at) "
+                    "VALUES (?,?,?,?,1,0,?,?,?,?,?,?)",
+                    (rule_id, owner_id, name, script, migration_key,
+                     canvas_id, node_id, 1 if node_id else 0, now, now),
                 )
             else:
                 row = self._conn.execute(
-                    "SELECT revision FROM hal_rules WHERE rule_id=? AND owner_id=?",
+                    "SELECT revision, canvas_id, node_id FROM hal_rules "
+                    "WHERE rule_id=? AND owner_id=?",
                     (rule_id, owner_id),
                 ).fetchone()
                 if row is None:
                     created = True
                     self._conn.execute(
                         "INSERT INTO hal_rules (rule_id, owner_id, name, script, revision, "
-                        "enabled, migration_key, created_at, updated_at) "
-                        "VALUES (?,?,?,?,1,0,?,?,?)",
-                        (rule_id, owner_id, name, script, migration_key, now, now),
+                        "enabled, migration_key, canvas_id, node_id, node_verified, "
+                        "created_at, updated_at) "
+                        "VALUES (?,?,?,?,1,0,?,?,?,?,?,?)",
+                        (rule_id, owner_id, name, script, migration_key,
+                         canvas_id, node_id, 1 if node_id else 0, now, now),
                     )
                 else:
                     if expected_revision is not None and int(row["revision"]) != expected_revision:
                         raise HalStoreError("rule revision conflict; refresh before saving")
+                    bound = str(row["canvas_id"] or "").strip()
+                    if canvas_id and bound and bound != canvas_id:
+                        # A rule may be bound once; moving it to another canvas
+                        # would silently change which document owns it.
+                        raise HalStoreError(
+                            "rule already belongs to another canvas; create a new rule there"
+                        )
+                    bound_node = str(row["node_id"] or "").strip()
+                    if node_id and bound_node and node_id != bound_node:
+                        # Two nodes must never share one rule: that is exactly
+                        # how an enabled rule becomes invisible behind the wrong
+                        # node. A duplicated node has to create its own rule.
+                        raise HalStoreError(
+                            "rule already belongs to another Canvas node; create a new rule"
+                        )
+                    next_canvas = bound or canvas_id
+                    next_node = node_id or bound_node or None
                     # v0.1 draft semantics: any save to an existing rule returns
                     # it to draft (disabled); the client re-enables explicitly.
+                    # Naming a Canvas node here confirms it: the Canvas owns the
+                    # node list, so a node the caller binds is a node it holds.
                     self._conn.execute(
                         "UPDATE hal_rules SET name=?, script=?, revision=revision+1, "
-                        "enabled=0, updated_at=? WHERE rule_id=? AND owner_id=?",
-                        (name, script, now, rule_id, owner_id),
+                        "enabled=0, canvas_id=?, node_id=?, "
+                        "node_verified=CASE WHEN ?=1 THEN 1 ELSE node_verified END, "
+                        "updated_at=? "
+                        "WHERE rule_id=? AND owner_id=?",
+                        (
+                            name, script, next_canvas, next_node,
+                            1 if node_id else 0, now, rule_id, owner_id,
+                        ),
                     )
             self._conn.commit()
             rule = self._conn.execute(
@@ -370,19 +578,25 @@ class HalStore:
         rule_id: str,
         enabled: bool,
         expected_revision: int | None = None,
+        canvas_binding: tuple[str, str] | None = None,
     ) -> dict[str, Any] | None:
         with _LOCK:
             row = self._conn.execute(
-                "SELECT revision FROM hal_rules WHERE rule_id=? AND owner_id=?",
+                "SELECT revision, canvas_id, node_id FROM hal_rules WHERE rule_id=? AND owner_id=?",
                 (rule_id, owner_id),
             ).fetchone()
             if row is None:
                 return None
+            if canvas_binding is not None and (row["canvas_id"], row["node_id"]) != canvas_binding:
+                # This node no longer owns the rule. Its removal is a no-op.
+                return None
             if expected_revision is not None and int(row["revision"]) != expected_revision:
                 raise HalStoreError("rule revision conflict; refresh before saving")
             self._conn.execute(
-                "UPDATE hal_rules SET enabled=?, updated_at=? WHERE rule_id=? AND owner_id=?",
-                (1 if enabled else 0, _now(), rule_id, owner_id),
+                "UPDATE hal_rules SET enabled=?, updated_at=?, "
+                "node_verified=CASE WHEN ? THEN 0 ELSE node_verified END "
+                "WHERE rule_id=? AND owner_id=?",
+                (1 if enabled else 0, _now(), canvas_binding is not None, rule_id, owner_id),
             )
             self._conn.commit()
             row = self._conn.execute(
@@ -487,6 +701,296 @@ class HalStore:
                     (owner_id,),
                 ).fetchone()
         return int(row["n"])
+
+    # --- canvas ownership ------------------------------------------------
+
+    def get_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any] | None:
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT * FROM hal_canvases WHERE owner_id=? AND canvas_id=?",
+                (owner_id, canvas_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_canvases(self, owner_id: str) -> list[dict[str, Any]]:
+        with _LOCK:
+            rows = self._conn.execute(
+                "SELECT c.canvas_id, c.state, c.active, c.updated_at, "
+                "(SELECT COUNT(*) FROM hal_rules r "
+                " WHERE r.owner_id=c.owner_id AND r.canvas_id=c.canvas_id) AS rule_count, "
+                "(SELECT COUNT(*) FROM hal_rules r "
+                " WHERE r.owner_id=c.owner_id AND r.canvas_id=c.canvas_id "
+                " AND r.enabled=1) AS enabled_count "
+                "FROM hal_canvases c WHERE c.owner_id=? "
+                "ORDER BY c.active DESC, c.updated_at DESC",
+                (owner_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def ensure_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+        """Register a canvas as open without changing which canvas is active."""
+        now = _now()
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_canvases (owner_id, canvas_id, state, active, updated_at) "
+                "VALUES (?,?,'open',0,?) ON CONFLICT(owner_id, canvas_id) DO NOTHING",
+                (owner_id, canvas_id, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM hal_canvases WHERE owner_id=? AND canvas_id=?",
+                (owner_id, canvas_id),
+            ).fetchone()
+        return dict(row)
+
+    def open_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+        """Reopen a Canvas WITHOUT taking over the active slot.
+
+        Opening is an explicit operator action, so a closed Canvas becomes open
+        again (its rules may be enabled). It does not steal dispatch from the
+        Canvas that is currently active: activation stays a separate step.
+        """
+        now = _now()
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_canvases (owner_id, canvas_id, state, active, updated_at) "
+                "VALUES (?,?,'open',0,?) ON CONFLICT(owner_id, canvas_id) DO UPDATE SET "
+                "state='open', updated_at=excluded.updated_at",
+                (owner_id, canvas_id, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM hal_canvases WHERE owner_id=? AND canvas_id=?",
+                (owner_id, canvas_id),
+            ).fetchone()
+        return dict(row)
+
+    def active_canvas_id(self, owner_id: str) -> str | None:
+        """The one canvas whose rules may run; closed canvases never qualify."""
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT canvas_id FROM hal_canvases "
+                "WHERE owner_id=? AND active=1 AND state='open'",
+                (owner_id,),
+            ).fetchone()
+        return str(row["canvas_id"]) if row is not None else None
+
+    def activate_canvas(
+        self,
+        owner_id: str,
+        canvas_id: str,
+        node_bindings: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Activate the Canvas and settle the reported node-to-rule bindings."""
+        now = _now()
+        with _LOCK:
+            verification = None
+            if node_bindings is not None:
+                verification = self._verify_canvas_nodes(
+                    owner_id, canvas_id, node_bindings, now
+                )
+            self._conn.execute(
+                "UPDATE hal_canvases SET active=0 WHERE owner_id=? AND canvas_id<>?",
+                (owner_id, canvas_id),
+            )
+            self._conn.execute(
+                "INSERT INTO hal_canvases (owner_id, canvas_id, state, active, updated_at) "
+                "VALUES (?,?,'open',1,?) ON CONFLICT(owner_id, canvas_id) DO UPDATE SET "
+                "state='open', active=1, updated_at=excluded.updated_at",
+                (owner_id, canvas_id, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM hal_canvases WHERE owner_id=? AND canvas_id=?",
+                (owner_id, canvas_id),
+            ).fetchone()
+        canvas = dict(row)
+        if verification is not None:
+            canvas["verification"] = verification
+        return canvas
+
+    def _verify_canvas_nodes(
+        self, owner_id: str, canvas_id: str, node_bindings: Mapping[str, str], now: str
+    ) -> dict[str, Any]:
+        """Confirm or stop every rule bound to ``canvas_id`` against real nodes.
+
+        Called inside ``activate_canvas``'s transaction, so the confirmed set
+        and the activation land together. Stopping is never deletion: an
+        operator who restores the node can re-bind and enable the same rule,
+        and the notice explains what happened.
+
+        Caller must already hold ``_LOCK``.
+        """
+        rows = self._conn.execute(
+            "SELECT rule_id, name, node_id, enabled, node_verified FROM hal_rules "
+            "WHERE owner_id=? AND canvas_id=?",
+            (owner_id, canvas_id),
+        ).fetchall()
+        confirmed: list[str] = []
+        stopped: list[dict[str, Any]] = []
+        for row in rows:
+            rule_id = str(row["rule_id"])
+            node_id = str(row["node_id"] or "").strip()
+            if node_id and node_bindings.get(node_id) == rule_id:
+                confirmed.append(rule_id)
+                if not int(row["node_verified"] or 0):
+                    self._conn.execute(
+                        "UPDATE hal_rules SET node_verified=1, updated_at=? "
+                        "WHERE rule_id=? AND owner_id=?",
+                        (now, rule_id, owner_id),
+                    )
+                continue
+            if not (int(row["node_verified"] or 0) or int(row["enabled"] or 0)):
+                continue
+            stopped.append({"rule_id": rule_id, "name": str(row["name"])})
+            self._conn.execute(
+                "UPDATE hal_rules SET node_verified=0, enabled=0, updated_at=? "
+                "WHERE rule_id=? AND owner_id=?",
+                (now, rule_id, owner_id),
+            )
+            self._conn.execute(
+                "UPDATE hal_workflow_execs SET state='disabled', detail=?, updated_at=? "
+                "WHERE owner_id=? AND rule_id=? AND state='active'",
+                ("canvas node binding missing; execution settled", now, owner_id, rule_id),
+            )
+            self._conn.execute(
+                "INSERT INTO hal_notices "
+                "(notice_id, owner_id, card_id, kind, detail, delivered, created_at) "
+                "VALUES (?,?,NULL,'canvas_node_missing',?,NULL,?)",
+                (
+                    f"hn{uuid.uuid4().hex}",
+                    owner_id,
+                    f"规则 {row['name']}（{rule_id}）的节点绑定已移除，"
+                    "已停用；请在画布上重新绑定节点后再启用。",
+                    now,
+                ),
+            )
+        return {
+            "canvas_id": canvas_id,
+            "node_count": len(node_bindings),
+            "confirmed_rule_ids": confirmed,
+            "stopped_rules": stopped,
+        }
+
+    def close_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+        """Close a canvas: its rules stay stored but none may dispatch."""
+        now = _now()
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_canvases (owner_id, canvas_id, state, active, updated_at) "
+                "VALUES (?,?,'closed',0,?) ON CONFLICT(owner_id, canvas_id) DO UPDATE SET "
+                "state='closed', active=0, updated_at=excluded.updated_at",
+                (owner_id, canvas_id, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM hal_canvases WHERE owner_id=? AND canvas_id=?",
+                (owner_id, canvas_id),
+            ).fetchone()
+        return dict(row)
+
+    def set_rule_canvas(
+        self, owner_id: str, rule_id: str, canvas_id: str, node_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Bind a draft rule to a canvas; never move an already-bound rule."""
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT canvas_id, node_id FROM hal_rules WHERE rule_id=? AND owner_id=?",
+                (rule_id, owner_id),
+            ).fetchone()
+            if row is None:
+                return None
+            bound = str(row["canvas_id"] or "").strip()
+            if bound and bound != canvas_id:
+                raise HalStoreError(
+                    "rule already belongs to another canvas; create a new rule there"
+                )
+            bound_node = str(row["node_id"] or "").strip()
+            if node_id and bound_node and node_id.strip() != bound_node:
+                raise HalStoreError(
+                    "rule already belongs to another Canvas node; create a new rule"
+                )
+            # Binding a node is itself the confirmation: the Canvas that owns
+            # the node list is the only caller that can name one.
+            self._conn.execute(
+                "UPDATE hal_rules SET canvas_id=?, node_id=COALESCE(?, node_id), "
+                "node_verified=CASE WHEN ? IS NOT NULL THEN 1 ELSE node_verified END, "
+                "updated_at=? "
+                "WHERE rule_id=? AND owner_id=?",
+                (
+                    canvas_id,
+                    (node_id or "").strip() or None,
+                    (node_id or "").strip() or None,
+                    _now(),
+                    rule_id,
+                    owner_id,
+                ),
+            )
+            self._conn.commit()
+            updated = self._conn.execute(
+                "SELECT * FROM hal_rules WHERE rule_id=? AND owner_id=?",
+                (rule_id, owner_id),
+            ).fetchone()
+        return dict(updated) if updated is not None else None
+
+    def delete_rule(self, owner_id: str, rule_id: str) -> bool:
+        """Remove a rule and settle its in-flight executions.
+
+        Execution/receipt history is retained for audit, but no active
+        execution may keep running after its rule is gone.
+        """
+        now = _now()
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT 1 FROM hal_rules WHERE rule_id=? AND owner_id=?",
+                (rule_id, owner_id),
+            ).fetchone()
+            if row is None:
+                return False
+            self._conn.execute(
+                "UPDATE hal_workflow_execs SET state='disabled', detail=?, updated_at=? "
+                "WHERE owner_id=? AND rule_id=? AND state='active'",
+                ("rule deleted with its canvas node; execution settled", now, owner_id, rule_id),
+            )
+            self._conn.execute(
+                "DELETE FROM hal_batch_receipts WHERE owner_id=? AND rule_id=?",
+                (owner_id, rule_id),
+            )
+            self._conn.execute(
+                "DELETE FROM hal_rules WHERE rule_id=? AND owner_id=?",
+                (rule_id, owner_id),
+            )
+            self._conn.commit()
+        return True
+
+    def delete_canvas(self, owner_id: str, canvas_id: str) -> int:
+        """Delete a canvas and every rule bound to it; returns rules removed."""
+        now = _now()
+        with _LOCK:
+            rows = self._conn.execute(
+                "SELECT rule_id FROM hal_rules WHERE owner_id=? AND canvas_id=?",
+                (owner_id, canvas_id),
+            ).fetchall()
+            for row in rows:
+                self._conn.execute(
+                    "UPDATE hal_workflow_execs SET state='disabled', detail=?, updated_at=? "
+                    "WHERE owner_id=? AND rule_id=? AND state='active'",
+                    ("canvas deleted; execution settled", now, owner_id, row["rule_id"]),
+                )
+                self._conn.execute(
+                    "DELETE FROM hal_batch_receipts WHERE owner_id=? AND rule_id=?",
+                    (owner_id, row["rule_id"]),
+                )
+            self._conn.execute(
+                "DELETE FROM hal_rules WHERE owner_id=? AND canvas_id=?",
+                (owner_id, canvas_id),
+            )
+            self._conn.execute(
+                "DELETE FROM hal_canvases WHERE owner_id=? AND canvas_id=?",
+                (owner_id, canvas_id),
+            )
+            self._conn.commit()
+        return len(rows)
 
     # --- workflow executions ---------------------------------------------
 
@@ -754,23 +1258,49 @@ class HalStore:
     ) -> str:
         """Atomically admit one stage dispatch.
 
-        In a single lock acquisition + commit: verify the rule is still enabled
-        and the execution is still active, then write the pre-dispatch receipt.
-        This closes the window where a concurrent disable lands between the
-        state check and the receipt write.
+        In a single lock acquisition + commit: verify the rule is still enabled,
+        still bound to an open and active Canvas, and the execution is still
+        active, then write the pre-dispatch receipt. This closes the window
+        where a concurrent disable, Canvas switch or node unbind lands between
+        the state check and the receipt write.
 
-        Returns one of ``admitted``, ``rule_disabled``, ``exec_not_active`` or
-        ``already_terminal``. A terminal (dispatched/failed) receipt is never
-        overwritten; the pre-state write never resets retry bookkeeping.
+        Returns one of ``admitted``, ``rule_disabled``, ``canvas_inactive``,
+        ``rule_unconfirmed``, ``exec_not_active`` or ``already_terminal``. A terminal
+        (dispatched/failed) receipt is never overwritten; the pre-state write
+        never resets retry bookkeeping.
         """
         now = _now()
         with _LOCK:
             rule_row = self._conn.execute(
-                "SELECT enabled FROM hal_rules WHERE rule_id=? AND owner_id=?",
+                "SELECT r.enabled AS enabled, r.canvas_id AS canvas_id, "
+                "r.node_id AS node_id, r.node_verified AS node_verified, "
+                "c.state AS canvas_state, "
+                "c.active AS canvas_active "
+                "FROM hal_rules r LEFT JOIN hal_canvases c "
+                "ON c.owner_id=r.owner_id AND c.canvas_id=r.canvas_id "
+                "WHERE r.rule_id=? AND r.owner_id=?",
                 (rule_id, owner_id),
             ).fetchone()
             if rule_row is None or not int(rule_row["enabled"]):
                 return "rule_disabled"
+            # Canvas eligibility is part of the SAME transaction as the receipt
+            # write. Filtering only at rule-load time left a window where a
+            # dispatch already in flight (or a retry) still reached the adapter
+            # after the operator switched to another Canvas.
+            if (
+                not str(rule_row["canvas_id"] or "").strip()
+                or not str(rule_row["node_id"] or "").strip()
+                or rule_row["canvas_state"] is None
+                or str(rule_row["canvas_state"]) != "open"
+                or not int(rule_row["canvas_active"] or 0)
+            ):
+                return "canvas_inactive"
+            # The binding must have been confirmed against the Canvas's real
+            # node list. A legacy binding inferred from a migration key points
+            # at a node that may already be gone; it never dispatches until a
+            # Canvas activation confirms it.
+            if not int(rule_row["node_verified"] or 0):
+                return "rule_unconfirmed"
             exec_row = self._conn.execute(
                 "SELECT state FROM hal_workflow_execs WHERE exec_id=? AND owner_id=?",
                 (exec_id, owner_id),

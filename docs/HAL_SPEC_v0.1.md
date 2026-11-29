@@ -234,6 +234,10 @@ if #hashideploy_finish then /reboot max.
 5. **复用现有事件、会话和命令能力**；HAL 不应再引入第二套同类事件或 Agent Run 执行机制。
 6. **HAL 与 HASHI Protected Core 解耦**：优先以独立模块集成现有接口，不把脚本解释器硬塞进 Agent 核心执行循环。
 7. 现有 Workbench HEA 的持久化、事件监听、幂等及恢复能力值得复用，但具体迁移方案须经代码审查确认，不能假定文件可以直接搬迁。
+8. **画布是自动化规则的唯一真相来源**。每条 HAL 规则必须记录 `canvas_id` 与 `node_id`，只能在所属画布处于打开状态、且该画布是当前活动画布、且仍绑定到一个可见节点时启用和派发；删除画布节点必须先停用并移除对应规则。画布被显式关闭（不是关闭浏览器标签）后规则保留但不再派发；删除画布则连同规则一并删除。同一时刻只有一张画布参与派发，其他画布（含已关闭画布）的规则不得执行。该判定与派发准入在同一事务内完成，因此切换画布后，已排队的派发和重试都不会落到旧画布上。
+9. 存量迁移只补录 `migration_key` 中可解析的画布归属；已启用但没有任何画布归属的孤儿规则在升级时停用并写 notice，绝不静默删除。自动选定活动画布只发生在那次引入画布注册表的迁移中；之后重启一律沿用已记录的状态，已关闭的画布保持关闭，要重新打开必须显式 open，且 open 不会抢占当前活动画布。
+10. **Canvas binding confirmation.** Activation checks the exact saved node-to-rule bindings supplied by Workbench in `{"bindings": {"node-id": "rule-id"}}`. A list of node IDs alone activates the Canvas without confirming legacy rules. Removing a binding stops its rule and settles its active executions. The rule is kept so its node can be rebound and enabled. Undo uses the existing disable endpoint with the Canvas and node IDs to stop just that binding.
+11. **画布级联删除与画布写入共用一条提交边界**。删除节点要先删 HAL 规则、再提交画布命令，中间必然等待远端服务；这期间对该画布的其它写入必须被拒绝（`canvas_write_in_progress`，409，可重试），而不是抢先把版本推进、让原请求在规则已删后返回冲突。只有原请求确实还能完成时，`retry_safe` 才为 true。
 
 ## 7. 正确性约束（不是新增语法）
 

@@ -333,11 +333,15 @@ def make_service(tmp_path, *, board, feed=None, adapter=None, clock=None):
         whiteboard=board,
         clock=clock,
     )
+    service.activate_canvas(OWNER, "rework-fixture")
     return service, adapter
 
 
 def make_rule(service, script, name="rule"):
-    return service.upsert_rule(owner_id=OWNER, name=name, script=script)[0]
+    return service.upsert_rule(
+        owner_id=OWNER, name=name, script=script,
+        canvas_id="rework-fixture", node_id=f"node-{name}",
+    )[0]
 
 
 def enable(service, rule):
