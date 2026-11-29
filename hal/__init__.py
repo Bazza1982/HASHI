@@ -18,6 +18,7 @@ from .language import (
     resolve_role_target,
 )
 from .event_source import (
+    EVENT_REWORK_EXHAUSTED,
     EVENT_SYSTEM_IDLE,
     EVENT_WHITEBOARD_STAGE,
     SOURCE_FEED,
@@ -41,7 +42,8 @@ __all__ = [
     "HALAction", "HALCondition", "HALEvent", "HALProgram", "HALRule",
     "HALSyntaxError", "agent_base_name",
     "compile_hal", "entry_matches", "resolve_prompt", "resolve_role_target",
-    "EVENT_SYSTEM_IDLE", "EVENT_WHITEBOARD_STAGE", "SOURCE_FEED",
+    "EVENT_REWORK_EXHAUSTED", "EVENT_SYSTEM_IDLE", "EVENT_WHITEBOARD_STAGE",
+    "SOURCE_FEED",
     "SOURCE_WHITEBOARD", "HalTrigger", "event_availability",
     "feed_event_hal_event", "is_automation_origin", "whiteboard_event_trigger",
     "EXEC_ACTIVE", "EXEC_COMPLETED", "EXEC_DISABLED", "EXEC_FAILED",

@@ -286,3 +286,30 @@ def test_migration_key_schema_migration_on_existing_store(tmp_path):
     finally:
         s.close()
 # HASHI-Fingerprint: hfp_1a8547dce6b446f69a5d6009ef471ff1
+
+def test_card_rework_batch_is_created_updated_and_cleared(store):
+    """The per-card batch: baseline moves, the escalation latch is one-shot."""
+    assert store.get_card_rework("user:7", "card-1") is None
+
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=1)
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 1 and record["escalated"] is False
+
+    # An escalation sets the latch and opens the rescuer's batch.
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=4, escalated=True)
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 4 and record["escalated"] is True
+    assert record["escalated_at"]
+
+    # A plain reopen keeps the latch unless it is explicitly cleared, and an
+    # owner intervention clears both the baseline and the latch.
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=5)
+    assert store.get_card_rework("user:7", "card-1")["escalated"] is True
+    store.open_rework_batch(owner_id="user:7", card_id="card-1", baseline=6, escalated=False)
+    record = store.get_card_rework("user:7", "card-1")
+    assert record["baseline"] == 6 and record["escalated"] is False
+
+    # Cards are scoped per owner and an empty id never becomes a row.
+    assert store.get_card_rework("user:8", "card-1") is None
+    store.open_rework_batch(owner_id="user:7", card_id="  ", baseline=1)
+    assert store.get_card_rework("user:7", "  ") is None

@@ -30,12 +30,14 @@ from hal import compile_hal
 from hal.dispatch import DispatchAdapter, DispatchResult, resolve_agent_target, split_agent_spec
 from hal.peer import RemoteTerminalUnavailable, handle_hal_peer_request
 from hal.event_source import (
+    EVENT_REWORK_EXHAUSTED,
     EVENT_WHITEBOARD_STAGE,
     SOURCE_WHITEBOARD,
     HalTrigger,
     feed_event_hal_event,
     whiteboard_event_trigger,
 )
+from hal.language import agent_base_name
 from hal.runtime import (
     EXEC_ACTIVE,
     EXEC_COMPLETED,
@@ -48,9 +50,12 @@ from hal.runtime import (
     program_from_json,
     plan_for_trigger,
     advancing_workflows_match,
+    escalation_rules_for,
+    escalation_workflows_match,
     entry_rules_match,
     observer_workflows_for,
     halted_execs_for,
+    rework_budget_exhausted,
     rework_budget_reason,
     rule_waits_for_whiteboard,
     stage_after_dispatch,
@@ -67,6 +72,14 @@ RECEIPT_UNKNOWN = "unknown"
 POLL_INTERVAL_SECONDS = 5.0
 MAX_SCRIPT_BYTES = 64 * 1024
 MAX_PAGE_EVENTS = 100
+
+# Board identities that ARE a person, authenticated by the board itself. Only
+# these may reopen an exhausted rework budget. The shared LAN account
+# (``lan-shared``) is written by every client, so the human behind it is only a
+# self-declared display label and never counts; an Agent posting with its own
+# key is not the owner either. Extend this set only with identities the board
+# authenticates to a real person.
+HUMAN_BOARD_ACTORS = frozenset({"human-owner"})
 
 # Bounded transient-prompt retry: a failed dispatch is deferred with an
 # exponential backoff and never retried more than a small number of times, so a
@@ -474,6 +487,11 @@ class HalService:
             await asyncio.to_thread(self.store.set_cursor, owner_id, new_cursor)
             return False
 
+        # A human instruction that reached an implementer outside HAL reopens a
+        # card whose rework budget is closed. Judged BEFORE this page is
+        # planned, so the same page's events already see the new baseline.
+        await self._record_feed_interventions(owner_id, events)
+
         execs = await asyncio.to_thread(self.store.list_active_execs, owner_id)
         for row in execs:
             try:
@@ -542,7 +560,10 @@ class HalService:
 
     def _event_source_enabled(self, event: str) -> bool:
         """A board event is only available when this instance has a board."""
-        if event == EVENT_WHITEBOARD_STAGE and self.whiteboard is None:
+        if self.whiteboard is None and event in (
+            EVENT_WHITEBOARD_STAGE,
+            EVENT_REWORK_EXHAUSTED,
+        ):
             return False
         return True
 
@@ -593,11 +614,17 @@ class HalService:
         # event clears the card's batch row: a plain content edit raises the
         # revision without a transition and must never re-count the card.
         await self._forget_stage_entry(owner_id, context)
+        # A trusted human acting on this card reopens a closed budget BEFORE the
+        # guard is judged, so the human's own push is never the move that trips
+        # the fuse. It rewrites only HAL's baseline, never the board's round.
+        await self._maybe_board_intervention(owner_id, context)
         # The guard verdict is read from the board's own stage table. Its reason
         # is kept verbatim: "the table could not be read", "this stage is
         # human-gated" and "this rework is over budget" are different facts and
         # must not be merged into one.
-        guard_kind, guard_reason, guard_exceptional = await self._board_guard(context)
+        guard_kind, guard_reason, guard_exceptional = await self._board_guard(
+            owner_id, context
+        )
         if guard_kind == "gate":
             context["human_gate"] = True
         trigger = dataclasses.replace(trigger, context=context)
@@ -709,12 +736,19 @@ class HalService:
                     detail=f"stopped by the board: {reason}",
                 ):
                     stopped += 1
+            # The takeover goes out AFTER the halts: a single stop must never
+            # settle the very execution it just started.
+            escalated = False
+            if guard_kind == "budget":
+                note, escalated = await self._maybe_escalate(owner_id, trigger, rules)
+                if note:
+                    reason = f"{reason}{note}"
             await self._notify_stop(owner_id, context, reason)
             self.logger.info(
                 "HAL stopped %s execution(s) for card %s: %s",
                 stopped, context.get("card_id"), reason,
             )
-            return stopped > 0
+            return stopped > 0 or escalated
 
         receipts = await self._load_receipts(list(active.values()))
         consumed: dict[str, set[str]] = {}
@@ -736,7 +770,7 @@ class HalService:
         }
 
     async def _board_guard(
-        self, context: Mapping[str, Any]
+        self, owner_id: str, context: Mapping[str, Any]
     ) -> tuple[str | None, str | None, bool]:
         """Reasons the board's own stage table forbids continuing here.
 
@@ -769,15 +803,180 @@ class HalService:
             return None, None, False
         if entry.get("human_gate"):
             return "gate", f"stage {stage} requires a human decision", False
+        card_id = str(context.get("card_id") or "")
+        record = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
         budget = rework_budget_reason(
-            stage, entry, context.get("round"), context.get("max_rounds")
+            stage,
+            entry,
+            context.get("round"),
+            context.get("max_rounds"),
+            (record or {}).get("baseline"),
         )
         if budget:
             return "budget", budget, True
         return None, None, False
 
+    async def _reopen_rework_batch(
+        self,
+        owner_id: str,
+        *,
+        card_id: str,
+        round_no: Any,
+        max_rounds: Any,
+        reason: str,
+    ) -> bool:
+        """A trusted human intervention reopens a budget the board has closed.
+
+        The board's own historical ``round`` is never rewritten: HAL only moves
+        its per-card baseline to the round the intervention happened at, which
+        buys the card a fresh batch of ``max_rounds`` COMPLETE round trips and
+        clears the one-shot escalation flag. A card still inside its budget is
+        left alone: an intervention RECOVERS a stopped card, it does not hand
+        out extra rounds to a card nobody rescued.
+        """
+        if not card_id:
+            return False
+        record = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
+        if not rework_budget_exhausted(round_no, max_rounds, (record or {}).get("baseline")):
+            return False
+        await asyncio.to_thread(
+            self.store.open_rework_batch,
+            owner_id=owner_id,
+            card_id=card_id,
+            baseline=int(round_no),
+            escalated=False,
+        )
+        self.logger.info(
+            "HAL reopened the rework budget of card %s at round %s: %s",
+            card_id, round_no, reason,
+        )
+        return True
+
+    async def _maybe_board_intervention(
+        self, owner_id: str, context: Mapping[str, Any]
+    ) -> bool:
+        """A board move by the VERIFIED human owner reopens a closed budget.
+
+        ``actor_source`` distinguishes the board's own authenticated human from
+        the shared LAN account every client writes (whose ``actor_display`` is
+        a self-declared label and therefore never grants anything). An Agent
+        posting with its own key is not in ``HUMAN_BOARD_ACTORS`` either, so
+        HAL's own traffic can never reopen a budget.
+        """
+        if context.get("actor_source") != "actor":
+            return False
+        if str(context.get("actor") or "").casefold() not in HUMAN_BOARD_ACTORS:
+            return False
+        return await self._reopen_rework_batch(
+            owner_id,
+            card_id=str(context.get("card_id") or ""),
+            round_no=context.get("round"),
+            max_rounds=context.get("max_rounds"),
+            reason=(
+                "the board's human owner moved the card "
+                f"({context.get('from_stage') or '?'} -> {context.get('to_stage') or '?'})"
+            ),
+        )
+
+    async def _record_feed_interventions(
+        self, owner_id: str, events: Sequence[Mapping[str, Any]]
+    ) -> bool:
+        """A human instruction to the implementer reopens a closed budget.
+
+        The Run feed carries no card reference, so the honest link is the Agent
+        the instruction reached: the card's CURRENT implementer. Only a run the
+        human started counts — an automation-dispatched run (``hal:``/``hea:``)
+        is HAL's own traffic and must never reset anything — and only a card
+        whose budget is already closed, so an unrelated chat cannot inflate a
+        healthy budget.
+        """
+        if self.whiteboard is None:
+            return False
+        agents = {
+            agent_base_name(event.get("agent_id"))
+            for event in events
+            if not event.get("automation_origin")
+        }
+        agents.discard("")
+        if not agents:
+            return False
+        try:
+            cards = await self.whiteboard.cards()
+        except Exception as exc:  # noqa: BLE001 - a board outage never resets anything
+            self.logger.warning(
+                "HAL could not read cards for a human-intervention check: %s", exc
+            )
+            return False
+        reopened = 0
+        for card in cards.values():
+            if agent_base_name(card.get("implementer")) not in agents:
+                continue
+            if await self._reopen_rework_batch(
+                owner_id,
+                card_id=str(card.get("id") or ""),
+                round_no=card.get("round"),
+                max_rounds=card.get("max_rounds"),
+                reason="a human instruction reached the current implementer outside HAL",
+            ):
+                reopened += 1
+        return reopened > 0
+
+    async def _maybe_escalate(
+        self, owner_id: str, trigger: HalTrigger, rules: list[dict[str, Any]]
+    ) -> tuple[str | None, bool]:
+        """One automatic takeover per card, and only while it is still unspent.
+
+        Returns ``(note, dispatched)``. ``note`` is appended to the stop reason
+        so the humans hear either that a takeover went out or that one could
+        not; a second exhaustion NEVER escalates again — it stops for a human.
+        """
+        if self.whiteboard is None:
+            return None, False
+        context = dict(trigger.context or {})
+        card_id = str(context.get("card_id") or "")
+        if not card_id:
+            return None, False
+        record = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
+        if record and record.get("escalated"):
+            return (
+                "; the one automatic escalation was already used, so a human decision is required",
+                False,
+            )
+        escalation_rules = escalation_rules_for(rules)
+        if not escalation_rules:
+            return None, False
+        escalation_trigger = dataclasses.replace(trigger, event=EVENT_REWORK_EXHAUSTED)
+        if not escalation_workflows_match(
+            escalation_trigger,
+            escalation_rules,
+            current_instance=self._current_instance_id() or None,
+        ):
+            return None, False
+        # Open the new batch BEFORE dispatching: the per-dispatch board check
+        # would otherwise refuse the takeover for the same exhausted budget it
+        # is meant to relieve, and ``escalated`` is the one-shot latch.
+        round_no = context.get("round")
+        baseline = round_no if isinstance(round_no, int) and not isinstance(round_no, bool) else 1
+        await asyncio.to_thread(
+            self.store.open_rework_batch,
+            owner_id=owner_id,
+            card_id=card_id,
+            baseline=int(baseline),
+            escalated=True,
+        )
+        active = await self._load_active_execs(owner_id)
+        receipts = await self._load_receipts(list(active.values()))
+        dispatched = await self._apply_trigger(
+            owner_id, escalation_trigger, escalation_rules, active, receipts, {}
+        )
+        if not dispatched:
+            self.logger.warning("HAL takeover for card %s could not be dispatched", card_id)
+            return "; the automatic escalation could not be dispatched", False
+        self.logger.info("HAL escalated card %s after an exhausted rework budget", card_id)
+        return "; one automatic escalation was dispatched", True
+
     async def _card_stop_state(
-        self, card: Mapping[str, Any], project: str
+        self, owner_id: str, card: Mapping[str, Any], project: str
     ) -> tuple[str | None, str | None, bool]:
         """(kind, stop reason, confirmed) from the card's CURRENT projection.
 
@@ -808,8 +1007,15 @@ class HalService:
         entry = stages.get(stage)
         if entry is not None and entry.get("human_gate"):
             return "gate", f"stage {stage} requires a human decision", True
+        record = await asyncio.to_thread(
+            self.store.get_card_rework, owner_id, str(card.get("id") or "")
+        )
         budget = rework_budget_reason(
-            stage, entry, card.get("round"), card.get("max_rounds")
+            stage,
+            entry,
+            card.get("round"),
+            card.get("max_rounds"),
+            (record or {}).get("baseline"),
         )
         if budget:
             return "budget", budget, True
@@ -840,7 +1046,7 @@ class HalService:
             )
             return False
         project = str(card.get("project") or context.get("project") or "")
-        kind, reason, confirmed = await self._card_stop_state(card, project)
+        kind, reason, confirmed = await self._card_stop_state(owner_id, card, project)
         if reason is None:
             return True
         if kind == "gate" and context.get("gate_observer"):
@@ -929,7 +1135,7 @@ class HalService:
                 continue
             seen.add(card_id)
             project = str(card.get("project") or context.get("project") or "")
-            _kind, reason, confirmed = await self._card_stop_state(card, project)
+            _kind, reason, confirmed = await self._card_stop_state(owner_id, card, project)
             if reason is None or not confirmed:
                 continue
             await self._stop_card_chain(owner_id, card_id, reason, card=card)
@@ -1973,6 +2179,11 @@ _ALL_EVENT_AVAILABILITY = {
     "#whiteboard_stage": (
         True,
         "whiteboard stage-transition feed (requires a configured board endpoint)",
+    ),
+    "#rework_exhausted": (
+        True,
+        "derived from the whiteboard rework budget on the exhausting stage "
+        "transition (requires a configured board endpoint)",
     ),
     "#system_idle": (False, "no reliable active-to-idle transition event source in v0.1"),
     "#turn_commentary": (False, "no commentary event source exists in the durable event feed"),

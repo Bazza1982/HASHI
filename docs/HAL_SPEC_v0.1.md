@@ -263,3 +263,72 @@ if #hashideploy_finish then /reboot max.
 ---
 
 **规范原则：由语言作者定义语言；实现方只负责忠实执行、验证与提供简洁 UI。**
+---
+
+## 9. Rework round trips, human intervention and the takeover event (v4)
+
+This section is written in English because it pins exact arithmetic that must be
+readable next to the code; it does not replace the Chinese sections above.
+
+### 9.1 `max_rounds = N` buys N COMPLETE round trips
+
+The board starts a card at `round = 1` and raises `round` by one each time the
+card enters a stage the definition marks `counts_round` (`changes_requested` in
+the shipped definition). So:
+
+| `changes_requested` return | board `round` | verdict with `max_rounds = N` |
+|---|---|---|
+| 1st | 2 | dispatch |
+| ... | ... | dispatch |
+| N-th | N+1 | dispatch |
+| (N+1)-th | N+2 | refused: `refusing another rework cycle` |
+
+The old rule compared raw `round` against `max_rounds` (`round >= max_rounds`)
+and therefore stopped long before the N-th return. `max_rounds <= 0` keeps its
+meaning: no cap, never "closed". A forward move (a stage that does not
+`counts_round`) is never budgeted, at any round.
+
+### 9.2 A trusted human intervention reopens a closed budget
+
+HAL keeps its own per-card baseline in `hal_v1.sqlite` (`hal_card_rework`). The
+board's `round` is never rewritten: it stays the audit record. Two signals
+reopen a card whose budget is already closed (`spent >= max_rounds`), by moving
+the baseline to the card's current round, which buys a fresh N complete trips:
+
+1. **Board side.** A transition whose authenticated actor is the board's human
+   owner. The shared LAN account every client writes is NOT a person: its
+   `actor_display` is a self-declared label and never reopens anything.
+2. **Run side.** A Run on the card's CURRENT implementer that HAL did not
+   dispatch. The Run feed carries no card reference, so the implementer is the
+   only honest link; a card still inside its budget is left alone, so an
+   unrelated chat cannot inflate a healthy budget.
+
+Reopening also clears the one-shot takeover latch. A Run dispatched by HAL
+(`hal:` / `hea:` idempotency keys) never reopens anything.
+
+### 9.3 `#rework_exhausted` and the one automatic takeover
+
+`#rework_exhausted` is a derived context event: HAL raises it itself on the
+transition that spends trip N+1, carrying the same card context as
+`#whiteboard_stage` (so every `where` condition - `project`, `implementer`,
+`implementer in @@team`, `reviewer`, ... - and every card variable works).
+
+```hal
+if #rework_exhausted then @mimi@HASHI4 $prompt "白板卡片 {card_id}（项目：{project}，PR：{pr_url}，原实施者：{implementer}，原评审：{reviewer}）已达返工往返上限。请你接管修复，将 implementer 改为 @mimi@HASHI4（保留原 reviewer 不变），修完推送后切回 in_review".
+```
+
+- The exhausted card's own remediation is NOT dispatched; the chain stops and the
+  humans hear it on the card.
+- If a matching takeover rule exists and the card has not escalated since the
+  last human intervention, HAL dispatches it ONCE, records `escalated = true` and
+  opens a new batch of N complete round trips for the rescuer.
+- A SECOND exhaustion never escalates again: it stops for a human decision, and
+  the stop notice says the automatic escalation was already used.
+- Only the owner's intervention (9.2) re-arms the takeover.
+
+### 9.4 Why the board default matters
+
+`max_rounds` is board configuration, resolved card -> project -> global and read
+live on every judgement. HAL never invents a floor: raising the global default
+to 5 is a board change, and it is what turns `max_rounds = 5` into five complete
+round trips under this contract.

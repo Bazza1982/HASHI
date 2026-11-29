@@ -129,6 +129,22 @@ CREATE TABLE IF NOT EXISTS hal_batch_receipts (
 );
 CREATE INDEX IF NOT EXISTS idx_hal_batch_rule
     ON hal_batch_receipts(owner_id, rule_id, workflow_index, stage);
+
+-- Rework round-trip bookkeeping per card (one row per live card HAL has judged).
+-- ``baseline`` is the board round this batch started at, so the board's own
+-- historical ``round`` stays the audit record while HAL still counts only the
+-- trips of the CURRENT unattended stretch. ``escalated`` remembers that the one
+-- automatic takeover was already spent, so a second exhaustion stops instead of
+-- escalating again.
+CREATE TABLE IF NOT EXISTS hal_card_rework (
+    owner_id     TEXT NOT NULL,
+    card_id      TEXT NOT NULL,
+    baseline     INTEGER NOT NULL,
+    escalated    INTEGER NOT NULL DEFAULT 0,
+    escalated_at TEXT,
+    updated_at   TEXT NOT NULL,
+    PRIMARY KEY (owner_id, card_id)
+);
 """
 
 
@@ -917,6 +933,68 @@ class HalStore:
             cursor = self._conn.execute(query, tuple(params))
             self._conn.commit()
             return int(cursor.rowcount or 0)
+
+    def get_card_rework(self, owner_id: str, card_id: str) -> dict[str, Any] | None:
+        """This card's rework batch (baseline round + escalation flag) or None."""
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return None
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT owner_id, card_id, baseline, escalated, escalated_at, updated_at "
+                "FROM hal_card_rework WHERE owner_id=? AND card_id=?",
+                (owner_id, card_id),
+            ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        record["escalated"] = bool(record.get("escalated"))
+        return record
+
+    def open_rework_batch(
+        self,
+        *,
+        owner_id: str,
+        card_id: str,
+        baseline: int,
+        escalated: bool | None = None,
+    ) -> None:
+        """Start a new round-trip batch for one card.
+
+        ``baseline`` is the board round the batch starts at: the trips that
+        follow are ``baseline + 1 .. baseline + max_rounds``. ``escalated`` is
+        written only when given, so reopening a batch after a human
+        intervention can clear the flag while an escalation can set it.
+        """
+        card_id = str(card_id or "").strip()
+        if not card_id:
+            return
+        now = _now()
+        escalated_at = now if escalated else None
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_card_rework "
+                "(owner_id, card_id, baseline, escalated, escalated_at, updated_at) "
+                "VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(owner_id, card_id) DO UPDATE SET "
+                "baseline=excluded.baseline, "
+                "escalated=COALESCE(?, hal_card_rework.escalated), "
+                "escalated_at=CASE WHEN ? IS NULL THEN hal_card_rework.escalated_at "
+                "ELSE ? END, "
+                "updated_at=excluded.updated_at",
+                (
+                    owner_id,
+                    card_id,
+                    int(baseline),
+                    1 if escalated else 0,
+                    escalated_at,
+                    now,
+                    None if escalated is None else (1 if escalated else 0),
+                    None if escalated is None else (1 if escalated else 0),
+                    escalated_at,
+                ),
+            )
+            self._conn.commit()
 
     def add_notice(
         self,

@@ -27,6 +27,13 @@ EVENT_SYSTEM_IDLE = "#system_idle"
 EVENT_WHITEBOARD_STAGE = "#whiteboard_stage"
 FEED_KIND_WHITEBOARD_STAGE = "whiteboard.stage"
 
+# Derived context event: HAL raises it itself on the board transition that
+# exhausts a card's rework round budget, and only while the card is still
+# allowed its ONE automatic takeover. It is not a feed kind, because it has no
+# independent source: without the transition that spent the last round there is
+# no card context to carry.
+EVENT_REWORK_EXHAUSTED = "#rework_exhausted"
+
 # Which durable source a trigger came from. Two cursors stay independent so a
 # slow whiteboard read can never rewind the Agent Run feed (or the reverse).
 SOURCE_FEED = "feed"
@@ -172,6 +179,12 @@ def event_availability(event_name: str) -> tuple[bool, str]:
         return True, "real durable run-terminal feed event"
     if event_name == EVENT_WHITEBOARD_STAGE:
         return True, "whiteboard stage-transition feed (requires a configured board endpoint)"
+    if event_name == EVENT_REWORK_EXHAUSTED:
+        return (
+            True,
+            "derived from the whiteboard rework budget on the exhausting stage "
+            "transition (requires a configured board endpoint)",
+        )
     reason = UNAVAILABLE_EVENT_REASONS.get(event_name)
     if reason is not None:
         return False, reason
