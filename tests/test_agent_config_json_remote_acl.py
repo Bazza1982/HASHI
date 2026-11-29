@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 from pathlib import Path
 
@@ -56,9 +57,12 @@ def protect_calls(monkeypatch):
 def remote_resolution(monkeypatch):
     recorded: dict = {}
 
+    recorded: dict = {"calls": []}
+
     def resolve(root, *, instance_id=None):
         recorded["root"] = Path(root)
         recorded["instance_id"] = instance_id
+        recorded["calls"].append((Path(root), instance_id))
         return (REMOTE_SID,)
 
     monkeypatch.setattr(workbench_auth, "resolve_remote_runtime_sids", resolve)
@@ -198,8 +202,8 @@ def test_no_raw_primitive_call_targets_an_agents_json_literal():
     assert offenders == []
 
 
-def test_media_setup_saves_secrets_with_the_remote_principal():
-    """frontend_media_setup writes secrets.json; the publish must be bound."""
+def test_media_setup_saves_secrets_through_the_publication_funnel():
+    """frontend_media_setup writes secrets.json through the shared funnel."""
 
     tree = ast.parse(
         (ORCHESTRATOR / "frontend_media_setup.py").read_text(encoding="utf-8-sig")
@@ -209,18 +213,55 @@ def test_media_setup_saves_secrets_with_the_remote_principal():
         for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "save_key"
     )
-    calls = [
+    raw = [
         node
         for node in ast.walk(save_key)
         if isinstance(node, ast.Call)
-        and getattr(node.func, "id", None) == "write_config_json"
+        and (getattr(node.func, "id", None) or getattr(node.func, "attr", None))
+        == "write_config_json"
     ]
-    assert calls, "save_key must publish secrets.json"
-    for call in calls:
+    assert raw == [], "save_key must not publish secrets.json behind the funnel"
+    funnel = [
+        node
+        for node in ast.walk(save_key)
+        if isinstance(node, ast.Call)
+        and (getattr(node.func, "id", None) or getattr(node.func, "attr", None))
+        == "write_secrets_json"
+    ]
+    assert funnel, "save_key must publish secrets.json"
+    for call in funnel:
         keywords = {keyword.arg for keyword in call.keywords}
-        assert "private_full_control_sids" in keywords, (
-            "secrets.json publish must carry the Remote runtime principal"
+        assert "instance_root" in keywords, (
+            "secrets.json publish must name the instance it serves"
         )
+
+
+def test_media_setup_binds_remote_to_the_instance_not_the_credential_file(tmp_path):
+    """The legacy layout keeps secrets.json outside the instance directory."""
+
+    from types import SimpleNamespace
+    from orchestrator.frontend_media_setup import MediaServiceSetup
+
+    instance_dir = tmp_path / "instance"
+    legacy_dir = tmp_path / "code-root"
+    instance_dir.mkdir()
+    legacy_dir.mkdir()
+    api = SimpleNamespace(
+        config_path=legacy_dir / "agents.json",
+        global_config=SimpleNamespace(
+            secrets_path=legacy_dir / "secrets.json",
+            bridge_home=instance_dir,
+            instance_id="hashi7",
+        ),
+        secrets={},
+        live_voice_manager=SimpleNamespace(providers={}),
+    )
+
+    setup = MediaServiceSetup(api)
+
+    assert Path(setup.instance_root) == instance_dir
+    assert Path(setup.instance_root) != legacy_dir
+    assert setup.instance_id == "hashi7"
 
 
 def _publishes_for(calls, filename):
@@ -267,13 +308,141 @@ def test_secrets_publish_merges_caller_readers(
     path = tmp_path / "secrets.json"
 
     write_secrets_json(
-        path, {"workbench_admin_token": "t"}, private_read_sids=(EXTRA_READER_SID,)
+        path,
+        {"workbench_admin_token": "t"},
+        instance_root=tmp_path,
+        private_read_sids=(EXTRA_READER_SID,),
     )
 
     assert protect_calls[-1]["additional_read_sids"] == (
         REMOTE_SID,
         EXTRA_READER_SID,
     )
+
+
+def test_legacy_layout_resolves_remote_from_the_instance_directory(
+    tmp_path, protect_calls, remote_resolution
+):
+    """The credential file may sit outside the instance directory.
+
+    Resolving Remote from the file's own directory names a task that does not
+    exist, so the publication would silently miss the running account.
+    """
+
+    from orchestrator.secret_config_json import write_secrets_json
+
+    instance_dir = tmp_path / "instance"
+    legacy_dir = tmp_path / "code-root"
+    instance_dir.mkdir()
+    legacy_dir.mkdir()
+    (instance_dir / "agents.json").write_text(
+        json.dumps(_document()), encoding="utf-8"
+    )
+    secrets_path = legacy_dir / "secrets.json"
+
+    write_secrets_json(
+        secrets_path,
+        {"hashi_remote_shared_token": "t"},
+        instance_root=instance_dir,
+        instance_id="hashi7",
+    )
+
+    assert remote_resolution["root"] == instance_dir.resolve()
+    assert remote_resolution["root"] != legacy_dir.resolve()
+    assert remote_resolution["instance_id"] == "hashi7"
+    assert protect_calls[-1]["additional_read_sids"] == (REMOTE_SID,)
+
+
+def test_provider_publish_uses_the_instance_not_the_credential_file(
+    tmp_path, protect_calls, remote_resolution
+):
+    """`/config her` in the legacy layout must still bind the running account."""
+
+    from types import SimpleNamespace
+
+    from orchestrator.her_provider_admin import HerProviderAdminService
+
+    instance_dir = tmp_path / "instance"
+    legacy_dir = tmp_path / "code-root"
+    instance_dir.mkdir()
+    legacy_dir.mkdir()
+    config_path = instance_dir / "agents.json"
+    write_agent_config_json(config_path, _document())
+    secrets_path = legacy_dir / "secrets.json"
+    service = HerProviderAdminService(
+        config_path,
+        secrets_path,
+        global_config=SimpleNamespace(
+            secrets_path=secrets_path,
+            bridge_home=instance_dir,
+            instance_id="hashi7",
+        ),
+    )
+
+    service.create_provider(
+        {
+            "name": "vllm-lab",
+            "engine": "openai-compatible-api",
+            "base_url": "http://10.0.0.5:8000",
+            "api_key": "sk-lab-secret",
+            "models": ["qwen-72b"],
+            "default_model": "qwen-72b",
+        }
+    )
+
+    # Every lookup this save performs — the declaration and the credential
+    # file — must name the instance, never the legacy code root.
+    assert {root for root, _ in remote_resolution["calls"]} == {instance_dir.resolve()}
+    assert remote_resolution["instance_id"] == "hashi7"
+    assert _publishes_for(protect_calls, "secrets.json")[-1][
+        "additional_read_sids"
+    ] == (REMOTE_SID,)
+
+
+def test_secret_publication_refuses_to_guess_the_instance(
+    tmp_path, protect_calls, remote_resolution
+):
+    """No instance, no publication: guessing silently drops the reader."""
+
+    from orchestrator.secret_config_json import write_secrets_json
+
+    path = tmp_path / "secrets.json"
+    with pytest.raises(TypeError):
+        write_secrets_json(path, {"workbench_admin_token": "t"})
+    with pytest.raises(ValueError):
+        write_secrets_json(path, {"workbench_admin_token": "t"}, instance_root="  ")
+
+    assert not path.exists()
+    assert protect_calls == []
+
+
+def test_secret_publication_requires_the_instance_root():
+    import inspect
+
+    from orchestrator import secret_config_json
+
+    for func in (
+        secret_config_json.secret_read_sids,
+        secret_config_json.write_secrets_json,
+    ):
+        parameter = inspect.signature(func).parameters["instance_root"]
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameter.default is inspect.Parameter.empty
+
+
+def test_every_secrets_writer_names_the_instance_it_publishes_for():
+    offenders = []
+    for module in ORCHESTRATOR.glob("*.py"):
+        tree = ast.parse(module.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name != "write_secrets_json":
+                continue
+            if "instance_root" not in {keyword.arg for keyword in node.keywords}:
+                offenders.append(f"{module.name}:{node.lineno}")
+    assert offenders == []
 
 
 def test_reading_providers_never_queries_the_task_scheduler(

@@ -192,6 +192,8 @@ def ensure_local_api_credential(
     document: ConfigDocument,
     *,
     profile: str,
+    instance_root: Path | str,
+    instance_id: str | None = None,
     remote_runtime_sids: Iterable[str] | None = None,
 ) -> ConfigDocument:
     """Prepare missing personal instance keys without replacing existing secrets.
@@ -200,6 +202,11 @@ def ensure_local_api_credential(
     Publish both keys privately in one revision-checked transaction so a normal
     installation never needs a separate feature-enablement step. Enterprise
     credentials remain owned by the configured authentication provider.
+
+    ``instance_root`` names the instance these credentials serve. It is
+    required because the document's own directory is not authoritative: the
+    legacy layout keeps ``secrets.json`` outside the instance directory, and
+    resolving Remote from there leaves the running account without read access.
     """
     if profile != "personal":
         return document
@@ -222,7 +229,10 @@ def ensure_local_api_credential(
     runtime_sids = (
         tuple(remote_runtime_sids)
         if remote_runtime_sids is not None
-        else resolve_remote_runtime_sids(document.source.parent)
+        else resolve_remote_runtime_sids(
+            Path(instance_root).expanduser().resolve(),
+            instance_id=str(instance_id).strip() if instance_id else None,
+        )
     )
     if not needs_local and not needs_network:
         if runtime_sids:

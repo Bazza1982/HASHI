@@ -18,7 +18,7 @@ import aiohttp
 from aiohttp import web
 from orchestrator.config_json import (
     ConfigConflictError, ConfigDurabilityError, read_config_json,
-    new_config_json, write_config_json,
+    new_config_json,
 )
 from orchestrator.enterprise.secret_refs import ResolvedSecret
 from orchestrator.frontend_live_voice.protocol import LiveVoiceError
@@ -93,6 +93,17 @@ async def probe_api(url, *, key="", session_factory=aiohttp.ClientSession):
 class MediaServiceSetup:
     def __init__(self, api, *, http_probe=probe_api):
         self.api, self.http_probe = api, http_probe
+        # The instance these credentials serve. Not the secrets file's own
+        # directory: the supported legacy layout keeps that file outside the
+        # instance directory, so the Remote runtime would be looked up in the
+        # wrong place and lose read access to the credentials it needs.
+        self.instance_root = (
+            getattr(getattr(api, "global_config", None), "bridge_home", None)
+            or Path(api.config_path).parent
+        )
+        self.instance_id = getattr(
+            getattr(api, "global_config", None), "instance_id", None
+        )
         self.current = getattr(api, "voice_secrets", None) or CurrentVoiceSecrets(
             getattr(api.global_config, "secrets_path", None) or Path(api.config_path).parent / "secrets.json",
             getattr(api, "secrets", {}),
@@ -232,15 +243,16 @@ class MediaServiceSetup:
         try:
             # secrets.json: a Core writer running as SYSTEM must carry the
             # Remote runtime principal, otherwise Remote loses read access to
-            # the credential store it authenticates with.
-            from orchestrator.workbench_auth import resolve_remote_runtime_sids
+            # the credential store it authenticates with. The reader comes from
+            # the instance, through the same publication funnel as every other
+            # secrets.json writer.
+            from orchestrator.secret_config_json import write_secrets_json
 
-            write_config_json(
+            write_secrets_json(
                 self.current.path,
                 document,
-                private_full_control_sids=resolve_remote_runtime_sids(
-                    Path(self.current.path).expanduser().resolve().parent
-                ),
+                instance_root=self.instance_root,
+                instance_id=self.instance_id,
             )
         except ConfigConflictError as exc:
             raise VoiceSetupError("setup_configuration_changed",409) from exc

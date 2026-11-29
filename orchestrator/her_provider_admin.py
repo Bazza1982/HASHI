@@ -393,11 +393,29 @@ class HerProviderAdminService:
         *,
         global_config: Any = None,
         private_full_control_sids: Iterable[str] = (),
+        instance_root: str | Path | None = None,
+        instance_id: str | None = None,
     ):
         self.config_path = Path(config_path).expanduser()
         self.secrets_path = Path(secrets_path).expanduser()
         self.global_config = global_config
         self.private_full_control_sids = tuple(private_full_control_sids)
+        # The instance these credentials serve — never the directory the file
+        # happens to sit in. The supported legacy layout keeps secrets.json
+        # outside the instance directory, where resolving Remote from the
+        # file's own directory names a task that does not exist and the
+        # publication silently misses the running account.
+        configured_root = instance_root or getattr(global_config, "bridge_home", None)
+        self.instance_root = (
+            Path(configured_root).expanduser()
+            if configured_root
+            else self.config_path.parent
+        )
+        self.instance_id = (
+            instance_id
+            if instance_id is not None
+            else getattr(global_config, "instance_id", None)
+        )
 
     # -- documents -------------------------------------------------------
     def _read_secrets(self) -> ConfigDocument:
@@ -421,6 +439,8 @@ class HerProviderAdminService:
         write_secrets_json(
             self.secrets_path,
             document,
+            instance_root=self.instance_root,
+            instance_id=self.instance_id,
             private_full_control_sids=self.private_full_control_sids,
         )
 
