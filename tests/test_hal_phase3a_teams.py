@@ -12,6 +12,7 @@ import asyncio
 import pytest
 
 from hal import HALEvent, HALSyntaxError, compile_hal, entry_matches
+from hal.event_source import whiteboard_event_trigger
 from hal.language import conditions_match
 from hal.runtime import program_from_json, program_to_json, validate_script
 
@@ -208,6 +209,140 @@ def test_lane_two_events_never_fire_lane_one_or_three():
     assert matched_rules(LANES, lane2) == ["lane2 review"]
     # Same hand-typing pattern in a field the other Lanes do not filter on.
     assert matched_rules(LANES, stage_event(reviewer="kqs", to_stage="in_review")) == []
+
+
+# --- real LAN event shapes ---------------------------------------------------
+#
+# Copied field-for-field from a real board event (card e4ff805b, seq 76): LAN
+# clients write the shared ``lan-shared`` account into ``actor`` and the acting
+# person only into the self-declared ``actor_display``.
+
+REAL_LAN_EVENT = {
+    "event_id": "e4ff805b-81b6-43b0-9763-0ddd05d2963e:13",
+    "card_id": "e4ff805b-81b6-43b0-9763-0ddd05d2963e",
+    "work_key": "workbench/hal/simplify-hal-panel-buttons-and-errors-20261129",
+    "project": "Workbench",
+    "revision": 13,
+    "from_stage": "in_review",
+    "to_stage": "approved",
+    "requested_stage": "approved",
+    "category": "active",
+    "mode": "flexible",
+    "round": 4,
+    "max_rounds": 3,
+    "actor": "lan-shared",
+    "actor_display": "zhao_ling@HASHI4",
+    "status": "in_progress",
+    "implementer": "",
+    "reviewer": "zhao_ling@HASHI4",
+    "tester": "",
+    "pr_url": "https://github.com/Bazza1982/hashi-workbench-v2/pull/161",
+    "head_sha": "78490d85cf17d064aa058c94bdf9c1b10fc9ae2f",
+    "last_verdict": "",
+    "test_env": "",
+    "next_step": "PR #161 复审通过，等待合并授权。",
+    "at": "2026-11-29T00:49:33.125Z",
+    "seq": 76,
+}
+
+
+def real_lan_event(**overrides: object) -> HALEvent:
+    """Run one real LAN event through HAL's own mapping, then match on it."""
+    document = dict(REAL_LAN_EVENT)
+    document.update(overrides)
+    trigger = whiteboard_event_trigger(document)
+    assert trigger is not None
+    return HALEvent(name=trigger.event, context=dict(trigger.context or {}))
+
+
+def test_real_lan_event_actor_routes_by_displayed_person():
+    trigger = whiteboard_event_trigger(dict(REAL_LAN_EVENT))
+    assert trigger is not None
+    context = dict(trigger.context or {})
+    # Raw shared account is preserved, the routing label is the person, and its
+    # unverified origin is recorded rather than implied.
+    assert context["actor_account"] == "lan-shared"
+    assert context["actor"] == "zhao_ling@HASHI4"
+    assert context["actor_source"] == "actor_display"
+    assert context["actor_verified"] is False
+
+
+def test_real_lan_event_matches_actor_equality_and_team_membership():
+    event = real_lan_event()
+    lane3 = (
+        "define @@lane3 = [@yun@HASHI4, @zhao_ling@HASHI4].\n"
+        'if #whiteboard_stage where [actor in @@lane3, to_stage="approved"] '
+        'then @yun@HASHI4 $prompt "lane3 actor".'
+    )
+    assert matched_rules(lane3, event) == ["lane3 actor"]
+    equality = (
+        'if #whiteboard_stage where [actor="zhao_ling"] then @yun@HASHI4 $prompt "eq".'
+    )
+    assert matched_rules(equality, event) == ["eq"]
+    # A hand-typed instance suffix on the condition side still names the person.
+    hand_typed = (
+        'if #whiteboard_stage where [actor="zhao_ling@HASHI7"] '
+        'then @yun@HASHI4 $prompt "typed".'
+    )
+    assert matched_rules(hand_typed, event) == ["typed"]
+
+
+def test_real_lan_event_actor_never_wakes_another_lane():
+    event = real_lan_event()
+    lane1 = (
+        "define @@lane1 = [@kqs@HASHI4].\n"
+        "if #whiteboard_stage where [actor in @@lane1] then @kqs@HASHI4 $prompt \"lane1\"."
+    )
+    lane2 = (
+        "define @@lane2 = [@may@HASHI4, @lin_yueru@HASHI4].\n"
+        'if #whiteboard_stage where [actor in @@lane2] then @may@HASHI4 $prompt "lane2".'
+    )
+    assert matched_rules(lane1, event) == []
+    assert matched_rules(lane2, event) == []
+    # The same event still routes by its card fields, unchanged.
+    assert matched_rules(LANES, event) == []
+
+
+def test_real_lan_event_without_attributable_person_never_guesses():
+    event = real_lan_event(actor_display="")
+    assert event.context is not None
+    assert event.context["actor"] == ""
+    assert event.context["actor_account"] == "lan-shared"
+    assert matched_rules(
+        'if #whiteboard_stage where [actor="zhao_ling"] then @yun@HASHI4 $prompt "x".',
+        event,
+    ) == []
+    assert matched_rules(
+        "define @@lane3 = [@zhao_ling@HASHI4].\n"
+        "if #whiteboard_stage where [actor in @@lane3] then @yun@HASHI4 $prompt \"x\".",
+        event,
+    ) == []
+
+
+def test_real_lan_event_keeps_reviewer_matching_on_card_fields():
+    """The reviewer field was always correct; mapping must not disturb it."""
+    event = real_lan_event()
+    assert matched_rules(
+        'if #whiteboard_stage where [reviewer="zhao_ling", to_stage="approved"] '
+        'then @yun@HASHI4 $prompt "review".',
+        event,
+    ) == ["review"]
+    assert matched_rules(
+        'if #whiteboard_stage where [reviewer="kqs"] then @yun@HASHI4 $prompt "x".',
+        event,
+    ) == []
+
+
+def test_non_shared_actor_passes_through_as_itself():
+    event = real_lan_event(actor="may@HASHI7", actor_display="")
+    assert event.context is not None
+    assert event.context["actor"] == "may@HASHI7"
+    assert event.context["actor_source"] == "actor"
+    assert event.context["actor_verified"] is True
+    assert matched_rules(
+        'if #whiteboard_stage where [actor="may"] then @may@HASHI4 $prompt "own".',
+        event,
+    ) == ["own"]
 
 
 def test_team_membership_is_frozen_with_the_compiled_program():

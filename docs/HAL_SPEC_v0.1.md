@@ -168,6 +168,7 @@ if #whiteboard_stage where [reviewer in @@lane2, to_stage="changes_requested"] t
 - **两种写法**：`implementer="may"`（等价比较）与 `implementer in @@lane2`（成员归属）；`in` 只用于角色字段。
 - **身份归一化（防手抖）**：角色字段比较的是归一化后的 Agent 基本名——去掉前导 `@` 与 `@instance` 后缀、忽略大小写。因此卡片上写成 `may`、`@may@HASHI4`、甚至误写成 `may@HASHI7` 都能命中 `@may@HASHI4` 这条规则，不会因为手抖漏触发。空值永不匹配；事件里缺少该字段也永不匹配。
 - **Lane 隔离**：各组员集合互不相交时，一条跃迁只会命中本 Lane 的规则；归一化只吸收后缀差异，不会把一个 Agent 变成另一个 Agent。
+- **`actor` 的来源映射**：白板事件里 `actor` 是连接账号，局域网/HMAC 客户端一律写成共享账号（如 `lan-shared`），真实的人只出现在自报的 `actor_display` 里。HAL 在映射事件时统一处理一次：`actor` 取可归属的人员标签（共享账号时回退到 `actor_display`），原始账号保留在 `actor_account`，来源记在 `actor_source`（`actor` / `actor_display`），并带 `actor_verified`。**`actor_display` 是自报标签，只可用于路由，不构成任何授权依据**；两者都拿不到可归属人员时 `actor` 为空，`actor` 条件一律不匹配，不做猜测。
 - **冻结**：`in @@team` 的成员在编译期展开并随执行冻结，之后修改脚本里的组定义不会改变已在跑的执行。
 - **诊断**：`/api/hal/validate` 的返回包含 `teams` 摘要（组名与成员），条件里带 `op`（`equals`/`in`）、`team` 与 `members`。
 
