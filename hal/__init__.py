@@ -6,10 +6,12 @@ It is intentionally usable when HASHI/Workbench runtimes are offline.
 
 from .language import (
     HALAction,
+    HALCondition,
     HALEvent,
     HALProgram,
     HALRule,
     HALSyntaxError,
+    agent_base_name,
     compile_hal,
     entry_matches,
     resolve_prompt,
@@ -36,7 +38,8 @@ from .runtime import (
 )
 
 __all__ = [
-    "HALAction", "HALEvent", "HALProgram", "HALRule", "HALSyntaxError",
+    "HALAction", "HALCondition", "HALEvent", "HALProgram", "HALRule",
+    "HALSyntaxError", "agent_base_name",
     "compile_hal", "entry_matches", "resolve_prompt", "resolve_role_target",
     "EVENT_SYSTEM_IDLE", "EVENT_WHITEBOARD_STAGE", "SOURCE_FEED",
     "SOURCE_WHITEBOARD", "HalTrigger", "event_availability",
