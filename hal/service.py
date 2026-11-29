@@ -233,6 +233,11 @@ class HalService:
         canvas_id = str(rule.get("canvas_id") or "").strip()
         if not canvas_id:
             return "rule has no canvas binding; save it on a Canvas before enabling"
+        # A Canvas is not enough on its own: the rule must still be attached to
+        # a node the operator can see. Otherwise a node-less rule stays enabled
+        # and dispatches invisibly (the Canvas is supposed to be the whole set).
+        if not str(rule.get("node_id") or "").strip():
+            return "rule is not bound to a Canvas node; save it on a node before enabling"
         canvas = self.store.get_canvas(str(rule.get("owner_id") or ""), canvas_id)
         if canvas is None:
             return "the rule's canvas is not registered; reopen the Canvas before enabling"
@@ -476,6 +481,13 @@ class HalService:
         canvas = self.store.activate_canvas(owner_id, canvas_id)
         self._note_rules_changed()
         return canvas
+
+    def open_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+        """Reopen a closed Canvas without making it the active one."""
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        if not canvas_id:
+            raise HalStoreError("canvas_id is required")
+        return self.store.open_canvas(owner_id, canvas_id)
 
     def close_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
         canvas_id = _canvas_ref(canvas_id, "canvas_id")
@@ -1117,6 +1129,11 @@ class HalService:
             if not row["enabled"]:
                 continue
             if str(row.get("canvas_id") or "").strip() != active_canvas:
+                continue
+            # An enabled rule with no Canvas node is invisible data: it must not
+            # dispatch, even if a legacy row still says enabled. The atomic
+            # admission below repeats this check inside the dispatch transaction.
+            if not str(row.get("node_id") or "").strip():
                 continue
             try:
                 program = compile_hal(row["script"])
@@ -2612,7 +2629,7 @@ async def _handle_hal_canvas_action(server, request, action: str):
         if action == "activate":
             canvas = service.activate_canvas(owner_id, canvas_id)
         elif action == "open":
-            canvas = service.store.ensure_canvas(owner_id, canvas_id)
+            canvas = service.open_canvas(owner_id, canvas_id)
         elif action == "close":
             canvas = service.close_canvas(owner_id, canvas_id)
         else:  # pragma: no cover - routes only register the three actions

@@ -152,8 +152,18 @@ def test_enable_rule_anchors_owner_cursor_only_when_absent(store):
     assert store.get_rule("user:7", rule_b["rule_id"])["enable_cursor"] == 99
 
 
+def _canvas_rule(store, name="n", canvas_id="canvas-1", node_id="node-1"):
+    """A rule on an open, active Canvas node: the only dispatchable shape."""
+    rule, _ = store.upsert_rule(
+        owner_id="user:7", name=name, script=SCRIPT,
+        canvas_id=canvas_id, node_id=node_id,
+    )
+    store.activate_canvas("user:7", canvas_id)
+    return rule
+
+
 def test_admit_stage_dispatch_atomic(store):
-    rule, _ = store.upsert_rule(owner_id="user:7", name="n", script=SCRIPT)
+    rule = _canvas_rule(store)
     store.set_enabled("user:7", rule["rule_id"], True)
     _new_exec(store, rule)
     res = store.admit_stage_dispatch(
@@ -166,7 +176,7 @@ def test_admit_stage_dispatch_atomic(store):
 
 
 def test_admit_stage_dispatch_refuses_disabled_rule(store):
-    rule, _ = store.upsert_rule(owner_id="user:7", name="n", script=SCRIPT)
+    rule = _canvas_rule(store)
     _new_exec(store, rule)  # rule never enabled
     res = store.admit_stage_dispatch(
         owner_id="user:7", rule_id=rule["rule_id"], exec_id="hx1", stage=0,
@@ -178,7 +188,7 @@ def test_admit_stage_dispatch_refuses_disabled_rule(store):
 
 
 def test_admit_stage_dispatch_refuses_settled_exec(store):
-    rule, _ = store.upsert_rule(owner_id="user:7", name="n", script=SCRIPT)
+    rule = _canvas_rule(store)
     store.set_enabled("user:7", rule["rule_id"], True)
     _new_exec(store, rule)
     store.update_exec("hx1", state="disabled", detail="rule disabled")
@@ -192,7 +202,7 @@ def test_admit_stage_dispatch_refuses_settled_exec(store):
 
 
 def test_admit_stage_dispatch_never_overwrites_terminal_receipt(store):
-    rule, _ = store.upsert_rule(owner_id="user:7", name="n", script=SCRIPT)
+    rule = _canvas_rule(store)
     store.set_enabled("user:7", rule["rule_id"], True)
     _new_exec(store, rule)
     store.upsert_receipt(
@@ -206,6 +216,78 @@ def test_admit_stage_dispatch_never_overwrites_terminal_receipt(store):
     )
     assert res == "already_terminal"
     assert store.get_receipt("hx1", 0)["state"] == "dispatched"
+
+
+def test_closed_canvas_stays_closed_across_a_restart(tmp_path):
+    """Reopening the store must not resurrect a Canvas the operator closed."""
+    path = tmp_path / "hal" / "hal_v1.sqlite"
+    first = HalStore(path)
+    try:
+        rule = _canvas_rule(first)
+        first.set_enabled("user:7", rule["rule_id"], True)
+        first.close_canvas("user:7", "canvas-1")
+        assert first.active_canvas_id("user:7") is None
+    finally:
+        first.close()
+
+    second = HalStore(path)
+    try:
+        canvas = second.get_canvas("user:7", "canvas-1")
+        assert canvas["state"] == "closed"
+        assert int(canvas["active"]) == 0
+        assert second.active_canvas_id("user:7") is None, (
+            "a restart re-adopted the closed Canvas"
+        )
+    finally:
+        second.close()
+
+
+def test_open_reopens_a_closed_canvas_without_taking_over(store):
+    """Explicit open clears `closed` but never steals the active slot."""
+    _canvas_rule(store)  # canvas-1 becomes active
+    store.upsert_rule(
+        owner_id="user:7", name="m", script=SCRIPT,
+        canvas_id="canvas-2", node_id="node-2",
+    )
+    store.activate_canvas("user:7", "canvas-2")
+    store.close_canvas("user:7", "canvas-1")
+
+    reopened = store.open_canvas("user:7", "canvas-1")
+    assert reopened["state"] == "open"
+    assert int(reopened["active"]) == 0
+    assert store.active_canvas_id("user:7") == "canvas-2"
+
+
+def test_admit_stage_dispatch_refuses_a_canvas_that_is_no_longer_active(store):
+    """A dispatch already planned for Canvas A cannot land after switching to B."""
+    rule = _canvas_rule(store)
+    store.set_enabled("user:7", rule["rule_id"], True)
+    _new_exec(store, rule)
+    store.activate_canvas("user:7", "canvas-2")
+    res = store.admit_stage_dispatch(
+        owner_id="user:7", rule_id=rule["rule_id"], exec_id="hx1", stage=0,
+        idempotency_key="hal:hx1:0", kind="prompt", target="@lily", payload="hi",
+        pre_state="pending",
+    )
+    assert res == "canvas_inactive"
+    assert store.get_receipt("hx1", 0) is None
+
+
+def test_admit_stage_dispatch_refuses_a_rule_without_a_node(store):
+    """An enabled rule with no Canvas node is invisible data and never runs."""
+    rule, _ = store.upsert_rule(
+        owner_id="user:7", name="n", script=SCRIPT, canvas_id="canvas-1",
+    )
+    store.activate_canvas("user:7", "canvas-1")
+    store.set_enabled("user:7", rule["rule_id"], True)
+    _new_exec(store, rule)
+    res = store.admit_stage_dispatch(
+        owner_id="user:7", rule_id=rule["rule_id"], exec_id="hx1", stage=0,
+        idempotency_key="hal:hx1:0", kind="prompt", target="@lily", payload="hi",
+        pre_state="pending",
+    )
+    assert res == "canvas_inactive"
+    assert store.get_receipt("hx1", 0) is None
 
 
 def test_advance_and_fail_never_overwrite_disabled(store):

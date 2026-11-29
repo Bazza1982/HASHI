@@ -2010,4 +2010,114 @@ def test_api_delete_rule_guards_the_canvas(tmp_path):
     asyncio.run(scenario())
 
 
+def test_restart_keeps_a_closed_canvas_stopped(tmp_path):
+    """Round-1 P1: reopening the store must not resume a closed Canvas."""
+    path = tmp_path / "hal" / "hal_v1.sqlite"
+    feed = FakeSessionStore()
+    adapter = RecordingDispatchAdapter()
+    logger = logging.getLogger("hal.test")
+    script = 'if @agent_any #turn_finish then @alice $prompt "hi".'
+
+    first_store = HalStore(path)
+    try:
+        first = HalService(
+            store=first_store, session_store=feed, dispatch=adapter,
+            logger=logger,
+        )
+        rule = make_rule(first, "user:7", script, canvas_id="canvas-z")
+        first.set_enabled(owner_id="user:7", rule_id=rule["rule_id"], enabled=True)
+        first.close_canvas("user:7", "canvas-z")
+    finally:
+        first_store.close()
+
+    second_store = HalStore(path)
+    try:
+        assert second_store.get_canvas("user:7", "canvas-z")["state"] == "closed"
+        assert second_store.active_canvas_id("user:7") is None
+        second = HalService(
+            store=second_store, session_store=feed, dispatch=adapter,
+            logger=logger,
+        )
+        feed.add_event(agent_id="lily")
+        run(second._process_owner("user:7"))
+        assert adapter.prompt_calls == [], (
+            "a restart silently re-adopted the closed Canvas and dispatched"
+        )
+    finally:
+        second_store.close()
+
+
+def test_open_canvas_reopens_without_activating(tmp_path):
+    feed = FakeSessionStore()
+    service, _ = make_service(tmp_path, feed)
+    script = 'if @agent_any #turn_finish then @alice $prompt "hi".'
+    one = make_rule(service, "user:7", script, name="one", canvas_id="canvas-e")
+    make_rule(service, "user:7", script, name="two", canvas_id="canvas-f")
+    service.close_canvas("user:7", "canvas-e")
+
+    reopened = service.open_canvas("user:7", "canvas-e")
+    assert reopened["state"] == "open"
+    assert int(reopened["active"]) == 0
+    assert service.active_canvas("user:7") == "canvas-f"
+    # It may be enabled again only after an explicit activation.
+    with pytest.raises(HalStoreError) as excinfo:
+        service.set_enabled(owner_id="user:7", rule_id=one["rule_id"], enabled=True)
+    assert "not the active Canvas" in str(excinfo.value)
+
+
+def test_canvas_switch_blocks_an_already_planned_dispatch(tmp_path, monkeypatch):
+    """Round-1 P1: a plan built on Canvas A cannot dispatch after switching to B."""
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+    script = 'if @agent_any #turn_finish then @alice $prompt "hi".'
+    first = make_rule(service, "user:7", script, name="first", canvas_id="canvas-g")
+    service.set_enabled(owner_id="user:7", rule_id=first["rule_id"], enabled=True)
+    make_rule(service, "user:7", script, name="second", canvas_id="canvas-h")
+    # Load happens while Canvas G is active; the switch lands afterwards.
+    service.activate_canvas("user:7", "canvas-g")
+
+    original_load = service._load_enabled_rules
+    switched = {"done": False}
+
+    async def stale_load(owner_id):
+        rules = await original_load(owner_id)
+        if not switched["done"]:
+            # The operator switches Canvas AFTER the rules were read: exactly
+            # the window the round-1 review reproduced.
+            switched["done"] = True
+            service.activate_canvas(owner_id, "canvas-h")
+        return rules
+
+    monkeypatch.setattr(service, "_load_enabled_rules", stale_load)
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+
+    assert switched["done"] is True
+    assert adapter.prompt_calls == [], "Canvas A dispatched after the switch to B"
+    execs = service.store.list_execs("user:7")
+    assert execs and execs[0]["state"] == "active", "the paused run must stay resumable"
+
+
+def test_rule_without_a_canvas_node_cannot_enable_or_dispatch(tmp_path):
+    """Round-1 P1: an enabled rule with no visible node is never dispatched."""
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+    script = 'if @agent_any #turn_finish then @alice $prompt "hi".'
+
+    bare, _ = service.upsert_rule(
+        owner_id="user:7", name="bare", script=script, canvas_id=TEST_CANVAS_ID,
+    )
+    service.activate_canvas("user:7", TEST_CANVAS_ID)
+    with pytest.raises(HalStoreError) as excinfo:
+        service.set_enabled(owner_id="user:7", rule_id=bare["rule_id"], enabled=True)
+    assert "not bound to a Canvas node" in str(excinfo.value)
+
+    # A legacy row enabled without a node (state the UI can no longer produce)
+    # must not dispatch either.
+    service.store.set_enabled("user:7", bare["rule_id"], True)
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert adapter.prompt_calls == []
+
+
 # HASHI-Fingerprint: hfp_9717a97af9924e26925d98bfde62bb3d

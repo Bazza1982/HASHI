@@ -170,13 +170,22 @@ class HalStore:
         with _LOCK:
             for pragma in _WAL_PRAGMAS:
                 self._conn.execute(pragma)
+            # Read BEFORE the schema script creates the table: only the single
+            # migration that introduces the Canvas registry may pick an active
+            # Canvas on the operator's behalf. Doing it on every start would
+            # silently reopen a Canvas the operator had closed.
+            canvas_registry_existed = bool(
+                self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hal_canvases'"
+                ).fetchone()
+            )
             self._conn.executescript(_SCHEMA)
             self._migrate_exec_dedupe_index()
             self._migrate_rule_enable_cursor()
             self._migrate_rule_migration_key()
             self._migrate_receipt_retry()
             self._migrate_whiteboard_source()
-            self._migrate_rule_canvas_binding()
+            self._migrate_rule_canvas_binding(adopt_active=not canvas_registry_existed)
             self._conn.commit()
 
     def _migrate_exec_dedupe_index(self) -> None:
@@ -247,7 +256,7 @@ class HalStore:
             "ON hal_rules(owner_id, migration_key)"
         )
 
-    def _migrate_rule_canvas_binding(self) -> None:
+    def _migrate_rule_canvas_binding(self, *, adopt_active: bool = False) -> None:
         """Add canvas ownership and enforce "no enabled rule outside a canvas".
 
         The Canvas is the single source of truth for HAL rules. Pre-existing
@@ -255,8 +264,13 @@ class HalStore:
         (``canvas:<canvas_id>:<node_id>``) when one is present. A legacy rule
         with NO canvas provenance cannot be seen or edited on any canvas, so it
         is stopped (kept as a draft) and a notice records why; it is never
-        silently deleted. The owner's active canvas is adopted once from the
-        most recently updated enabled rule, never re-chosen on every start.
+        silently deleted.
+
+        ``adopt_active`` is true only on the migration that first introduces
+        the Canvas registry. It adopts the owner's active canvas once from the
+        most recently updated enabled rule. Later starts pass ``False``: a
+        Canvas the operator closed must stay closed (opening it again is an
+        explicit action), and a restart must never quietly resume dispatch.
 
         Caller must already hold ``_LOCK`` (this runs inside ``__init__``).
         """
@@ -325,6 +339,11 @@ class HalStore:
                     now,
                 ),
             )
+
+        if not adopt_active:
+            # The registry already existed: the active Canvas (if any) is the
+            # operator's recorded choice, and a closed Canvas stays closed.
+            return
 
         owners = {row["owner_id"] for row in rows if row["enabled"]}
         for owner_id in owners:
@@ -637,6 +656,28 @@ class HalStore:
             self._conn.execute(
                 "INSERT INTO hal_canvases (owner_id, canvas_id, state, active, updated_at) "
                 "VALUES (?,?,'open',0,?) ON CONFLICT(owner_id, canvas_id) DO NOTHING",
+                (owner_id, canvas_id, now),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM hal_canvases WHERE owner_id=? AND canvas_id=?",
+                (owner_id, canvas_id),
+            ).fetchone()
+        return dict(row)
+
+    def open_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+        """Reopen a Canvas WITHOUT taking over the active slot.
+
+        Opening is an explicit operator action, so a closed Canvas becomes open
+        again (its rules may be enabled). It does not steal dispatch from the
+        Canvas that is currently active: activation stays a separate step.
+        """
+        now = _now()
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_canvases (owner_id, canvas_id, state, active, updated_at) "
+                "VALUES (?,?,'open',0,?) ON CONFLICT(owner_id, canvas_id) DO UPDATE SET "
+                "state='open', updated_at=excluded.updated_at",
                 (owner_id, canvas_id, now),
             )
             self._conn.commit()
@@ -1044,23 +1085,42 @@ class HalStore:
     ) -> str:
         """Atomically admit one stage dispatch.
 
-        In a single lock acquisition + commit: verify the rule is still enabled
-        and the execution is still active, then write the pre-dispatch receipt.
-        This closes the window where a concurrent disable lands between the
-        state check and the receipt write.
+        In a single lock acquisition + commit: verify the rule is still enabled,
+        still bound to an open and active Canvas, and the execution is still
+        active, then write the pre-dispatch receipt. This closes the window
+        where a concurrent disable, Canvas switch or node unbind lands between
+        the state check and the receipt write.
 
-        Returns one of ``admitted``, ``rule_disabled``, ``exec_not_active`` or
-        ``already_terminal``. A terminal (dispatched/failed) receipt is never
-        overwritten; the pre-state write never resets retry bookkeeping.
+        Returns one of ``admitted``, ``rule_disabled``, ``canvas_inactive``,
+        ``exec_not_active`` or ``already_terminal``. A terminal
+        (dispatched/failed) receipt is never overwritten; the pre-state write
+        never resets retry bookkeeping.
         """
         now = _now()
         with _LOCK:
             rule_row = self._conn.execute(
-                "SELECT enabled FROM hal_rules WHERE rule_id=? AND owner_id=?",
+                "SELECT r.enabled AS enabled, r.canvas_id AS canvas_id, "
+                "r.node_id AS node_id, c.state AS canvas_state, "
+                "c.active AS canvas_active "
+                "FROM hal_rules r LEFT JOIN hal_canvases c "
+                "ON c.owner_id=r.owner_id AND c.canvas_id=r.canvas_id "
+                "WHERE r.rule_id=? AND r.owner_id=?",
                 (rule_id, owner_id),
             ).fetchone()
             if rule_row is None or not int(rule_row["enabled"]):
                 return "rule_disabled"
+            # Canvas eligibility is part of the SAME transaction as the receipt
+            # write. Filtering only at rule-load time left a window where a
+            # dispatch already in flight (or a retry) still reached the adapter
+            # after the operator switched to another Canvas.
+            if (
+                not str(rule_row["canvas_id"] or "").strip()
+                or not str(rule_row["node_id"] or "").strip()
+                or rule_row["canvas_state"] is None
+                or str(rule_row["canvas_state"]) != "open"
+                or not int(rule_row["canvas_active"] or 0)
+            ):
+                return "canvas_inactive"
             exec_row = self._conn.execute(
                 "SELECT state FROM hal_workflow_execs WHERE exec_id=? AND owner_id=?",
                 (exec_id, owner_id),
