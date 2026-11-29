@@ -119,13 +119,29 @@ Remote discovery remains visible on the LAN. Pairing is approved in one click,
 then protected operations require the issued bearer token, which expires after
 seven days; the LAN itself is not treated as authenticated.
 
-Build from the HASHI repository root:
+Build from the HASHI repository root with **CPython 3.12 (x64)** in a native
+Windows PowerShell window:
 
-```bash
-python3 packaging/portable_windows/build.py \
-  --expected-revision <full-commit-id> \
+```powershell
+# 1. List the installed interpreters and their paths.
+py -0p
+
+# 2. Run the builder with that CPython 3.12 x64 interpreter path explicitly.
+& "<CPython 3.12 x64 path>" packaging\portable_windows\build.py `
+  --expected-revision <full-commit-id> `
   --expected-tree <full-tree-id>
 ```
+
+The builder itself must run on CPython 3.12 (x64). The pinned standalone
+runtime, the standard dependency lock and the Function hashes lock are all
+3.12-only, so any other interpreter is refused immediately with an actionable
+message instead of failing later at the runtime-contract check.
+
+`py -3.12 ...` only works when the launcher itself can select that install.
+`py -0p` also lists runtimes registered by other distributions (for example
+Astral/uv); the launcher cannot start those by tag, and `py -3.12` exits with
+code 103 instead. In that case pass the path printed by `py -0p` directly, as
+shown above.
 
 The builder uses an existing `7z`/`7zz` command when one is available. On a
 Windows host without 7-Zip, it downloads the hash-pinned official 7-Zip MSI
@@ -167,7 +183,20 @@ allocation units; NTFS with its default 4 KiB allocation unit is recommended.
 Only Git-tracked files from the explicit source allowlist enter `app/hashi`.
 The allowlist includes `__main__.py`, `runtime-entry.json`, `pyproject.toml`,
 the standard dependency lock named by `[tool.hashi.runtime]`, and every
-protected Core source required to recompute the runtime fingerprint. The
+protected Core source required to recompute the runtime fingerprint.
+It also includes `hal/`, because Function generation hard-requires the
+`hal.service` entrypoint; without it the build stops at the sealing step.
+
+Development test payloads never ship. Any nested `tests`/`test` directory and
+any `windows_test_*.py` helper (the Windows permission probes under
+`scripts/permissions/`) is excluded by rule, and the finished image fails
+validation if one of them is ever present again. Test-only payloads inside the
+pinned NumPy and SymPy distributions are pruned after dependency installation,
+in the Functions runtime and in each media runtime, to stay inside the 957 MB
+budget; their public modules (`numpy.testing`, `sympy.testing`) are left
+untouched, and the bundled runtime-contract, Function-contract and media probe
+checks run afterwards. Other pinned wheels keep their own test modules; that
+third-party content is not part of the HASHI source contract. The
 Function qualification/execution profile in `runtime-entry.json` is copied
 byte-for-byte and is a required runtime-contract input. The bundled Python
 executes both the shared runtime-contract checker and the shared Function
@@ -181,3 +210,23 @@ Untracked development state, logs, local secrets, project-private workflows,
 instance-local Skills, and generated workflow runs cannot leak into a newly
 built image. The tracked HASHI input must be clean, and its revision is checked
 again before publication.
+
+## Release acceptance
+
+A successful build is not a released bundle. Before an image leaves the
+building machine it still needs one end-to-end acceptance on a **clean Windows
+PC with an administrator account**, using the exact image being shipped:
+
+1. Copy the image to the USB media and double-click
+   `Install_HASHI_On_This_PC.bat`; approve UAC, confirm the ownership marker,
+   the local copy under `C:\HASHI-Portable\`, the shortcuts, and that a
+   privately finalized image's built-in API key is already active.
+2. Launch `Start_HASHI_TUI.bat` from the installed copy and send one chat turn
+   that reaches the provider.
+3. Optionally run `Stop_HASHI.bat`, `Diagnose_HASHI.bat` and one update to prove
+   rollback and preservation of the local `data` tree.
+
+This step cannot be replaced by a local build, a unit test, or a CI job: it is
+the only check that covers UAC, the real permission profile, the local
+endpoints and the packaged launcher chain together. Record the image's
+`BUILD_INFO.json` revision, tree and `final_image_bytes` with the result.
