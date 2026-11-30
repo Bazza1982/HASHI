@@ -8,6 +8,7 @@ exercised against the real registry, so those assertions are not simulations.
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -58,6 +59,15 @@ class _FrozenDateTime(datetime):
         return base if tz is not None else base.replace(tzinfo=None)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_host_state():
+    """The live countdown belongs to the host, so each case starts without one."""
+
+    pc_power._reset_host_state()
+    yield
+    pc_power._reset_host_state()
+
+
 @pytest.fixture()
 def windows(monkeypatch):
     monkeypatch.setattr(pc_power, "_platform", lambda: "win32")
@@ -103,7 +113,7 @@ async def test_non_windows_is_refused_before_anything_runs(monkeypatch, platform
     assert result["request_outcome"] == "rejected"
     assert "Windows" in runtime.sent[-1]
     assert platform in runtime.sent[-1]
-    assert not getattr(runtime, "_hashi_pc_power_state", {}).get("pending")
+    assert pc_power._pending() is None
 
 
 @pytest.mark.asyncio
@@ -181,7 +191,7 @@ async def test_the_command_does_not_block_while_the_countdown_runs(windows):
     assert result["ok"] is True
     assert elapsed < 1.0, "the handler must not wait out the buffer"
     # The countdown is still ahead of us: it has not fired inside the handler.
-    assert runtime._hashi_pc_power_state["pending"]["deadline"] > pc_power._monotonic()
+    assert pc_power._pending()["deadline"] > pc_power._monotonic()
     assert result["effective_at"] == "12:39:46"
 
 
@@ -225,7 +235,7 @@ async def test_cancel_aborts_the_pending_countdown_and_clears_it(windows, monkey
 
     assert windows[-1] == [pc_power._shutdown_exe(), "/a"]
     assert result["ok"] is True and result["cancelled"] is True
-    assert not runtime._hashi_pc_power_state.get("pending")
+    assert pc_power._pending() is None
     assert "Cancelled" in runtime.sent[-1] or "已中止" in runtime.sent[-1]
 
     # After a cancel the next request really does schedule again.
@@ -235,25 +245,34 @@ async def test_cancel_aborts_the_pending_countdown_and_clears_it(windows, monkey
 
 
 @pytest.mark.asyncio
-async def test_cancel_with_nothing_pending_tells_the_truth(windows, monkeypatch):
-    monkeypatch.setattr(pc_power, "_invoke_shutdown", lambda argv: (1116, "No shutdown was in progress."))
+async def test_cancel_with_nothing_pending_never_touches_the_system(windows):
+    """Windows' ``/a`` aborts *any* countdown, including one HASHI never made."""
+
     runtime, result = await _run("shutdown", "cancel")
 
+    assert windows == [], "without HASHI's own record there is nothing safe to abort"
     assert result["ok"] is True
     assert result["cancelled"] is False
     assert "nothing to cancel" in runtime.sent[-1].lower()
 
 
 @pytest.mark.asyncio
-async def test_status_reports_the_live_countdown_and_idle_state(windows):
+async def test_status_reports_the_live_countdown_and_idle_state(windows, monkeypatch):
     runtime, _ = await _run("reboot")
 
     _, pending = await _run("reboot", "status", runtime=runtime)
     assert pending["ok"] is True and pending["pending"] is True
     assert pending["remaining_seconds"] == 10
 
-    _, idle_runtime = await _run("reboot", "status")
-    assert idle_runtime["pending"] is False
+    # The countdown is host-wide: another Agent is told about the same one.
+    _, other_agent = await _run("reboot", "status")
+    assert other_agent["pending"] is True
+    assert other_agent["action"] == "reboot"
+
+    later = pc_power._monotonic() + 11
+    monkeypatch.setattr(pc_power, "_monotonic", lambda: later)
+    _, idle = await _run("reboot", "status")
+    assert idle["pending"] is False
 
 
 # --- truthful failures ------------------------------------------------------
@@ -270,7 +289,7 @@ async def test_access_denied_names_the_permission_problem_and_the_next_step(wind
     assert "administrator" in message.lower()
     assert "Next step" in message
     assert "Access is denied" in message
-    assert not runtime._hashi_pc_power_state.get("pending")
+    assert pc_power._pending() is None
 
 
 @pytest.mark.asyncio
@@ -295,7 +314,7 @@ async def test_a_timeout_is_reported_as_unknown_not_as_done(windows, monkeypatch
 
     assert result["error_code"] == "pc_power_outcome_unknown"
     assert "unknown" in runtime.sent[-1].lower()
-    assert not runtime._hashi_pc_power_state.get("pending")
+    assert pc_power._pending() is None
 
 
 @pytest.mark.asyncio
@@ -310,7 +329,7 @@ async def test_windows_already_having_its_own_shutdown_is_not_claimed(windows, m
     assert result["ok"] is False
     assert result["error_code"] == "pc_power_already_scheduled_externally"
     assert "1190" in runtime.sent[-1]
-    assert not runtime._hashi_pc_power_state.get("pending")
+    assert pc_power._pending() is None
 
 
 @pytest.mark.asyncio
@@ -321,6 +340,143 @@ async def test_any_other_failure_carries_the_real_exit_code_and_text(windows, mo
     assert result["error_code"] == "pc_power_failed"
     assert "87" in runtime.sent[-1]
     assert "parameter is incorrect" in runtime.sent[-1]
+
+
+# --- argument sequence, cancel ownership, receipt delivery ------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("30", "garbage"),
+        ("5", "now"),
+        ("30", "60"),
+        ("cancel", "extra"),
+        ("status", "1"),
+    ],
+)
+async def test_leftover_arguments_are_refused_before_anything_runs(windows, args):
+    """A recognised first argument must not smuggle the rest past validation."""
+
+    runtime, result = await _run("reboot", *args)
+
+    assert windows == [], "a bad argument list must never reach shutdown.exe"
+    assert result["ok"] is False
+    assert result["error_code"] == "pc_power_bad_arguments"
+    assert pc_power._pending() is None
+    assert "Usage" in runtime.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_an_expired_record_is_not_cancelled_on_the_host(windows, monkeypatch):
+    await _run("reboot")
+    later = pc_power._monotonic() + 11
+    monkeypatch.setattr(pc_power, "_monotonic", lambda: later)
+
+    _, result = await _run("reboot", "cancel")
+
+    assert len(windows) == 1, "only the original schedule; the stale record is not aborted"
+    assert result["cancelled"] is False
+    assert pc_power._pending() is None
+
+
+@pytest.mark.asyncio
+async def test_another_agent_cancels_the_record_itself(windows):
+    """The countdown belongs to the host, so a second Agent can stop it."""
+
+    scheduler = _FakeRuntime()
+    other_agent = _FakeRuntime()
+    await _run("reboot", runtime=scheduler)
+
+    _, result = await _run("shutdown", "cancel", runtime=other_agent)
+
+    assert windows[-1] == [pc_power._shutdown_exe(), "/a"]
+    assert result["ok"] is True and result["cancelled"] is True
+    assert result["action"] == "reboot", "the receipt names what was really cancelled"
+    assert pc_power._pending() is None
+    assert "restart" in other_agent.sent[-1].lower() or "重启" in other_agent.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_the_receipt_is_delivered_outside_the_host_lock(windows):
+    class _LockProbe(_FakeRuntime):
+        def __init__(self):
+            super().__init__()
+            self.lock_state_during_send: list[bool] = []
+
+        async def send_long_message(self, chat_id, text, **kwargs):  # noqa: ANN001
+            self.lock_state_during_send.append(pc_power._lock().locked())
+            await super().send_long_message(chat_id, text, **kwargs)
+
+    runtime = _LockProbe()
+    await _run("reboot", runtime=runtime)
+    await _run("reboot", "cancel", runtime=runtime)
+
+    assert runtime.lock_state_during_send == [False, False]
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_receipt_never_delays_a_cancel(windows):
+    """A slow send must not hold the lock a cancel needs to reach Windows."""
+
+    release = asyncio.Event()
+
+    class _SlowRuntime(_FakeRuntime):
+        async def send_long_message(self, chat_id, text, **kwargs):  # noqa: ANN001
+            if "scheduled" in text:
+                await release.wait()
+            await super().send_long_message(chat_id, text, **kwargs)
+
+    slow = _SlowRuntime()
+    scheduling = asyncio.create_task(pc_power.pcreboot_command(slow, _update(), _ctx()))
+    for _ in range(500):
+        if pc_power._pending() is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert pc_power._pending() is not None
+
+    cancel_runtime = _FakeRuntime()
+    result = await asyncio.wait_for(
+        pc_power.pcshutdown_command(cancel_runtime, _update(), _ctx("cancel")),
+        timeout=5.0,
+    )
+
+    assert result["cancelled"] is True
+    assert windows[-1] == [pc_power._shutdown_exe(), "/a"]
+
+    release.set()
+    await asyncio.wait_for(scheduling, timeout=5.0)
+
+
+def test_each_command_invocation_gets_its_own_receipt_identity():
+    first = pc_power._invocation_identity(SimpleNamespace(update_id=101))
+    replay = pc_power._invocation_identity(SimpleNamespace(update_id=101))
+    second = pc_power._invocation_identity(SimpleNamespace(update_id=102))
+
+    assert first == replay, "replaying one update must still deduplicate"
+    assert first != second, "two commands may never share one delivered receipt"
+
+
+@pytest.mark.asyncio
+async def test_receipts_carry_the_invocation_identity_as_request_and_publication(windows):
+    class _Capture(_FakeRuntime):
+        def __init__(self):
+            super().__init__()
+            self.calls: list[dict] = []
+
+        async def send_long_message(self, chat_id, text, **kwargs):  # noqa: ANN001
+            self.calls.append(dict(kwargs))
+            await super().send_long_message(chat_id, text, **kwargs)
+
+    runtime = _Capture()
+    await _run("reboot", runtime=runtime)
+    await _run("reboot", "cancel", runtime=runtime)
+
+    request_ids = [call.get("request_id") for call in runtime.calls]
+    assert all(request_ids), "every receipt needs a delivery identity"
+    assert len(set(request_ids)) == len(request_ids)
+    assert [call.get("publication_key") for call in runtime.calls] == request_ids
 
 
 # --- discovery: catalogue, panel boundary, menu -----------------------------
