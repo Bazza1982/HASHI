@@ -1802,14 +1802,80 @@ def _is_dns_resolution_before_send(error: Exception) -> bool:
     )
 
 
+_CONNECT_TCP_FAILED_PHASE = "connection.connect_tcp.failed"
+# Any retained httpcore phase proving the TCP handshake finished, or that
+# request bytes already started moving, disqualifies the pre-send guarantee.
+_POST_TCP_TRACE_MARKERS = (
+    "start_tls",
+    "send_request",
+    "receive_response",
+    "response_closed",
+)
+
+
+def _provider_network_trace(error: Exception) -> Mapping[str, Any] | None:
+    """Return the bounded httpcore phase trace captured for *error*, if any."""
+
+    try:
+        request = getattr(error, "request", None)
+    except RuntimeError:  # pragma: no cover - defensive against httpx teardown
+        return None
+    if not isinstance(request, httpx.Request):
+        return None
+    trace = request.extensions.get("hashi_network_trace")
+    if not isinstance(trace, Mapping):
+        return None
+    return trace
+
+
+def _is_tcp_connect_failure_before_send(error: Exception) -> bool:
+    """Return True only when *error* proves the TCP handshake failed pre-send.
+
+    ``httpx.ConnectError`` alone is not proof: it also covers TLS and proxy
+    failures that can happen after the socket opened.  The bounded httpcore
+    phase trace must positively show the call stopped at
+    ``connection.connect_tcp.failed`` and never reached TLS or request-body
+    sending, so re-submission cannot double-deliver or double-charge.
+    """
+
+    if not isinstance(error, httpx.ConnectError):
+        return False
+    if any(
+        token in str(error).casefold() for token in ("certificate", "ssl", "tls")
+    ):
+        return False
+    trace = _provider_network_trace(error)
+    if trace is None:
+        return False
+    if str(trace.get("phase") or "") != _CONNECT_TCP_FAILED_PHASE:
+        return False
+    events = trace.get("events")
+    if not isinstance(events, Sequence):
+        return True
+    for event in events:
+        name = str(event.get("event") or "") if isinstance(event, Mapping) else ""
+        if any(marker in name for marker in _POST_TCP_TRACE_MARKERS):
+            return False
+    return True
+
+
+def _is_presend_failure_before_send(error: Exception) -> bool:
+    """Return True when *error* provably failed before any request bytes left."""
+
+    return _is_dns_resolution_before_send(error) or _is_tcp_connect_failure_before_send(
+        error
+    )
+
+
 def _provider_call_transport_retry_limit(adapter, error: Exception) -> int:
     """Effective bounded in-place retry count for one failed provider call.
 
-    A provable pre-send DNS failure may use a wider retry window (longer
+    A provable pre-send failure (DNS resolution, or a TCP handshake the phase
+    trace proves never reached TLS/send) may use a wider retry window (longer
     outage tolerance) because re-submission cannot double-deliver; all other
     transient errors keep the default, repair-limited budget.
     """
-    if _is_dns_resolution_before_send(error):
+    if _is_presend_failure_before_send(error):
         retries = getattr(
             adapter,
             "TRANSIENT_PROVIDER_CALL_DNS_RETRIES",
@@ -5705,7 +5771,7 @@ class OpenRouterAdapter(BaseBackend):
                             and provider_attempt_serial >= int(provider_call_limit)
                         ):
                             can_media_fallback = False
-                        dns_before_send = _is_dns_resolution_before_send(exc)
+                        presend_before_send = _is_presend_failure_before_send(exc)
                         retry_limit = _provider_call_transport_retry_limit(
                             self, exc
                         )
@@ -5876,7 +5942,7 @@ class OpenRouterAdapter(BaseBackend):
                                             "TRANSIENT_PROVIDER_CALL_DNS_RETRY_MAX_DELAY_S",
                                             self.TRANSIENT_PROVIDER_CALL_RETRY_MAX_DELAY_S,
                                         )
-                                        if dns_before_send
+                                        if presend_before_send
                                         else self.TRANSIENT_PROVIDER_CALL_RETRY_MAX_DELAY_S
                                     ),
                                     attempt=recovery_attempts_used,
