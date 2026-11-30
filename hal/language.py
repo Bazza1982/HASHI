@@ -51,11 +51,25 @@ CONDITION_KEYS = frozenset({
     "implementer", "reviewer", "tester", "actor",
     # Board-wide aggregate (Phase 3b); only the numeric operators below.
     "stage_count",
+    # Whether THIS card is already under the one automatic rework takeover.
+    # The value is injected by HAL from its own rework ledger, never read from
+    # a board field and never taken from an Agent's own claim.
+    "escalated",
 })
 # Aggregate keys compare a number, never a string. Kept separate so
 # ``stage_count="4"`` stays an explicit error instead of a silent no-match.
 COUNT_CONDITION_KEYS = frozenset({"stage_count"})
 COUNT_OPERATORS = {">=": "count_ge", "==": "count_eq", ">": "count_gt"}
+# Boolean keys compare true/false, never a string value or a team. Kept apart
+# so ``escalated="1"`` / ``escalated in @@lane`` stay explicit errors: a
+# condition that silently never matched would look like "the card is not
+# escalated" forever.
+BOOL_CONDITION_KEYS = frozenset({"escalated"})
+BOOL_CONDITION_VALUES = frozenset({"true", "false"})
+# Keys whose value only exists in HAL's own card ledger. They are legal on the
+# card context events and nothing else, and the compiler names the key in the
+# diagnostic instead of only saying "a context event is required".
+CARD_LEDGER_CONDITION_KEYS = frozenset({"escalated"})
 # Condition keys that name an Agent. Only these are normalised and only these
 # may use the ``in @@team`` membership operator.
 ROLE_CONDITION_KEYS = frozenset({"implementer", "reviewer", "tester", "actor"})
@@ -172,12 +186,38 @@ def _split_conditions(inner: str) -> list[str]:
     return [part for part in (p.strip() for p in parts) if part]
 
 
+def _where_keys(text: str) -> set[str]:
+    """Condition keys named in a ``where`` clause, for DIAGNOSTICS only.
+
+    Reads the bracketed text with the same splitter the parser uses, so a key
+    that only appears inside a quoted value is not mistaken for a condition.
+    Never used for matching: the parser below still decides legality.
+    """
+    body = text[1:-1] if text.startswith("[") and text.endswith("]") else text
+    try:
+        parts = _split_conditions(body)
+    except ValueError:
+        return set()
+    keys: set[str] = set()
+    for part in parts:
+        found = re.match(r"^(?P<key>[a-z_]+)\s*(?:=|in\b|>=|==|>)", part)
+        if found is not None:
+            keys.add(found.group("key"))
+    return keys
+
+
 _CONDITION_PAIR = re.compile(r'^(?P<key>[a-z_]+)\s*=\s*"(?P<value>[^"]*)"$')
 _CONDITION_IN = re.compile(rf"^(?P<key>[a-z_]+)\s+in\s+(?P<team>{TEAM})$")
 # ``stage_count>=4`` / ``==4`` / ``>4``: a positive integer threshold, never a
 # string comparison.
 _CONDITION_COUNT = re.compile(
     r"^(?P<key>stage_count)\s*(?P<op>>=|==|>)\s*(?P<value>[0-9]+)$"
+)
+# A boolean key in any OTHER form (bare word, numeric operator, lone key). The
+# diagnostic names the key and the only two spellings that exist, so the author
+# is told WHICH condition is wrong instead of only that some form is invalid.
+_CONDITION_BOOL_MALFORMED = re.compile(
+    rf"^(?P<key>{'|'.join(sorted(BOOL_CONDITION_KEYS))})\b"
 )
 
 
@@ -202,6 +242,13 @@ def parse_conditions(
         membership = None if equality else _CONDITION_IN.fullmatch(part)
         aggregate = None if (equality or membership) else _CONDITION_COUNT.fullmatch(part)
         if equality is None and membership is None and aggregate is None:
+            malformed_bool = _CONDITION_BOOL_MALFORMED.match(part)
+            if malformed_bool is not None:
+                named = malformed_bool.group("key")
+                raise _fail(
+                    source, position,
+                    f'HAL {named} must be {named}="true" or {named}="false"',
+                )
             raise _fail(
                 source, position,
                 'HAL where conditions must be key="value" pairs, '
@@ -234,6 +281,23 @@ def parse_conditions(
                 source, position,
                 f"HAL {key} needs a numeric comparison (>=, ==, >), not a string value or team",
             )
+        if key in BOOL_CONDITION_KEYS:
+            # One spelling only, so a rule can never read as "no match" because
+            # the author wrote 1 / yes / TRUE-ish text.
+            if membership is not None:
+                raise _fail(
+                    source, position,
+                    f"HAL {key} is a true/false condition, not an Agent field, "
+                    "so 'in @@team' cannot be used with it",
+                )
+            value = (equality.group("value") if equality is not None else "").strip().casefold()
+            if value not in BOOL_CONDITION_VALUES:
+                raise _fail(
+                    source, position,
+                    f'HAL {key} must be {key}="true" or {key}="false"',
+                )
+            conditions.append(HALCondition(key=key, op="equals", value=value))
+            continue
         if membership is not None:
             if key not in ROLE_CONDITION_KEYS:
                 raise _fail(
@@ -376,6 +440,17 @@ def compile_hal(source: str) -> HALProgram:
             raise _fail(source, position, "System events have no Agent wildcard source")
         where = match.group("where")
         if where is not None and event not in CONTEXT_EVENTS:
+            # A card-ledger key is named explicitly: "a context event is
+            # required" is true but does not tell the author WHY their new
+            # condition can never work on this event.
+            ledger_only = sorted(_where_keys(where) & CARD_LEDGER_CONDITION_KEYS)
+            if ledger_only:
+                raise _fail(
+                    source, position,
+                    f"HAL condition {ledger_only[0]} describes the CARD (HAL's own "
+                    f"rework ledger), so it only works on a card context event "
+                    f"({', '.join(sorted(CONTEXT_EVENTS))}); {event} carries no card",
+                )
             raise _fail(
                 source, position,
                 f"HAL where conditions require a context event ({', '.join(sorted(CONTEXT_EVENTS))})",
@@ -540,6 +615,23 @@ def role_condition_matches(condition: HALCondition, actual: Any) -> bool:
     return bool(expected) and base == expected
 
 
+def condition_as_bool(value: Any) -> bool | None:
+    """Read one boolean card-state value; ``None`` means "could not tell".
+
+    HAL injects a real ``bool`` from its own ledger; ``true``/``false`` text is
+    accepted as well, so a context that was serialized on the way through an
+    event document still resolves. Anything else is unknown, never ``False``.
+    """
+    if isinstance(value, bool):
+        return value
+    text = str(value if value is not None else "").strip().casefold()
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    return None
+
+
 def conditions_match(
     conditions: Sequence[Any],
     context: Mapping[str, Any] | None,
@@ -559,6 +651,16 @@ def conditions_match(
         if condition.key not in context:
             return False
         actual = context.get(condition.key)
+        if condition.key in BOOL_CONDITION_KEYS:
+            # A tri-state read: true, false, or unknown. Only a value HAL could
+            # actually resolve may match, so a missing or garbled ledger answer
+            # never turns into "not escalated" and never widens the rule.
+            if condition.op != "equals":
+                return False
+            resolved = condition_as_bool(actual)
+            if resolved is None or resolved is not (condition.value == "true"):
+                return False
+            continue
         if isinstance(actual, bool) or actual is None:
             return False
         if condition.key in COUNT_CONDITION_KEYS:

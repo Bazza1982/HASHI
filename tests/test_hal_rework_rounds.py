@@ -1378,4 +1378,104 @@ def test_a_takeover_script_requires_the_board_before_enabling(tmp_path):
     with pytest.raises(Exception) as excinfo:
         enable(service, rule)
     assert "whiteboard" in str(excinfo.value)
+
+
+# --------------------------------------------- escalation state as a condition
+
+
+# Plan A replacement for the "the rescuer rewrites implementer" convention: the
+# lane rule stops matching once the ledger says the card was taken over, and the
+# rescued-routing rule starts matching. No board field has to change.
+ESCALATED_LANE_RULE = (
+    'if #whiteboard_stage where [to_stage="changes_requested", escalated="false"] '
+    'then @lily $prompt "rework {card_id}".'
+)
+ESCALATED_RESCUE_ROUTE_RULE = (
+    'if #whiteboard_stage where [to_stage="changes_requested", escalated="true"] '
+    'then @mimi@HASHI4 $prompt "the card is under automatic takeover: {card_id}".'
+)
+
+
+def _drive_until_taken_over(board, service, adapter):
+    """One in-budget trip to the worker, then the exhaustion that escalates."""
+    board.append(card_id=CARD, revision=2, to_stage="changes_requested", round=2, max_rounds=1)
+    run(service._process_owner(OWNER))
+    assert displaced(adapter) == ["lily"]
+
+    board.append(card_id=CARD, revision=3, to_stage="changes_requested", round=3, max_rounds=1)
+    run(service._process_owner(OWNER))
+    assert displaced(adapter) == ["lily", "mimi"]
+    record = service.store.get_card_rework(OWNER, CARD)
+    assert record is not None and record["escalated"] is True
+
+
+def test_escalated_routes_to_the_rescuer_without_rewriting_the_implementer(tmp_path):
+    """The Plan A contract: the board keeps saying ``lily`` and mimi still wins.
+
+    Plan B depends on mimi editing the card's ``implementer``. That edit is
+    skipped silently if it is ever forgotten, and the card then goes back to the
+    original Lane with no error. Here the implementer NEVER changes, yet the
+    rework lands on the rescuer because HAL reads its own ledger instead.
+    """
+    board = FakeBoard(stages=BUDGET_STAGES)
+    service, adapter = make_service(tmp_path, board=board)
+    enable(service, make_rule(service, ESCALATED_LANE_RULE, name="lane"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
+    enable(service, make_rule(service, ESCALATED_RESCUE_ROUTE_RULE, name="rescue-route"))
+
+    _drive_until_taken_over(board, service, adapter)
+
+    # Round 4 is inside the rescuer's new batch. The card still names lily as
+    # its implementer — the field Plan B would have relied on.
+    board.append(card_id=CARD, revision=5, to_stage="changes_requested", round=4, max_rounds=1)
+    run(service._process_owner(OWNER))
+
+    assert displaced(adapter) == ["lily", "mimi", "mimi"]
+    assert "under automatic takeover" in adapter.prompt_calls[-1]["text"]
+    assert service.store.list_notices(OWNER)[0]["detail"].count("escalation") == 1
+
+
+def test_a_rule_that_never_asks_about_escalation_is_unaffected_by_the_key(tmp_path):
+    """Compatibility: injecting the key changes nothing for existing scripts.
+
+    The seven live rules do not mention ``escalated``; a takeover must not make
+    one of them stop matching, or Plan B's routing would break the day this key
+    starts being injected.
+    """
+    board = FakeBoard(stages=BUDGET_STAGES)
+    service, adapter = make_service(tmp_path, board=board)
+    enable(service, make_rule(service, REWORK_RULE, name="rework"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
+
+    _drive_until_taken_over(board, service, adapter)
+
+    board.append(card_id=CARD, revision=5, to_stage="changes_requested", round=4, max_rounds=1)
+    run(service._process_owner(OWNER))
+
+    # The untouched rule still fires for the same card, exactly as before.
+    assert displaced(adapter) == ["lily", "mimi", "lily"]
+
+
+def test_the_rescuer_batch_can_still_be_exhausted_and_then_stops(tmp_path):
+    """The key never becomes a second fuse: the board's budget still decides."""
+    board = FakeBoard(stages=BUDGET_STAGES)
+    service, adapter = make_service(tmp_path, board=board)
+    enable(service, make_rule(service, ESCALATED_LANE_RULE, name="lane"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
+    enable(service, make_rule(service, ESCALATED_RESCUE_ROUTE_RULE, name="rescue-route"))
+
+    _drive_until_taken_over(board, service, adapter)
+
+    board.append(card_id=CARD, revision=5, to_stage="changes_requested", round=4, max_rounds=1)
+    run(service._process_owner(OWNER))
+    assert displaced(adapter) == ["lily", "mimi", "mimi"]
+
+    # One trip past the rescuer's batch: the chain stops, no second takeover.
+    board.append(card_id=CARD, revision=6, to_stage="changes_requested", round=5, max_rounds=1)
+    run(service._process_owner(OWNER))
+
+    assert displaced(adapter) == ["lily", "mimi", "mimi"]
+    notices = service.store.list_notices(OWNER)
+    assert len(notices) == 2
+    assert any("already used" in notice["detail"] for notice in notices)
 # HASHI-Fingerprint: hfp_2be0a5252be64ab7926f74d559236846

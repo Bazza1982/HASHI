@@ -182,6 +182,7 @@ if #whiteboard_stage where [project="Hashi", to_stage="merged", stage_count>=4] 
 ```
 
 - **`stage_count` 聚合条件**：只支持数值比较 `>=`、`==`、`>`，阈值必须是正整数；写成 `stage_count="4"`、`stage_count>=0`、`stage_count in @@team` 都在编译期报错，**不会静默不匹配**。只允许用于 `#whiteboard_stage`（其他事件没有「该阶段有多少张卡」这个概念）。
+- **条件键清单**：`project`、`from_stage`、`to_stage`、`category`（§3.6）；`implementer`、`reviewer`、`tester`、`actor`（§3.7）；`stage_count`（§3.8）；`escalated`（§3.9）。
 - **计数口径**：统计当前停在「本条规则声明的 `to_stage`」（未声明时用事件本身的 `to_stage`）、且属于「本条规则声明的 `project`」（未声明则不限项目）的卡片；已进入本批次账本的卡不重复计数。**计数永远来自白板实时读取**：读不到白板时该规则本轮不匹配，不做猜测。
 - **按「进入阶段」计数，不按 revision 计数**：卡片只是被改了「下一步」或加了评论时 revision 会上升，但它并没有离开该阶段，**不得因此重新计入**。只有白板发出的跃迁事件（卡片真正重新进入该阶段）才会清掉该卡在本阶段的账本行，从而重新计数。
 - **入场身份以事件的 revision 为准**：一页里可能同时送来四条跃迁事件，而白板快照此时已经显示四张卡都在该阶段，账本行记的正是这些 revision。因此只有 **严格更新** 的入场事件（`revision` 大于账本里记的值；revision 对每张卡单调递增）才算重新入场，才会清行；同一页里更早的那些事件 revision 相等，属于「已经被这批计过」的卡，**不得删除自己刚写的账本**。
@@ -193,6 +194,26 @@ if #whiteboard_stage where [project="Hashi", to_stage="merged", stage_count>=4] 
 - **`@idle(@@team)` 路由**：按 `@@team` 的声明顺序挑第一个「在线且空闲」的成员；忙碌判断复用运行时既有的 busy 判据，不另立一套。池内全部忙碌时**排队**（沿用既有的瞬时失败重试，幂等键不变），**绝不静默丢单，也绝不派给池外的人**。本实例无法观测的成员（`@name@其他实例`）一律跳过而不假定其空闲。重试时按冻结的程序重建派发意图（而不是只读回执里的目标），因此候选名单不会丢——有成员空闲后就能正常派出去，不会退化成永久失败。
 - **人类门禁与聚合规则**：人类门禁管的是「谁可以把卡**推进**这个阶段」，而聚合规则只**观察**已经停在该阶段的卡片、不推进任何卡，因此门禁不会拦住它——「四张卡合并完成后派测试」在 `merged` 这类受控阶段上照样能触发。**同一阶段上另有普通规则命中时也不影响它**：观察规则独立评估、独立派发，而那条普通规则照旧被门禁挡住并留下停转记录。门禁对其它规则的停转行为一条都没改：卡片上有在跑的链路时照旧停转并通知。合并与部署本身仍由白板门禁把关（Agent 身份不可进入受控阶段），HAL 不会替人放行。
 - **Lane 隔离**：每条规则只引用自己 Lane 的组，`@idle` 的候选集合在编译期冻结，跨 Lane 不可能互相串台。
+
+### 3.9 升级接管状态条件 `escalated`（v3c）
+
+卡片被自动接管时，救援者通常要先把 `implementer` 改成自己，原车道的规则才不再命中。这套约定漏做一步，卡片就会被静默退回原车道。`escalated` 让规则直接判断「这张卡是否已经被自动升级接管过」，不再依赖任何人去改字段：
+
+```hal
+define @@lane3 = [@yun@HASHI4, @zelda@HASHI4].
+if #whiteboard_stage where [to_stage="changes_requested", escalated="false"] then @yun@HASHI4 $prompt "卡片 {card_id} 需整改（第 {round}/{max_rounds} 轮）".
+if #whiteboard_stage where [to_stage="changes_requested", escalated="true"] then @mimi@HASHI4 $prompt "卡片 {card_id} 处于接管中，请由接管者处理（第 {round}/{max_rounds} 轮）".
+```
+
+- **取值只有两个**：`escalated="true"` 与 `escalated="false"`（大小写不敏感）。写成 `escalated="1"`、`escalated=yes`、`escalated in @@team` 都在编译期报错——布尔条件写成别的形式会永远不匹配，那比报错更难查。
+- **来源是 HAL 自己的账本**：值取自 HAL 的返工账本（`hal_card_rework.escalated`），即「这条卡是否已经用掉那一次自动接管」。不读白板字段，不采信 Agent 自报，也不看 `implementer` 写的是谁。
+- **只用于带卡片上下文的事件**：`#whiteboard_stage` 与 `#rework_exhausted`。写到 `#turn_finish`、`#turn_error` 这类没有卡片上下文的事件上时，编译期直接报错并点名 `escalated`（不是静默不匹配）；`/api/hal/validate` 会原样返回该诊断。
+- **可与其它条件并列**：和 `project`、`to_stage`、角色字段等自由组合，全部 AND；不引入新语法符号。
+- **读不到账本就不匹配**：账本读不出来时该键不注入，带 `escalated` 的条件一律不命中——卡片停在原地等下一次可读的跃迁，绝不猜成「没有接管过」。
+- **在 `#rework_exhausted` 上恒为 `false`**：这个事件只在该卡尚未用掉那一次自动接管时才会被 HAL 派生出来；用掉之后 HAL 不再派生它，而是停下等人工。因此写在这个事件上的 `escalated="false"` 是等价写法，写 `escalated="true"` 则永远不命中。
+- **与预算判定的时序**：人工介入可能刚刚把一次性额度还回来，因此该键在「人工介入处理之后、任何规则判定之前」读取，与熔断判定看到的是同一时刻的账本。
+- **向后兼容**：不含 `escalated` 的脚本编译结果与运行行为完全不变（旧脚本无需任何修改）。
+- **诊断**：`/api/hal/validate` 的条件摘要里 `escalated` 显示为 `key=escalated`、`op=equals`、`value=true|false`。
 
 ## 4. `.` 与 `;`：最重要的执行规则
 
