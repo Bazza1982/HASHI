@@ -297,7 +297,7 @@ foreach ($u in $liveTargets.Keys) {
 
 只有该实例的**每一个**目标在 A 层与 B 层都被判为 `Disabled`（存在、唯一、显式布尔 `false`），才算「变更已生效」，才为它记生效起点。
 
-若 B 层读不到（守卫拒绝、进程未起、接口异常），或任一目标被判 `Missing`／`Duplicate`／`NoFlag`／`Enabled`，一律记「证据未取得」：**不记生效起点**。**不允许**用「重启完成时刻」手工补记——重启本身不证明这条连接已被禁用。重启后必须把 A 层与 B 层整套回读**重做一遍**，全部通过才记起点。
+若 B 层读不到（守卫拒绝、进程未起、接口异常），或任一目标被判 `Missing`／`Duplicate`／`NoFlag`／`Enabled`，一律记「证据未取得」：**不记生效起点**。**不允许**用「重启完成时刻」手工补记——重启本身不证明这条连接已被禁用。重启后必须把 A 层与 B 层整套回读**重做一遍**，全部通过才记起点。判定结果一律写进该实例**本次运行**的状态文件（`effective` 才计数，其余为 `not_obtained`），上一轮留下的起点文件不得参与本轮判定。
 
 `ECONNREFUSED` 的验收**不能**用日志尾部窗口：旧错误会一直留在文件里，即使变更完全生效也会被判失败并触发回滚、把噪声重新打开。也不能用全实例共用一个时间点：本项是人工**逐条、逐实例**禁用，某实例还有目标处于启用时，它的探活本来就会正常落错误，共用起点会把这些合法记录算成本轮失败。必须「每实例各自的生效起点 + 该实例只数起点之后的新增」，且**生产 V2 与 NP 两份分别回读**。
 
@@ -314,11 +314,44 @@ foreach ($k in $instances.Keys) { $cursor[$k] = (Get-Item $instances[$k]).Length
   ConvertTo-Json -Depth 4 | Set-Content "C:\ProgramData\_ops-cleanup-probe-cursor.json" -Encoding utf8
 ```
 
-B 层确认某个实例生效后，立刻为该实例落一个**独立**的生效起点（每个实例一个文件，互不影响）：
+#### 本次验收的运行标识（**每次验收都必须新建，绝不复用上一轮起点**）
+
+固定名称的起点文件会被上一轮结果污染：本轮某实例判失败时只是跳过，旧文件仍在，计数脚本只要看到文件存在就采信它的时点——于是**本轮没通过的实例被上一轮的记录判成已生效**。所以起点必须跟**本次**验收绑定。
+
+每次开始验收（含失败后的每一次重试、以及重启后的整套回读）**先执行这一段**：生成新的 `run_id`，落盘本次期望清单，把任何遗留的起点与状态文件改名作废（改名不删除，保留现场），并把本次每个实例的初始状态写成 `pending`：
 
 ```powershell
-# 逐实例落生效起点：每个目标都要在 A 层（配置）与 B 层（进程）被判为 Disabled 才记。
-# 任何 Missing / Duplicate / NoFlag / Enabled，或 B 层读不到，都不记起点（证据未取得）。
+# 0) 本次验收的运行标识：每次验收都必须重新执行，不得沿用上一轮的任何起点文件。
+$runId = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+$expect = @{
+  V2 = @('hashi1','hashi2','hashi7')
+  NP = @('hashi1','hashi2')
+}
+# 作废旧起点与旧状态（只改名不删除）：固定名称的 _ops-cleanup-t0-*.json 与任何其他 run 的文件
+# 一旦改名，就不再匹配 *_t0-*.json / *_status-*.json 的读取条件，无法参与本次判定。
+foreach ($p in @("_ops-cleanup-t0-*.json", "_ops-cleanup-status-*.json")) {
+  Get-ChildItem "C:\ProgramData" -Filter $p -ErrorAction SilentlyContinue | ForEach-Object {
+    Rename-Item -Path $_.FullName -NewName ($_.Name + ".stale-" + $runId) -Force
+    "已作废旧记录：{0}" -f $_.Name
+  }
+}
+@{ run_id = $runId; started_at = (Get-Date).ToUniversalTime().ToString("o"); expect = $expect } |
+  ConvertTo-Json -Depth 4 | Set-Content "C:\ProgramData\_ops-cleanup-run.json" -Encoding utf8
+# 本次每个实例先落 pending：只有 A 层与 B 层逐条通过，才会被改写成 effective。
+foreach ($k in $expect.Keys) {
+  @{ run_id = $runId; instance = $k; state = 'pending'; reason = '尚未验收'; checked_at = $null; targets = @{} } |
+    ConvertTo-Json -Depth 4 | Set-Content ("C:\ProgramData\_ops-cleanup-status-$runId-$k.json") -Encoding utf8
+}
+"{0}: 本次验收运行标识已建立（各实例初始 pending，旧起点已全部作废）" -f $runId
+```
+
+每次重启后要整套重新回读时，**同样从头再执行这一段**（换新的 `run_id`），不允许沿用重启前那个 `run_id` 的任何记录。
+
+B 层确认某个实例生效后，立刻为**本次运行**落这个实例的生效起点。起点文件名带 `run_id`，并且无论通过还是失败都把判定结果写进该实例的状态文件——`effective` 才允许计数，其余一律 `not_obtained`（证据未取得）：
+
+```powershell
+# 逐实例落起点与状态（必须在上面「本次验收的运行标识」之后执行；可在另一个会话里跑，run_id 从文件读）。
+# 任何 Missing / Duplicate / NoFlag / Enabled，或 A 层/B 层读不到，都写 state=not_obtained。
 function Get-TargetState([object[]]$rows, [string]$name) {
   $hit = @($rows | Where-Object { $_.id -eq $name })
   if ($hit.Count -eq 0) { return 'Missing' }
@@ -327,57 +360,80 @@ function Get-TargetState([object[]]$rows, [string]$name) {
   if ($hit[0].enabled -eq $false) { return 'Disabled' }
   return 'Enabled'
 }
+$run = Get-Content "C:\ProgramData\_ops-cleanup-run.json" -Raw | ConvertFrom-Json
+$runId = $run.run_id
 $instances = @{
-  V2 = @{ log = "C:\ProgramData\HASHIWorkbenchV2\state\logs\workbench-server-observability.jsonl"; targets = @('hashi1','hashi2','hashi7'); cfg = "C:\ProgramData\HASHIWorkbenchV2\state\connections.json"; api = "http://127.0.0.1:5176" }
-  NP = @{ log = "C:\ProgramData\HASHIWorkbenchNP\state\logs\workbench-server-observability.jsonl";   targets = @('hashi1','hashi2');          cfg = "C:\ProgramData\HASHIWorkbenchNP\state\connections.json";   api = "http://127.0.0.1:5185" }
+  V2 = @{ targets = @('hashi1','hashi2','hashi7'); cfg = "C:\ProgramData\HASHIWorkbenchV2\state\connections.json"; api = "http://127.0.0.1:5176" }
+  NP = @{ targets = @('hashi1','hashi2');          cfg = "C:\ProgramData\HASHIWorkbenchNP\state\connections.json";   api = "http://127.0.0.1:5185" }
 }
 foreach ($k in $instances.Keys) {
-  $cfg = @((Get-Content $instances[$k].cfg -Raw | ConvertFrom-Json).connections)
-  $cfgBad = @($instances[$k].targets | Where-Object { (Get-TargetState $cfg $_) -ne 'Disabled' })
-  if ($cfgBad.Count) {
-    "{0}: A 层未通过（{1}），不记起点" -f $k, (@(foreach ($n in $cfgBad) { "{0}={1}" -f $n, (Get-TargetState $cfg $n) }) -join ' ')
-    continue
-  }
+  $statusFile = "C:\ProgramData\_ops-cleanup-status-$runId-$k.json"
+  $ts = @{}
+  $reason = $null
+  foreach ($n in $instances[$k].targets) { $ts[$n] = 'NotChecked' }
   try {
-    $live = @((Invoke-RestMethod -Uri "$($instances[$k].api)/api/hashi/connections" -TimeoutSec 10).connections)
-  } catch {
-    "{0}: B 层读不到（{1}）→ 证据未取得，不记起点；重启后须整套重新回读" -f $k, $_.Exception.Message
+    $cfg = @((Get-Content $instances[$k].cfg -Raw | ConvertFrom-Json).connections)
+    foreach ($n in $instances[$k].targets) { $ts[$n] = Get-TargetState $cfg $n }
+    $cfgBad = @($instances[$k].targets | Where-Object { $ts[$_] -ne 'Disabled' })
+    if ($cfgBad.Count) { $reason = "A 层未通过：" + (@(foreach ($n in $cfgBad) { "$n=$($ts[$n])" }) -join ' ') }
+  } catch { $reason = "A 层配置读不到：$($_.Exception.Message)" }
+  if (-not $reason) {
+    try {
+      $live = @((Invoke-RestMethod -Uri "$($instances[$k].api)/api/hashi/connections" -TimeoutSec 10).connections)
+      foreach ($n in $instances[$k].targets) { $ts[$n] = Get-TargetState $live $n }
+      $liveBad = @($instances[$k].targets | Where-Object { $ts[$_] -ne 'Disabled' })
+      if ($liveBad.Count) { $reason = "运行态未确认：" + (@(foreach ($n in $liveBad) { "$n=$($ts[$n])" }) -join ' ') }
+    } catch { $reason = "B 层读不到：$($_.Exception.Message)" }
+  }
+  if ($reason) {
+    @{ run_id = $runId; instance = $k; state = 'not_obtained'; reason = $reason; checked_at = (Get-Date).ToUniversalTime().ToString("o"); targets = $ts } |
+      ConvertTo-Json -Depth 4 | Set-Content $statusFile -Encoding utf8
+    "{0}: 证据未取得（{1}）→ 本次不生效，不参与判定" -f $k, $reason
     continue
   }
-  $liveBad = @($instances[$k].targets | Where-Object { (Get-TargetState $live $_) -ne 'Disabled' })
-  if ($liveBad.Count) {
-    "{0}: 配置已禁用但运行态未确认（{1}）→ 尚未生效，重启后整套重新回读" -f $k, (@(foreach ($n in $liveBad) { "{0}={1}" -f $n, (Get-TargetState $live $n) }) -join ' ')
-    continue
-  }
-  @{ instance = $k; effective_at = (Get-Date).ToUniversalTime().ToString("o"); targets = @{} } |
-    ForEach-Object {
-      foreach ($n in $instances[$k].targets) { $_.targets[$n] = 'Disabled' }
-      $_
-    } | ConvertTo-Json -Depth 4 | Set-Content ("C:\ProgramData\_ops-cleanup-t0-$k.json") -Encoding utf8
-  "{0}: A+B 逐条确认禁用，生效起点已落盘" -f $k
+  @{ run_id = $runId; instance = $k; effective_at = (Get-Date).ToUniversalTime().ToString("o"); targets = $ts } |
+    ConvertTo-Json -Depth 4 | Set-Content ("C:\ProgramData\_ops-cleanup-t0-$runId-$k.json") -Encoding utf8
+  @{ run_id = $runId; instance = $k; state = 'effective'; reason = 'A+B 逐条确认禁用'; checked_at = (Get-Date).ToUniversalTime().ToString("o"); targets = $ts } |
+    ConvertTo-Json -Depth 4 | Set-Content $statusFile -Encoding utf8
+  "{0}: A+B 逐条确认禁用，本次生效起点已落盘" -f $k
 }
 ```
 
-每个实例生效后各观察 30 分钟，再按**各自**的起点计数（只用该实例自己的起点，不用另一个实例的、也不用全局 t0）：
+每个实例生效后各观察 30 分钟，再按**本次运行、该实例自己**的起点计数。判定**只认本次 `run_id`、且状态为 `effective`** 的实例；缺状态文件、状态不是 `effective`、`run_id` 不符、起点文件缺失、起点里还有非 `Disabled` 目标，全部判「证据未取得」并**不参与判定**——不得用旧起点或另一个实例的结果收口：
 
 ```powershell
-$instances = @{
+$logs = @{
   V2 = "C:\ProgramData\HASHIWorkbenchV2\state\logs\workbench-server-observability.jsonl"
   NP = "C:\ProgramData\HASHIWorkbenchNP\state\logs\workbench-server-observability.jsonl"
 }
-foreach ($k in $instances.Keys) {
-  $stampFile = "C:\ProgramData\_ops-cleanup-t0-$k.json"
-  if (-not (Test-Path $stampFile)) { "{0}: 尚无生效起点，跳过（未生效不参与判定）" -f $k; continue }
-  $t0 = [datetime]::Parse((Get-Content $stampFile -Raw | ConvertFrom-Json).effective_at).ToUniversalTime()
-  $f = $instances[$k]
+$runFile = "C:\ProgramData\_ops-cleanup-run.json"
+if (-not (Test-Path $runFile)) {
+  throw "缺少本次运行标识 _ops-cleanup-run.json：先执行『本次验收的运行标识』，不允许用任何旧起点计数"
+}
+$run = Get-Content $runFile -Raw | ConvertFrom-Json
+$runId = $run.run_id
+foreach ($k in $logs.Keys) {
+  $statusFile = "C:\ProgramData\_ops-cleanup-status-$runId-$k.json"
+  $stampFile  = "C:\ProgramData\_ops-cleanup-t0-$runId-$k.json"
+  if (-not (Test-Path $statusFile)) { "{0}: 本次运行无状态记录（本次未验收）→ 证据未取得，不参与判定" -f $k; continue }
+  $st = Get-Content $statusFile -Raw | ConvertFrom-Json
+  if ($st.run_id -ne $runId) { "{0}: 状态记录不属于本次运行 → 证据未取得，不参与判定" -f $k; continue }
+  if ($st.state -ne 'effective') { "{0}: 本次验收未通过（{1}）→ 证据未取得，不参与判定（不得用旧记录替代）" -f $k, $st.reason; continue }
+  if (-not (Test-Path $stampFile)) { "{0}: 声明生效但缺本次起点文件 → 证据未取得，不参与判定" -f $k; continue }
+  $stamp = Get-Content $stampFile -Raw | ConvertFrom-Json
+  if ($stamp.run_id -ne $runId) { "{0}: 起点不属于本次运行 → 证据未取得，不参与判定" -f $k; continue }
+  $bad = @($stamp.targets.PSObject.Properties | Where-Object { $_.Value -ne 'Disabled' })
+  if ($bad.Count) { "{0}: 起点记录里仍有非 Disabled 目标（{1}）→ 证据未取得，不参与判定" -f $k, ((@($bad | ForEach-Object { "$($_.Name)=$($_.Value)" })) -join ' '); continue }
+  $t0 = [datetime]::Parse($stamp.effective_at).ToUniversalTime()
+  $f = $logs[$k]
   $hits = @(Get-Content $f | Where-Object { $_ -match 'ECONNREFUSED' } | ForEach-Object {
       try { $_ | ConvertFrom-Json } catch { $null }
     } | Where-Object { $_ -and ([datetime]$_.at).ToUniversalTime() -ge $t0 })
-  "{0}: 生效起点之后新增 ECONNREFUSED = {1}（起点 {2:o}）" -f $k, $hits.Count, $t0
+  "{0}: 生效起点之后新增 ECONNREFUSED = {1}（起点 {2:o}｜run {3}）" -f $k, $hits.Count, $t0, $runId
 }
 ```
 
-期望：**已生效的两个实例各自为 0**。任一已生效实例不为 0 判失败，按回滚步骤恢复；尚未生效（无起点文件）的实例不参与判定。
+期望：**本次 `run_id` 下、状态为 `effective` 的实例各自为 0**。任一 `effective` 实例不为 0 判失败，按回滚步骤恢复；状态为 `not_obtained` 或本次没有状态记录的实例，一律判「证据未取得」——必须补做 A+B 整套回读（新的 `run_id`），**不得**用上一轮起点、也不得用另一个实例的结果收口。
 
 **边界如实写明**：起点之前、该实例仍有目标处于启用时产生的 `ECONNREFUSED` 属**合法**记录，既不计入失败，也不作为「噪声已止」的证据——它们只保留在取证基线里。
 
