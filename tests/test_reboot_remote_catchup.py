@@ -946,22 +946,23 @@ def _pending_receipt(manager, tmp_path, *, key, queued_at):
 
 
 @pytest.mark.asyncio
-async def test_the_hand_back_refreshes_a_promise_older_than_its_budget(
+async def test_the_hand_back_refreshes_a_promise_still_inside_its_budget(
     tmp_path, monkeypatch
 ):
     """A live hand-back is proof the catch-up is still coming.
 
     The hand-back runs one bounded restore request per Agent and can outlast the
-    promise's age budget. Without refreshing it, every reader would be told
-    ``unconfirmed`` while the Core was demonstrably still working on it.
+    promise's age budget, so the marker is refreshed while it runs — as long as
+    each refresh lands before the deadline it is extending.
     """
 
     manager = _manager(tmp_path)
+    queued_at = time.time() - 10.0
     stored = _pending_receipt(
-        manager, tmp_path, key="hold-promise", queued_at=time.time() - 3600
+        manager, tmp_path, key="hold-promise", queued_at=queued_at
     )
     assert RebootManager._operation_projection(stored)["remote"]["status"] == (
-        "unconfirmed"
+        "pending"
     )
 
     monkeypatch.setattr(
@@ -981,6 +982,65 @@ async def test_the_hand_back_refreshes_a_promise_older_than_its_budget(
 
     assert refreshed["remote"]["status"] == "pending"
     assert refreshed["warnings"] == []
+    assert (
+        manager.receipts.get(stored["id"])["remote_restart"]["heartbeat_at"]
+        > queued_at
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_that_misses_its_deadline_never_reopens_the_promise(
+    tmp_path, monkeypatch
+):
+    """A heartbeat arriving after the deadline must not resurrect the promise.
+
+    A reader that already saw ``unconfirmed`` stops observing. If a refresh that
+    overslept could put the marker back to ``pending``, the admission would then
+    honour it and the restart would cut the gateway behind that reader.
+    """
+
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED},
+        tmp_path=tmp_path,
+    )
+    stored = _pending_receipt(
+        manager, tmp_path, key="late-refresh", queued_at=time.time() - 3600
+    )
+    assert RebootManager._operation_projection(
+        manager.receipts.get(stored["id"])
+    )["remote"]["status"] == ("unconfirmed")
+
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_PENDING_HEARTBEAT_SECONDS", 0.01
+    )
+    holder = asyncio.create_task(
+        manager._hold_remote_restart_promise(stored["id"])
+    )
+    try:
+        await asyncio.sleep(0.06)
+        during = manager.receipts.get(stored["id"])
+    finally:
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+
+    # The verdict a reader already saw never flips back, and the late refresh
+    # left no proof of life behind.
+    assert RebootManager._operation_projection(during)["remote"]["status"] == (
+        "unconfirmed"
+    )
+    assert during["remote_restart"].get("heartbeat_at") is None
+
+    # Admission refuses exactly as it would have without the late refresh.
+    await manager._apply_remote_restart(stored)
+
+    settled = manager.receipts.get(stored["id"])
+    assert calls == []
+    assert settled["remote_restart"]["status"] == "unconfirmed"
+    assert settled["remote_restart"]["reason"] == "remote_restart_pending_expired"
 
 
 @pytest.mark.asyncio
@@ -1021,8 +1081,13 @@ async def test_a_slow_hand_back_stays_observable_and_still_restarts(
     """One timeline: successive reads stay ``pending``, then the restart lands."""
 
     successor, pending, calls = await _succeeded_successor(tmp_path, monkeypatch)
+    # A tight budget whose refreshes land well inside it: the hand-back as a
+    # whole outlives the budget, each refresh does not.
     monkeypatch.setattr(
-        "orchestrator.reboot_manager.REMOTE_RESTART_PENDING_HEARTBEAT_SECONDS", 0.01
+        "orchestrator.reboot_manager.REMOTE_RESTART_PENDING_MAX_AGE_SECONDS", 1.0
+    )
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_PENDING_HEARTBEAT_SECONDS", 0.05
     )
     reads = []
 
@@ -1030,14 +1095,7 @@ async def test_a_slow_hand_back_stays_observable_and_still_restarts(
         stored = successor.receipts.get(record["id"])
         reads.append(successor._operation_projection(stored))
         # The hand-back outlives the promise's whole age budget.
-        successor.receipts.update(
-            record["id"],
-            remote_restart={
-                **dict(stored["remote_restart"]),
-                "queued_at": time.time() - 3600,
-            },
-        )
-        await asyncio.sleep(0.06)
+        await asyncio.sleep(1.2)
         reads.append(
             successor._operation_projection(successor.receipts.get(record["id"]))
         )

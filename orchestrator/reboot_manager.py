@@ -2710,6 +2710,13 @@ class RebootManager:
         readers on ``pending`` — which is the truth, the Core is running and the
         catch-up is still queued — instead of letting them read a terminal
         ``unconfirmed`` for a catch-up that would then run anyway.
+
+        The refresh itself is only honest while the promise is still within its
+        budget: it resets the clock, so a heartbeat that lands after the deadline
+        would re-open a promise every reader had already written off. Those are
+        refused with the same verdict and the same time point the projection and
+        the admission use; the marker then expires for good and is closed out by
+        whichever admission reads it next.
         """
 
         started = time.monotonic()
@@ -2730,10 +2737,25 @@ class RebootManager:
             ) != "pending":
                 # Settled, cancelled or never promised: nothing left to hold.
                 return
+            now = time.time()
+            if remote_restart_pending_expired(marker, now=now):
+                # A refresh that arrives after the deadline is not proof of
+                # life: every reader already projects this promise as terminal
+                # and has stopped observing. Writing the heartbeat anyway would
+                # turn it back into a promise the admission honours, so the
+                # restart would cut the gateway behind a client that had been
+                # told the catch-up was never confirmed. The same time point and
+                # the same rule decide here as the projection and the admission.
+                bridge_logger.warning(
+                    "Remote catch-up promise expired during the hand-back; a "
+                    "late refresh is refused | operation=%s",
+                    operation_id,
+                )
+                return
             try:
                 self.receipts.update(
                     operation_id,
-                    remote_restart={**dict(marker), "heartbeat_at": time.time()},
+                    remote_restart={**dict(marker), "heartbeat_at": now},
                 )
             except (OSError, ValueError):
                 bridge_logger.warning(
