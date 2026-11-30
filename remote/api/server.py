@@ -2393,6 +2393,41 @@ def _workbench_admin_token() -> str:
     return str((data or {}).get("workbench_admin_token") or "").strip()
 
 
+def _workbench_gateway_caller_credential(headers: dict[str, str]) -> bool:
+    """True when the caller already presents a credential of its own."""
+
+    for name, value in headers.items():
+        if name.lower() == "authorization" and str(value or "").strip():
+            return True
+    return False
+
+
+def _workbench_gateway_upstream_headers(request_headers: dict[str, str]) -> dict[str, str]:
+    """Build the loopback Workbench headers for one relayed request.
+
+    Remote authentication has already terminated at this gateway, so the local
+    admin token is injected for callers that carry no credential of their own.
+    A caller that names its own target credential keeps it untouched: the
+    instance reads ``X-Workbench-Token`` before ``Authorization``, so adding the
+    local token next to the caller's one would make the instance judge this
+    hop's secret instead of the caller's and refuse a request that was in fact
+    authorised. Nothing is widened here: a request with no valid credential
+    still fails at the instance.
+    """
+
+    headers = {
+        name: value
+        for name, value in request_headers.items()
+        if name.lower() in _WORKBENCH_GATEWAY_REQUEST_HEADERS
+    }
+    if _workbench_gateway_caller_credential(headers):
+        return headers
+    admin_token = _workbench_admin_token()
+    if admin_token:
+        headers["X-Workbench-Token"] = admin_token
+    return headers
+
+
 def _validate_workbench_gateway_path(api_path: str) -> str:
     value = str(api_path or "").strip().lstrip("/")
     segments = value.split("/") if value else []
@@ -2918,15 +2953,8 @@ async def _stream_workbench_gateway_sse(
             headers={**trace_headers, "Cache-Control": "no-store"},
         )
 
-    headers = {
-        name: value
-        for name, value in request_headers.items()
-        if name.lower() in _WORKBENCH_GATEWAY_REQUEST_HEADERS
-    }
+    headers = _workbench_gateway_upstream_headers(request_headers)
     headers["Accept"] = "text/event-stream"
-    admin_token = _workbench_admin_token()
-    if admin_token:
-        headers["X-Workbench-Token"] = admin_token
 
     client = _get_local_workbench_async_client()
     hosts = _ordered_local_workbench_hosts(max_fallbacks=2)
@@ -3059,16 +3087,7 @@ def _forward_workbench_gateway_request(
 
     trace_facts = _workbench_gateway_trace_facts(request_headers)
     route_path = upstream_path.split("?", 1)[0]
-    headers = {
-        name: value
-        for name, value in request_headers.items()
-        if name.lower() in _WORKBENCH_GATEWAY_REQUEST_HEADERS
-    }
-    admin_token = _workbench_admin_token()
-    if admin_token:
-        # Remote authentication terminates at this gateway. The local admin
-        # token is injected only on the loopback Workbench hop.
-        headers["X-Workbench-Token"] = admin_token
+    headers = _workbench_gateway_upstream_headers(request_headers)
 
     desktop_request = upstream_path.split("?", 1)[0].startswith("/api/v1/desktop/")
     speech_request = route_path == "/api/tui/speech" and normalized_method == "POST"

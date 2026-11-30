@@ -1029,3 +1029,205 @@ def test_gateway_fast_fail_uses_fresh_evidence_after_probe_window(tmp_path, monk
             method="GET", api_path="/api/v1/agents", query="", body_bytes=b"", request_headers={}
         )
     assert pool_calls == 1
+
+
+# --- Workbench gateway credential precedence --------------------------------
+#
+# Workbench binds the admin token of the *target* instance and sends it as
+# ``Authorization``. This gateway used to append its own ``X-Workbench-Token``
+# beside it, and the instance reads that header first: it judged this hop's
+# secret instead of the caller's and answered 403 to a request that was in fact
+# authorised. The caller's credential now stands alone; callers that present no
+# credential of their own still get the local token, exactly as before.
+
+
+def test_gateway_upstream_headers_keep_caller_authorization(monkeypatch):
+    monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
+
+    headers = remote_server._workbench_gateway_upstream_headers(
+        {
+            "authorization": "Bearer target-instance-token",
+            "content-type": "application/json",
+        }
+    )
+
+    assert headers["authorization"] == "Bearer target-instance-token"
+    assert "X-Workbench-Token" not in headers
+    assert headers["content-type"] == "application/json"
+
+
+def test_gateway_upstream_headers_inject_local_token_without_caller_credential(monkeypatch):
+    monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
+
+    headers = remote_server._workbench_gateway_upstream_headers(
+        {"content-type": "application/json"}
+    )
+
+    assert headers["X-Workbench-Token"] == "remote-hop-token"
+
+
+def test_gateway_upstream_headers_treat_blank_authorization_as_absent(monkeypatch):
+    monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
+
+    headers = remote_server._workbench_gateway_upstream_headers({"Authorization": "   "})
+
+    assert headers["X-Workbench-Token"] == "remote-hop-token"
+
+
+def test_gateway_upstream_headers_follow_token_rotation(monkeypatch, tmp_path):
+    secrets_path = tmp_path / "secrets.json"
+    secrets_path.write_text(
+        json.dumps({"workbench_admin_token": "old-token"}), encoding="utf-8"
+    )
+    monkeypatch.setattr(remote_server, "_control_hashi_root", str(tmp_path))
+
+    first = remote_server._workbench_gateway_upstream_headers({})
+    secrets_path.write_text(
+        json.dumps({"workbench_admin_token": "new-token"}), encoding="utf-8"
+    )
+    rotated = remote_server._workbench_gateway_upstream_headers({})
+    caller = remote_server._workbench_gateway_upstream_headers(
+        {"authorization": "Bearer target-instance-token"}
+    )
+
+    assert first["X-Workbench-Token"] == "old-token"
+    assert rotated["X-Workbench-Token"] == "new-token"
+    # The caller's own credential is never displaced, before or after rotation.
+    assert caller["authorization"] == "Bearer target-instance-token"
+    assert "X-Workbench-Token" not in caller
+
+
+def test_forwarder_sends_admin_command_with_the_caller_credential_only(monkeypatch):
+    captured: dict = {}
+
+    class _Response:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, *_args):
+            return b'{"ok":true}'
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["headers"] = {
+            key.lower(): value for key, value in request.header_items()
+        }
+        return _Response()
+
+    monkeypatch.setattr(remote_server, "local_http_hosts", lambda: ("127.0.0.1",))
+    monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
+    monkeypatch.setattr(remote_server.urllib_request, "urlopen", fake_urlopen)
+
+    status, body, _headers = remote_server._forward_workbench_gateway_request(
+        method="POST",
+        api_path="admin/command",
+        query="",
+        body_bytes=b'{"agent":"zhaojun","command":"/status"}',
+        request_headers={
+            "content-type": "application/json",
+            "Authorization": "Bearer target-instance-token",
+        },
+    )
+
+    assert status == 200
+    assert body == b'{"ok":true}'
+    assert captured["url"].endswith("/api/admin/command")
+    assert captured["headers"]["authorization"] == "Bearer target-instance-token"
+    assert "x-workbench-token" not in captured["headers"]
+
+
+@pytest.mark.asyncio
+async def test_sse_gateway_sends_the_caller_credential_only(monkeypatch):
+    import httpx
+
+    captured: dict = {}
+
+    class _Stream:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        async def __aenter__(self):
+            raise httpx.ConnectError("local Workbench unreachable")
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class _Client:
+        def stream(self, _method, _url, **kwargs):
+            return _Stream(**kwargs)
+
+    monkeypatch.setattr(
+        remote_server, "_should_fast_fail_inactive_hashi", lambda **_kwargs: False
+    )
+    monkeypatch.setattr(
+        remote_server, "_ordered_local_workbench_hosts", lambda **_kwargs: ("127.0.0.1",)
+    )
+    monkeypatch.setattr(remote_server, "local_http_hosts", lambda: ("127.0.0.1",))
+    monkeypatch.setattr(
+        remote_server, "_get_local_workbench_async_client", lambda: _Client()
+    )
+    monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
+
+    response = await remote_server._stream_workbench_gateway_sse(
+        api_path="v1/events",
+        query="",
+        request_headers={"authorization": "Bearer target-instance-token"},
+        trace_headers={},
+        trace_facts={},
+        route_started=time.monotonic(),
+        safe_api_path="v1/events",
+    )
+
+    assert captured["headers"]["authorization"] == "Bearer target-instance-token"
+    assert "X-Workbench-Token" not in captured["headers"]
+    assert response.status_code >= 500
+
+
+def test_instance_admin_check_accepts_the_forwarded_credential(tmp_path, monkeypatch):
+    """Decisive precedence case: the instance judges the caller's token only."""
+
+    from types import SimpleNamespace
+
+    from orchestrator.workbench_api import WorkbenchApiServer
+
+    config_path = tmp_path / "agents.json"
+    config_path.write_text(json.dumps({"global": {}, "agents": []}), encoding="utf-8")
+    global_config = SimpleNamespace(
+        deployment_profile="personal",
+        bridge_home=tmp_path,
+        workbench_port=18800,
+        project_root=tmp_path,
+    )
+    server = WorkbenchApiServer(
+        config_path=config_path,
+        global_config=global_config,
+        secrets={"workbench_admin_token": "target-instance-token"},
+    )
+    monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
+
+    forwarded = remote_server._workbench_gateway_upstream_headers(
+        {"authorization": "Bearer target-instance-token"}
+    )
+
+    class _Request:
+        def __init__(self, headers):
+            self.headers = headers
+
+    accepted = _Request({"Authorization": forwarded["authorization"]})
+    assert server._check_admin_auth(accepted) is True
+
+    # The shape this change removes: this hop's token arriving beside the
+    # caller's and winning the instance's precedence.
+    clobbered = _Request(
+        {
+            "X-Workbench-Token": "remote-hop-token",
+            "Authorization": forwarded["authorization"],
+        }
+    )
+    assert server._check_admin_auth(clobbered) is False
