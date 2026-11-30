@@ -404,6 +404,10 @@ class Capture:
         self.notifications: list[dict] = []
         self.chat_id: int | str = 0
         self._owned: dict[int, Menu] = {}
+        # The Session a deliberate switch bound during this request. A frontend
+        # that pins an explicit Session (Workbench) must be told the new one,
+        # otherwise it keeps asking about the one the user has left.
+        self.session_binding: dict[str, Any] | None = None
 
     def _ensure(self):
         if not self.active:
@@ -490,9 +494,23 @@ class Capture:
             raise
         return CapturedMessage(self, menu)
 
+    def record_session_binding(self, *, session_id: str, context_generation: int) -> None:
+        """Remember the Session this request deliberately bound.
+
+        Structured, not textual: the frontend follows a binding the server
+        itself performed, and never has to parse rendered card copy.
+        """
+        self.session_binding = {
+            "session_id": str(session_id),
+            "context_generation": int(context_generation),
+        }
+
     def result(self, **extra):
         return {"ok": True, "command_ui_version": VERSION, "messages": self.messages,
-                "notifications": self.notifications, **extra}
+                "notifications": self.notifications,
+                **({"active_session": dict(self.session_binding)}
+                   if self.session_binding else {}),
+                **extra}
 
 
 class CapturedMessage:

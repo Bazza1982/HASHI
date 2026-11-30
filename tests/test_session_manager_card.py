@@ -816,4 +816,45 @@ async def test_workbench_archive_acts_on_the_session_the_user_opened(tmp_path):
     assert store.get_session(default["session_id"])["status"] == "active"
 
 
+@pytest.mark.asyncio
+async def test_a_workbench_switch_publishes_the_session_it_moved_to(tmp_path):
+    """The page pins an explicit Session; it must learn the one the tap bound."""
+    runtime, default, other = _workbench_seeded(tmp_path)
+    store = runtime.session_store
+    store.bind_primary_session(
+        owner_id=OWNER, agent_id="arale", session_id=default["session_id"]
+    )
+
+    opened = await _workbench_open(runtime, default)
+    switched = await _workbench_act(
+        runtime, default, opened["messages"][-1]["command_ui"], other["title"]
+    )
+
+    assert switched["ok"] is True, switched
+    assert store.get_session(other["session_id"])["context_generation"] >= 1
+    assert switched["active_session"] == {
+        "session_id": other["session_id"],
+        "context_generation": int(
+            store.get_session(other["session_id"])["context_generation"]
+        ),
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_workbench_action_that_switches_nothing_publishes_no_binding(tmp_path):
+    """Only a real switch may move the page; asking to archive leaves it alone."""
+    runtime, default, other = _workbench_seeded(tmp_path)
+    runtime.session_store.bind_primary_session(
+        owner_id=OWNER, agent_id="arale", session_id=default["session_id"]
+    )
+
+    opened = await _workbench_open(runtime, other)
+    asked = await _workbench_act(
+        runtime, other, opened["messages"][-1]["command_ui"], "Archive"
+    )
+
+    assert asked["ok"] is True, asked
+    assert "active_session" not in asked
+
+
 # HASHI-Fingerprint: hfp_99d260c88c484fc7babf06ee1964f1b7

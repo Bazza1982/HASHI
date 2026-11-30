@@ -285,12 +285,19 @@ class _FakeUpdate:
         # the typed frontend invocation identity so each command response gets
         # its own stable Session presentation idempotency key.
         self.update_id = metadata.get("frontend_invocation_id") or "local_" + uuid4().hex
+        self._hashi_capture = store
 
 
     def _hashi_bind_session_projection(self, *, session_id: str, context_generation: int) -> None:
         """Follow a deliberate PAO binding; the original invocation stays immutable."""
         self._hashi_session_id = session_id
         self._hashi_session_context_generation = context_generation
+        # Publish the same fact to the response so a frontend that pins an
+        # explicit Session can follow the switch instead of asking again about
+        # the Session the user has just left.
+        record = getattr(self._hashi_capture, "record_session_binding", None)
+        if callable(record):
+            record(session_id=session_id, context_generation=context_generation)
 
 
 def _trusted_command_session_metadata(
