@@ -18,6 +18,12 @@ Source, trust assurance, authorization and output destination are separate typed
 - [Phone context handoff](../HASHI_PHONE_CONTEXT_HANDOFF.md).
 - [HERV3 context lifecycle](../HERV3_UPGRADE.md).
 
+Workspace wipe retention is specified in
+[PCM workspace wipe](../HASHI_PCM_SYSTEM_DESIGN.md#workspace-wipe-and-retained-instructions)
+and [PAO Conversation Sessions](../HASHI_PAO_SYSTEM_DESIGN.md#22-hashi-conversation-sessions).
+Use `tests/test_workspace_wipe_retention.py` for local /sys, parked-topic,
+job, SQLite-file and incomplete-delete behavior.
+
 ## Source and verification
 Start with `orchestrator/agent_fyi.py`, `orchestrator/agent_documentation.py`, `orchestrator/pcm.py`, `orchestrator/hcc.py` and the relevant `orchestrator/runtime_pipeline.py` projection. Use `tests/test_agent_fyi.py`, `tests/test_pcm_upgrade_contract.py`, `tests/test_hcc.py` and the owning forgetting tests. Verify current request priority, immutable provenance, unavailable-reference handling and session-scoped primer consumption.
 

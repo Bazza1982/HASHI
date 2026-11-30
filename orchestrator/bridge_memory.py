@@ -12,9 +12,10 @@ import struct
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Iterator
 from collections.abc import Mapping
 
 from orchestrator.path_presentation import path_presentation_policy
@@ -453,11 +454,16 @@ class BridgeMemoryStore:
         self._init_db()
         return self.get_vector_status()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        self._ensure_sqlite_vec(conn)
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            self._ensure_sqlite_vec(conn)
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _ensure_sqlite_vec(self, conn: sqlite3.Connection) -> bool:
         if self._sqlite_vec_supported is False:
