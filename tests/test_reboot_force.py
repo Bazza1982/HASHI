@@ -966,9 +966,19 @@ async def test_a_timed_out_stop_whose_record_is_final_still_cuts_over(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failing", ["zelda", "sunny"])
+@pytest.mark.parametrize(
+    ("failing", "manifest_fault"),
+    [
+        ("zelda", None),
+        ("sunny", None),
+        ("zelda", "read"),
+        ("zelda", "invalid"),
+        ("zelda", "write"),
+        ("zelda", "unavailable"),
+    ],
+)
 async def test_two_stops_settling_together_keep_each_others_work(
-    tmp_path, monkeypatch, failing
+    tmp_path, monkeypatch, failing, manifest_fault
 ):
     """Regression: the stop that settled last erased the other Agent's work.
 
@@ -984,6 +994,10 @@ async def test_two_stops_settling_together_keep_each_others_work(
         0.01,
         raising=False,
     )
+    if manifest_fault == "unavailable":
+        monkeypatch.setattr(
+            "orchestrator.reboot_manager.REBOOT_FORCE_SETTLE_TIMEOUT_SECONDS", 1.0
+        )
     succeeding = "sunny" if failing == "zelda" else "zelda"
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -1057,7 +1071,54 @@ async def test_two_stops_settling_together_keep_each_others_work(
     assert failing in (record.get("late_restore") or {}), (
         "the stop that settled first was never handed back"
     )
-    release.set()
+
+    manifest_path = _manifests(tmp_path)[0]
+    if manifest_fault:
+        before = manifest_path.read_bytes()
+        before_summary = record["resume"]
+        capture_paths = [_capture_file(tmp_path, operation_id, name) for name in queued]
+        captures = {path: path.read_bytes() for path in capture_paths}
+        fault_seen = asyncio.Event()
+        read_text = type(manifest_path).read_text
+        write_manifest = manager._write_resume_manifest
+
+        def faulty_read(path, *args, **kwargs):
+            if path == manifest_path and manifest_fault in {"read", "invalid", "unavailable"}:
+                fault_seen.set()
+                if manifest_fault == "invalid":
+                    return json.dumps({"operation_id": operation_id, "agents": []})
+                raise PermissionError("manifest temporarily locked")
+            return read_text(path, *args, **kwargs)
+
+        def faulty_write(*args, **kwargs):
+            if manifest_fault == "write":
+                fault_seen.set()
+                raise PermissionError("manifest temporarily locked")
+            return write_manifest(*args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(type(manifest_path), "read_text", faulty_read)
+            fault.setattr(manager, "_write_resume_manifest", faulty_write)
+            release.set()
+            await asyncio.wait_for(fault_seen.wait(), 2)
+            if manifest_fault == "unavailable":
+                await asyncio.wait_for(
+                    manager._settle_tasks[f"{operation_id}|{succeeding}"], 3
+                )
+            assert manifest_path.exists(), "a read error erased the recovery manifest"
+            assert manifest_path.read_bytes() == before
+            assert {path: path.read_bytes() for path in captures} == captures
+            receipt = manager.receipts.get(operation_id)
+            assert receipt["resume"] == before_summary
+            if manifest_fault == "unavailable":
+                outcome = receipt["late_restore"][succeeding]
+                assert outcome["pending"] == 1
+                assert outcome["manifest_recorded"] is False
+                assert calls.count(succeeding) == 1
+                return
+    else:
+        release.set()
+
     deadline = loop.time() + 5.0
     while loop.time() < deadline:
         record = manager.receipts.get(operation_id) or {}
@@ -1068,7 +1129,8 @@ async def test_two_stops_settling_together_keep_each_others_work(
     late = record.get("late_restore") or {}
     assert late[failing]["unconfirmed"] == 1
     assert late[succeeding]["pending"] == 1
-    manifest = json.loads(_manifests(tmp_path)[0].read_text(encoding="utf-8"))
+    assert calls.count(succeeding) == 1, "a manifest retry re-dispatched accepted work"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert [item["request_id"] for item in manifest["agents"][failing]["pending"]] == [
         f"req-{failing}"
     ], "work another Agent had already reported missing was erased"

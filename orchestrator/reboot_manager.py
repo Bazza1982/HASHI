@@ -1515,14 +1515,33 @@ class RebootManager:
             totals["turns"],
             totals["unconfirmed"],
         )
-        # One Agent's outcome at a time, merged into the manifest as it is now:
-        # two stops settling together must not overwrite each other's work.
-        async with self._settle_lock(operation_id):
-            merged = self._merge_manifest_agent(
-                operation_id, name, residual.get(name)
+        # Retry only the disk merge. The Worker already received the hand-back.
+        while True:
+            async with self._settle_lock(operation_id):
+                try:
+                    merged = self._merge_manifest_agent(
+                        operation_id, name, residual.get(name)
+                    )
+                except (OSError, ValueError) as exc:
+                    if loop.time() >= deadline:
+                        bridge_logger.warning(
+                            "Reboot force: late result not recorded in the manifest | "
+                            "operation=%s agent=%s error=%s",
+                            operation_id,
+                            name,
+                            type(exc).__name__,
+                        )
+                        self._record_late_restore(
+                            operation_id, name, {**totals, "manifest_recorded": False}
+                        )
+                        return
+                else:
+                    self._update_resume_summary(operation_id, name, totals, merged)
+                    self._record_late_restore(operation_id, name, totals)
+                    return
+            await asyncio.sleep(
+                min(REBOOT_FORCE_SETTLE_POLL_SECONDS, max(0, deadline - loop.time()))
             )
-            self._update_resume_summary(operation_id, name, totals, merged)
-            self._record_late_restore(operation_id, name, dict(totals))
 
     def _record_late_restore(
         self,
@@ -1546,17 +1565,6 @@ class RebootManager:
                 name,
             )
 
-    def _resume_manifest_agents(self, operation_id: str) -> dict[str, Any]:
-        path = self._resume_manifest_path(operation_id)
-        if path is None or not path.exists():
-            return {}
-        try:
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        agents = manifest.get("agents") if isinstance(manifest, Mapping) else None
-        return dict(agents) if isinstance(agents, Mapping) else {}
-
     def _merge_manifest_agent(
         self,
         operation_id: str,
@@ -1570,8 +1578,24 @@ class RebootManager:
         that settled last put every other Agent's entry back to the state it had
         before — and the request another Agent could not get back disappeared.
         """
-        agents = self._resume_manifest_agents(operation_id)
-        agents.pop(name, None)
+        path = self._resume_manifest_path(operation_id)
+        if path is None:
+            raise OSError("bridge home is unavailable")
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("operation_id") != operation_id
+            or manifest.get("phase") != "stopped"
+            or not isinstance(manifest.get("agents"), dict)
+        ):
+            raise ValueError("invalid force reboot recovery manifest")
+        try:
+            agents = self._manifest_agents(manifest)
+        except TypeError as exc:
+            raise ValueError("invalid force reboot recovery manifest entries") from exc
+        if agents != manifest["agents"] or name not in agents:
+            raise ValueError("invalid force reboot recovery manifest entries")
+        del agents[name]
         leftover = {
             kind: [dict(item) for item in entries if isinstance(item, Mapping)]
             for kind, entries in (residual or {}).items()
@@ -1581,22 +1605,12 @@ class RebootManager:
             # Work that could not be put back stays named, exactly as it is now
             # recorded: never dropped, never reported as restored.
             agents[name] = leftover
-        path = self._resume_manifest_path(operation_id)
-        if path is None:
-            return agents
-        try:
-            if agents:
-                self._write_resume_manifest(operation_id, agents, phase="stopped")
-            else:
-                # Every Agent of this operation is back in the queue.
-                self._discard_resume_manifest(operation_id)
-        except OSError:
-            bridge_logger.warning(
-                "Reboot force: late result not recorded in the manifest | "
-                "operation=%s agent=%s",
-                operation_id,
-                name,
-            )
+        if agents:
+            self._write_resume_manifest(operation_id, agents, phase="stopped")
+        else:
+            # The manifest must be removed before its source records can go.
+            path.unlink()
+            self._discard_capture_files(operation_id)
         return agents
 
     def _update_resume_summary(
