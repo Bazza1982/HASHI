@@ -2327,3 +2327,45 @@ def test_undo_disables_the_exact_binding_and_legacy_activation_cannot_restore_it
 
 
 # HASHI-Fingerprint: hfp_9717a97af9924e26925d98bfde62bb3d
+
+
+def test_dispatch_follows_the_branch_edited_on_the_canvas(tmp_path):
+    """A Canvas edit must change the path HAL actually dispatches along.
+
+    The Canvas is the editing surface, HAL is the executor. Editing the rule
+    returns it to draft; the existing enable action applies that exact revision.
+    The isolated event after the edit must reach the NEW target and never the
+    old one, which is what "visible workflow == real dispatch" means.
+    """
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+    rule = make_rule(
+        service, "user:7",
+        'if @lily #turn_finish then @alice $prompt "first path".',
+    )
+    service.set_enabled(owner_id="user:7", rule_id=rule["rule_id"], enabled=True)
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["alice"]
+
+    current = service.store.get_rule("user:7", rule["rule_id"])
+    service.upsert_rule(
+        owner_id="user:7",
+        name="rule",
+        script='if @lily #turn_finish then @bob $prompt "second path".',
+        rule_id=rule["rule_id"],
+        expected_revision=current["revision"],
+        canvas_id=TEST_CANVAS_ID,
+        node_id=f"node-{TEST_CANVAS_ID}",
+    )
+    # Saving returns the rule to draft; the Canvas "Enable" action re-applies it.
+    edited = service.store.get_rule("user:7", rule["rule_id"])
+    assert edited["enabled"] == 0
+    service.set_enabled(owner_id="user:7", rule_id=rule["rule_id"], enabled=True)
+
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["alice", "bob"]
+    assert "second path" in adapter.prompt_calls[-1]["text"]
+    assert adapter.prompt_calls[-1]["target_agent"] != "alice"
