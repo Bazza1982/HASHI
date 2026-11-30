@@ -39,12 +39,14 @@ retry, model, command or presentation policy. See
 `/reboot min` and `/reboot same` replace only the requesting Agent Worker;
 numbered and group scopes replace exactly their selected Workers. Only
 `/reboot max` replaces shared Functions and all running Agent Workers through
-the existing Core handoff. No `/reboot` mode replaces Core or Remote. The new
-shared process skips Remote lifecycle setup. Remote has its own lifecycle;
-the broad success notice explicitly states this boundary and directs the user
-to `/version`. Update the complete verified source first, then use the exact
-instance's Remote controller when a separate Remote update is authorized.
-An absent Remote identity requires investigation, not an assumed restart.
+the existing Core handoff. No `/reboot` mode replaces Core. The new shared
+process skips Remote lifecycle setup, so the independently supervised Remote is
+not part of the cutover: after a `max` reboot has persisted `succeeded`, and
+only then, a Remote still running other code is restarted through the exact
+instance's own Remote controller. A lost terminal write, a stopped or
+operator-disabled Remote, a Remote already on the adopted code, or an unknown
+adopted commit leaves it alone. An absent Remote identity requires
+investigation, not an assumed restart.
 See [Function Adoption and Remote Restart](HASHI3_FUNCTION_ADOPTION_AND_REMOTE_RESTART_2026-09-19.md).
 
 ## Observable contract
@@ -85,6 +87,26 @@ outcome; it must not turn the submitted command row into a chat send failure.
    within the existing settle window. The confirmed Worker counts appear in
    the per-Agent receipt with `manifest_recorded: false` if the update remains
    unavailable. The operation summary retains the last recorded counts.
+6. A broad reboot's Remote catch-up is recorded on the same receipt as
+   `remote_restart` (status, reason, target and running commit, old and new
+   process identity, `verified`) and never rewrites the reboot conclusion.
+   A queued catch-up is written as `status: "pending"` with its `queued_at`
+   before the task can run, so a finished reboot that still has a Remote to
+   settle is not presented as a completed answer and a reader keeps observing.
+   `verified` requires the new process identity, the adopted commit and a ready
+   `/health` answered by that same process inside the verification budget; a
+   claim file alone is not readiness. The probe uses the port the new process
+   records in its runtime claim first, because a taken configured port moves
+   the Remote to a stable fallback port, and falls back to the configured port
+   for claims that carry none. A terminal write that could not be read back
+   schedules no catch-up at all. The operation projection exposes the safe
+   sub-result as `remote` and, while the catch-up is `failed` or `unconfirmed`,
+   adds a `remote_restart_<status>[:<reason>]` warning beside the unchanged
+   `status`. A `pending` marker that outlives its whole budget (restart window,
+   verification window and slack) is projected as `unconfirmed` with
+   `remote_restart_pending_expired` instead of promising a result for ever.
+   A client that stops following a terminal operation must keep reading while
+   `remote.status` is `pending`: the reboot is answered, the Remote is not.
 
 | Lifecycle state | Required evidence | User meaning |
 |---|---|---|
@@ -105,7 +127,8 @@ successes instead of collapsing the whole result into a meaningless failure.
 Broad receipts additionally persist the shared request identity, old/new shared
 process evidence, committed generation, and per-Worker evidence. Remote health
 is independent of reboot success. A Core handoff receipt alone is not broad
-reboot success.
+reboot success. The Remote catch-up (item 6) follows the same rule: it is
+reported beside the outcome, never folded into it.
 
 The compatibility `status` field remains for existing clients, while
 `lifecycle_state` carries the precise state above. Each committed/final receipt
