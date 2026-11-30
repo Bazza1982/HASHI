@@ -13,6 +13,18 @@ Core generation, functional generation, and maintenance revision.
 Target source candidate: **v6.0.0-alpha.1** (Python **6.0.0a1**).
 This section describes prepared source, not a published tag or installer.
 
+### HERV3 OpenRouter batch path
+
+- Add an independent asynchronous OpenRouter `/api/v1/batches` path that
+  submits the base model id (the Batch API selects the `:batch` variant),
+  publishes per-model reasoning tiers with defaults, and keeps realtime
+  Chat Completions untouched.
+- Refuse `:batch` variants on the realtime entry, including at runtime model
+  switch, so an interactive turn can never land on a batch-only model.
+- Persist batch jobs locally; a submission with an unknown outcome is parked
+  and reconciled against the provider instead of being resent, and recovery
+  after a restart never double-submits.
+
 ### Core v6 startup recovery
 
 - Separate deep installation/adoption verification from fast routine runtime

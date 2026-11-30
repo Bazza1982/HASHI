@@ -24,6 +24,11 @@ from uuid import uuid4
 import httpx
 
 from adapters.base import BaseBackend, BackendCapabilities, BackendResponse
+from adapters.openrouter_batch import (
+    OpenRouterBatchService,
+    assert_realtime_model_allowed,
+    batch_service_for_backend,
+)
 from orchestrator.her_v2.privacy_gate import OutboundPrivacyGate, PrivacyGateError
 from adapters.stream_events import (
     DELIVERY_USER_COMMENTARY,
@@ -2797,6 +2802,10 @@ class OpenRouterAdapter(BaseBackend):
 
     def __init__(self, agent_config, global_config, api_key: str = None):
         super().__init__(agent_config, global_config, api_key)
+        # The :batch variants only exist on /api/v1/batches.  Fail at
+        # construction instead of sending a realtime turn that the provider
+        # would reject (or silently serve with different semantics).
+        assert_realtime_model_allowed(getattr(self.config, "model", None))
         self.logger = logging.getLogger(f"Backend.OpenRouter.{self.config.name}")
         self.client = None
         self.sys_prompt = "You are a helpful AI assistant."
@@ -3655,6 +3664,18 @@ class OpenRouterAdapter(BaseBackend):
 
         return self.global_config.openrouter_url
 
+    def create_batch_service(self, *, transport=None, store_root=None) -> OpenRouterBatchService:
+        """HERV3's asynchronous OpenRouter path.
+
+        Reuses this adapter's resolved Provider credential, configured
+        OpenRouter base URL and request headers; the realtime Chat Completions
+        path is untouched.
+        """
+
+        return batch_service_for_backend(
+            self, transport=transport, store_root=store_root
+        )
+
     def _augment_assistant_tool_message(
         self,
         assistant_msg: dict[str, Any],
@@ -4059,6 +4080,9 @@ class OpenRouterAdapter(BaseBackend):
         audio_output: Mapping[str, Any] | None = None,
         allow_tools: bool = True,
     ) -> dict:
+        # ``config.model`` can be swapped at runtime (model switching); keep the
+        # batch-only variants out of Chat Completions on every build too.
+        assert_realtime_model_allowed(self.config.model)
         payload: dict = {
             "model": self.config.model,
             "messages": messages,
