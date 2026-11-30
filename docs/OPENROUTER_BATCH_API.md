@@ -57,19 +57,50 @@ prepared → submitting → accepted → processing → completed
   results. Every item is inspected: a batch is not "done" because one item
   succeeded.
 
+## Wire shapes
+
+`POST /api/v1/batches` sends the documented envelope, in this order:
+
+```json
+{"model": "<base model id>", "endpoint": "/v1/chat/completions", "requests": [{"custom_id": "...", "body": {...}}]}
+```
+
+The per-request `model` does **not** replace the outer `model`, and omitting
+`endpoint` is a 400 from the provider.
+
+`GET /api/v1/batches/{id}/results` is read with the provider **cursor**:
+
+* `?limit=&cursor=<next_cursor>`; `offset` is not part of this contract.
+* an answer with `next_cursor` means "there is another page".
+* HTTP **409** means the results are not ready yet and is treated as "keep
+  polling", never as a terminal failure.
+* the batch is only reported complete once every submitted `custom_id` has a
+  result; a short or partly delivered page stays `processing`.
+
 ## No double submission, no double billing
 
 * Each intended submission has a deterministic idempotency key over the base
   model and the canonical request items. The same content always resolves to
   the same local job; a job that already has a `batch_id` is returned as-is.
+* Look-up and insert are **one atomic store operation**
+  (`BatchJobStore.claim_or_get`), and the submission attempt is claimed the
+  same way (`BatchJobStore.begin_submission`). The store takes one exclusive
+  lock per job directory (in-process lock + cross-process file lock) and
+  re-reads the document from disk inside it, so two service instances on the
+  same directory cannot both submit the same content: one wins the claim, the
+  other sees the live claim and does not send. A claim left by a dead process
+  is only taken over once it is stale (15 minutes).
 * A **definite** rejection (HTTP 4xx) fails the job and marks it retryable:
   the provider proved it created nothing.
 * An **unknown** outcome (transport error, timeout, 5xx, or a crash between
   `submitting` and `accepted`) parks the job in `submission_unconfirmed`.
   `submit()` then refuses to send again and raises
   `BatchSubmissionUnconfirmed`; recovery reads the provider's batch list and
-  adopts a unique match instead. If the match is not unique, the job stays
-  parked — a human decides, the machine does not guess with money.
+  adopts a batch **only when it can prove the batch is this submission**:
+  matching model, a creation time inside the submission window, and the exact
+  set of submitted `custom_id`s echoed by the provider. A record that does not
+  publish custom ids cannot be verified and is never adopted automatically —
+  the job stays parked and a human decides.
 
 ## Tooling
 
@@ -85,7 +116,10 @@ python scripts/openrouter_batch_probe.py --store state/openrouter_batches_probe
 ## Tests
 
 `tests/test_openrouter_batch.py` covers the catalogue, tier validation, the
-realtime guard, single submission, idempotent re-submission, definite
-rejection + explicit retry, unknown outcome, reconciliation (unique and
-ambiguous), restart recovery, status mapping, partial failures, expiration,
+realtime guard, the documented create envelope (against an independent
+contract stub), single submission across two service instances and two
+processes, idempotent re-submission, definite rejection + explicit retry,
+unknown outcome, cursor-paged results, 409-as-not-ready, incomplete result
+sets, reconciliation (verifiable, unverifiable, absent and ambiguous
+candidates), restart recovery, status mapping, partial failures, expiration,
 deferred result reads and durable job reload.

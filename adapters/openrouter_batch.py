@@ -39,11 +39,14 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 from uuid import uuid4
 
 import httpx
@@ -85,6 +88,10 @@ class BatchOutcomeUnknown(BatchError):
 
 class BatchSubmissionUnconfirmed(BatchError):
     """A previous submission outcome is unknown; retrying could double-bill."""
+
+
+class BatchResultsNotReady(BatchError):
+    """The provider answered the result read with 409: keep polling."""
 
 
 class BatchJobNotFound(BatchError):
@@ -140,6 +147,17 @@ BATCH_MODELS: dict[str, BatchModelSpec] = {
 }
 
 BATCH_VARIANT_SUFFIX = ":batch"
+
+#: The completion route a batch drives; the provider requires it on the outer
+#: batch envelope (the per-request ``model`` does not replace it).
+BATCH_ENDPOINT = "/v1/chat/completions"
+
+#: Upper bound on result pages read for one batch, so a provider that keeps
+#: handing out cursors cannot loop forever.
+_MAX_RESULT_PAGES = 200
+
+#: A submission claimed by another instance stops being "live" after this.
+_CLAIM_STALE_SECONDS = 900.0
 
 
 def _model_text(model: Any) -> str:
@@ -309,6 +327,11 @@ class BatchJob:
     results: list[dict[str, Any]] = field(default_factory=list)
     result_counts: dict[str, int] = field(default_factory=dict)
     raw_status: dict[str, Any] = field(default_factory=dict)
+    # Identifies the service instance that owns the current submission attempt
+    # (``host:pid:token``).  A stored claim from another instance means that
+    # instance may still be talking to the provider; the claim is only taken
+    # over once it is stale.
+    claim_owner: str | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -335,6 +358,7 @@ class BatchJob:
             "results": self.results,
             "result_counts": self.result_counts,
             "raw_status": self.raw_status,
+            "claim_owner": self.claim_owner,
         }
 
     @classmethod
@@ -359,41 +383,134 @@ class BatchJob:
             results=list(data.get("results") or []),
             result_counts=dict(data.get("result_counts") or {}),
             raw_status=dict(data.get("raw_status") or {}),
+            claim_owner=data.get("claim_owner"),
         )
 
 
+_STORE_LOCK_REGISTRY: dict[str, threading.RLock] = {}
+_STORE_LOCK_REGISTRY_GUARD = threading.Lock()
+
+
+def _process_lock_for(path: Path) -> threading.RLock:
+    """One in-process lock per job directory, shared by every store on it."""
+
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _STORE_LOCK_REGISTRY_GUARD:
+        lock = _STORE_LOCK_REGISTRY.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _STORE_LOCK_REGISTRY[key] = lock
+        return lock
+
+
+def _try_os_lock(handle: Any) -> None:
+    if os.name == "nt":  # pragma: no cover - exercised on Windows hosts
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:  # pragma: no cover - exercised on POSIX hosts
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_os_lock(handle: Any) -> None:
+    try:
+        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover - exercised on POSIX hosts
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextmanager
+def _exclusive_file_lock(path: Path, *, timeout: float = 30.0) -> Iterator[None]:
+    """Cross-process exclusive lock on one byte of ``path``."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        deadline = time.monotonic() + float(timeout)
+        delay = 0.01
+        while True:
+            try:
+                _try_os_lock(handle)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise BatchError(
+                        f"timed out waiting for the batch job store lock at {path}"
+                    ) from None
+                time.sleep(delay)
+                delay = min(delay * 2, 0.25)
+        try:
+            yield
+        finally:
+            _release_os_lock(handle)
+    finally:
+        handle.close()
+
+
 class BatchJobStore:
-    """Crash-safe JSON job store.
+    """Crash-safe JSON job store shared by every service on one directory.
+
+    Every read and write takes one exclusive lock per job directory (an
+    in-process lock plus a cross-process file lock) and re-reads the document
+    from disk inside it.  Nothing is cached between operations, so one instance
+    can never overwrite a record another instance just committed, and
+    "find by idempotency key" plus "claim the submission" happen in one atomic
+    step (:meth:`claim_or_get`, :meth:`begin_submission`).
 
     Writes go to a temporary file in the same directory and are swapped in with
     ``os.replace``, so a crash mid-write leaves the previous snapshot intact.
-    Readers always see a complete document.  The store is process-local: one
-    instance per process is expected, guarded by a lock.
     """
 
-    def __init__(self, root: Path | str):
+    def __init__(self, root: Path | str, *, claim_stale_seconds: float = _CLAIM_STALE_SECONDS):
         self.root = Path(root)
         self.path = self.root / "jobs.json"
-        self._lock = threading.RLock()
-        self._jobs: dict[str, BatchJob] | None = None
+        self.lock_path = self.root / "jobs.lock"
+        self.claim_stale_seconds = float(claim_stale_seconds)
+        self._lock = _process_lock_for(self.path)
 
     # -- persistence ------------------------------------------------------
 
-    def _ensure_loaded(self) -> dict[str, BatchJob]:
-        if self._jobs is not None:
-            return self._jobs
+    @contextmanager
+    def _locked(self) -> Iterator[dict[str, BatchJob]]:
+        with self._lock:
+            with _exclusive_file_lock(self.lock_path):
+                yield self._read_document()
+
+    def _read_document(self) -> dict[str, BatchJob]:
         self.root.mkdir(parents=True, exist_ok=True)
-        jobs: dict[str, BatchJob] = {}
-        if self.path.exists():
+        if not self.path.exists():
+            return {}
+        try:
             raw = json.loads(self.path.read_text(encoding="utf-8") or "{}")
-            for job_id, record in (raw.get("jobs") or {}).items():
-                jobs[str(job_id)] = BatchJob.from_dict(record)
-        self._jobs = jobs
+        except (OSError, ValueError) as error:
+            raise BatchError(
+                f"batch job store at {self.path} is unreadable: {error}"
+            ) from error
+        jobs: dict[str, BatchJob] = {}
+        for job_id, record in (raw.get("jobs") or {}).items():
+            jobs[str(job_id)] = BatchJob.from_dict(record)
         return jobs
 
-    def _flush(self) -> None:
-        jobs = self._ensure_loaded()
-        document = {"version": 1, "jobs": {key: job.to_dict() for key, job in jobs.items()}}
+    def _write_document(self, jobs: Mapping[str, BatchJob]) -> None:
+        document = {
+            "version": 1,
+            "jobs": {key: job.to_dict() for key, job in jobs.items()},
+        }
         self.root.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(f".tmp-{os.getpid()}-{uuid4().hex[:8]}")
         tmp.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -402,31 +519,97 @@ class BatchJobStore:
     # -- public API -------------------------------------------------------
 
     def get(self, job_id: str) -> BatchJob:
-        with self._lock:
-            jobs = self._ensure_loaded()
+        with self._locked() as jobs:
             job = jobs.get(str(job_id))
             if job is None:
                 raise BatchJobNotFound(job_id)
             return job
 
     def find_by_key(self, key: str) -> BatchJob | None:
-        with self._lock:
-            for job in self._ensure_loaded().values():
+        with self._locked() as jobs:
+            for job in jobs.values():
                 if job.idempotency_key == key:
                     return job
             return None
 
     def save(self, job: BatchJob) -> BatchJob:
-        with self._lock:
-            jobs = self._ensure_loaded()
+        with self._locked() as jobs:
             job.updated_at = _now()
             jobs[job.job_id] = job
-            self._flush()
+            self._write_document(jobs)
             return job
 
     def list_jobs(self) -> list[BatchJob]:
-        with self._lock:
-            return list(self._ensure_loaded().values())
+        with self._locked() as jobs:
+            return list(jobs.values())
+
+    # -- atomic transitions ------------------------------------------------
+
+    def claim_or_get(self, job: BatchJob) -> tuple[BatchJob, bool]:
+        """Atomically create ``job`` or return the job with its idempotency key.
+
+        Two instances submitting the same content therefore share one record
+        even when both looked before either wrote.
+        """
+
+        with self._locked() as jobs:
+            for existing in jobs.values():
+                if existing.idempotency_key == job.idempotency_key:
+                    return existing, False
+            job.updated_at = _now()
+            jobs[job.job_id] = job
+            self._write_document(jobs)
+            return job, True
+
+    def claim_is_stale(self, job: BatchJob) -> bool:
+        """True when a ``submitting`` record is old enough to be abandoned."""
+
+        if job.state != JOB_STATE_SUBMITTING:
+            return False
+        started = _parse_time(job.submitted_at)
+        if started is None:
+            return True
+        age = (datetime.now(timezone.utc) - started).total_seconds()
+        return age >= self.claim_stale_seconds
+
+    def begin_submission(self, job_id: str, *, owner: str) -> tuple[BatchJob, bool]:
+        """Atomically claim one submission attempt.
+
+        Returns ``(job, started)``.  ``started`` is true only for the caller
+        that moved the record to ``submitting``; every other caller gets the
+        current record and must not send.  A ``submitting`` record owned by
+        another live instance is left alone, while a stale or own-process claim
+        is parked as ``submission_unconfirmed`` (never resent).
+        """
+
+        with self._locked() as jobs:
+            job = jobs.get(str(job_id))
+            if job is None:
+                raise BatchJobNotFound(job_id)
+            if job.batch_id or job.state in _TRANSIENT_STATES:
+                return job, False
+            if job.state in TERMINAL_STATES and not job.retryable:
+                return job, False
+            if job.state == JOB_STATE_UNCONFIRMED:
+                return job, False
+            if job.state == JOB_STATE_SUBMITTING:
+                foreign = bool(job.claim_owner) and job.claim_owner != owner
+                if foreign and not self.claim_is_stale(job):
+                    return job, False
+                job.state = JOB_STATE_UNCONFIRMED
+                job.error = "previous submission attempt did not record an outcome"
+                job.updated_at = _now()
+                jobs[job.job_id] = job
+                self._write_document(jobs)
+                return job, False
+            job.state = JOB_STATE_SUBMITTING
+            job.attempts += 1
+            job.submitted_at = _now()
+            job.claim_owner = owner
+            job.updated_at = _now()
+            jobs[job.job_id] = job
+            self._write_document(jobs)
+            return job, True
 
 
 def batch_store_root_from_global_config(global_config: Any) -> Path:
@@ -514,8 +697,22 @@ class OpenRouterBatchClient:
             )
         return _safe_json(response)
 
-    async def create_batch(self, items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-        return await self._request("POST", "/batches", json={"requests": list(items)})
+    async def create_batch(
+        self, items: Sequence[Mapping[str, Any]], *, model: str
+    ) -> dict[str, Any]:
+        """``POST /batches`` with the provider's required outer envelope.
+
+        The submitted model id is the *base* id (the provider picks the
+        ``:batch`` variant) and ``endpoint`` names the completion route the
+        batch drives; ``requests`` comes last, exactly as documented.
+        """
+
+        payload: dict[str, Any] = {
+            "model": base_model_id(model),
+            "endpoint": BATCH_ENDPOINT,
+            "requests": list(items),
+        }
+        return await self._request("POST", "/batches", json=payload)
 
     async def get_batch(self, batch_id: str) -> dict[str, Any]:
         return await self._request("GET", f"/batches/{batch_id}")
@@ -525,12 +722,30 @@ class OpenRouterBatchClient:
         return _as_batch_list(payload)
 
     async def get_batch_results(
-        self, batch_id: str, *, limit: int = 500, offset: int = 0
-    ) -> list[dict[str, Any]]:
-        payload = await self._request(
-            "GET", f"/batches/{batch_id}/results", params={"limit": int(limit), "offset": int(offset)}
-        )
-        return _as_result_list(payload)
+        self, batch_id: str, *, limit: int = 500, cursor: str | None = None
+    ) -> "BatchResultPage":
+        """One page of ``GET /batches/{id}/results``.
+
+        Paging is cursor based: the answer carries ``next_cursor`` and an empty
+        or absent cursor means the results are exhausted.  A 409 means the
+        results are not ready yet and is surfaced as
+        :class:`BatchResultsNotReady`, never as a terminal failure.
+        """
+
+        params: dict[str, Any] = {"limit": int(limit)}
+        if cursor:
+            params["cursor"] = str(cursor)
+        try:
+            payload = await self._request(
+                "GET", f"/batches/{batch_id}/results", params=params
+            )
+        except BatchRequestRejected as error:
+            if error.status_code == 409:
+                raise BatchResultsNotReady(
+                    f"batch {batch_id} results are not ready yet"
+                ) from error
+            raise
+        return _result_page(payload)
 
     async def close(self) -> None:
         if self._owns_client:
@@ -556,8 +771,24 @@ def _as_batch_list(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _as_result_list(payload: Any) -> list[dict[str, Any]]:
-    return _as_batch_list(payload)
+@dataclass(frozen=True)
+class BatchResultPage:
+    """One page of per-item results plus the cursor for the next page."""
+
+    items: list[dict[str, Any]]
+    next_cursor: str | None = None
+
+
+def _result_page(payload: Any) -> BatchResultPage:
+    items = _as_batch_list(payload)
+    cursor: str | None = None
+    if isinstance(payload, Mapping):
+        for key in ("next_cursor", "nextCursor", "next"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                cursor = value.strip()
+                break
+    return BatchResultPage(items=items, next_cursor=cursor)
 
 
 # ---------------------------------------------------------------------------
@@ -614,6 +845,48 @@ def _status_of(record: Mapping[str, Any]) -> str | None:
         if value:
             return str(value)
     return None
+
+
+def _record_custom_ids(record: Mapping[str, Any]) -> list[str] | None:
+    """Custom ids the provider publishes for a batch, when it publishes any."""
+
+    raw = record.get("requests")
+    if isinstance(raw, list):
+        ids: list[str] = []
+        for entry in raw:
+            if not isinstance(entry, Mapping):
+                return None
+            value = str(entry.get("custom_id") or "").strip()
+            if not value:
+                return None
+            ids.append(value)
+        return ids or None
+    for key in ("custom_ids", "customIds"):
+        value = record.get(key)
+        if isinstance(value, list):
+            ids = [str(entry or "").strip() for entry in value]
+            if not ids or not all(ids):
+                return None
+            return ids
+    return None
+
+
+def _carries_this_submission(record: Mapping[str, Any], job: BatchJob) -> bool:
+    """True only when the provider record proves it *is* this submission.
+
+    Model and creation time only put a batch in the right neighbourhood; the
+    custom ids of the submitted items are what tie it to one intended
+    submission.  A record that does not publish them cannot be verified, and an
+    unverifiable batch is never adopted automatically.
+    """
+
+    expected = [str(item.get("custom_id") or "") for item in job.items]
+    if not expected or not all(expected):
+        return False
+    observed = _record_custom_ids(record)
+    if observed is None:
+        return False
+    return sorted(observed) == sorted(expected)
 
 
 # ---------------------------------------------------------------------------
@@ -676,6 +949,10 @@ class OpenRouterBatchService:
         self.client = client
         self.store = store
         self.logger = logger or logging.getLogger("Backend.OpenRouterBatch")
+        # Recorded on a submission claim so a second instance sharing the job
+        # directory can tell "someone else is mid-submit" from "that process
+        # died leaving the claim behind".
+        self.owner = f"{socket.gethostname()}:{os.getpid()}:{uuid4().hex[:8]}"
 
     # -- submission -------------------------------------------------------
 
@@ -706,9 +983,6 @@ class OpenRouterBatchService:
             response_format=response_format,
         )
         key = idempotency_key([item], base_model=spec.base_model_id)
-        existing = self.store.find_by_key(key)
-        if existing is not None:
-            return existing, False
         job = BatchJob(
             job_id=uuid4().hex,
             idempotency_key=key,
@@ -716,7 +990,9 @@ class OpenRouterBatchService:
             reasoning_effort=resolved_effort,
             items=[item],
         )
-        return self.store.save(job), True
+        # Look-up and insert are one atomic step on the shared store: two
+        # instances cannot both decide "no such job yet" and both submit.
+        return self.store.claim_or_get(job)
 
     async def submit(
         self,
@@ -741,7 +1017,7 @@ class OpenRouterBatchService:
         return await self.submit_job(job.job_id)
 
     async def submit_job(self, job_id: str) -> BatchJob:
-        """Send one prepared job, at most once per outcome."""
+        """Send one prepared job, at most once per outcome and per store."""
 
         job = self.store.get(job_id)
         if job.batch_id:
@@ -750,26 +1026,20 @@ class OpenRouterBatchService:
             return job
         if job.state in TERMINAL_STATES and not job.retryable:
             return job
-        if job.state == JOB_STATE_SUBMITTING:
-            # A crash left the request in flight.  Do not guess.
-            return await self._mark_unconfirmed(
-                job, "previous submission attempt did not record an outcome"
-            )
         if job.state == JOB_STATE_UNCONFIRMED:
-            reconciled = await self.reconcile(job.job_id)
-            if reconciled.state == JOB_STATE_UNCONFIRMED:
-                raise BatchSubmissionUnconfirmed(
-                    f"job {job.job_id} has an unknown submission outcome; "
-                    "reconcile it against the provider instead of resubmitting"
-                )
-            return reconciled
+            return await self._resolve_unconfirmed(job.job_id)
 
-        job.state = JOB_STATE_SUBMITTING
-        job.attempts += 1
-        job.submitted_at = _now()
-        self.store.save(job)
+        # Claim the attempt atomically.  When another instance already owns a
+        # live claim we get the record back with ``started`` false and must not
+        # send: two providers batches for one intended submission would bill
+        # the work twice.
+        job, started = self.store.begin_submission(job.job_id, owner=self.owner)
+        if not started:
+            if job.state == JOB_STATE_UNCONFIRMED:
+                return await self._resolve_unconfirmed(job.job_id)
+            return job
         try:
-            answer = await self.client.create_batch(job.items)
+            answer = await self.client.create_batch(job.items, model=job.base_model_id)
         except BatchRequestRejected as error:
             job.state = JOB_STATE_FAILED
             job.last_http_status = error.status_code
@@ -820,6 +1090,17 @@ class OpenRouterBatchService:
         saved = self.store.save(job)
         return await self.reconcile(saved.job_id)
 
+    async def _resolve_unconfirmed(self, job_id: str) -> BatchJob:
+        """Reconcile an unknown outcome; refuse to resend it silently."""
+
+        reconciled = await self.reconcile(job_id)
+        if reconciled.state == JOB_STATE_UNCONFIRMED:
+            raise BatchSubmissionUnconfirmed(
+                f"job {reconciled.job_id} has an unknown submission outcome; "
+                "reconcile it against the provider instead of resubmitting"
+            )
+        return reconciled
+
     # -- reconciliation ---------------------------------------------------
 
     async def reconcile(self, job_id: str, *, window_seconds: int = 900) -> BatchJob:
@@ -840,22 +1121,25 @@ class OpenRouterBatchService:
             self.store.save(job)
             return self.store.get(job_id)
 
+        near: list[dict[str, Any]] = []
         candidates: list[dict[str, Any]] = []
         for record in remote:
             model = str(record.get("model") or "").strip().casefold()
             if model not in {job.base_model_id.casefold(), f"{job.base_model_id.casefold()}:batch"}:
                 continue
             created = _parse_time(record.get("created_at") or record.get("created"))
-            if created is None or not job.submitted_at:
-                candidates.append(record)
+            submitted = _parse_time(job.submitted_at) if job.submitted_at else None
+            if created is None or submitted is None:
+                # No verifiable timing evidence: never a candidate.
                 continue
-            submitted = _parse_time(job.submitted_at)
-            if submitted is None:
-                candidates.append(record)
-                continue
-            if created >= submitted - timedelta(seconds=window_seconds) and created <= submitted + timedelta(
-                seconds=window_seconds
+            if not (
+                submitted - timedelta(seconds=window_seconds)
+                <= created
+                <= submitted + timedelta(seconds=window_seconds)
             ):
+                continue
+            near.append(record)
+            if _carries_this_submission(record, job):
                 candidates.append(record)
 
         if len(candidates) == 1:
@@ -871,9 +1155,11 @@ class OpenRouterBatchService:
                 )
                 return self.store.save(job)
 
+        unverifiable = len(near) - len(candidates)
         job.error = (
             "submission outcome still unknown; "
-            f"{len(candidates)} matching provider batches found"
+            f"{len(candidates)} verifiable matching provider batches found"
+            + (f" ({unverifiable} candidate(s) carried no matching custom ids)" if unverifiable else "")
         )
         return self.store.save(job)
 
@@ -910,8 +1196,28 @@ class OpenRouterBatchService:
         return self.store.save(job)
 
     async def _collect_results(self, job: BatchJob) -> BatchJob:
+        expected = [str(item.get("custom_id") or "") for item in job.items]
+        collected: dict[str, dict[str, Any]] = {}
+        cursor: str | None = None
+        seen: set[str] = set()
+        pages = 0
         try:
-            raw_results = await self.client.get_batch_results(job.batch_id or "")
+            while True:
+                page = await self.client.get_batch_results(job.batch_id or "", cursor=cursor)
+                pages += 1
+                for item in page.items:
+                    summary = _summarise_result_item(item)
+                    key = str(summary.get("custom_id") or f"__unidentified_{pages}_{len(collected)}")
+                    collected.setdefault(key, summary)
+                cursor = page.next_cursor
+                if not cursor or cursor in seen or pages >= _MAX_RESULT_PAGES:
+                    break
+                seen.add(cursor)
+        except BatchResultsNotReady:
+            # 409 is "not ready yet", not a failure: keep polling the same job.
+            job.state = JOB_STATE_PROCESSING
+            job.error = "results not ready; polling again"
+            return self.store.save(job)
         except BatchRequestRejected as error:
             job.state = JOB_STATE_FAILED
             job.error = f"result fetch rejected: {_canonical(error.body)[:800]}"
@@ -924,12 +1230,27 @@ class OpenRouterBatchService:
             job.state = JOB_STATE_PROCESSING
             return self.store.save(job)
 
-        summaries = [_summarise_result_item(item) for item in raw_results]
+        summaries = list(collected.values())
         ok = sum(1 for item in summaries if item.get("ok"))
-        failed = len(summaries) - ok
+        missing = [custom for custom in expected if custom and custom not in collected]
         job.results = summaries
-        job.result_counts = {"total": len(summaries), "ok": ok, "failed": failed}
+        job.result_counts = {
+            "total": len(summaries),
+            "ok": ok,
+            "failed": len(summaries) - ok,
+        }
+        if missing:
+            # A page boundary or a still-filling result set must never look
+            # like a finished batch.
+            job.state = JOB_STATE_PROCESSING
+            job.error = (
+                f"results incomplete: {len(missing)} of {len(expected)} submitted "
+                "items have no result yet"
+            )
+            return self.store.save(job)
+
         job.completed_at = _now()
+        failed = len(summaries) - ok
         if failed:
             job.state = JOB_STATE_COMPLETED_WITH_ERRORS
             job.error = f"{failed} of {len(summaries)} items failed"
@@ -941,15 +1262,23 @@ class OpenRouterBatchService:
     # -- recovery ---------------------------------------------------------
 
     def recover_inflight(self) -> list[BatchJob]:
-        """Park jobs a crash left in flight as unconfirmed (no resubmission)."""
+        """Park jobs a crash left in flight as unconfirmed (no resubmission).
+
+        A claim held by another live instance is left alone: that instance may
+        still be talking to the provider, and parking it here would race its
+        own answer into "unknown".
+        """
 
         recovered: list[BatchJob] = []
         for job in self.store.list_jobs():
-            if job.state == JOB_STATE_SUBMITTING:
-                job.state = JOB_STATE_UNCONFIRMED
-                job.error = "process restart during submission; outcome unknown"
-                self.store.save(job)
-                recovered.append(job)
+            if job.state != JOB_STATE_SUBMITTING:
+                continue
+            if job.claim_owner and job.claim_owner != self.owner and not self.store.claim_is_stale(job):
+                continue
+            job.state = JOB_STATE_UNCONFIRMED
+            job.error = "process restart during submission; outcome unknown"
+            self.store.save(job)
+            recovered.append(job)
         return recovered
 
     async def recover(self) -> list[BatchJob]:
@@ -1014,6 +1343,7 @@ def batch_service_for_backend(
 
 
 __all__ = [
+    "BATCH_ENDPOINT",
     "BATCH_MODELS",
     "BATCH_VARIANT_SUFFIX",
     "BatchError",
@@ -1025,6 +1355,8 @@ __all__ = [
     "BatchOutcomeUnknown",
     "BatchReasoningEffortError",
     "BatchRequestRejected",
+    "BatchResultPage",
+    "BatchResultsNotReady",
     "BatchSubmissionUnconfirmed",
     "JOB_STATE_ACCEPTED",
     "JOB_STATE_CANCELLED",

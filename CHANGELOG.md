@@ -24,6 +24,16 @@ This section describes prepared source, not a published tag or installer.
 - Persist batch jobs locally; a submission with an unknown outcome is parked
   and reconciled against the provider instead of being resent, and recovery
   after a restart never double-submits.
+- Create batches with the provider's documented envelope (`model`,
+  `endpoint="/v1/chat/completions"`, then `requests`), read results page by
+  page with the provider cursor, and treat 409 as "not ready" rather than a
+  failure; a batch is complete only once every submitted `custom_id` has a
+  result.
+- Make job look-up, insert and submission claim one atomic operation on a
+  store shared by every instance on the same directory, so two service
+  processes cannot both submit the same content, and adopt a provider batch
+  after an unknown outcome only when its custom ids prove it is this
+  submission.
 
 ### Core v6 startup recovery
 

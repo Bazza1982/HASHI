@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -11,6 +13,7 @@ import pytest
 
 from adapters.openrouter_api import OpenRouterAdapter
 from adapters.openrouter_batch import (
+    BATCH_ENDPOINT,
     BATCH_MODELS,
     BatchJob,
     BatchJobStore,
@@ -18,6 +21,7 @@ from adapters.openrouter_batch import (
     BatchOutcomeUnknown,
     BatchReasoningEffortError,
     BatchRequestRejected,
+    BatchResultsNotReady,
     BatchSubmissionUnconfirmed,
     JOB_STATE_ACCEPTED,
     JOB_STATE_COMPLETED,
@@ -81,6 +85,83 @@ def _ok(request: httpx.Request, payload) -> httpx.Response:
 
 def _messages(text: str = "say hello") -> list[dict]:
     return [{"role": "user", "content": text}]
+
+
+class BatchContractStub:
+    """Independent stand-in for the documented ``/api/v1/batches`` contract.
+
+    It accepts only the documented shapes, so it fails the same way the real
+    service does when the client drifts:
+
+    * the create body must carry the outer ``model`` and ``endpoint`` before
+      ``requests`` (a flat ``{"requests": [...]}`` gets 400);
+    * results are paged with ``cursor`` (``offset`` gets 400);
+    * an unready result read answers 409.
+    """
+
+    def __init__(self, *, results=None, not_ready_reads: int = 0, page_size: int = 1):
+        self.calls: list[httpx.Request] = []
+        self.submissions: list[dict] = []
+        self.results = list(results or [])
+        self.not_ready_reads = not_ready_reads
+        self.page_size = max(1, int(page_size))
+        self.batch_seq = 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append(request)
+        if request.method == "POST":
+            body = json.loads(request.content)
+            if list(body)[:3] != ["model", "endpoint", "requests"]:
+                return httpx.Response(400, json={"error": "batch envelope"}, request=request)
+            if body["endpoint"] != BATCH_ENDPOINT:
+                return httpx.Response(400, json={"error": "endpoint"}, request=request)
+            self.submissions.append(body)
+            self.batch_seq += 1
+            return httpx.Response(
+                200,
+                json={"id": f"batch-{self.batch_seq}", "status": "validating", "model": body["model"]},
+                request=request,
+            )
+        if "/results" in str(request.url):
+            if "offset" in str(request.url):
+                return httpx.Response(400, json={"error": "offset"}, request=request)
+            if self.not_ready_reads > 0:
+                self.not_ready_reads -= 1
+                return httpx.Response(409, json={"error": "not ready"}, request=request)
+            start = int(request.url.params.get("cursor") or 0)
+            page = self.results[start : start + self.page_size]
+            payload: dict = {"data": page}
+            if start + self.page_size < len(self.results):
+                payload["next_cursor"] = str(start + self.page_size)
+            return httpx.Response(200, json=payload, request=request)
+        return httpx.Response(200, json={"id": "batch-1", "status": "completed"}, request=request)
+
+    def result_urls(self) -> list[str]:
+        return [str(call.url) for call in self.calls if "/results" in str(call.url)]
+
+
+def _result_item(custom_id: str, text: str = "ok") -> dict:
+    return {
+        "custom_id": custom_id,
+        "response": {"body": {"choices": [{"message": {"content": text}}]}},
+    }
+
+
+def _seed_job(store: BatchJobStore, custom_ids, *, model: str = DEEPSEEK) -> BatchJob:
+    job = BatchJob(
+        job_id="job-" + "-".join(custom_ids),
+        idempotency_key="key-" + "-".join(custom_ids),
+        base_model_id=model,
+        reasoning_effort="high",
+        items=[
+            {"custom_id": custom_id, "body": {"model": model, "messages": _messages()}}
+            for custom_id in custom_ids
+        ],
+        state=JOB_STATE_ACCEPTED,
+        batch_id="batch-1",
+        submitted_at=datetime.now(timezone.utc).isoformat(),
+    )
+    return store.save(job)
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +311,67 @@ async def test_submission_posts_once_and_records_the_batch_id(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_the_submission_carries_the_documented_outer_envelope(tmp_path):
+    stub = BatchContractStub()
+    service = _service(tmp_path, stub)
+
+    job = await service.submit(_messages(), model=DEEPSEEK)
+
+    assert job.state == JOB_STATE_ACCEPTED
+    assert stub.submissions, "the contract stub rejected the create body"
+    sent = stub.submissions[0]
+    # Order matters: the provider documents model and endpoint before requests.
+    assert list(sent) == ["model", "endpoint", "requests"]
+    assert sent["model"] == DEEPSEEK
+    assert sent["endpoint"] == BATCH_ENDPOINT == "/v1/chat/completions"
+    assert sent["requests"][0]["body"]["model"] == DEEPSEEK
+
+
+def test_the_contract_stub_rejects_the_previous_flat_body():
+    stub = BatchContractStub()
+
+    answer = stub(
+        httpx.Request(
+            "POST", "https://openrouter.invalid/api/v1/batches", json={"requests": []}
+        )
+    )
+
+    assert answer.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_two_instances_on_one_directory_submit_the_same_content_once(tmp_path):
+    recorder = Recorder(lambda request: _ok(request, {"id": "batch-1", "status": "validating"}))
+    service_a = _service(tmp_path, recorder)
+    service_b = _service(tmp_path, recorder)
+
+    first, second = await asyncio.gather(
+        service_a.submit(_messages("shared work"), model=DEEPSEEK),
+        service_b.submit(_messages("shared work"), model=DEEPSEEK),
+    )
+
+    assert len(recorder.posts()) == 1, "the second instance sent a duplicate submission"
+    assert first.job_id == second.job_id
+    assert len(BatchJobStore(tmp_path).list_jobs()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_live_claim_from_another_instance_is_not_taken_over(tmp_path):
+    recorder = Recorder(lambda request: _ok(request, {"id": "batch-1", "status": "validating"}))
+    service = _service(tmp_path, recorder)
+    job, _ = service.prepare(_messages("in flight"), model=DEEPSEEK)
+
+    other = BatchJobStore(tmp_path)
+    claimed, started = other.begin_submission(job.job_id, owner="other-host:4242:abcd1234")
+    assert started is True and claimed.state == JOB_STATE_SUBMITTING
+
+    answer = await service.submit(_messages("in flight"), model=DEEPSEEK)
+
+    assert recorder.posts() == [], "a second instance sent while the first was in flight"
+    assert answer.state == JOB_STATE_SUBMITTING
+
+
+@pytest.mark.asyncio
 async def test_the_same_content_is_never_submitted_twice(tmp_path):
     recorder = Recorder(lambda request: _ok(request, {"id": "batch-1", "status": "validating"}))
     service = _service(tmp_path, recorder)
@@ -347,6 +489,7 @@ async def test_reconciliation_adopts_the_matching_provider_batch(tmp_path):
                         "status": "in_progress",
                         "model": DEEPSEEK,
                         "created_at": datetime.now(timezone.utc).isoformat(),
+                        "requests": [{"custom_id": "item-1"}],
                     }
                 ]
             },
@@ -372,8 +515,20 @@ async def test_reconciliation_without_a_unique_match_keeps_the_job_parked(tmp_pa
             request,
             {
                 "data": [
-                    {"id": "batch-a", "status": "in_progress", "model": DEEPSEEK, "created_at": created},
-                    {"id": "batch-b", "status": "in_progress", "model": DEEPSEEK, "created_at": created},
+                    {
+                        "id": "batch-a",
+                        "status": "in_progress",
+                        "model": DEEPSEEK,
+                        "created_at": created,
+                        "requests": [{"custom_id": "item-1"}],
+                    },
+                    {
+                        "id": "batch-b",
+                        "status": "in_progress",
+                        "model": DEEPSEEK,
+                        "created_at": created,
+                        "requests": [{"custom_id": "item-1"}],
+                    },
                 ]
             },
         )
@@ -385,7 +540,65 @@ async def test_reconciliation_without_a_unique_match_keeps_the_job_parked(tmp_pa
 
     assert job.state == JOB_STATE_UNCONFIRMED
     assert job.batch_id is None
-    assert "2 matching" in (job.error or "")
+    assert "2 verifiable matching" in (job.error or "")
+
+
+@pytest.mark.asyncio
+async def test_a_neighbouring_batch_is_never_adopted_without_matching_custom_ids(tmp_path):
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            raise httpx.ConnectError("timed out", request=request)
+        return _ok(
+            request,
+            {
+                "data": [
+                    {
+                        "id": "batch-someone-else",
+                        "status": "in_progress",
+                        "model": DEEPSEEK,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                        "requests": [{"custom_id": "item-other-work"}],
+                    }
+                ]
+            },
+        )
+
+    recorder = Recorder(responder)
+    service = _service(tmp_path, recorder)
+
+    job = await service.submit(_messages(), model=DEEPSEEK)
+
+    assert job.state == JOB_STATE_UNCONFIRMED
+    assert job.batch_id is None
+    assert "verifiable" in (job.error or "")
+    assert len(recorder.posts()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_batch_without_published_custom_ids_is_never_adopted(tmp_path):
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            raise httpx.ConnectError("reset", request=request)
+        return _ok(
+            request,
+            {
+                "data": [
+                    {
+                        "id": "batch-opaque",
+                        "status": "in_progress",
+                        "model": DEEPSEEK,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ]
+            },
+        )
+
+    service = _service(tmp_path, Recorder(responder))
+
+    job = await service.submit(_messages(), model=DEEPSEEK)
+
+    assert job.state == JOB_STATE_UNCONFIRMED
+    assert job.batch_id is None
 
 
 @pytest.mark.asyncio
@@ -400,6 +613,7 @@ async def test_restart_recovery_parks_in_flight_jobs_and_reconciles_them(tmp_pat
                         "status": "in_progress",
                         "model": DEEPSEEK,
                         "created_at": datetime.now(timezone.utc).isoformat(),
+                        "requests": [{"custom_id": "item-1"}],
                     }
                 ]
             },
@@ -516,6 +730,84 @@ async def test_a_clean_completion_is_reported_as_completed(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_409_on_the_result_read_surfaces_as_not_ready(tmp_path):
+    stub = BatchContractStub(not_ready_reads=1)
+    client = OpenRouterBatchClient(
+        api_key="k", chat_completions_url=CHAT_URL, transport=httpx.MockTransport(stub)
+    )
+    try:
+        with pytest.raises(BatchResultsNotReady):
+            await client.get_batch_results("batch-1")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_results_are_read_page_by_page_with_the_provider_cursor(tmp_path):
+    stub = BatchContractStub(results=[_result_item("item-1", "first"), _result_item("item-2", "second")])
+    store = BatchJobStore(tmp_path)
+    job = _seed_job(store, ["item-1", "item-2"])
+    service = OpenRouterBatchService(
+        OpenRouterBatchClient(
+            api_key="k", chat_completions_url=CHAT_URL, transport=httpx.MockTransport(stub)
+        ),
+        store,
+    )
+
+    done = await service.refresh(job.job_id)
+
+    assert done.state == JOB_STATE_COMPLETED
+    assert [item["custom_id"] for item in done.results] == ["item-1", "item-2"]
+    urls = stub.result_urls()
+    assert len(urls) == 2, "a single page was treated as the whole result set"
+    assert "offset" not in urls[0]
+    assert "cursor=1" in urls[1]
+
+
+@pytest.mark.asyncio
+async def test_a_not_ready_result_read_keeps_polling_instead_of_failing(tmp_path):
+    stub = BatchContractStub(results=[_result_item("item-1")], not_ready_reads=1)
+    store = BatchJobStore(tmp_path)
+    job = _seed_job(store, ["item-1"])
+    service = OpenRouterBatchService(
+        OpenRouterBatchClient(
+            api_key="k", chat_completions_url=CHAT_URL, transport=httpx.MockTransport(stub)
+        ),
+        store,
+    )
+
+    waiting = await service.refresh(job.job_id)
+
+    assert waiting.state == JOB_STATE_PROCESSING
+    assert waiting.is_terminal is False
+    assert "not ready" in (waiting.error or "")
+
+    done = await service.refresh(job.job_id)
+
+    assert done.state == JOB_STATE_COMPLETED
+    assert done.batch_id == "batch-1"
+
+
+@pytest.mark.asyncio
+async def test_a_partial_result_set_is_not_reported_as_complete(tmp_path):
+    stub = BatchContractStub(results=[_result_item("item-1")])
+    store = BatchJobStore(tmp_path)
+    job = _seed_job(store, ["item-1", "item-2"])
+    service = OpenRouterBatchService(
+        OpenRouterBatchClient(
+            api_key="k", chat_completions_url=CHAT_URL, transport=httpx.MockTransport(stub)
+        ),
+        store,
+    )
+
+    partial = await service.refresh(job.job_id)
+
+    assert partial.state == JOB_STATE_PROCESSING
+    assert "results incomplete" in (partial.error or "")
+    assert "1 of 2" in (partial.error or "")
+
+
+@pytest.mark.asyncio
 async def test_an_expired_batch_is_terminal_and_does_not_fetch_results(tmp_path):
     def responder(request: httpx.Request) -> httpx.Response:
         if request.method == "POST":
@@ -562,6 +854,65 @@ def test_unknown_provider_status_is_never_reported_as_final():
 # ---------------------------------------------------------------------------
 # Durability
 # ---------------------------------------------------------------------------
+
+
+_CLAIM_WORKER = '''
+import importlib.util
+import sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location(
+    "openrouter_batch_worker", repo_root / "adapters" / "openrouter_batch.py"
+)
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+
+store = module.BatchJobStore(Path(sys.argv[2]))
+job = module.BatchJob(
+    job_id="job-" + sys.argv[3],
+    idempotency_key="shared-key",
+    base_model_id="deepseek/deepseek-v4.1-flash-1017",
+    reasoning_effort="high",
+    items=[
+        {
+            "custom_id": "item-1",
+            "body": {"model": "deepseek/deepseek-v4.1-flash-1017", "messages": []},
+        }
+    ],
+)
+_, created = store.claim_or_get(job)
+print("created" if created else "existing")
+'''
+
+
+def test_the_submission_claim_is_atomic_across_processes(tmp_path):
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    worker = tmp_path / "claim_worker.py"
+    worker.write_text(_CLAIM_WORKER, encoding="utf-8")
+    store_dir = tmp_path / "store"
+
+    processes = [
+        subprocess.Popen(
+            [sys.executable, str(worker), str(repo_root), str(store_dir), tag],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for tag in ("a", "b")
+    ]
+    answers = []
+    for process in processes:
+        out, err = process.communicate(timeout=180)
+        assert process.returncode == 0, err
+        answers.append(out.strip())
+
+    assert sorted(answers) == ["created", "existing"]
+    assert len(BatchJobStore(store_dir).list_jobs()) == 1
 
 
 def test_jobs_survive_a_new_store_instance(tmp_path):
