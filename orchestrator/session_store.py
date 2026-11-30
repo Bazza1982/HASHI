@@ -3654,6 +3654,46 @@ class SessionStore:
                 ).fetchall()
         return [self._session_dict(row) for row in rows]
 
+    def session_message_counts(
+        self,
+        *,
+        owner_id: str,
+        agent_id: str,
+        session_ids: Iterable[str] | None = None,
+    ) -> dict[str, int]:
+        """Count visible user/assistant messages per Session.
+
+        The Session manager card shows one number per Session; presentation-only
+        rows and hidden rows are excluded so the number matches the transcript a
+        reader would actually see.
+        """
+        clauses = [
+            "sessions.instance_id = ?",
+            "sessions.owner_id = ?",
+            "sessions.agent_id = ?",
+            "messages.visibility = 'visible'",
+            "messages.role IN ('user', 'assistant')",
+        ]
+        params: list[Any] = [self.instance_id, str(owner_id), str(agent_id).lower()]
+        requested = [str(value) for value in (session_ids or []) if str(value).strip()]
+        if requested:
+            clauses.append(
+                f"messages.session_id IN ({','.join('?' for _ in requested)})"
+            )
+            params.extend(requested)
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT messages.session_id AS session_id, COUNT(*) AS value
+                FROM messages
+                JOIN sessions ON sessions.session_id = messages.session_id
+                WHERE {" AND ".join(clauses)}
+                GROUP BY messages.session_id
+                """,
+                params,
+            ).fetchall()
+        return {str(row["session_id"]): int(row["value"]) for row in rows}
+
     def set_memory_policy(
         self,
         session_id: str,
@@ -5510,6 +5550,7 @@ class SessionStore:
         text: str,
         message_context: Mapping[str, Any],
         content_format: str | None = None,
+        allow_archived: bool = False,
     ) -> dict[str, Any]:
         """Update one non-semantic UI row and make its revision poll-visible."""
 
@@ -5544,13 +5585,15 @@ class SessionStore:
                 """
                 SELECT * FROM sessions
                 WHERE session_id = ? AND instance_id = ? AND owner_id = ?
-                  AND agent_id = ? AND status = 'active'
+                  AND agent_id = ?
+                  AND (status = 'active' OR (? AND status = 'archived'))
                 """,
                 (
                     str(session_id),
                     self.instance_id,
                     str(owner_id),
                     str(agent_id).lower(),
+                    bool(allow_archived),
                 ),
             ).fetchone()
             if session is None:

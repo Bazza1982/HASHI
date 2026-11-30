@@ -10584,6 +10584,9 @@ class FlexibleAgentRuntime:
     async def cmd_promote(self, update: Update, context: Any):
         await runtime_session.cmd_promote(self, update, context)
 
+    async def callback_sessions(self, update: Update, context: Any):
+        await runtime_session.sessions_callback(self, update, context)
+
     def _get_skill_state(self, *, strict: bool = False) -> dict:
         path = self.workspace_dir / "skill_state.json"
         if not path.exists():

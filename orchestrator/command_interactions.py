@@ -160,6 +160,16 @@ class Binding:
     client: str
     connection: str
 
+    @property
+    def owner_scope(self) -> tuple[str, str, str, str, str]:
+        """Caller identity that must never change while a card stays open.
+
+        Session and context generation are conversational context, not identity:
+        a card that deliberately manages Sessions (the Session manager) keeps
+        working across a switch while every one of these fields still matches.
+        """
+        return (self.instance, self.agent, self.actor, self.client, self.connection)
+
 
 @dataclass
 class Menu:
@@ -176,6 +186,11 @@ class Menu:
     actions: dict = field(default_factory=dict)
     closed: bool = False
     presentation_message_id: str | None = None
+    presentation_session_id: str | None = None
+    # Only the Session manager sets this: its own buttons switch the Session
+    # and generation a menu is otherwise pinned to, and the card must survive
+    # that switch instead of expiring mid-use.
+    rebindable: bool = False
 
 
 def safe_url(value: Any) -> str | None:
@@ -211,6 +226,23 @@ def markup_rows(value: Any) -> list:
             raise InteractionError("command_menu_too_large", 422)
         output.append(list(row))
     return output
+
+
+REBINDABLE_MENU_COMMANDS = frozenset({"sessions"})
+
+
+def mark_rebindable(message: Any) -> None:
+    """Opt one rendered card into surviving an in-place Session switch.
+
+    Only the Session manager asks for this: its buttons change the very
+    Session and context generation a menu is otherwise pinned to. Every
+    identity field of the binding is still enforced on every later click, so a
+    card can never be driven by a different caller. Non-capture transports
+    (real Telegram messages) have no menu and are left untouched.
+    """
+    menu = getattr(message, "menu", None)
+    if isinstance(menu, Menu) and menu.command in REBINDABLE_MENU_COMMANDS:
+        menu.rebindable = True
 
 
 class MenuStore:
@@ -251,8 +283,14 @@ class MenuStore:
         if not isinstance(menu_id, str) or not ID_PATTERN.fullmatch(menu_id):
             raise InteractionError("command_menu_expired")
         menu = self.menus.get(menu_id)
-        if menu is None or menu.binding != binding:
+        if menu is None:
             raise InteractionError("command_menu_expired")
+        if menu.binding != binding:
+            if not menu.rebindable or menu.binding.owner_scope != binding.owner_scope:
+                raise InteractionError("command_menu_expired")
+            # Adopt the caller's current Session/generation so the refreshed
+            # card keeps working after the Session it manages.
+            menu.binding = binding
         if revision is not _UNSET and (type(revision) is not int or menu.revision != revision):
             raise InteractionError("command_menu_stale")
         return menu
@@ -367,6 +405,10 @@ class Capture:
         self.notifications: list[dict] = []
         self.chat_id: int | str = 0
         self._owned: dict[int, Menu] = {}
+        # The Session a deliberate switch bound during this request. A frontend
+        # that pins an explicit Session (Workbench) must be told the new one,
+        # otherwise it keeps asking about the one the user has left.
+        self.session_binding: dict[str, Any] | None = None
 
     def _ensure(self):
         if not self.active:
@@ -453,9 +495,23 @@ class Capture:
             raise
         return CapturedMessage(self, menu)
 
+    def record_session_binding(self, *, session_id: str, context_generation: int) -> None:
+        """Remember the Session this request deliberately bound.
+
+        Structured, not textual: the frontend follows a binding the server
+        itself performed, and never has to parse rendered card copy.
+        """
+        self.session_binding = {
+            "session_id": str(session_id),
+            "context_generation": int(context_generation),
+        }
+
     def result(self, **extra):
         return {"ok": True, "command_ui_version": VERSION, "messages": self.messages,
-                "notifications": self.notifications, **extra}
+                "notifications": self.notifications,
+                **({"active_session": dict(self.session_binding)}
+                   if self.session_binding else {}),
+                **extra}
 
 
 class CapturedMessage:
@@ -489,8 +545,11 @@ class CapturedMessage:
 
     def _hashi_bind_presentation_message(self, record: Mapping[str, Any] | None):
         message_id = str((record or {}).get("message_id") or "").strip()
-        if message_id:
+        if message_id and self.menu.presentation_message_id is None:
             self.menu.presentation_message_id = message_id
+            self.menu.presentation_session_id = str(
+                (record or {}).get("session_id") or self.capture.binding.session
+            )
 
     async def reply_text(self, text, **kwargs):
         return await self.capture.capture_send(self.chat_id, text, **kwargs)
