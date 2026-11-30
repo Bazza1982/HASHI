@@ -127,12 +127,37 @@ Test-Path "C:\Users\thene\projects\HASHI4\workspaces\rika\_retired\anatta_config
 
 **第 2 条｜该进程确实被换过，且新进程的启动／采用晚于本次热更新的**发起**时刻**：
 
-1. **身份变化**（必须先成立）：`pid` 变了（`old_pid` → `new_pid`），Worker nonce 由旧值换成新值（`old_worker_nonce` → `expected_worker_nonce`），且 `generation_id`／`observed_generation_id` 等于本次提交的新代际（回执里的 `shared_generation_id`）。
-2. **时间关系**：Worker 自报的 `worker_started_at`／`worker_adopted_at` 晚于**热更新回执里的 `created_at`（操作发起时刻）**。
+**这一条必须按热更新路径分开判。** 共享路径（`/reboot max`）与定向路径（针对单个 Agent 的 `/reboot`）写进回执的字段不同，混用会把一次成功的定向更新判成未生效。
 
-**不得用 `finished_at` 作比较基准**。`orchestrator/reboot_manager.py` 的 `_finish()`（:3299-3368）是在**运行证据采集全部完成之后**才写 `finished_at`（:3350）；证据本身来自 :3043 `_replacement_worker_evidence()` → :3441 `worker.metadata`，其中就含 `worker_started_at`／`worker_adopted_at`（:3445-3446）。也就是说，一次**成功**的切换必然「新进程先启动、回执后完成」；用 `finished_at` 当基准，会把每一次成功发布和每一次成功回滚都判成未生效。
+**（2a）共享 Functions 路径——`/reboot max`**
 
-回执来源：Core 的 `GET /api/runtime/reboot/operations/{operation_id}`（`orchestrator/workbench_api.py:1443`），可读到 `created_at`、`finished_at`、`shared_generation_id`、`status`、`lifecycle_state`。
+1. **身份变化**：`pid` 变了（`old_pid` → `new_pid`），Worker nonce 由旧值换成新值（`old_worker_nonce` → `expected_worker_nonce`），且 `generation_id`／`observed_generation_id` 等于**公开回执里的 `shared_generation_id`**。
+2. **时间关系**：Worker 自报的 `worker_started_at`／`worker_adopted_at` 晚于**回执里的 `created_at`（操作发起时刻）**。
+
+**（2b）定向 Agent 路径——针对单个 Agent 的 `/reboot`**
+
+定向路径**不写 `shared_replacement`**，所以**公开回执里的 `shared_generation_id` 恒为 `null`**：`orchestrator/reboot_manager.py` 的投影函数 `_operation_projection()`（本机检出 c89ab923：:1215-1287，字段在 :1265）只从 `record["shared_replacement"]` 取该字段，而该对象只在共享路径由 `_stage_shared_replacement()`／`_publish_shared_replacement()` 写入。定向路径写的是**逐目标**字段（`_perform_restart()` 的 `committed` 块，:2888-2911）：
+
+- `generations.<agent>`：该 Agent 的新代际；
+- `workers.<agent>.old_pid` / `.new_pid` / `.generation_id` / `.source_commit`。
+
+所以定向路径**不得**拿 `shared_generation_id` 判生效，改用这三条：
+
+1. **身份变化**：该 Agent 的 `workers.<agent>.old_pid` ≠ `.new_pid`，且 `.generation_id` 非空。
+2. **版本**：该 Agent 的 `workers.<agent>.source_commit` 等于**后续 BGE 代码卡的合并提交**；运行态另用该 Agent 自己的 `GET /api/version?agent=<agent>` 交叉核对 `workers[]` 行里的 `pid`／`generation_id`／`source_commit`（`orchestrator/version_info.py` 的 `_worker_row()`／`_live_worker_rows()`，本机检出 :179-238）。
+3. **时间关系**：定向路径**不把** `worker_started_at`／`worker_adopted_at` 投影进公开回执（公开视图只有 `created_at`、`finished_at`、`status`、`outcome`、`lifecycle_state`、`targets`、`shared_generation_id`）。改用**采样顺序**代替时间戳比较：发起热更新**之前**先采一次 `GET /api/version?agent=<agent>`，回执进入终态**之后**再采一次，要求两次之间 `pid` 变了、且 `generation_id`／`source_commit` 变成目标值。
+
+**（2c）每个字段从哪来（按来源取，不要臆造字段）**
+
+| 字段 | 实际来源 |
+| --- | --- |
+| `created_at`、`finished_at`、`status`、`outcome`、`lifecycle_state`、`targets`、`shared_generation_id` | Core `GET /api/runtime/reboot/operations/{operation_id}`（`orchestrator/workbench_api.py:1443`；视图由 `reboot_manager.py` 的 `_operation_projection()` 构造） |
+| `shared_replacement.*`、`workers.<agent>.*`、`generations.<agent>` | Core 的操作记录文件 `state\instance\reboot-receipts.json`（`orchestrator/reboot_receipts.py:456`），按 `records[].id` 取本次 `operation_id` |
+| 进程自身的 `commit`／`build_id`／`generation_id`／`workers[].pid`／`workers[].source_commit` | 该实例的 `GET /api/version`（可用 `?agent=` 过滤；`orchestrator/workbench_api.py:16580` → `version_info.collect_version_payload`） |
+
+**不得用 `finished_at` 作比较基准**。`orchestrator/reboot_manager.py` 的 `_finish()`（本机检出 c89ab923：:2104，`finished_at` 在 :2105 写入）是在**运行证据采集全部完成之后**才落盘；共享路径的证据来自 `_online_evidence()`（同文件名 `_replacement_worker_evidence()`，新版检出已改名）→ `client.call("worker.metadata")`，其中含 `worker_started_at`／`worker_adopted_at`。也就是说，一次**成功**的切换必然「新进程先启动、回执后完成」；用 `finished_at` 当基准，会把每一次成功发布和每一次成功回滚都判成未生效。
+
+行号以本机检出 `C:\Users\thene\projects\HASHI4`（c89ab923）为准；新版检出里函数 `_online_evidence` 已改名 `_replacement_worker_evidence`，判据不变。
 
 **第 3 条｜告警条数下降**：按进程统计，不要按全局扫。
 
@@ -211,20 +236,32 @@ Copy-Item "C:\ProgramData\HASHIWorkbenchNP\state\connections.json.bak-<时间戳
 
 验收分两层，缺任一层即判未通过：
 
-- **A 层｜配置**：两份 `connections.json` 各自回读目标条目的 `enabled` 必须为 `false`；
-- **B 层｜运行态**：各实例的进程也已采纳（不是只改了文件）。`server/index.js:2051` 的探活只遍历 `enabled` 连接，所以「进程真的采纳了」才是噪声停止的起点，也是本项验收计时的起点。
+两个来源都必须**逐目标显式确认**：该目标条目**存在**，且 `enabled` **明确等于 `false`**（布尔）。条目缺失、字段缺失、出现重复条目，一律记「证据未取得」，**不等于已禁用**——只筛「仍为真」的条目，会在目标整个不见时也判通过，而那份要求保留的配置其实已经缺了。
+
+- **A 层｜配置**：两份 `connections.json` 各自回读，每个目标都必须**存在且显式 `enabled: false`**；
+- **B 层｜运行态**：各实例的进程也已采纳（不是只改了文件）。`server/index.js:2051` 的探活只遍历 `enabled` 连接，所以「进程真的采纳了」才是噪声停止的起点，也是本项验收计时的起点。B 层同样要求每个目标**存在且显式 `enabled: false`**。
 
 ```powershell
 # A 层：两份配置分别回读（生产 V2 与 NP，目标条目不同）
+# 每个目标必须被判定为 Disabled（存在、唯一、且 enabled 是布尔 false）。
+# Missing / Duplicate / NoFlag 都算「证据未取得」，不能当作已禁用。
+function Get-TargetState([object[]]$rows, [string]$name) {
+  $hit = @($rows | Where-Object { $_.id -eq $name })
+  if ($hit.Count -eq 0) { return 'Missing' }
+  if ($hit.Count -gt 1) { return 'Duplicate' }
+  if (-not ($hit[0].enabled -is [bool])) { return 'NoFlag' }
+  if ($hit[0].enabled -eq $false) { return 'Disabled' }
+  return 'Enabled'
+}
 $instances = @{
   V2 = @{ cfg = "C:\ProgramData\HASHIWorkbenchV2\state\connections.json"; targets = @('hashi1','hashi2','hashi7') }
   NP = @{ cfg = "C:\ProgramData\HASHIWorkbenchNP\state\connections.json";   targets = @('hashi1','hashi2') }
 }
 foreach ($k in $instances.Keys) {
-  $cfg = (Get-Content $instances[$k].cfg -Raw | ConvertFrom-Json).connections
-  $cfg | ForEach-Object { "{0,-6} {1,-8} enabled={2}" -f $k, $_.id, $_.enabled }
-  $still = $instances[$k].targets | Where-Object { $n = $_; ($cfg | Where-Object id -eq $n).enabled }
-  "{0}: 仍启用的目标 = {1}" -f $k, ($(if ($still) { $still -join ',' } else { '无（A 层通过）' }))
+  $cfg = @((Get-Content $instances[$k].cfg -Raw | ConvertFrom-Json).connections)
+  "{0}: {1}" -f $k, (@(foreach ($n in $instances[$k].targets) { "{0}={1}" -f $n, (Get-TargetState $cfg $n) }) -join '  ')
+  $bad = @($instances[$k].targets | Where-Object { (Get-TargetState $cfg $_) -ne 'Disabled' })
+  if ($bad.Count) { "{0}: A 层未通过（未显式确认禁用：{1}）" -f $k, ($bad -join ',') } else { "{0}: A 层通过" -f $k }
 }
 ```
 
@@ -232,17 +269,35 @@ foreach ($k in $instances.Keys) {
 # B 层：各实例进程的实际连接状态（不带 probe 参数 → 只读，不触发探活）
 # 本机直连客户端（Host 为 127.0.0.1/localhost/::1、无 Origin/Referer）即满足
 # server/local_workbench_request.js:41-42 的本机判定，无需额外构造请求头。
-foreach ($u in "http://127.0.0.1:5176", "http://127.0.0.1:5185") {
+# 判据与 A 层相同：每个目标必须存在且显式 enabled=false；
+# 读不到 = 证据未取得（不等于已禁用），不记生效起点。
+function Get-TargetState([object[]]$rows, [string]$name) {
+  $hit = @($rows | Where-Object { $_.id -eq $name })
+  if ($hit.Count -eq 0) { return 'Missing' }
+  if ($hit.Count -gt 1) { return 'Duplicate' }
+  if (-not ($hit[0].enabled -is [bool])) { return 'NoFlag' }
+  if ($hit[0].enabled -eq $false) { return 'Disabled' }
+  return 'Enabled'
+}
+$liveTargets = @{
+  "http://127.0.0.1:5176" = @('hashi1','hashi2','hashi7')
+  "http://127.0.0.1:5185" = @('hashi1','hashi2')
+}
+foreach ($u in $liveTargets.Keys) {
   try {
-    $state = Invoke-RestMethod -Uri "$u/api/hashi/connections" -TimeoutSec 10
-    $state.connections | ForEach-Object { "{0,-24} {1,-8} enabled={2}" -f $u, $_.id, $_.enabled }
+    $live = @((Invoke-RestMethod -Uri "$u/api/hashi/connections" -TimeoutSec 10).connections)
   } catch {
-    "{0}: B 层读取失败（{1}）→ 以该实例重启完成时刻为生效起点" -f $u, $_.Exception.Message
+    "{0}: B 层读取失败（{1}）→ 证据未取得，不记生效起点；重启后须整套重新回读" -f $u, $_.Exception.Message; continue
   }
+  "{0}: {1}" -f $u, (@(foreach ($n in $liveTargets[$u]) { "{0}={1}" -f $n, (Get-TargetState $live $n) }) -join '  ')
+  $bad = @($liveTargets[$u] | Where-Object { (Get-TargetState $live $_) -ne 'Disabled' })
+  if ($bad.Count) { "{0}: B 层未通过（未显式确认禁用：{1}）" -f $u, ($bad -join ',') } else { "{0}: B 层通过" -f $u }
 }
 ```
 
-B 层里目标条目全部为 `enabled=false` 的那个实例，才算「变更已生效」，才为它记生效起点。若拿不到 B 层结果（例如守卫拒绝），则以该实例**重启完成**的时刻为生效起点，并把这一替代写进记录。
+只有该实例的**每一个**目标在 A 层与 B 层都被判为 `Disabled`（存在、唯一、显式布尔 `false`），才算「变更已生效」，才为它记生效起点。
+
+若 B 层读不到（守卫拒绝、进程未起、接口异常），或任一目标被判 `Missing`／`Duplicate`／`NoFlag`／`Enabled`，一律记「证据未取得」：**不记生效起点**。**不允许**用「重启完成时刻」手工补记——重启本身不证明这条连接已被禁用。重启后必须把 A 层与 B 层整套回读**重做一遍**，全部通过才记起点。
 
 `ECONNREFUSED` 的验收**不能**用日志尾部窗口：旧错误会一直留在文件里，即使变更完全生效也会被判失败并触发回滚、把噪声重新打开。也不能用全实例共用一个时间点：本项是人工**逐条、逐实例**禁用，某实例还有目标处于启用时，它的探活本来就会正常落错误，共用起点会把这些合法记录算成本轮失败。必须「每实例各自的生效起点 + 该实例只数起点之后的新增」，且**生产 V2 与 NP 两份分别回读**。
 
@@ -262,25 +317,44 @@ foreach ($k in $instances.Keys) { $cursor[$k] = (Get-Item $instances[$k]).Length
 B 层确认某个实例生效后，立刻为该实例落一个**独立**的生效起点（每个实例一个文件，互不影响）：
 
 ```powershell
-# 逐实例落生效起点：A 层（配置）与 B 层（进程）同时满足才记
+# 逐实例落生效起点：每个目标都要在 A 层（配置）与 B 层（进程）被判为 Disabled 才记。
+# 任何 Missing / Duplicate / NoFlag / Enabled，或 B 层读不到，都不记起点（证据未取得）。
+function Get-TargetState([object[]]$rows, [string]$name) {
+  $hit = @($rows | Where-Object { $_.id -eq $name })
+  if ($hit.Count -eq 0) { return 'Missing' }
+  if ($hit.Count -gt 1) { return 'Duplicate' }
+  if (-not ($hit[0].enabled -is [bool])) { return 'NoFlag' }
+  if ($hit[0].enabled -eq $false) { return 'Disabled' }
+  return 'Enabled'
+}
 $instances = @{
   V2 = @{ log = "C:\ProgramData\HASHIWorkbenchV2\state\logs\workbench-server-observability.jsonl"; targets = @('hashi1','hashi2','hashi7'); cfg = "C:\ProgramData\HASHIWorkbenchV2\state\connections.json"; api = "http://127.0.0.1:5176" }
   NP = @{ log = "C:\ProgramData\HASHIWorkbenchNP\state\logs\workbench-server-observability.jsonl";   targets = @('hashi1','hashi2');          cfg = "C:\ProgramData\HASHIWorkbenchNP\state\connections.json";   api = "http://127.0.0.1:5185" }
 }
 foreach ($k in $instances.Keys) {
-  $cfg = (Get-Content $instances[$k].cfg -Raw | ConvertFrom-Json).connections
-  $still = $instances[$k].targets | Where-Object { $n = $_; ($cfg | Where-Object id -eq $n).enabled }
-  if ($still) { "{0}: 配置里仍有启用目标（{1}），不记起点" -f $k, ($still -join ','); continue }
-  try {
-    $live = (Invoke-RestMethod -Uri "$($instances[$k].api)/api/hashi/connections" -TimeoutSec 10).connections
-  } catch {
-    "{0}: 运行态读不到（{1}）→ 先重启该实例，确认后在重启完成时刻手工补记起点" -f $k, $_.Exception.Message; continue
+  $cfg = @((Get-Content $instances[$k].cfg -Raw | ConvertFrom-Json).connections)
+  $cfgBad = @($instances[$k].targets | Where-Object { (Get-TargetState $cfg $_) -ne 'Disabled' })
+  if ($cfgBad.Count) {
+    "{0}: A 层未通过（{1}），不记起点" -f $k, (@(foreach ($n in $cfgBad) { "{0}={1}" -f $n, (Get-TargetState $cfg $n) }) -join ' ')
+    continue
   }
-  $liveStill = $instances[$k].targets | Where-Object { $n = $_; ($live | Where-Object id -eq $n).enabled }
-  if ($liveStill) { "{0}: 配置已禁用但进程仍启用（{1}）→ 尚未生效，重启后再来" -f $k, ($liveStill -join ','); continue }
-  @{ instance = $k; effective_at = (Get-Date).ToUniversalTime().ToString("o") } |
-    ConvertTo-Json | Set-Content ("C:\ProgramData\_ops-cleanup-t0-$k.json") -Encoding utf8
-  "{0}: A+B 均满足，生效起点已落盘" -f $k
+  try {
+    $live = @((Invoke-RestMethod -Uri "$($instances[$k].api)/api/hashi/connections" -TimeoutSec 10).connections)
+  } catch {
+    "{0}: B 层读不到（{1}）→ 证据未取得，不记起点；重启后须整套重新回读" -f $k, $_.Exception.Message
+    continue
+  }
+  $liveBad = @($instances[$k].targets | Where-Object { (Get-TargetState $live $_) -ne 'Disabled' })
+  if ($liveBad.Count) {
+    "{0}: 配置已禁用但运行态未确认（{1}）→ 尚未生效，重启后整套重新回读" -f $k, (@(foreach ($n in $liveBad) { "{0}={1}" -f $n, (Get-TargetState $live $n) }) -join ' ')
+    continue
+  }
+  @{ instance = $k; effective_at = (Get-Date).ToUniversalTime().ToString("o"); targets = @{} } |
+    ForEach-Object {
+      foreach ($n in $instances[$k].targets) { $_.targets[$n] = 'Disabled' }
+      $_
+    } | ConvertTo-Json -Depth 4 | Set-Content ("C:\ProgramData\_ops-cleanup-t0-$k.json") -Encoding utf8
+  "{0}: A+B 逐条确认禁用，生效起点已落盘" -f $k
 }
 ```
 
