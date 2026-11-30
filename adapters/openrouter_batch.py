@@ -247,9 +247,10 @@ def build_batch_item(
         body["temperature"] = float(temperature)
     if response_format is not None:
         body["response_format"] = dict(response_format)
-    # A stable default id keeps the idempotency key stable for the same
-    # content, so a retry after a definite rejection is recognised as the same
-    # intended submission rather than a new billable batch.
+    # A placeholder only: this id identifies an item inside one batch, not the
+    # submission it belongs to.  The service replaces it with a namespaced id
+    # (see ``submission_item_id``) because a bare ``item-1`` is shared by every
+    # batch and therefore proves nothing about ownership.
     return {
         "custom_id": custom_id or "item-1",
         "body": body,
@@ -268,6 +269,43 @@ def idempotency_key(items: Sequence[Mapping[str, Any]], *, base_model: str) -> s
     digest.update(b"\0")
     digest.update(_canonical(list(items)).encode("utf-8"))
     return "batch-" + digest.hexdigest()
+
+
+def submission_identity(items: Sequence[Mapping[str, Any]], *, base_model: str) -> str:
+    """Content identity of one intended submission, ignoring wire item ids.
+
+    The wire ids are derived from this value, so they must not take part in it.
+    """
+
+    stripped = [
+        {key: value for key, value in dict(item).items() if key != "custom_id"}
+        for item in items
+    ]
+    return idempotency_key(stripped, base_model=base_model)
+
+
+ITEM_ID_PREFIX = "hashi-"
+
+
+def submission_item_id(identity: str, *, index: int, label: str | None = None) -> str:
+    """A custom id that belongs to exactly one intended submission.
+
+    The provider echoes ``custom_id`` back on a batch record, so it is the only
+    correlation evidence available.  Namespacing it with the submission
+    identity is what turns "some batch used item-1" into "this is *our* batch".
+    A caller-supplied label is kept as a readable suffix.
+    """
+
+    short = identity[6:22] if identity.startswith("batch-") else identity[:16]
+    item_id = f"{ITEM_ID_PREFIX}{short}-{int(index)}"
+    if label:
+        cleaned = "".join(
+            character if character.isalnum() or character in "-_." else "_"
+            for character in str(label)
+        )[:48]
+        if cleaned:
+            return f"{item_id}-{cleaned}"
+    return item_id
 
 
 def _now() -> str:
@@ -301,6 +339,21 @@ TERMINAL_STATES = frozenset(
 )
 
 _TRANSIENT_STATES = frozenset({JOB_STATE_ACCEPTED, JOB_STATE_PROCESSING})
+
+# How far one job has travelled.  Writes may move it forward; a late answer
+# that raced a newer one may never move it back past this order.
+_STATE_ORDER = {
+    JOB_STATE_PREPARED: 0,
+    JOB_STATE_SUBMITTING: 1,
+    JOB_STATE_UNCONFIRMED: 1,
+    JOB_STATE_ACCEPTED: 2,
+    JOB_STATE_PROCESSING: 3,
+    JOB_STATE_COMPLETED: 4,
+    JOB_STATE_COMPLETED_WITH_ERRORS: 4,
+    JOB_STATE_FAILED: 4,
+    JOB_STATE_EXPIRED: 4,
+    JOB_STATE_CANCELLED: 4,
+}
 
 
 @dataclass
@@ -385,6 +438,41 @@ class BatchJob:
             raw_status=dict(data.get("raw_status") or {}),
             claim_owner=data.get("claim_owner"),
         )
+
+
+def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
+    """Fold a possibly stale snapshot into the record already on disk.
+
+    Polling, reconciliation and recovery all read a job, talk to the provider,
+    then write the answer back.  Two instances doing that on one job can finish
+    out of order, so the later write is a merge and not an overwrite: a
+    confirmed batch id, a terminal state, and results that were already
+    collected are never undone by an answer that describes an older moment.
+    """
+
+    merged = BatchJob.from_dict(incoming.to_dict())
+    if current.batch_id:
+        # A confirmed batch id is the one fact that must never drift.
+        merged.batch_id = current.batch_id
+    current_rank = _STATE_ORDER.get(current.state, 0)
+    incoming_rank = _STATE_ORDER.get(merged.state, 0)
+    if incoming_rank < current_rank:
+        # Late answer describing an earlier moment: keep the committed state
+        # and everything that belongs to it.
+        merged.state = current.state
+        merged.provider_status = current.provider_status
+        merged.raw_status = current.raw_status
+        merged.error = current.error
+        merged.completed_at = current.completed_at
+    if len(merged.results) < len(current.results):
+        merged.results = current.results
+        merged.result_counts = current.result_counts
+    if current.completed_at and not merged.completed_at:
+        merged.completed_at = current.completed_at
+    merged.attempts = max(current.attempts, merged.attempts)
+    if current.claim_owner and not merged.claim_owner:
+        merged.claim_owner = current.claim_owner
+    return merged
 
 
 _STORE_LOCK_REGISTRY: dict[str, threading.RLock] = {}
@@ -533,7 +621,18 @@ class BatchJobStore:
             return None
 
     def save(self, job: BatchJob) -> BatchJob:
+        """Commit ``job`` without undoing newer facts already on disk.
+
+        The merge happens inside the directory lock against the record that is
+        current at that moment, so a response that arrives late cannot roll a
+        job back to ``processing`` or drop results another instance already
+        stored.
+        """
+
         with self._locked() as jobs:
+            current = jobs.get(job.job_id)
+            if current is not None:
+                job = _merge_jobs(current, job)
             job.updated_at = _now()
             jobs[job.job_id] = job
             self._write_document(jobs)
@@ -982,7 +1081,14 @@ class OpenRouterBatchService:
             temperature=temperature,
             response_format=response_format,
         )
-        key = idempotency_key([item], base_model=spec.base_model_id)
+        # The key identifies the *content*, so the same work is recognised as
+        # the same intended submission across retries and instances.  The wire
+        # custom id is then namespaced with it: the provider echoes custom ids
+        # back on a batch record, and that echo is the only thing that can tie
+        # a remote batch to this submission.  Two different contents must never
+        # share one id, which is exactly what a default ``item-1`` did.
+        key = submission_identity([item], base_model=spec.base_model_id)
+        item["custom_id"] = submission_item_id(key, index=0, label=custom_id)
         job = BatchJob(
             job_id=uuid4().hex,
             idempotency_key=key,

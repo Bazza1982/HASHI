@@ -147,6 +147,15 @@ def _result_item(custom_id: str, text: str = "ok") -> dict:
     }
 
 
+def _submitted_custom_ids(recorder: "Recorder") -> list[str]:
+    """The ids this instance actually sent, which is what a provider echoes."""
+
+    posts = recorder.posts()
+    assert posts, "no submission was recorded"
+    payload = json.loads(posts[0].content)
+    return [entry["custom_id"] for entry in payload["requests"]]
+
+
 def _seed_job(store: BatchJobStore, custom_ids, *, model: str = DEEPSEEK) -> BatchJob:
     job = BatchJob(
         job_id="job-" + "-".join(custom_ids),
@@ -489,7 +498,10 @@ async def test_reconciliation_adopts_the_matching_provider_batch(tmp_path):
                         "status": "in_progress",
                         "model": DEEPSEEK,
                         "created_at": datetime.now(timezone.utc).isoformat(),
-                        "requests": [{"custom_id": "item-1"}],
+                        "requests": [
+                            {"custom_id": custom_id}
+                            for custom_id in _submitted_custom_ids(recorder)
+                        ],
                     }
                 ]
             },
@@ -520,14 +532,20 @@ async def test_reconciliation_without_a_unique_match_keeps_the_job_parked(tmp_pa
                         "status": "in_progress",
                         "model": DEEPSEEK,
                         "created_at": created,
-                        "requests": [{"custom_id": "item-1"}],
+                        "requests": [
+                            {"custom_id": custom_id}
+                            for custom_id in _submitted_custom_ids(recorder)
+                        ],
                     },
                     {
                         "id": "batch-b",
                         "status": "in_progress",
                         "model": DEEPSEEK,
                         "created_at": created,
-                        "requests": [{"custom_id": "item-1"}],
+                        "requests": [
+                            {"custom_id": custom_id}
+                            for custom_id in _submitted_custom_ids(recorder)
+                        ],
                     },
                 ]
             },
@@ -679,7 +697,7 @@ async def test_a_completed_batch_collects_every_item_and_its_errors(tmp_path):
                 {
                     "data": [
                         {
-                            "custom_id": "item-1",
+                            "custom_id": _submitted_custom_ids(recorder)[0],
                             "response": {
                                 "body": {
                                     "choices": [
@@ -716,11 +734,19 @@ async def test_a_clean_completion_is_reported_as_completed(tmp_path):
         if "/results" in str(request.url):
             return _ok(
                 request,
-                {"data": [{"custom_id": "item-1", "response": {"body": {"choices": [{"message": {"content": "ok"}}]}}}]},
+                {
+                    "data": [
+                        {
+                            "custom_id": _submitted_custom_ids(recorder)[0],
+                            "response": {"body": {"choices": [{"message": {"content": "ok"}}]}},
+                        }
+                    ]
+                },
             )
         return _ok(request, {"id": "batch-1", "status": "completed"})
 
-    service = _service(tmp_path, Recorder(responder))
+    recorder = Recorder(responder)
+    service = _service(tmp_path, recorder)
     job = await service.submit(_messages(), model=DEEPSEEK)
 
     refreshed = await service.refresh(job.job_id)
@@ -934,4 +960,200 @@ def test_jobs_survive_a_new_store_instance(tmp_path):
     assert reloaded.batch_id == "batch-1"
     assert reloaded.state == JOB_STATE_ACCEPTED
     assert BatchJobStore(tmp_path).find_by_key("key-1").job_id == "job-1"
+
+
+# ---------------------------------------------------------------------------
+# Ownership evidence: the wire item id belongs to one submission only
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_two_different_contents_never_share_one_item_id(tmp_path):
+    recorder = Recorder(lambda request: _ok(request, {"id": "batch-1", "status": "validating"}))
+    service = _service(tmp_path, recorder)
+
+    await service.submit(_messages("first task"), model=DEEPSEEK)
+    await service.submit(_messages("second task"), model=DEEPSEEK)
+    # The same content again is the same intended submission: it is not resent.
+    await service.submit(_messages("first task"), model=DEEPSEEK)
+
+    posts = recorder.posts()
+    assert len(posts) == 2, "identical content must not produce a second submission"
+    ids = [json.loads(post.content)["requests"][0]["custom_id"] for post in posts]
+    assert ids[0] != ids[1], "two different submissions shared one item id"
+    assert all(item_id.startswith("hashi-") for item_id in ids)
+    assert "item-1" not in ids
+
+
+@pytest.mark.asyncio
+async def test_a_caller_label_is_namespaced_rather_than_used_as_proof(tmp_path):
+    recorder = Recorder(lambda request: _ok(request, {"id": "batch-1", "status": "validating"}))
+    service = _service(tmp_path, recorder)
+
+    # Two unrelated contents both asking for the label "item-1" must still be
+    # distinguishable on the wire, otherwise the label itself is the collision.
+    await service.submit(_messages("one"), model=DEEPSEEK, custom_id="item-1")
+    await service.submit(_messages("two"), model=DEEPSEEK, custom_id="item-1")
+
+    ids = [json.loads(post.content)["requests"][0]["custom_id"] for post in recorder.posts()]
+    assert len(ids) == 2
+    assert ids[0] != ids[1]
+    assert all(item_id.endswith("-item-1") for item_id in ids)
+
+
+@pytest.mark.asyncio
+async def test_a_batch_carrying_the_previous_default_item_id_is_not_adopted(tmp_path):
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            raise httpx.ConnectError("timed out", request=request)
+        return _ok(
+            request,
+            {
+                "data": [
+                    {
+                        "id": "batch-legacy",
+                        "status": "in_progress",
+                        "model": DEEPSEEK,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                        "requests": [{"custom_id": "item-1"}],
+                    }
+                ]
+            },
+        )
+
+    recorder = Recorder(responder)
+    service = _service(tmp_path, recorder)
+
+    job = await service.submit(_messages(), model=DEEPSEEK)
+
+    assert job.state == JOB_STATE_UNCONFIRMED
+    assert job.batch_id is None
+    assert len(recorder.posts()) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_still_adopts_a_batch_that_echoes_our_own_ids(tmp_path):
+    def responder(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            raise httpx.ConnectError("timed out", request=request)
+        return _ok(
+            request,
+            {
+                "data": [
+                    {
+                        "id": "batch-ours",
+                        "status": "in_progress",
+                        "model": DEEPSEEK,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                        "requests": [
+                            {"custom_id": custom_id}
+                            for custom_id in _submitted_custom_ids(recorder)
+                        ],
+                    }
+                ]
+            },
+        )
+
+    recorder = Recorder(responder)
+    service = _service(tmp_path, recorder)
+
+    job = await service.submit(_messages(), model=DEEPSEEK)
+
+    assert job.batch_id == "batch-ours"
+    assert job.state == JOB_STATE_PROCESSING
+
+
+# ---------------------------------------------------------------------------
+# Out-of-order writes: a late answer never undoes a newer one
+# ---------------------------------------------------------------------------
+
+
+def test_a_late_write_cannot_rewind_a_completed_job(tmp_path):
+    store = BatchJobStore(tmp_path)
+    job = _seed_job(store, ["item-1"])
+    # One instance read the record before the other instance's answer landed.
+    stale = store.get(job.job_id)
+
+    finished = store.get(job.job_id)
+    finished.state = JOB_STATE_COMPLETED
+    finished.completed_at = datetime.now(timezone.utc).isoformat()
+    finished.error = None
+    finished.results = [{"custom_id": "item-1", "ok": True, "text": "done"}]
+    finished.result_counts = {"total": 1, "ok": 1, "failed": 0}
+    store.save(finished)
+
+    stale.state = JOB_STATE_PROCESSING
+    stale.provider_status = "in_progress"
+    stale.error = "results not ready; polling again"
+    stale.results = []
+    saved = store.save(stale)
+
+    assert saved.state == JOB_STATE_COMPLETED
+    assert saved.batch_id == "batch-1"
+    assert [item["custom_id"] for item in saved.results] == ["item-1"]
+    assert saved.result_counts == {"total": 1, "ok": 1, "failed": 0}
+    assert store.get(job.job_id).results, "the stored record lost its results"
+
+
+@pytest.mark.asyncio
+async def test_a_late_poll_from_another_instance_cannot_erase_the_result(tmp_path):
+    store = BatchJobStore(tmp_path)
+    job = _seed_job(store, ["item-1"])
+
+    read_happened = asyncio.Event()
+    newer_saved = asyncio.Event()
+
+    def newer(request: httpx.Request) -> httpx.Response:
+        if "/results" in str(request.url):
+            return _ok(
+                request,
+                {
+                    "data": [
+                        {
+                            "custom_id": "item-1",
+                            "response": {"body": {"choices": [{"message": {"content": "ok"}}]}},
+                        }
+                    ]
+                },
+            )
+        return _ok(request, {"id": "batch-1", "status": "completed"})
+
+    async def slower(request: httpx.Request) -> httpx.Response:
+        if "/results" in str(request.url):  # pragma: no cover - never reached
+            return _ok(request, {"data": []})
+        # The job snapshot is already taken at this point; hold the answer
+        # until the other instance has committed its newer one.
+        read_happened.set()
+        await newer_saved.wait()
+        return _ok(request, {"id": "batch-1", "status": "in_progress"})
+
+    slower_service = OpenRouterBatchService(
+        OpenRouterBatchClient(
+            api_key="k",
+            chat_completions_url=CHAT_URL,
+            transport=httpx.MockTransport(slower),
+        ),
+        BatchJobStore(tmp_path),
+    )
+    faster_service = OpenRouterBatchService(
+        OpenRouterBatchClient(
+            api_key="k",
+            chat_completions_url=CHAT_URL,
+            transport=httpx.MockTransport(newer),
+        ),
+        BatchJobStore(tmp_path),
+    )
+
+    slow_poll = asyncio.create_task(slower_service.refresh(job.job_id))
+    await read_happened.wait()
+    finished = await faster_service.refresh(job.job_id)
+    assert finished.state == JOB_STATE_COMPLETED
+    newer_saved.set()
+    await slow_poll
+
+    final = store.get(job.job_id)
+    assert final.state == JOB_STATE_COMPLETED
+    assert final.batch_id == "batch-1"
+    assert [item["custom_id"] for item in final.results] == ["item-1"]
+    assert final.result_counts == {"total": 1, "ok": 1, "failed": 0}
 # HASHI-Fingerprint: hfp_b877177f014c4a9095344765c3b5d6a2
