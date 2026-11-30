@@ -390,6 +390,54 @@ def _saml_assertion_xml_from_payload(payload: dict) -> str:
         raise ValueError("SAMLResponse must be base64 encoded XML") from exc
 
 
+_PANEL_SCOPES = frozenset({"agent", "global"})
+
+
+def declared_panel_scope(payload: Mapping | None) -> str | None:
+    """Read the optional panel a frontend says issued this command.
+
+    ``None`` means the caller declares no panel, which keeps every existing
+    caller (Telegram, TUI, older Workbench builds) unchanged.  A malformed
+    declaration is refused instead of being ignored: silently dropping it would
+    run a panel command with no boundary at all while the frontend believes it
+    asked for one.
+    """
+
+    value = payload.get("panel_scope") if isinstance(payload, Mapping) else None
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("command panel scope is invalid")
+    selected = value.strip().casefold()
+    if selected not in _PANEL_SCOPES:
+        raise ValueError("command panel scope is invalid")
+    return selected
+
+
+def panel_scope_refusal(
+    panel_scope: str,
+    command: str,
+    agent_name: str | None,
+) -> str | None:
+    """Return the panel-boundary error for a plain slash line, else ``None``.
+
+    The encoded ``command_ui`` transport is judged on its own path: only there
+    is the Session resolved, and the judgement must run on the decoded command
+    rather than on the transport blob.
+    """
+
+    from orchestrator.command_interaction_transport import TRANSPORT_PREFIX
+
+    text = str(command or "")
+    if text.startswith(TRANSPORT_PREFIX):
+        return None
+    from orchestrator.command_scopes import check_panel_scope_line
+
+    return check_panel_scope_line(
+        text, panel_scope, str(agent_name or "").strip() or None
+    )
+
+
 class _FrontendSettingsRequest:
     """Narrow adapter for reusing HASHI's existing scheduler owner handlers."""
 
@@ -15407,6 +15455,17 @@ class WorkbenchApiServer:
         elif not is_sys_command_line(command):
             command = command.strip()
         chat_id = payload.get("chat_id")
+        try:
+            panel_scope = declared_panel_scope(payload)
+        except ValueError:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "command panel scope is invalid",
+                    "error_code": "command_panel_scope_invalid",
+                },
+                status=400,
+            )
 
         runtime = self._runtime_map().get(agent_name)
         if runtime is None:
@@ -15417,6 +15476,21 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "command is required"}, status=400
             )
+        if panel_scope is not None:
+            # A declared panel is a boundary, not a hint: refuse before the
+            # command reaches the executor, exactly like the typed Session
+            # boundary does for the v1 API.
+            refusal = panel_scope_refusal(panel_scope, command, agent_name)
+            if refusal is not None:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": refusal,
+                        "error_code": refusal,
+                        "panel_scope": panel_scope,
+                    },
+                    status=400,
+                )
 
         from orchestrator.command_interaction_transport import is_forget_interaction
         forget_command = bool(re.match(r"^/?forget(?:@[A-Za-z0-9_]+)?(?:\s|$)", command, re.IGNORECASE)) or is_forget_interaction(command)
@@ -15441,6 +15515,10 @@ class WorkbenchApiServer:
                     "fc_compatibility_adapter_id": "backend_api.admin_command",
                     "_hashi_owner_id": owner_id,
                     **({"_hashi_forget_authenticated": True} if forget_command else {}),
+                    # Only the encoded transport path needs it downstream: it is
+                    # judged there, on the decoded command and the Session's own
+                    # Agent.
+                    **({"_hashi_panel_scope": panel_scope} if panel_scope else {}),
                 },
             )
         status = 200 if result.get("ok") else 400
@@ -15461,6 +15539,17 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "not authenticated"}, status=401
             )
+        try:
+            panel_scope = declared_panel_scope(payload)
+        except ValueError:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "command panel scope is invalid",
+                    "error_code": "command_panel_scope_invalid",
+                },
+                status=400,
+            )
 
         runtime = self._runtime_map().get(agent_name)
         if runtime is None:
@@ -15471,6 +15560,18 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "command is required"}, status=400
             )
+        if panel_scope is not None:
+            refusal = panel_scope_refusal(panel_scope, command, agent_name)
+            if refusal is not None:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": refusal,
+                        "error_code": refusal,
+                        "panel_scope": panel_scope,
+                    },
+                    status=400,
+                )
 
         from orchestrator.command_interaction_transport import is_forget_interaction
         forget_command = bool(re.match(r"^/?forget(?:@[A-Za-z0-9_]+)?(?:\s|$)", command, re.IGNORECASE)) or is_forget_interaction(command)
@@ -15494,6 +15595,7 @@ class WorkbenchApiServer:
                     "fc_compatibility_adapter_id": "backend_api.agent_command",
                     "_hashi_owner_id": owner_id,
                     **({"_hashi_forget_authenticated": True} if forget_command else {}),
+                    **({"_hashi_panel_scope": panel_scope} if panel_scope else {}),
                 },
             )
         status_code = 200 if result.get("ok") else 400

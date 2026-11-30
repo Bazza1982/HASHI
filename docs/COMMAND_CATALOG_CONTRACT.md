@@ -161,6 +161,27 @@ behaviour unchanged (Telegram, TUI and older Workbench builds).
 Commands that are not in the authoritative table (local command extensions)
 are not judged by this boundary; they keep their existing admission path.
 
+### The same boundary on Workbench's command channels
+
+The panels do not use the typed Session endpoint: their commands travel the
+existing Workbench command channel (`POST /api/admin/command` and
+`POST /api/agents/{name}/command`, the latter also carrying the encoded
+`command_ui` transport). Both accept the same optional declaration:
+
+```json
+{"agent": "lily", "command": "/reboot max", "panel_scope": "agent"}
+```
+
+When present, the backend applies the rules above to that command **before**
+anything executes: the plain slash line is re-parsed here, and an encoded
+`command_ui` operation is judged after decoding, against the Session's own
+Agent. An invalid declaration (`""`, a non-string, anything other than `agent`
+or `global`) is refused with `400 command_panel_scope_invalid` rather than
+ignored — a frontend that asked for a boundary must never silently run without
+one. Omitting `panel_scope` keeps every older caller unchanged, and a backend
+that predates this field simply ignores it, so the two sides can be upgraded in
+either order.
+
 ## Source of truth
 
 `orchestrator/command_scopes.py` holds one row per retained command and

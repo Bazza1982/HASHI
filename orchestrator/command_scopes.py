@@ -674,6 +674,31 @@ def check_panel_agent_target(
     return None
 
 
+def check_panel_scope_line(
+    command_line: str,
+    panel: str,
+    agent_id: str | None = None,
+) -> str | None:
+    """Judge one slash command *line* against a panel.
+
+    The command channels that accept a client-declared ``panel_scope`` receive a
+    whole slash line, not a name plus argument list.  Re-parse it here first so
+    the judgement runs on exactly the form the executor will parse: whitespace
+    must not hide a global-only variant, and an Agent-panel target must be the
+    Session's own Agent.
+
+    Returns the error code to refuse with, or ``None`` to allow.
+    """
+
+    from orchestrator.admin_local_testing import parse_slash_command_text
+
+    name, arguments = parse_slash_command_text(str(command_line or ""))
+    violation = check_panel_scope(name or "", arguments, panel)
+    if violation is not None:
+        return violation
+    return check_panel_agent_target(name or "", arguments, panel, agent_id)
+
+
 def _default_action(name: str, description: str, guide: Any, panel: str) -> dict[str, Any]:
     usage = getattr(guide, "usage", "") or ""
     return {
