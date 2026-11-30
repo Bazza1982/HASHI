@@ -57,6 +57,12 @@ class DispatchDirective:
     # (implementer/reviewer/tester). Kept as its own field so the service can say
     # WHICH field is missing instead of only reporting that the stage failed.
     unbound_role: str | None = None
+    # The card role this target was READ FROM (``implementer``/``reviewer``/
+    # ``tester``), set whenever the action target is ``@{role}``. A role target
+    # is quoted from the transition snapshot, so a late (or retried) dispatch
+    # must re-check the card before mailing: the card may have moved on or been
+    # handed to another person in the meantime.
+    role_target: str | None = None
     # ``@idle(@@team)`` candidates in team order. The service picks the first
     # one that is live and idle; it never falls back to an Agent outside this
     # tuple, so a busy pool queues instead of leaking work.
@@ -597,16 +603,18 @@ def _directive_for(
     target = action.target
     unbound_reason = None
     unbound_role = None
+    role_target = None
     if action.kind == "prompt":
         # A role target is data, not a guess: no card value means this stage
         # cannot be routed, and the receipt says so instead of mailing a random
         # Agent.
         if target is not None and target.startswith("@{"):
+            # The compiler only accepts @{role} with a known role name, so the
+            # name is read from the target as written.
+            role_target = target[2:-1] or None
             resolved = resolve_role_target(action, context=context)
             if not resolved:
-                # The compiler only accepts @{role} with a known role name, so
-                # the name is read from the target as written.
-                unbound_role = target[2:-1] or None
+                unbound_role = role_target
                 unbound_reason = (
                     f"prompt target {target} has no value on card "
                     f"{(context or {}).get('card_id') or 'unknown'}"
@@ -626,6 +634,7 @@ def _directive_for(
         idempotency_key=f"hal:{exec_id}:{stage}",
         unbound_reason=unbound_reason,
         unbound_role=unbound_role,
+        role_target=role_target,
         idle_members=tuple(getattr(action, "idle_members", ()) or ()),
     )
 

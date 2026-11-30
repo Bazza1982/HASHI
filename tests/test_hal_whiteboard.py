@@ -92,6 +92,11 @@ class FakeBoard:
             "status": event.get("status") or "",
             # The real board decorates every card with its own revision.
             "revision": event.get("revision"),
+            # ...and with the divider fields, so a role target can be re-checked
+            # against the card that exists NOW (not only the snapshot).
+            "implementer": event.get("implementer") or "",
+            "reviewer": event.get("reviewer") or "",
+            "tester": event.get("tester") or "",
         }
         return event
 
@@ -134,6 +139,10 @@ class FakeBoard:
         if self._stages_error is not None:
             raise self._stages_error
         return self._stages
+
+    def set_comment_ok(self, ok: bool) -> None:
+        """Let a test model the board refusing and then answering again."""
+        self._comment_ok = ok
 
     async def post_comment(self, card_id: str, body: str, *, actor: str = "HAL"):
         self.comment_calls += 1

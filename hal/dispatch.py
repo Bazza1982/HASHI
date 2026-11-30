@@ -135,6 +135,18 @@ class DispatchAdapter:
         """
         return None
 
+    def is_agent_busy(self, name: str) -> bool | None:
+        """Is this Agent busy right now? ``None`` when it cannot be observed.
+
+        A card-role target (``@{implementer}``) names ONE Agent, so there is no
+        pool to walk: the service asks this question before mailing work that
+        must not land on top of a turn already in flight. ``None`` (unknown:
+        no live runtime, unreadable state, another instance) is NOT "busy" —
+        the adapter's own dispatch then reports the real outcome instead of a
+        guess.
+        """
+        return None
+
     async def dispatch_prompt(
         self,
         *,
@@ -232,6 +244,25 @@ class GatewayDispatchAdapter(DispatchAdapter):
                 continue
             return spec
         return None
+
+    def is_agent_busy(self, name: str) -> bool | None:
+        """The same busy predicate the idle pool uses, for a single Agent."""
+        from orchestrator.runtime_control import _agent_is_busy
+
+        runtimes = self._server._runtime_map()
+        if not runtimes:
+            return None
+        key = str(name or "").strip().lstrip("@").casefold()
+        runtime = runtimes.get(key)
+        if runtime is None:
+            # No live runtime on this instance: the adapter's own dispatch
+            # reports that honestly; it is not "busy".
+            return None
+        try:
+            return bool(_agent_is_busy(runtime))
+        except Exception:  # noqa: BLE001 — unreadable state is not a verdict
+            self._logger.warning("HAL busy check failed for @%s", key, exc_info=True)
+            return None
 
     def _runtime_for(self, agent_name: str | None):
         runtimes = self._server._runtime_map()
@@ -407,6 +438,12 @@ class RecordingDispatchAdapter(DispatchAdapter):
             if name and name in self._idle:
                 return spec
         return None
+
+    def is_agent_busy(self, name: str) -> bool | None:
+        if self._idle is None:
+            return False
+        key = str(name or "").strip().lstrip("@").casefold()
+        return bool(key) and key not in self._idle
 
     async def dispatch_prompt(
         self,

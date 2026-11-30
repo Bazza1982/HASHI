@@ -64,7 +64,7 @@ from hal.runtime import (
     whiteboard_halt_reason,
     whiteboard_stop_is_exceptional,
 )
-from hal.store import HalStore, HalStoreError
+from hal.store import NOTICE_PENDING_PREFIX, HalStore, HalStoreError
 from orchestrator.automation_events import hal_takeover_round
 from orchestrator.message_context import SYSTEM_SOURCE_NAMESPACE
 
@@ -101,6 +101,11 @@ def trusted_human_run(event: Mapping[str, Any]) -> bool:
 RETRY_BASE_SECONDS = 2.0
 RETRY_MAX_SECONDS = 60.0
 MAX_RETRY_ATTEMPTS = 5
+
+# A notice whose card comment never landed is retried on later passes against
+# the SAME notice row (dedup is per gap, not per attempt). The interval keeps a
+# board outage from becoming a request storm while the fast loop spins.
+NOTICE_REDELIVER_SECONDS = 30.0
 
 
 def _retry_backoff(attempts: int) -> float:
@@ -148,6 +153,8 @@ class HalService:
         self._loop_task: asyncio.Task | None = None
         self._stopping = False
         self._wake = asyncio.Event()
+        # Next moment an undelivered notice comment may be retried.
+        self._notice_retry_at = 0.0
 
     # ------------------------------------------------------------------ API
 
@@ -640,7 +647,16 @@ class HalService:
         except Exception as exc:  # noqa: BLE001 — the board must never kill the loop
             self.logger.warning("HAL whiteboard pass failed for %s: %s", owner_id, exc)
             board_activity = False
-        return feed_activity or board_activity
+        # A notice whose card comment failed is offered again here rather than
+        # waiting for a new event that may never come.
+        try:
+            notice_activity = await self._redeliver_notices(owner_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — retrying never kills the loop
+            self.logger.warning("HAL notice redelivery pass failed for %s: %s", owner_id, exc)
+            notice_activity = False
+        return feed_activity or board_activity or notice_activity
 
     async def _process_feed(self, owner_id: str) -> bool:
         """One bounded feed check + deterministic planning + idempotent apply."""
@@ -1557,19 +1573,7 @@ class HalService:
         )
         if not created:
             return  # this exact stop was already reported
-        if self.whiteboard is None or not card_id:
-            return
-        try:
-            posted, info = await self.whiteboard.post_comment(
-                card_id, f"**HAL 停止自动接力**：{detail}"
-            )
-        except Exception as exc:  # noqa: BLE001 — a failed comment never hides the stop
-            posted, info = False, f"{type(exc).__name__}: {exc}"
-        await asyncio.to_thread(
-            self.store.mark_notice_delivered,
-            notice_id,
-            info if posted else f"not delivered: {info}",
-        )
+        await self._deliver_notice(owner_id, card_id, "halted", detail, notice_id)
 
     async def _notify_unroutable(
         self, owner_id: str, exec_row: Mapping[str, Any], directive
@@ -1612,21 +1616,98 @@ class HalService:
             notice_id=notice_id,
         )
         if not created:
-            return  # this exact gap was already reported
-        if self.whiteboard is None:
+            # This exact gap was already recorded. Its delivery is owned by the
+            # retry pass, so a replayed transition never posts a second comment.
             return
+        await self._deliver_notice(owner_id, card_id, "unroutable", detail, notice_id)
+
+    @staticmethod
+    def _notice_comment(kind: str, detail: str) -> str:
+        """The card comment for one notice. Pure, so a retry says the same thing."""
+        if kind == "unroutable":
+            return f"**HAL 无法路由**：{detail}。补齐该字段后重新触发该阶段即可。"
+        if kind == "halted":
+            return f"**HAL 停止自动接力**：{detail}"
+        return f"**HAL 通知**：{detail}"
+
+    async def _deliver_notice(
+        self,
+        owner_id: str,
+        card_id: str | None,
+        kind: str,
+        detail: str,
+        notice_id: str | None,
+    ) -> bool:
+        """Try to put one recorded notice on the card. Never raises.
+
+        The notice row is written FIRST and is the only dedup key, so a delivery
+        that fails leaves the row in the retryable state instead of a complaint
+        nobody ever reads. A board that is missing or refuses the comment is not
+        a dead end: :meth:`_redeliver_notices` offers the same row again later.
+        """
+        if not card_id:
+            return False
+        if self.whiteboard is None:
+            await asyncio.to_thread(
+                self.store.mark_notice_delivered,
+                notice_id,
+                f"{NOTICE_PENDING_PREFIX}no whiteboard configured",
+            )
+            return False
         try:
             posted, info = await self.whiteboard.post_comment(
-                card_id,
-                f"**HAL 无法路由**：{detail}。补齐 {role} 字段后重新触发该阶段即可。",
+                card_id, self._notice_comment(kind, detail)
             )
         except Exception as exc:  # noqa: BLE001 — a failed comment never hides the gap
             posted, info = False, f"{type(exc).__name__}: {exc}"
         await asyncio.to_thread(
             self.store.mark_notice_delivered,
             notice_id,
-            info if posted else f"not delivered: {info}",
+            info if posted else f"{NOTICE_PENDING_PREFIX}{info}",
         )
+        if not posted:
+            # Do not hammer a board that just refused: the row stays queued and
+            # the interval bounds how often it is offered again.
+            self._notice_retry_at = self._clock() + NOTICE_REDELIVER_SECONDS
+        return bool(posted)
+
+    async def _redeliver_notices(self, owner_id: str) -> bool:
+        """Offer every undelivered notice comment again, once per interval.
+
+        A notice is the durable record that a person was NOT told. Retrying the
+        comment on the row it already owns means the gap is delivered as soon as
+        the board answers, and that the same gap is still reported exactly once.
+        Returns True only when a comment was actually accepted, so a normal
+        "still undeliverable" state never drives the fast loop.
+        """
+        if self.whiteboard is None:
+            return False
+        now = self._clock()
+        if now < self._notice_retry_at:
+            return False
+        self._notice_retry_at = now + NOTICE_REDELIVER_SECONDS
+        pending = await asyncio.to_thread(
+            self.store.list_undelivered_notices, owner_id, 20
+        )
+        delivered = False
+        for notice in pending:
+            try:
+                posted = await self._deliver_notice(
+                    owner_id,
+                    str(notice.get("card_id") or "") or None,
+                    str(notice.get("kind") or ""),
+                    str(notice.get("detail") or ""),
+                    str(notice.get("notice_id") or "") or None,
+                )
+            except Exception as exc:  # noqa: BLE001 — retry never breaks the loop
+                self.logger.warning(
+                    "HAL notice redelivery failed for %s: %s",
+                    notice.get("notice_id"),
+                    exc,
+                )
+                continue
+            delivered = delivered or posted
+        return delivered
 
     async def _load_enabled_rules(self, owner_id: str) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self.store.list_rules, owner_id)
@@ -1953,6 +2034,122 @@ class HalService:
         rule = await asyncio.to_thread(self.store.get_rule, owner_id, rule_id)
         return rule is not None and bool(rule.get("enabled"))
 
+    def _stale_role_dispatch(
+        self, exec_row: Mapping[str, Any], directive, card: Mapping[str, Any] | None
+    ) -> str | None:
+        """Why a card-role dispatch must NOT be sent to its frozen target.
+
+        ``@{implementer}`` is quoted from the transition SNAPSHOT. Between the
+        event and the dispatch (a busy queue, a retry, a crash recovery) the
+        card can move on or be handed to another person, and mailing the frozen
+        name then orders work nobody asked for: the card's new owner gets a
+        second copy of a start-work prompt it never claimed. The card is read
+        fresh by the caller, so a mismatch is either "already advanced" (entry
+        stage only) or "another person owns it now" (any stage).
+
+        Nothing is guessed in the other direction: an absent field or an
+        unreadable card is not evidence of a change.
+        """
+        role = getattr(directive, "role_target", None)
+        if not role or card is None:
+            return None
+        context = exec_context(exec_row) or {}
+        card_label = str(context.get("card_id") or "") or "?"
+        # The entry stage of a card transition is the stage the event moved the
+        # card INTO; a dependent stage legitimately happens later.
+        if int(directive.stage) == 0:
+            expected_stage = str(context.get("to_stage") or "")
+            current_stage = str(card.get("stage") or "")
+            if expected_stage and current_stage and current_stage != expected_stage:
+                return (
+                    f"card {card_label} moved on to stage {current_stage}; the "
+                    f"{expected_stage} transition is stale, nothing was dispatched"
+                )
+        current = card.get(role)
+        if current is None:
+            return None  # not carried by this projection: no evidence of change
+        frozen_name, frozen_instance = split_agent_spec(str(directive.target or ""))
+        current_name, current_instance = split_agent_spec(str(current))
+        if not frozen_name or not current_name:
+            if str(current).strip() == "" and frozen_name:
+                return (
+                    f"card {card_label} has no {role} any more; the frozen target "
+                    f"@{frozen_name} is stale, nothing was dispatched"
+                )
+            return None
+        if frozen_name != current_name:
+            return (
+                f"card {card_label} now names {current} as {role}; the frozen "
+                f"target @{frozen_name} is stale, nothing was dispatched"
+            )
+        if frozen_instance and current_instance and frozen_instance != current_instance:
+            return (
+                f"card {card_label} now names {current} as {role}; the frozen "
+                f"target @{frozen_name}@{frozen_instance} is stale, nothing was "
+                f"dispatched"
+            )
+        return None
+
+    def _role_target_busy(self, directive) -> bool:
+        """Is the single Agent a card-role target names busy right now?
+
+        A pool target has always been checked before mailing; a role target
+        went straight into the Agent's request queue, so a card claimed by an
+        Agent in the middle of another turn was handed a second turn on top of
+        it. Busy means "queued, retried later with the same idempotency key" —
+        the execution stays active and nothing is sent. Unobservable (another
+        instance, no live runtime) is not busy: the adapter reports the truth.
+        """
+        if not getattr(directive, "role_target", None):
+            return False
+        name, instance = split_agent_spec(directive.target)
+        if not name:
+            return False
+        if instance and instance != self._current_instance_id().casefold():
+            return False
+        probe = getattr(self.dispatch, "is_agent_busy", None)
+        if probe is None:
+            return False
+        try:
+            busy = probe(name)
+        except Exception as exc:  # noqa: BLE001 — unknown is not busy
+            self.logger.warning("HAL busy check failed for @%s: %s", name, exc)
+            return False
+        return bool(busy)
+
+    async def _settle_stale_role_dispatch(
+        self,
+        owner_id: str,
+        exec_row: Mapping[str, Any],
+        directive,
+        detail: str,
+    ) -> None:
+        """Close an execution whose transition the card has already moved past."""
+        exec_id = directive.exec_id
+        self.logger.info(
+            "HAL suppressed a stale dispatch exec=%s target=%s: %s",
+            exec_id,
+            directive.target,
+            detail,
+        )
+        await asyncio.to_thread(
+            self.store.upsert_receipt,
+            exec_id=exec_id,
+            stage=directive.stage,
+            idempotency_key=directive.idempotency_key,
+            kind=directive.kind,
+            target=directive.target,
+            payload=directive.payload,
+            state=RECEIPT_FAILED,
+            detail=detail,
+        )
+        await asyncio.to_thread(
+            self.store.fail_exec_if_active,
+            owner_id=owner_id,
+            exec_id=exec_id,
+            detail=detail,
+        )
+
     async def _dispatch_stage(
         self,
         owner_id: str,
@@ -2013,6 +2210,26 @@ class HalService:
             await asyncio.to_thread(
                 self.store.fail_exec_if_active, owner_id=owner_id, exec_id=exec_id,
                 detail=directive.unbound_reason,
+            )
+            return False
+
+        # The card, re-read above, decides whether a card-role dispatch still
+        # has a recipient: a late replay of a transition the card has left, or
+        # one whose owner changed, is closed here instead of ordering work from
+        # the snapshot.
+        stale = self._stale_role_dispatch(exec_row, directive, card)
+        if stale:
+            await self._settle_stale_role_dispatch(owner_id, exec_row, directive, stale)
+            return False
+
+        # A busy recipient is queued, not stacked: the execution stays active
+        # with no receipt, so an existing recovery pass retries it (same
+        # idempotency key) once the Agent is free again.
+        if self._role_target_busy(directive):
+            self.logger.info(
+                "HAL queued dispatch exec=%s to busy target %s; retried on a later pass",
+                directive.exec_id,
+                directive.target,
             )
             return False
 

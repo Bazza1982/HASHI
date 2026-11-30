@@ -27,6 +27,11 @@ from hal.runtime import (
 from orchestrator.automation_events import hal_takeover_round
 
 _LOCK = threading.Lock()
+# What ``hal_notices.delivered`` holds when the notice exists but the card
+# comment never landed. The prefix is the retry marker: the same row is offered
+# again on a later pass until a comment is accepted, so a failed delivery stays
+# redeliverable instead of being lost. Shared with the service, which writes it.
+NOTICE_PENDING_PREFIX = "not delivered: "
 _WAL_PRAGMAS = ("PRAGMA journal_mode=WAL;", "PRAGMA synchronous=NORMAL;")
 # Canvas node binding encoded by the Workbench HAL panel. Only the shape is
 # trusted here: the Canvas document remains the authority on node existence.
@@ -1753,6 +1758,26 @@ class HalStore:
                 return True
             except sqlite3.IntegrityError:
                 return False
+
+    def list_undelivered_notices(
+        self, owner_id: str, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Notices whose card comment never landed, oldest first.
+
+        A notice row is the dedup record for one gap (card, revision, role), so
+        a delivery that failed must stay visible here and be retried against
+        the SAME row: the person is told once, not the row duplicated once per
+        attempt. ``delivered IS NULL`` is a notice that had no board to post to
+        at all; ``not delivered: ...`` is a comment the board refused.
+        """
+        with _LOCK:
+            rows = self._conn.execute(
+                "SELECT notice_id, card_id, kind, detail, delivered, created_at "
+                "FROM hal_notices WHERE owner_id=? AND (delivered IS NULL OR "
+                "delivered LIKE ?) ORDER BY created_at ASC LIMIT ?",
+                (owner_id, f"{NOTICE_PENDING_PREFIX}%", max(1, min(int(limit), 200))),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def mark_notice_delivered(self, notice_id: str | None, detail: str) -> None:
         if not notice_id:

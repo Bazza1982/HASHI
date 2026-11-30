@@ -195,6 +195,149 @@ def test_initiated_entry_is_diagnosed_instead_of_authoring_a_dead_rule():
     assert "initiated" in message and "creation" in message
 
 
+class Clock:
+    """A hand-cranked clock: the notice retry interval is time, not a counter."""
+
+    def __init__(self, now: float = 1000.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_late_claimed_replay_does_not_start_work_on_an_advanced_card(tmp_path):
+    """The card left ``claimed``; the replayed transition is not work to do."""
+    board = FakeBoard()
+    service, adapter = make_service(tmp_path, board=board)
+    enable(service, make_rule(service, CLAIMED_RULE, name="claimed"))
+
+    board.append(card_id=CARD, revision=3, to_stage="claimed", implementer="may")
+    # The card moved on (same person) before HAL's pass ran.
+    board.set_card(CARD, stage="working", revision=4, project="Hashi", max_rounds=3, round=1)
+
+    run(service._process_owner(OWNER))
+
+    assert adapter.prompt_calls == []
+    execs = service.store.list_execs(OWNER)
+    assert execs[0]["state"] == "failed"
+    assert "stale" in str(execs[0]["detail"] or "")
+
+
+def test_late_claimed_replay_never_reaches_the_replaced_implementer(tmp_path):
+    """The card was handed to another person: the old owner is not dispatched to."""
+    board = FakeBoard()
+    service, adapter = make_service(tmp_path, board=board)
+    enable(service, make_rule(service, CLAIMED_RULE, name="claimed"))
+
+    board.append(card_id=CARD, revision=5, to_stage="claimed", implementer="may")
+    # Re-claimed by someone else while still in ``claimed``.
+    board.set_card(
+        CARD, stage="claimed", revision=6, project="Hashi", implementer="lily",
+        round=1, max_rounds=3,
+    )
+
+    run(service._process_owner(OWNER))
+
+    # Nothing went to the person the card no longer names...
+    assert adapter.prompt_calls == []
+    stale = service.store.list_execs(OWNER)[0]
+    assert stale["state"] == "failed"
+    assert "lily" in str(stale["detail"])
+
+    # ...and the NEW claim dispatches to the new implementer, exactly once.
+    board.append(card_id=CARD, revision=7, to_stage="claimed", implementer="lily")
+    run(service._process_owner(OWNER))
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["lily"]
+
+
+def test_busy_implementer_is_queued_then_reached_when_free(tmp_path):
+    """A busy recipient queues the start-work prompt instead of stacking a turn."""
+    from hal.dispatch import RecordingDispatchAdapter
+
+    board = FakeBoard()
+    adapter = RecordingDispatchAdapter(idle={"someone-else"})
+    service, _adapter = make_service(tmp_path, board=board, adapter=adapter)
+    enable(service, make_rule(service, CLAIMED_RULE, name="claimed"))
+
+    board.append(card_id=CARD, revision=8, to_stage="claimed", implementer="may")
+    run(service._process_owner(OWNER))
+
+    # Busy: held, not failed, and no receipt was burned.
+    assert adapter.prompt_calls == []
+    held = service.store.list_execs(OWNER)[0]
+    assert held["state"] == "active"
+    assert not service.store.list_receipts(held["exec_id"])
+
+    # The Agent finishes its other turn: the same execution is dispatched once.
+    adapter._idle = None
+    run(service._process_owner(OWNER))
+
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["may"]
+    assert service.store.list_execs(OWNER)[0]["state"] == "completed"
+
+
+def test_queued_dispatch_is_rechecked_before_it_resumes(tmp_path):
+    """The wait path re-reads the card too: a queued start-work cannot go stale silent."""
+    from hal.dispatch import RecordingDispatchAdapter
+
+    board = FakeBoard()
+    adapter = RecordingDispatchAdapter(idle={"someone-else"})
+    service, _adapter = make_service(tmp_path, board=board, adapter=adapter)
+    enable(service, make_rule(service, CLAIMED_RULE, name="claimed"))
+
+    board.append(card_id=CARD, revision=10, to_stage="claimed", implementer="may")
+    run(service._process_owner(OWNER))
+    assert adapter.prompt_calls == []
+
+    # While it waited, the card was handed to someone else and moved on.
+    board.set_card(
+        CARD, stage="working", revision=11, project="Hashi", implementer="lily",
+        round=1, max_rounds=3,
+    )
+    adapter._idle = None
+    run(service._process_owner(OWNER))
+
+    assert adapter.prompt_calls == []
+    settled = service.store.list_execs(OWNER)[0]
+    assert settled["state"] == "failed"
+    assert "stale" in str(settled["detail"] or "")
+
+
+def test_unroutable_notice_is_redelivered_when_the_board_recovers(tmp_path):
+    """The gap is recorded once and STILL reaches the card once the board is back."""
+    clock = Clock()
+    board = FakeBoard(comment_ok=False)
+    service, adapter = make_service(tmp_path, board=board, clock=clock)
+    enable(service, make_rule(service, CLAIMED_RULE, name="claimed"))
+
+    board.append(card_id=CARD, revision=9, to_stage="claimed", implementer="")
+    run(service._process_owner(OWNER))
+
+    assert adapter.prompt_calls == []
+    notices = service.store.list_notices(OWNER)
+    assert len(notices) == 1
+    assert str(notices[0]["delivered"] or "").startswith("not delivered")
+    assert board.comments == []
+
+    # The board answers again: the SAME notice is put on the card.
+    board.set_comment_ok(True)
+    clock.advance(60)
+    run(service._process_owner(OWNER))
+
+    assert len(service.store.list_notices(OWNER)) == 1
+    assert len(board.comments) == 1
+    assert "implementer" in board.comments[0][1]
+    assert service.store.list_notices(OWNER)[0]["delivered"] == "comment posted"
+
+    # Delivered means delivered: a later pass does not post it again.
+    clock.advance(60)
+    run(service._process_owner(OWNER))
+    assert len(board.comments) == 1
+
+
 def test_shipped_claimed_rule_example_compiles():
     """The example shipped with the docs is the one that was tested."""
     from pathlib import Path
