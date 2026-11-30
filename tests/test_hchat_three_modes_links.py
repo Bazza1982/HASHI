@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -1482,6 +1482,15 @@ async def test_exchange_fallback_reply_starts_one_turn_from_our_own_record(
     assert ACT_ON_REPLY_INSTRUCTION in prompt
     assert kwargs["request_metadata"]["hchat_act_on_reply"] is True
 
+    unrelated = await server.handle_hchat_exchange(
+        _FallbackRequest(
+            _exchange_reply("reply-other-thread", "outbound-3", conversation_id="wrong-thread")
+        )
+    )
+    assert unrelated.status == 200, unrelated.text
+    assert json.loads(unrelated.text)["state"] == "displayed"
+    assert len(runtime.calls) == 1
+
 
 @pytest.mark.asyncio
 async def test_workbench_chat_fallback_reply_ignores_the_answers_own_claim(
@@ -1566,4 +1575,170 @@ async def test_workbench_chat_fallback_reply_ignores_the_answers_own_claim(
         kwargs["request_metadata"]["_hchat_context"]["reply_policy"]
         == REPLY_POLICY_ACT_ON_REPLY
     )
+def _capture_workbench_fallback(tmp_path, monkeypatch, *, local_instance="HASHI2"):
+    from io import BytesIO
+
+    (tmp_path / "secrets.json").write_text(
+        json.dumps({"hashi_remote_shared_token": "test-network-secret"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(hchat_send, "ROOT", tmp_path)
+    monkeypatch.setattr(hchat_send, "_load_config", lambda: {})
+    monkeypatch.setattr(hchat_send, "_get_instance_id", lambda _cfg: local_instance)
+    monkeypatch.setattr(hchat_send, "_get_workbench_port", lambda _cfg: 18800)
+    monkeypatch.setattr(hchat_send, "_build_reply_route", lambda _cfg: {})
+    monkeypatch.setattr(hchat_send, "_hchat_channel_egress_allowed", lambda *a, **kw: True)
+    monkeypatch.setattr(hchat_send, "_register_hchat_outbound_correlation", lambda *a, **kw: True)
+    monkeypatch.setattr(hchat_send, "_send_via_protocol_transport", lambda *a, **kw: False)
+    monkeypatch.setattr(hchat_send, "_load_instances", lambda: {})
+    monkeypatch.setattr(hchat_send, "_configured_exchange_instance", lambda *_: None)
+    monkeypatch.setattr(hchat_send, "_get_cached_route", lambda _agent: {
+        "instance_id": "HASHI1", "host": "127.0.0.1", "wb_port": 18800,
+    })
+    monkeypatch.setattr(hchat_send, "_probe_workbench", lambda *_: True)
+    monkeypatch.setattr(hchat_send, "_probe_workbench_health", lambda *_: True)
+    monkeypatch.setattr(hchat_send, "_workbench_supports_message_freshness", lambda *_: True)
+    monkeypatch.setattr(hchat_send, "update_contact", lambda *_args, **_kwargs: None)
+    payloads = []
+
+    def receive(request, **_kwargs):
+        payloads.append(json.loads(request.data))
+        return BytesIO(b'{"ok":true,"accepted":true,"state":"queued"}')
+
+    monkeypatch.setattr(hchat_send.urllib_request, "urlopen", receive)
+    return payloads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [None, REPLY_POLICY_ACT_ON_REPLY])
+async def test_real_reply_crosses_workbench_fallback_with_its_original_link(
+    tmp_path, monkeypatch, policy
+):
+    registry = _outbound_registry(tmp_path, monkeypatch)
+    _record_our_send(registry, message_id="outbound-real", reply_policy=policy)
+    server, runtime = _fallback_server(tmp_path)
+    payloads = _capture_workbench_fallback(tmp_path, monkeypatch)
+    sender = _archive_runtime(server.session_store)
+    sender.name = "zelda"
+    work = SimpleNamespace(
+        request_id="req-answer",
+        prompt="[hchat from nana@HASHI1] Please review",
+        request_metadata={"_hchat_context": {
+            "from_agent": "nana",
+            "from_instance": "HASHI1",
+            "to_agent": "zelda",
+            "to_instance": "HASHI2",
+            "message_id": "outbound-real",
+            "conversation_id": "conv-1",
+            "message_type": "agent_message",
+            "reply_policy": policy,
+        }},
+    )
+    session = server.session_store.resolve_primary_session(owner_id="user:default", agent_id="nana")
+    admissions = []
+
+    async def admit(text, **kwargs):
+        result = server.session_store.accept_run(
+            session_id=session["session_id"], owner_id="user:default", agent_id="nana",
+            request_id=f"req-admission-{len(admissions)}", text=text,
+            source=kwargs["source"], idempotency_key=kwargs["idempotency_key"],
+        )
+        admissions.append(result)
+        return result.request_id
+
+    runtime.enqueue_api_text = admit
+    outcome = await sender._hchat_route_reply(work, "I could not finish the card.")
+    assert outcome["state"] == "queued"
+    assert len(payloads) == 1
+    payload = payloads[0]
+    first = await server.handle_chat(_FallbackRequest(payload))
+    repeat = await server.handle_chat(_FallbackRequest(payload))
+    assert first.status == repeat.status == 200, (first.text, repeat.text)
+    first_body, repeat_body = json.loads(first.text), json.loads(repeat.text)
+    if policy == REPLY_POLICY_ACT_ON_REPLY:
+        assert first_body["act_on_reply"] is True
+        assert repeat_body["request_id"] == first_body["request_id"]
+        assert [result.replayed for result in admissions] == [False, True]
+    else:
+        assert first_body["state"] == repeat_body["state"] == "displayed"
+        assert repeat_body["message_id"] == first_body["message_id"]
+        assert not admissions
+    assert payload["message_type"] == "agent_reply"
+    assert payload["in_reply_to"] == "outbound-real"
+    assert payload["conversation_id"] == "conv-1"
+
+
+@pytest.mark.asyncio
+async def test_workbench_relay_keeps_no_reply_through_the_final_receiver(tmp_path, monkeypatch):
+    destination, runtime = _fallback_server(tmp_path)
+    payloads = _capture_workbench_fallback(tmp_path, monkeypatch, local_instance="HASHI3")
+    relay, _ = _fallback_server(tmp_path)
+    relay.global_config.instance_id = "HASHI3"
+    forwarded = await relay.handle_hchat_exchange(_FallbackRequest({
+        "to_agent": "nana", "to_instance": "HASHI1",
+        "from_agent": "zelda", "from_instance": "HASHI2",
+        "text": "Process this as a one-way request.",
+        "message_id": "one-way-forwarded", "idempotency_key": "hchat:one-way-forwarded",
+        "originated_at": _now(), "message_type": "agent_message", "conversation_id": "conv-1",
+        "reply_policy": REPLY_POLICY_NO_REPLY,
+    }))
+    assert forwarded.status == 200, forwarded.text
+    assert len(payloads) == 1
+    response = await destination.handle_chat(_FallbackRequest(payloads[0]))
+    assert response.status == 200, response.text
+    [(prompt, kwargs)] = runtime.calls
+    item = SimpleNamespace(prompt=prompt, request_metadata=kwargs["request_metadata"])
+    receiver = _archive_runtime(destination.session_store)
+    receiver.name = "nana"
+    assert inbound_reply_policy(item.request_metadata) == REPLY_POLICY_NO_REPLY
+    assert await receiver._hchat_route_reply(item, "Work is complete.") is None
+    assert len(payloads) == 1
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delayed", [False, True])
+async def test_local_workbench_exchange_preserves_policy_during_admission(
+    tmp_path, monkeypatch, delayed
+):
+    from orchestrator.hchat_freshness_gate import execute_confirmed_hchat
+    from orchestrator.message_context import apply_connector_evidence
+
+    server, runtime = _fallback_server(tmp_path)
+    wire = _capture_workbench_fallback(tmp_path, monkeypatch)
+    originated_at = (
+        (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+        if delayed else _now()
+    )
+    response = await server.handle_hchat_exchange(_FallbackRequest({
+        "to_agent": "nana", "to_instance": "HASHI1",
+        "from_agent": "zelda", "from_instance": "HASHI2",
+        "text": "Process this as a one-way request.",
+        "message_id": "one-way-exchange", "idempotency_key": "hchat:one-way-exchange",
+        "originated_at": originated_at, "message_type": "agent_message",
+        "conversation_id": "test-conversation", "reply_policy": REPLY_POLICY_NO_REPLY,
+    }))
+    assert response.status in {200, 202}, response.text
+    if delayed:
+        assert runtime.calls == []
+        confirmation = server.ingress_confirmation.get(
+            json.loads(response.text)["confirmation_id"], owner_id="user:default",
+        )
+        await execute_confirmed_hchat(
+            confirmation, runtime_map_fn=server._runtime_map,
+            session_store=server.session_store, hashi_root=tmp_path,
+        )
+
+    [(prompt, kwargs)] = runtime.calls
+    receiver = _archive_runtime(server.session_store)
+    receiver.name = "nana"
+    receiver.global_config = server.global_config
+    metadata = apply_connector_evidence(
+        receiver, metadata=kwargs["request_metadata"], prompt=prompt
+    )
+    context = metadata["_hchat_context"]
+    assert context["message_id"] == "one-way-exchange"
+    assert context["conversation_id"] == "test-conversation"
+    assert inbound_reply_policy(metadata) == REPLY_POLICY_NO_REPLY
+    assert await receiver._hchat_route_reply(
+        SimpleNamespace(prompt=prompt, request_metadata=metadata), "Done."
+    ) is None
+    assert wire == []
 # HASHI-Fingerprint: hfp_59f1fc29b3b041e8b5510fb40604dab1

@@ -12,6 +12,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from orchestrator.message_freshness import (
@@ -322,6 +323,7 @@ async def execute_confirmed_hchat(
     *,
     runtime_map_fn: Callable[[], dict[str, Any]],
     session_store: Any,
+    hashi_root: str | Path | None = None,
 ) -> str | None:
     """Release one immutable confirmed HChat request or terminal reply."""
     p = rec_dict.get("payload") or {}
@@ -413,6 +415,28 @@ async def execute_confirmed_hchat(
     text = str(runtime_payload.get("text") or p.get("prompt_text") or p.get("text") or "")
     source = str(runtime_payload.get("source") or p.get("source") or "hchat")
     request_metadata = dict(runtime_payload.get("request_metadata") or p.get("request_metadata") or {})
+    if p.get("connector_id") == "hchat_workbench_exchange":
+        from orchestrator.hchat_reply_policy import inbound_reply_policy, wire_reply_policy
+        from orchestrator.message_context import (
+            CONNECTOR_EVIDENCE_METADATA_KEY,
+            HCHAT_CONTEXT_METADATA_KEY,
+            seal_connector_evidence,
+        )
+
+        context = request_metadata.get(HCHAT_CONTEXT_METADATA_KEY)
+        if isinstance(context, Mapping):
+            # The confirmation recorded these local connector facts before
+            # waiting. Bind them to this admission without reusing stale proof.
+            evidence = (
+                seal_connector_evidence(
+                    hashi_root, claims={HCHAT_CONTEXT_METADATA_KEY: context}, prompt=text
+                )
+                if hashi_root is not None else None
+            )
+            if evidence is not None:
+                request_metadata[CONNECTOR_EVIDENCE_METADATA_KEY] = evidence
+            elif wire_reply_policy(inbound_reply_policy(request_metadata)):
+                raise ValueError("HChat reply policy could not be handed to the Agent")
     idempotency_key = p.get("idempotency_key") or f"hchat-exec:{rec_dict['confirmation_id']}"
 
     request_id = await runtime.enqueue_api_text(

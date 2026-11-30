@@ -128,7 +128,15 @@ def inbound_reply_policy(metadata: Any) -> str:
     return REPLY_POLICY_RECEIPT
 
 
-def local_reply_policy_for(original_message_id: Any, *, local_instance: Any) -> str:
+def local_reply_policy_for(
+    original_message_id: Any,
+    *,
+    local_instance: Any,
+    conversation_id: str,
+    from_instance: str,
+    from_agent: str,
+    to_agent: str,
+) -> str:
     """Decide what an answer means from our own record of the message we sent.
 
     Every transport registers a durable outbound correlation before it sends,
@@ -148,7 +156,16 @@ def local_reply_policy_for(original_message_id: Any, *, local_instance: Any) -> 
     from remote.protocol_outbound import get_outbound_correlation
 
     correlation = get_outbound_correlation(message_id, local_instance=instance)
-    if not isinstance(correlation, Mapping):
+    expected = {
+        "conversation_id": conversation_id,
+        "from_instance": instance,
+        "from_agent": to_agent.casefold(),
+        "to_instance": from_instance.upper(),
+        "to_agent": from_agent.casefold(),
+    }
+    if not isinstance(correlation, Mapping) or any(
+        correlation.get(field) != value for field, value in expected.items()
+    ):
         return REPLY_POLICY_RECEIPT
     return normalize_reply_policy(correlation.get("reply_policy"))
 # HASHI-Fingerprint: hfp_9e9198e102df49e4adff314fa05b89c6

@@ -4455,7 +4455,14 @@ class FlexibleAgentRuntime:
                 "Hchat reply suppressed by a one-way (DO NOT REPLY) request"
             )
             return
-        from orchestrator.message_context import MESSAGE_CONTEXT_METADATA_KEY
+        from orchestrator.message_context import (
+            HCHAT_CONTEXT_METADATA_KEY,
+            MESSAGE_CONTEXT_METADATA_KEY,
+        )
+
+        def reply_id_for(original_id: str) -> str:
+            stable = f"{original_id}\0{self.name}\0{getattr(item, 'request_id', '')}"
+            return "reply_" + hashlib.sha256(stable.encode("utf-8")).hexdigest()[:32]
 
         message_context = metadata.get(MESSAGE_CONTEXT_METADATA_KEY)
         if isinstance(message_context, Mapping):
@@ -4480,14 +4487,7 @@ class FlexibleAgentRuntime:
                     from tools.hchat_send import send_hchat
                     import functools
 
-                    stable = (
-                        f"{in_reply_to}\0{self.name}\0"
-                        f"{getattr(item, 'request_id', '')}"
-                    )
-                    reply_message_id = (
-                        "reply_"
-                        + hashlib.sha256(stable.encode("utf-8")).hexdigest()[:32]
-                    )
+                    reply_message_id = reply_id_for(in_reply_to)
                     loop = asyncio.get_running_loop()
                     ok = await loop.run_in_executor(
                         None,
@@ -4693,6 +4693,23 @@ class FlexibleAgentRuntime:
 
         # ── 2. Explicit cross-instance reply when sender instance is known ────
         if sender_instance and sender_instance != local_instance:
+            reply_link = {}
+            context = metadata.get(HCHAT_CONTEXT_METADATA_KEY)
+            if (
+                isinstance(context, Mapping)
+                and context.get("message_type") == "agent_message"
+                and str(context.get("from_agent") or "").strip().casefold() == sender_name
+                and str(context.get("from_instance") or "").strip().upper() == sender_instance
+            ):
+                original_id = str(context.get("message_id") or "").strip()
+                conversation_id = str(context.get("conversation_id") or "").strip()
+                if original_id and conversation_id:
+                    reply_link = {
+                        "message_id": reply_id_for(original_id),
+                        "conversation_id": conversation_id,
+                        "message_type": "agent_reply",
+                        "in_reply_to": original_id,
+                    }
             try:
                 from tools.hchat_send import send_hchat
                 import functools
@@ -4706,6 +4723,7 @@ class FlexibleAgentRuntime:
                         reply_text,
                         target_instance=sender_instance,
                         reply_policy=wire_reply_policy(inbound_policy),
+                        **reply_link,
                     ),
                 )
                 if ok:
@@ -4717,6 +4735,10 @@ class FlexibleAgentRuntime:
                     )
             except Exception as e:
                 self.logger.warning(f"Hchat reply: cross-instance delivery to '{sender_name}@{sender_instance}' failed: {e}")
+            if reply_link:
+                # send_hchat already tries the compatible Workbench routes with
+                # this envelope. The legacy branches below cannot retain it.
+                return outcome(False, "route_unavailable")
 
         # ── 3. Fall back to contacts.json (legacy external callers) ───────────
         try:

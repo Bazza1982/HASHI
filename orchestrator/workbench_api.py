@@ -176,6 +176,7 @@ from orchestrator.message_context import (
     REMOTE_WORKBENCH_INGRESS_SCOPE,
     normalize_external_source,
     public_source_capabilities,
+    seal_connector_evidence,
     verify_connector_evidence,
 )
 from orchestrator.private_authorization import (
@@ -10583,6 +10584,7 @@ class WorkbenchApiServer:
                         rec,
                         runtime_map_fn=self._runtime_map,
                         session_store=self.session_store,
+                        hashi_root=self.config_path.parent,
                     )
                 saved_payload = rec["payload"]
                 exec_result = await self._execute_session_run_from_payload(
@@ -13726,6 +13728,10 @@ class WorkbenchApiServer:
                         .upper()
                         or to_instance
                     ),
+                    conversation_id=conversation_id,
+                    from_instance=from_instance,
+                    from_agent=from_agent,
+                    to_agent=agent_name,
                 )
                 context["reply_policy"] = decided_reply_policy
             session_metadata.update(
@@ -14459,7 +14465,12 @@ class WorkbenchApiServer:
                 # transport: our own send record decides what the answer means,
                 # never a field carried by the answer itself.
                 reply_policy = local_reply_policy_for(
-                    in_reply_to, local_instance=local_instance
+                    in_reply_to,
+                    local_instance=local_instance,
+                    conversation_id=conversation_id,
+                    from_instance=from_instance,
+                    from_agent=from_agent,
+                    to_agent=to_agent,
                 )
             else:
                 reply_policy = normalize_reply_policy(payload.get("reply_policy"))
@@ -14617,6 +14628,16 @@ class WorkbenchApiServer:
                         "message_id": displayed["message_id"],
                     }
                 )
+            evidence = seal_connector_evidence(
+                self.config_path.parent, claims=hchat_metadata, prompt=message_text
+            )
+            if evidence is not None:
+                hchat_metadata[CONNECTOR_EVIDENCE_METADATA_KEY] = evidence
+            elif wire_reply_policy(reply_policy):
+                return web.json_response(
+                    {"ok": False, "error": "HChat reply policy could not be handed to the Agent"},
+                    status=503,
+                )
             request_id = await runtime.enqueue_api_text(
                 message_text,
                 source="hchat",
@@ -14654,6 +14675,7 @@ class WorkbenchApiServer:
 
         # Target is a different instance: relay via send_hchat
         try:
+            from orchestrator.hchat_reply_policy import wire_reply_policy
             from tools.hchat_send import send_hchat
 
             ok = send_hchat(
@@ -14671,6 +14693,7 @@ class WorkbenchApiServer:
                 in_reply_to=in_reply_to,
                 originated_at=originated_at,
                 idempotency_key=idempotency_key,
+                reply_policy=wire_reply_policy(payload.get("reply_policy")),
             )
             if ok:
                 return web.json_response(
