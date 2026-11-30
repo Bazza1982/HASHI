@@ -209,6 +209,15 @@ _DSH_USAGE_COUNTERS = (
     "outputTokens",
 )
 
+# Counters DSH writes for every priced turn.  ``cacheWriteTokens`` is carried
+# for completeness only: older projections omit it and nothing here prices it,
+# so its absence is not treated as a format change.
+_DSH_USAGE_REQUIRED_COUNTERS = (
+    "uncachedInputTokens",
+    "cacheReadTokens",
+    "outputTokens",
+)
+
 
 def _dsh_home_dir() -> Path:
     """Return the DSH data root, honouring DSH_HOME when the worker has one."""
@@ -274,6 +283,14 @@ def _read_dsh_session_snapshot(session_id: str) -> _DshUsageSnapshot | None:
         return None
     counters: dict[str, int] = {}
     for name in _DSH_USAGE_COUNTERS:
+        if name not in totals:
+            # A projection that drops a counter this adapter prices is a format
+            # change, not zero usage: assuming zero would silently under-report
+            # the very cache reads this telemetry exists to surface.
+            if name in _DSH_USAGE_REQUIRED_COUNTERS:
+                return None
+            counters[name] = 0
+            continue
         counter = totals.get(name, 0)
         if isinstance(counter, bool) or not isinstance(counter, (int, float)):
             return None
