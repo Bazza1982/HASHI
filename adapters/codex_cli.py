@@ -842,6 +842,39 @@ class CodexCLIAdapter(BaseBackend):
             raise ValueError('Codex question Run scope is not active')
         return RunQuestions(store)
 
+    def _question_service_for_turn(self, request_id, started):
+        """Reserve the question service, or state a retryable storage-busy turn.
+
+        Only the write-reservation phase reaches the busy branch: a granted
+        reservation never raises DatabaseWorkBusy, so an executed or committed
+        effect still surfaces through its own exception unchanged. A scope
+        failure (not this Agent's active Run) is a genuine error, not storage
+        pressure, and keeps propagating.
+        """
+        from orchestrator.frontend_database import DatabaseWorkBusy
+        try:
+            return self._run_question_service(request_id), None
+        except DatabaseWorkBusy as exc:
+            self.logger.warning(
+                "Codex question storage busy for %s: %s", request_id, exc
+            )
+            # The turn never started: no transport and no media routing exist
+            # yet, so the typed failure needs no stream metadata.
+            return None, BackendResponse(
+                text="",
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                error=(
+                    "Codex interactive questions are temporarily unavailable: the "
+                    "question database write lock stayed busy for the whole bounded "
+                    "wait, so this turn was not sent and no work was started. "
+                    "Send the request again."
+                ),
+                is_success=False,
+                error_code="question_storage_busy",
+                error_retryable=True,
+                http_status=503,
+            )
+
     def _event_log_writer(self) -> CodexEventLogWriter:
         return CodexEventLogWriter(
             self.events_log_path,
@@ -1202,7 +1235,11 @@ class CodexCLIAdapter(BaseBackend):
             image_paths=native_image_paths,
             native_hook_receipt=native_hook_receipt,
         )
-        question_service = self._run_question_service(request_id)
+        question_service, question_storage_busy = self._question_service_for_turn(
+            request_id, started
+        )
+        if question_storage_busy is not None:
+            return question_storage_busy
         if question_service is not None:
             from adapters.codex_interactive import InteractiveTurn, app_server_command
             interactive = InteractiveTurn(self, question_service, request_id, built_prompt, native_image_paths)
@@ -1896,3 +1933,4 @@ class CodexCLIAdapter(BaseBackend):
             if not task.done():
                 task.cancel()
         self._active_read_tasks = []
+# HASHI-Fingerprint: hfp_f275565037e04f9ba13b53c9a5c3787c
