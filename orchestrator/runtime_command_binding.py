@@ -90,7 +90,6 @@ CALLBACK_BINDINGS: tuple[CallbackBinding, ...] = (
         HER_V3_MODEL_CALLBACK_PATTERN,
         "callback_model",
     ),
-    CallbackBinding(r"^(wcfg|acfg|bcfg):", "callback_retired_agent_mode"),
     CallbackBinding(r"^habit:", "callback_habit"),
     CallbackBinding(r"^dream:", "callback_dream"),
     CallbackBinding(r"^npad:", "callback_notepad"),
@@ -204,10 +203,8 @@ def fit_telegram_bot_commands(
 ) -> list[BotCommand]:
     """Bound only the Telegram setMyCommands payload to Telegram's 100-item limit."""
     fitted = list(commands)
-    for alias in ("fresh", "start"):
-        if len(fitted) <= limit:
-            break
-        fitted = [command for command in fitted if command.command != alias]
+    if len(fitted) > limit:
+        fitted = [command for command in fitted if command.command != "start"]
     if len(fitted) > limit:
         fitted = fitted[:limit]
     return fitted

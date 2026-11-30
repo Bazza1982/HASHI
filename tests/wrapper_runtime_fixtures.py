@@ -223,7 +223,6 @@ def _make_foreground_runtime(
     runtime._strip_transfer_accept_prefix = lambda item, text: text
     runtime._verbose = False
     runtime._think = False
-    runtime._cos_enabled = False
     runtime.is_generating = False
     runtime.current_request_meta = None
     hchat_replies = []

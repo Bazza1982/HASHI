@@ -5142,20 +5142,6 @@ async def handle_success_delivery(
     call_reply = is_call_request(item)
     native_parts = [] if call_reply else audio_parts(getattr(response, "content", ()))
     native_policy = "text_only" if call_reply else native_reply_content_policy(runtime, item)
-    cos_handled = False
-    if (
-        runtime._cos_enabled
-        and runtime.name != "lily"
-        and not item.source.startswith("cos-query:")
-        and response_text
-        and not native_parts
-        and response_text.rstrip().endswith(("?", "？"))
-    ):
-        cos_result = await runtime.cos_query(response_text)
-        if cos_result.get("answered") and cos_result.get("response"):
-            response_text = cos_result["response"]
-        else:
-            cos_handled = True
     response_text = normalize_user_visible_paths(response_text)
     _print_final_response(runtime.name, response_text)
     her_delivery = _her_v2_delivery_metadata(response)
@@ -5268,11 +5254,9 @@ async def handle_success_delivery(
         primary_surface = _run_delivery_primary_surface(item)
         if primary_surface == "telegram":
             raise
-        hchat_delivered = False
-        if not cos_handled:
-            hchat_delivered = await _route_hchat_reply_with_receipt(
-                runtime, item, response_text
-            )
+        hchat_delivered = await _route_hchat_reply_with_receipt(
+            runtime, item, response_text
+        )
         runtime_cross_session.record_turn_result(
             runtime,
             item,
@@ -5365,11 +5349,9 @@ async def handle_success_delivery(
         surface="telegram",
         channel_key=str(item.chat_id),
     )
-    hchat_delivered = False
-    if not cos_handled:
-        hchat_delivered = await _route_hchat_reply_with_receipt(
-            runtime, item, response_text
-        )
+    hchat_delivered = await _route_hchat_reply_with_receipt(
+        runtime, item, response_text
+    )
     runtime_cross_session.record_turn_result(
         runtime,
         item,

@@ -64,9 +64,6 @@ class _SupportedRuntime:
     async def cmd_usecomputer(self, update, context):
         return None
 
-    async def cmd_usercomputer(self, update, context):
-        return None
-
 
 class UsecomputerModeTests(unittest.IsolatedAsyncioTestCase):
     def test_slot_lifecycle(self):
@@ -92,7 +89,7 @@ class UsecomputerModeTests(unittest.IsolatedAsyncioTestCase):
     def test_examples_text(self):
         text = get_usecomputer_examples_text()
         self.assertIn("/usecomputer on", text)
-        self.assertIn("/usercomputer", text)
+        self.assertNotIn("/usercomputer", text)
 
     async def test_command_status_and_task_enqueue(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,8 +120,9 @@ class UsecomputerModeTests(unittest.IsolatedAsyncioTestCase):
     def test_supported_commands_include_aliases(self):
         commands = supported_commands(_SupportedRuntime())
         self.assertIn("usecomputer", commands)
-        self.assertIn("usercomputer", commands)
+        self.assertNotIn("usercomputer", commands)
 
 
 if __name__ == "__main__":
     unittest.main()
+# HASHI-Fingerprint: hfp_70c19168b3994a84b65a0606f60651e6

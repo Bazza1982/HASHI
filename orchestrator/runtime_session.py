@@ -2540,50 +2540,6 @@ async def cmd_new(runtime: Any, update: Any, context: Any) -> None:
     )
 
 
-async def cmd_fresh(runtime: Any, update: Any, context: Any) -> None:
-    del context
-    if not runtime._is_authorized_user(update.effective_user.id):
-        return
-    if runtime_busy(runtime):
-        await runtime._reply_text(update, ui_language.tr("session.fresh_busy"))
-        return
-    phase = "read"
-    try:
-        session = current_session_for_update(runtime, update)
-        phase = "reset_backend"
-        await _reset_cli_backend(runtime, reason="cmd_fresh_context_generation")
-        phase = "save"
-        updated = ensure_store(runtime).start_fresh_generation(
-            session["session_id"], reason="user_fresh",
-        )
-        # Only this command's confirmed commit advances its output binding.
-        # Other in-flight updates retain their old-generation publication fence.
-        project_binding = getattr(update, "_hashi_bind_session_projection", None)
-        if callable(project_binding):
-            project_binding(
-                session_id=str(updated["session_id"]),
-                context_generation=int(updated["context_generation"]),
-            )
-        phase = "activate"
-        _discard_session_transients(runtime)
-        _prepare_clean_context(runtime, disable_saved_memory=False, clear_session_primer=True)
-    except Exception as exc:  # noqa: BLE001 - provider and store boundary
-        await _reply_session_failure(runtime, update, exc, operation="fresh", phase=phase)
-        return
-    try:
-        from orchestrator.context_compaction import cancel_runtime_compaction
-
-        await cancel_runtime_compaction(runtime)
-    except Exception as exc:
-        logger = getattr(runtime, "logger", None)
-        if logger is not None:
-            logger.warning("Could not cancel old Session compaction on /fresh: %s", exc)
-    await runtime._reply_text(
-        update,
-        ui_language.tr("session.fresh_started", generation=updated["context_generation"]),
-    )
-
-
 async def cmd_sessions(runtime: Any, update: Any, context: Any) -> None:
     del context
     if not runtime._is_authorized_user(update.effective_user.id):
@@ -2949,7 +2905,6 @@ __all__ = [
     "capture_backend_binding",
     "cmd_archive",
     "cmd_current",
-    "cmd_fresh",
     "cmd_new",
     "cmd_promote",
     "cmd_sessions",

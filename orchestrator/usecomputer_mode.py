@@ -85,7 +85,6 @@ def get_usecomputer_status(
         current=current,
         facts=[
             f"<b>{ui_language.tr('computer.system_slot')}</b> · <code>/sys {USECOMPUTER_SLOT}</code>",
-            f"<b>{ui_language.tr('computer.alias')}</b> · <code>/usercomputer</code>",
             *capability_facts,
         ],
         consequence=consequence,
@@ -110,6 +109,6 @@ def get_usecomputer_examples_text() -> str:
         "<code>/usecomputer on</code>\n\n"
         f"{ui_language.tr('computer.example.nvivo')}\n\n"
         f"{ui_language.tr('computer.example.extension')}\n\n"
-        f"{ui_language.tr('computer.example.form')}\n\n"
-        f"{ui_language.tr('computer.alias')} · <code>/usercomputer</code>"
+        f"{ui_language.tr('computer.example.form')}"
     )
+# HASHI-Fingerprint: hfp_2cfd5e10d12f4636960c336e8aeef30b

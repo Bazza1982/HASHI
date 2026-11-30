@@ -366,14 +366,6 @@ def _runtime():
         return 0.25, 1
 
     runtime.send_long_message = _send_long_message
-    runtime._cos_enabled = False
-    runtime.cos_queries = []
-
-    async def _cos_query(text):
-        runtime.cos_queries.append(text)
-        return {"answered": False}
-
-    runtime.cos_query = _cos_query
     runtime.voice_replies = []
 
     async def _send_voice_reply(chat_id, text, request_id):
@@ -4537,7 +4529,6 @@ def test_persist_success_memory_skips_bridge_memory_and_handoff():
     assert runtime.project_chat_logger.exchanges == []
 
 
-
 @pytest.mark.asyncio
 async def test_backend_failure_delivery_exception_preserves_primary_terminal(monkeypatch):
     runtime = _runtime()
@@ -6004,32 +5995,6 @@ async def test_handle_success_delivery_buffered_transfer_deletes_stream_placehol
 
     assert runtime.suppressed == {"success": True, "text": "wrapped final text"}
     assert runtime.app.bot.deleted == [{"chat_id": 123, "message_id": 77}]
-
-
-@pytest.mark.asyncio
-async def test_handle_success_delivery_uses_cos_answer_without_hchat_route():
-    runtime = _runtime()
-    runtime._cos_enabled = True
-
-    async def _cos_query(text):
-        return {"answered": True, "response": "cos answer"}
-
-    runtime.cos_query = _cos_query
-
-    await runtime_pipeline.handle_success_delivery(
-        runtime,
-        _item(),
-        SimpleNamespace(text="core?"),
-        visible_text="visible?",
-        is_bridge_request=False,
-        session_reset_source="session_reset",
-        queued_at=datetime.now(),
-        queue_wait_s=0,
-        backend_elapsed_s=0,
-    )
-
-    assert runtime.sent_message["text"] == "cos answer"
-    assert runtime.hchat_routes == [("req-1", "cos answer")]
 
 
 @pytest.mark.asyncio

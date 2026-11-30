@@ -506,15 +506,6 @@ _COMPATIBILITY_ADAPTERS: tuple[dict[str, str], ...] = (
     },
 )
 
-_TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS: tuple[dict[str, str], ...] = (
-    {
-        "kind": "command_override",
-        "key": "logo",
-        "route": "connector_local",
-        "semantic": "terminal_logo_display",
-        "reason": "local_presentation",
-    },
-)
 
 _CONNECTORS: tuple[dict[str, Any], ...] = (
     {
@@ -524,10 +515,7 @@ _CONNECTORS: tuple[dict[str, Any], ...] = (
         "egress": ["text", "media", "voice", "command_result"],
         "running_media_delivery": "push",
         "canonical_feed": "persistent_session_events",
-        "customizations": (
-            *_TELEGRAM_PRESENTATION_CUSTOMIZATIONS,
-            *_TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS,
-        ),
+        "customizations": _TELEGRAM_PRESENTATION_CUSTOMIZATIONS,
     },
     {
         "id": "tui",
@@ -545,7 +533,6 @@ _CONNECTORS: tuple[dict[str, Any], ...] = (
         "egress": ["text", "media", "status", "approval"],
         "running_media_delivery": "pull",
         "canonical_feed": "persistent_session_events",
-        "customizations": _TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS,
     },
     {
         "id": "session_api",
@@ -554,7 +541,6 @@ _CONNECTORS: tuple[dict[str, Any], ...] = (
         "egress": ["text", "media", "voice", "status", "approval"],
         "running_media_delivery": "pull",
         "canonical_feed": "persistent_session_events",
-        "customizations": _TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS,
     },
     {
         "id": "hchat",
@@ -562,7 +548,6 @@ _CONNECTORS: tuple[dict[str, Any], ...] = (
         "ingress": ["message", "command", "media"],
         "egress": ["text", "media", "receipt"],
         "canonical_feed": "persistent_session_events",
-        "customizations": _TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS,
     },
     {
         "id": "remote",
@@ -570,7 +555,6 @@ _CONNECTORS: tuple[dict[str, Any], ...] = (
         "ingress": ["message", "command", "media", "receipt"],
         "egress": ["text", "media", "receipt"],
         "canonical_feed": "persistent_session_events",
-        "customizations": _TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS,
     },
     {
         "id": "exchange",
@@ -578,7 +562,6 @@ _CONNECTORS: tuple[dict[str, Any], ...] = (
         "ingress": ["message", "command", "media", "receipt"],
         "egress": ["text", "media", "receipt"],
         "canonical_feed": "persistent_session_events",
-        "customizations": _TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS,
     },
     {
         "id": "whatsapp",
@@ -586,10 +569,7 @@ _CONNECTORS: tuple[dict[str, Any], ...] = (
         "ingress": ["message", "command", "media", "control"],
         "egress": ["text", "receipt"],
         "canonical_feed": "persistent_session_events",
-        "customizations": (
-            *_WHATSAPP_COMMAND_CUSTOMIZATIONS,
-            *_TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS,
-        ),
+        "customizations": _WHATSAPP_COMMAND_CUSTOMIZATIONS,
     },
     {
         "id": "external",
@@ -598,7 +578,6 @@ _CONNECTORS: tuple[dict[str, Any], ...] = (
         "egress": ["text", "media", "status", "approval"],
         "running_media_delivery": "pull",
         "canonical_feed": "persistent_session_events",
-        "customizations": _TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS,
     },
     {
         "id": "internal",
@@ -613,7 +592,6 @@ _CONNECTORS: tuple[dict[str, Any], ...] = (
         "ingress": ["message", "command", "callback", "media", "voice", "control", "approval", "ack"],
         "egress": ["text", "media", "voice", "command_result", "status", "card", "receipt"],
         "canonical_feed": "persistent_session_events",
-        "customizations": _TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS,
     },
     {
         "id": "agentpresence",
@@ -834,17 +812,13 @@ def registered_connector_id(connector_id: str) -> str:
 
 
 def _effective_customizations(descriptor: Mapping[str, Any]) -> list[dict[str, str]]:
-    """Project mandatory terminal restrictions for every non-TUI Connector."""
+    """Return the registered semantic exceptions for one Connector.
 
-    rules = {
-        (item["kind"], item["key"]): item
-        for item in _normalize_customizations(descriptor.get("customizations"))
-    }
-    if descriptor["id"] != "tui":
-        # Third-party registration cannot opt back into server-terminal effects.
-        for item in _TERMINAL_LOCAL_COMMAND_CUSTOMIZATIONS:
-            rules[(item["kind"], item["key"])] = dict(item)
-    return list(rules.values())
+    The last mandatory terminal-only projection (the retired ``/logo``
+    command) is gone; semantic exceptions now come from the descriptor alone.
+    """
+
+    return _normalize_customizations(descriptor.get("customizations"))
 
 
 def get_connector_customization(

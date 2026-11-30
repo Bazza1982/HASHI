@@ -906,10 +906,32 @@ async def test_telegram_connector_local_command_persists_canonical_failed_result
         return True
 
     monkeypatch.setattr(FlexibleAgentRuntime, "_telegram_channel_allowed", allow_channel)
+
+    # Independent test double: the production registry no longer declares any
+    # connector-local command (the retired /logo entry is gone), so the audit
+    # rule is exercised with its own synthetic override instead of a real name.
+    from orchestrator import frontend_connector_registry
+
+    def _only_synthetic_is_connector_local(connector_id, *, kind, key):
+        if key == "zlocalcmd":
+            return {
+                "kind": kind,
+                "key": key,
+                "route": "connector_local",
+                "semantic": "synthetic_local_command",
+                "reason": "test_double",
+            }
+        return None
+
+    monkeypatch.setattr(
+        frontend_connector_registry,
+        "get_connector_customization",
+        _only_synthetic_is_connector_local,
+    )
     runtime = _TelegramRuntime()
 
     message = SimpleNamespace(
-        message_id=404, text="/logo", date=datetime.now(timezone.utc)
+        message_id=404, text="/zlocalcmd", date=datetime.now(timezone.utc)
     )
     update = SimpleNamespace(
         update_id=700404,
@@ -919,7 +941,11 @@ async def test_telegram_connector_local_command_persists_canonical_failed_result
         message=message,
         callback_query=None,
     )
-    wrapped = FlexibleAgentRuntime._wrap_cmd(runtime, "logo", FlexibleAgentRuntime.cmd_logo.__get__(runtime))
+
+    async def _never_dispatched(_update, _context):
+        raise AssertionError("connector-local commands must be rejected before dispatch")
+
+    wrapped = FlexibleAgentRuntime._wrap_cmd(runtime, "zlocalcmd", _never_dispatched)
     await wrapped(update, SimpleNamespace(args=[]))
 
     store = runtime_session.ensure_store(runtime)
@@ -933,4 +959,9 @@ async def test_telegram_connector_local_command_persists_canonical_failed_result
     assert cmd_events[0]["detail"]["result"]["ok"] is False
     assert cmd_events[0]["detail"]["result"]["error_code"] == "connector_local_command"
     assert len(replies) == 1
-    assert replies[0] == ui_language.tr("runtime.logo_terminal_only")
+    assert replies[0] == ui_language.tr(
+        "runtime.connector_local_unsupported",
+        command="zlocalcmd",
+        locale="en",
+    )
+# HASHI-Fingerprint: hfp_7b0c8f4e587b45fba88a507399182eb5
