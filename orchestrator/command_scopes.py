@@ -19,7 +19,7 @@ Design rules:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 SCOPE_AGENT = "agent"
 SCOPE_GLOBAL = "global"
@@ -31,6 +31,12 @@ PANEL_GLOBAL = "global"
 VALID_PANELS = frozenset({PANEL_AGENT, PANEL_GLOBAL})
 
 CATALOG_CONTRACT = {"type": "hashi.command-catalog", "version": 1}
+
+# Template placeholder for "the Agent this panel is scoped to".  An action that
+# carries it is bound to the panel's own Agent: the frontend substitutes the
+# Agent id it is showing, and the backend refuses an Agent-panel invocation
+# whose target is a different Agent.
+AGENT_TARGET_PLACEHOLDER = "{agent}"
 
 
 @dataclass(frozen=True)
@@ -130,7 +136,9 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
         scope=SCOPE_BOTH,
         panel_category="lifecycle",
         agent_actions=(
-            _a("clone_this", "/clone", label="panel.action.clone.agent", needs_input=True),
+            # The per-Agent panel clones *this* Agent: the target is bound by the
+            # ``{agent}`` placeholder so the panel can never clone a sibling.
+            _a("clone_this", "/clone {agent}", label="panel.action.clone.agent"),
         ),
         global_actions=(
             _a("clone_target", "/clone", label="panel.action.clone.global", needs_input=True),
@@ -144,8 +152,10 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
             _a("run", "/cron run", label="panel.action.cron.agent_run", needs_input=True),
         ),
         global_actions=(
-            _a("list", "/cron list", label="panel.action.cron.global_list"),
-            _a("run", "/cron run", label="panel.action.cron.global_run", needs_input=True),
+            # Instance-wide forms: the global panel must reach every Agent's
+            # scheduler, not only the Agent whose runtime serves the request.
+            _a("list", "/cron list all", label="panel.action.cron.global_list"),
+            _a("run", "/cron run all", label="panel.action.cron.global_run", needs_input=True),
         ),
     ),
     "debug": CommandScopeSpec(
@@ -172,10 +182,10 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
             ),
         ),
         global_actions=(
-            _a("list", "/heartbeat list", label="panel.action.heartbeat.global_list"),
+            _a("list", "/heartbeat list all", label="panel.action.heartbeat.global_list"),
             _a(
                 "run",
-                "/heartbeat run",
+                "/heartbeat run all",
                 label="panel.action.heartbeat.global_run",
                 needs_input=True,
             ),
@@ -211,7 +221,9 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
         panel_category="lifecycle",
         danger_confirm=True,
         agent_actions=(
-            _a("move_this", "/move", label="panel.action.move.agent", needs_input=True),
+            # Moving *this* Agent: the source Agent is bound, the panel only
+            # supplies the destination instance.
+            _a("move_this", "/move {agent}", label="panel.action.move.agent", needs_input=True),
         ),
         global_actions=(
             _a("move_any", "/move", label="panel.action.move.global", needs_input=True),
@@ -374,37 +386,67 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
     "long": _simple(SCOPE_AGENT, "input"),
 }
 
+# Argument prefixes that identify which variant of a dual-scope command is
+# being invoked.  A one-element prefix is the old "first argument" rule; a
+# longer prefix lets a command whose global form is a suffix of its Agent form
+# (``/cron list`` vs ``/cron list all``) be judged exactly instead of by head
+# only.
+_PanelPrefixes = tuple[tuple[str, ...], ...]
+
 # Actions in the Agent panel may never reach a global-only variant of the same
-# command.  Keys are command names; values restrict the first argument (or any
-# argument, for the "contains" form) to the panel's own surface.
-_AGENT_PANEL_BLOCKED_HEADS: dict[str, frozenset[str]] = {
-    "reboot": frozenset({"max"}),
-    "telegram": frozenset({"on", "off", "silent", "global"}),
-    "sys": frozenset({"global"}),
-    "askme": frozenset({"global"}),
-    "jobs": frozenset({"all"}),
-    "status": frozenset({"all", "full", "more"}),
-    "meter": frozenset({"summary", "provider"}),
-    "skill": frozenset({"find", "install", "link", "validate", "rescan", "delete"}),
-    "debug": frozenset({"on", "off"}),
+# command.
+_AGENT_PANEL_BLOCKED_PREFIXES: dict[str, _PanelPrefixes] = {
+    "reboot": (("max",),),
+    "telegram": (("on",), ("off",), ("silent",), ("global",)),
+    "sys": (("global",),),
+    "askme": (("global",),),
+    "jobs": (("all",),),
+    "status": (("all",), ("full",), ("more",)),
+    "meter": (("summary",), ("provider",)),
+    "skill": (
+        ("find",),
+        ("install",),
+        ("link",),
+        ("validate",),
+        ("rescan",),
+        ("delete",),
+    ),
+    "debug": (("on",), ("off",)),
+    "cron": (("list", "all"), ("run", "all")),
+    "heartbeat": (("list", "all"), ("run", "all")),
 }
 
-_GLOBAL_PANEL_REQUIRED_HEADS: dict[str, frozenset[str]] = {
-    "reboot": frozenset({"max", "status"}),
-    "telegram": frozenset({"on", "off", "silent"}),
-    "sys": frozenset({"global"}),
-    "askme": frozenset({"global"}),
-    "jobs": frozenset({"all"}),
-    "status": frozenset({"all", "full", "more"}),
-    "meter": frozenset({"summary", "provider"}),
-    "skill": frozenset({"find", "install", "link", "validate", "rescan", "delete"}),
-    "debug": frozenset({"on", "off"}),
+# A global-panel action must state its instance-wide variant; a bare or
+# Agent-local form stays on the per-Agent panel.
+_GLOBAL_PANEL_REQUIRED_PREFIXES: dict[str, _PanelPrefixes] = {
+    "reboot": (("max",), ("status",)),
+    "telegram": (("on",), ("off",), ("silent",)),
+    "sys": (("global",),),
+    "askme": (("global",),),
+    "jobs": (("all",),),
+    "status": (("all",), ("full",), ("more",)),
+    "meter": (("summary",), ("provider",)),
+    "skill": (
+        ("find",),
+        ("install",),
+        ("link",),
+        ("validate",),
+        ("rescan",),
+        ("delete",),
+    ),
+    "debug": (("on",), ("off",)),
+    "cron": (("list", "all"), ("run", "all")),
+    "heartbeat": (("list", "all"), ("run", "all")),
 }
 
-_GLOBAL_PANEL_BLOCKED_HEADS: dict[str, frozenset[str]] = {
-    "reboot": frozenset({"min", "same"}),
-    "telegram": frozenset({"disconnect"}),
+_GLOBAL_PANEL_BLOCKED_PREFIXES: dict[str, _PanelPrefixes] = {
+    "reboot": (("min",), ("same",)),
+    "telegram": (("disconnect",),),
 }
+
+# Sub-commands that browse or resume rather than act on an Agent other than the
+# panel's own; they are allowed through the Agent-panel target binding.
+_AGENT_TARGET_NEUTRAL_HEADS = frozenset({"list", "continue", "finalize"})
 
 
 def scope_spec(name: str) -> CommandScopeSpec | None:
@@ -448,19 +490,42 @@ def _attach(spec: Any, entry: CommandScopeSpec) -> Any:
 
 
 def annotate_runtime_command(command: Any) -> Any:
-    """Fill panel metadata on a runtime command when it carries none yet."""
+    """Fill panel metadata on a runtime command from the authoritative table.
 
-    if getattr(command, "scope", None):
-        return command
+    The table is the only answer, so a runtime command carries exactly the same
+    scope *and* the same panel actions as the matching ``CommandSpec``.  Nothing
+    is left for the catalog to re-derive, which is why a runtime-registered
+    dual-scope command (``/askme``, ``/telegram``) can be inspected directly
+    instead of only through the HTTP payload.
+    """
+
     entry = scope_spec(getattr(command, "name", ""))
     if entry is None:
         return command
+    fields = getattr(command, "__dataclass_fields__", {})
+    changes: dict[str, Any] = {
+        "scope": entry.scope,
+        "panel_category": entry.panel_category,
+        "panel_visible": entry.panel_visible,
+        "danger_confirm": entry.danger_confirm,
+        "agent_actions": entry.agent_actions,
+        "global_actions": entry.global_actions,
+    }
     return replace(
-        command,
-        scope=entry.scope,
-        panel_category=entry.panel_category,
-        panel_visible=entry.panel_visible,
-        danger_confirm=entry.danger_confirm,
+        command, **{key: value for key, value in changes.items() if key in fields}
+    )
+
+
+def agent_target_bound_commands() -> frozenset[str]:
+    """Commands whose per-Agent action names its target through ``{agent}``."""
+
+    return frozenset(
+        name
+        for name, entry in COMMAND_SCOPE_TABLE.items()
+        if any(
+            AGENT_TARGET_PLACEHOLDER in action.command_template
+            for action in entry.agent_actions
+        )
     )
 
 
@@ -513,6 +578,14 @@ def validate_scope_catalog(spec_names: Iterable[str], runtime_names: Iterable[st
                         f"/{name}: {panel} action {action.action_id!r} template "
                         f"{action.command_template!r} does not target /{name}"
                     )
+    for name in sorted(agent_target_bound_commands() & table):
+        entry = COMMAND_SCOPE_TABLE[name]
+        for action in entry.global_actions:
+            if AGENT_TARGET_PLACEHOLDER in action.command_template:
+                errors.append(
+                    f"/{name}: global action {action.action_id!r} must not bind "
+                    f"the per-Agent {AGENT_TARGET_PLACEHOLDER} placeholder"
+                )
     return errors
 
 
@@ -538,25 +611,65 @@ def check_panel_scope(command: str, arguments: Iterable[str], panel: str) -> str
     if selected == PANEL_GLOBAL and entry.scope == SCOPE_AGENT:
         return "command_not_in_panel"
 
-    heads = [
+    tokens = [
         str(argument).strip().casefold()
         for argument in arguments
         if str(argument).strip()
     ]
-    head = heads[0] if heads else ""
     if selected == PANEL_AGENT:
-        blocked = _AGENT_PANEL_BLOCKED_HEADS.get(name, frozenset())
-        if head in blocked:
+        blocked = _AGENT_PANEL_BLOCKED_PREFIXES.get(name, ())
+        if _matches_any_prefix(tokens, blocked):
             return "action_requires_global_panel"
     else:
-        blocked = _GLOBAL_PANEL_BLOCKED_HEADS.get(name, frozenset())
-        if head in blocked:
+        blocked = _GLOBAL_PANEL_BLOCKED_PREFIXES.get(name, ())
+        if _matches_any_prefix(tokens, blocked):
             return "action_requires_agent_panel"
-        required = _GLOBAL_PANEL_REQUIRED_HEADS.get(name)
-        if required is not None and head not in required:
+        required = _GLOBAL_PANEL_REQUIRED_PREFIXES.get(name)
+        if required is not None and not _matches_any_prefix(tokens, required):
             # A global-panel action must state its instance-wide variant; a bare
             # or agent-local form stays on the per-Agent panel.
             return "action_requires_global_panel"
+    return None
+
+
+def _matches_any_prefix(
+    tokens: list[str], prefixes: _PanelPrefixes
+) -> bool:
+    return any(tokens[: len(prefix)] == list(prefix) for prefix in prefixes)
+
+
+def check_panel_agent_target(
+    command: str,
+    arguments: Iterable[str],
+    panel: str,
+    agent_id: str | None,
+) -> str | None:
+    """Return an error code when an Agent-panel action targets another Agent.
+
+    The per-Agent panel speaks for exactly one Agent.  Commands whose Agent
+    action binds ``{agent}`` (``/clone``, ``/move``) therefore may only name the
+    Agent the panel is showing.  The browse/resume forms (``list``,
+    ``continue``, ``finalize``) name no target and stay allowed.
+    """
+
+    name = str(command or "").strip().casefold()
+    selected = str(panel or "").strip().casefold()
+    if selected != PANEL_AGENT:
+        return None
+    if name not in agent_target_bound_commands():
+        return None
+    tokens = [
+        str(argument).strip()
+        for argument in arguments
+        if str(argument).strip()
+    ]
+    if not tokens or tokens[0].casefold() in _AGENT_TARGET_NEUTRAL_HEADS:
+        return None
+    target = str(agent_id or "").strip()
+    if not target:
+        return "agent_target_unresolved"
+    if tokens[0].casefold() != target.casefold():
+        return "action_target_must_be_current_agent"
     return None
 
 
@@ -603,6 +716,7 @@ def _catalog_entry(
     alias_of: str | None,
     guide: Any,
     locale: str,
+    agent_available: bool = True,
 ) -> tuple[dict[str, Any], bool, bool]:
     agent_actions = [
         _action_payload(action, PANEL_AGENT, locale) for action in entry.agent_actions
@@ -610,7 +724,11 @@ def _catalog_entry(
     global_actions = [
         _action_payload(action, PANEL_GLOBAL, locale) for action in entry.global_actions
     ]
-    in_agent = entry.panel_visible and entry.scope in {SCOPE_AGENT, SCOPE_BOTH}
+    in_agent = (
+        entry.panel_visible
+        and entry.scope in {SCOPE_AGENT, SCOPE_BOTH}
+        and agent_available
+    )
     in_global = entry.panel_visible and entry.scope in {SCOPE_GLOBAL, SCOPE_BOTH}
     if in_agent and not agent_actions:
         agent_actions = [_default_action(name, description, guide, PANEL_AGENT)]
@@ -627,6 +745,7 @@ def _catalog_entry(
         "menu_visible": menu_visible,
         "alias_of": alias_of,
         "source": source,
+        "available": {"agent": bool(agent_available), "global": True},
         "panels": {"agent": in_agent, "global": in_global},
         "actions": {"agent": agent_actions, "global": global_actions},
     }
@@ -638,6 +757,7 @@ def build_command_catalog(
     locale: str | None = None,
     panel: str | None = None,
     runtime_commands: Iterable[Any] = (),
+    agent_available: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """Build the public, read-only command catalog for the two panels.
 
@@ -645,6 +765,12 @@ def build_command_catalog(
     names.  They are merged with the static specs so panel-only commands that
     live in command modules (``/askme``, ``/telegram``, ...) appear exactly
     once, with the same authoritative scope row.
+
+    ``agent_available`` is the calling Agent's own "may this Agent run this
+    command" judgement (the runtime's existing command policy).  When it is
+    given, a per-Agent entry it rejects leaves the Agent panel, so the panel
+    never offers a button the backend will refuse.  The global panel is not
+    filtered by one Agent's policy.
     """
 
     from orchestrator import ui_language
@@ -669,13 +795,29 @@ def build_command_catalog(
 
     resolved_locale = ui_language.normalize_locale(locale or ui_language.DEFAULT_LOCALE)
 
+    def _agent_allowed(name: str) -> bool:
+        if agent_available is None:
+            return True
+        try:
+            return bool(agent_available(name))
+        except Exception:  # pragma: no cover - a broken policy must not lie
+            return False
+
     commands: list[dict[str, Any]] = []
     agent_panel: list[str] = []
     global_panel: list[str] = []
     counts = {SCOPE_AGENT: 0, SCOPE_GLOBAL: 0, SCOPE_BOTH: 0}
 
+    agent_hidden: list[str] = []
+
     def _emit(payload: dict[str, Any], in_agent: bool, in_global: bool) -> None:
         counts[payload["scope"]] += 1
+        if (
+            payload["panel_visible"]
+            and payload["scope"] in {SCOPE_AGENT, SCOPE_BOTH}
+            and not payload["available"]["agent"]
+        ):
+            agent_hidden.append(payload["name"])
         if in_agent:
             agent_panel.append(payload["name"])
         if in_global:
@@ -703,6 +845,7 @@ def build_command_catalog(
             alias_of=spec.alias_of,
             guide=spec.guide,
             locale=resolved_locale,
+            agent_available=_agent_allowed(spec.name),
         )
         _emit(payload, in_agent, in_global)
 
@@ -728,6 +871,7 @@ def build_command_catalog(
             alias_of=None,
             guide=None,
             locale=resolved_locale,
+            agent_available=_agent_allowed(name),
         )
         _emit(payload, in_agent, in_global)
 
@@ -754,6 +898,10 @@ def build_command_catalog(
             SCOPE_GLOBAL: counts[SCOPE_GLOBAL],
             SCOPE_BOTH: counts[SCOPE_BOTH],
             "total": sum(counts.values()),
+        },
+        "agent_filter": {
+            "applied": agent_available is not None,
+            "hidden": agent_hidden,
         },
         "panels": {"agent": agent_panel, "global": global_panel},
         "commands": commands,

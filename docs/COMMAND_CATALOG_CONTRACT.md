@@ -19,7 +19,7 @@ Query parameters (all optional):
 | --- | --- | --- |
 | `locale` | `en`, `zh-CN`, `zh-TW`, … | Localizes command descriptions, category labels and action labels. |
 | `panel` | `agent`, `global` | Returns only commands that panel may render. Default: all. |
-| `agent_id` | an Agent in this instance | Echoed back as `agent_id`; an unknown Agent is `404 agent_not_found`. |
+| `agent_id` | an Agent in this instance | Names the Agent whose panel is being built. An unknown Agent is `404 agent_not_found`. When given, the Agent's own command policy decides what the Agent panel may offer. |
 
 Response (200):
 
@@ -45,6 +45,7 @@ Response (200):
       "menu_visible": true,
       "alias_of": null,
       "source": "spec",
+      "available": {"agent": true, "global": true},
       "panels": {"agent": true, "global": true},
       "actions": {
         "agent": [
@@ -87,6 +88,21 @@ Field notes:
   before sending. Commands without explicit actions get one `invoke` action.
 * `source` — `spec` for the static command table, `runtime` for commands that a
   command module registers at runtime.
+* `available.<panel>` — whether that panel may offer the command for the Agent
+  the request named. Only the Agent panel is narrowed: it reflects the Agent's
+  own command policy, and a command that policy rejects keeps its row but
+  leaves `panels.agent` and the Agent panel list, so the panel never offers a
+  button whose execution the backend would refuse. Without `agent_id` nothing
+  is narrowed.
+* `agent_filter` — `{"applied": bool, "hidden": [...]}`: whether an Agent
+  policy was applied, and which commands it removed from the Agent panel.
+* `{agent}` in a `command_template` — the Agent this panel is scoped to. The
+  panel substitutes the Agent id it is showing. `/clone {agent}` and
+  `/move {agent}` bind their target this way; see below.
+* Instance-wide scheduling states its variant: the global panel sends
+  `/cron list all`, `/cron run all <job_id>`, `/heartbeat list all` and
+  `/heartbeat run all <job_id>`, exactly as `/jobs all` already did. The bare
+  forms stay on the per-Agent panel and keep their per-Agent behaviour.
 
 Errors: `401 not_authenticated`, `404 agent_not_found`,
 `400 command_catalog_query_invalid` (unsupported `panel`).
@@ -110,9 +126,22 @@ arguments against that panel *before* touching Session state:
   `400 action_requires_global_panel`;
 * an Agent-local variant from the `global` panel (for example `/reboot min`,
   `/telegram disconnect`) → `400 action_requires_agent_panel`.
+* an Agent-panel action whose target is another Agent (for example
+  `/clone mimi` while the Session belongs to `lily`) →
+  `400 action_target_must_be_current_agent`.
 
-The check runs on the *re-parsed* command line, so whitespace cannot hide a
-global-only argument. Omitting `panel_scope` keeps every existing caller's
+The per-Agent panel speaks for exactly one Agent, so every action it offers is
+bound to that Agent. `/clone` and `/move` name their target explicitly, and the
+binding is enforced on both sides: the catalog publishes `/clone {agent}`, and
+an Agent-panel invocation whose first argument is not the Session's own Agent is
+refused before anything executes. The browse and resume forms (`list`,
+`continue`, `finalize`) name no target and stay allowed. The global panel is
+not bound; it may name any Agent.
+
+The scope check runs on the *re-parsed* command line, so whitespace cannot hide
+a global-only argument. It runs before Session state is touched; the action
+target check has to run after the Session resolves (that is where the owning
+Agent is known) and still before any command executes. Omitting `panel_scope` keeps every existing caller's
 behaviour unchanged (Telegram, TUI and older Workbench builds).
 
 Commands that are not in the authoritative table (local command extensions)

@@ -8186,20 +8186,39 @@ class FlexibleAgentRuntime:
                 update, ui_language.tr("jobs.scheduler_unconfigured")
             )
             return
-        if not args or args[0].strip().lower() in {"list", "show"}:
+        # ``list all`` / ``run all <task>`` are the instance-wide forms the
+        # control panel offers; the bare forms stay on this Agent.  Mirrors
+        # ``/jobs all`` so both panels use one wording for one idea.
+        raw = [str(item) for item in (args or [])]
+        words = [item.strip().lower() for item in raw]
+        if not raw or words[0] in {"list", "show"}:
             from orchestrator.runtime_jobs import _build_jobs_with_buttons
-            text, markup = _build_jobs_with_buttons(self, self.name, self.skill_manager, filter_agent=self.name)
+            instance_wide = words[1:2] == ["all"]
+            text, markup = _build_jobs_with_buttons(
+                self,
+                self.name,
+                self.skill_manager,
+                filter_agent=None if instance_wide else self.name,
+            )
             await self._reply_text(update, text, parse_mode="HTML", reply_markup=markup)
             return
-        if args[0].strip().lower() != "run" or len(args) < 2:
+        if words[0] != "run":
             await self._reply_text(
                 update,
                 ui_language.tr("jobs.usage_kind", kind=kind),
             )
             return
-        task_id = args[1].strip()
+        instance_wide = words[1:2] == ["all"]
+        offset = 2 if instance_wide else 1
+        if len(raw) <= offset or not raw[offset].strip():
+            await self._reply_text(
+                update,
+                ui_language.tr("jobs.usage_kind", kind=kind),
+            )
+            return
+        task_id = raw[offset].strip()
         job = self.skill_manager.get_job(kind, task_id)
-        if not job or job.get("agent") != self.name:
+        if not job or (not instance_wide and job.get("agent") != self.name):
             await self._reply_text(
                 update,
                 ui_language.tr(
@@ -8209,11 +8228,27 @@ class FlexibleAgentRuntime:
                 ),
             )
             return
+        owner = str(job.get("agent") or "")
+        target_runtime = self
+        if instance_wide and owner and owner != self.name:
+            # A global action runs another Agent's job in *that* Agent's
+            # runtime; this runtime only routes it.
+            kernel = getattr(self, "orchestrator", None)
+            runtime_map = getattr(kernel, "_runtime_map", None)
+            target_runtime = (
+                runtime_map().get(owner) if callable(runtime_map) else None
+            )
+            if target_runtime is None:
+                await self._reply_text(
+                    update,
+                    ui_language.tr("jobs.agent_offline", agent=owner),
+                )
+                return
         await self._reply_text(
             update,
             ui_language.tr("jobs.running_kind", kind=kind, task_id=task_id),
         )
-        await self._run_job_now(job, kind=kind)
+        await target_runtime._run_job_now(job, kind=kind)
 
     async def cmd_cron(self, update: Update, context: Any):
         await self._handle_job_command(update, "cron", list(context.args or []))

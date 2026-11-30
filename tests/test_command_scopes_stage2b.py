@@ -17,9 +17,11 @@ from orchestrator.command_scopes import (
     SCOPE_GLOBAL,
     build_command_catalog,
     check_panel_scope,
+    scope_spec,
     validate_scope_catalog,
 )
 from orchestrator.command_specs import COMMAND_SPECS
+from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
 from orchestrator.session_store import SessionStore
 from orchestrator.workbench_api import WorkbenchApiServer
 
@@ -294,4 +296,386 @@ async def test_command_endpoint_rejects_a_global_action_from_the_agent_panel(
         session["session_id"], owner_id=owner
     )
     assert runs == []
+
+
+# --- Round 2 rework: real availability, per-panel actions, bound targets -----
+
+
+class _PolicyRuntime:
+    """A runtime whose own command policy decides what this Agent may run."""
+
+    def __init__(self, name: str, blocked: set[str]) -> None:
+        self.name = name
+        self._blocked = blocked
+        self.backend_ready = True
+
+    def _is_command_allowed(self, command: str) -> bool:
+        return str(command or "").lstrip("/").casefold() not in self._blocked
+
+    def get_runtime_metadata(self) -> dict:
+        return {"id": self.name, "display_name": self.name.title(), "online": True}
+
+
+def _policy_server(tmp_path, blocked: set[str]) -> WorkbenchApiServer:
+    path = tmp_path / "agents.json"
+    path.write_text(
+        json.dumps(
+            {"global": {"instance_id": "TEST"}, "agents": [{"name": "agent1"}]}
+        ),
+        encoding="utf-8",
+    )
+    global_config = SimpleNamespace(
+        bridge_home=tmp_path,
+        project_root=tmp_path,
+        instance_id="TEST",
+        authorized_id=7,
+        workbench_port=0,
+        api_gateway_port=0,
+        deployment_profile="personal",
+        persistent_session_v1=True,
+    )
+    return WorkbenchApiServer(
+        config_path=path,
+        runtimes=[_PolicyRuntime("agent1", blocked)],
+        global_config=global_config,
+        reconcile_session_runs=False,
+    )
+
+
+def test_agent_catalog_offers_only_what_that_agent_may_run() -> None:
+    runtime_commands = load_runtime_commands()
+    blocked = {"status", "steer"}
+
+    def _allowed(name: str) -> bool:
+        return name not in blocked
+
+    filtered = build_command_catalog(
+        runtime_commands=runtime_commands, agent_available=_allowed
+    )
+    rows = {row["name"]: row for row in filtered["commands"]}
+    assert rows["status"]["available"]["agent"] is False
+    assert rows["status"]["panels"]["agent"] is False
+    assert "status" not in filtered["panels"]["agent"]
+    assert "steer" not in filtered["panels"]["agent"]
+    # The global panel is not narrowed by one Agent's own policy.
+    assert rows["status"]["available"]["global"] is True
+    assert "status" in filtered["panels"]["global"]
+    assert filtered["agent_filter"] == {
+        "applied": True,
+        "hidden": sorted(blocked),
+    }
+
+    agent_panel = build_command_catalog(
+        panel="agent", runtime_commands=runtime_commands, agent_available=_allowed
+    )
+    assert "status" not in {row["name"] for row in agent_panel["commands"]}
+
+    # Without a per-Agent judgement nothing is hidden and nothing is claimed.
+    plain = build_command_catalog(runtime_commands=runtime_commands)
+    assert plain["agent_filter"] == {"applied": False, "hidden": []}
+    assert "status" in plain["panels"]["agent"]
+
+
+@pytest.mark.asyncio
+async def test_catalog_endpoint_uses_the_named_agents_own_policy(tmp_path) -> None:
+    server = _policy_server(tmp_path, {"status"})
+    async with TestClient(TestServer(server.app)) as client:
+        response = await client.get(
+            "/api/commands/catalog", params={"agent_id": "agent1"}
+        )
+        assert response.status == 200
+        payload = await response.json()
+        assert payload["agent_available"] is True
+        assert payload["agent_filter"]["applied"] is True
+        rows = {row["name"]: row for row in payload["commands"]}
+        # /status is disabled by this Agent's policy: the panel must not offer it.
+        assert rows["status"]["panels"]["agent"] is False
+        assert "status" not in payload["panels"]["agent"]
+        assert "status" in payload["panels"]["global"]
+        # Everything it may still run is present.
+        assert "steer" in payload["panels"]["agent"]
+
+        # Without an Agent the catalog stays a neutral description.
+        response = await client.get("/api/commands/catalog")
+        payload = await response.json()
+        assert payload["agent_filter"]["applied"] is False
+        assert "status" in payload["panels"]["agent"]
+
+
+def test_scheduling_actions_differ_between_the_two_panels() -> None:
+    rows = {
+        row["name"]: row
+        for row in build_command_catalog(runtime_commands=load_runtime_commands())[
+            "commands"
+        ]
+    }
+    for name in ("cron", "heartbeat"):
+        agent_templates = [
+            action["command_template"] for action in rows[name]["actions"]["agent"]
+        ]
+        global_templates = [
+            action["command_template"] for action in rows[name]["actions"]["global"]
+        ]
+        assert global_templates == [f"/{name} list all", f"/{name} run all"]
+        assert f"/{name} list all" not in agent_templates
+        assert f"/{name} run all" not in agent_templates
+
+
+@pytest.mark.parametrize(
+    "command,arguments,panel,expected",
+    [
+        # The instance-wide scheduling views are global-panel only.
+        ("cron", ["list", "all"], "global", None),
+        ("cron", ["run", "all"], "global", None),
+        ("heartbeat", ["list", "all"], "global", None),
+        ("heartbeat", ["run", "all"], "global", None),
+        ("cron", ["list", "all"], "agent", "action_requires_global_panel"),
+        ("cron", ["run", "all"], "agent", "action_requires_global_panel"),
+        ("heartbeat", ["list", "all"], "agent", "action_requires_global_panel"),
+        # A bare listing stays on the Agent panel.
+        ("cron", ["list"], "agent", None),
+        ("cron", ["list"], "global", "action_requires_global_panel"),
+        ("heartbeat", ["run", "hb-1"], "agent", None),
+        ("heartbeat", ["run", "hb-1"], "global", "action_requires_global_panel"),
+    ],
+)
+def test_scheduling_panel_boundary(command, arguments, panel, expected) -> None:
+    assert check_panel_scope(command, arguments, panel) == expected
+
+
+@pytest.mark.parametrize(
+    "command,arguments,panel,agent_id,expected",
+    [
+        ("clone", ["lily"], "agent", "lily", None),
+        ("clone", ["mimi"], "agent", "lily", "action_target_must_be_current_agent"),
+        ("clone", ["MIMI"], "agent", "lily", "action_target_must_be_current_agent"),
+        ("move", ["lily", "HASHI8"], "agent", "lily", None),
+        ("move", ["mimi", "HASHI8"], "agent", "lily", "action_target_must_be_current_agent"),
+        # Browse/resume forms name no target.
+        ("clone", ["list"], "agent", "lily", None),
+        ("move", ["continue", "tok"], "agent", "lily", None),
+        # The global panel may act on any Agent.
+        ("clone", ["mimi"], "global", "lily", None),
+        ("move", ["mimi", "HASHI8"], "global", "lily", None),
+        # Commands that do not bind a target are untouched.
+        ("reboot", ["min"], "agent", "lily", None),
+    ],
+)
+def test_agent_panel_binds_clone_and_move_targets(
+    command, arguments, panel, agent_id, expected
+) -> None:
+    from orchestrator.command_scopes import check_panel_agent_target
+
+    assert check_panel_agent_target(command, arguments, panel, agent_id) == expected
+
+
+def test_agent_target_binding_covers_exactly_the_bound_commands() -> None:
+    from orchestrator.command_scopes import agent_target_bound_commands
+
+    assert agent_target_bound_commands() == {"clone", "move"}
+    rows = {
+        row["name"]: row
+        for row in build_command_catalog(runtime_commands=load_runtime_commands())[
+            "commands"
+        ]
+    }
+    for name in ("clone", "move"):
+        agent_templates = [
+            action["command_template"] for action in rows[name]["actions"]["agent"]
+        ]
+        assert all("{agent}" in template for template in agent_templates)
+        assert all("{agent}" not in action["command_template"] for action in rows[name]["actions"]["global"])
+    # No other command hides its target behind the placeholder.
+    for name, row in rows.items():
+        if name in {"clone", "move"}:
+            continue
+        for panel in ("agent", "global"):
+            for action in row["actions"][panel]:
+                assert "{agent}" not in action["command_template"], (name, panel)
+
+
+@pytest.mark.asyncio
+async def test_command_endpoint_binds_the_agent_panel_to_its_own_agent(tmp_path) -> None:
+    server = _server(tmp_path)
+    owner = SessionStore.owner_id_for(server.global_config)
+    session = server.session_store.create_session(owner_id=owner, agent_id="agent1")
+
+    async with TestClient(TestServer(server.app)) as client:
+        async def invoke(command: str, arguments: list[str], panel: str):
+            return await client.post(
+                f"/api/v1/sessions/{session['session_id']}/commands",
+                json={
+                    "command": command,
+                    "arguments": arguments,
+                    "client_id": "client-stage2b-0001",
+                    "request_id": f"request-bind-{panel}-{command}-{'-'.join(arguments)}",
+                    "ui_locale": "en",
+                    "context_generation": int(session["context_generation"] or 1),
+                    "panel_scope": panel,
+                },
+            )
+
+        response = await invoke("clone", ["somebody-else"], "agent")
+        assert response.status == 400
+        assert (
+            await response.json()
+        )["error_code"] == "action_target_must_be_current_agent"
+
+        response = await invoke("move", ["somebody-else", "HASHI8"], "agent")
+        assert response.status == 400
+        assert (
+            await response.json()
+        )["error_code"] == "action_target_must_be_current_agent"
+
+        response = await invoke("cron", ["list", "all"], "agent")
+        assert response.status == 400
+        assert (await response.json())["error_code"] == "action_requires_global_panel"
+
+    runs = server.session_store.recent_session_runs(
+        session["session_id"], owner_id=owner
+    )
+    assert runs == []
+
+
+def test_runtime_registered_commands_carry_both_panel_action_lists() -> None:
+    commands = {command.name: command for command in load_runtime_commands()}
+    for name in ("askme", "telegram"):
+        command = commands[name]
+        assert command.scope == SCOPE_BOTH, name
+        entry = scope_spec(name)
+        assert entry is not None
+        assert command.agent_actions == entry.agent_actions, name
+        assert command.global_actions == entry.global_actions, name
+        assert command.agent_actions, name
+        assert command.global_actions, name
+    # The registered objects and the HTTP catalog must not hold two answers.
+    payload = build_command_catalog(runtime_commands=load_runtime_commands())
+    rows = {row["name"]: row for row in payload["commands"]}
+    for name in ("askme", "telegram"):
+        for panel in ("agent", "global"):
+            assert [action["command_template"] for action in rows[name]["actions"][panel]] == [
+                action.command_template
+                for action in getattr(commands[name], f"{panel}_actions")
+            ]
+
+
+class _FakeSkillManager:
+    def __init__(self, heartbeats, crons) -> None:
+        self._snapshot = {"heartbeats": list(heartbeats), "crons": list(crons)}
+
+    def read_jobs_snapshot(self) -> dict:
+        return self._snapshot
+
+    def get_job(self, kind: str, task_id: str):
+        key = "heartbeats" if kind == "heartbeat" else "crons"
+        for job in self._snapshot[key]:
+            if job.get("id") == task_id:
+                return job
+        return None
+
+
+class _JobRuntime:
+    """Minimal runtime surface for the real ``_handle_job_command``."""
+
+    _handle_job_command = FlexibleAgentRuntime._handle_job_command
+
+    def __init__(self, name: str, skill_manager, kernel=None) -> None:
+        self.name = name
+        self.skill_manager = skill_manager
+        self.orchestrator = kernel
+        self.replies: list[str] = []
+        self.runs: list[tuple[str, str]] = []
+
+    def _is_authorized_user(self, _user_id) -> bool:
+        return True
+
+    async def _reply_text(self, _update, text, **_kwargs) -> None:
+        self.replies.append(text)
+
+    async def _run_job_now(self, job, *, kind=None):
+        self.runs.append((str(kind), str(job.get("id"))))
+        return True, "queued"
+
+
+class _Kernel:
+    def __init__(self, runtimes) -> None:
+        self._runtimes = {runtime.name: runtime for runtime in runtimes}
+
+    def _runtime_map(self) -> dict:
+        return dict(self._runtimes)
+
+
+def _job_update():
+    return SimpleNamespace(effective_user=SimpleNamespace(id=1))
+
+
+@pytest.fixture()
+def two_agent_scheduler(monkeypatch):
+    import orchestrator.runtime_jobs as runtime_jobs
+
+    monkeypatch.setattr(runtime_jobs, "mint_callback_token", lambda *a, **k: "tok")
+    manager = _FakeSkillManager(
+        heartbeats=[
+            {"id": "hb-1", "agent": "agent1", "enabled": True, "interval_seconds": 60}
+        ],
+        crons=[
+            {"id": "cr-1", "agent": "agent1", "enabled": True, "schedule": "daily"},
+            {"id": "cr-2", "agent": "agent2", "enabled": True, "schedule": "hourly"},
+        ],
+    )
+    agent1 = _JobRuntime("agent1", manager)
+    agent2 = _JobRuntime("agent2", manager)
+    kernel = _Kernel([agent1, agent2])
+    agent1.orchestrator = kernel
+    agent2.orchestrator = kernel
+    return agent1, agent2, manager
+
+
+@pytest.mark.asyncio
+async def test_instance_wide_job_list_shows_every_agent(two_agent_scheduler) -> None:
+    agent1, _agent2, _manager = two_agent_scheduler
+
+    await agent1._handle_job_command(_job_update(), "cron", [])
+    own = agent1.replies[-1]
+    assert "cr-1" in own and "cr-2" not in own
+
+    await agent1._handle_job_command(_job_update(), "cron", ["list", "all"])
+    instance_wide = agent1.replies[-1]
+    assert "cr-1" in instance_wide and "cr-2" in instance_wide
+
+    await agent1._handle_job_command(_job_update(), "heartbeat", ["list", "all"])
+    assert "hb-1" in agent1.replies[-1]
+
+
+@pytest.mark.asyncio
+async def test_instance_wide_job_run_reaches_the_owning_agent(
+    two_agent_scheduler,
+) -> None:
+    agent1, agent2, _manager = two_agent_scheduler
+
+    # The control panel runs agent2's job while agent1 serves the request.
+    await agent1._handle_job_command(_job_update(), "cron", ["run", "all", "cr-2"])
+    assert agent2.runs == [("cron", "cr-2")]
+    assert agent1.runs == []
+
+    # Its own job stays here.
+    await agent1._handle_job_command(_job_update(), "cron", ["run", "all", "cr-1"])
+    assert agent1.runs == [("cron", "cr-1")]
+
+    # The bare Agent form still refuses another Agent's job.
+    await agent1._handle_job_command(_job_update(), "cron", ["run", "cr-2"])
+    assert agent2.runs == [("cron", "cr-2")]
+    assert agent1.runs == [("cron", "cr-1")]
+
+
+@pytest.mark.asyncio
+async def test_instance_wide_run_reports_a_stopped_owner(two_agent_scheduler) -> None:
+    agent1, agent2, _manager = two_agent_scheduler
+    agent1.orchestrator = _Kernel([agent1])
+
+    await agent1._handle_job_command(_job_update(), "cron", ["run", "all", "cr-2"])
+    assert agent1.runs == []
+    assert agent2.runs == []
+    assert "agent2" in agent1.replies[-1]
+
 # HASHI-Fingerprint: hfp_4f0740427f6c44c29d779962fb0e48e5

@@ -8541,15 +8541,25 @@ class WorkbenchApiServer:
         locale = (request.query.get("locale") or "").strip() or None
         panel = (request.query.get("panel") or "").strip() or None
         agent_id = (request.query.get("agent_id") or "").strip() or None
-        if agent_id is not None and agent_id not in self._runtime_map():
-            return web.json_response(
-                {"ok": False, "error_code": "agent_not_found"}, status=404
-            )
+        agent_runtime = None
+        if agent_id is not None:
+            agent_runtime = self._runtime_map().get(agent_id)
+            if agent_runtime is None:
+                return web.json_response(
+                    {"ok": False, "error_code": "agent_not_found"}, status=404
+                )
+        # The per-Agent panel must offer what *this* Agent may actually run.
+        # Reuse the runtime's own admission judgement instead of describing the
+        # policy again here, so a policy change can never leave the panel
+        # showing a button whose execution the backend refuses.
+        policy_check = getattr(agent_runtime, "_is_command_allowed", None)
+        agent_available = policy_check if callable(policy_check) else None
         try:
             payload = build_command_catalog(
                 locale=locale,
                 panel=panel,
                 runtime_commands=load_runtime_commands(),
+                agent_available=agent_available,
             )
         except ValueError as exc:
             return web.json_response(
@@ -8562,6 +8572,7 @@ class WorkbenchApiServer:
             )
         if agent_id is not None:
             payload["agent_id"] = agent_id
+            payload["agent_available"] = agent_available is not None
         return web.json_response(
             payload, headers={"Cache-Control": "private, no-store"}
         )
@@ -10801,6 +10812,28 @@ class WorkbenchApiServer:
             runtime = self._runtime_map().get(str(session.get("agent_id") or ""))
             if runtime is None:
                 raise SessionNotFound("agent runtime not found")
+            if panel_scope is not None:
+                # The per-Agent panel speaks for one Agent.  Actions that name
+                # their target (``/clone``, ``/move``) must name *this* Session's
+                # Agent; the identity is only known after the Session resolves,
+                # which is still before any command executes.
+                from orchestrator.command_scopes import check_panel_agent_target
+
+                target_violation = check_panel_agent_target(
+                    gated_command or command,
+                    gated_arguments,
+                    panel_scope,
+                    str(session.get("agent_id") or ""),
+                )
+                if target_violation is not None:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error_code": target_violation,
+                            "panel_scope": panel_scope,
+                        },
+                        status=400,
+                    )
             if command == "forget":
                 denied = self._guard_agent_management_access(request, str(session["agent_id"]))
                 if denied is not None:

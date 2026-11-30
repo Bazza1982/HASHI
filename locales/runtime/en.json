@@ -2891,6 +2891,7 @@
     "jobs.scheduler_unconfigured": "No task scheduler is configured.",
     "jobs.usage_kind": "Usage: /{kind} [list] | /{kind} run <job_id>",
     "jobs.not_found_for_agent": "{kind} job not found for this agent: {task_id}",
+    "jobs.agent_offline": "Agent {agent} is not running, so its job cannot be started from here.",
     "jobs.running_kind": "Running {kind} job now: {task_id}",
     "jobs.no_prompt": "Job {task_id} has no prompt.",
     "backend.provider_not_selectable": "{provider} is a HERV3 Provider, not a separate backend. Use /backend her-v3, then choose it with /provider.",

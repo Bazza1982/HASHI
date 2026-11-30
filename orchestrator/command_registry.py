@@ -35,6 +35,8 @@ class RuntimeCommand:
     panel_category: str | None = None
     panel_visible: bool = True
     danger_confirm: bool = False
+    agent_actions: tuple[Any, ...] = ()
+    global_actions: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
