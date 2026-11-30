@@ -62,8 +62,9 @@ _STATUS_ONLY_ORDINALS = re.compile(
     re.IGNORECASE,
 )
 # Bare step counts ("三步") carry no more news than an ordinal does.
+# "下一步" introduces a next step and needs the action check below.
 _STATUS_ONLY_COUNTS = re.compile(
-    r"[0-9０-９一二三四五六七八九十百两]+\s*(?:步|个步骤|个环节|个阶段)"
+    r"(?<!下)[0-9０-９一二三四五六七八九十百两]+\s*(?:步|个步骤|个环节|个阶段)"
 )
 _STATUS_ONLY_DURATIONS = re.compile(
     r"(?:approximately|approx|roughly|around|about|eta"
@@ -76,7 +77,7 @@ _STATUS_ONLY_DURATIONS = re.compile(
 )
 # Explicit announcement of work. Timing adverbs alone can describe a finding.
 _STATUS_ONLY_ANNOUNCE_ZH = re.compile(
-    r"准备|打算|开始|着手|继续|下一步|正在|已经在|已在|将要|还在|仍在"
+    r"准备|打算|开始|着手|继续|正在|已经在|已在|将要|还在|仍在"
 )
 # "...中。" is the same in-flight announcement in progressive form.
 _STATUS_ONLY_PROGRESSIVE_ZH = re.compile(r"中(?=$|[。！？!.，,；;\s])")
@@ -108,6 +109,16 @@ _STATUS_ONLY_EVIDENCE = re.compile(
 # ("启动。") is status even though it announces nothing explicitly.
 _STATUS_ONLY_STATUS_VERBS = re.compile(
     r"启动|开始|运行|执行|处理|操作|进行|继续|完成|读取|查看|检查|等待|准备|着手|跑|做|搞"
+)
+# A next-step cue needs an action and must describe the whole update. Embedded
+# cues can be part of a finding, including a finding followed by a next step.
+_STATUS_ONLY_NEXT_ACTION_ZH = re.compile(
+    r"(?:接下来|下一步)[,，]?\s*(?:我(?:们)?\s*)?(?:会|将|要)?\s*"
+    rf"(?:{_STATUS_ONLY_STATUS_VERBS.pattern})[^。！？.!?；;，,：:]*[。！？.!?]?"
+)
+_STATUS_ONLY_NEXT_ACTION_EN = re.compile(
+    r"next(?:,\s*|\s+)(?:i|we)(?:\s+will|['’]ll)\s+[^.!?;,:]+[.!?]?",
+    re.IGNORECASE,
 )
 _STATUS_ONLY_PARTICLES = re.compile(
     r"的|了|着|是|在|并|且|都|也|就|要|会|将|又|再|和|与|个|次|下|上|把|被|给|向|对"
@@ -151,6 +162,8 @@ def is_status_only_commentary(text: str) -> bool:
         or _STATUS_ONLY_ANNOUNCE_ZH.search(normalized)
         or _STATUS_ONLY_PROGRESSIVE_ZH.search(normalized)
         or _STATUS_ONLY_ANNOUNCE_EN.search(normalized)
+        or _STATUS_ONLY_NEXT_ACTION_ZH.fullmatch(normalized)
+        or _STATUS_ONLY_NEXT_ACTION_EN.fullmatch(normalized)
     ):
         return True
 

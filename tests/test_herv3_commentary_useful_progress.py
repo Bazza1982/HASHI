@@ -318,10 +318,12 @@ class _FixedPackager:
         "现在开始运行测试。",
         "已经在运行测试。",
         "目前正在核对服务。",
+        "下一步，我会检查日志。",
         # English equivalents, including the removed runtime wording.
         "Work has started.",
         "shell is still running.",
         "Currently working on the service check.",
+        "Next, I'll check the logs.",
         "Starting step 2, about 40 seconds.",
     ],
 )
@@ -347,6 +349,11 @@ def test_start_of_work_and_estimated_duration_text_is_status_only(text):
         "测试全部通过。",
         "Found the cause of the failure.",
         "The build is complete but 3 tests fail.",
+        "接下来一段是日志摘要。",
+        "下一步依赖维护窗口。",
+        "接下来检查日志，服务状态正常。",
+        "Next is the service status.",
+        "Next I will check the logs. The service is healthy.",
     ],
 )
 def test_a_message_with_a_result_or_blocker_is_never_treated_as_status(text):
@@ -391,29 +398,41 @@ def test_the_round_4_review_pair_is_separated_by_aspect_not_by_subject():
 
 
 @pytest.mark.asyncio
-async def test_a_refused_announcement_does_not_defer_the_following_result():
-    """Round 4 scenario: announcement first, the verified result 80s later."""
-
-    packager = _Packager()
+@pytest.mark.parametrize(
+    ("announcement", "finding"),
+    [
+        ("现在开始运行测试。", "测试全部通过。"),
+        ("接下来检查日志。", "目前服务正常。"),
+        ("Next I will check the logs.", "The service is now healthy."),
+    ],
+)
+@pytest.mark.parametrize("stage_authored", [True, False])
+async def test_a_refused_announcement_does_not_defer_the_following_result(
+    announcement, finding, stage_authored
+):
     delivery = RecordingDelivery()
     clock = _Clock()
+    authored_stages = frozenset({Stage.DIRECT}) if stage_authored else frozenset()
     services = TurnServices(
         turn_id="turn-announce-then-result",
-        downstream=PersonaCommentaryPipeline(packager=packager, delivery=delivery),
+        downstream=PersonaCommentaryPipeline(
+            packager=_Packager(),
+            delivery=delivery,
+            stage_authored_persona_stages=authored_stages,
+        ),
         clock=clock,
     )
 
-    assert (
-        await services.publish(_commentary("turn:announce:1", "现在开始运行测试。"))
-        is False
-    )
+    accepted = await services.publish(_commentary("turn:announce:1", announcement))
     clock.now += 80.0
-    assert await services.publish(_commentary("turn:result:1", "测试全部通过。")) is True
+    result_delivered = await services.publish(_commentary("turn:result:1", finding))
+    clock.now += 20.0
     await services.close()
 
-    # The result arrives at the next opportunity instead of waiting out an
-    # interval that the refused announcement never earned.
-    assert [record.text for record in delivery.records] == ["polished: 测试全部通过。"]
+    expected = finding if stage_authored else f"polished: {finding}"
+    assert [record.text for record in delivery.records] == [expected]
+    assert accepted is False
+    assert result_delivered is True
     assert services.snapshot()["refused_status_only_commentary"] == 1
 
 
@@ -445,10 +464,14 @@ async def test_a_service_finding_reaches_the_user_immediately(finding, stage_aut
 
 
 @pytest.mark.asyncio
-async def test_persona_polish_cannot_leak_a_start_or_duration_note():
+@pytest.mark.parametrize(
+    "polished_text",
+    ["第一步开始，约需 80 秒。", "接下来检查日志。", "Next I will check the logs."],
+)
+async def test_persona_polish_cannot_leak_a_start_or_duration_note(polished_text):
     """A polished message that only announces work must not reach the user."""
 
-    packager = _FixedPackager("第一步开始，约需 80 秒。")
+    packager = _FixedPackager(polished_text)
     delivery = RecordingDelivery()
     pipeline = PersonaCommentaryPipeline(
         packager=packager,

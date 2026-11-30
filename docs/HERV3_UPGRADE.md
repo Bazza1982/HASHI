@@ -477,13 +477,13 @@ but cannot claim that new task evidence or successful progress was found. The
 foreground model authors findings, consequences, changed approaches, results
 and blockers; its prompt explicitly excludes generic reassurance and repetition.
 
-A message that only announces the start of work, the current step or an estimated
-duration is refused before it can occupy the rate-limit window
-(`commentary.is_status_only_commentary`): sending one would deliver nothing useful
-and would defer the first real finding behind it. Messages that carry a finding,
+A message that only announces the start of work, a step or an estimated duration
+is refused before it can occupy the rate-limit window
+(`commentary.is_status_only_commentary`). A standalone action preview such as
+"Next I will check the logs" is also refused. Messages that carry a finding,
 a verified result, a decision or a blocker are kept. A time reference alone does
-not indicate that work is starting or ongoing, so observations such as “The service
-is now healthy” are forwarded. The same gate checks the Persona-packaged text.
+not trigger filtering, so observations such as "The service is now healthy" are
+forwarded. The same gate checks the Persona-packaged text.
 This presentation filter adds no model call and does not change activity, AC or
 task progress accounting.
 
