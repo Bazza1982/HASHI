@@ -213,6 +213,10 @@ class CandidateProbeReceipt:
     runtime: RuntimeFingerprint
     probe_pid: int
     source_commit: str = ""
+    # Whole manifest the isolated Worker derived from its own import closure.
+    # Reusing it lets Core verify bytes instead of re-parsing every module a
+    # third time; it never replaces Core's own byte and commit gates.
+    manifest: SourceManifest | None = field(default=None, compare=False, repr=False)
     # Diagnostics from the disposable probe; not part of the generation identity.
     stage_timings_ms: tuple[tuple[str, float], ...] = field(default=(), compare=False)
 
@@ -986,17 +990,40 @@ def run_candidate_probe(
         runtime,
         code_root=code_root,
     )
+    probe_manifest = result.get("manifest")
     return CandidateProbeReceipt(
         generation_id=str(result["generation_id"]),
         module_names=tuple(str(name) for name in result["module_names"]),
         runtime=runtime,
         probe_pid=int(result["probe_pid"]),
         source_commit=str(result["source_commit"]),
+        manifest=(
+            SourceManifest.from_mapping(probe_manifest)
+            if isinstance(probe_manifest, Mapping)
+            else None
+        ),
         stage_timings_ms=tuple(
             (str(name), float(elapsed_ms))
             for name, elapsed_ms in result.get("stage_timings_ms", {}).items()
         ),
     )
+
+
+def adopt_expanded_probe_closure(
+    manifest: SourceManifest,
+    *,
+    code_root: Path,
+) -> SourceManifest:
+    """Accept the isolated Worker's wider closure after re-hashing every byte.
+
+    The probe derived this manifest from its own import closure.  Core re-hashes
+    each source byte and rediscovers the asset set, so a source or asset that
+    drifted still fails qualification; only the third full AST pass disappears.
+    Manifests carrying no probe receipt never reach here.
+    """
+
+    verify_qualified_manifest_bytes(manifest, code_root=code_root)
+    return manifest
 
 
 def probe_function_generation(
@@ -1060,8 +1087,21 @@ def probe_function_generation(
         # commit produced above.  The final Git gate below closes source drift;
         # re-reading the whole closure here would add no independent evidence.
         manifest = initial_manifest
+    elif receipt.manifest is not None and (
+        set(receipt.manifest.module_names) == set(receipt.module_names)
+    ):
+        # A dynamic import expanded the closure inside the isolated Worker.  Its
+        # manifest is re-digested by ``SourceManifest.from_mapping`` and every
+        # byte is re-hashed here, so Core still refuses any source or asset that
+        # drifted; only the third AST pass disappears.
+        manifest = timed(
+            "final_manifest_bytes",
+            adopt_expanded_probe_closure,
+            receipt.manifest,
+            code_root=code_root,
+        )
     else:
-        # A dynamic import expanded the closure: qualify its graph normally.
+        # An older probe returned no manifest: qualify its graph normally.
         manifest = timed(
             "final_manifest", build_source_manifest, receipt.module_names, code_root=code_root
         )
@@ -1141,6 +1181,9 @@ def probe_candidate_payload(payload: dict) -> dict:
             "ok": True,
             "generation_id": manifest.generation_id,
             "module_names": list(manifest.module_names),
+            # Core re-derives this digest from the entries and re-hashes every
+            # byte; shipping it only removes a redundant third AST pass.
+            "manifest": manifest.to_dict(),
             "runtime": runtime.to_dict(),
             "probe_pid": os.getpid(),
             "source_commit": source_commit,

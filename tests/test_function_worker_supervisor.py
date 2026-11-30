@@ -2019,3 +2019,23 @@ async def test_cancelled_worker_preparation_retires_unready_process(
         "selected-functions-distribution-set"
     )
 # HASHI-Fingerprint: hfp_1c65cb7af92e496dace719aeb3d865e9
+
+
+def test_installed_artifact_survives_a_mutated_checkout(tmp_path):
+    """The artifact must stay independent of the checkout it was built from.
+
+    Hard-linking staged bytes would make one inode serve both copies, so editing
+    the checkout would silently corrupt the installed generation and remove the
+    last-verified fallback that boot relies on.
+    """
+
+    generation = _verified_generation(tmp_path / "source")
+    artifact = materialize_generation_artifact(tmp_path / "bridge", generation)
+    staged = artifact / "orchestrator" / "worker_demo.py"
+    source = generation.code_root / "orchestrator" / "worker_demo.py"
+    assert staged.read_bytes() == source.read_bytes()
+
+    source.write_text("VALUE = 2\n", encoding="utf-8")
+
+    assert staged.read_text(encoding="utf-8") == "VALUE = 1\n"
+    verify_generation_artifact(artifact, generation)

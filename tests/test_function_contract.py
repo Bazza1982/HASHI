@@ -102,3 +102,32 @@ def test_hal_package_belongs_to_the_function_contract():
     assert "hal" in {
         prefix.removesuffix(".") for prefix in function_contract.FUNCTION_MODULE_PREFIXES
     }
+
+
+def test_shared_startup_imports_entrypoints_instead_of_every_manifest_module(
+    monkeypatch,
+):
+    """Functions startup must stay bounded: no manifest-wide import sweep."""
+
+    from orchestrator import runtime_app_host
+    from orchestrator.function_generation import FUNCTION_GENERATION_ENTRYPOINTS
+
+    imported = []
+    validated = []
+
+    monkeypatch.setattr(
+        runtime_app_host.importlib,
+        "import_module",
+        lambda name: imported.append(name) or types.SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        runtime_app_host,
+        "validate_function_contract",
+        lambda: validated.append(True),
+    )
+
+    runtime_app_host.import_function_contract_modules()
+
+    assert imported == list(FUNCTION_GENERATION_ENTRYPOINTS)
+    assert validated == [True]
+    assert len(imported) < 30

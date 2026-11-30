@@ -13,13 +13,29 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from orchestrator.function_generation import candidate_import_guard
+from orchestrator.function_generation import (
+    FUNCTION_GENERATION_ENTRYPOINTS,
+    candidate_import_guard,
+)
 from orchestrator.function_contract import validate_function_contract
 from orchestrator.function_worker_protocol import JsonConnectionPeer
 from orchestrator.kernel_artifact import validate_artifact_identity
 from orchestrator.runtime_contract import CORE_HOST_ROLE, RuntimeContractError, RuntimeFingerprint
 from orchestrator import runtime_handoff
 from orchestrator.lifecycle_timing import timed
+
+
+def import_function_contract_modules() -> None:
+    """Import the declared Function entrypoints and validate the contract.
+
+    Qualification already imported this exact closure in a disposable process
+    and the installed artifact bytes are hash-sealed, so the shared process does
+    not re-import every manifest module (700+) on each /reboot and /restart.
+    """
+
+    for module in FUNCTION_GENERATION_ENTRYPOINTS:
+        importlib.import_module(module)
+    validate_function_contract()
 
 
 class RuntimeAppHost:
@@ -51,9 +67,7 @@ class RuntimeAppHost:
             Path(self.bootstrap["generation_root"]), manifest
         )
         with candidate_import_guard():
-            for entry in manifest["entries"]:
-                importlib.import_module(entry["module"])
-            validate_function_contract()
+            import_function_contract_modules()
         from orchestrator.pathing import build_bridge_paths
         from orchestrator.runtime_app import UniversalOrchestrator
         from orchestrator.bootstrap_logging import configure_terminal_console

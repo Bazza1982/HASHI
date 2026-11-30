@@ -686,3 +686,77 @@ def test_function_generation_packages_the_whole_hal_package():
         "hal/event_source.py",
     } <= {entry.relative_path for entry in manifest.entries}
 # HASHI-Fingerprint: hfp_83e0dd4acaae478eb886d8456518344f
+
+
+def _runtime_for_tests():
+    from orchestrator.runtime_contract import (
+        current_runtime_fingerprint,
+        load_runtime_policy,
+    )
+
+    return current_runtime_fingerprint(load_runtime_policy(ROOT), code_root=ROOT)
+
+
+def test_expanded_probe_closure_skips_the_third_ast_pass_and_verifies_bytes(
+    tmp_path,
+    monkeypatch,
+):
+    """A wider probe closure must not cost Core a third full manifest build."""
+
+    code_root = tmp_path / "code"
+    (code_root / "orchestrator").mkdir(parents=True)
+    (code_root / "orchestrator" / "demo.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (code_root / "orchestrator" / "extra.py").write_text("EXTRA = 1\n", encoding="utf-8")
+    initial = build_source_manifest(("orchestrator.demo",), code_root=code_root)
+    expanded = build_source_manifest(
+        ("orchestrator.demo", "orchestrator.extra"), code_root=code_root
+    )
+    assert set(expanded.module_names) != set(initial.module_names)
+
+    builds = []
+
+    def counting(*_args, **_kwargs):
+        builds.append(1)
+        return initial
+
+    monkeypatch.setattr(function_generation, "build_source_manifest", counting)
+    monkeypatch.setattr(
+        function_generation, "verify_manifest_source_commit", lambda *_a, **_k: "f" * 40
+    )
+    runtime = _runtime_for_tests()
+    stages = []
+    generation = probe_function_generation(
+        types.SimpleNamespace(
+            paths=types.SimpleNamespace(code_root=code_root),
+            runtime_fingerprint=runtime,
+        ),
+        probe_runner=lambda **_kwargs: CandidateProbeReceipt(
+            generation_id=expanded.generation_id,
+            module_names=expanded.module_names,
+            runtime=runtime,
+            probe_pid=1,
+            source_commit="f" * 40,
+            manifest=expanded,
+        ),
+        timing_callback=lambda name, _elapsed: stages.append(name),
+    )
+
+    assert builds == [1]
+    assert "final_manifest" not in stages
+    assert "final_manifest_bytes" in stages
+    assert generation.manifest == expanded
+    assert generation.manifest.generation_id == expanded.generation_id
+
+
+def test_expanded_probe_closure_still_rejects_drifted_source_bytes(tmp_path):
+    code_root = tmp_path / "code"
+    (code_root / "orchestrator").mkdir(parents=True)
+    module = code_root / "orchestrator" / "demo.py"
+    module.write_text("VALUE = 1\n", encoding="utf-8")
+    manifest = build_source_manifest(("orchestrator.demo",), code_root=code_root)
+    module.write_text("VALUE = 2\n", encoding="utf-8")
+
+    with pytest.raises(FunctionGenerationError, match="changed after verification"):
+        function_generation.adopt_expanded_probe_closure(
+            manifest, code_root=code_root
+        )
