@@ -408,3 +408,22 @@ async def test_persona_polish_still_delivers_a_real_finding():
     assert [record.text for record in delivery.records] == [
         "polished: 找到重复的 handler 了。"
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_status_note_is_counted_for_diagnostics():
+    """The snapshot shows that a note was refused, not that the model was mute."""
+
+    delivery = RecordingDelivery()
+    services = TurnServices(
+        turn_id="turn-refused-count",
+        downstream=PersonaCommentaryPipeline(packager=_Packager(), delivery=delivery),
+        clock=_Clock(),
+    )
+
+    assert await services.publish(_commentary("turn:refused:1", "先读文件，同时跑第一步。")) is False
+    assert await services.publish(_commentary("turn:refused:2", "第一步开始，约需 80 秒。")) is False
+
+    assert services.snapshot()["refused_status_only_commentary"] == 2
+    assert delivery.records == []
+    await services.close()

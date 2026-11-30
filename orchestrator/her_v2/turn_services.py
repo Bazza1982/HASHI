@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
@@ -23,6 +24,8 @@ from .commentary import (
     NeutralCommentary,
     is_status_only_commentary,
 )
+
+logger = logging.getLogger(__name__)
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(
@@ -63,6 +66,7 @@ class TurnServices(CommentaryPort):
         self._commentary_event_ids: set[str] = set()
         self._pending_commentary_task: asyncio.Task | None = None
         self._closed = False
+        self.refused_status_only_commentary = 0
 
     async def close(self) -> None:
         if self._closed:
@@ -186,6 +190,7 @@ class TurnServices(CommentaryPort):
                 }
                 for key, value in self._active_tools.items()
             ],
+            "refused_status_only_commentary": self.refused_status_only_commentary,
             "recent_events": list(self._events),
             "recent_result_fingerprints": list(self._result_fingerprints),
         }
@@ -200,6 +205,12 @@ class TurnServices(CommentaryPort):
             # the interval, otherwise this message would be delivered and the
             # first real finding would be queued behind it and discarded when
             # the turn ends.
+            self.refused_status_only_commentary += 1
+            logger.info(
+                "HERv3 commentary refused as start/duration status (turn=%s): %s",
+                self.turn_id,
+                text[:160],
+            )
             return False
         return await self._forward(commentary, queue_if_limited=True)
 
