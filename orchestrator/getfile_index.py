@@ -19,6 +19,23 @@ from orchestrator.getfile_recent import select_recent_agent_files
 
 logger = logging.getLogger(__name__)
 _EXCLUDED = frozenset({".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".hashi"})
+# Internal runtime state, caches, build output and log/ledger directories are not
+# deliverables.  They stay reachable through the literal-path fallback, but they
+# must not crowd the "recent files" menu.
+_EXCLUDED_DIRS = _EXCLUDED | frozenset({
+    ".hg", ".svn", ".mypy_cache", ".ruff_cache", ".tox", ".idea", ".vscode",
+    ".cache", "cache", "venv", "env", "site-packages", "dist", "build",
+    "target", ".next", "logs", "log", "tmp", "temp", "state", "backend_state",
+    "session_attachments", "native_audio_assets", "session_workspaces",
+    "canonical_audit", "__snapshots__",
+})
+# Suffixes that only ever carry machine plumbing: locks, caches, SQLite sidecars,
+# ledgers and logs.
+_EXCLUDED_SUFFIXES = (
+    ".lock", ".pyc", ".pyo", ".tmp", ".temp", ".swp", ".swx", ".part", ".partial",
+    ".log", ".wal", ".shm", ".journal", ".sqlite", ".sqlite3", ".sqlite3-journal",
+    ".db", ".db-wal", ".db-shm", ".needs-rebuild", ".pid", ".sock", ".jsonl",
+)
 _KEEP = 200
 _RECOVERED = set()
 
@@ -74,9 +91,13 @@ def _candidate(raw_path, scope):
             except ValueError:
                 continue
             parts = relative.split("/")
-            if any(p.casefold() in _EXCLUDED for p in parts) or relative.endswith((".tmp", ".pyc")):
+            folded = [p.casefold() for p in parts]
+            if any(p in _EXCLUDED_DIRS for p in folded[:-1]):
                 return None
-            if "canonical_audit" in parts[:-1] or relative.startswith("state/getfile/"):
+            name = folded[-1].casefold()
+            if name in _EXCLUDED_DIRS or name.endswith(_EXCLUDED_SUFFIXES):
+                return None
+            if "canonical_audit" in folded[:-1] or relative.startswith("state/getfile/"):
                 return None
             root_id = hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()[:32]
             return root, root_id, relative

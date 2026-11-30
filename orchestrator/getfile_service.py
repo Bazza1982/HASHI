@@ -17,6 +17,63 @@ from orchestrator.session_store import MAX_SESSION_ATTACHMENT_BYTES
 
 MENU_TTL = 900
 TELEGRAM_MAX_BYTES = 50_000_000
+# The menu shows the most valuable recent deliverables, not simply the newest
+# paths: a scanned pool is ranked so a real report outranks fresh plumbing.
+MENU_LIMIT = 10
+MENU_CANDIDATES = 60
+_DELIVERABLE_SUFFIXES = (
+    ".md", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".pdf", ".csv", ".rtf",
+    ".odt", ".ods", ".odp", ".txt",
+)
+_MEDIA_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".tif", ".tiff",
+    ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".opus",
+    ".mp4", ".mov", ".webm", ".mkv", ".avi",
+    ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar",
+)
+_CODE_SUFFIXES = (
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".sql", ".sh", ".ps1",
+    ".java", ".go", ".rs", ".c", ".h", ".cpp", ".cs", ".rb", ".php", ".kt", ".swift",
+)
+
+
+def deliverable_tier(relative_path: str) -> int:
+    """Rank one observed path by how much a user wants it back.
+
+    3 = finished documents and data, 2 = media and archives, 1 = source code
+    delivered as work product, 0 = anything else (configuration, unknown files).
+    """
+
+    name = str(relative_path or "").rsplit("/", 1)[-1].casefold()
+    if name.endswith(_DELIVERABLE_SUFFIXES):
+        return 3
+    if name.endswith(_MEDIA_SUFFIXES):
+        return 2
+    if name.endswith(_CODE_SUFFIXES):
+        return 1
+    return 0
+
+
+def _observed_key(item: dict) -> str:
+    return str(item.get("observed_at") or "")
+
+
+def rank_menu_items(items, *, limit: int = MENU_LIMIT) -> list[dict]:
+    """Order one menu by deliverable value, then by recency, and bound it.
+
+    Value first so a finished report is not buried under fresh plumbing, but the
+    newest of each tier first so the list still reads as "recent".
+    """
+
+    ordered = sorted(
+        (dict(item) for item in items),
+        key=lambda item: (
+            deliverable_tier(str(item.get("relative_path") or "")),
+            _observed_key(item),
+        ),
+        reverse=True,
+    )
+    return ordered[: max(1, int(limit))]
 
 
 class GetFileError(ValueError):
@@ -184,7 +241,9 @@ class GetFileService:
         if audit is None:
             rows = []
         else:
-            rows = RecentFileIndex(audit).recent(owner_id=binding["owner"])
+            rows = RecentFileIndex(audit).recent(
+                owner_id=binding["owner"], limit=MENU_CANDIDATES
+            )
         roots = current_roots(self.runtime, binding)
         items = []
         limit = TELEGRAM_MAX_BYTES if binding["surface"] == "telegram" else MAX_SESSION_ATTACHMENT_BYTES
@@ -194,9 +253,13 @@ class GetFileService:
                 path = resolve_path(str(Path(row["root_path"]) / row["relative_path"]), roots, roots[0])
                 _, version = snapshot(self.runtime, path, limit=limit, read=False)
                 item["version"] = version
+                item["size_bytes"] = int(version[2])
             except GetFileError as exc:
                 item["error"] = exc.code
             items.append(item)
+        # Value first, recency second: finished deliverables lead the list, then
+        # media and archives, then delivered source, then everything else.
+        items = rank_menu_items(items)
         token = secrets.token_urlsafe(18)
         with closing(self.connect()) as db, db:
             db.execute("DELETE FROM menus WHERE expires<?", (time.time() - 86400,))
@@ -294,3 +357,4 @@ class GetFileService:
                 "delivery_event_id": publication["delivery_event_id"], "delivery_state": state,
                 "changed": changed, "filename": part.get("filename", part.get("name", "")),
                 "sha256": part.get("sha256"), "size_bytes": part.get("size_bytes")}}
+# HASHI-Fingerprint: hfp_2a19d163731d4845bdca387643ffd3cd

@@ -95,7 +95,7 @@
     "hashideploy.phase.remote_register": "注册远程服务失败",
     "hashideploy.phase.remote_restart": "重启远程服务失败",
     "hashideploy.phase.unknown": "更新准备失败",
-    "getfile.coverage": "最近 10 个不同文件 · 受管工具与 Engine 报告。Shell／后台写入覆盖不完整。",
+    "getfile.coverage": "按有用程度排序：先完成版文档与数据，再媒体，最后是交付的代码。内部状态、缓存、锁、账本与日志不列出；直接给路径仍可取。Shell／后台写入覆盖不完整。",
     "getfile.empty": "暂无文件活动记录；仍可输入明确的文件路径。",
     "getfile.created": "已创建",
     "getfile.modified": "已修改",
