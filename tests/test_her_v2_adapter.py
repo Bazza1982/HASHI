@@ -1,8 +1,10 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -5946,3 +5948,572 @@ async def test_stage_provider_crash_recovery_reuses_ready_provider_request_witho
     assert backend.continuation_messages == private_messages
     assert response is not None
     assert json.loads(response.text)["disposition"] == "COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_post_run_shadow_failure_keeps_result_and_closes_turn(
+    tmp_path, monkeypatch
+):
+    """A shadow-parity OOM must not eat the real result or lock the session."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+
+    def explode(**_kwargs):
+        raise MemoryError("simulated shadow comparison OOM")
+
+    monkeypatch.setattr(
+        adapter._session_coordinator.store, "compare_wip_shadow", explode
+    )
+
+    first_transport, first_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-shadow-oom",
+        message="First question",
+    )
+    response = await adapter.generate_response(first_transport, "req-shadow-oom")
+
+    assert response.is_success is True
+    assert response.error is None
+    first_turn = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, first_key
+    )
+    assert first_turn["status"] == "completed"
+
+    second_transport, second_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-shadow-oom-next",
+        message="Second question",
+    )
+    second = await adapter.generate_response(
+        second_transport, "req-shadow-oom-next"
+    )
+
+    assert second.is_success is True
+    assert second.error is None
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, second_key
+        )["status"]
+        == "completed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_run_bookkeeping_failure_still_closes_turn(
+    tmp_path, monkeypatch
+):
+    """Any post-run failure must not leave a durably active fixed Turn."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    original_record = adapter._record_wip_lifecycle
+
+    def explode(event, **kwargs):
+        if str(event).startswith(
+            ("wip_journal_cleared", "wip_journal_preserved")
+        ):
+            raise RuntimeError("simulated post-run bookkeeping failure")
+        return original_record(event, **kwargs)
+
+    monkeypatch.setattr(adapter, "_record_wip_lifecycle", explode)
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-closeout-boom",
+        message="Question that will fail in post-run bookkeeping",
+    )
+    with pytest.raises(RuntimeError):
+        await adapter.generate_response(transport, "req-closeout-boom")
+
+    closed = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert closed["status"] != "active"
+
+    recovery = adapter._session_coordinator.store.active_turn_recovery(
+        adapter._session_id, closed["turn_id"]
+    )
+    assert not recovery or str(recovery.get("status") or "") != "active"
+
+    monkeypatch.setattr(adapter, "_record_wip_lifecycle", original_record)
+
+    follow_up, follow_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-closeout-next",
+        message="Next question after the guard fired",
+    )
+    response = await adapter.generate_response(follow_up, "req-closeout-next")
+
+    assert response.is_success is True
+    assert response.error is None
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, follow_key
+        )["status"]
+        == "completed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_parked_permission_failure_stays_parked_after_guard(
+    tmp_path, monkeypatch
+):
+    """Park semantics must survive the closeout safety net."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    execution = _ParkExecution()
+    runtime.permission_runs = _PermissionRuns(execution)
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-park",
+        message="Question awaiting permission",
+    )
+    with pytest.raises(_ParkSignal):
+        await adapter.generate_response(transport, "req-park")
+
+    parked = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert parked["status"] == "active"
+    assert execution.owner.captured == ["req-park"]
+
+
+class _ParkSignal(Exception):
+    """Stand-in for the permission interruption that parks a fixed Turn."""
+
+
+class _ParkOwner:
+    def __init__(self):
+        self.captured = []
+
+    def is_park(self, exc):
+        return isinstance(exc, _ParkSignal)
+
+    def capture(self, request_id, exc, coordinator, accepted):
+        self.captured.append(str(request_id))
+
+
+class _ParkExecution:
+    recovery = None
+    resumed_unstarted = False
+
+    def __init__(self):
+        self.owner = _ParkOwner()
+
+    def bind_provider(self, provider):
+        self.provider = provider
+
+    async def run(self, *_args, **_kwargs):
+        raise _ParkSignal("permission required")
+
+
+class _PermissionRuns:
+    def __init__(self, execution):
+        self.execution = execution
+
+    async def open_turn(self, adapter, accepted, request_id):
+        return self.execution
+
+
+def _fixed_closeout_sections():
+    return [
+        {
+            "key": "permanent_system",
+            "title": "PERMANENT SYSTEM INSTRUCTIONS",
+            "text": "Follow policy.",
+            "authority": "permanent_system",
+            "rank": 0,
+            "protected": True,
+            "metadata": {},
+            "order": 0,
+        },
+        {
+            "key": "current_user_request",
+            "title": "CURRENT USER REQUEST",
+            "text": "placeholder",
+            "authority": "current_user",
+            "rank": 3,
+            "protected": True,
+            "metadata": {},
+            "order": 1,
+        },
+    ]
+
+
+async def _fixed_closeout_adapter(tmp_path, provider=None):
+    config = _agent_config(tmp_path)
+    setattr(config, "_her_v2_stage_provider", provider or _DirectProvider())
+    runtime = SimpleNamespace(
+        backend_manager=SimpleNamespace(agent_mode="fixed"),
+        _request_meta_by_id={},
+        current_request_meta={},
+    )
+    setattr(config, "_hashi_runtime", runtime)
+    adapter = HERv2Adapter(config, _global_config(tmp_path))
+    assert await adapter.initialize() is True
+    return adapter, runtime, _fixed_closeout_sections()
+
+
+def _fixed_closeout_transport(
+    adapter, runtime, sections, *, request_id, message
+):
+    request_meta = {
+        "request_id": request_id,
+        "hashi_session_id": "hashi-session-closeout",
+        "hashi_message_id": f"message-{request_id}",
+        "context_generation": 1,
+        "session_workspace": str(
+            Path(adapter.config.workspace_dir) / "sessions" / "closeout"
+        ),
+    }
+    runtime._request_meta_by_id[request_id] = request_meta
+    runtime.current_request_meta = request_meta
+    transport, _audit = adapter.prepare_fixed_turn_input(
+        prompt_payload={"transport_snapshot": {"version": 1, "sections": sections}},
+        user_message=message,
+        request_id=request_id,
+        request_meta=request_meta,
+    )
+    payload = json.loads(transport.split("\n", 1)[1])
+    turn = payload.get("initial_turn") or payload.get("turn") or {}
+    return transport, turn["idempotency_key"]
+
+
+@pytest.mark.asyncio
+async def test_wip_preparation_permission_error_closes_turn(tmp_path):
+    """A real WIP append failure must not leave her_turns active."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    journal_dir = (
+        Path(adapter.config.workspace_dir)
+        / "sessions"
+        / "closeout"
+        / "backend_state"
+        / "her_v2"
+    )
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    journal = journal_dir / "wip_journal.jsonl"
+    journal.write_text("", encoding="utf-8")
+    # A read-only journal is a genuine OSError source: appending raises
+    # PermissionError from the operating system, not from a test double.
+    os.chmod(journal, stat.S_IREAD)
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-wip-denied",
+        message="Question whose WIP journal cannot be written",
+    )
+    try:
+        with pytest.raises(PermissionError):
+            await adapter.generate_response(transport, "req-wip-denied")
+    finally:
+        os.chmod(journal, stat.S_IREAD | stat.S_IWRITE)
+
+    failed = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert failed["status"] != "active"
+    assert failed["completed_at"]
+
+    resume, resume_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-wip-denied-next",
+        message="Next question after the preparation failure",
+    )
+    response = await adapter.generate_response(resume, "req-wip-denied-next")
+
+    assert response.is_success is True
+    assert response.error is None
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, resume_key
+        )["status"]
+        == "completed"
+    )
+
+
+class _BlockingCleanupCommentary:
+    """Commentary stand-in whose close() is a cancellable await point."""
+
+    def __init__(self):
+        self.close_started = asyncio.Event()
+
+    async def close(self):
+        self.close_started.set()
+        await asyncio.Event().wait()
+
+
+class _CleanupProvider(_DirectProvider):
+    """Minimal HashiStageProvider surface so TurnServices is created."""
+
+    def __init__(self):
+        super().__init__()
+        self.bound_commentary = None
+        self.bound_services = None
+
+    def bind_commentary_port(self, port):
+        self.bound_commentary = port
+
+    def bind_turn_services(self, services):
+        self.bound_services = services
+
+    def bind_provider_context(self, **_kwargs):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cleanup_still_closes_turn(tmp_path, monkeypatch):
+    """Cancellation while the run asks TurnServices to close must be guarded."""
+
+    import adapters.her_v2 as her_v2_module
+    from orchestrator.her_v2 import runtime_support as runtime_support_module
+
+    monkeypatch.setattr(
+        her_v2_module,
+        "HashiStageProvider",
+        (her_v2_module.HashiStageProvider, _DirectProvider),
+    )
+
+    async def _leave_commentary_open(self):
+        # Isolate the request-local close so the only TurnServices.close()
+        # that runs is the adapter's own cleanup after run_turn returns.
+        return None
+
+    monkeypatch.setattr(
+        runtime_support_module.RuntimeSupportMixin,
+        "_close_commentary_before_terminal_delivery",
+        _leave_commentary_open,
+        raising=False,
+    )
+    adapter, runtime, sections = await _fixed_closeout_adapter(
+        tmp_path, provider=_CleanupProvider()
+    )
+    commentary = _BlockingCleanupCommentary()
+    adapter.config._her_v2_commentary_port = commentary
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-cleanup-cancel",
+        message="Question cancelled during request-local cleanup",
+    )
+    task = asyncio.create_task(
+        adapter.generate_response(transport, "req-cleanup-cancel")
+    )
+    await asyncio.wait_for(commentary.close_started.wait(), timeout=10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    closed = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert closed["status"] != "active"
+    assert closed["completed_at"]
+    # Request-local bookkeeping must not leak when the await itself is cancelled.
+    assert "req-cleanup-cancel" not in adapter._active_runtimes
+
+    follow_up, follow_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-cleanup-cancel-next",
+        message="Next question after the cancelled cleanup",
+    )
+    adapter.config._her_v2_commentary_port = None
+    response = await adapter.generate_response(
+        follow_up, "req-cleanup-cancel-next"
+    )
+
+    assert response.is_success is True
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, follow_key
+        )["status"]
+        == "completed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_duplicate_request_does_not_close_the_accepted_turn(
+    tmp_path,
+):
+    """A replayed envelope must never close the execution it duplicates."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    execution = _ParkExecution()
+    runtime.permission_runs = _PermissionRuns(execution)
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-duplicate-guard",
+        message="Question awaiting permission",
+    )
+    with pytest.raises(_ParkSignal):
+        await adapter.generate_response(transport, "req-duplicate-guard")
+
+    parked = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert parked["status"] == "active"
+
+    replay = await adapter.generate_response(transport, "req-duplicate-guard")
+    assert replay.is_success is False
+    assert replay.error_code == "turn_already_active"
+    still_active = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert still_active["status"] == "active"
+
+
+class _RejectedPermissionRuns:
+    """Permission owner whose continuation claim is genuinely refused."""
+
+    def __init__(self, error):
+        self.error = error
+        self.calls = []
+
+    async def open_turn(self, adapter, accepted, request_id):
+        self.calls.append((str(request_id), bool(accepted.duplicate)))
+        raise self.error
+
+    @staticmethod
+    def is_park(exc):
+        return isinstance(exc, _ParkSignal)
+
+
+def _recovery_row(adapter, session_id, turn_id):
+    import sqlite3
+
+    connection = sqlite3.connect(
+        adapter._session_coordinator.store.path, timeout=30.0
+    )
+    try:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            """
+            SELECT status, recovery_disposition, safe_to_resume
+            FROM her_active_turn_recovery
+            WHERE session_id = ? AND turn_id = ?
+            """,
+            (session_id, turn_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
+    finally:
+        connection.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_duplicate_continuation_keeps_original_turn(tmp_path):
+    """A refused continuation must not close or fail the Turn it resumes."""
+
+    from orchestrator.permissions.authority import PermissionDenied
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    runtime.permission_runs = _PermissionRuns(_ParkExecution())
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-duplicate-rejected",
+        message="Question awaiting permission",
+    )
+    with pytest.raises(_ParkSignal):
+        await adapter.generate_response(transport, "req-duplicate-rejected")
+
+    parked = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert parked["status"] == "active"
+    recovery_before = _recovery_row(
+        adapter, adapter._session_id, parked["turn_id"]
+    )
+    assert recovery_before["status"] == "active"
+
+    denying = _RejectedPermissionRuns(
+        PermissionDenied("the managed Worker claim is unavailable")
+    )
+    runtime.permission_runs = denying
+    with pytest.raises(PermissionDenied):
+        await adapter.generate_response(transport, "req-duplicate-rejected")
+
+    # The duplicate branch must have consulted the binding for this Turn.
+    assert denying.calls == [("req-duplicate-rejected", True)]
+
+    still = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert still["status"] == "active"
+    assert still["completed_at"] in (None, "")
+    # The recovery state of the original Turn must survive untouched.
+    assert (
+        _recovery_row(adapter, adapter._session_id, parked["turn_id"])
+        == recovery_before
+    )
+
+
+@pytest.mark.asyncio
+async def test_fresh_binding_failure_still_closes_the_new_turn(tmp_path):
+    """Only a Turn this request actually acquired may be closed by the guard."""
+
+    from orchestrator.permissions.authority import PermissionDenied
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    refusing = _RejectedPermissionRuns(
+        PermissionDenied("managed HERV3 requires a canonical PAO Run")
+    )
+    runtime.permission_runs = refusing
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-binding-refused",
+        message="Question whose managed claim is refused",
+    )
+    with pytest.raises(PermissionDenied):
+        await adapter.generate_response(transport, "req-binding-refused")
+
+    assert refusing.calls == [("req-binding-refused", False)]
+    failed = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert failed["status"] == "failed"
+    assert failed["completed_at"]
+
+    runtime.permission_runs = None
+    resume, resume_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-binding-refused-next",
+        message="Next question after the refused claim",
+    )
+    response = await adapter.generate_response(resume, "req-binding-refused-next")
+
+    assert response.is_success is True
+    assert response.error is None
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, resume_key
+        )["status"]
+        == "completed"
+    )
