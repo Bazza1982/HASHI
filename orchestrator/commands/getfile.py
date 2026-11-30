@@ -33,6 +33,24 @@ async def _send(runtime, update, text, **kwargs):
     return await runtime._reply_text(_OriginOnlyUpdate(update), text, parse_mode="HTML", **kwargs)
 
 
+def _human_size(value) -> str:
+    """Render one byte count the way a person reads it."""
+
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        return ""
+    if size < 0:
+        return ""
+    units = ("B", "KB", "MB", "GB", "TB")
+    scaled = float(size)
+    for unit in units:
+        if scaled < 1024 or unit == units[-1]:
+            return f"{scaled:.0f} {unit}" if unit == "B" else f"{scaled:.1f} {unit}"
+        scaled /= 1024
+    return ""
+
+
 async def _menu(runtime, update, *, query=None):
     service = GetFileService(runtime)
     token, items = await asyncio.to_thread(service.menu, update)
@@ -42,6 +60,9 @@ async def _menu(runtime, update, *, query=None):
         name = item["relative_path"].rsplit("/", 1)[-1]
         label = (f"{number}. " + name)[:64]
         info = tr(item["action"]) + " · " + item["observed_at"][:16].replace("T", " ")
+        size = _human_size(item.get("size_bytes"))
+        if size:
+            info += " · " + size
         if item.get("evidence") != "verified":
             info += " · " + tr("reported")
         lines.append(f'{number}. <b>{html.escape(name[:100])}</b> · {html.escape(info)}')
@@ -137,3 +158,4 @@ def get_commands():
 
 def get_callbacks():
     return [RuntimeCallback(r"^getfile:", getfile_callback)]
+# HASHI-Fingerprint: hfp_b46b300d98bd42e4aa6107122e10085f

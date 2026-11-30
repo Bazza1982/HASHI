@@ -19,8 +19,29 @@ from orchestrator.getfile_recent import select_recent_agent_files
 
 logger = logging.getLogger(__name__)
 _EXCLUDED = frozenset({".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".hashi"})
+# Internal runtime state, caches, build output and log/ledger directories are not
+# deliverables.  They stay reachable through the literal-path fallback, but they
+# must not crowd the "recent files" menu.
+_EXCLUDED_DIRS = _EXCLUDED | frozenset({
+    ".hg", ".svn", ".mypy_cache", ".ruff_cache", ".tox", ".idea", ".vscode",
+    ".cache", "cache", "venv", "env", "site-packages", "dist", "build",
+    "target", ".next", "logs", "log", "tmp", "temp", "state", "backend_state",
+    "session_attachments", "native_audio_assets", "session_workspaces",
+    "canonical_audit", "__snapshots__",
+})
+# Suffixes that only ever carry machine plumbing: locks, caches, SQLite sidecars,
+# ledgers and logs.
+_EXCLUDED_SUFFIXES = (
+    ".lock", ".pyc", ".pyo", ".tmp", ".temp", ".swp", ".swx", ".part", ".partial",
+    ".log", ".wal", ".shm", ".journal", ".sqlite", ".sqlite3", ".sqlite3-journal",
+    ".db", ".db-wal", ".db-shm", ".needs-rebuild", ".pid", ".sock", ".jsonl",
+)
 _KEEP = 200
 _RECOVERED = set()
+_REBUILD_FAILED = set()
+# Bumped whenever the noise rules change, so rows derived under older rules are
+# purged once instead of quietly surviving in the index.
+_INDEX_RULES_VERSION = "2"
 
 
 def utc_now():
@@ -48,6 +69,25 @@ def run_scope(runtime, item):
             "owner_id": str(getattr(item, "owner_id", "") or metadata.get("owner_id") or "")}
 
 
+def is_noise_relative(relative: str) -> bool:
+    """Whether one root-relative path is runtime plumbing rather than output.
+
+    The same rule runs when a row is ingested *and* when the index is read, so a
+    row written by an older build cannot slip back into the menu.
+    """
+
+    parts = str(relative or "").split("/")
+    folded = [p.casefold() for p in parts]
+    if any(p in _EXCLUDED_DIRS for p in folded[:-1]):
+        return True
+    name = folded[-1]
+    if name in _EXCLUDED_DIRS or name.endswith(_EXCLUDED_SUFFIXES):
+        return True
+    if "canonical_audit" in folded[:-1] or str(relative).startswith("state/getfile/"):
+        return True
+    return False
+
+
 def _candidate(raw_path, scope):
     if not isinstance(raw_path, str) or not raw_path or len(raw_path) > 4096:
         return None
@@ -73,10 +113,7 @@ def _candidate(raw_path, scope):
                 relative = candidate.relative_to(root).as_posix()
             except ValueError:
                 continue
-            parts = relative.split("/")
-            if any(p.casefold() in _EXCLUDED for p in parts) or relative.endswith((".tmp", ".pyc")):
-                return None
-            if "canonical_audit" in parts[:-1] or relative.startswith("state/getfile/"):
+            if is_noise_relative(relative):
                 return None
             root_id = hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()[:32]
             return root, root_id, relative
@@ -177,6 +214,10 @@ class RecentFileIndex:
             observations.append((owner, key, row["observed_at"], json.dumps(row)))
         if not observations:
             return
+        # Rules changed since these rows were written: retire only the rows the
+        # current rules reject.  Everything else stays, because the replay that
+        # follows is bounded and would not necessarily bring it back.
+        self._apply_rules_migration()
         with closing(self._connect()) as db, db:
             db.executemany("""INSERT INTO recent VALUES(?,?,?,?)
                 ON CONFLICT(owner,path_key) DO UPDATE SET observed_at=excluded.observed_at,record=excluded.record
@@ -188,26 +229,102 @@ class RecentFileIndex:
             db.execute("INSERT OR REPLACE INTO meta VALUES('last_event',?)",
                        (str(records[-1].get("event_id") or ""),))
 
-    def rebuild(self):
-        """Explicit bounded recovery. Never use the full audit reader."""
-        records = self.audit.recent_projection_events(authorization={
-            "allow_raw_audit": True, "actor": "PAO.recent-file-index",
-            "purpose": "Rebuild this Agent-owned derived file index"}, max_bytes=4 * 1024 * 1024, limit=2000)
+    def rebuild(self) -> bool:
+        """Explicit bounded recovery. Never use the full audit reader.
+
+        Returns False when the history could not be read at all.  The caller then
+        keeps serving the rows already stored: a repair that cannot be performed
+        right now is no reason to empty a menu that was working.
+        """
+
+        self._apply_rules_migration()
+        try:
+            records = self.audit.recent_projection_events(authorization={
+                "allow_raw_audit": True, "actor": "PAO.recent-file-index",
+                "purpose": "Rebuild this Agent-owned derived file index"},
+                max_bytes=4 * 1024 * 1024, limit=2000)
+        except Exception as exc:  # unreadable history: keep what is stored
+            logger.warning(
+                "getfile index rebuild skipped: audit history unreadable (%s); "
+                "serving the stored index", exc)
+            return False
         self.ingest(records)
         # Remember an empty rebuild, so an empty menu doesn't rescan the audit.
         with closing(self._connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO meta VALUES('rebuilt_at',?)", (utc_now(),))
+            db.execute("INSERT OR REPLACE INTO meta VALUES('rules_version',?)",
+                       (_INDEX_RULES_VERSION,))
         self.dirty.unlink(missing_ok=True)
+        return True
+
+    def _stored_rules_version(self) -> str:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT value FROM meta WHERE key='rules_version'").fetchone()
+        return str(row[0]) if row else ""
+
+    def _record_path(self, record_json) -> str:
+        try:
+            record = json.loads(record_json) or {}
+        except (TypeError, ValueError):
+            return ""
+        if not isinstance(record, Mapping):
+            return ""
+        return str(record.get("relative_path") or "")
+
+    def _retire_rows_rejected_by_current_rules(self) -> int:
+        """Drop only the stored rows today's noise rules refuse.
+
+        A rules bump used to empty the derived table and rely on the bounded
+        rebuild to put the rows back.  That replay only covers a slice of the
+        history (4 MiB / 2000 events), so with an empty history, an unreadable
+        history, or a fresh event arriving first, perfectly valid observations
+        were lost for good even though their files were still on disk.  Rows that
+        still pass are kept; the replay only adds or updates on top of them.
+        """
+
+        dropped = 0
+        with closing(self._connect()) as db, db:
+            stored = list(db.execute("SELECT owner, path_key, record FROM recent"))
+            for owner, key, record_json in stored:
+                relative = self._record_path(record_json)
+                if relative and not is_noise_relative(relative):
+                    continue
+                db.execute("DELETE FROM recent WHERE owner=? AND path_key=?", (owner, key))
+                dropped += 1
+        return dropped
+
+    def _apply_rules_migration(self) -> None:
+        """Run the rules-version migration once, without discarding good rows."""
+
+        if self._stored_rules_version() == _INDEX_RULES_VERSION:
+            return
+        dropped = self._retire_rows_rejected_by_current_rules()
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO meta VALUES('rules_version',?)",
+                       (_INDEX_RULES_VERSION,))
+        logger.info("getfile index rules %s applied; %d stale row(s) retired",
+                    _INDEX_RULES_VERSION, dropped)
 
     def recent(self, *, owner_id, limit=10):
         recovery_key = (os.getpid(), str(self.path))
-        if recovery_key not in _RECOVERED or not self.path.exists() or self.dirty.exists():
-            self.rebuild()
+        first_use = recovery_key not in _RECOVERED or not self.path.exists()
+        if self._stored_rules_version() != _INDEX_RULES_VERSION:
+            # Retires rows the new rules reject and leaves the rest in place.
+            self._apply_rules_migration()
+        if first_use or (self.dirty.exists() and recovery_key not in _REBUILD_FAILED):
+            if not self.rebuild():
+                # One attempt per process; the marker stays for the next start.
+                _REBUILD_FAILED.add(recovery_key)
             _RECOVERED.add(recovery_key)
         with closing(self._connect()) as db:
             records = [json.loads(r[0]) for r in db.execute(
                 "SELECT record FROM recent WHERE owner=? ORDER BY observed_at DESC,rowid DESC LIMIT ?",
                 (owner_id, _KEEP))]
+        # Belt and braces: whatever is stored, only current deliverables are read.
+        records = [
+            record for record in records
+            if not is_noise_relative(str(record.get("relative_path") or ""))
+        ]
         by_key = {(r["root_id"], r["relative_path"]): r for r in records}
         return [by_key[(r["root_id"], r["relative_path"])] for r in select_recent_agent_files(
             records, limit=limit, case_sensitive=os.name != "nt")]

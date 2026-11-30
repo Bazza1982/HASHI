@@ -159,7 +159,7 @@
     "hashideploy.phase.remote_register": "Could not register the remote service",
     "hashideploy.phase.remote_restart": "Remote restart failed",
     "hashideploy.phase.unknown": "Update preparation failed",
-    "getfile.coverage": "Recent 10 distinct files · managed tools and reported Engine edits. Shell/background coverage is incomplete.",
+    "getfile.coverage": "Most useful recent files first: finished documents and data, then media, then delivered code. Internal state, caches, locks, ledgers and logs are hidden; a literal path still works. Shell/background coverage is incomplete.",
     "getfile.empty": "No recorded files yet. A literal file path can still be requested.",
     "getfile.created": "Created",
     "getfile.modified": "Modified",

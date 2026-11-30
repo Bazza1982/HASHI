@@ -159,7 +159,7 @@
     "hashideploy.phase.remote_register": "註冊遠端服務失敗",
     "hashideploy.phase.remote_restart": "重啟遠端服務失敗",
     "hashideploy.phase.unknown": "更新準備失敗",
-    "getfile.coverage": "最近 10 個不同檔案 · 受管工具與 Engine 報告。Shell／後臺寫入覆蓋不完整。",
+    "getfile.coverage": "依有用程度排序：先完成版文件與資料，再媒體，最後是交付的程式碼。內部狀態、快取、鎖、帳本與日誌不列出；直接給路徑仍可取。Shell／背景寫入覆蓋不完整。",
     "getfile.empty": "暫無檔案活動記錄；仍可輸入明確的檔案路徑。",
     "getfile.created": "已建立",
     "getfile.modified": "已修改",
