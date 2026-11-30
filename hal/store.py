@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS hal_rules (
     enable_cursor INTEGER,
     wb_enable_cursor INTEGER,
     migration_key TEXT,
+    save_id      TEXT,
     canvas_id    TEXT,
     node_id      TEXT,
     node_verified INTEGER NOT NULL DEFAULT 1,
@@ -219,6 +220,9 @@ class HalStore:
             self._migrate_whiteboard_source()
             self._migrate_rule_canvas_binding(adopt_active=not canvas_registry_existed)
             self._migrate_rule_node_verification()
+            rule_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(hal_rules)")}
+            if "save_id" not in rule_columns:
+                self._conn.execute("ALTER TABLE hal_rules ADD COLUMN save_id TEXT")
             self._conn.commit()
 
     def _migrate_exec_dedupe_index(self) -> None:
@@ -466,6 +470,7 @@ class HalStore:
         migration_key: str | None = None,
         canvas_id: str | None = None,
         node_id: str | None = None,
+        save_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         name = (name or "").strip()
         if not name:
@@ -482,11 +487,11 @@ class HalStore:
                 created = True
                 self._conn.execute(
                     "INSERT INTO hal_rules (rule_id, owner_id, name, script, revision, "
-                    "enabled, migration_key, canvas_id, node_id, node_verified, "
+                    "enabled, migration_key, canvas_id, node_id, node_verified, save_id, "
                     "created_at, updated_at) "
-                    "VALUES (?,?,?,?,1,0,?,?,?,?,?,?)",
+                    "VALUES (?,?,?,?,1,0,?,?,?,?,?,?,?)",
                     (rule_id, owner_id, name, script, migration_key,
-                     canvas_id, node_id, 1 if node_id else 0, now, now),
+                     canvas_id, node_id, 1 if node_id else 0, save_id, now, now),
                 )
             else:
                 row = self._conn.execute(
@@ -498,11 +503,11 @@ class HalStore:
                     created = True
                     self._conn.execute(
                         "INSERT INTO hal_rules (rule_id, owner_id, name, script, revision, "
-                        "enabled, migration_key, canvas_id, node_id, node_verified, "
+                        "enabled, migration_key, canvas_id, node_id, node_verified, save_id, "
                         "created_at, updated_at) "
-                        "VALUES (?,?,?,?,1,0,?,?,?,?,?,?)",
+                        "VALUES (?,?,?,?,1,0,?,?,?,?,?,?,?)",
                         (rule_id, owner_id, name, script, migration_key,
-                         canvas_id, node_id, 1 if node_id else 0, now, now),
+                         canvas_id, node_id, 1 if node_id else 0, save_id, now, now),
                     )
                 else:
                     if expected_revision is not None and int(row["revision"]) != expected_revision:
@@ -532,11 +537,11 @@ class HalStore:
                         "UPDATE hal_rules SET name=?, script=?, revision=revision+1, "
                         "enabled=0, canvas_id=?, node_id=?, "
                         "node_verified=CASE WHEN ?=1 THEN 1 ELSE node_verified END, "
-                        "updated_at=? "
+                        "save_id=?, updated_at=? "
                         "WHERE rule_id=? AND owner_id=?",
                         (
                             name, script, next_canvas, next_node,
-                            1 if node_id else 0, now, rule_id, owner_id,
+                            1 if node_id else 0, save_id, now, rule_id, owner_id,
                         ),
                     )
             self._conn.commit()

@@ -204,12 +204,14 @@ class HalService:
         migration_key: str | None = None,
         canvas_id: str | None = None,
         node_id: str | None = None,
+        save_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         result = validate_script(script)
         if not result["ok"]:
             raise HalStoreError(result["error"] or "invalid HAL script")
         canvas_id = _canvas_ref(canvas_id, "canvas_id")
         node_id = _canvas_ref(node_id, "node_id")
+        save_id = _canvas_ref(save_id, "save_id")
         if node_id and not canvas_id:
             bound = self.store.get_rule(owner_id, rule_id) if rule_id else None
             canvas_id = str(bound.get("canvas_id") or "").strip() if bound else None
@@ -242,6 +244,7 @@ class HalService:
             migration_key=migration_key,
             canvas_id=canvas_id,
             node_id=node_id,
+            save_id=save_id,
         )
         if not created:
             # Saving a modification returns the rule to draft (disabled); settle
@@ -446,6 +449,7 @@ class HalService:
                 "name": rule["name"],
                 "script": rule["script"],
                 "revision": rule["revision"],
+                "save_id": rule.get("save_id"),
                 "enabled": bool(rule["enabled"]),
                 "canvas_id": rule.get("canvas_id"),
                 "node_id": rule.get("node_id"),
@@ -2881,6 +2885,7 @@ async def handle_hal_rules_post(server, request):
         migration_key = payload.get("migration_key")
         canvas_id = payload.get("canvas_id")
         node_id = payload.get("node_id")
+        save_id = payload.get("save_id")
         enable = bool(payload.get("enabled"))
         if not isinstance(name, str) or not isinstance(script, str):
             return web.json_response(
@@ -2890,7 +2895,7 @@ async def handle_hal_rules_post(server, request):
             return web.json_response(
                 {"ok": False, "error_code": "invalid_rule_id"}, status=400
             )
-        for value, field in ((canvas_id, "canvas_id"), (node_id, "node_id")):
+        for value, field in ((canvas_id, "canvas_id"), (node_id, "node_id"), (save_id, "save_id")):
             if value is not None and not isinstance(value, str):
                 return web.json_response(
                     {"ok": False, "error_code": f"invalid_{field}"}, status=400
@@ -2920,6 +2925,7 @@ async def handle_hal_rules_post(server, request):
             migration_key=migration_key if rule_id is None else None,
             canvas_id=canvas_id,
             node_id=node_id,
+            save_id=save_id,
         )
         if enable:
             await service.enable_rule(owner_id=owner_id, rule_id=rule["rule_id"])
@@ -2943,6 +2949,7 @@ async def handle_hal_rules_post(server, request):
                 "canvas_id": rule.get("canvas_id"),
                 "node_id": rule.get("node_id"),
                 "node_verified": bool(rule.get("node_verified")),
+                "save_id": rule.get("save_id"),
                 "created_at": rule["created_at"],
                 "updated_at": rule["updated_at"],
             },
