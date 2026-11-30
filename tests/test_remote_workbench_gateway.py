@@ -1037,8 +1037,9 @@ def test_gateway_fast_fail_uses_fresh_evidence_after_probe_window(tmp_path, monk
 # ``Authorization``. This gateway used to append its own ``X-Workbench-Token``
 # beside it, and the instance reads that header first: it judged this hop's
 # secret instead of the caller's and answered 403 to a request that was in fact
-# authorised. The caller's credential now stands alone; callers that present no
-# credential of their own still get the local token, exactly as before.
+# authorised. On ``POST /api/admin/command`` only, the caller's credential now
+# stands alone; callers that present none still get the local token there, and
+# every other relayed route keeps this hop's token exactly as before.
 
 
 def test_gateway_upstream_headers_keep_caller_authorization(monkeypatch):
@@ -1048,12 +1049,45 @@ def test_gateway_upstream_headers_keep_caller_authorization(monkeypatch):
         {
             "authorization": "Bearer target-instance-token",
             "content-type": "application/json",
-        }
+        },
+        preserve_caller_credential=True,
     )
 
     assert headers["authorization"] == "Bearer target-instance-token"
     assert "X-Workbench-Token" not in headers
     assert headers["content-type"] == "application/json"
+
+
+def test_gateway_upstream_headers_keep_hop_token_for_other_routes(monkeypatch):
+    """The command list carries a login Authorization but is not the command proxy.
+
+    Dropping this hop's token there demotes the request to an end-user
+    credential the instance does not accept, so a working screen turns 403.
+    """
+
+    monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
+
+    headers = remote_server._workbench_gateway_upstream_headers(
+        {
+            "authorization": "Bearer workbench-login",
+            "content-type": "application/json",
+        }
+    )
+
+    assert headers["X-Workbench-Token"] == "remote-hop-token"
+    assert headers["authorization"] == "Bearer workbench-login"
+
+
+def test_gateway_preserves_caller_credential_only_for_the_command_proxy():
+    preserves = remote_server._workbench_gateway_preserves_caller_credential
+
+    assert preserves(method="POST", upstream_path="/api/admin/command") is True
+    assert preserves(method="post", upstream_path="/api/admin/command") is True
+    assert preserves(method="POST", upstream_path="/api/admin/command?wait=1") is True
+    assert preserves(method="GET", upstream_path="/api/admin/command") is False
+    assert preserves(method="GET", upstream_path="/api/admin/commands") is False
+    assert preserves(method="GET", upstream_path="/api/admin/commands/status") is False
+    assert preserves(method="POST", upstream_path="/api/v1/sessions/s1/runs") is False
 
 
 def test_gateway_upstream_headers_inject_local_token_without_caller_credential(monkeypatch):
@@ -1069,7 +1103,9 @@ def test_gateway_upstream_headers_inject_local_token_without_caller_credential(m
 def test_gateway_upstream_headers_treat_blank_authorization_as_absent(monkeypatch):
     monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
 
-    headers = remote_server._workbench_gateway_upstream_headers({"Authorization": "   "})
+    headers = remote_server._workbench_gateway_upstream_headers(
+        {"Authorization": "   "}, preserve_caller_credential=True
+    )
 
     assert headers["X-Workbench-Token"] == "remote-hop-token"
 
@@ -1087,12 +1123,14 @@ def test_gateway_upstream_headers_follow_token_rotation(monkeypatch, tmp_path):
     )
     rotated = remote_server._workbench_gateway_upstream_headers({})
     caller = remote_server._workbench_gateway_upstream_headers(
-        {"authorization": "Bearer target-instance-token"}
+        {"authorization": "Bearer target-instance-token"},
+        preserve_caller_credential=True,
     )
 
     assert first["X-Workbench-Token"] == "old-token"
     assert rotated["X-Workbench-Token"] == "new-token"
-    # The caller's own credential is never displaced, before or after rotation.
+    # On the command proxy the caller's own credential is never displaced,
+    # before or after rotation.
     assert caller["authorization"] == "Bearer target-instance-token"
     assert "X-Workbench-Token" not in caller
 
@@ -1142,8 +1180,92 @@ def test_forwarder_sends_admin_command_with_the_caller_credential_only(monkeypat
     assert "x-workbench-token" not in captured["headers"]
 
 
+def test_forwarder_keeps_hop_token_for_the_command_list(tmp_path, monkeypatch):
+    """The command list carries a login Authorization and must still work.
+
+    Regression for the demotion: scoping caller-credential precedence to the
+    command proxy alone. Workbench sends a logged-in ``Authorization`` on
+    ``GET /api/admin/commands``; if that header stood alone the instance would
+    judge an end-user credential and answer 403 to a screen that worked before.
+    """
+
+    from types import SimpleNamespace
+
+    from orchestrator.workbench_api import WorkbenchApiServer
+
+    captured: dict = {}
+
+    class _Response:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, *_args):
+            return b'{"ok":true}'
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["headers"] = {
+            key.lower(): value for key, value in request.header_items()
+        }
+        return _Response()
+
+    monkeypatch.setattr(remote_server, "local_http_hosts", lambda: ("127.0.0.1",))
+    monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
+    monkeypatch.setattr(remote_server.urllib_request, "urlopen", fake_urlopen)
+
+    status, _body, _headers = remote_server._forward_workbench_gateway_request(
+        method="GET",
+        api_path="admin/commands",
+        query="",
+        body_bytes=b"",
+        request_headers={
+            "accept": "application/json",
+            "Authorization": "Bearer workbench-login",
+        },
+    )
+
+    assert status == 200
+    assert captured["url"].endswith("/api/admin/commands")
+    assert captured["headers"]["x-workbench-token"] == "remote-hop-token"
+
+    config_path = tmp_path / "agents.json"
+    config_path.write_text(json.dumps({"global": {}, "agents": []}), encoding="utf-8")
+    instance = WorkbenchApiServer(
+        config_path=config_path,
+        global_config=SimpleNamespace(
+            deployment_profile="personal",
+            bridge_home=tmp_path,
+            workbench_port=18800,
+            project_root=tmp_path,
+        ),
+        secrets={"workbench_admin_token": "remote-hop-token"},
+    )
+
+    from multidict import CIMultiDict
+
+    class _Request:
+        def __init__(self, headers):
+            # aiohttp hands the instance a case-insensitive header mapping.
+            self.headers = CIMultiDict(headers)
+
+    # The instance reads X-Workbench-Token first, so the hop's token decides.
+    assert instance._check_admin_auth(_Request(captured["headers"])) is True
+    # Without it the login credential alone would be rejected, which is the
+    # 403 this scoping prevents.
+    assert (
+        instance._check_admin_auth(_Request({"Authorization": "Bearer workbench-login"}))
+        is False
+    )
+
+
 @pytest.mark.asyncio
-async def test_sse_gateway_sends_the_caller_credential_only(monkeypatch):
+async def test_sse_gateway_keeps_the_hop_token(monkeypatch):
     import httpx
 
     captured: dict = {}
@@ -1184,8 +1306,9 @@ async def test_sse_gateway_sends_the_caller_credential_only(monkeypatch):
         safe_api_path="v1/events",
     )
 
+    # SSE is not the command proxy: credential selection stays as it always was.
     assert captured["headers"]["authorization"] == "Bearer target-instance-token"
-    assert "X-Workbench-Token" not in captured["headers"]
+    assert captured["headers"]["X-Workbench-Token"] == "remote-hop-token"
     assert response.status_code >= 500
 
 
@@ -1212,7 +1335,8 @@ def test_instance_admin_check_accepts_the_forwarded_credential(tmp_path, monkeyp
     monkeypatch.setattr(remote_server, "_workbench_admin_token", lambda: "remote-hop-token")
 
     forwarded = remote_server._workbench_gateway_upstream_headers(
-        {"authorization": "Bearer target-instance-token"}
+        {"authorization": "Bearer target-instance-token"},
+        preserve_caller_credential=True,
     )
 
     class _Request:

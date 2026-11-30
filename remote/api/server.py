@@ -343,6 +343,7 @@ API_PROTOCOL_CAPABILITIES = [
 
 _WORKBENCH_GATEWAY_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
 _WORKBENCH_SESSION_RUN_API_PATH = re.compile(r"^v1/sessions/[^/]+/runs/?$")
+_WORKBENCH_ADMIN_COMMAND_PATH = "/api/admin/command"
 _BRIDGE_HANDOFF_PROXY_TIMEOUT_SECONDS = 3590.0
 _WORKBENCH_GATEWAY_REQUEST_HEADERS = frozenset(
     {
@@ -2402,17 +2403,41 @@ def _workbench_gateway_caller_credential(headers: dict[str, str]) -> bool:
     return False
 
 
-def _workbench_gateway_upstream_headers(request_headers: dict[str, str]) -> dict[str, str]:
+def _workbench_gateway_preserves_caller_credential(
+    *, method: str, upstream_path: str
+) -> bool:
+    """True only for the command proxy, which carries the target's own token.
+
+    Every other relayed route is authenticated by this hop's management token,
+    so its credential selection must stay exactly as it always was: the local
+    admin token is what the instance judges. Workbench also sends a logged-in
+    ``Authorization`` on the command-list request; letting that header stand
+    alone there would demote the hop to an end-user credential the instance
+    does not accept, and a working screen would start answering 403.
+    """
+
+    return (
+        str(method or "").upper() == "POST"
+        and upstream_path.split("?", 1)[0] == _WORKBENCH_ADMIN_COMMAND_PATH
+    )
+
+
+def _workbench_gateway_upstream_headers(
+    request_headers: dict[str, str],
+    *,
+    preserve_caller_credential: bool = False,
+) -> dict[str, str]:
     """Build the loopback Workbench headers for one relayed request.
 
     Remote authentication has already terminated at this gateway, so the local
-    admin token is injected for callers that carry no credential of their own.
-    A caller that names its own target credential keeps it untouched: the
-    instance reads ``X-Workbench-Token`` before ``Authorization``, so adding the
-    local token next to the caller's one would make the instance judge this
-    hop's secret instead of the caller's and refuse a request that was in fact
-    authorised. Nothing is widened here: a request with no valid credential
-    still fails at the instance.
+    admin token normally accompanies the request. The one exception is the
+    command proxy: there Workbench names the target instance's own admin token,
+    and the instance reads ``X-Workbench-Token`` before ``Authorization``, so
+    adding this hop's token beside the caller's one would make the instance
+    judge this hop's secret instead of the caller's and refuse a request that
+    was in fact authorised. In that case, and only when the caller presents a
+    credential, the caller's header stands alone. Nothing is widened here: a
+    request with no valid credential still fails at the instance.
     """
 
     headers = {
@@ -2420,7 +2445,7 @@ def _workbench_gateway_upstream_headers(request_headers: dict[str, str]) -> dict
         for name, value in request_headers.items()
         if name.lower() in _WORKBENCH_GATEWAY_REQUEST_HEADERS
     }
-    if _workbench_gateway_caller_credential(headers):
+    if preserve_caller_credential and _workbench_gateway_caller_credential(headers):
         return headers
     admin_token = _workbench_admin_token()
     if admin_token:
@@ -3087,7 +3112,13 @@ def _forward_workbench_gateway_request(
 
     trace_facts = _workbench_gateway_trace_facts(request_headers)
     route_path = upstream_path.split("?", 1)[0]
-    headers = _workbench_gateway_upstream_headers(request_headers)
+    headers = _workbench_gateway_upstream_headers(
+        request_headers,
+        preserve_caller_credential=_workbench_gateway_preserves_caller_credential(
+            method=normalized_method,
+            upstream_path=upstream_path,
+        ),
+    )
 
     desktop_request = upstream_path.split("?", 1)[0].startswith("/api/v1/desktop/")
     speech_request = route_path == "/api/tui/speech" and normalized_method == "POST"
