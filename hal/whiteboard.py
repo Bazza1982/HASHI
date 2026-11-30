@@ -91,11 +91,21 @@ class WhiteboardClient:
         except WhiteboardUnavailable:
             return False
 
-    async def fetch_events(self, after: int, limit: int = 200) -> dict[str, Any]:
-        """One bounded page of transitions after ``after``."""
-        payload = await self._request(
-            "GET", f"/api/workflow/events?after={int(after)}&limit={int(limit)}"
-        )
+    async def fetch_events(
+        self, after: int, limit: int = 200, *, card_id: str = ""
+    ) -> dict[str, Any]:
+        """One bounded page of transitions after ``after``.
+
+        ``card_id`` narrows the page to ONE card's own transitions, filtered by
+        the board's own query. It is how a caller answers "has this card
+        entered that stage again?" without depending on where its global cursor
+        happens to stand — a page holds one hundred transitions, so the newest
+        claim of a card can sit past the page being judged.
+        """
+        query = f"/api/workflow/events?after={int(after)}&limit={int(limit)}"
+        if card_id:
+            query += f"&card_id={quote(str(card_id), safe='')}"
+        payload = await self._request("GET", query)
         events = payload.get("events")
         if not isinstance(events, list):
             raise WhiteboardUnavailable("whiteboard event page has no events array")

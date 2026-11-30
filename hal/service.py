@@ -74,6 +74,11 @@ RECEIPT_UNKNOWN = "unknown"
 POLL_INTERVAL_SECONDS = 5.0
 MAX_SCRIPT_BYTES = 64 * 1024
 MAX_PAGE_EVENTS = 100
+# One card's own transition history is paged to answer "did it enter this stage
+# again?". The bound keeps a pathological history from turning one dispatch
+# check into a board sweep: past it HAL says so and falls back to the ledger it
+# has already read.
+MAX_CARD_ENTRY_PAGES = 5
 
 # Board identities that ARE a person, authenticated by the board itself. Only
 # these may reopen an exhausted rework budget. The shared LAN account
@@ -1938,6 +1943,18 @@ class HalService:
             entered_revision = int(context.get("revision"))
         except (TypeError, ValueError):
             return None  # identity unknown: never guess a supersession
+        # The board's own history for THIS card outranks the ledger. The ledger
+        # only knows the transitions this process has already read: a queued
+        # execution is resumed by the Run-feed pass BEFORE the board page is
+        # consumed, and one page carries MAX_PAGE_EVENTS transitions, so the
+        # newest claim of a card can sit on the page after the one being judged.
+        # Asking the board, filtered by the card, answers the same question from
+        # the source instead of from what HAL happens to have read.
+        from_board = await self._board_superseded_entry(
+            card_id, stage, entered_revision, context.get("seq")
+        )
+        if from_board:
+            return from_board
         try:
             current = await asyncio.to_thread(
                 self.store.get_stage_entry, owner_id, card_id, stage
@@ -1954,6 +1971,62 @@ class HalService:
             f"card {card_id} entered stage {stage} again at revision {int(current)}; "
             f"this revision {entered_revision} entry is superseded, nothing was dispatched"
         )
+
+    async def _board_superseded_entry(
+        self,
+        card_id: str,
+        stage: str,
+        entered_revision: int,
+        entered_seq: Any,
+    ) -> str | None:
+        """Ask the board whether this card has entered ``stage`` again.
+
+        Read from the board's own per-card history, paged from the transition
+        that opened this entry: any later transition of the SAME card into the
+        SAME stage is a newer arrival, so the one being dispatched no longer
+        owns the stage. The global cursor plays no part, which is what makes a
+        resume that runs ahead of the board page, and a re-claim that landed on
+        the next page, reach the same verdict.
+
+        An ordinary field edit emits no transition, so the entry it belongs to
+        stays dispatchable. Unreadable history is not evidence: HAL logs it and
+        falls back to the ledger instead of inventing a suppression.
+        """
+        if self.whiteboard is None or not isinstance(entered_seq, int):
+            return None  # no board, or the entry's identity is unknown
+        cursor = int(entered_seq)
+        try:
+            for _ in range(MAX_CARD_ENTRY_PAGES):
+                page = await self.whiteboard.fetch_events(
+                    cursor, MAX_PAGE_EVENTS, card_id=card_id
+                )
+                for event in page.get("events") or []:
+                    if str(event.get("to_stage") or "") != stage:
+                        continue
+                    revision = event.get("revision")
+                    if isinstance(revision, int) and revision > entered_revision:
+                        return (
+                            f"card {card_id} entered stage {stage} again at revision "
+                            f"{revision}; this revision {entered_revision} entry is "
+                            f"superseded, nothing was dispatched"
+                        )
+                if not page.get("has_more"):
+                    return None
+                next_cursor = int(page.get("next_cursor"))
+                if next_cursor <= cursor:
+                    return None
+                cursor = next_cursor
+        except Exception as exc:  # noqa: BLE001 — unreadable history is not evidence
+            self.logger.warning(
+                "HAL could not read the transitions of card %s: %s", card_id, exc
+            )
+            return None
+        self.logger.warning(
+            "HAL stopped paging the transitions of card %s after %d pages",
+            card_id,
+            MAX_CARD_ENTRY_PAGES,
+        )
+        return None
 
     async def _forget_stage_entry(
         self, owner_id: str, context: Mapping[str, Any]

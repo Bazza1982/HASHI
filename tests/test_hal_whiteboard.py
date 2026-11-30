@@ -106,8 +106,12 @@ class FakeBoard:
         }
         return event
 
-    async def fetch_events(self, after: int, limit: int = 200):
-        pending = [e for e in self.events if e["seq"] > after]
+    async def fetch_events(self, after: int, limit: int = 200, *, card_id: str = ""):
+        pending = [
+            e
+            for e in self.events
+            if e["seq"] > after and (not card_id or e["card_id"] == card_id)
+        ]
         page = pending[:limit]
         return {
             "events": page,
