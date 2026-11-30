@@ -455,3 +455,175 @@ def test_compact_policy_never_reads_the_projection() -> None:
         "session_stats" in str(getattr(value, "__module__", ""))
         for value in module_globals.values()
     )
+
+
+# --- Review round 2 regressions ------------------------------------------
+
+
+def test_upgraded_database_reports_not_ready_then_backfills_history(
+    store: HerSessionStore,
+) -> None:
+    """An upgraded Session must never present a partial history as its total."""
+
+    _open_session(store)
+    store.record_provider_requests(
+        session_id=SESSION_ID, turn_id=TURN_ID, line_items=[_line_item()]
+    )
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("DROP TABLE her_session_stats")
+        connection.execute("DROP TABLE her_session_provider_stats")
+        connection.execute("DROP TABLE her_context_observations")
+
+    upgraded = HerSessionStore(store.path)
+    not_ready = upgraded.session_stats(SESSION_ID)
+    assert not_ready["projection"]["status"] == "not_ready"
+    assert not_ready["projection"]["complete"] is False
+    assert not_ready["projection"]["backfilled_at"] == ""
+
+    # The first receipt after the upgrade folds the whole canonical history, so
+    # the total is complete instead of counting only the new row.
+    upgraded.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[_line_item(provider_request_id="provider-request-2", input=500)],
+    )
+    ready = upgraded.session_stats(SESSION_ID)
+    assert ready["projection"]["status"] == "ready"
+    assert ready["projection"]["complete"] is True
+    assert ready["projection"]["backfilled_at"] != ""
+    assert ready["totals"]["provider_requests"] == 2
+    assert ready["totals"]["input_tokens"] == 1_500
+    assert ready["totals"] == {
+        **ready["totals"],
+        **{
+            key: value
+            for key, value in upgraded.usage_summary(SESSION_ID)["total"].items()
+            if key in ready["totals"]
+        },
+    }
+    assert upgraded.verify_session_stats(SESSION_ID)["consistent"] is True
+
+    # Replaying an already-counted receipt must not move the projection again.
+    upgraded.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[_line_item(provider_request_id="provider-request-2", input=500)],
+    )
+    replayed = upgraded.session_stats(SESSION_ID)
+    assert replayed["totals"]["provider_requests"] == 2
+    assert replayed["totals"]["input_tokens"] == 1_500
+
+
+def test_sub_micro_costs_accumulate_before_rounding(store: HerSessionStore) -> None:
+    """Rounding each receipt first would report real spend as a known zero."""
+
+    _open_session(store)
+    store.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[
+            _line_item(provider_request_id="tiny-1", cost_usd=0.0000004),
+            _line_item(provider_request_id="tiny-2", cost_usd=0.0000004),
+        ],
+    )
+
+    stats = store.session_stats(SESSION_ID)
+    canonical = store.usage_summary(SESSION_ID)["total"]["cost_usd"]
+    assert canonical == pytest.approx(0.000001)
+    assert stats["totals"]["cost_usd"] == canonical
+    assert stats["providers"][0]["cost_usd"] == canonical
+    assert stats["totals"]["cost_known_requests"] == 2
+    assert store.verify_session_stats(SESSION_ID)["consistent"] is True
+
+    rebuilt = store.rebuild_session_stats(SESSION_ID)
+    assert rebuilt["totals"]["cost_usd"] == canonical
+    assert rebuilt["providers"][0]["cost_usd"] == canonical
+
+
+def test_context_split_is_dropped_when_the_boundary_advances(
+    store: HerSessionStore,
+) -> None:
+    """A newer boundary must not be spliced onto an older measurement."""
+
+    _open_session(store)
+    _checkpoint(store)
+    store.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[_line_item(input=2_000)],
+    )
+    paired = store.session_stats(SESSION_ID)["context"]
+    assert paired["tokens"] == 2_000
+    assert paired["components"]["available"] is True
+
+    # A further checkpoint for the same Turn stores a different boundary, but no
+    # new measurement exists yet.
+    _checkpoint(
+        store,
+        messages=[
+            {"role": "system", "content": "You are HASHI. " + ("policy " * 400)},
+            {"role": "user", "content": "hello"},
+        ],
+    )
+    advanced = store.session_stats(SESSION_ID)["context"]
+    assert advanced["tokens"] == 2_000
+    assert advanced["components"]["available"] is False
+    assert advanced["components"]["reason"] == "boundary_advanced_since_measurement"
+    assert advanced["components"]["occupancy_tokens"] == 2_000
+
+    rebuilt = store.rebuild_session_stats(SESSION_ID)
+    assert rebuilt["context"]["tokens"] == 2_000
+    # A superseded pairing cannot be recomputed from canonical facts (the older
+    # boundary's composition is no longer stored), so a rebuild degrades it to
+    # the same honest answer: the total without a split.
+    assert rebuilt["context"]["components"]["available"] is False
+    assert store.verify_session_stats(SESSION_ID)["consistent"] is True
+
+    # The next measurement re-pairs against the boundary now in force, so
+    # consecutive boundaries on one Turn stay attributable.
+    store.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[
+            _line_item(provider_request_id="provider-request-2", input=2_500)
+        ],
+    )
+    repacked = store.session_stats(SESSION_ID)["context"]
+    assert repacked["tokens"] == 2_500
+    assert repacked["components"]["available"] is True
+    assert repacked["components"]["parts"]["system"]["tokens"] > paired[
+        "components"
+    ]["parts"]["system"]["tokens"]
+    rebuilt_again = store.rebuild_session_stats(SESSION_ID)
+    assert rebuilt_again["context"] == repacked
+    assert store.verify_session_stats(SESSION_ID)["consistent"] is True
+
+
+def test_verify_reports_money_and_provider_drift(store: HerSessionStore) -> None:
+    """A drifted money column must be named, not averaged away."""
+
+    _open_session(store)
+    store.record_provider_requests(
+        session_id=SESSION_ID, turn_id=TURN_ID, line_items=[_line_item()]
+    )
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "UPDATE her_session_stats SET cost_usd = 0 WHERE session_id = ?",
+            (SESSION_ID,),
+        )
+        connection.execute(
+            "UPDATE her_session_provider_stats SET cost_usd = 0 WHERE session_id = ?",
+            (SESSION_ID,),
+        )
+
+    verification = store.verify_session_stats(SESSION_ID)
+    assert verification["consistent"] is False
+    assert "cost_usd" in verification["mismatched_fields"]
+    assert verification["mismatched_providers"] == ["deepseek/deepseek-chat"]
+    assert "cost_usd" in verification["mismatched_provider_fields"][
+        "deepseek/deepseek-chat"
+    ]
+
+    repaired = store.rebuild_session_stats(SESSION_ID)
+    assert repaired["totals"]["cost_usd"] == pytest.approx(0.0123)
+    assert store.verify_session_stats(SESSION_ID)["consistent"] is True

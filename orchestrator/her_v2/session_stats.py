@@ -160,6 +160,7 @@ def component_view(
     *,
     occupancy_tokens: int,
     estimate: Mapping[str, Any] | None,
+    unavailable_reason: str | None = None,
 ) -> dict[str, Any]:
     """Project the measured prompt into system / tools / message shares.
 
@@ -171,6 +172,19 @@ def component_view(
 
     tokens = max(0, int(occupancy_tokens or 0))
     if tokens <= 0 or not estimate:
+        if (
+            unavailable_reason
+            and tokens > 0
+            and unavailable_reason
+            not in {"no_measured_context", "no_boundary_estimate"}
+        ):
+            # The measurement exists but cannot be attributed to one boundary,
+            # so the total is reported without a split.
+            return {
+                "available": False,
+                "reason": unavailable_reason,
+                "occupancy_tokens": tokens,
+            }
         return {
             "available": False,
             "reason": "no_measured_context" if tokens <= 0 else "no_boundary_estimate",
@@ -230,6 +244,7 @@ def context_view(
     provider: str,
     model: str,
     estimate: Mapping[str, Any] | None,
+    component_unavailable_reason: str | None = None,
     window_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Describe the latest observed context occupancy and its composition."""
@@ -244,7 +259,11 @@ def context_view(
         "turn_id": str(turn_id or ""),
         "provider": str(provider or ""),
         "model": str(model or ""),
-        "components": component_view(occupancy_tokens=used, estimate=estimate),
+        "components": component_view(
+            occupancy_tokens=used,
+            estimate=estimate,
+            unavailable_reason=component_unavailable_reason,
+        ),
         "utilization": utilization_view(tokens=used, window_tokens=window_tokens),
         "display_only": True,
     }
