@@ -35,9 +35,15 @@ to perform the request again.
 /resend
 ```
 
-HASHI replays the same stored visible text to the chat where `/resend` was
-issued. The output may come from a normal model turn or a Bridge request such as
-HChat.
+HASHI resends the last reply this Agent produced in the Session that issued
+`/resend`, to that same Session, on Telegram and on the Workbench command UI.
+The reply is read from the persisted Session record, not from an in-process
+cache, so it survives a Worker restart.
+
+The replayed reply keeps its text and the attachments it carried: documents,
+images, video and audio are published again through the existing frontend media
+path, and a stored attachment that is no longer readable is reported instead of
+being silently dropped.
 
 `/resend` does not:
 
@@ -45,13 +51,13 @@ HChat.
 - clear queued requests;
 - reset a CLI or API context;
 - invoke a model;
-- fall back to rerunning the last prompt.
+- fall back to rerunning the last prompt;
+- read another Session, or a reply from a context generation that `/fresh`
+  already closed.
 
-The last successful visible output is persisted independently from the last
-retryable request, so it remains available after a runtime restart. Internal
-retry-handoff acknowledgements are never allowed to replace it.
+`/resend` takes no argument; a bare `/resend` is the whole interface.
 
-If no previous output can be found, HASHI reports that nothing is available and
+If the current Session has no earlier reply from the Agent, HASHI says so and
 changes no runtime state.
 
 ## `/retry`

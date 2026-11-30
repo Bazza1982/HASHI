@@ -110,6 +110,7 @@ CALLBACK_BINDINGS: tuple[CallbackBinding, ...] = (
     CallbackBinding(r"^move:", "callback_move"),
     CallbackBinding(r"^clone:", "callback_clone"),
     CallbackBinding(r"^language:", "callback_language"),
+    CallbackBinding(r"^sessions:", "callback_sessions"),
 )
 
 

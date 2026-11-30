@@ -6,7 +6,7 @@ import hashlib
 import logging
 import re
 from types import SimpleNamespace
-from typing import Mapping
+from typing import Any, Mapping
 
 from orchestrator.command_interactions import (
     Binding, Capture, CapturedQuery, InteractionError, MenuStore, VERSION,
@@ -281,7 +281,8 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
                 from orchestrator import runtime_session
                 session_store = runtime_session.ensure_store(runtime)
                 session_store.update_presentation_message(
-                    session_id=binding.session,
+                    session_id=menu.presentation_session_id or binding.session,
+                    allow_archived=menu.rebindable,
                     owner_id=str(metadata.get("owner_id") or runtime_session.owner_id(runtime)),
                     agent_id=binding.agent,
                     message_id=menu.presentation_message_id,

@@ -390,6 +390,54 @@ def _saml_assertion_xml_from_payload(payload: dict) -> str:
         raise ValueError("SAMLResponse must be base64 encoded XML") from exc
 
 
+_PANEL_SCOPES = frozenset({"agent", "global"})
+
+
+def declared_panel_scope(payload: Mapping | None) -> str | None:
+    """Read the optional panel a frontend says issued this command.
+
+    ``None`` means the caller declares no panel, which keeps every existing
+    caller (Telegram, TUI, older Workbench builds) unchanged.  A malformed
+    declaration is refused instead of being ignored: silently dropping it would
+    run a panel command with no boundary at all while the frontend believes it
+    asked for one.
+    """
+
+    value = payload.get("panel_scope") if isinstance(payload, Mapping) else None
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("command panel scope is invalid")
+    selected = value.strip().casefold()
+    if selected not in _PANEL_SCOPES:
+        raise ValueError("command panel scope is invalid")
+    return selected
+
+
+def panel_scope_refusal(
+    panel_scope: str,
+    command: str,
+    agent_name: str | None,
+) -> str | None:
+    """Return the panel-boundary error for a plain slash line, else ``None``.
+
+    The encoded ``command_ui`` transport is judged on its own path: only there
+    is the Session resolved, and the judgement must run on the decoded command
+    rather than on the transport blob.
+    """
+
+    from orchestrator.command_interaction_transport import TRANSPORT_PREFIX
+
+    text = str(command or "")
+    if text.startswith(TRANSPORT_PREFIX):
+        return None
+    from orchestrator.command_scopes import check_panel_scope_line
+
+    return check_panel_scope_line(
+        text, panel_scope, str(agent_name or "").strip() or None
+    )
+
+
 class _FrontendSettingsRequest:
     """Narrow adapter for reusing HASHI's existing scheduler owner handlers."""
 
@@ -861,6 +909,13 @@ class WorkbenchApiServer:
         self.app.router.add_get(
             "/api/v2/frontend/capabilities",
             self.handle_v2_frontend_capabilities,
+        )
+        # Stage 2B: one read-only command catalog drives both Workbench panels.
+        self.app.router.add_get(
+            "/api/commands/catalog", self.handle_command_catalog
+        )
+        self.app.router.add_get(
+            "/api/v1/commands/catalog", self.handle_command_catalog
         )
         self.app.router.add_get("/api/v1/agents", self.handle_v1_agents)
         self.app.router.add_get(
@@ -8516,6 +8571,64 @@ class WorkbenchApiServer:
         }
         return web.json_response(capabilities)
 
+    async def handle_command_catalog(self, request):
+        """Expose the authoritative command scope catalog to both panels.
+
+        Read-only metadata: it describes where a retained command belongs and
+        which panel actions it offers.  It grants no execution authority; the
+        normal admission, permission and confirmation paths still gate every
+        invocation.
+        """
+
+        owner = self._v1_owner_id(request)
+        if owner is None:
+            return self._v1_error(ValueError("not authenticated"), status=401)
+        from orchestrator.command_registry import load_runtime_commands
+        from orchestrator.command_scopes import (
+            build_command_catalog,
+            resolve_agent_availability,
+        )
+
+        locale = (request.query.get("locale") or "").strip() or None
+        panel = (request.query.get("panel") or "").strip() or None
+        agent_id = (request.query.get("agent_id") or "").strip() or None
+        agent_runtime = None
+        if agent_id is not None:
+            agent_runtime = self._runtime_map().get(agent_id)
+            if agent_runtime is None:
+                return web.json_response(
+                    {"ok": False, "error_code": "agent_not_found"}, status=404
+                )
+        # The per-Agent panel must offer what *this* Agent may actually run.
+        # Reuse the runtime's own judgement -- its advertised capability for a
+        # Worker-hosted Agent, its command policy for an in-process one --
+        # instead of describing either again here, so a policy or capability
+        # change can never leave the panel showing a button the backend
+        # refuses.
+        agent_available = resolve_agent_availability(agent_runtime)
+        try:
+            payload = build_command_catalog(
+                locale=locale,
+                panel=panel,
+                runtime_commands=load_runtime_commands(),
+                agent_available=agent_available,
+            )
+        except ValueError as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error_code": "command_catalog_query_invalid",
+                    "error": str(exc),
+                },
+                status=400,
+            )
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
+            payload["agent_available"] = agent_available is not None
+        return web.json_response(
+            payload, headers={"Cache-Control": "private, no-store"}
+        )
+
     async def handle_v1_agent_settings_privacy_get(self, request):
         if self._strict_authenticated_owner(request) is None:
             return web.json_response(
@@ -10657,6 +10770,10 @@ class WorkbenchApiServer:
                 "ui_locale",
                 "context_generation",
                 "request_metadata",
+                # Optional panel declaration: when a frontend says which panel
+                # issued the command, the backend enforces that panel's scope
+                # boundary.  Omitting it keeps every existing caller unchanged.
+                "panel_scope",
             }
             if set(payload) - allowed_fields:
                 raise ValueError("command invocation contains unsupported fields")
@@ -10706,12 +10823,37 @@ class WorkbenchApiServer:
                 ord(character) < 32 for character in ui_locale
             ):
                 raise ValueError("command locale is invalid")
+            panel_scope = payload.get("panel_scope")
+            if panel_scope is not None:
+                if not isinstance(panel_scope, str):
+                    raise ValueError("command panel scope is invalid")
+                panel_scope = panel_scope.strip().casefold()
+                if panel_scope not in {"agent", "global"}:
+                    raise ValueError("command panel scope is invalid")
             if (
                 not isinstance(context_generation, int)
                 or isinstance(context_generation, bool)
                 or context_generation < 1
             ):
                 raise ValueError("command context generation is invalid")
+
+            if panel_scope is not None:
+                # Judge the re-parsed form, so whitespace cannot hide a
+                # global-only argument from this boundary.
+                from orchestrator.command_scopes import check_panel_scope
+
+                violation = check_panel_scope(
+                    gated_command or command, gated_arguments, panel_scope
+                )
+                if violation is not None:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error_code": violation,
+                            "panel_scope": panel_scope,
+                        },
+                        status=400,
+                    )
 
             session_id = str(request.match_info.get("session_id") or "")
             session = self.session_store.get_session(
@@ -10722,6 +10864,28 @@ class WorkbenchApiServer:
             runtime = self._runtime_map().get(str(session.get("agent_id") or ""))
             if runtime is None:
                 raise SessionNotFound("agent runtime not found")
+            if panel_scope is not None:
+                # The per-Agent panel speaks for one Agent.  Actions that name
+                # their target (``/clone``, ``/move``) must name *this* Session's
+                # Agent; the identity is only known after the Session resolves,
+                # which is still before any command executes.
+                from orchestrator.command_scopes import check_panel_agent_target
+
+                target_violation = check_panel_agent_target(
+                    gated_command or command,
+                    gated_arguments,
+                    panel_scope,
+                    str(session.get("agent_id") or ""),
+                )
+                if target_violation is not None:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error_code": target_violation,
+                            "panel_scope": panel_scope,
+                        },
+                        status=400,
+                    )
             if command == "forget":
                 denied = self._guard_agent_management_access(request, str(session["agent_id"]))
                 if denied is not None:
@@ -15268,9 +15432,25 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "agent not found"}, status=404
             )
-        return web.json_response(
-            {"ok": True, "agent": name, "commands": supported_commands(runtime)}
-        )
+        commands = list(supported_commands(runtime))
+        # ``supported_commands`` is this Agent's handler registry: what it could
+        # dispatch *if* policy allowed.  A caller that has to choose which Agent
+        # carries an instance command needs the other fact, or it hands the
+        # command to an Agent whose own policy will refuse it.  Both are
+        # reported; the evaluated list is omitted when nothing authoritative
+        # can be said, so the caller falls back to the registry instead of
+        # treating silence as a refusal.
+        from orchestrator.command_scopes import resolve_agent_availability
+
+        payload: dict[str, object] = {
+            "ok": True,
+            "agent": name,
+            "commands": commands,
+        }
+        available = resolve_agent_availability(runtime)
+        if available is not None:
+            payload["available"] = [item for item in commands if available(item)]
+        return web.json_response(payload)
 
     async def handle_admin_command(self, request):
         if not self._check_admin_auth(request):
@@ -15291,6 +15471,17 @@ class WorkbenchApiServer:
         elif not is_sys_command_line(command):
             command = command.strip()
         chat_id = payload.get("chat_id")
+        try:
+            panel_scope = declared_panel_scope(payload)
+        except ValueError:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "command panel scope is invalid",
+                    "error_code": "command_panel_scope_invalid",
+                },
+                status=400,
+            )
 
         runtime = self._runtime_map().get(agent_name)
         if runtime is None:
@@ -15301,6 +15492,21 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "command is required"}, status=400
             )
+        if panel_scope is not None:
+            # A declared panel is a boundary, not a hint: refuse before the
+            # command reaches the executor, exactly like the typed Session
+            # boundary does for the v1 API.
+            refusal = panel_scope_refusal(panel_scope, command, agent_name)
+            if refusal is not None:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": refusal,
+                        "error_code": refusal,
+                        "panel_scope": panel_scope,
+                    },
+                    status=400,
+                )
 
         from orchestrator.command_interaction_transport import is_forget_interaction
         forget_command = bool(re.match(r"^/?forget(?:@[A-Za-z0-9_]+)?(?:\s|$)", command, re.IGNORECASE)) or is_forget_interaction(command)
@@ -15325,6 +15531,10 @@ class WorkbenchApiServer:
                     "fc_compatibility_adapter_id": "backend_api.admin_command",
                     "_hashi_owner_id": owner_id,
                     **({"_hashi_forget_authenticated": True} if forget_command else {}),
+                    # Only the encoded transport path needs it downstream: it is
+                    # judged there, on the decoded command and the Session's own
+                    # Agent.
+                    **({"_hashi_panel_scope": panel_scope} if panel_scope else {}),
                 },
             )
         status = 200 if result.get("ok") else 400
@@ -15345,6 +15555,17 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "not authenticated"}, status=401
             )
+        try:
+            panel_scope = declared_panel_scope(payload)
+        except ValueError:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "command panel scope is invalid",
+                    "error_code": "command_panel_scope_invalid",
+                },
+                status=400,
+            )
 
         runtime = self._runtime_map().get(agent_name)
         if runtime is None:
@@ -15355,6 +15576,18 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "command is required"}, status=400
             )
+        if panel_scope is not None:
+            refusal = panel_scope_refusal(panel_scope, command, agent_name)
+            if refusal is not None:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": refusal,
+                        "error_code": refusal,
+                        "panel_scope": panel_scope,
+                    },
+                    status=400,
+                )
 
         from orchestrator.command_interaction_transport import is_forget_interaction
         forget_command = bool(re.match(r"^/?forget(?:@[A-Za-z0-9_]+)?(?:\s|$)", command, re.IGNORECASE)) or is_forget_interaction(command)
@@ -15378,6 +15611,7 @@ class WorkbenchApiServer:
                     "fc_compatibility_adapter_id": "backend_api.agent_command",
                     "_hashi_owner_id": owner_id,
                     **({"_hashi_forget_authenticated": True} if forget_command else {}),
+                    **({"_hashi_panel_scope": panel_scope} if panel_scope else {}),
                 },
             )
         status_code = 200 if result.get("ok") else 400

@@ -6,7 +6,11 @@ import asyncio
 import pytest
 
 from orchestrator.her_v2.audit import DurableAuditLog
-from orchestrator.her_v2.commentary import PackagedCommentary, PersonaCommentaryPipeline
+from orchestrator.her_v2.commentary import (
+    NeutralCommentary,
+    PackagedCommentary,
+    PersonaCommentaryPipeline,
+)
 from orchestrator.her_v2.config import HERv2Config
 from orchestrator.her_v2.interfaces import RecordingDelivery
 from orchestrator.her_v2.ledger import LedgerStore
@@ -186,9 +190,21 @@ async def test_final_delivery_cancels_pending_commentary_before_it_can_arrive_la
         delivery=commentary_delivery,
     )
     services = TurnServices(turn_id="turn-terminal", downstream=pipeline)
-    services.tool_started("file_read", {"path": "a.txt"}, "call-read")
+    # Only the foreground model can create pending commentary now: a Tool
+    # starting or running no longer emits anything of its own.
+    pending_publish = asyncio.create_task(
+        services.publish(
+            NeutralCommentary(
+                event_id="turn-terminal:commentary:1",
+                turn_id="turn-terminal",
+                stage=Stage.DIRECT,
+                attempt=1,
+                text="Found the cause of the failure.",
+            )
+        )
+    )
     await packager.started.wait()
-    pending = tuple(services._tasks)
+    pending = (pending_publish, *tuple(services._tasks))
     final_delivery = _TerminalRecordingDelivery(packager.cancelled)
 
     result = await _runtime(
@@ -332,3 +348,4 @@ async def test_total_audit_failure_fails_closed_before_provider(
         assert result.ledger["terminal_reason"].startswith(
             "AUDIT_PERSISTENCE_FAILURE"
         )
+# HASHI-Fingerprint: hfp_c8c8cf79299146dc93c85dfbcace25ea

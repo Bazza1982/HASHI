@@ -285,12 +285,19 @@ class _FakeUpdate:
         # the typed frontend invocation identity so each command response gets
         # its own stable Session presentation idempotency key.
         self.update_id = metadata.get("frontend_invocation_id") or "local_" + uuid4().hex
+        self._hashi_capture = store
 
 
     def _hashi_bind_session_projection(self, *, session_id: str, context_generation: int) -> None:
         """Follow a deliberate PAO binding; the original invocation stays immutable."""
         self._hashi_session_id = session_id
         self._hashi_session_context_generation = context_generation
+        # Publish the same fact to the response so a frontend that pins an
+        # explicit Session can follow the switch instead of asking again about
+        # the Session the user has just left.
+        record = getattr(self._hashi_capture, "record_session_binding", None)
+        if callable(record):
+            record(session_id=session_id, context_generation=context_generation)
 
 
 def _trusted_command_session_metadata(
@@ -366,6 +373,31 @@ def supported_commands(runtime) -> list[str]:
             supported.append(binding.name)
     supported.extend(runtime_command_map().keys())
     return sorted(set(supported))
+
+
+def allowed_commands(runtime) -> list[str] | None:
+    """Commands this Agent may actually run, not just the ones it registered.
+
+    ``supported_commands`` answers "is a handler bound?", which is what callers
+    building the command menu or the admission matrix need.  A panel, though,
+    needs "would the backend accept this right now?", and that also depends on
+    the Agent's own command policy (enterprise governance, ``limited_policy``).
+
+    Returns ``None`` when this runtime has no policy to evaluate, so a caller
+    can tell "nothing to say" apart from "everything is refused".
+    """
+
+    policy = getattr(runtime, "_is_command_allowed", None)
+    if not callable(policy):
+        return None
+    allowed: list[str] = []
+    for name in supported_commands(runtime):
+        try:
+            if policy(name):
+                allowed.append(name)
+        except Exception:  # pragma: no cover - a broken policy must not lie
+            continue
+    return allowed
 
 
 def _runtime_audit_path(runtime) -> Path | None:

@@ -57,13 +57,13 @@ def test_binding_and_menu_views_are_derived_from_command_specs():
 
 
 def test_parameterized_menu_commands_publish_typed_input_guidance():
+    # Stage 2A folded /current and /archive into the /sessions card: they are no
+    # longer menu-visible, so they no longer carry typed-input guidance.
     no_parameter_commands = {
         "help",
         "credit",
         "say",
         "fyi",
-        "current",
-        "archive",
         "clear",
         "stop",
         "terminate",
