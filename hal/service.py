@@ -1904,9 +1904,13 @@ class HalService:
                 )
 
     async def _superseded_stage_entry(
-        self, owner_id: str, exec_row: Mapping[str, Any], directive
-    ) -> str | None:
-        """Why this ENTRY dispatch belongs to a claim round the card has left.
+        self,
+        owner_id: str,
+        exec_row: Mapping[str, Any],
+        directive,
+        card: Mapping[str, Any] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Judge this ENTRY dispatch against the claim round the card holds.
 
         An entry dispatch (stage 0) does the work of one arrival in a stage. If
         the card has since entered the SAME stage again — "claimed -> working ->
@@ -1914,14 +1918,20 @@ class HalService:
         it would order the same start-work twice for one card. The newest entry
         is the one that owns the stage now; an ordinary field edit never creates
         an entry, so the entry it belongs to stays dispatchable.
+
+        Returns ``(supersede_reason, unverified_reason)``. Exactly one is ever
+        set. A supersession is a CONFIRMED verdict and settles the execution;
+        ``unverified_reason`` means the evidence needed to reach a verdict was
+        not available — the entry is neither confirmed current nor known stale,
+        so the caller holds it pending instead of dispatching on a guess.
         """
         if int(getattr(directive, "stage", 0)) != 0:
-            return None  # a dependent stage legitimately happens later
+            return None, None  # a dependent stage legitimately happens later
         context = exec_context(exec_row) or {}
         card_id = str(context.get("card_id") or "")
         stage = str(context.get("to_stage") or "")
         if not card_id or not stage:
-            return None
+            return None, None
         # A QUEUED takeover is HAL's own rescue, not the claim work of one
         # arrival: its identity is the queue row, and a later return on the same
         # card must never strand it. Suppressing it here would leave the fused
@@ -1938,11 +1948,11 @@ class HalService:
         if queued is not None and str(queued.get("exec_id") or "") == str(
             getattr(directive, "exec_id", "")
         ):
-            return None
+            return None, None
         try:
             entered_revision = int(context.get("revision"))
         except (TypeError, ValueError):
-            return None  # identity unknown: never guess a supersession
+            return None, None  # identity unknown: never guess a supersession
         # The board's own history for THIS card outranks the ledger. The ledger
         # only knows the transitions this process has already read: a queued
         # execution is resumed by the Run-feed pass BEFORE the board page is
@@ -1950,11 +1960,14 @@ class HalService:
         # newest claim of a card can sit on the page after the one being judged.
         # Asking the board, filtered by the card, answers the same question from
         # the source instead of from what HAL happens to have read.
-        from_board = await self._board_superseded_entry(
+        from_board, confirmed = await self._board_superseded_entry(
             card_id, stage, entered_revision, context.get("seq")
         )
         if from_board:
-            return from_board
+            return from_board, None
+        # The ledger is positive evidence in its own right: an entry it has
+        # already recorded is a verdict even when the board is unreadable.
+        current = None
         try:
             current = await asyncio.to_thread(
                 self.store.get_stage_entry, owner_id, card_id, stage
@@ -1964,13 +1977,27 @@ class HalService:
                 "HAL could not read the stage entry of card %s in %s: %s",
                 card_id, stage, exc,
             )
-            return None
-        if current is None or int(current) <= entered_revision:
-            return None
-        return (
-            f"card {card_id} entered stage {stage} again at revision {int(current)}; "
-            f"this revision {entered_revision} entry is superseded, nothing was dispatched"
-        )
+        if current is not None and int(current) > entered_revision:
+            return (
+                f"card {card_id} entered stage {stage} again at revision "
+                f"{int(current)}; this revision {entered_revision} entry is "
+                f"superseded, nothing was dispatched"
+            ), None
+        if not confirmed:
+            # Neither source could confirm that this entry still owns the stage.
+            # A card that has NOT moved past the entry is provably untouched, so
+            # the dispatch stands; a card that HAS moved cannot be told apart
+            # from here (an ordinary edit and a re-claim look identical), so the
+            # entry is held pending rather than dispatched or closed on a guess.
+            card_revision = (card or {}).get("revision")
+            if isinstance(card_revision, int) and card_revision > entered_revision:
+                return None, (
+                    f"card {card_id} moved past revision {entered_revision} "
+                    f"(now {card_revision}) and its transition history could not "
+                    f"be read; holding this {stage} entry until the verdict can "
+                    f"be reached"
+                )
+        return None, None
 
     async def _board_superseded_entry(
         self,
@@ -1978,7 +2005,7 @@ class HalService:
         stage: str,
         entered_revision: int,
         entered_seq: Any,
-    ) -> str | None:
+    ) -> tuple[str | None, bool]:
         """Ask the board whether this card has entered ``stage`` again.
 
         Read from the board's own per-card history, paged from the transition
@@ -1988,12 +2015,24 @@ class HalService:
         resume that runs ahead of the board page, and a re-claim that landed on
         the next page, reach the same verdict.
 
+        Returns ``(supersede_reason, confirmed)``. ``confirmed`` says whether a
+        verdict was actually reached: an unanswered question is reported as
+        such instead of being rounded down to "nothing newer", because the two
+        mean different things to the caller. A card that never entered the stage
+        again is confirmed current; a history that could not be read (or that
+        outran the page bound) is not.
+
         An ordinary field edit emits no transition, so the entry it belongs to
-        stays dispatchable. Unreadable history is not evidence: HAL logs it and
-        falls back to the ledger instead of inventing a suppression.
+        stays dispatchable.
         """
-        if self.whiteboard is None or not isinstance(entered_seq, int):
-            return None  # no board, or the entry's identity is unknown
+        if self.whiteboard is None:
+            return None, True  # no board: the ledger is the whole evidence
+        if not isinstance(entered_seq, int):
+            # The entry has no board position to page from, so this question was
+            # never askable for it (a legacy row). Refusing to dispatch on an
+            # identity we never had would strand it; the card-role re-check and
+            # the ledger still guard it.
+            return None, True
         cursor = int(entered_seq)
         try:
             for _ in range(MAX_CARD_ENTRY_PAGES):
@@ -2009,24 +2048,24 @@ class HalService:
                             f"card {card_id} entered stage {stage} again at revision "
                             f"{revision}; this revision {entered_revision} entry is "
                             f"superseded, nothing was dispatched"
-                        )
+                        ), True
                 if not page.get("has_more"):
-                    return None
+                    return None, True
                 next_cursor = int(page.get("next_cursor"))
                 if next_cursor <= cursor:
-                    return None
+                    return None, True
                 cursor = next_cursor
-        except Exception as exc:  # noqa: BLE001 — unreadable history is not evidence
+        except Exception as exc:  # noqa: BLE001 — an unanswered question is not a no
             self.logger.warning(
                 "HAL could not read the transitions of card %s: %s", card_id, exc
             )
-            return None
+            return None, False
         self.logger.warning(
             "HAL stopped paging the transitions of card %s after %d pages",
             card_id,
             MAX_CARD_ENTRY_PAGES,
         )
-        return None
+        return None, False
 
     async def _forget_stage_entry(
         self, owner_id: str, context: Mapping[str, Any]
@@ -2410,9 +2449,21 @@ class HalService:
         # entered past (same stage, newer revision, SAME person, so the role
         # check above cannot see it) is closed here instead of ordering the
         # work a second time.
-        superseded = await self._superseded_stage_entry(owner_id, exec_row, directive)
+        superseded, unverified = await self._superseded_stage_entry(
+            owner_id, exec_row, directive, card
+        )
         if superseded:
             await self._settle_stale_role_dispatch(owner_id, exec_row, directive, superseded)
+            return False
+        if unverified:
+            # Evidence, not absence of evidence, closes an entry. The card has
+            # moved past this arrival and the board could not say whether that
+            # move was an ordinary edit or a re-claim, so the execution keeps
+            # its receiptless pending state and a later pass decides — the same
+            # hold a busy recipient gets, never a settle on a guess.
+            self.logger.info(
+                "HAL held dispatch exec=%s: %s", directive.exec_id, unverified
+            )
             return False
 
         # A busy recipient is queued, not stacked: the execution stays active
