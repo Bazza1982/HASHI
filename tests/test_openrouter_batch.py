@@ -1267,4 +1267,205 @@ async def test_a_late_throttled_result_read_cannot_relabel_a_completed_job(tmp_p
     assert final.batch_id == "batch-1"
     assert [item["custom_id"] for item in final.results] == ["item-1"]
     assert final.result_counts == {"total": 1, "ok": 1, "failed": 0}
+
+
+# ---------------------------------------------------------------------------
+# A provider status is not a result set
+# ---------------------------------------------------------------------------
+
+
+def _reconcilable_job(store: BatchJobStore, custom_id: str = "item-1"):
+    """A job whose submission outcome is unknown, as reconciliation finds it."""
+
+    now = datetime.now(timezone.utc).isoformat()
+    job = BatchJob(
+        job_id="job-" + custom_id,
+        idempotency_key="key-" + custom_id,
+        base_model_id=DEEPSEEK,
+        reasoning_effort="high",
+        items=[
+            {"custom_id": custom_id, "body": {"model": DEEPSEEK, "messages": _messages()}}
+        ],
+        state=JOB_STATE_UNCONFIRMED,
+        submitted_at=now,
+    )
+    return store.save(job), now
+
+
+def _adopting_responder(custom_id: str, created_at: str, results):
+    """A provider that lists the batch as finished, with results either ready
+    (a list) or not ready (``None`` answers 409)."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if "/results" in str(request.url):
+            if results is None:
+                return httpx.Response(409, json={"error": "not ready"}, request=request)
+            return _ok(request, {"data": list(results)})
+        if request.url.path.rstrip("/").endswith("/batches"):
+            return _ok(
+                request,
+                {
+                    "data": [
+                        {
+                            "id": "batch-1",
+                            "model": DEEPSEEK,
+                            "status": "completed",
+                            "created_at": created_at,
+                            "custom_ids": [custom_id],
+                        }
+                    ]
+                },
+            )
+        return _ok(request, {"id": "batch-1", "status": "completed"})
+
+    return respond
+
+
+def _write_legacy_record(store: BatchJobStore, job: BatchJob, **overrides) -> None:
+    """Persist a record the way an older build left it on disk.
+
+    Writing the document directly is the only way to reproduce a state the
+    current merge refuses to produce: a stored success that holds no result.
+    """
+
+    record = job.to_dict()
+    record.update(overrides)
+    store.root.mkdir(parents=True, exist_ok=True)
+    store.path.write_text(
+        json.dumps({"version": 1, "jobs": {job.job_id: record}}), encoding="utf-8"
+    )
+
+
+@pytest.mark.asyncio
+async def test_reconcile_keeps_the_batch_id_and_never_settles_without_results(tmp_path):
+    store = BatchJobStore(tmp_path)
+    job, created_at = _reconcilable_job(store)
+    recorder = Recorder(_adopting_responder("item-1", created_at, results=None))
+    service = _service(tmp_path, recorder)
+
+    reconciled = await service.reconcile(job.job_id)
+
+    assert reconciled.batch_id == "batch-1"
+    assert reconciled.state == JOB_STATE_PROCESSING
+    assert reconciled.results == []
+    assert reconciled.completed_at is None
+    assert "not ready" in (reconciled.error or "")
+    # Reconciliation adopts the batch; it never submits anything.
+    assert recorder.posts() == []
+
+    stored = store.get(job.job_id)
+    assert stored.state == JOB_STATE_PROCESSING
+    assert stored.results == []
+
+
+@pytest.mark.asyncio
+async def test_an_adopted_batch_finishes_only_when_every_result_is_read(tmp_path):
+    store = BatchJobStore(tmp_path)
+    job, created_at = _reconcilable_job(store)
+    ready = [_result_item("item-1", "done")]
+    service = _service(tmp_path, Recorder(_adopting_responder("item-1", created_at, ready)))
+
+    finished = await service.reconcile(job.job_id)
+
+    assert finished.state == JOB_STATE_COMPLETED
+    assert [item["custom_id"] for item in finished.results] == ["item-1"]
+    assert finished.result_counts == {"total": 1, "ok": 1, "failed": 0}
+    assert finished.completed_at is not None
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_completed_job_without_results_is_read_again(tmp_path):
+    """The record the reviewer described: completed, no result, never re-read."""
+
+    store = BatchJobStore(tmp_path)
+    seeded = _seed_job(store, ["item-1"])
+    _write_legacy_record(
+        store,
+        seeded,
+        state=JOB_STATE_COMPLETED,
+        results=[],
+        result_counts={"total": 0, "ok": 0, "failed": 0},
+        completed_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+    throttled = _service(
+        tmp_path, Recorder(_adopting_responder("item-1", seeded.submitted_at, results=None))
+    )
+    healing = await throttled.refresh(seeded.job_id)
+
+    # The stored "completed" is not protected: the job is being read again.
+    assert healing.state == JOB_STATE_PROCESSING
+    assert healing.completed_at is None
+    assert healing.batch_id == "batch-1"
+    assert healing.results == []
+
+    ready = _service(
+        tmp_path,
+        Recorder(_adopting_responder("item-1", seeded.submitted_at, [_result_item("item-1")])),
+    )
+    finished = await ready.refresh(seeded.job_id)
+    assert finished.state == JOB_STATE_COMPLETED
+    assert [item["custom_id"] for item in finished.results] == ["item-1"]
+
+
+@pytest.mark.asyncio
+async def test_submit_job_reads_a_legacy_completed_record_instead_of_returning_it(tmp_path):
+    store = BatchJobStore(tmp_path)
+    seeded = _seed_job(store, ["item-1"])
+    _write_legacy_record(
+        store,
+        seeded,
+        state=JOB_STATE_COMPLETED,
+        results=[],
+        result_counts={"total": 0, "ok": 0, "failed": 0},
+        completed_at=datetime.now(timezone.utc).isoformat(),
+    )
+    recorder = Recorder(
+        _adopting_responder("item-1", seeded.submitted_at, [_result_item("item-1")])
+    )
+    service = _service(tmp_path, recorder)
+
+    healed = await service.submit_job(seeded.job_id)
+
+    assert healed.state == JOB_STATE_COMPLETED
+    assert [item["custom_id"] for item in healed.results] == ["item-1"]
+    assert recorder.posts() == []
+
+
+def test_a_success_write_without_results_cannot_settle_a_job(tmp_path):
+    store = BatchJobStore(tmp_path)
+    job = _seed_job(store, ["item-1"])
+    job.state = JOB_STATE_COMPLETED
+    job.results = []
+    job.result_counts = {"total": 0, "ok": 0, "failed": 0}
+    job.completed_at = datetime.now(timezone.utc).isoformat()
+
+    saved = store.save(job)
+
+    assert saved.state == JOB_STATE_PROCESSING
+    assert saved.completed_at is None
+    assert "not verified" in (saved.error or "")
+
+
+@pytest.mark.asyncio
+async def test_a_completed_status_with_no_submitted_items_is_never_a_success(tmp_path):
+    store = BatchJobStore(tmp_path)
+    job = BatchJob(
+        job_id="job-empty",
+        idempotency_key="key-empty",
+        base_model_id=DEEPSEEK,
+        reasoning_effort="high",
+        items=[],
+        state=JOB_STATE_ACCEPTED,
+        batch_id="batch-1",
+        submitted_at=datetime.now(timezone.utc).isoformat(),
+    )
+    store.save(job)
+    service = _service(tmp_path, Recorder(lambda request: _ok(request, {"id": "batch-1", "status": "completed"})))
+
+    result = await service.refresh(job.job_id)
+
+    assert result.state == JOB_STATE_FAILED
+    assert result.results == []
+    assert "no verifiable submitted item" in (result.error or "")
 # HASHI-Fingerprint: hfp_b877177f014c4a9095344765c3b5d6a2

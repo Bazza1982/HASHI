@@ -449,6 +449,25 @@ class BatchJob:
         )
 
 
+def _settled_success(job: BatchJob) -> bool:
+    """True only when a success state carries a verified result for every item.
+
+    ``completed`` on its own proves nothing: a provider status (or an older
+    build that adopted one) can say the batch finished while not a single
+    result has been read.  That record is not a finished job, so it must stay
+    healable instead of being protected as a settled fact.
+    """
+
+    if job.state not in _SUCCESS_STATES:
+        return False
+    expected = [str(item.get("custom_id") or "") for item in job.items]
+    expected = [custom for custom in expected if custom]
+    if not expected:
+        return False
+    observed = {str(result.get("custom_id") or "") for result in job.results}
+    return all(custom in observed for custom in expected)
+
+
 def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
     """Fold a possibly stale snapshot into the record already on disk.
 
@@ -463,9 +482,21 @@ def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
     if current.batch_id:
         # A confirmed batch id is the one fact that must never drift.
         merged.batch_id = current.batch_id
+    # A write that calls the job finished without holding the results has not
+    # finished anything: normalise it back to "still being read" before ranks
+    # are compared, so neither an old record nor a racing builder can settle a
+    # job that never read a result.
+    if merged.state in _SUCCESS_STATES and not _settled_success(merged):
+        merged.state = JOB_STATE_PROCESSING
+        merged.completed_at = None
+        if not merged.error:
+            merged.error = "results not verified yet; continuing to read"
+    current_unverified_success = (
+        current.state in _SUCCESS_STATES and not _settled_success(current)
+    )
     current_rank = _STATE_ORDER.get(current.state, 0)
     incoming_rank = _STATE_ORDER.get(merged.state, 0)
-    settled_success = current.state in _SUCCESS_STATES
+    settled_success = current.state in _SUCCESS_STATES and not current_unverified_success
     # A stored success is final: the whole result set was read for a confirmed
     # batch, and a finished batch does not un-finish.  A read that lost a race
     # (a 429 or a timeout on the result page) or a status snapshot from an
@@ -477,7 +508,10 @@ def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
         and merged.state in _SUCCESS_STATES
         and len(merged.results) < len(current.results)
     )
-    if incoming_rank < current_rank or late_failure or thinner_success:
+    # An unverified "success" on disk may be walked back: it is the record that
+    # has to be healed, not the one that gets to stay.
+    rewinds = incoming_rank < current_rank and not current_unverified_success
+    if rewinds or late_failure or thinner_success:
         # Late answer describing an earlier moment: keep the committed state
         # and everything that belongs to it.
         merged.state = current.state
@@ -489,7 +523,13 @@ def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
     if len(merged.results) < len(current.results):
         merged.results = current.results
         merged.result_counts = current.result_counts
-    if current.completed_at and not merged.completed_at:
+    if (
+        current.completed_at
+        and not merged.completed_at
+        and merged.state in TERMINAL_STATES
+    ):
+        # A job that is being read again is not finished, so it carries no
+        # completion time over from the record it is healing.
         merged.completed_at = current.completed_at
     merged.attempts = max(current.attempts, merged.attempts)
     if current.claim_owner and not merged.claim_owner:
@@ -1149,6 +1189,11 @@ class OpenRouterBatchService:
 
         job = self.store.get(job_id)
         if job.batch_id:
+            if job.state in _SUCCESS_STATES and not _settled_success(job):
+                # An older build adopted a "completed" provider status without
+                # reading a single result.  Keep the confirmed batch id and
+                # read the results now instead of handing back a finished job.
+                return await self.refresh(job.job_id)
             return job
         if job.state in _TRANSIENT_STATES:
             return job
@@ -1274,14 +1319,23 @@ class OpenRouterBatchService:
             batch_id = _batch_id_of(candidates[0])
             if batch_id:
                 job.batch_id = batch_id
-                job.state = map_provider_status(_status_of(candidates[0]))
                 job.provider_status = _status_of(candidates[0])
                 job.raw_status = dict(candidates[0])
                 job.error = None
                 self.logger.info(
                     "OpenRouter batch job %s reconciled to batch %s", job.job_id, batch_id
                 )
-                return self.store.save(job)
+                # Adopting the batch is not the same as finishing it.  A listing
+                # that already says "completed" proves the provider accepted the
+                # work, not that a single result was read, so the confirmed id
+                # is kept and the job is polled to completion from there.
+                self.store.save(job)
+                try:
+                    return await self.refresh(job.job_id)
+                except (BatchRequestRejected, BatchOutcomeUnknown) as error:
+                    healed = self.store.get(job.job_id)
+                    healed.error = str(error)
+                    return self.store.save(healed)
 
         unverifiable = len(near) - len(candidates)
         job.error = (
@@ -1325,6 +1379,16 @@ class OpenRouterBatchService:
 
     async def _collect_results(self, job: BatchJob) -> BatchJob:
         expected = [str(item.get("custom_id") or "") for item in job.items]
+        if not expected or not all(expected):
+            # Nothing was recorded to verify a result against, so no read can
+            # prove this job finished.  Never report a completed batch here.
+            job.state = JOB_STATE_FAILED
+            job.completed_at = _now()
+            job.error = (
+                "job carries no verifiable submitted item; refusing to report "
+                "a completed batch without a result set"
+            )
+            return self.store.save(job)
         collected: dict[str, dict[str, Any]] = {}
         cursor: str | None = None
         seen: set[str] = set()
@@ -1344,6 +1408,7 @@ class OpenRouterBatchService:
         except BatchResultsNotReady:
             # 409 is "not ready yet", not a failure: keep polling the same job.
             job.state = JOB_STATE_PROCESSING
+            job.completed_at = None
             job.error = "results not ready; polling again"
             return self.store.save(job)
         except BatchRequestRejected as error:
@@ -1353,6 +1418,7 @@ class OpenRouterBatchService:
                 # nothing about the batch: the results are not absent, the read
                 # was pushed back.  Keep polling the same job.
                 job.state = JOB_STATE_PROCESSING
+                job.completed_at = None
                 job.error = (
                     f"result read deferred (HTTP {error.status_code}); polling again"
                 )
@@ -1365,6 +1431,7 @@ class OpenRouterBatchService:
             # the next poll retries the read, not the submission.
             job.error = f"result fetch deferred: {error}"
             job.state = JOB_STATE_PROCESSING
+            job.completed_at = None
             return self.store.save(job)
 
         summaries = list(collected.values())
@@ -1380,6 +1447,7 @@ class OpenRouterBatchService:
             # A page boundary or a still-filling result set must never look
             # like a finished batch.
             job.state = JOB_STATE_PROCESSING
+            job.completed_at = None
             job.error = (
                 f"results incomplete: {len(missing)} of {len(expected)} submitted "
                 "items have no result yet"
