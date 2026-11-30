@@ -1898,6 +1898,15 @@ class FunctionWorkerSupervisor:
         projection = self._telegram_summary()
         if projection is not None:
             projection.refresh_configuration()
+        # The credential removal is already committed: ingress, diagnostics,
+        # failure evidence and the in-memory token are gone. Re-derive the
+        # published startup issues from that committed state here, in the
+        # lifecycle both entries share (the Workbench removal handler and the
+        # /telegram disconnect command). Waiting for an unrelated connector
+        # event left the removed Agent advertised as telegram-unavailable -
+        # a Worker-side permanent-failure reason change cannot trigger it
+        # because the connected/permanent-failure pair stays the same.
+        self._reconcile_connector_health("telegram_disconnect")
         # The kernel runtime map is keyed by the canonical Agent name.
         handle = self.kernel._runtime_map().get(name)
         if handle is None:
@@ -1925,6 +1934,42 @@ class FunctionWorkerSupervisor:
         ):
             return True, "telegram disconnected"
         return False, "telegram_disconnect_runtime_unconfirmed"
+
+    def _reconcile_connector_health(self, reason: str) -> None:
+        """Recompute the published startup/connector health after a runtime change.
+
+        ``StartupManager.reconcile_connector_status`` owns the startup issues
+        that the Agent overview and the terminal summary read. The connector
+        projections refreshed by a disconnect are a different view, so without
+        this call a committed removal keeps advertising a connector that is
+        already gone.
+
+        Mirrors the guard used by the metadata-driven callers: while a handoff
+        is draining or a connector activation is still in flight the startup
+        health belongs to that lifecycle and an out-of-band recompute would
+        race it. The recomputation is idempotent and only re-renders when a
+        degradation actually flips, so a redundant call is harmless.
+        """
+        if not getattr(self.kernel, "_shared_committed", False):
+            return
+        if getattr(self.kernel, "_handoff_draining", False):
+            return
+        if getattr(self.kernel, "_connector_activation_pending", False):
+            return
+        startup = getattr(self.kernel, "startup_manager", None)
+        reconcile = getattr(startup, "reconcile_connector_status", None)
+        if not callable(reconcile):
+            return
+        try:
+            reconcile()
+        except Exception as exc:
+            # The credential/stop change is already committed; a health view
+            # failure must never turn it into a retryable failure.
+            bridge_logger.warning(
+                "Startup health reconcile after %s failed: error_type=%s",
+                reason,
+                type(exc).__name__,
+            )
 
     def _telegram_summary(self):
         projection = getattr(self, "_telegram_summary_projection", None)
