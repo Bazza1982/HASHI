@@ -1,8 +1,11 @@
-"""HERV3 sidecar: rate-limited Persona Commentary and liveness keepalive.
+"""HERV3 sidecar: rate-limited Persona Commentary for useful progress only.
 
-This service observes the foreground model. It never plans or reviews the task.
-Commentary informs the user; a deterministic keepalive keeps a long tool run
-visible without any model call.
+This service observes the foreground model. It never plans or reviews the task,
+and it never authors user-facing narration on its own. A Tool starting, a Tool
+still running and elapsed time are run status, not commentary: the runtime
+already reports the request as running and this snapshot exposes how long each
+active Tool has been open. Only model-authored commentary that states a real
+result can reach the user through this module.
 """
 from __future__ import annotations
 
@@ -18,9 +21,7 @@ from .commentary import (
     CommentaryPort,
     DraftResponseCommentary,
     NeutralCommentary,
-    PackagedCommentary,
 )
-from .models import Stage
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(
@@ -29,7 +30,7 @@ def _digest(value: Any) -> str:
 
 
 class TurnServices(CommentaryPort):
-    """One request-local observer for commentary and liveness keepalives."""
+    """One request-local observer for model-authored progress commentary."""
 
     def __init__(
         self,
@@ -37,16 +38,12 @@ class TurnServices(CommentaryPort):
         turn_id: str,
         downstream: CommentaryPort | None,
         commentary_interval_s: float = 150.0,
-        keepalive_threshold_s: float = 180.0,
-        liveness_delivery: Any | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.turn_id = str(turn_id)
         self.downstream = downstream
         self.commentary_interval_s = max(120.0, min(180.0, float(commentary_interval_s)))
-        self.keepalive_threshold_s = max(60.0, min(3600.0, float(keepalive_threshold_s)))
-        self.liveness_delivery = liveness_delivery
         self.clock = clock
         self.sleep = sleep
         self.started_at = clock()
@@ -59,14 +56,12 @@ class TurnServices(CommentaryPort):
         self._active_tools: dict[str, dict[str, Any]] = {}
         self._result_fingerprints: deque[str] = deque(maxlen=12)
         self._tasks: set[asyncio.Task] = set()
-        self._keepalive_tasks: dict[str, asyncio.Task] = {}
         self._forward_lock = asyncio.Lock()
         self._pending_commentary: deque[NeutralCommentary] = deque()
         self._commentary_fingerprints: set[str] = set()
         self._commentary_event_ids: set[str] = set()
         self._pending_commentary_task: asyncio.Task | None = None
         self._closed = False
-        self._initial_ack_sent = False
 
     async def close(self) -> None:
         if self._closed:
@@ -74,18 +69,10 @@ class TurnServices(CommentaryPort):
         self._closed = True
         for task in tuple(self._tasks):
             task.cancel()
-        for task in tuple(self._keepalive_tasks.values()):
-            if not task.done():
-                task.cancel()
-        pending = [
-            task
-            for task in (*tuple(self._tasks), *tuple(self._keepalive_tasks.values()))
-            if task
-        ]
+        pending = [task for task in tuple(self._tasks) if task]
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
-        self._keepalive_tasks.clear()
         self._pending_commentary.clear()
         self._pending_commentary_task = None
         close_downstream = getattr(self.downstream, "close", None)
@@ -115,22 +102,11 @@ class TurnServices(CommentaryPort):
             "arguments_sha256": _digest(dict(arguments or {})),
             "started_at": self.clock(),
         }
-        if not self._closed and self.liveness_delivery is not None:
-            keepalive = asyncio.create_task(self._keepalive_liveness(call_id, name))
-            self._keepalive_tasks[call_id] = keepalive
-            keepalive.add_done_callback(
-                lambda _task, cid=call_id: self._keepalive_tasks.pop(cid, None)
-            )
         self._record("tool_started", tool=name, call_id=call_id)
-        if not self._initial_ack_sent:
-            self._initial_ack_sent = True
-            self._spawn(
-                self._emit(
-                    f"Work has started. The current operation is {name}.",
-                    required=False,
-                    bypass_interval=True,
-                )
-            )
+        # A Tool starting is run status, never user commentary: no start-of-work
+        # acknowledgement and no fixed Tool-name text is produced here. The
+        # request is already reported as running, and ``snapshot`` exposes how
+        # long each active Tool has been open for anyone who needs the age.
 
     def tool_completed(
         self,
@@ -144,9 +120,6 @@ class TurnServices(CommentaryPort):
     ) -> None:
         call_id = str(tool_call_id or "")
         self._active_tools.pop(call_id, None)
-        keepalive = self._keepalive_tasks.pop(call_id, None)
-        if isinstance(keepalive, asyncio.Task) and not keepalive.done():
-            keepalive.cancel()
         fingerprint = _digest(
             {
                 "tool": str(tool_name or "tool"),
@@ -195,33 +168,6 @@ class TurnServices(CommentaryPort):
         tool["activity"]["matches"] = counters.get("matches")
         self.last_activity_at = self.clock()
 
-    async def _keepalive_liveness(self, call_id: str, name: str) -> None:
-        """Emit one deterministic, model-free liveness line after the budget.
-
-        The line is delivered directly as a pre-packaged ``PackagedCommentary``
-        through the transport boundary, so it never enters the Persona pipeline
-        and can never invoke the packager. A single ``sleep`` (no polling, no
-        model call) is the whole mechanism; the task is cancelled the moment the
-        tool completes.
-        """
-
-        try:
-            await self.sleep(self.keepalive_threshold_s)
-        except asyncio.CancelledError:
-            raise
-        if self._closed or call_id not in self._active_tools:
-            return
-        delivery = self.liveness_delivery
-        if delivery is None:
-            return
-        packaged = PackagedCommentary(
-            source_event_id=f"{self.turn_id}:keepalive:{call_id}",
-            stage=Stage.DIRECT,
-            text=f"{name} is still running.",
-            provenance="deterministic_keepalive",
-        )
-        await delivery.deliver_packaged_commentary(packaged)
-
     def snapshot(self) -> dict[str, Any]:
         now = self.clock()
         return {
@@ -247,10 +193,7 @@ class TurnServices(CommentaryPort):
         text = str(commentary.text or "").strip()
         if self._closed or not text:
             return False
-        accepted = await self._forward(commentary, queue_if_limited=True)
-        if accepted:
-            self._initial_ack_sent = True
-        return accepted
+        return await self._forward(commentary, queue_if_limited=True)
 
     async def publish_draft(self, commentary: DraftResponseCommentary) -> bool:
         if self._closed or self.downstream is None:
@@ -260,29 +203,10 @@ class TurnServices(CommentaryPort):
                 return False
             return bool(await self.downstream.publish_draft(commentary))
 
-    async def _emit(
-        self, text: str, *, required: bool, bypass_interval: bool = False
-    ) -> bool:
-        if self.downstream is None or not str(text).strip():
-            return False
-        self._event_serial += 1
-        commentary = NeutralCommentary(
-            event_id=f"{self.turn_id}:herv3-commentary:{self._event_serial}",
-            turn_id=self.turn_id,
-            stage=Stage.DIRECT,
-            attempt=1,
-            text=str(text).strip(),
-        )
-        return await self._forward(
-            commentary,
-            bypass_interval=bypass_interval,
-        )
-
     async def _forward(
         self,
         commentary: NeutralCommentary,
         *,
-        bypass_interval: bool = False,
         queue_if_limited: bool = False,
     ) -> bool:
         async with self._forward_lock:
@@ -298,11 +222,9 @@ class TurnServices(CommentaryPort):
                 self._commentary_event_ids.add(commentary.event_id)
                 self._commentary_fingerprints.add(fingerprint)
                 self._pending_commentary.append(commentary)
-                self._initial_ack_sent = True
             now = self.clock()
             if (
-                not bypass_interval
-                and self.last_commentary_at is not None
+                self.last_commentary_at is not None
                 and now - self.last_commentary_at < self.commentary_interval_s
             ):
                 if queue_if_limited and self._pending_commentary_task is None:

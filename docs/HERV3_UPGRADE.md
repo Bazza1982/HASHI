@@ -459,9 +459,17 @@ produce a strategy handoff, another Provider call, or a routing stage.
 ## Persona Commentary
 
 The main model may produce commentary naturally. HASHI rate-limits user-visible updates
-to roughly 2-3 minutes and only forwards substantive progress. On the first real tool
-operation HASHI may emit one initial acknowledgement. Commentary never becomes task
-instructions and never counts as task progress.
+to roughly 2-3 minutes and only forwards substantive progress. Commentary never becomes
+task instructions and never counts as task progress.
+
+HASHI itself never narrates the turn. The first Tool call no longer emits an initial
+acknowledgement, and a long-running Tool no longer emits a fixed "is still running"
+line: a Tool starting, a Tool still running and elapsed time are run status, which the
+request activity projection, the typing projection and `TurnServices.snapshot()`
+(active Tool ages) already carry, so removing them changes nothing about liveness
+reporting. No user-visible text is generated outside the model and the Persona
+packager, so no fixed English string can reach a Chinese conversation and commentary
+mode `off` is silent by construction.
 
 The 2026-10-08 HASHI3 repair removes Tool-completion-authored updates. Raw
 output differences, timestamps and errors still inform activity/AC observations,
@@ -504,9 +512,10 @@ paths return one final response through FC.
 The bounded JEV liveness experiment, its `agent_companion` configuration block, and
 its tool-boundary intervention notice are retired. A leftover `agent_companion`
 block in an existing Agent configuration is ignored and never blocks loading or a
-`/privacy 2` upgrade. Persona Commentary and the deterministic liveness keepalive
-remain: they observe a turn and inform the user, but they never intervene or
-replace execution control.
+`/privacy 2` upgrade. Persona Commentary remains: it observes a turn and informs the
+user, but it never intervenes or replaces execution control. Run status (request
+activity, typing projection, `TurnServices.snapshot()`) remains the only liveness
+channel; HASHI no longer adds its own keepalive text to the conversation.
 
 ## Habit and Meditation retention
 

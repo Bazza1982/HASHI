@@ -1,0 +1,282 @@
+"""HERV3 progress commentary: useful news only, in the conversation language.
+
+These tests pin the four commentary modes at the runtime and presentation
+boundaries. HASHI must never author user-visible narration of its own: a Tool
+starting, a Tool still running and elapsed time stay in run status, and the
+model/packager prompts must demand a concrete finding in the user's language.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from pathlib import Path
+
+import pytest
+
+from adapters.her_v2_provider import effective_commentary_mode
+from adapters.stream_events import (
+    DELIVERY_USER_COMMENTARY,
+    KIND_COMMENTARY,
+    StreamEvent,
+)
+from orchestrator.her_message_router import HERMessageRouter
+from orchestrator.her_v2.commentary import (
+    NeutralCommentary,
+    NullCommentaryPort,
+    PackagedCommentary,
+    PersonaCommentaryPipeline,
+)
+from orchestrator.her_v2.config import HERv2Config
+from orchestrator.her_v2.interfaces import RecordingDelivery
+from orchestrator.her_v2.models import Stage
+from orchestrator.her_v2.prompt_catalog import load_prompt_asset
+from orchestrator.her_v2.prompts import (
+    commentary_prompt_instruction,
+    render_direct_system_prompt,
+    render_execution_system_prompt,
+)
+from orchestrator.her_v2 import turn_services
+from orchestrator.her_v2.turn_services import TurnServices
+
+MODES = ("off", "raw", "original", "packaged")
+
+
+class _Packager:
+    """Records each packaging request and marks the result as polished."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def package(self, commentary: NeutralCommentary) -> PackagedCommentary:
+        self.calls.append(commentary.text)
+        return PackagedCommentary(
+            source_event_id=commentary.event_id,
+            stage=commentary.stage,
+            text=f"polished: {commentary.text}",
+            provenance="test_packager",
+        )
+
+
+def _commentary(event_id: str, text: str) -> NeutralCommentary:
+    return NeutralCommentary(
+        event_id=event_id,
+        turn_id="turn-progress",
+        stage=Stage.DIRECT,
+        attempt=1,
+        text=text,
+    )
+
+
+def _router(*, commentary_enabled: bool, presented: list[StreamEvent]) -> HERMessageRouter:
+    async def presenter(event: StreamEvent) -> bool:
+        presented.append(event)
+        return True
+
+    return HERMessageRouter(
+        request_id="request-progress",
+        logger=logging.getLogger("test.herv3.commentary"),
+        commentary_presenter=presenter,
+        commentary_enabled=lambda: commentary_enabled,
+    )
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.mark.asyncio
+async def test_a_tool_start_never_authors_a_user_visible_acknowledgement():
+    """The removed "Work has started" bubble must not come back."""
+
+    packager = _Packager()
+    delivery = RecordingDelivery()
+    clock = _Clock()
+    services = TurnServices(
+        turn_id="turn-no-start-ack",
+        downstream=PersonaCommentaryPipeline(packager=packager, delivery=delivery),
+        clock=clock,
+    )
+
+    services.tool_started("shell", {"command": "dir"}, "call-1")
+    # Let any deferred delivery task run before the observation is taken.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    clock.now += 600.0
+    await services.close()
+
+    assert packager.calls == []
+    assert delivery.records == []
+    assert services.snapshot()["recent_events"][0]["kind"] == "tool_started"
+
+
+def test_turn_services_holds_no_hardcoded_user_facing_narration():
+    """Start-of-work and "still running" text must never live in the runtime."""
+
+    source = Path(turn_services.__file__).read_text(encoding="utf-8")
+
+    assert "Work has started" not in source
+    assert "is still running." not in source
+    assert "liveness_delivery" not in source
+
+
+@pytest.mark.asyncio
+async def test_a_long_running_tool_stays_in_run_status_and_not_in_the_chat():
+    """Liveness survives as Tool age in the snapshot, not as a sent message."""
+
+    packager = _Packager()
+    delivery = RecordingDelivery()
+    clock = _Clock()
+    services = TurnServices(
+        turn_id="turn-long-tool",
+        downstream=PersonaCommentaryPipeline(packager=packager, delivery=delivery),
+        clock=clock,
+    )
+
+    services.tool_started("shell", {"command": "dir"}, "call-long")
+    clock.now += 900.0
+    snapshot = services.snapshot()
+
+    assert delivery.records == []
+    assert packager.calls == []
+    assert [entry["age_s"] for entry in snapshot["active_tools"]] == [900.0]
+    await services.close()
+
+
+@pytest.mark.asyncio
+async def test_commentary_is_silent_when_the_mode_is_off():
+    """Off means no pipeline, so a published update cannot reach the user."""
+
+    port = NullCommentaryPort()
+    accepted = await port.publish(_commentary("turn:off:1", "Found the cause."))
+
+    assert accepted is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_text"),
+    [
+        ("raw", "Found the duplicated handler in the checkout flow."),
+        ("original", "Found the duplicated handler in the checkout flow."),
+    ],
+)
+async def test_raw_and_original_deliver_the_model_text_unchanged(mode, expected_text):
+    """Both stage-authored modes must never re-package (or translate) the text."""
+
+    packager = _Packager()
+    delivery = RecordingDelivery()
+    pipeline = PersonaCommentaryPipeline(
+        packager=packager,
+        delivery=delivery,
+        stage_authored_persona_stages=frozenset({Stage.DIRECT}),
+    )
+
+    assert await pipeline.publish(_commentary(f"turn:{mode}:1", expected_text)) is True
+    assert packager.calls == []
+    assert [record.text for record in delivery.records] == [expected_text]
+
+
+@pytest.mark.asyncio
+async def test_packaged_applies_the_persona_exactly_once():
+    packager = _Packager()
+    delivery = RecordingDelivery()
+    pipeline = PersonaCommentaryPipeline(
+        packager=packager,
+        delivery=delivery,
+        stage_authored_persona_stages=frozenset(),
+    )
+
+    assert await pipeline.publish(_commentary("turn:packaged:1", "Found the cause."))
+    assert packager.calls == ["Found the cause."]
+    assert [record.text for record in delivery.records] == ["polished: Found the cause."]
+
+
+@pytest.mark.asyncio
+async def test_the_router_presents_user_commentary_only_when_the_mode_allows_it():
+    """Telegram and Workbench share this gate, so ``off`` is silent everywhere."""
+
+    quiet: list[StreamEvent] = []
+    event = StreamEvent(
+        kind=KIND_COMMENTARY,
+        summary="Found the cause.",
+        event_id="turn:router:1",
+        delivery_class=DELIVERY_USER_COMMENTARY,
+        origin="her_v2",
+        provenance="stage_authored_persona",
+    )
+    assert await _router(commentary_enabled=False, presented=quiet).route(event) is False
+    assert quiet == []
+
+    loud: list[StreamEvent] = []
+    assert await _router(commentary_enabled=True, presented=loud).route(event) is True
+    assert [item.summary for item in loud] == ["Found the cause."]
+
+
+def test_every_mode_prompt_demands_the_conversation_language_and_real_news():
+    for mode in MODES:
+        instruction = commentary_prompt_instruction(mode)
+        if mode == "off":
+            assert "omit" in instruction
+            continue
+        assert "language the user is writing in" in instruction
+        assert "1-3 sentence" in instruction
+        assert "never report that work started" in instruction
+        assert "logs" in instruction
+
+
+def test_rendered_main_prompts_carry_the_same_commentary_rules():
+    execution = render_execution_system_prompt(
+        goal="Fix the checkout flow",
+        relevant_habits=(),
+        active_plan=None,
+        delegated_execution=None,
+        strategy_handoff=None,
+        tool_catalogue=(),
+        guidance="",
+        display_name="Katyusha",
+        usable=False,
+        commentary_mode="original",
+        persona_block_begin="<persona>",
+        persona_block_end="</persona>",
+    )
+    direct = render_direct_system_prompt(
+        goal="Fix the checkout flow",
+        habit_catalogue=(),
+        skills_catalogue=(),
+        tool_catalogue=(),
+        guidance="",
+        display_name="Katyusha",
+        usable=False,
+        commentary_mode="packaged",
+        persona_block_begin="<persona>",
+        persona_block_end="</persona>",
+    )
+    for prompt in (execution, direct):
+        assert "language the user is using in this conversation" in prompt
+        assert "A Tool starting" in prompt
+        assert "Never include raw logs" in prompt
+
+
+def test_the_persona_polish_prompt_preserves_language_and_forbids_filler():
+    asset = load_prompt_asset("system_persona_commentary")
+
+    assert "same language as the original message" in asset
+    assert "1-3 sentences" in asset
+    assert "generic reassurance" in asset
+
+
+def test_a_local_only_profile_discloses_its_downgrade_without_losing_the_choice():
+    """The saved Persona mode degrades to raw for PCM-only models and is kept."""
+
+    config = HERv2Config.from_mapping(
+        {"main": {"provider": "ollama-api", "model": "local-model"}}
+    )
+    profile = config.profile_for(Stage.DIRECT)
+
+    assert effective_commentary_mode("packaged", profile) == "raw"
+    assert effective_commentary_mode("original", profile) == "raw"
+    assert effective_commentary_mode("raw", profile) == "raw"
