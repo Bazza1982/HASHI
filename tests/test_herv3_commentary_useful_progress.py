@@ -303,10 +303,12 @@ class _FixedPackager:
 @pytest.mark.parametrize(
     "text",
     [
-        # The two live samples the reviewer reproduced on the test Agents.
+        # The live samples the reviewer reproduced on the test Agents, plus the
+        # start note the same Agent wrote again at HEAD 52a095c3.
         "第一步启动。",
         "第一步开始，约需 80 秒。",
         "第一步完成。",
+        "实际执行三步。第一步：",
         "shell 还在跑。",
         "预计还要 3 分钟。",
         # English equivalents, including the removed runtime wording.

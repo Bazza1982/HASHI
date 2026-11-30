@@ -46,6 +46,10 @@ _STATUS_ONLY_ORDINALS = re.compile(
     r"|\b(?:step|stage|round|phase)\s*(?:[0-9]+|one|two|three|four|five|six)\b",
     re.IGNORECASE,
 )
+# Bare step counts ("三步") carry no more news than an ordinal does.
+_STATUS_ONLY_COUNTS = re.compile(
+    r"[0-9０-９一二三四五六七八九十百两]+\s*(?:步|个步骤|个环节|个阶段|个环节)"
+)
 _STATUS_ONLY_DURATIONS = re.compile(
     r"(?:approximately|approx|roughly|around|about|eta"
     r"|大约|大概|约需|预计还要|预计还需|预计|估计还要|估计还需|估计"
@@ -76,6 +80,7 @@ _STATUS_ONLY_WORDS = re.compile(
     r"已经开始|启动|开始|开工|开跑|开干|着手|动工|动手|进入|继续|接着|随后|然后|接下来"
     r"|现在|目前|正在|已经|准备|即将|马上|立刻|稍后|进一步"
     r"|执行中|运行中|进行中|处理中|跑起来|跑完|跑|走起|完成了|完成|做完"
+    r"|执行|运行|处理|操作|进行|实际|逐步|依次|按顺序"
     r"|了|着|中|并|且|都|也|就|要|会|将|是|在|又|再"
     # English: the same status families, longest forms first.
     r"|kicking\s+off|kick\s+off|kicked\s+off|getting\s+started|get\s+started|got\s+started"
@@ -121,6 +126,7 @@ def is_status_only_commentary(text: str) -> bool:
     ):
         return True
     remainder = _STATUS_ONLY_ORDINALS.sub(" ", normalized)
+    remainder = _STATUS_ONLY_COUNTS.sub(" ", remainder)
     remainder = _STATUS_ONLY_DURATIONS.sub(" ", remainder)
     remainder = _STATUS_ONLY_WORDS.sub(" ", remainder)
     leftover = [
