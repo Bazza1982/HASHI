@@ -20,11 +20,15 @@ ROOT = Path("C:/workzone").as_posix()
 class _Audit:
     """Minimal canonical-audit stand-in: the index only needs a writable root."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, events=None, error=None) -> None:
         self.root = root
+        self.events = list(events or [])
+        self.error = error
 
     def recent_projection_events(self, **_kwargs):
-        return []
+        if self.error is not None:
+            raise self.error
+        return list(self.events)
 
 
 def _event(path: str, *, at: str, event_id: str) -> dict:
@@ -113,7 +117,9 @@ def test_ranker_is_bounded_and_keeps_the_menu_index_stable():
     assert ranked[0]["relative_path"] == "file20.md"
 
 
-def _tamper_one_row(index: RecentFileIndex, *, to_path: str) -> None:
+def _tamper_one_row(
+    index: RecentFileIndex, *, to_path: str, from_path: str | None = None
+) -> None:
     """Rewrite a stored row the way an older build would have written it.
 
     Older builds filtered only on ingest; the row below is exactly what such a
@@ -123,15 +129,26 @@ def _tamper_one_row(index: RecentFileIndex, *, to_path: str) -> None:
     import sqlite3
 
     with sqlite3.connect(index.path) as db:
-        (key,) = db.execute("SELECT path_key FROM recent LIMIT 1").fetchone()
-        (record_json,) = db.execute(
-            "SELECT record FROM recent WHERE path_key=?", (key,)
-        ).fetchone()
-        record = json.loads(record_json)
-        record["relative_path"] = to_path
-        db.execute(
-            "UPDATE recent SET record=? WHERE path_key=?", (json.dumps(record), key)
-        )
+        rows = db.execute("SELECT path_key, record FROM recent").fetchall()
+        for key, record_json in rows:
+            record = json.loads(record_json)
+            if from_path is not None and record.get("relative_path") != from_path:
+                continue
+            record["relative_path"] = to_path
+            db.execute(
+                "UPDATE recent SET record=? WHERE path_key=?", (json.dumps(record), key)
+            )
+            return
+        raise AssertionError(f"no stored row matched {from_path!r}")
+
+
+def _forget_rules_version(index: RecentFileIndex) -> None:
+    """Make the index look like one written before the current noise rules."""
+
+    import sqlite3
+
+    with sqlite3.connect(index.path) as db:
+        db.execute("DELETE FROM meta WHERE key='rules_version'")
 
 
 def test_a_row_stored_by_an_older_build_is_filtered_when_it_is_read(tmp_path):
@@ -170,6 +187,72 @@ def test_a_rules_version_change_purges_the_derived_rows_once(tmp_path):
         remaining = db.execute("SELECT COUNT(*) FROM recent").fetchone()[0]
     assert value == _INDEX_RULES_VERSION
     assert remaining == 0, "a versioned rebuild must clear rows it no longer trusts"
+
+
+def test_a_rules_change_with_an_empty_history_keeps_the_usable_rows(tmp_path):
+    index = _index(tmp_path)  # this audit replays no history at all
+    index.ingest([_event("report.xlsx", at="2026-11-30T00:01:00+00:00", event_id="ev-1")])
+    _forget_rules_version(index)
+
+    recent = index.recent(owner_id=OWNER, limit=10)
+
+    assert [row["relative_path"] for row in recent] == ["report.xlsx"], (
+        "a bounded replay cannot restore what the history never had; "
+        "the still-valid row must survive the rules change"
+    )
+
+
+def test_an_unreadable_history_serves_the_stored_filtered_index(tmp_path):
+    index = _index(tmp_path)
+    index.ingest([
+        _event("report.xlsx", at="2026-11-30T00:01:00+00:00", event_id="ev-1"),
+        _event("notes.md", at="2026-11-30T00:02:00+00:00", event_id="ev-2"),
+    ])
+    _tamper_one_row(index, from_path="notes.md", to_path="state/old.sqlite3")
+    _forget_rules_version(index)
+    index.audit.error = OSError("events.jsonl is unreadable")
+
+    recent = index.recent(owner_id=OWNER, limit=10)
+
+    assert [row["relative_path"] for row in recent] == ["report.xlsx"], (
+        "an unreadable history must not empty a menu that still had a real file"
+    )
+
+
+def test_a_new_event_does_not_retire_rows_stored_before_the_rules_change(tmp_path):
+    index = _index(tmp_path)
+    index.ingest([_event("report.xlsx", at="2026-11-01T00:00:00+00:00", event_id="ev-1")])
+    _forget_rules_version(index)
+
+    # The next canonical commit lands before anyone opens the menu: this is the
+    # "new event first" path, where the migration used to run inside ingest.
+    index.ingest([_event("notes.md", at="2026-11-30T00:00:00+00:00", event_id="ev-2")])
+
+    recent = index.recent(owner_id=OWNER, limit=10)
+
+    assert [row["relative_path"] for row in recent] == ["notes.md", "report.xlsx"]
+
+
+def test_a_rules_change_retires_only_the_plumbing_it_no_longer_accepts(tmp_path):
+    index = _index(tmp_path)
+    index.ingest([
+        _event("report.xlsx", at="2026-11-30T00:01:00+00:00", event_id="ev-1"),
+        _event("notes.md", at="2026-11-30T00:02:00+00:00", event_id="ev-2"),
+    ])
+    _tamper_one_row(index, from_path="notes.md", to_path="state/old.sqlite3")
+    _forget_rules_version(index)
+
+    recent = index.recent(owner_id=OWNER, limit=10)
+
+    assert [row["relative_path"] for row in recent] == ["report.xlsx"]
+    import sqlite3
+
+    with sqlite3.connect(index.path) as db:
+        stored = [
+            json.loads(row[0])["relative_path"]
+            for row in db.execute("SELECT record FROM recent")
+        ]
+    assert stored == ["report.xlsx"], "only the retired plumbing row is gone"
 
 
 def test_mixed_availability_keeps_downloadable_files_in_the_menu():
