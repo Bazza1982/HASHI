@@ -166,6 +166,10 @@ class RebootWorkCapture:
         self.path = path
         self.armed_at = time.time()
         self.broken = False
+        # Why the record could not be finished, if the stop itself failed.  A
+        # record that never reaches a terminal state reads like a stop that is
+        # still running, which is exactly the state that hid the lost turn.
+        self.error = ""
         # Only a finished record is evidence: an armed capture writes nothing
         # until the stop has something to remember.
         self.completed = False
@@ -244,12 +248,13 @@ class RebootWorkCapture:
             "interrupted": [dict(entry) for entry in self.interrupted],
             "unconfirmed": [dict(entry) for entry in self.unconfirmed],
             "broken": self.broken,
+            "error": self.error,
             "phase": self.phase,
         }
 
     @property
     def phase(self) -> str:
-        if self.broken:
+        if self.broken or self.error:
             return "incomplete"
         return "stopped" if self.completed else "recording"
 
@@ -257,6 +262,25 @@ class RebootWorkCapture:
         """Finish the record: from here the file says whether it can be used."""
         if self.completed:
             return
+        self.completed = True
+        try:
+            self._flush()
+        except OSError:
+            self.broken = True
+
+    def fail(self, error: BaseException | str) -> None:
+        """Finish the record on an error path: terminal, and honest about why.
+
+        A stop that raises half-way has still removed work.  Leaving the file at
+        ``recording`` makes it indistinguishable from a stop that is still
+        running, so the record is closed here with the failure that ended it and
+        whatever it had already stored.
+        """
+        if self.completed:
+            return
+        self.error = (
+            error if isinstance(error, str) else type(error).__name__
+        ) or "unknown_error"
         self.completed = True
         try:
             self._flush()
@@ -310,6 +334,7 @@ class RebootWorkCapture:
             "delayed": self.delayed,
             "interrupted": self.interrupted,
             "unconfirmed": self.unconfirmed,
+            "error": self.error,
             "phase": self.phase,
         }
         try:

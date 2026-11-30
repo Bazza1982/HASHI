@@ -680,8 +680,99 @@ async def test_an_unfinished_record_stops_the_cutover_and_is_kept(
     assert seen == ["/stop"]
     assert not kernel.shutdown_event.is_set()
     assert kernel._restart_request is None
-    assert record["resume"]["unconfirmed"] == 1
+    # The queued request could not go back, and the capture itself is unknown:
+    # two different facts, both kept.
+    assert record["resume"]["unconfirmed"] == 2
     assert _capture_file(tmp_path, accepted["record"]["id"]).exists()
+    manifest = json.loads(_manifests(tmp_path)[0].read_text(encoding="utf-8"))
+    unknown = manifest["agents"]["zelda"]["unknown"]
+    assert unknown[0]["reason"] == "capture_incomplete"
+    assert unknown[0]["entry"]["pending"][0]["prompt"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_an_unfinished_record_still_hands_back_the_turn_it_recorded(
+    tmp_path, monkeypatch
+):
+    """Regression: a turn written down before the stop died must be re-run.
+
+    The stop writes the turn before it interrupts it and finishes the record
+    last, so a stop that died in between left real, already-removed work behind
+    a file that says ``recording``.  Unknown is not "nothing to restore".
+    """
+    kernel, manager, request = _setup(tmp_path, monkeypatch)
+    handle = kernel.runtimes[0]
+    handle.client.metadata["is_generating"] = True
+    turn = {
+        "request_id": "req-turn",
+        "chat_id": 42,
+        "session_id": "s1",
+        "prompt": "review card 88e3b4ff",
+        "source": "hal",
+        "summary": "review",
+        "context_generation": 1,
+    }
+    seen: list[str] = []
+    _worker(handle, tmp_path, {"interrupted": [turn], "phase": "recording"}, seen=seen)
+    calls = _resuming(handle)
+
+    accepted = manager.submit({**request, "force": True})
+    await asyncio.sleep(0.25)
+
+    record = manager.receipts.get(accepted["record"]["id"])
+    assert record["status"] == "rejected"
+    assert record["reason"] == "force_capture_unconfirmed"
+    assert seen == ["/stop"]
+    assert calls and calls[0]["interrupted"][0]["prompt"] == "review card 88e3b4ff"
+    assert record["resume"]["turns"] == 1, "the removed turn is re-run"
+    manifest = json.loads(_manifests(tmp_path)[0].read_text(encoding="utf-8"))
+    unknown = manifest["agents"]["zelda"]["unknown"][0]
+    assert unknown["reason"] == "capture_incomplete"
+    assert unknown["entry"]["interrupted"][0]["prompt"] == "review card 88e3b4ff"
+
+
+@pytest.mark.asyncio
+async def test_one_unreachable_worker_does_not_abandon_the_other_targets(
+    tmp_path, monkeypatch
+):
+    """Regression: one dead Worker stopped the whole 29-target force reboot."""
+    kernel = _Kernel(names=("zelda", "sunny", "mira"))
+    kernel.paths = SimpleNamespace(bridge_home=tmp_path)
+    kernel.shutdown_event = asyncio.Event()
+    kernel._restart_request = None
+    manager = RebootManager(kernel, None)
+    stopped: list[str] = []
+    for handle in kernel.runtimes[:2]:
+        handle.client.metadata["is_generating"] = True
+        _worker(handle, tmp_path, seen=stopped)
+    dead = kernel.runtimes[2]
+    dead.client.metadata["is_generating"] = True
+
+    async def unavailable(*_args, **_kwargs):
+        raise TimeoutError("worker did not answer")
+
+    dead.client.call = unavailable
+
+    accepted = manager.submit(
+        {
+            "mode": "max",
+            "force": True,
+            "request_key": "force-unreachable",
+            "origin": {"chat_id": 42, "actor_id": "42", "thread_id": 7},
+            "locale": "en",
+        }
+    )
+    await asyncio.sleep(0.3)
+
+    record = manager.receipts.get(accepted["record"]["id"])
+    assert record["status"] != "rejected", record.get("reason")
+    assert stopped == ["/stop", "/stop"], "the reachable Agents are still stopped"
+    assert kernel.shutdown_event.is_set()
+    assert kernel._restart_request["operation_id"] == accepted["record"]["id"]
+    manifest = json.loads(_manifests(tmp_path)[0].read_text(encoding="utf-8"))
+    assert manifest["agents"]["mira"]["unknown"][0]["reason"] == "target_unavailable"
+    assert "zelda" not in manifest["agents"], "a stopped Agent with no work is not unknown"
+    assert record["unknown_targets"] == ["mira"], "the receipt names the Agent to check"
 
 
 def test_parser_accepts_force_alongside_delay():

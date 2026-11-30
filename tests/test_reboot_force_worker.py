@@ -592,6 +592,48 @@ def _stop_update():
     )
 
 
+@pytest.mark.parametrize("failure", ["notify", "drain"])
+@pytest.mark.asyncio
+async def test_a_stop_that_fails_half_way_still_finishes_its_record(
+    tmp_path, monkeypatch, failure
+):
+    """Regression: the stop died and left ``phase=recording`` behind.
+
+    A record that never reaches a terminal state reads like a stop that is still
+    running: the manager treated the whole capture as unknown and dropped the
+    turn it had already written down.
+    """
+    runtime = _stop_runtime(tmp_path)
+    capture = reboot_capture.arm(runtime, "op-31")
+
+    async def failing(*_args, **_kwargs):
+        raise ValueError("concurrent send_bytes() calls are not supported")
+
+    if failure == "notify":
+        monkeypatch.setattr(runtime_control, "_notify_interrupted", failing)
+    else:
+        monkeypatch.setattr("orchestrator.runtime_pending.recall_pending", failing)
+
+    with pytest.raises(ValueError):
+        await runtime_control.cmd_stop(
+            runtime,
+            _stop_update(),
+            SimpleNamespace(
+                args=[],
+                source_channel="reboot",
+                _hashi_reboot_operation_id="op-31",
+            ),
+        )
+
+    payload = json.loads(capture.path.read_text(encoding="utf-8"))
+    assert payload["phase"] == "incomplete"
+    assert payload["error"] == "ValueError"
+    assert reboot_capture.is_complete(payload) is False
+    # What the stop had already taken is still written down for the hand-back.
+    assert [item["request_id"] for item in payload["interrupted"]] == ["req-busy"]
+    assert reboot_capture.armed(runtime) is None
+
+
 @pytest.mark.asyncio
 async def test_a_user_stop_never_consumes_an_armed_force_capture(tmp_path):
     """Regression: /stop typed between arm and force must read nothing at all."""

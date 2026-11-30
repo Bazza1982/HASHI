@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -67,23 +67,30 @@ def _read_captures(
     bridge_home: Any,
     operation_id: str,
     names: tuple[str, ...],
-) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """The exact record each target's stop wrote, and the targets without one.
+) -> tuple[
+    dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[str]
+]:
+    """What each target's stop wrote: finished records, unfinished ones, and none.
 
     A target with no finished record is unknown, never "nothing to restore": an
     armed capture writes nothing yet, and a record the stop could not finish
-    writing says so instead of claiming the work is safe.
+    writing says so instead of claiming the work is safe.  An unfinished record
+    is still evidence of what it had already stored before the stop failed, so it
+    is returned separately rather than thrown away.
     """
     records: dict[str, dict[str, Any]] = {}
+    unfinished: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
     for name in names:
         path = reboot_capture.capture_path(bridge_home, operation_id, name)
         payload = reboot_capture.read_capture(path) if path is not None else None
         if not reboot_capture.is_complete(payload):
             missing.append(name)
+            if isinstance(payload, dict):
+                unfinished[name] = payload
             continue
         records[name] = payload
-    return records, missing
+    return records, unfinished, missing
 
 
 def _capture_payloads(
@@ -113,8 +120,87 @@ def _capture_payloads(
                 for item in (record.get("unconfirmed") or ())
                 if isinstance(item, Mapping)
             ],
+            "unknown": [],
         }
     return payloads
+
+
+def _unknown_entry(
+    operation_id: str,
+    agent: str,
+    reason: str,
+    **detail: Any,
+) -> dict[str, Any]:
+    """One thing this operation could not prove anything about.
+
+    It names the Agent and keeps the original prompt, so "unknown" is a fact an
+    operator can act on, never an empty list standing in for "nothing happened".
+    """
+    entry = {"agent": str(agent), "operation_id": str(operation_id)}
+    entry.update({key: value for key, value in detail.items() if value is not None})
+    return {"kind": "capture", "reason": str(reason), "entry": entry}
+
+
+def _prompt_projection(entries: Iterable[Any]) -> list[dict[str, Any]]:
+    """Keep enough of each original entry to act on it, prompts included."""
+    projected: list[dict[str, Any]] = []
+    for entry in entries or ():
+        if not isinstance(entry, Mapping):
+            continue
+        projected.append(
+            {
+                key: entry[key]
+                for key in ("request_id", "chat_id", "session_id", "prompt")
+                if key in entry
+            }
+        )
+    return projected
+
+
+def _recoverable_payload(
+    operation_id: str,
+    name: str,
+    payload: Mapping[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """What an unfinished record can still hand back, and what it cannot.
+
+    The stops write before they remove, so everything listed here was at least
+    attempted: a turn is re-run, a queued request is re-admitted (admission
+    itself refuses one that survived), and a planned cancellation is kept as
+    unknown instead of being restored twice.
+    """
+    pending = [dict(item) for item in (payload.get("pending") or ()) if isinstance(item, Mapping)]
+    delayed = [dict(item) for item in (payload.get("delayed") or ()) if isinstance(item, Mapping)]
+    interrupted = [
+        dict(item) for item in (payload.get("interrupted") or ()) if isinstance(item, Mapping)
+    ]
+    unconfirmed = [
+        dict(item) for item in (payload.get("unconfirmed") or ()) if isinstance(item, Mapping)
+    ]
+    for entry in delayed:
+        # A listed cancellation is not a confirmed one, so putting it back could
+        # schedule it twice. It stays visible instead of being restored.
+        unconfirmed.append(
+            {"kind": "delayed", "entry": dict(entry), "reason": "capture_incomplete"}
+        )
+    return {
+        "pending": pending,
+        "delayed": [],
+        "interrupted": interrupted,
+        "unconfirmed": unconfirmed,
+        "unknown": [
+            _unknown_entry(
+                operation_id,
+                name,
+                "capture_incomplete",
+                phase=payload.get("phase"),
+                error=payload.get("error") or None,
+                pending=_prompt_projection(pending),
+                interrupted=_prompt_projection(interrupted),
+                delayed=_prompt_projection(delayed),
+            )
+        ],
+    }
 
 
 def _resolve_restart_targets(kernel, restart: Mapping[str, Any]) -> tuple[str, ...]:
@@ -578,6 +664,14 @@ class RebootManager:
         stop_targets = list(
             dict.fromkeys([*(busy_targets or ()), *(unavailable_targets or ())])
         )
+        # One unreachable Worker must not abandon the whole reboot: it has no
+        # queue this stop can drain, so it is not stopped and its work is written
+        # down as unknown while every other target is still stopped.
+        unknown_targets: dict[str, dict[str, Any]] = {
+            name: _unknown_entry(operation_id, name, "target_unavailable")
+            for name in stop_targets
+            if name in (unavailable_targets or ())
+        }
         # Arm the record before anything is removed. Each target's stop writes
         # down exactly what it takes, at the point it takes it: no queue
         # difference is interpreted afterwards, which is the only way to tell a
@@ -585,8 +679,13 @@ class RebootManager:
         # arm. An Agent that cannot be armed is not stopped at all.
         armed_targets: list[str] = []
         for name in stop_targets:
+            if name in unknown_targets:
+                continue
             handle = handles.get(name)
             if handle is None:
+                unknown_targets[name] = _unknown_entry(
+                    operation_id, name, "worker_not_isolated"
+                )
                 continue
             try:
                 armed = dict(await handle.arm_reboot_capture(operation_id) or {})
@@ -615,7 +714,7 @@ class RebootManager:
                     self.active_operation = None
                 return False
             armed_targets.append(name)
-        for name in stop_targets:
+        for name in armed_targets:
             handle = handles.get(name)
             if handle is None:
                 continue
@@ -628,6 +727,12 @@ class RebootManager:
                     session_metadata={"_hashi_reboot_operation_id": operation_id},
                 )
             except Exception:
+                # The rest of the targets are still stopped: the failure is kept
+                # as an unknown for this Agent, and the confirmation below still
+                # refuses a cutover over work that was never recorded.
+                unknown_targets[name] = _unknown_entry(
+                    operation_id, name, "stop_request_failed"
+                )
                 bridge_logger.warning(
                     "Reboot force: stop request failed | operation=%s agent=%s",
                     operation_id,
@@ -636,8 +741,22 @@ class RebootManager:
         # What the stops recorded, read from disk: the worker wrote it before it
         # removed anything, so it survives the worker itself.
         bridge_home = getattr(getattr(self.kernel, "paths", None), "bridge_home", None)
-        records, missing = _read_captures(bridge_home, operation_id, tuple(stop_targets))
+        records, unfinished, missing = _read_captures(
+            bridge_home, operation_id, tuple(armed_targets)
+        )
         recorded = _capture_payloads(records)
+        # What an aborted cutover hands back: the finished records verbatim, and
+        # what the failed ones had already stored before the stop died.
+        hand_back: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for name in armed_targets:
+            if name in records:
+                hand_back[name] = _capture_payloads({name: records[name]})[name]
+            elif name in unfinished:
+                hand_back[name] = _recoverable_payload(
+                    operation_id, name, unfinished[name]
+                )
+        for name, entry in unknown_targets.items():
+            hand_back.setdefault(name, {"unknown": [entry]})
         if missing:
             # Unknown is not "nothing to restore": the old instance keeps serving
             # and every record that does exist stays on disk for the hand-back.
@@ -652,22 +771,26 @@ class RebootManager:
                 "rejected",
                 reason="force_capture_unconfirmed",
                 busy_targets=sorted(missing),
+                unknown_targets=sorted(unknown_targets),
             )
             if self.active_operation == operation_id:
                 self.active_operation = None
             await self._hand_back_after_abort(
-                operation_id, recorded, stop_targets, handles
+                operation_id, hand_back, stop_targets, handles
             )
             return False
         if stop_targets:
+            # A target this operation never stopped cannot be confirmed stopped,
+            # so waiting on it would only hide the fact that its work is unknown.
+            never_stopped = set(unknown_targets) - set(armed_targets)
             deadline = time.monotonic() + REBOOT_FORCE_STOP_CONFIRM_SECONDS
             while True:
                 activity, missing = await self._observe_target_activity(targets, handles)
                 still_busy = [
                     name
                     for name, (generating, depth, detached) in activity.items()
-                    if generating or depth or detached
-                ] + list(missing or ())
+                    if (generating or depth or detached) and name not in never_stopped
+                ] + [name for name in (missing or ()) if name not in never_stopped]
                 if not still_busy:
                     break
                 if time.monotonic() >= deadline:
@@ -682,18 +805,24 @@ class RebootManager:
                         "rejected",
                         reason="force_stop_unconfirmed",
                         busy_targets=sorted(set(still_busy)),
+                        unknown_targets=sorted(unknown_targets),
                     )
                     if self.active_operation == operation_id:
                         self.active_operation = None
                     # Whatever did stop goes back into the queue that still serves.
                     await self._hand_back_after_abort(
-                        operation_id, recorded, stop_targets, handles
+                        operation_id, hand_back, stop_targets, handles
                     )
                     return False
                 await asyncio.sleep(REBOOT_FORCE_STOP_POLL_SECONDS)
+        resumed: dict[str, dict[str, list[dict[str, Any]]]] = dict(recorded)
+        for name, entry in unknown_targets.items():
+            # "Unknown" is written down as unknown: an empty set of buckets would
+            # claim the new generation that this Agent had nothing to lose.
+            resumed.setdefault(name, {"unknown": [entry]})
         try:
             manifest = self._write_resume_manifest(
-                operation_id, recorded, phase="stopped"
+                operation_id, resumed, phase="stopped"
             )
         except OSError:
             bridge_logger.warning(
@@ -701,11 +830,16 @@ class RebootManager:
                 "operation=%s",
                 operation_id,
             )
-            self._finish(record, "rejected", reason="force_manifest_unavailable")
+            self._finish(
+                record,
+                "rejected",
+                reason="force_manifest_unavailable",
+                unknown_targets=sorted(unknown_targets),
+            )
             if self.active_operation == operation_id:
                 self.active_operation = None
             await self._hand_back_after_abort(
-                operation_id, recorded, stop_targets, handles
+                operation_id, hand_back, stop_targets, handles
             )
             return False
         request = {
@@ -716,6 +850,18 @@ class RebootManager:
         if manifest is not None:
             request["resume_manifest"] = str(manifest)
             self.receipts.update(operation_id, resume_manifest=str(manifest))
+        if unknown_targets:
+            # The reboot goes ahead, but the receipt names the Agents whose work
+            # nobody can prove: an operator reads it instead of guessing.
+            try:
+                self.receipts.update(
+                    operation_id, unknown_targets=sorted(unknown_targets)
+                )
+            except (OSError, ValueError):
+                bridge_logger.warning(
+                    "Reboot force: unknown Agents not receipted | operation=%s",
+                    operation_id,
+                )
         self.kernel._restart_request = request
         bridge_logger.info(
             "Reboot force: cutover starting | operation=%s stopped=%s",
@@ -763,6 +909,13 @@ class RebootManager:
                 "unconfirmed": [
                     dict(item)
                     for item in (payload.get("unconfirmed") or ())
+                    if isinstance(item, Mapping)
+                ],
+                # "Unknown" survives a manifest round-trip: dropping it here is
+                # how the next resume would turn "we do not know" into "nothing".
+                "unknown": [
+                    dict(item)
+                    for item in (payload.get("unknown") or ())
                     if isinstance(item, Mapping)
                 ],
             }
@@ -860,16 +1013,23 @@ class RebootManager:
                 for item in (payload.get("unconfirmed") or ())
                 if isinstance(item, Mapping)
             ]
+            unknown = [
+                dict(item)
+                for item in (payload.get("unknown") or ())
+                if isinstance(item, Mapping)
+            ]
             # Delayed messages live in Core's Scheduler, so they are put back
             # here against the real schedule instead of through the Worker.
             delayed_resumed, delayed_unconfirmed = await self._restore_delayed(
                 name, delayed
             )
             if not (pending or delayed or interrupted):
-                # The stop took nothing this Agent can be asked to put back.
-                if unconfirmed or delayed_unconfirmed:
+                # The stop took nothing this Agent can be asked to put back, and
+                # an Agent whose record is unknown keeps saying so.
+                if unconfirmed or delayed_unconfirmed or unknown:
                     remaining[name] = {
-                        "unconfirmed": unconfirmed + delayed_unconfirmed
+                        "unconfirmed": unconfirmed + delayed_unconfirmed,
+                        "unknown": unknown,
                     }
                 continue
             handle = handles.get(name)
@@ -920,6 +1080,7 @@ class RebootManager:
                 ],
                 "interrupted": [],
                 "unconfirmed": unconfirmed,
+                "unknown": unknown,
             }
             if failed:
                 bucket.update(
@@ -973,6 +1134,23 @@ class RebootManager:
             for payload in remaining.values()
             for entries in payload.values()
         )
+        if remaining:
+            # Name what could not be proven, not just how much: an operator has
+            # to know which Agent to look at before the next reboot.
+            bridge_logger.warning(
+                "Reboot force: work not restored | operation=%s agents=%s",
+                operation_id,
+                {
+                    name: sorted(
+                        {
+                            str(item.get("reason") or "unknown")
+                            for item in payload.get("unknown") or ()
+                        }
+                    )
+                    or sorted(kind for kind, entries in payload.items() if entries)
+                    for name, payload in remaining.items()
+                },
+            )
         if remaining:
             # Work that is not confirmed stays recorded: never deleted, never
             # reported as restored.
@@ -1134,33 +1312,31 @@ class RebootManager:
     async def _hand_back_after_abort(
         self,
         operation_id: str,
-        recorded: Mapping[str, Mapping[str, Any]],
-        stop_targets: list[str],
+        payloads: Mapping[str, Mapping[str, Any]],
+        stop_targets: Sequence[str],
         handles: Mapping[str, AgentRuntimeHandle],
     ) -> None:
         """Give stopped work back to the instance that is still serving.
 
-        ``recorded`` is what the stops wrote, so it is handed back exactly. A
-        target with no record is unknown, never empty: it stays named in the
-        manifest instead of being dropped on the floor.
+        ``payloads`` is what the stops wrote, recovered verbatim where it is
+        complete and as far as it got where the stop died. A target with nothing
+        readable is unknown, never empty: it stays named in the manifest instead
+        of being dropped on the floor.
         """
         restored: dict[str, dict[str, list[dict[str, Any]]]] = {}
         # This operation is over: its record must not arm a later stop.
         await self._disarm_captures(operation_id, stop_targets, handles)
         for name in stop_targets:
-            payload = recorded.get(name)
+            payload = payloads.get(name)
             unconfirmed = [
                 dict(item) for item in (payload or {}).get("unconfirmed") or ()
             ]
+            unknown = [dict(item) for item in (payload or {}).get("unknown") or ()]
             if payload is None:
-                # No finished record: what this stop took is unknown, and that
-                # is exactly what has to stay visible.
-                unconfirmed.append(
-                    {
-                        "kind": "capture",
-                        "entry": {"agent": name, "operation_id": operation_id},
-                        "reason": "capture_incomplete",
-                    }
+                # Nothing readable: what this stop took is unknown, and that is
+                # exactly what has to stay visible.
+                unknown.append(
+                    _unknown_entry(operation_id, name, "capture_incomplete")
                 )
             restored[name] = {
                 "pending": [dict(item) for item in (payload or {}).get("pending") or ()],
@@ -1169,6 +1345,7 @@ class RebootManager:
                     dict(item) for item in (payload or {}).get("interrupted") or ()
                 ],
                 "unconfirmed": unconfirmed,
+                "unknown": unknown,
             }
         totals = await self._resume_agents(
             operation_id, restored, handles=handles, discard_when_done=False
