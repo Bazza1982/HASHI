@@ -53,6 +53,16 @@ class DispatchDirective:
     # Set when the action cannot be rendered (e.g. unbound @agent_trigger on a
     # system event). The service fails the stage honestly instead of dispatching.
     unbound_reason: str | None = None
+    # The card role whose empty value made a role target unroutable
+    # (implementer/reviewer/tester). Kept as its own field so the service can say
+    # WHICH field is missing instead of only reporting that the stage failed.
+    unbound_role: str | None = None
+    # The card role this target was READ FROM (``implementer``/``reviewer``/
+    # ``tester``), set whenever the action target is ``@{role}``. A role target
+    # is quoted from the transition snapshot, so a late (or retried) dispatch
+    # must re-check the card before mailing: the card may have moved on or been
+    # handed to another person in the meantime.
+    role_target: str | None = None
     # ``@idle(@@team)`` candidates in team order. The service picks the first
     # one that is live and idle; it never falls back to an Agent outside this
     # tuple, so a busy pool queues instead of leaking work.
@@ -150,6 +160,28 @@ def validate_script(script: str) -> dict[str, Any]:
                     ),
                 }
             )
+        # The board writes a transition only when a card MOVES into a stage.
+        # Creating a card is not a move, so a rule that waits for
+        # ``to_stage="initiated"`` is only reachable by moving a card BACK into
+        # that stage — never by the new cards it was written for. Measured on
+        # the live board (614 transitions): card creation produced no event at
+        # all. This is said out loud instead of authoring a silently dead rule.
+        if workflow[0].event == EVENT_WHITEBOARD_STAGE:
+            _project, entry_to_stage = _stage_filters(workflow[0])
+            if entry_to_stage == "initiated":
+                diagnostics.append(
+                    {
+                        "workflow": index,
+                        "kind": "creation_is_not_a_transition",
+                        "message": (
+                            "workflow entry waits for to_stage=\"initiated\", but "
+                            "creating a card is not a stage transition: the board "
+                            "emits no event on creation, so this rule only fires "
+                            "when an existing card is moved back into that stage. "
+                            "New cards are not picked up"
+                        ),
+                    }
+                )
         for stage in stages:
             if not stage["entry"] and not stage["event_available"]:
                 diagnostics.append(
@@ -570,13 +602,19 @@ def _directive_for(
     payload = action.value
     target = action.target
     unbound_reason = None
+    unbound_role = None
+    role_target = None
     if action.kind == "prompt":
         # A role target is data, not a guess: no card value means this stage
         # cannot be routed, and the receipt says so instead of mailing a random
         # Agent.
         if target is not None and target.startswith("@{"):
+            # The compiler only accepts @{role} with a known role name, so the
+            # name is read from the target as written.
+            role_target = target[2:-1] or None
             resolved = resolve_role_target(action, context=context)
             if not resolved:
+                unbound_role = role_target
                 unbound_reason = (
                     f"prompt target {target} has no value on card "
                     f"{(context or {}).get('card_id') or 'unknown'}"
@@ -595,6 +633,8 @@ def _directive_for(
         payload=payload,
         idempotency_key=f"hal:{exec_id}:{stage}",
         unbound_reason=unbound_reason,
+        unbound_role=unbound_role,
+        role_target=role_target,
         idle_members=tuple(getattr(action, "idle_members", ()) or ()),
     )
 

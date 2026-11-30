@@ -52,6 +52,12 @@ class FakeBoard:
         self._stages_error = stages_error
         self._comment_raises = comment_raises
         self._card_raises = card_raises
+        # The real board dedupes comments on the idempotency key it is given.
+        self.comment_keys: list[str | None] = []
+        self._seen_comment_keys: set[str] = set()
+        # Number of upcoming comments whose answer is lost AFTER the board
+        # already wrote them (the write succeeded, the response did not).
+        self._lost_receipts = 0
 
     def append(self, **fields) -> dict:
         self.head += 1
@@ -92,11 +98,20 @@ class FakeBoard:
             "status": event.get("status") or "",
             # The real board decorates every card with its own revision.
             "revision": event.get("revision"),
+            # ...and with the divider fields, so a role target can be re-checked
+            # against the card that exists NOW (not only the snapshot).
+            "implementer": event.get("implementer") or "",
+            "reviewer": event.get("reviewer") or "",
+            "tester": event.get("tester") or "",
         }
         return event
 
-    async def fetch_events(self, after: int, limit: int = 200):
-        pending = [e for e in self.events if e["seq"] > after]
+    async def fetch_events(self, after: int, limit: int = 200, *, card_id: str = ""):
+        pending = [
+            e
+            for e in self.events
+            if e["seq"] > after and (not card_id or e["card_id"] == card_id)
+        ]
         page = pending[:limit]
         return {
             "events": page,
@@ -135,13 +150,39 @@ class FakeBoard:
             raise self._stages_error
         return self._stages
 
-    async def post_comment(self, card_id: str, body: str, *, actor: str = "HAL"):
+    def set_comment_ok(self, ok: bool) -> None:
+        """Let a test model the board refusing and then answering again."""
+        self._comment_ok = ok
+
+    def lose_next_receipts(self, count: int = 1) -> None:
+        """Write the next comment(s) but throw the ANSWER away.
+
+        This is the failure the notice retry exists for: the board committed
+        the comment, the caller never learned it, and a retry must land on the
+        SAME key so the board drops the duplicate.
+        """
+        self._lost_receipts = int(count)
+
+    async def post_comment(
+        self, card_id: str, body: str, *, actor: str = "HAL",
+        idempotency_key: str | None = None,
+    ):
         self.comment_calls += 1
         if self._comment_raises:
             raise RuntimeError("board exploded")
         if not self._comment_ok:
             return False, "board unreachable"
+        self.comment_keys.append(idempotency_key)
+        if idempotency_key is not None:
+            if idempotency_key in self._seen_comment_keys:
+                # Same key, same comment: the board answers success and writes
+                # nothing new, exactly like the real idempotency table.
+                return True, "comment posted"
+            self._seen_comment_keys.add(idempotency_key)
         self.comments.append((card_id, body))
+        if self._lost_receipts > 0:
+            self._lost_receipts -= 1
+            return False, "timed out waiting for the board"
         return True, "comment posted"
 
 

@@ -64,7 +64,7 @@ from hal.runtime import (
     whiteboard_halt_reason,
     whiteboard_stop_is_exceptional,
 )
-from hal.store import HalStore, HalStoreError
+from hal.store import NOTICE_PENDING_PREFIX, HalStore, HalStoreError
 from orchestrator.automation_events import hal_takeover_round
 from orchestrator.message_context import SYSTEM_SOURCE_NAMESPACE
 
@@ -74,6 +74,11 @@ RECEIPT_UNKNOWN = "unknown"
 POLL_INTERVAL_SECONDS = 5.0
 MAX_SCRIPT_BYTES = 64 * 1024
 MAX_PAGE_EVENTS = 100
+# One card's own transition history is paged to answer "did it enter this stage
+# again?". The bound keeps a pathological history from turning one dispatch
+# check into a board sweep: past it HAL says so and falls back to the ledger it
+# has already read.
+MAX_CARD_ENTRY_PAGES = 5
 
 # Board identities that ARE a person, authenticated by the board itself. Only
 # these may reopen an exhausted rework budget. The shared LAN account
@@ -101,6 +106,11 @@ def trusted_human_run(event: Mapping[str, Any]) -> bool:
 RETRY_BASE_SECONDS = 2.0
 RETRY_MAX_SECONDS = 60.0
 MAX_RETRY_ATTEMPTS = 5
+
+# A notice whose card comment never landed is retried on later passes against
+# the SAME notice row (dedup is per gap, not per attempt). The interval keeps a
+# board outage from becoming a request storm while the fast loop spins.
+NOTICE_REDELIVER_SECONDS = 30.0
 
 
 def _retry_backoff(attempts: int) -> float:
@@ -148,6 +158,11 @@ class HalService:
         self._loop_task: asyncio.Task | None = None
         self._stopping = False
         self._wake = asyncio.Event()
+        # Next moment an undelivered notice comment may be retried, PER OWNER.
+        # A single shared clock let the first owner's retry pass defer every
+        # later owner's notices, so an owner whose queue was empty could stop
+        # another owner's gap from ever being offered.
+        self._notice_retry_at: dict[str, float] = {}
 
     # ------------------------------------------------------------------ API
 
@@ -640,7 +655,16 @@ class HalService:
         except Exception as exc:  # noqa: BLE001 — the board must never kill the loop
             self.logger.warning("HAL whiteboard pass failed for %s: %s", owner_id, exc)
             board_activity = False
-        return feed_activity or board_activity
+        # A notice whose card comment failed is offered again here rather than
+        # waiting for a new event that may never come.
+        try:
+            notice_activity = await self._redeliver_notices(owner_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — retrying never kills the loop
+            self.logger.warning("HAL notice redelivery pass failed for %s: %s", owner_id, exc)
+            notice_activity = False
+        return feed_activity or board_activity or notice_activity
 
     async def _process_feed(self, owner_id: str) -> bool:
         """One bounded feed check + deterministic planning + idempotent apply."""
@@ -782,6 +806,13 @@ class HalService:
                 "HAL whiteboard cursor gap for %s: %s", owner_id, page["gap"]
             )
             await self._resync_after_gap(owner_id)
+        # The board's own transition document is the identity of ONE entry into
+        # a stage. Record the newest entry per (card, stage) for the WHOLE page
+        # before any of them dispatches: a page that carries
+        # "claimed -> working -> claimed" for one card would otherwise start that
+        # card twice, because when the older claim is judged the newer one in the
+        # same page has not been looked at yet.
+        await self._record_stage_entries(owner_id, page["events"])
         activity = False
         for event in page["events"]:
             trigger = whiteboard_event_trigger(event)
@@ -1557,19 +1588,150 @@ class HalService:
         )
         if not created:
             return  # this exact stop was already reported
-        if self.whiteboard is None or not card_id:
+        await self._deliver_notice(owner_id, card_id, "halted", detail, notice_id)
+
+    async def _notify_unroutable(
+        self, owner_id: str, exec_row: Mapping[str, Any], directive
+    ) -> None:
+        """Say out loud that a matched transition cannot be routed.
+
+        A rule that matched a real transition but takes its target from a card
+        role field (implementer/reviewer/tester) which is empty used to end as
+        one failed execution: recorded, but invisible to the people who own the
+        card, so the card simply stopped with nobody told. The notice names the
+        card and the empty field, and a card comment puts it where the work is.
+
+        Recorded once per (card, revision, role): a recovery retry of the same
+        stage must not post the same complaint twice.
+        """
+        context = exec_context(exec_row) or {}
+        card_id = str(context.get("card_id") or "") or None
+        role = getattr(directive, "unbound_role", None)
+        if not card_id or not role:
             return
+        revision = context.get("revision")
+        rule_label = (
+            str(exec_row.get("rule_name") or "")
+            or str(exec_row.get("rule_id") or "")
+            or "?"
+        )
+        detail = (
+            f"卡片 {card_id} 无法路由：{role} 字段为空，"
+            f"规则「{rule_label}」的派发被搁置"
+            f"（{context.get('from_stage') or '?'} → {context.get('to_stage') or '?'}，"
+            f"第 {context.get('round') or '?'}/{context.get('max_rounds') or '?'} 轮）"
+        )
+        notice_id = f"hal:{card_id}:rev:{revision}:unroutable:{role}"
+        created = await asyncio.to_thread(
+            self.store.add_notice,
+            owner_id=owner_id,
+            card_id=card_id,
+            kind="unroutable",
+            detail=detail,
+            notice_id=notice_id,
+        )
+        if not created:
+            # This exact gap was already recorded. Its delivery is owned by the
+            # retry pass, so a replayed transition never posts a second comment.
+            return
+        await self._deliver_notice(owner_id, card_id, "unroutable", detail, notice_id)
+
+    @staticmethod
+    def _notice_comment(kind: str, detail: str) -> str:
+        """The card comment for one notice. Pure, so a retry says the same thing."""
+        if kind == "unroutable":
+            return f"**HAL 无法路由**：{detail}。补齐该字段后重新触发该阶段即可。"
+        if kind == "halted":
+            return f"**HAL 停止自动接力**：{detail}"
+        return f"**HAL 通知**：{detail}"
+
+    async def _deliver_notice(
+        self,
+        owner_id: str,
+        card_id: str | None,
+        kind: str,
+        detail: str,
+        notice_id: str | None,
+    ) -> bool:
+        """Try to put one recorded notice on the card. Never raises.
+
+        The notice row is written FIRST and is the only dedup key, so a delivery
+        that fails leaves the row in the retryable state instead of a complaint
+        nobody ever reads. A board that is missing or refuses the comment is not
+        a dead end: :meth:`_redeliver_notices` offers the same row again later.
+        """
+        if not card_id:
+            return False
+        if self.whiteboard is None:
+            await asyncio.to_thread(
+                self.store.mark_notice_delivered,
+                notice_id,
+                f"{NOTICE_PENDING_PREFIX}no whiteboard configured",
+            )
+            return False
         try:
             posted, info = await self.whiteboard.post_comment(
-                card_id, f"**HAL 停止自动接力**：{detail}"
+                card_id,
+                self._notice_comment(kind, detail),
+                # The notice row IS the identity of this one comment. A delivery
+                # that was written but whose answer was lost is retried with the
+                # same key, so the board drops the duplicate instead of posting
+                # the same paragraph twice.
+                idempotency_key=f"hal-notice-{notice_id}" if notice_id else None,
             )
-        except Exception as exc:  # noqa: BLE001 — a failed comment never hides the stop
+        except Exception as exc:  # noqa: BLE001 — a failed comment never hides the gap
             posted, info = False, f"{type(exc).__name__}: {exc}"
         await asyncio.to_thread(
             self.store.mark_notice_delivered,
             notice_id,
-            info if posted else f"not delivered: {info}",
+            info if posted else f"{NOTICE_PENDING_PREFIX}{info}",
         )
+        if not posted:
+            # Do not hammer a board that just refused: the row stays queued and
+            # the interval bounds how often it is offered again — for THIS owner
+            # only, so one owner's outage never mutes another's notices.
+            self._notice_retry_at[owner_id] = self._clock() + NOTICE_REDELIVER_SECONDS
+        return bool(posted)
+
+    async def _redeliver_notices(self, owner_id: str) -> bool:
+        """Offer every undelivered notice comment again, once per interval.
+
+        A notice is the durable record that a person was NOT told. Retrying the
+        comment on the row it already owns means the gap is delivered as soon as
+        the board answers, and that the same gap is still reported exactly once.
+        Returns True only when a comment was actually accepted, so a normal
+        "still undeliverable" state never drives the fast loop.
+        """
+        if self.whiteboard is None:
+            return False
+        now = self._clock()
+        # The clock is per owner: an owner with an empty queue must not spend
+        # the interval that belongs to an owner whose notices are still waiting.
+        if now < self._notice_retry_at.get(owner_id, 0.0):
+            return False
+        self._notice_retry_at[owner_id] = now + NOTICE_REDELIVER_SECONDS
+        pending = await asyncio.to_thread(
+            self.store.list_undelivered_notices, owner_id, 20
+        )
+        delivered = False
+        for notice in pending:
+            try:
+                posted = await self._deliver_notice(
+                    owner_id,
+                    str(notice.get("card_id") or "") or None,
+                    str(notice.get("kind") or ""),
+                    str(notice.get("detail") or ""),
+                    str(notice.get("notice_id") or "") or None,
+                )
+            except Exception as exc:  # noqa: BLE001 — retry never breaks the loop
+                self.logger.warning(
+                    "HAL notice redelivery failed for %s: %s",
+                    notice.get("notice_id"),
+                    exc,
+                )
+                continue
+            delivered = delivered or posted
+        return delivered
 
     async def _load_enabled_rules(self, owner_id: str) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self.store.list_rules, owner_id)
@@ -1705,6 +1867,205 @@ class HalService:
 
     def _current_instance_id(self) -> str:
         return str(getattr(self.session_store, "instance_id", "") or "")
+
+    async def _record_stage_entries(
+        self, owner_id: str, events: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Remember which entry of a stage each card currently stands on.
+
+        One board transition per move, and its ``revision`` is the identity of
+        that entry. The newest entry per (card, stage) in this page is written
+        first, so an older entry of the SAME claim round is already superseded
+        by the time its own dispatch is judged. Nothing is invented: only
+        transitions the board actually emitted are recorded.
+        """
+        newest: dict[tuple[str, str], int] = {}
+        for event in events:
+            card_id = str(event.get("card_id") or "")
+            stage = str(event.get("to_stage") or "")
+            if not card_id or not stage:
+                continue
+            try:
+                revision = int(event.get("revision"))
+            except (TypeError, ValueError):
+                continue
+            key = (card_id, stage)
+            if key not in newest or revision > newest[key]:
+                newest[key] = revision
+        for (card_id, stage), revision in newest.items():
+            try:
+                await asyncio.to_thread(
+                    self.store.record_stage_entry, owner_id, card_id, stage, revision
+                )
+            except Exception as exc:  # noqa: BLE001 — a ledger write never kills the pass
+                self.logger.warning(
+                    "HAL could not record the stage entry of card %s into %s: %s",
+                    card_id, stage, exc,
+                )
+
+    async def _superseded_stage_entry(
+        self,
+        owner_id: str,
+        exec_row: Mapping[str, Any],
+        directive,
+        card: Mapping[str, Any] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Judge this ENTRY dispatch against the claim round the card holds.
+
+        An entry dispatch (stage 0) does the work of one arrival in a stage. If
+        the card has since entered the SAME stage again — "claimed -> working ->
+        claimed", same implementer — the earlier arrival is superseded: mailing
+        it would order the same start-work twice for one card. The newest entry
+        is the one that owns the stage now; an ordinary field edit never creates
+        an entry, so the entry it belongs to stays dispatchable.
+
+        Returns ``(supersede_reason, unverified_reason)``. Exactly one is ever
+        set. A supersession is a CONFIRMED verdict and settles the execution;
+        ``unverified_reason`` means the evidence needed to reach a verdict was
+        not available — the entry is neither confirmed current nor known stale,
+        so the caller holds it pending instead of dispatching on a guess.
+        """
+        if int(getattr(directive, "stage", 0)) != 0:
+            return None, None  # a dependent stage legitimately happens later
+        context = exec_context(exec_row) or {}
+        card_id = str(context.get("card_id") or "")
+        stage = str(context.get("to_stage") or "")
+        if not card_id or not stage:
+            return None, None
+        # A QUEUED takeover is HAL's own rescue, not the claim work of one
+        # arrival: its identity is the queue row, and a later return on the same
+        # card must never strand it. Suppressing it here would leave the fused
+        # budget waiting for a retry that can no longer come.
+        try:
+            queued = await asyncio.to_thread(
+                self.store.get_card_escalation, owner_id, card_id
+            )
+        except Exception as exc:  # noqa: BLE001 — unreadable queue is not evidence
+            self.logger.warning(
+                "HAL could not read the queued takeover of card %s: %s", card_id, exc
+            )
+            queued = None
+        if queued is not None and str(queued.get("exec_id") or "") == str(
+            getattr(directive, "exec_id", "")
+        ):
+            return None, None
+        try:
+            entered_revision = int(context.get("revision"))
+        except (TypeError, ValueError):
+            return None, None  # identity unknown: never guess a supersession
+        # The board's own history for THIS card outranks the ledger. The ledger
+        # only knows the transitions this process has already read: a queued
+        # execution is resumed by the Run-feed pass BEFORE the board page is
+        # consumed, and one page carries MAX_PAGE_EVENTS transitions, so the
+        # newest claim of a card can sit on the page after the one being judged.
+        # Asking the board, filtered by the card, answers the same question from
+        # the source instead of from what HAL happens to have read.
+        from_board, confirmed = await self._board_superseded_entry(
+            card_id, stage, entered_revision, context.get("seq")
+        )
+        if from_board:
+            return from_board, None
+        # The ledger is positive evidence in its own right: an entry it has
+        # already recorded is a verdict even when the board is unreadable.
+        current = None
+        try:
+            current = await asyncio.to_thread(
+                self.store.get_stage_entry, owner_id, card_id, stage
+            )
+        except Exception as exc:  # noqa: BLE001 — unreadable ledger is not evidence
+            self.logger.warning(
+                "HAL could not read the stage entry of card %s in %s: %s",
+                card_id, stage, exc,
+            )
+        if current is not None and int(current) > entered_revision:
+            return (
+                f"card {card_id} entered stage {stage} again at revision "
+                f"{int(current)}; this revision {entered_revision} entry is "
+                f"superseded, nothing was dispatched"
+            ), None
+        if not confirmed:
+            # Neither source could confirm that this entry still owns the stage.
+            # A card that has NOT moved past the entry is provably untouched, so
+            # the dispatch stands; a card that HAS moved cannot be told apart
+            # from here (an ordinary edit and a re-claim look identical), so the
+            # entry is held pending rather than dispatched or closed on a guess.
+            card_revision = (card or {}).get("revision")
+            if isinstance(card_revision, int) and card_revision > entered_revision:
+                return None, (
+                    f"card {card_id} moved past revision {entered_revision} "
+                    f"(now {card_revision}) and its transition history could not "
+                    f"be read; holding this {stage} entry until the verdict can "
+                    f"be reached"
+                )
+        return None, None
+
+    async def _board_superseded_entry(
+        self,
+        card_id: str,
+        stage: str,
+        entered_revision: int,
+        entered_seq: Any,
+    ) -> tuple[str | None, bool]:
+        """Ask the board whether this card has entered ``stage`` again.
+
+        Read from the board's own per-card history, paged from the transition
+        that opened this entry: any later transition of the SAME card into the
+        SAME stage is a newer arrival, so the one being dispatched no longer
+        owns the stage. The global cursor plays no part, which is what makes a
+        resume that runs ahead of the board page, and a re-claim that landed on
+        the next page, reach the same verdict.
+
+        Returns ``(supersede_reason, confirmed)``. ``confirmed`` says whether a
+        verdict was actually reached: an unanswered question is reported as
+        such instead of being rounded down to "nothing newer", because the two
+        mean different things to the caller. A card that never entered the stage
+        again is confirmed current; a history that could not be read (or that
+        outran the page bound) is not.
+
+        An ordinary field edit emits no transition, so the entry it belongs to
+        stays dispatchable.
+        """
+        if self.whiteboard is None:
+            return None, True  # no board: the ledger is the whole evidence
+        if not isinstance(entered_seq, int):
+            # The entry has no board position to page from, so this question was
+            # never askable for it (a legacy row). Refusing to dispatch on an
+            # identity we never had would strand it; the card-role re-check and
+            # the ledger still guard it.
+            return None, True
+        cursor = int(entered_seq)
+        try:
+            for _ in range(MAX_CARD_ENTRY_PAGES):
+                page = await self.whiteboard.fetch_events(
+                    cursor, MAX_PAGE_EVENTS, card_id=card_id
+                )
+                for event in page.get("events") or []:
+                    if str(event.get("to_stage") or "") != stage:
+                        continue
+                    revision = event.get("revision")
+                    if isinstance(revision, int) and revision > entered_revision:
+                        return (
+                            f"card {card_id} entered stage {stage} again at revision "
+                            f"{revision}; this revision {entered_revision} entry is "
+                            f"superseded, nothing was dispatched"
+                        ), True
+                if not page.get("has_more"):
+                    return None, True
+                next_cursor = int(page.get("next_cursor"))
+                if next_cursor <= cursor:
+                    return None, True
+                cursor = next_cursor
+        except Exception as exc:  # noqa: BLE001 — an unanswered question is not a no
+            self.logger.warning(
+                "HAL could not read the transitions of card %s: %s", card_id, exc
+            )
+            return None, False
+        self.logger.warning(
+            "HAL stopped paging the transitions of card %s after %d pages",
+            card_id,
+            MAX_CARD_ENTRY_PAGES,
+        )
+        return None, False
 
     async def _forget_stage_entry(
         self, owner_id: str, context: Mapping[str, Any]
@@ -1896,6 +2257,122 @@ class HalService:
         rule = await asyncio.to_thread(self.store.get_rule, owner_id, rule_id)
         return rule is not None and bool(rule.get("enabled"))
 
+    def _stale_role_dispatch(
+        self, exec_row: Mapping[str, Any], directive, card: Mapping[str, Any] | None
+    ) -> str | None:
+        """Why a card-role dispatch must NOT be sent to its frozen target.
+
+        ``@{implementer}`` is quoted from the transition SNAPSHOT. Between the
+        event and the dispatch (a busy queue, a retry, a crash recovery) the
+        card can move on or be handed to another person, and mailing the frozen
+        name then orders work nobody asked for: the card's new owner gets a
+        second copy of a start-work prompt it never claimed. The card is read
+        fresh by the caller, so a mismatch is either "already advanced" (entry
+        stage only) or "another person owns it now" (any stage).
+
+        Nothing is guessed in the other direction: an absent field or an
+        unreadable card is not evidence of a change.
+        """
+        role = getattr(directive, "role_target", None)
+        if not role or card is None:
+            return None
+        context = exec_context(exec_row) or {}
+        card_label = str(context.get("card_id") or "") or "?"
+        # The entry stage of a card transition is the stage the event moved the
+        # card INTO; a dependent stage legitimately happens later.
+        if int(directive.stage) == 0:
+            expected_stage = str(context.get("to_stage") or "")
+            current_stage = str(card.get("stage") or "")
+            if expected_stage and current_stage and current_stage != expected_stage:
+                return (
+                    f"card {card_label} moved on to stage {current_stage}; the "
+                    f"{expected_stage} transition is stale, nothing was dispatched"
+                )
+        current = card.get(role)
+        if current is None:
+            return None  # not carried by this projection: no evidence of change
+        frozen_name, frozen_instance = split_agent_spec(str(directive.target or ""))
+        current_name, current_instance = split_agent_spec(str(current))
+        if not frozen_name or not current_name:
+            if str(current).strip() == "" and frozen_name:
+                return (
+                    f"card {card_label} has no {role} any more; the frozen target "
+                    f"@{frozen_name} is stale, nothing was dispatched"
+                )
+            return None
+        if frozen_name != current_name:
+            return (
+                f"card {card_label} now names {current} as {role}; the frozen "
+                f"target @{frozen_name} is stale, nothing was dispatched"
+            )
+        if frozen_instance and current_instance and frozen_instance != current_instance:
+            return (
+                f"card {card_label} now names {current} as {role}; the frozen "
+                f"target @{frozen_name}@{frozen_instance} is stale, nothing was "
+                f"dispatched"
+            )
+        return None
+
+    def _role_target_busy(self, directive) -> bool:
+        """Is the single Agent a card-role target names busy right now?
+
+        A pool target has always been checked before mailing; a role target
+        went straight into the Agent's request queue, so a card claimed by an
+        Agent in the middle of another turn was handed a second turn on top of
+        it. Busy means "queued, retried later with the same idempotency key" —
+        the execution stays active and nothing is sent. Unobservable (another
+        instance, no live runtime) is not busy: the adapter reports the truth.
+        """
+        if not getattr(directive, "role_target", None):
+            return False
+        name, instance = split_agent_spec(directive.target)
+        if not name:
+            return False
+        if instance and instance != self._current_instance_id().casefold():
+            return False
+        probe = getattr(self.dispatch, "is_agent_busy", None)
+        if probe is None:
+            return False
+        try:
+            busy = probe(name)
+        except Exception as exc:  # noqa: BLE001 — unknown is not busy
+            self.logger.warning("HAL busy check failed for @%s: %s", name, exc)
+            return False
+        return bool(busy)
+
+    async def _settle_stale_role_dispatch(
+        self,
+        owner_id: str,
+        exec_row: Mapping[str, Any],
+        directive,
+        detail: str,
+    ) -> None:
+        """Close an execution whose transition the card has already moved past."""
+        exec_id = directive.exec_id
+        self.logger.info(
+            "HAL suppressed a stale dispatch exec=%s target=%s: %s",
+            exec_id,
+            directive.target,
+            detail,
+        )
+        await asyncio.to_thread(
+            self.store.upsert_receipt,
+            exec_id=exec_id,
+            stage=directive.stage,
+            idempotency_key=directive.idempotency_key,
+            kind=directive.kind,
+            target=directive.target,
+            payload=directive.payload,
+            state=RECEIPT_FAILED,
+            detail=detail,
+        )
+        await asyncio.to_thread(
+            self.store.fail_exec_if_active,
+            owner_id=owner_id,
+            exec_id=exec_id,
+            detail=detail,
+        )
+
     async def _dispatch_stage(
         self,
         owner_id: str,
@@ -1938,6 +2415,10 @@ class HalService:
             return False
 
         if directive.unbound_reason:
+            # An empty card role is a person's gap, not a runtime fault: report
+            # it where the card lives before failing the stage.
+            if getattr(directive, "unbound_role", None):
+                await self._notify_unroutable(owner_id, exec_row, directive)
             await asyncio.to_thread(
                 self.store.upsert_receipt,
                 exec_id=exec_id,
@@ -1952,6 +2433,47 @@ class HalService:
             await asyncio.to_thread(
                 self.store.fail_exec_if_active, owner_id=owner_id, exec_id=exec_id,
                 detail=directive.unbound_reason,
+            )
+            return False
+
+        # The card, re-read above, decides whether a card-role dispatch still
+        # has a recipient: a late replay of a transition the card has left, or
+        # one whose owner changed, is closed here instead of ordering work from
+        # the snapshot.
+        stale = self._stale_role_dispatch(exec_row, directive, card)
+        if stale:
+            await self._settle_stale_role_dispatch(owner_id, exec_row, directive, stale)
+            return False
+
+        # One claim round, one start-work. An entry event the card has already
+        # entered past (same stage, newer revision, SAME person, so the role
+        # check above cannot see it) is closed here instead of ordering the
+        # work a second time.
+        superseded, unverified = await self._superseded_stage_entry(
+            owner_id, exec_row, directive, card
+        )
+        if superseded:
+            await self._settle_stale_role_dispatch(owner_id, exec_row, directive, superseded)
+            return False
+        if unverified:
+            # Evidence, not absence of evidence, closes an entry. The card has
+            # moved past this arrival and the board could not say whether that
+            # move was an ordinary edit or a re-claim, so the execution keeps
+            # its receiptless pending state and a later pass decides — the same
+            # hold a busy recipient gets, never a settle on a guess.
+            self.logger.info(
+                "HAL held dispatch exec=%s: %s", directive.exec_id, unverified
+            )
+            return False
+
+        # A busy recipient is queued, not stacked: the execution stays active
+        # with no receipt, so an existing recovery pass retries it (same
+        # idempotency key) once the Agent is free again.
+        if self._role_target_busy(directive):
+            self.logger.info(
+                "HAL queued dispatch exec=%s to busy target %s; retried on a later pass",
+                directive.exec_id,
+                directive.target,
             )
             return False
 
@@ -2236,6 +2758,11 @@ class HalService:
                     )
                     continue
                 if getattr(directive, "unbound_reason", None):
+                    # Recovery of a stage whose dispatch died before it was ever
+                    # admitted: the same missing role field is still a person's
+                    # gap, so it is reported once (never twice) on this path too.
+                    if getattr(directive, "unbound_role", None):
+                        await self._notify_unroutable(owner_id, exec_row, directive)
                     await asyncio.to_thread(
                         self.store.fail_exec_if_active,
                         owner_id=owner_id,
