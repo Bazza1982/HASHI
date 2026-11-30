@@ -15432,9 +15432,25 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "agent not found"}, status=404
             )
-        return web.json_response(
-            {"ok": True, "agent": name, "commands": supported_commands(runtime)}
-        )
+        commands = list(supported_commands(runtime))
+        # ``supported_commands`` is this Agent's handler registry: what it could
+        # dispatch *if* policy allowed.  A caller that has to choose which Agent
+        # carries an instance command needs the other fact, or it hands the
+        # command to an Agent whose own policy will refuse it.  Both are
+        # reported; the evaluated list is omitted when nothing authoritative
+        # can be said, so the caller falls back to the registry instead of
+        # treating silence as a refusal.
+        from orchestrator.command_scopes import resolve_agent_availability
+
+        payload: dict[str, object] = {
+            "ok": True,
+            "agent": name,
+            "commands": commands,
+        }
+        available = resolve_agent_availability(runtime)
+        if available is not None:
+            payload["available"] = [item for item in commands if available(item)]
+        return web.json_response(payload)
 
     async def handle_admin_command(self, request):
         if not self._check_admin_auth(request):

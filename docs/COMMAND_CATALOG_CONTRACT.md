@@ -27,6 +27,7 @@ Response (200):
 {
   "ok": true,
   "contract": {"type": "hashi.command-catalog", "version": 1},
+  "capabilities": ["command_panel_scope"],
   "locale": "en",
   "panel": "all",
   "counts": {"agent": 62, "global": 21, "both": 14, "total": 97},
@@ -101,6 +102,14 @@ Field notes:
   refuse. Without `agent_id` nothing is narrowed.
 * `agent_filter` — `{"applied": bool, "hidden": [...]}`: whether an Agent
   judgement was applied, and which commands it removed from the Agent panel.
+* `capabilities` — what this instance guarantees about the catalog it just
+  published. `command_panel_scope` means the instance *judges* the panel a
+  command was declared for (see "Panel boundary on invocation"), not merely
+  that it describes one. The list is additive and sits beside the contract, so
+  the contract stays at version 1 and an older client simply ignores it. A
+  client that offers an executable panel should require this capability: an
+  instance that publishes a catalog without it will accept a declaration it
+  never checks.
 * `{agent}` in a `command_template` — the Agent this panel is scoped to. The
   panel substitutes the Agent id it is showing. `/clone {agent}` and
   `/move {agent}` bind their target this way; see below.
@@ -181,6 +190,26 @@ ignored — a frontend that asked for a boundary must never silently run without
 one. Omitting `panel_scope` keeps every older caller unchanged, and a backend
 that predates this field simply ignores it, so the two sides can be upgraded in
 either order.
+
+### Choosing an Agent to carry an instance command
+
+The panels run an instance command through the command channel of one Agent,
+so the caller has to pick that Agent. `GET /api/admin/commands/{name}` (the
+route Workbench already reads for its command menu) reports both facts:
+
+```json
+{"ok": true, "agent": "beta", "commands": ["model", "status"],
+ "available": ["status"]}
+```
+
+`commands` is the handler registry — what that Agent could dispatch if policy
+allowed. `available` is the same list after the Agent's own judgement
+(a Worker's evaluated `available_commands`, or an in-process Agent's command
+policy). A caller that picks a carrier must use `available`, or it hands the
+command to an Agent whose policy will refuse it. The field is omitted when
+nothing authoritative can be said (no policy, no evaluated report), and silence
+is **not** a refusal: the caller falls back to the registry list rather than
+treating every command as blocked.
 
 ## Source of truth
 
