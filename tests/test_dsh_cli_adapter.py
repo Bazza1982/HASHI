@@ -598,6 +598,69 @@ def test_dsh_session_projcache_usage_helpers(tmp_path: Path, monkeypatch):
     assert dsh._dsh_turn_usage(totals, None) is None
 
 
+def test_dsh_projection_format_drift_falls_back_to_estimates(
+    tmp_path: Path, monkeypatch
+):
+    """A dropped counter is a format change, never an assumed zero."""
+
+    from adapters import dsh_cli as dsh
+
+    monkeypatch.setenv("DSH_HOME", str(tmp_path))
+    sessions = tmp_path / "storages" / "session_projcache" / "sessions"
+    sessions.mkdir(parents=True)
+
+    complete = {
+        "uncachedInputTokens": 1_200,
+        "cacheReadTokens": 3_400,
+        "cacheWriteTokens": 0,
+        "outputTokens": 560,
+    }
+
+    def write(sid: str, totals: dict[str, int]) -> None:
+        (sessions / f"{sid}.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "record": {
+                        "rows": {
+                            "tokenUsage": {"seq": 9, "val": {"totals": totals}},
+                            "turnBoundary": {
+                                "val": {
+                                    "openTurnStartSeq": None,
+                                    "lastStepBoundary": {"kind": "end", "seq": 8},
+                                    "lastTurn": 3,
+                                }
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    write("complete", complete)
+    assert dsh._read_dsh_session_snapshot("complete") is not None
+
+    # A projection that omits the unused write counter stays usable: nothing
+    # prices it, so defaulting it to zero cannot misreport a turn.
+    write(
+        "no-write-counter",
+        {key: value for key, value in complete.items() if key != "cacheWriteTokens"},
+    )
+    tolerated = dsh._read_dsh_session_snapshot("no-write-counter")
+    assert tolerated is not None
+    assert tolerated.totals["cacheWriteTokens"] == 0
+
+    # A renamed or dropped priced counter must not be read as zero usage: the
+    # cached-away input would disappear and the turn would under-report cost.
+    for missing in ("uncachedInputTokens", "cacheReadTokens", "outputTokens"):
+        write(
+            f"drift-{missing}",
+            {key: value for key, value in complete.items() if key != missing},
+        )
+        assert dsh._read_dsh_session_snapshot(f"drift-{missing}") is None
+
+
 @pytest.mark.asyncio
 async def test_dsh_usage_wait_is_bounded_when_the_store_never_updates(
     tmp_path: Path, monkeypatch
