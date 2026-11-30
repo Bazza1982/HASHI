@@ -1247,11 +1247,12 @@ class ExchangeIngressService:
                         else f"hchat-display:{delivery['message_id']}"
                     ),
                     presentation_channel=f"hchat-{presentation_kind}",
-                    history_eligible=False,
+                    history_eligible=presentation_kind == "reply",
                     message_context={
                         "system_exchange": True,
                         "system_exchange_kind": presentation_kind,
                         "system_exchange_terminal": True,
+                        "hchat_reply_archived": presentation_kind == "reply",
                         "hchat_message_id": delivery["message_id"],
                         "hchat_from_agent": principal.agent_id,
                         "hchat_from_instance": principal.registered_instance_id,

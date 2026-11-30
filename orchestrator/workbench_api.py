@@ -13799,6 +13799,32 @@ class WorkbenchApiServer:
                     headers={"Cache-Control": "no-store"},
                 )
             if is_reply:
+                from orchestrator.hchat_reply_policy import (
+                    ACT_ON_REPLY_INSTRUCTION,
+                    REPLY_POLICY_ACT_ON_REPLY,
+                    normalize_reply_policy,
+                )
+
+                reply_policy = normalize_reply_policy(context.get("reply_policy"))
+                if reply_policy == REPLY_POLICY_ACT_ON_REPLY:
+                    act_metadata = dict(session_metadata)
+                    act_metadata["hchat_act_on_reply"] = True
+                    request_id = await runtime.enqueue_api_text(
+                        f"{ACT_ON_REPLY_INSTRUCTION}\n\n{text}",
+                        source=source,
+                        request_metadata=act_metadata,
+                        idempotency_key=idempotency_key,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": bool(request_id),
+                            "accepted": bool(request_id),
+                            "state": "queued" if request_id else "rejected",
+                            "request_id": request_id,
+                            "act_on_reply": True,
+                        },
+                        status=200 if request_id else 409,
+                    )
                 resolved_owner = _resolve_hchat_owner(
                     self.session_store,
                     to_agent=agent_name,
@@ -13821,7 +13847,7 @@ class WorkbenchApiServer:
                     source="hchat-reply",
                     idempotency_key=f"hchat-display:{message_id}",
                     presentation_channel="hchat-reply",
-                    history_eligible=False,
+                    history_eligible=True,
                     message_context={
                         "system_exchange": True,
                         "system_exchange_kind": "reply",
@@ -13829,6 +13855,7 @@ class WorkbenchApiServer:
                         "hchat_message_id": message_id,
                         "hchat_from_agent": from_agent,
                         "hchat_from_instance": from_instance,
+                        "hchat_reply_archived": True,
                     },
                 )
                 return web.json_response(
@@ -14480,6 +14507,36 @@ class WorkbenchApiServer:
                     headers={"Cache-Control": "no-store"},
                 )
             if is_reply:
+                from orchestrator.hchat_reply_policy import (
+                    ACT_ON_REPLY_INSTRUCTION,
+                    REPLY_POLICY_ACT_ON_REPLY,
+                    normalize_reply_policy,
+                )
+
+                reply_policy = normalize_reply_policy(
+                    payload.get("reply_policy")
+                )
+                if reply_policy == REPLY_POLICY_ACT_ON_REPLY:
+                    act_metadata = dict(hchat_metadata)
+                    act_metadata["hchat_act_on_reply"] = True
+                    request_id = await runtime.enqueue_api_text(
+                        f"{ACT_ON_REPLY_INSTRUCTION}\n\n{text}",
+                        source="hchat",
+                        request_metadata=act_metadata,
+                        idempotency_key=idempotency_key,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": bool(request_id),
+                            "relayed": True,
+                            "exchange": True,
+                            "accepted": bool(request_id),
+                            "state": "queued" if request_id else "rejected",
+                            "request_id": request_id,
+                            "act_on_reply": True,
+                        },
+                        status=200 if request_id else 409,
+                    )
                 owner_id = _resolve_hchat_owner(
                     self.session_store,
                     to_agent=to_agent,
@@ -14498,7 +14555,16 @@ class WorkbenchApiServer:
                     source="hchat-reply",
                     idempotency_key=f"hchat-display:{message_id}",
                     presentation_channel="hchat-reply",
-                    history_eligible=False,
+                    history_eligible=True,
+                    message_context={
+                        "system_exchange": True,
+                        "system_exchange_kind": "reply",
+                        "system_exchange_terminal": True,
+                        "hchat_message_id": message_id,
+                        "hchat_from_agent": from_agent,
+                        "hchat_from_instance": from_instance,
+                        "hchat_reply_archived": True,
+                    },
                 )
                 return web.json_response(
                     {

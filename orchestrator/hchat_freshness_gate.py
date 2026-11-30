@@ -337,7 +337,7 @@ async def execute_confirmed_hchat(
             source=str(p.get("source") or "hchat-reply"),
             idempotency_key=f"hchat-display:{p.get('message_id') or rec_dict['confirmation_id']}",
             presentation_channel="hchat-reply",
-            history_eligible=False,
+            history_eligible=True,
             message_context={
                 "system_exchange": True,
                 "system_exchange_kind": "reply",
@@ -346,6 +346,7 @@ async def execute_confirmed_hchat(
                 "hchat_from_agent": p.get("from_agent"),
                 "hchat_from_instance": p.get("from_instance"),
                 "confirmation_id": rec_dict.get("confirmation_id"),
+                "hchat_reply_archived": True,
             },
         )
         if not message.get("message_id"):
@@ -380,3 +381,4 @@ async def execute_confirmed_hchat(
         return str(run.get("run_id") or "") or None
     except Exception:
         return str(request_id)
+# HASHI-Fingerprint: hfp_9a71fe9ba841444592ed3e51265a01cc

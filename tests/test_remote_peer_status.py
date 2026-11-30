@@ -3898,8 +3898,9 @@ def test_flex_hchat_cross_instance_reply_is_tagged(monkeypatch):
     assert sent["to_agent"] == "rika"
     assert sent["from_agent"] == "sakura"
     assert sent["target_instance"] == "HASHI2"
-    assert sent["text"].startswith("[hchat reply from sakura] Roger that\n\n")
-    assert "show the reply body above verbatim" in sent["text"]
+    assert sent["text"].startswith("[hchat reply from sakura] Roger that")
+    # A receipt carries no "repeat this verbatim" instruction any more.
+    assert "show the reply body above verbatim" not in sent["text"]
     assert sent["text"].count("[hchat reply from sakura]") == 1
     assert outcome == {
         "attempted": True,
@@ -4493,7 +4494,8 @@ def test_protocol_terminal_reply_prompt_requires_verbatim_body_presentation():
     )
 
     assert prompt.startswith(f"System exchange reply from rika@HASHI2:\n{body}\n\n")
-    assert "show the reply body above verbatim in your normal assistant response" in prompt
+    assert "show the reply body above verbatim in your normal assistant response" not in prompt
+    assert "archived for the user" in prompt
     assert "do not answer the peer" in prompt.lower()
 
 

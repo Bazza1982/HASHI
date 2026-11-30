@@ -2606,6 +2606,7 @@ class ProtocolManager:
             originated_at=originated_at,
             idempotency_key=idempotency_key,
             payload_digest=payload_digest,
+            reply_policy=(body or {}).get("reply_policy"),
         )
         if isinstance(local_acceptance, dict):
             request_id = str(local_acceptance.get("request_id") or "")
@@ -2675,10 +2676,10 @@ class ProtocolManager:
         text = str((body or {}).get("text") or "").strip()
         return (
             f"System exchange reply from {from_agent}@{from_instance}:\n{text}\n\n"
-            "Terminal protocol notice: show the reply body above verbatim in "
-            "your normal assistant response so the user can see it. Do not answer "
-            "the peer, summarize the body, acknowledge, confirm, or send any "
-            "Hchat/protocol message. This reply closes the exchange."
+            "Terminal protocol notice: this reply is archived for the user as its "
+            "own message. Do not answer the peer, summarize the body, acknowledge, "
+            "confirm, or send any Hchat/protocol message. This reply closes the "
+            "exchange."
         )
 
     async def _enqueue_local_prompt(
@@ -2705,6 +2706,7 @@ class ProtocolManager:
         idempotency_key: str | None = None,
         in_reply_to: str | None = None,
         payload_digest: str | None = None,
+        reply_policy: str | None = None,
     ) -> dict[str, str] | None:
         terminal = exchange_kind in {"reply", "status"}
         hchat_message_type = (
@@ -2766,6 +2768,7 @@ class ProtocolManager:
                     "message_type": hchat_message_type,
                     "conversation_id": conversation_id,
                     "in_reply_to": in_reply_to,
+                    **({"reply_policy": reply_policy} if reply_policy else {}),
                     "origin_instance": {
                         "id": from_instance,
                         "assurance": (
@@ -2858,6 +2861,7 @@ class ProtocolManager:
             "message_id": message_id,
             "originated_at": originated_at,
             "message_type": hchat_message_type,
+            **({"reply_policy": reply_policy} if reply_policy else {}),
         }
         if normalized_attachments:
             payload["remote_attachments"] = normalized_attachments
