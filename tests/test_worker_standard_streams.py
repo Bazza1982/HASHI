@@ -155,6 +155,15 @@ _CHILD = '''
 import sys
 from pathlib import Path
 
+# Both cases must start from the same inherited code page.  Without this the
+# control case would only reproduce the defect where the interpreter defaults
+# to the ANSI code page; on a UTF-8 default (Linux checks, UTF-8 Windows) the
+# unconfigured child would write the sample successfully and fail the
+# assertions below for the wrong reason.
+sys.stdout.reconfigure(encoding="cp1252", errors="strict")
+sys.stderr.reconfigure(encoding="cp1252")
+start_encoding = sys.stdout.encoding
+
 code_root, home, mode = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 sys.path.insert(0, str(code_root))
 
@@ -176,6 +185,7 @@ try:
 except UnicodeEncodeError:
     stderr_ok = False
 
+print("START_ENCODING=" + str(start_encoding))
 print("APPLIED=" + ",".join(applied))
 print("STDOUT_ENCODING=" + str(sys.stdout.encoding))
 print("STDERR_OK=" + str(stderr_ok))
@@ -211,6 +221,7 @@ def test_isolated_worker_keeps_redirected_unicode_output(tmp_path):
 
     assert returncode == 0
     assert UNICODE_SAMPLE in stdout
+    assert "START_ENCODING=cp1252" in stdout
     assert "APPLIED=stdout,stderr" in stdout
     assert "STDOUT_ENCODING=utf-8" in stdout
     assert "STDERR_OK=True" in stdout
@@ -223,6 +234,12 @@ _WORKER_CHILD = '''
 import asyncio
 import sys
 from pathlib import Path
+
+# Same inherited starting point as the probe above, so the real entry point is
+# exercised against an ANSI code page on every host, not just Windows.
+sys.stdout.reconfigure(encoding="cp1252", errors="strict")
+sys.stderr.reconfigure(encoding="cp1252")
+start_encoding = sys.stdout.encoding
 
 code_root, home = Path(sys.argv[1]), Path(sys.argv[2])
 sys.path.insert(0, str(code_root))
@@ -261,6 +278,7 @@ class _Host:
     async def prepare(self):
         result = terminal_console.safe_print("\u2705 \u25b6 \U0001f6e0")
         print("DELIVERED=" + str(result.success) + " SINK=" + str(result.sink))
+        print("START_ENCODING=" + str(start_encoding))
         print("WORKER_ENCODING=" + str(sys.stdout.encoding))
         raise RuntimeError("the fixture stops after its first delivery")
 
@@ -289,6 +307,7 @@ def test_real_worker_entry_keeps_unicode_on_redirected_log(tmp_path):
 
     log = out_log.read_text(encoding="utf-8")
     assert completed.returncode == 0
+    assert "START_ENCODING=cp1252" in log
     assert "WORKER_ENCODING=utf-8" in log
     assert "DELIVERED=True SINK=stdout" in log
     assert UNICODE_SAMPLE in log
@@ -299,7 +318,10 @@ def test_isolated_child_without_the_setup_reproduces_the_defect(tmp_path):
     returncode, stdout, _, diagnostics = _run_isolated_child(tmp_path, "skip")
 
     assert returncode == 0
-    # Isolated mode kept the ANSI code page, so the write fell back to escapes.
+    # The child starts on cp1252 and never configures it, so the write fell
+    # back to escapes.  Both encodings are asserted so the case cannot pass by
+    # inheriting a UTF-8 default instead of reproducing the defect.
+    assert "START_ENCODING=cp1252" in stdout
     assert UNICODE_SAMPLE not in stdout
     assert "\\u2705" in stdout
     assert "APPLIED=" in stdout
