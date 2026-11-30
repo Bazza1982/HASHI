@@ -160,6 +160,16 @@ class Binding:
     client: str
     connection: str
 
+    @property
+    def owner_scope(self) -> tuple[str, str, str, str, str]:
+        """Caller identity that must never change while a card stays open.
+
+        Session and context generation are conversational context, not identity:
+        a card that deliberately manages Sessions (the Session manager) keeps
+        working across a switch while every one of these fields still matches.
+        """
+        return (self.instance, self.agent, self.actor, self.client, self.connection)
+
 
 @dataclass
 class Menu:
@@ -176,6 +186,10 @@ class Menu:
     actions: dict = field(default_factory=dict)
     closed: bool = False
     presentation_message_id: str | None = None
+    # Only the Session manager sets this: its own buttons switch the Session
+    # and generation a menu is otherwise pinned to, and the card must survive
+    # that switch instead of expiring mid-use.
+    rebindable: bool = False
 
 
 def safe_url(value: Any) -> str | None:
@@ -211,6 +225,23 @@ def markup_rows(value: Any) -> list:
             raise InteractionError("command_menu_too_large", 422)
         output.append(list(row))
     return output
+
+
+REBINDABLE_MENU_COMMANDS = frozenset({"sessions"})
+
+
+def mark_rebindable(message: Any) -> None:
+    """Opt one rendered card into surviving an in-place Session switch.
+
+    Only the Session manager asks for this: its buttons change the very
+    Session and context generation a menu is otherwise pinned to. Every
+    identity field of the binding is still enforced on every later click, so a
+    card can never be driven by a different caller. Non-capture transports
+    (real Telegram messages) have no menu and are left untouched.
+    """
+    menu = getattr(message, "menu", None)
+    if isinstance(menu, Menu) and menu.command in REBINDABLE_MENU_COMMANDS:
+        menu.rebindable = True
 
 
 class MenuStore:
@@ -251,8 +282,14 @@ class MenuStore:
         if not isinstance(menu_id, str) or not ID_PATTERN.fullmatch(menu_id):
             raise InteractionError("command_menu_expired")
         menu = self.menus.get(menu_id)
-        if menu is None or menu.binding != binding:
+        if menu is None:
             raise InteractionError("command_menu_expired")
+        if menu.binding != binding:
+            if not menu.rebindable or menu.binding.owner_scope != binding.owner_scope:
+                raise InteractionError("command_menu_expired")
+            # Adopt the caller's current Session/generation so the refreshed
+            # card keeps working after the Session it manages.
+            menu.binding = binding
         if revision is not _UNSET and (type(revision) is not int or menu.revision != revision):
             raise InteractionError("command_menu_stale")
         return menu

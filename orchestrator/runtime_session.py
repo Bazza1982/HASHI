@@ -2480,7 +2480,8 @@ def _log_session_failure(runtime: Any, error: Exception, *, operation: str, phas
     return failure
 
 
-async def _reply_session_failure(runtime: Any, update: Any, error: Exception, *, operation: str, phase: str) -> None:
+def _session_failure_text(runtime: Any, error: Exception, *, operation: str, phase: str) -> str:
+    """One failure wording for both typed commands and the Session card."""
     failure = _log_session_failure(runtime, error, operation=operation, phase=phase)
     if phase == "reset_backend":
         summary = ui_language.tr("session." + operation + "_failed")
@@ -2492,7 +2493,537 @@ async def _reply_session_failure(runtime: Any, update: Any, error: Exception, *,
                 "session.operation_unconfirmed" if failure.unconfirmed else "session.operation_not_completed",
             ),
         )
-    await runtime._reply_text(update, summary + "\n" + failure.render())
+    return summary + "\n" + failure.render()
+
+
+async def _reply_session_failure(runtime: Any, update: Any, error: Exception, *, operation: str, phase: str) -> None:
+    await runtime._reply_text(
+        update, _session_failure_text(runtime, error, operation=operation, phase=phase)
+    )
+
+
+# ── Unified Session manager card (Stage 2A) ─────────────────────────────────
+#
+# /sessions is the one interactive entry point. The card shows the active
+# Session, lists the others as one-tap buttons, and carries archive, memory and
+# new-Session actions. /new and /handoff stay as one-shot shortcuts, and the
+# typed sub-commands below keep scripts and power users working.
+_SESSION_CARD_PAGE_SIZE = 6
+_SESSION_CARD_TITLE_LIMIT = 26
+_SESSION_CARD_BUTTON_TITLE_LIMIT = 22
+_SESSION_CALLBACK_LIMIT_BYTES = 64
+
+
+def _session_card_when(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "—"
+    return text[:16].replace("T", " ")
+
+
+def _session_card_title(value: Any, *, limit: int = _SESSION_CARD_TITLE_LIMIT) -> str:
+    clean = " ".join(str(value or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)] + "…"
+
+
+def _session_promotion_schedule(runtime: Any, store: Any) -> Mapping[str, Any]:
+    try:
+        schedule = store.get_promotion_schedule(agent_id=runtime.name)
+    except Exception:  # noqa: BLE001 - a summary line must never fail the card
+        return {}
+    return schedule if isinstance(schedule, Mapping) else {}
+
+
+def _session_card_memory_line(runtime: Any, store: Any) -> str:
+    schedule = _session_promotion_schedule(runtime, store)
+    if bool(schedule.get("enabled", 1)):
+        return ui_language.tr(
+            "session.card.memory_auto", time=str(schedule.get("local_time") or "00:00")
+        )
+    return ui_language.tr("session.card.memory_manual")
+
+
+def _session_card_state(
+    runtime: Any,
+    update: Any,
+    *,
+    offset: int = 0,
+    show_archived: bool = False,
+) -> dict[str, Any]:
+    """Read everything one card renders. No Session state is changed here."""
+    surface, channel_key, resolved_owner, explicit_session_id = _update_session_route(
+        runtime, update
+    )
+    store = ensure_store(runtime)
+    current = current_session(
+        runtime,
+        surface=surface,
+        channel_key=channel_key,
+        explicit_owner_id=resolved_owner,
+        explicit_session_id=explicit_session_id,
+    )
+    rows = store.list_sessions(
+        owner_id=resolved_owner,
+        agent_id=runtime.name,
+        include_archived=bool(show_archived),
+    )
+    counts: Mapping[str, Any] = {}
+    counter = getattr(store, "session_message_counts", None)
+    if callable(counter):
+        try:
+            counts = counter(
+                owner_id=resolved_owner,
+                agent_id=runtime.name,
+                session_ids=[str(row["session_id"]) for row in rows],
+            ) or {}
+        except Exception:  # noqa: BLE001 - a count is a summary, never a gate
+            counts = {}
+    size = max(1, int(_SESSION_CARD_PAGE_SIZE))
+    limit = max(0, (len(rows) - 1) // size) * size
+    return {
+        "store": store,
+        "owner_id": resolved_owner,
+        "current": current,
+        "rows": rows,
+        "counts": counts,
+        "show_archived": bool(show_archived),
+        "offset": min(max(0, int(offset)), limit),
+    }
+
+
+def _session_card_page(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    size = max(1, int(_SESSION_CARD_PAGE_SIZE))
+    offset = int(data.get("offset") or 0)
+    return list(data["rows"])[offset: offset + size]
+
+
+def _session_card_text(data: Mapping[str, Any], *, notice: str | None = None) -> str:
+    from orchestrator.command_ui import card_title
+
+    current = data["current"]
+    page = _session_card_page(data)
+    offset = int(data.get("offset") or 0)
+    lines = [card_title("🎛️", ui_language.tr("session.card.title")), ""]
+    if notice:
+        lines.extend([f"✅ {html.escape(notice)}", ""])
+    lines.extend(
+        [
+            f"✅ <b>{html.escape(ui_language.tr('session.card.current'))}</b> · "
+            f"<b>{html.escape(_session_card_title(current.get('title'), limit=48))}</b>",
+            f"<code>{html.escape(str(current.get('session_id') or ''))}</code>",
+            f"{html.escape(ui_language.tr('session.card.created'))} "
+            f"{html.escape(_session_card_when(current.get('created_at')))}"
+            f" · {html.escape(ui_language.tr('session.card.last_active'))} "
+            f"{html.escape(_session_card_when(current.get('updated_at')))}",
+            f"{html.escape(ui_language.tr('session.card.messages'))} "
+            f"{int(data['counts'].get(str(current.get('session_id')), 0))}"
+            f" · {html.escape(ui_language.tr('session.card.memory'))} "
+            f"{html.escape(_session_card_memory_line(data.get('runtime'), data['store']))}",
+            "",
+            f"<b>{html.escape(ui_language.tr('session.card.list'))}</b>",
+        ]
+    )
+    if not page:
+        lines.append(html.escape(ui_language.tr("session.card.empty")))
+    for position, row in enumerate(page, start=offset + 1):
+        selected = str(row["session_id"]) == str(current["session_id"])
+        tags = []
+        if bool(row.get("is_default")):
+            tags.append(ui_language.tr("session.default"))
+        if str(row.get("status") or "") != "active":
+            tags.append(str(row.get("status") or ""))
+        suffix = f" [{', '.join(tags)}]" if tags else ""
+        lines.append(
+            f"{'✅' if selected else ' '} {position}. "
+            f"{html.escape(_session_card_title(row.get('title')))}{html.escape(suffix)}"
+        )
+    lines.extend(["", html.escape(ui_language.tr("session.card.hint"))])
+    return "\n".join(lines)
+
+
+def _session_card_markup(data: Mapping[str, Any]) -> Any:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from orchestrator.command_ui import selected_label
+
+    current = data["current"]
+    rows = list(data["rows"])
+    offset = int(data.get("offset") or 0)
+    keyboard: list[list[Any]] = []
+    for position, row in enumerate(_session_card_page(data), start=offset + 1):
+        token = f"sessions:u:{row['session_id']}"
+        if len(token.encode("utf-8")) > _SESSION_CALLBACK_LIMIT_BYTES:
+            # A button that cannot be addressed safely is shown as text instead.
+            continue
+        keyboard.append(
+            [
+                InlineKeyboardButton(
+                    selected_label(
+                        f"{position}. {_session_card_title(row.get('title'), limit=_SESSION_CARD_BUTTON_TITLE_LIMIT)}",
+                        str(row["session_id"]) == str(current["session_id"]),
+                    ),
+                    callback_data=token,
+                )
+            ]
+        )
+    keyboard.append(
+        [
+            InlineKeyboardButton(
+                ui_language.tr("session.button.new"), callback_data="sessions:n"
+            ),
+            InlineKeyboardButton(
+                ui_language.tr("session.button.archive"), callback_data="sessions:x"
+            ),
+            InlineKeyboardButton(
+                ui_language.tr("session.button.memory"), callback_data="sessions:m"
+            ),
+        ]
+    )
+    size = max(1, int(_SESSION_CARD_PAGE_SIZE))
+    if len(rows) > size:
+        pages = (len(rows) + size - 1) // size
+        navigation = []
+        if offset > 0:
+            navigation.append(
+                InlineKeyboardButton(
+                    ui_language.tr("session.button.prev"),
+                    callback_data=f"sessions:pg:{max(0, offset - size)}",
+                )
+            )
+        navigation.append(
+            InlineKeyboardButton(
+                ui_language.tr("session.card.page", page=offset // size + 1, pages=pages),
+                callback_data="sessions:r",
+            )
+        )
+        if offset + size < len(rows):
+            navigation.append(
+                InlineKeyboardButton(
+                    ui_language.tr("session.button.next"),
+                    callback_data=f"sessions:pg:{offset + size}",
+                )
+            )
+        keyboard.append(navigation)
+    keyboard.append(
+        [
+            InlineKeyboardButton(
+                ui_language.tr("session.button.refresh"), callback_data="sessions:r"
+            ),
+            InlineKeyboardButton(
+                ui_language.tr(
+                    "session.button.hide_archived"
+                    if data.get("show_archived")
+                    else "session.button.show_archived"
+                ),
+                callback_data=f"sessions:a:{0 if data.get('show_archived') else 1}",
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(keyboard)
+
+
+def _session_memory_text(runtime: Any, store: Any, *, notice: str | None = None) -> str:
+    from orchestrator.command_ui import card_title
+
+    schedule = _session_promotion_schedule(runtime, store)
+    try:
+        status = store.promotion_status(agent_id=runtime.name)
+    except Exception:  # noqa: BLE001 - show the schedule even if counts fail
+        status = {"pending_count": 0, "promoted_count": 0}
+    automatic = bool(schedule.get("enabled", 1))
+    lines = [card_title("🧠", ui_language.tr("session.memory.title")), ""]
+    if notice:
+        lines.extend([f"✅ {html.escape(notice)}", ""])
+    lines.append(
+        f"<b>{html.escape(ui_language.tr('common.current'))}</b> · "
+        f"<b>{html.escape(ui_language.tr('session.card.memory_auto' if automatic else 'session.card.memory_manual', time=str(schedule.get('local_time') or '00:00'))).upper()}</b>"
+    )
+    lines.append(
+        html.escape(
+            ui_language.tr(
+                "session.memory.counts",
+                pending=int(status.get("pending_count") or 0),
+                promoted=int(status.get("promoted_count") or 0),
+            )
+        )
+    )
+    lines.append("")
+    lines.append(html.escape(ui_language.tr("session.memory.effect")))
+    return "\n".join(lines)
+
+
+def _session_memory_markup(runtime: Any, store: Any) -> Any:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from orchestrator.command_ui import selected_label
+
+    automatic = bool(_session_promotion_schedule(runtime, store).get("enabled", 1))
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    ui_language.tr("session.memory.now"), callback_data="sessions:mn"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    selected_label(ui_language.tr("session.memory.auto_on"), automatic),
+                    callback_data="sessions:ma:1",
+                ),
+                InlineKeyboardButton(
+                    selected_label(ui_language.tr("session.memory.auto_off"), not automatic),
+                    callback_data="sessions:ma:0",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    ui_language.tr("session.button.back"), callback_data="sessions:r"
+                )
+            ],
+        ]
+    )
+
+
+def _session_archive_confirm(update: Any, runtime: Any) -> tuple[str, Any]:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from orchestrator.command_ui import confirm_card
+
+    session = current_session_for_update(runtime, update)
+    text = confirm_card(
+        "🗄",
+        ui_language.tr("session.archive.title"),
+        target=html.escape(_session_card_title(session.get("title"), limit=48)),
+        consequence=ui_language.tr("session.archive.consequence"),
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    ui_language.tr("session.archive.confirm_button"),
+                    callback_data="sessions:xc",
+                ),
+                InlineKeyboardButton(
+                    ui_language.tr("session.button.cancel"), callback_data="sessions:r"
+                ),
+            ]
+        ]
+    )
+    return text, markup
+
+
+async def _session_card_deliver(
+    runtime: Any,
+    update: Any,
+    *,
+    offset: int = 0,
+    show_archived: bool = False,
+    notice: str | None = None,
+) -> None:
+    data = _session_card_state(
+        runtime, update, offset=offset, show_archived=show_archived
+    )
+    data["runtime"] = runtime
+    sent = await runtime._reply_text(
+        update,
+        _session_card_text(data, notice=notice),
+        parse_mode="HTML",
+        reply_markup=_session_card_markup(data),
+    )
+    from orchestrator.command_interactions import mark_rebindable
+
+    mark_rebindable(sent)
+
+
+async def _session_card_switch(runtime: Any, update: Any, session_id: str) -> str:
+    store = ensure_store(runtime)
+    _surface, _channel_key, resolved_owner, _explicit = _update_session_route(runtime, update)
+    try:
+        session = store.get_session(str(session_id), owner_id=resolved_owner)
+    except (SessionNotFound, SessionConflict):
+        return ui_language.tr("session.not_found")
+    if str(session.get("status") or "") != "active":
+        return ui_language.tr("session.not_found")
+    phase = "reset_backend"
+    try:
+        await _reset_cli_backend(runtime, reason="cmd_use_session")
+        phase = "bind"
+        await _bind_session(runtime, update, session["session_id"])
+        phase = "activate"
+        _discard_session_transients(runtime)
+        _prepare_clean_context(runtime, disable_saved_memory=False, clear_session_primer=True)
+    except Exception as exc:  # noqa: BLE001 - provider and store boundary
+        return _session_failure_text(runtime, exc, operation="use", phase=phase)
+    return ui_language.tr(
+        "session.card.switched", title=_session_card_title(session.get("title"), limit=48)
+    )
+
+
+async def _session_card_create(runtime: Any, update: Any) -> str:
+    if runtime_busy(runtime):
+        return ui_language.tr("session.busy")
+    store = ensure_store(runtime)
+    phase = "create"
+    session: Any = None
+    try:
+        session = store.create_session(
+            owner_id=_update_session_route(runtime, update)[2],
+            agent_id=runtime.name,
+            title="New session",
+        )
+        phase = "reset_backend"
+        await _reset_cli_backend(runtime, reason="cmd_new_session")
+        phase = "bind"
+        await _bind_session(runtime, update, session["session_id"])
+        phase = "activate"
+        _discard_session_transients(runtime)
+        _prepare_clean_context(runtime, disable_saved_memory=False, clear_session_primer=True)
+    except Exception as exc:  # noqa: BLE001 - provider and store boundary
+        if session is not None and phase == "reset_backend":
+            try:
+                store.archive_session(session["session_id"], deleted=True)
+            except Exception as cleanup_error:  # noqa: BLE001 - original failure stays authoritative
+                _log_session_failure(runtime, cleanup_error, operation="new", phase="cleanup")
+        return _session_failure_text(runtime, exc, operation="new", phase=phase)
+    return ui_language.tr("session.card.new_notice", title=session["title"])
+
+
+async def _session_card_archive(runtime: Any, update: Any) -> str:
+    store = ensure_store(runtime)
+    session = current_session_for_update(runtime, update)
+    if bool(session.get("is_default")):
+        return ui_language.tr("session.archive.default_locked")
+    phase = "reset_backend"
+    try:
+        await _reset_cli_backend(runtime, reason="cmd_archive_session")
+        phase = "archive"
+        store.archive_session(session["session_id"])
+        phase = "default"
+        default = store.ensure_default_session(
+            owner_id=_update_session_route(runtime, update)[2], agent_id=runtime.name,
+        )
+        phase = "bind"
+        await _bind_session(runtime, update, default["session_id"])
+        phase = "activate"
+        _discard_session_transients(runtime)
+        _prepare_clean_context(runtime, disable_saved_memory=False, clear_session_primer=True)
+    except Exception as exc:  # noqa: BLE001 - provider and store boundary
+        return _session_failure_text(runtime, exc, operation="archive", phase=phase)
+    return ui_language.tr(
+        "session.card.archived_notice", title=_session_card_title(session.get("title"), limit=48)
+    )
+
+
+def _session_card_promote(runtime: Any, update: Any) -> str:
+    session = current_session_for_update(runtime, update)
+    try:
+        result = promote_sessions(
+            runtime, session_ids=[session["session_id"]], trigger="manual"
+        )
+    except Exception as exc:  # noqa: BLE001 - memory store boundary
+        return _session_failure_text(runtime, exc, operation="promote", phase="promote")
+    return ui_language.tr(
+        "session.promoted_current",
+        promoted=result["promoted_count"],
+        pending=result["pending_count"],
+    )
+
+
+async def _session_card_edit(
+    query: Any,
+    text: str,
+    markup: Any,
+) -> None:
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+    except Exception as exc:  # noqa: BLE001 - an unchanged Telegram edit is not a failure
+        if "not modified" not in str(exc).casefold():
+            raise
+
+
+async def sessions_callback(runtime: Any, update: Any, context: Any) -> None:
+    """Button actions for the unified Session manager card."""
+    del context
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    if not runtime._is_authorized_user(getattr(update.effective_user, "id", None)):
+        await query.answer()
+        return
+    _command, _, payload = str(getattr(query, "data", "") or "").partition(":")
+    action, _, rest = payload.partition(":")
+    action = action.strip().casefold()
+    notice: str | None = None
+    offset = 0
+    show_archived = False
+    view = "card"
+    try:
+        if action == "u":
+            notice = await _session_card_switch(runtime, update, rest)
+        elif action == "n":
+            notice = await _session_card_create(runtime, update)
+        elif action == "x":
+            view = "archive"
+        elif action == "xc":
+            notice = await _session_card_archive(runtime, update)
+        elif action == "m":
+            view = "memory"
+        elif action == "mn":
+            notice = _session_card_promote(runtime, update)
+            view = "memory"
+        elif action == "ma":
+            store = ensure_store(runtime)
+            state = str(rest).strip() == "1"
+            try:
+                schedule = store.set_promotion_schedule(
+                    agent_id=runtime.name, enabled=state
+                )
+            except Exception as exc:  # noqa: BLE001 - schedule store boundary
+                notice = _session_failure_text(runtime, exc, operation="promote", phase="promote")
+            else:
+                notice = ui_language.tr(
+                    "session.promotion_auto",
+                    state=ui_language.tr(
+                        "session.promotion_enabled" if schedule["enabled"] else "session.promotion_disabled"
+                    ),
+                )
+            view = "memory"
+        elif action == "a":
+            show_archived = str(rest).strip() == "1"
+        elif action == "pg":
+            try:
+                offset = int(str(rest).strip())
+            except ValueError:
+                offset = 0
+        elif action != "r":
+            view = "card"
+
+        if view == "archive":
+            text, markup = _session_archive_confirm(update, runtime)
+            await _session_card_edit(query, text, markup)
+            await query.answer()
+            return
+        if view == "memory":
+            store = ensure_store(runtime)
+            await _session_card_edit(
+                query,
+                _session_memory_text(runtime, store, notice=notice),
+                _session_memory_markup(runtime, store),
+            )
+            await query.answer()
+            return
+        data = _session_card_state(
+            runtime, update, offset=offset, show_archived=show_archived
+        )
+        data["runtime"] = runtime
+        await _session_card_edit(
+            query,
+            _session_card_text(data, notice=notice),
+            _session_card_markup(data),
+        )
+        await query.answer()
+    except Exception:  # noqa: BLE001 - never leave a Telegram spinner running
+        await query.answer()
+        raise
 
 
 async def cmd_new(runtime: Any, update: Any, context: Any) -> None:
@@ -2541,27 +3072,49 @@ async def cmd_new(runtime: Any, update: Any, context: Any) -> None:
 
 
 async def cmd_sessions(runtime: Any, update: Any, context: Any) -> None:
-    del context
+    """The one interactive Session entry point.
+
+    With no argument it renders the Session manager card. Typed sub-commands
+    keep every old workflow scriptable: ``use``, ``archive``, ``promote`` and
+    ``list`` all behave exactly like their former slash commands.
+    """
     if not runtime._is_authorized_user(update.effective_user.id):
         return
-    current = current_session_for_update(runtime, update)
-    _surface, _channel_key, resolved_owner, _explicit_session_id = (
-        _update_session_route(runtime, update)
-    )
-    rows = ensure_store(runtime).list_sessions(
-        owner_id=resolved_owner, agent_id=runtime.name, include_archived=True
-    )
-    lines = [f"<b>{html.escape(ui_language.tr('session.list'))}</b>"]
-    for index, row in enumerate(rows, start=1):
-        marker = "*" if row["session_id"] == current["session_id"] else " "
-        default = (
-            " " + ui_language.tr("session.default") if row["is_default"] else ""
+    args = [
+        str(arg).strip() for arg in (getattr(context, "args", None) or []) if str(arg).strip()
+    ]
+    if not args:
+        await _session_card_deliver(runtime, update)
+        return
+    action = args[0].casefold()
+    rest = args[1:]
+    if action in {"use", "switch"}:
+        if not rest:
+            await _session_card_deliver(runtime, update)
+            return
+        await cmd_use(runtime, update, SimpleNamespace(args=rest))
+        return
+    if action == "archive":
+        await cmd_archive(runtime, update, SimpleNamespace(args=[]))
+        return
+    if action in {"promote", "memory"}:
+        if not rest:
+            store = ensure_store(runtime)
+            await runtime._reply_text(
+                update,
+                _session_memory_text(runtime, store),
+                parse_mode="HTML",
+                reply_markup=_session_memory_markup(runtime, store),
+            )
+            return
+        await cmd_promote(runtime, update, SimpleNamespace(args=rest))
+        return
+    if action in {"list", "all"}:
+        await _session_card_deliver(
+            runtime, update, show_archived=(action == "all" or rest[:1] == ["all"])
         )
-        lines.append(
-            f"{marker} {index}. <code>{html.escape(row['session_id'])}</code> "
-            f"{html.escape(row['title'])} [{html.escape(row['status'])}{default}]"
-        )
-    await runtime._reply_text(update, "\n".join(lines), parse_mode="HTML")
+        return
+    await _session_card_deliver(runtime, update)
 
 
 def _select_session(
@@ -2592,7 +3145,9 @@ async def cmd_use(runtime: Any, update: Any, context: Any) -> None:
         return
     args = list(getattr(context, "args", None) or [])
     if not args:
-        await runtime._reply_text(update, ui_language.tr("session.usage_use"), parse_mode="HTML")
+        # Bare /use used to print a usage line. It now opens the Session
+        # manager card so the list is visible and tappable.
+        await _session_card_deliver(runtime, update)
         return
     if runtime_busy(runtime):
         await runtime._reply_text(update, ui_language.tr("session.busy"))
@@ -2632,19 +3187,11 @@ async def cmd_use(runtime: Any, update: Any, context: Any) -> None:
 
 
 async def cmd_current(runtime: Any, update: Any, context: Any) -> None:
+    """Compatibility entry: /current now shows the Session manager card."""
     del context
     if not runtime._is_authorized_user(update.effective_user.id):
         return
-    session = current_session_for_update(runtime, update)
-    await runtime._reply_text(
-        update,
-        (
-            f"{html.escape(ui_language.tr('session.current'))}: <code>{html.escape(session['session_id'])}</code>\n"
-            f"{html.escape(ui_language.tr('session.title'))}: {html.escape(session['title'])}\n"
-            f"{html.escape(ui_language.tr('session.generation'))}: {session['context_generation']}"
-        ),
-        parse_mode="HTML",
-    )
+    await _session_card_deliver(runtime, update)
 
 
 async def cmd_archive(runtime: Any, update: Any, context: Any) -> None:
@@ -2929,6 +3476,7 @@ __all__ = [
     "request_route_for_update",
     "reset_for_retry",
     "session_memory_store",
+    "sessions_callback",
     "session_workzone",
     "session_workzone_state",
     "start_automatic_promotion",

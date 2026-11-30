@@ -1,0 +1,572 @@
+"""Stage 2A: the unified Session manager card on both frontends.
+
+These tests pin the behaviour the card promises: one screen that shows the
+active Session, lists the others as one-tap buttons, and carries archive (with
+confirmation), memory consolidation and new-Session actions. Typed
+``/sessions use|archive|promote`` keep working for scripts, and the four
+retired slash commands leave the menus while staying callable.
+"""
+
+from __future__ import annotations
+
+import sys
+import types
+
+# ruff: noqa: E402 -- edge_tts must be stubbed before runtime imports.
+import pytest
+
+sys.modules.setdefault("edge_tts", types.ModuleType("edge_tts"))
+
+from orchestrator import runtime_command_binding, runtime_session, ui_language
+from orchestrator.bridge_memory import BridgeMemoryStore
+from orchestrator.command_interactions import (
+    Binding,
+    InteractionError,
+    MenuStore,
+    mark_rebindable,
+)
+from orchestrator.command_specs import COMMAND_SPECS
+from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
+from types import SimpleNamespace
+
+
+OWNER = "user:123"
+CHAT = 456
+ACTOR = 123
+
+
+class _SlottedUpdate:
+    __slots__ = ("_message", "effective_chat", "effective_user", "message")
+
+    def __init__(self, *, user_id=ACTOR, chat_id=CHAT):
+        self.effective_user = SimpleNamespace(id=user_id)
+        self.effective_chat = SimpleNamespace(id=chat_id)
+        self.message = None
+        self._message = None
+
+
+def _update():
+    return _SlottedUpdate()
+
+
+def _context(*args):
+    return SimpleNamespace(args=list(args))
+
+
+class _FakeQuery:
+    def __init__(self, data):
+        self.data = data
+        self.edits: list[tuple[str, dict]] = []
+        self.answers: list[dict] = []
+
+    async def edit_message_text(self, text, **kwargs):
+        self.edits.append((text, kwargs))
+
+    async def answer(self, text=None, **kwargs):
+        self.answers.append({"text": text, **kwargs})
+
+    @property
+    def last(self) -> tuple[str, dict]:
+        return self.edits[-1]
+
+
+class _CallbackUpdate:
+    def __init__(self, query):
+        self.effective_user = SimpleNamespace(id=ACTOR)
+        self.effective_chat = SimpleNamespace(id=CHAT)
+        self.effective_message = SimpleNamespace(chat_id=CHAT)
+        self.callback_query = query
+
+
+def _runtime(tmp_path, *, supports_sessions=True):
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.name = "arale"
+    runtime.workspace_dir = tmp_path / "workspaces" / "arale"
+    runtime.workspace_dir.mkdir(parents=True)
+    runtime.global_config = SimpleNamespace(
+        bridge_home=tmp_path,
+        project_root=tmp_path,
+        instance_id="HASHI8",
+        authorized_id=ACTOR,
+    )
+    runtime.config = SimpleNamespace(active_backend="codex-cli")
+
+    async def reset_backend():
+        return None
+
+    runtime.backend_manager = SimpleNamespace(
+        current_backend=SimpleNamespace(
+            capabilities=SimpleNamespace(supports_sessions=supports_sessions),
+            handle_new_session=reset_backend,
+        )
+    )
+    runtime._authorized_telegram_ids = {ACTOR}
+    runtime._backend_busy = lambda: False
+    runtime._workzone_dir = None
+    runtime._sync_workzone_to_backend_config = lambda: None
+    runtime._clear_transfer_state = lambda: None
+    runtime._context_compaction_tasks = set()
+    runtime._pending_voice = {}
+    runtime.context_assembler = SimpleNamespace(
+        turns_injection_enabled=True,
+        saved_memory_injection_enabled=True,
+    )
+    runtime.memory_store = BridgeMemoryStore(runtime.workspace_dir)
+    runtime.logger = SimpleNamespace(
+        exception=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+    )
+    replies: list[tuple[str, dict]] = []
+
+    async def reply(update, text, **kwargs):
+        replies.append((text, kwargs))
+        return None
+
+    runtime._reply_text = reply
+    default = runtime_session.initialize_runtime_sessions(runtime)
+    return runtime, default, replies
+
+
+def _callbacks(markup) -> list[str]:
+    return [
+        button.callback_data
+        for row in markup.inline_keyboard
+        for button in row
+        if getattr(button, "callback_data", None)
+    ]
+
+
+def _button_labels(markup) -> list[str]:
+    return [button.text for row in markup.inline_keyboard for button in row]
+
+
+def _button(markup, callback_data):
+    for row in markup.inline_keyboard:
+        for button in row:
+            if getattr(button, "callback_data", None) == callback_data:
+                return button
+    raise AssertionError(f"button {callback_data} not found in {_callbacks(markup)}")
+
+
+def _seeded(tmp_path):
+    runtime, default, replies = _runtime(tmp_path)
+    other = runtime.session_store.create_session(
+        owner_id=OWNER, agent_id="arale", title="Roadmap review"
+    )
+    return runtime, default, other, replies
+
+
+# ── the card itself ────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_bare_sessions_renders_one_screen_with_tappable_alternatives(tmp_path):
+    runtime, default, other, replies = _seeded(tmp_path)
+
+    await runtime.cmd_sessions(_update(), _context())
+
+    text, kwargs = replies[-1]
+    markup = kwargs["reply_markup"]
+    assert "Roadmap review" in text
+    assert default["session_id"] in text
+    # The active Session is marked selected and listed once.
+    labels = _button_labels(markup)
+    assert any(label.startswith("✓") and "Roadmap review" not in label for label in labels)
+    assert any("Roadmap review" in label for label in labels)
+    # Every alternative is one tap away, addressed by Session id, not by index.
+    assert f"sessions:u:{other['session_id']}" in _callbacks(markup)
+    assert f"sessions:u:{default['session_id']}" in _callbacks(markup)
+    # Management actions live on the same card.
+    assert {"sessions:n", "sessions:x", "sessions:m", "sessions:r"} <= set(_callbacks(markup))
+    assert "sessions:a:1" in _callbacks(markup)
+    # No bare usage line survives.
+    assert "Usage:" not in text
+
+
+@pytest.mark.asyncio
+async def test_card_reports_the_current_session_facts(tmp_path):
+    runtime, default, _other, replies = _seeded(tmp_path)
+
+    await runtime.cmd_sessions(_update(), _context())
+
+    text, _kwargs = replies[-1]
+    assert default["session_id"] in text
+    assert str(default["title"]) in text
+    assert "Messages" in text
+    assert "Long-term memory" in text
+
+
+@pytest.mark.asyncio
+async def test_every_callback_token_fits_the_transport_limit(tmp_path):
+    runtime, _default, _other, replies = _seeded(tmp_path)
+    for index in range(9):
+        runtime.session_store.create_session(
+            owner_id=OWNER, agent_id="arale", title=f"Extra session {index}"
+        )
+
+    await runtime.cmd_sessions(_update(), _context(*([])))
+
+    _text, kwargs = replies[-1]
+    tokens = _callbacks(kwargs["reply_markup"])
+    assert tokens
+    assert all(len(token.encode("utf-8")) <= 64 for token in tokens)
+
+
+@pytest.mark.asyncio
+async def test_pagination_appears_only_when_needed(tmp_path):
+    runtime, _default, _other, replies = _seeded(tmp_path)
+    await runtime.cmd_sessions(_update(), _context())
+    _text, kwargs = replies[-1]
+    assert not any(token.startswith("sessions:pg:") for token in _callbacks(kwargs["reply_markup"]))
+
+    for index in range(8):
+        runtime.session_store.create_session(
+            owner_id=OWNER, agent_id="arale", title=f"Paged {index}"
+        )
+    await runtime.cmd_sessions(_update(), _context())
+    _text, kwargs = replies[-1]
+    assert "sessions:pg:6" in _callbacks(kwargs["reply_markup"])
+
+
+# ── one-tap switching ──────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_tapping_a_session_switches_the_active_channel(tmp_path):
+    runtime, default, other, _replies = _seeded(tmp_path)
+    query = _FakeQuery(f"sessions:u:{other['session_id']}")
+
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    assert (
+        runtime_session.current_session_for_update(runtime, _update())["session_id"]
+        == other["session_id"]
+    )
+    text, kwargs = query.last
+    assert other["session_id"] in text
+    assert "Switched to" in text
+    assert kwargs["reply_markup"] is not None
+    assert query.answers, "the button must always be acknowledged"
+
+
+@pytest.mark.asyncio
+async def test_tapping_an_archived_session_is_refused(tmp_path):
+    runtime, _default, other, _replies = _seeded(tmp_path)
+    runtime.session_store.archive_session(other["session_id"])
+    query = _FakeQuery(f"sessions:u:{other['session_id']}")
+
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    text, _kwargs = query.last
+    assert "not found" in text.casefold()
+    assert (
+        runtime_session.current_session_for_update(runtime, _update())["session_id"]
+        != other["session_id"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_typed_use_subcommand_still_switches(tmp_path):
+    runtime, _default, other, replies = _seeded(tmp_path)
+
+    await runtime.cmd_sessions(_update(), _context("use", other["session_id"]))
+
+    assert (
+        runtime_session.current_session_for_update(runtime, _update())["session_id"]
+        == other["session_id"]
+    )
+    assert other["session_id"] in replies[-1][0]
+
+
+# ── archive asks first ─────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_archive_button_asks_before_archiving_anything(tmp_path):
+    runtime, default, _other, _replies = _seeded(tmp_path)
+    query = _FakeQuery("sessions:x")
+
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    text, kwargs = query.last
+    assert "archive this session?" in text.casefold()
+    assert {"sessions:xc", "sessions:r"} <= set(_callbacks(kwargs["reply_markup"]))
+    # Nothing has happened yet.
+    assert (
+        runtime.session_store.get_session(default["session_id"])["status"] == "active"
+    )
+
+
+@pytest.mark.asyncio
+async def test_confirming_archives_and_returns_to_the_default_session(tmp_path):
+    runtime, default, other, _replies = _seeded(tmp_path)
+    runtime.session_store.bind_primary_session(
+        owner_id=OWNER, agent_id="arale", session_id=other["session_id"]
+    )
+    query = _FakeQuery("sessions:xc")
+
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    assert runtime.session_store.get_session(other["session_id"])["status"] == "archived"
+    assert (
+        runtime_session.current_session_for_update(runtime, _update())["session_id"]
+        == default["session_id"]
+    )
+    text, _kwargs = query.last
+    assert "Archived" in text
+
+
+@pytest.mark.asyncio
+async def test_the_permanent_default_session_cannot_be_archived(tmp_path):
+    runtime, default, _other, _replies = _seeded(tmp_path)
+    query = _FakeQuery("sessions:xc")
+
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    text, _kwargs = query.last
+    assert "cannot be archived" in text
+    assert runtime.session_store.get_session(default["session_id"])["status"] == "active"
+
+
+# ── memory ─────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_memory_button_shows_the_schedule_and_actions(tmp_path):
+    runtime, default, _other, _replies = _seeded(tmp_path)
+    query = _FakeQuery("sessions:m")
+
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    text, kwargs = query.last
+    assert "long-term memory" in text.casefold()
+    assert {"sessions:mn", "sessions:ma:1", "sessions:ma:0", "sessions:r"} <= set(
+        _callbacks(kwargs["reply_markup"])
+    )
+    assert default["session_id"] not in text  # the memory card is not the list
+
+
+@pytest.mark.asyncio
+async def test_consolidate_now_promotes_completed_exchanges(tmp_path):
+    runtime, default, _other, _replies = _seeded(tmp_path)
+    accepted = runtime.session_store.accept_run(
+        session_id=default["session_id"],
+        owner_id=OWNER,
+        agent_id="arale",
+        request_id="req-promote",
+        text="remember this",
+        source="text",
+        idempotency_key="promote-1",
+    )
+    runtime.session_store.mark_request_running(accepted.request_id, worker_id="w1")
+    runtime.session_store.finish_request(
+        accepted.request_id,
+        success=True,
+        assistant_text="remembered",
+        assistant_source="test",
+    )
+    query = _FakeQuery("sessions:mn")
+
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    text, _kwargs = query.last
+    assert "Promoted 1" in text
+    assert runtime.session_store.promotion_status(agent_id="arale")["pending_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_auto_consolidation_toggle_is_recorded(tmp_path):
+    runtime, _default, _other, _replies = _seeded(tmp_path)
+    query = _FakeQuery("sessions:ma:0")
+
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    schedule = runtime.session_store.get_promotion_schedule(agent_id="arale")
+    assert bool(schedule["enabled"]) is False
+    text, _kwargs = query.last
+    assert "disabled" in text
+
+
+# ── new session ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_new_button_creates_and_activates_a_session(tmp_path):
+    runtime, default, _other, _replies = _seeded(tmp_path)
+    query = _FakeQuery("sessions:n")
+
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    current = runtime_session.current_session_for_update(runtime, _update())
+    assert current["session_id"] != default["session_id"]
+    text, _kwargs = query.last
+    assert "Started" in text
+
+
+# ── compatibility surfaces ─────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_bare_use_opens_the_card_instead_of_a_usage_line(tmp_path):
+    runtime, _default, _other, replies = _seeded(tmp_path)
+
+    await runtime.cmd_use(_update(), _context())
+
+    text, kwargs = replies[-1]
+    assert "Usage:" not in text
+    assert kwargs.get("reply_markup") is not None
+
+
+@pytest.mark.asyncio
+async def test_current_shows_the_same_card(tmp_path):
+    runtime, default, _other, replies = _seeded(tmp_path)
+
+    await runtime.cmd_current(_update(), _context())
+
+    text, kwargs = replies[-1]
+    assert default["session_id"] in text
+    assert kwargs.get("reply_markup") is not None
+
+
+def test_retired_session_commands_leave_the_menus_but_stay_callable():
+    specs = {spec.name: spec for spec in COMMAND_SPECS}
+    assert specs["sessions"].menu_visible is True
+    for retired in ("use", "current", "archive", "promote"):
+        assert specs[retired].menu_visible is False, retired
+        assert specs[retired].picker_visible is not True, retired
+        assert specs[retired].alias_of == "sessions", retired
+
+    metadata = {binding.name for binding in runtime_command_binding.BOT_COMMAND_BINDINGS}
+    assert "sessions" in metadata
+    assert not metadata & {"use", "current", "archive", "promote"}
+
+    dispatchable = {binding.name for binding in runtime_command_binding.COMMAND_BINDINGS}
+    assert {"use", "current", "archive", "promote"} <= dispatchable
+
+
+def test_session_callback_is_registered_for_both_frontends():
+    patterns = [binding.pattern for binding in runtime_command_binding.CALLBACK_BINDINGS]
+    assert r"^sessions:" in patterns
+    assert hasattr(FlexibleAgentRuntime, "callback_sessions")
+
+
+# ── the card survives its own Session switch (Workbench) ───────────────────
+
+
+def _binding(**overrides):
+    values = dict(
+        instance="HASHI8",
+        agent="arale",
+        actor=str(ACTOR),
+        session="ses_a",
+        context_generation=1,
+        client="client-1",
+        connection="binding-abcdefghijkl",
+    )
+    values.update(overrides)
+    return Binding(**values)
+
+
+def test_session_card_keeps_working_after_the_generation_changes():
+    store = MenuStore()
+    opened = store.create(_binding(), "sessions")
+    mark_rebindable(SimpleNamespace(menu=opened))
+    assert opened.rebindable is True
+
+    moved = _binding(session="ses_b", context_generation=7)
+    assert store.require(opened.id, moved) is opened
+    # The card adopted the new context instead of silently keeping the old one.
+    assert opened.binding.session == "ses_b"
+
+
+def test_a_rebound_card_still_enforces_caller_identity():
+    store = MenuStore()
+    opened = store.create(_binding(), "sessions")
+    mark_rebindable(SimpleNamespace(menu=opened))
+
+    for overrides in (
+        {"actor": "999"},
+        {"client": "other-client"},
+        {"connection": "other-binding"},
+        {"agent": "other-agent"},
+        {"instance": "HASHI7"},
+    ):
+        with pytest.raises(InteractionError):
+            store.require(opened.id, _binding(**overrides))
+
+
+def test_other_cards_still_expire_when_the_session_moves():
+    store = MenuStore()
+    opened = store.create(_binding(), "notify")
+    mark_rebindable(SimpleNamespace(menu=opened))
+    assert opened.rebindable is False
+
+    with pytest.raises(InteractionError):
+        store.require(opened.id, _binding(session="ses_b", context_generation=7))
+
+
+@pytest.mark.asyncio
+async def test_workbench_capture_turns_the_same_card_into_real_buttons(tmp_path):
+    """The Workbench path is the shared Capture/MenuStack, not a second card."""
+    from orchestrator.command_interactions import Capture
+
+    runtime, default, other, _replies = _seeded(tmp_path)
+    store = MenuStore()
+    binding = _binding(
+        session=default["session_id"],
+        context_generation=int(default["context_generation"]),
+    )
+    fingerprint = ("native", "^sessions:", "callback_sessions", 1)
+
+    def resolve(data):
+        return (fingerprint, None, False, "callback_sessions") if data.startswith("sessions:") else None
+
+    capture = Capture(store, binding, "sessions", resolve)
+    capture.chat_id = ACTOR
+
+    async def reply(_update, text, **kwargs):
+        return await capture.capture_send(ACTOR, text, **kwargs)
+
+    runtime._reply_text = reply
+
+    await runtime.cmd_sessions(_update(), _context())
+
+    message = capture.messages[-1]
+    rows = message["command_ui"]["rows"]
+    labels = [button["text"] for row in rows for button in row]
+    assert any("Roadmap review" in label for label in labels)
+    assert all(button["disabled"] is False for row in rows for button in row), rows
+
+    menu = store.menus[message["command_ui"]["menu_id"]]
+    issued = {data for data, _fingerprint in menu.actions.values()}
+    assert f"sessions:u:{other['session_id']}" in issued
+    assert {"sessions:n", "sessions:x", "sessions:m"} <= issued
+
+    # The card the frontend holds keeps working after its own switch moved the
+    # context generation — that is what mark_rebindable is for.
+    moved = _binding(
+        session=other["session_id"], context_generation=int(default["context_generation"]) + 1
+    )
+    assert store.require(menu.id, moved) is menu
+
+
+# ── wording ────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_card_wording_comes_from_the_catalogue(tmp_path, monkeypatch):
+    runtime, _default, _other, replies = _seeded(tmp_path)
+    monkeypatch.setattr(ui_language, "current_locale", lambda: "zh-CN")
+
+    await runtime.cmd_sessions(_update(), _context())
+
+    text, kwargs = replies[-1]
+    assert "会话管理" in text
+    assert "会话列表" in text
+    assert "Session manager" not in text
+    labels = _button_labels(kwargs["reply_markup"])
+    assert any("新建" in label for label in labels)
+    assert any("归档" in label for label in labels)
+    assert not any("Archive" in label for label in labels)
+# HASHI-Fingerprint: hfp_99d260c88c484fc7babf06ee1964f1b7
