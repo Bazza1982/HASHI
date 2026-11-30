@@ -1745,8 +1745,15 @@ async def send_long_message(
     frontend_outbox: bool = False,
     reply_markup: Any = None,
     include_canonical_text: bool = True,
+    publication_key: str | None = None,
 ):
-    """Send through Telegram, fencing canonical Run output with its FC outbox."""
+    """Send through Telegram, fencing canonical Run output with its FC outbox.
+
+    ``publication_key`` lets an explicit repeat (a command that replays the same
+    stored text on purpose) carry its own delivery identity.  Without it the
+    publication is bound to request, purpose and text, so a second identical
+    delivery of one finished Run could never be claimed again.
+    """
 
     if (
         not frontend_outbox
@@ -1815,7 +1822,11 @@ async def send_long_message(
             publication_id=(
                 "long_"
                 + hashlib.sha256(
-                    f"{request_id}\0{purpose}\0{text}".encode("utf-8")
+                    (
+                        f"{request_id}\0{purpose}\0{text}"
+                        if not publication_key
+                        else f"explicit\0{publication_key}"
+                    ).encode("utf-8")
                 ).hexdigest()
             ),
             surface="telegram",

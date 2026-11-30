@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,7 +64,7 @@ def _runtime(root: Path, store: SessionStore):
     return runtime, sent, replies
 
 
-def _update(chat_id: int = 42, **extra):
+def _update(chat_id: int = 42, *, update_id: int = 901, **extra):
     message = SimpleNamespace(text="/resend", message_id=901)
     update = SimpleNamespace(
         effective_user=SimpleNamespace(id=1),
@@ -71,7 +72,7 @@ def _update(chat_id: int = 42, **extra):
         effective_message=message,
         message=message,
         callback_query=None,
-        update_id=901,
+        update_id=update_id,
         _hashi_session_surface="telegram",
         _hashi_session_channel_key=str(chat_id),
     )
@@ -143,7 +144,10 @@ async def test_resend_replays_persisted_reply_after_worker_restart(tmp_path, bou
     assert [item["text"] for item in sent] == ["Deploy finished cleanly."]
     assert sent[0]["purpose"] == "resend-output"
     assert sent[0]["chat_id"] == 42
+    # The replay keeps the source Run's identity for the text, but the delivery
+    # itself is bound to this command invocation.
     assert sent[0]["request_id"] == "req-1"
+    assert str(sent[0]["publication_key"]).startswith("resend:901:")
 
 
 @pytest.mark.asyncio
@@ -165,12 +169,50 @@ async def test_resend_uses_the_newest_reply_of_the_current_context(tmp_path, bou
     await runtime_control.cmd_resend(runtime, _update(), SimpleNamespace(args=[]))
     assert [item["text"] for item in sent] == ["Para one.\n\nPara two."]
 
-    # A new context generation must not resend the previous context's answer.
+    # A new context generation must not resend the previous context's answer,
+    # even when the pre-existing volatile caches still hold it.
+    from orchestrator import runtime_retry
+
+    legacy, _legacy_sent, _legacy_replies = _runtime(tmp_path, store)
+    runtime_retry.remember_output(
+        legacy,
+        SimpleNamespace(
+            session_id=session_id, chat_id=42, request_id="req-2", source="text"
+        ),
+        "Para one.\n\nPara two.",
+    )
+    assert (tmp_path / "state" / "retry_state.json").exists()
+
     store.start_fresh_generation(session_id, reason="fresh")
     runtime2, sent2, replies2 = _runtime(tmp_path, store)
     await runtime_control.cmd_resend(runtime2, _update(), SimpleNamespace(args=[]))
     assert sent2 == []
     assert len(replies2) == 1
+
+
+@pytest.mark.asyncio
+async def test_two_deliberate_resends_are_two_deliveries(tmp_path, bound_store):
+    store, session_id = bound_store
+    _turn(store, session_id, request_id="req-1", text="Same answer.")
+
+    first, sent_first, _ = _runtime(tmp_path, store)
+    await runtime_control.cmd_resend(
+        first, _update(update_id=1001), SimpleNamespace(args=[])
+    )
+    second, sent_second, _ = _runtime(tmp_path, store)
+    await runtime_control.cmd_resend(
+        second, _update(update_id=1002), SimpleNamespace(args=[])
+    )
+
+    assert len(sent_first) == 1 and len(sent_second) == 1
+    assert sent_first[0]["publication_key"] != sent_second[0]["publication_key"]
+
+    # The same update redelivered keeps one identity.
+    again, sent_again, _ = _runtime(tmp_path, store)
+    await runtime_control.cmd_resend(
+        again, _update(update_id=1002), SimpleNamespace(args=[])
+    )
+    assert sent_again[0]["publication_key"] == sent_second[0]["publication_key"]
 
 
 @pytest.mark.asyncio
@@ -185,9 +227,9 @@ async def test_resend_reports_empty_history_without_sending(tmp_path, bound_stor
     assert "resend" in replies[0].casefold() or "重发" in replies[0]
 
 
-@pytest.mark.asyncio
-async def test_resend_replays_persisted_attachment_bytes(tmp_path, bound_store):
-    store, session_id = bound_store
+def _seed_attachment_turn(store: SessionStore, session_id: str) -> bytes:
+    """Store one reply that carried a document, as the delivery path does."""
+
     payload = b"%PDF-1.7 canonical report bytes"
     attachment = store.stage_attachment(
         session_id=session_id,
@@ -226,6 +268,13 @@ async def test_resend_replays_persisted_attachment_bytes(tmp_path, bound_store):
         attachments=[{"attachment_id": attachment["attachment_id"]}],
     )
     store.finish_request("req-file", success=True, assistant_text="Report attached.")
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_resend_replays_persisted_attachment_bytes(tmp_path, bound_store):
+    store, session_id = bound_store
+    payload = _seed_attachment_turn(store, session_id)
 
     runtime, sent, replies = _runtime(tmp_path, store)
     await runtime_control.cmd_resend(
@@ -249,6 +298,53 @@ async def test_resend_replays_persisted_attachment_bytes(tmp_path, bound_store):
         attachment_id=str(resent[-1]["content"][0]["attachment_id"]),
     )
     assert Path(part["local_ref"]).read_bytes() == payload
+    # The user must see the name they saw the first time, not att_<id>.pdf.
+    assert part["filename"] == "report.pdf"
+
+
+@pytest.mark.asyncio
+async def test_resend_attachment_is_dispatched_to_the_origin_chat(
+    tmp_path, bound_store, monkeypatch
+):
+    """A published attachment is not delivered until the origin claim is sent."""
+
+    import orchestrator.runtime_delivery as runtime_delivery
+
+    store, session_id = bound_store
+    _seed_attachment_turn(store, session_id)
+
+    dispatched = []
+
+    async def fake_dispatch(runtime, **kwargs):
+        dispatched.append(kwargs)
+
+    monkeypatch.setattr(
+        runtime_delivery, "dispatch_claimed_telegram_event", fake_dispatch, raising=True
+    )
+
+    runtime, sent, _replies = _runtime(tmp_path, store)
+    runtime.telegram_connected = True
+    await runtime_control.cmd_resend(
+        runtime,
+        _update(_hashi_session_id=session_id, _hashi_session_context_generation=1),
+        SimpleNamespace(args=[]),
+    )
+
+    assert [item["text"] for item in sent] == ["Report attached."]
+    assert len(dispatched) == 1, "the re-published attachment was not dispatched"
+    assert dispatched[0]["chat_id"] == 42
+    assert dispatched[0]["purpose"] == "explicit-media-notification"
+
+    # Without a live connector nothing is claimed, so nothing is pretended.
+    dispatched.clear()
+    offline, _sent, _replies = _runtime(tmp_path, store)
+    offline.telegram_connected = False
+    await runtime_control.cmd_resend(
+        offline,
+        _update(update_id=902, _hashi_session_id=session_id, _hashi_session_context_generation=1),
+        SimpleNamespace(args=[]),
+    )
+    assert dispatched == []
 
 
 @pytest.mark.asyncio
