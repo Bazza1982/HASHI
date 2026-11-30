@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from orchestrator.config_json import (
+    ConfigConflictError,
+    ConfigDocument,
     new_config_json,
     read_config_json,
     write_config_json,
@@ -37,6 +39,14 @@ MAX_CUSTOM_PROMPT_CHARS = 2000
 
 class FinalStylePreferenceError(ValueError):
     """A style preference is not one of the supported values."""
+
+
+class FinalStyleConflictError(RuntimeError):
+    """The stored settings changed while this save was being prepared.
+
+    Nothing was lost and nothing was written: the caller retries a moment
+    later, or tells the user the save did not apply.
+    """
 
 
 @dataclass(frozen=True)
@@ -221,9 +231,13 @@ def read_settings(
     detail = _preset(payload.get("detail"), STYLE_DETAIL_MODES) or _preset(
         configured.get("detail"), STYLE_DETAIL_MODES
     )
-    prompt = _prompt(payload.get("prompt")) or _prompt(
-        configured.get("prompt") or configured.get("prompt_text")
-    )
+    # An empty stored prompt is the user saying "none", so it must not fall
+    # back to the configured default: the reply to ``/style prompt clear``
+    # promised that the next turn carries no instruction of the user's own.
+    if "prompt" in payload:
+        prompt = _prompt(payload.get("prompt"))
+    else:
+        prompt = _prompt(configured.get("prompt") or configured.get("prompt_text"))
 
     return FinalStyleSettings(
         enabled=enabled,
@@ -254,22 +268,61 @@ def get_enabled(
     return read_settings(runtime, default=default).enabled
 
 
-def _write(runtime: Any, changes: Mapping[str, Any]) -> Path:
-    """Apply one partial update to the workspace override."""
+WRITE_ATTEMPTS = 3
 
-    path = preferences_path(runtime)
-    payload = _read_payload(path, strict=True)
+
+def _read_document(path: Path) -> ConfigDocument:
+    """Read the override with the revision it was read at.
+
+    An absent file yields an absent-file snapshot, so the first save is
+    published only while the destination is still absent.  A corrupt file is
+    reported rather than replaced: the user's settings are not this policy's
+    to discard.
+    """
+
+    try:
+        return read_config_json(path)
+    except FileNotFoundError:
+        return new_config_json(path)
+
+
+def _apply(document: dict[str, Any], changes: Mapping[str, Any]) -> None:
     for key, value in changes.items():
         if value is None:
-            payload.pop(key, None)
+            document.pop(key, None)
         else:
-            payload[key] = value
-    payload["version"] = FINAL_STYLE_POLICY_VERSION
+            document[key] = value
+    document["version"] = FINAL_STYLE_POLICY_VERSION
+
+
+def _write(runtime: Any, changes: Mapping[str, Any]) -> Path:
+    """Apply one named partial update without losing a concurrent save.
+
+    The document keeps the revision it was read at, so publication follows the
+    shared configuration contract: a snapshot that went stale is rejected
+    instead of overwriting what another frontend already published.  The same
+    named update is then re-applied to a fresh snapshot, which merges two
+    different settings saved at almost the same moment.  A conflict that keeps
+    happening is reported, never swallowed.
+    """
+
+    path = preferences_path(runtime)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        payload = new_config_json(path, payload)
-    write_config_json(path, payload)
-    return path
+    for attempt in range(WRITE_ATTEMPTS):
+        document = _read_document(path)
+        _apply(document, changes)
+        try:
+            write_config_json(path, document)
+        except ConfigConflictError as exc:
+            if attempt + 1 >= WRITE_ATTEMPTS:
+                raise FinalStyleConflictError(
+                    "the style settings changed while this save was prepared"
+                ) from exc
+            continue
+        return path
+    raise FinalStyleConflictError(
+        "the style settings changed while this save was prepared"
+    )
 
 
 def set_enabled(runtime: Any, enabled: bool) -> Path:
@@ -314,8 +367,15 @@ def set_detail(runtime: Any, detail: str | None) -> Path:
 
 
 def set_custom_prompt(runtime: Any, prompt: str | None) -> Path:
-    text = _prompt(prompt)
-    return _write(runtime, {"prompt": text or None})
+    """Save the user's own instruction, or record that there is none.
+
+    Clearing stores an explicit empty value; it does not remove the key.
+    Removing the key would fall back to the configured default, so the next
+    turn would still carry that instruction while the reply said it was
+    cleared.  ``reset_preferences`` is what returns to the configured default.
+    """
+
+    return _write(runtime, {"prompt": _prompt(prompt)})
 
 
 def reset_preferences(runtime: Any) -> Path:

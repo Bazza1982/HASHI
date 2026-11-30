@@ -197,6 +197,42 @@ def test_style_facing_prompt_asset_is_the_one_rendered():
     assert '"decision":"keep"' in text
 # HASHI-Fingerprint: hfp_3b9826c6278b4fd09e07f5c991de265e
 
+def test_a_disabled_provider_falls_back_instead_of_using_the_routing_slot(caplog):
+    """The saved Provider is disabled; the main model must do the check.
+
+    The routing slots still name the same model, which is exactly why the
+    catalogue's availability has to be checked before they are used.
+    """
+
+    config = _config()
+    choice = final_style_policy.FinalStyleModel(
+        mode="fixed",
+        engine="deepseek-api",
+        model="deepseek/premium",
+        provider_id="relay",
+    )
+    stub = SimpleNamespace(
+        logger=logging.getLogger("test-final-style"),
+        _backend_manager=lambda: None,
+        _final_style_provider_option=lambda selected: {
+            "provider_id": "relay",
+            "engine": "deepseek-api",
+            "models": ["deepseek/premium"],
+            "available": False,
+            "reason": "no key",
+        },
+    )
+
+    with caplog.at_level(logging.WARNING):
+        resolved = HERv2Adapter._final_style_profile(
+            stub, config, _settings(model=choice)
+        )
+
+    assert resolved.model == config.profile_for(Stage.IMMEDIATE_RESPONSE).model
+    assert "deepseek-api:deepseek/premium" in caplog.text
+    assert "no key" in caplog.text
+
+
 def test_a_model_outside_the_routing_slots_resolves_from_the_provider_catalogue():
     config = _config()
     choice = final_style_policy.FinalStyleModel(

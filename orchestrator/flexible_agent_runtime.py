@@ -8757,19 +8757,41 @@ class FlexibleAgentRuntime:
                 model = str(raw_model or "").strip()
                 if not model:
                     continue
-                key = (engine.casefold(), model)
+                # Two Providers may offer the same model through the same
+                # adapter. They stay separate choices: the identity is the
+                # Provider, and only a legacy entry without an id falls back
+                # to the adapter name.
+                key = (provider_id.casefold() or engine.casefold(), model)
                 if key in seen:
                     continue
                 seen.add(key)
-                entries.append(
-                    {
-                        "provider_id": provider_id,
-                        "engine": engine,
-                        "model": model,
-                        "label": f"{provider_label} · {model}",
-                    }
-                )
+                entry = {
+                    "provider_id": provider_id,
+                    "engine": engine,
+                    "model": model,
+                    "label": f"{provider_label} · {model}",
+                }
+                entry["token"] = self._style_choice_token(entry)
+                entries.append(entry)
         return entries
+
+    @staticmethod
+    def _style_choice_token(entry: Mapping[str, str]) -> str:
+        """A stable, short identity for one catalogue choice.
+
+        Buttons carry this instead of their position: a list that changed
+        between rendering and tapping must not turn "Provider A + model" into
+        "Provider B + model".  An unknown token means the choice is stale.
+        """
+
+        identity = "\u0000".join(
+            (
+                str(entry.get("provider_id") or "").casefold(),
+                str(entry.get("engine") or "").casefold(),
+                str(entry.get("model") or ""),
+            )
+        )
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
 
     @staticmethod
     def _style_option_matches(
@@ -8923,14 +8945,17 @@ class FlexibleAgentRuntime:
                 )
             ]
         ]
-        for index, entry in enumerate(self._style_model_options()):
+        for entry in self._style_model_options():
             rows.append([
                 InlineKeyboardButton(
                     selected_label(
                         entry["label"],
                         self._style_option_matches(entry, settings.model),
                     ),
-                    callback_data=f"style:pick:{index + 1}",
+                    # The token names this exact Provider and model. A tap
+                    # after the list changed refreshes the menu instead of
+                    # silently saving whatever now sits in that slot.
+                    callback_data=f"style:pick:{entry['token']}",
                 )
             ])
         rows.append([
@@ -9083,11 +9108,18 @@ class FlexibleAgentRuntime:
             reply_markup=self._style_models_keyboard(),
         )
 
-    async def _style_select_model(self, selector: str) -> bool:
-        """Select a configured rewrite model from a button index or name."""
+    async def _style_select_model(self, selector: str) -> str:
+        """Select a configured rewrite model by token, list number or name.
+
+        Returns ``saved``, ``unknown`` or ``ambiguous``.  The name form needs
+        ``provider:model`` (or ``adapter:model``) whenever two Providers offer
+        the same model; a bare model name is accepted only when it names one
+        choice, so an ambiguous name is reported instead of guessed.
+        """
 
         entries = self._style_model_options()
         choice: final_style_policy.FinalStyleModel | None = None
+        matches: list[dict[str, str]] = []
         value = selector.strip()
         if value.isdigit():
             index = int(value)
@@ -9104,8 +9136,8 @@ class FlexibleAgentRuntime:
             matches = [
                 entry
                 for entry in entries
-                if wanted
-                in {
+                if wanted in {
+                    str(entry.get("token") or "").casefold(),
                     f"{entry['engine']}:{entry['model']}".casefold(),
                     f"{entry['provider_id']}:{entry['model']}".casefold(),
                     entry["model"].casefold(),
@@ -9121,9 +9153,9 @@ class FlexibleAgentRuntime:
                     provider_id=entry["provider_id"],
                 )
         if choice is None:
-            return False
+            return "ambiguous" if len(matches) > 1 else "unknown"
         final_style_policy.set_model(self, choice)
-        return True
+        return "saved"
 
     async def cmd_style(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
@@ -9179,10 +9211,15 @@ class FlexibleAgentRuntime:
                     final_style_policy.set_model(self, None)
                     await self._reply_style_menu(update)
                     return
-                if not await self._style_select_model(" ".join(selectors)):
+                status = await self._style_select_model(" ".join(selectors))
+                if status != "saved":
                     await self._reply_text(
                         update,
-                        ui_language.tr("menu.style.model.unknown"),
+                        ui_language.tr(
+                            "menu.style.model.ambiguous"
+                            if status == "ambiguous"
+                            else "menu.style.model.unknown"
+                        ),
                         parse_mode="HTML",
                     )
                     await self._reply_style_models(update)
@@ -9225,6 +9262,12 @@ class FlexibleAgentRuntime:
             if head in {"on", "off"}:
                 final_style_policy.set_enabled(self, head == "on")
             await self._reply_style_menu(update)
+        except final_style_policy.FinalStyleConflictError:
+            await self._reply_text(
+                update,
+                ui_language.tr("menu.style.conflict"),
+                parse_mode="HTML",
+            )
         except final_style_policy.FinalStylePreferenceError:
             await self._reply_text(
                 update,
@@ -9269,7 +9312,7 @@ class FlexibleAgentRuntime:
                 )
                 return
             elif action == "pick":
-                if not await self._style_select_model(value):
+                if await self._style_select_model(value) != "saved":
                     await query.answer(
                         ui_language.tr("menu.style.models.stale"), show_alert=True
                     )
@@ -9315,6 +9358,11 @@ class FlexibleAgentRuntime:
             else:
                 await query.answer()
                 return
+        except final_style_policy.FinalStyleConflictError:
+            await query.answer(
+                ui_language.tr("menu.style.conflict"), show_alert=True
+            )
+            return
         except final_style_policy.FinalStylePreferenceError:
             await query.answer(
                 ui_language.tr("menu.style.usage"), show_alert=True

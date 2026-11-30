@@ -330,6 +330,36 @@ class HERv2Adapter(BaseBackend):
         choice = settings.model
         if not choice.is_fixed:
             return main_profile
+        # The Provider catalogue decides first: it knows the exact Provider the
+        # user picked and whether that Provider can run right now. A disabled
+        # entry is not a usable choice, even though the routing slots still
+        # name the same model, and its failure would only lose the rewrite.
+        option = self._final_style_provider_option(choice)
+        if option is not None:
+            if option.get("available") and choice.model in tuple(
+                option.get("models") or ()
+            ):
+                provider_id = str(
+                    option.get("provider_id") or choice.provider_id or ""
+                ).strip()
+                return ProviderProfile(
+                    name="final_style",
+                    engine=str(option.get("engine") or choice.engine),
+                    model=choice.model,
+                    options={"provider_id": provider_id} if provider_id else {},
+                )
+            reason = str(option.get("reason") or "").strip()
+            self.logger.warning(
+                "HERV3 final style model %s is not available%s; the main model "
+                "%s/%s performs the presentation check instead",
+                choice.identity,
+                f" ({reason})" if reason else "",
+                main_profile.engine,
+                main_profile.model,
+            )
+            return main_profile
+        # A legacy engine-only choice keeps the routing-slot lookup: such a
+        # selection never named a Provider, so the slots are all it can mean.
         wanted_engine = choice.engine.strip().casefold()
         for candidate in runtime_config.all_provider_profiles():
             if candidate.model != choice.model:
@@ -341,17 +371,6 @@ class HERv2Adapter(BaseBackend):
                 if candidate_provider != choice.provider_id:
                     continue
             return candidate
-        # The routing profiles only name the Quick and Pro slots, so a model
-        # the user picked from the full Provider catalogue is resolved here.
-        option = self._final_style_provider_option(choice)
-        if option is not None and choice.model in tuple(option.get("models") or ()):
-            provider_id = str(option.get("provider_id") or choice.provider_id or "")
-            return ProviderProfile(
-                name="final_style",
-                engine=str(option.get("engine") or choice.engine),
-                model=choice.model,
-                options={"provider_id": provider_id} if provider_id else {},
-            )
         self.logger.warning(
             "HERV3 final style model %s is not configured; the main model %s/%s "
             "performs the presentation check instead",

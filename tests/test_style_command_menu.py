@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from orchestrator import final_style_policy
+from orchestrator import final_style_policy, ui_language
 from orchestrator.command_interaction_bridge import _resolve
 from orchestrator.command_interactions import command_menu_presentation
 from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
@@ -60,6 +60,7 @@ class _StyleHost:
     # The command implementation, unchanged, bound onto this host.
     _style_settings = FlexibleAgentRuntime._style_settings
     _style_model_options = FlexibleAgentRuntime._style_model_options
+    _style_choice_token = staticmethod(FlexibleAgentRuntime._style_choice_token)
     _style_option_matches = staticmethod(FlexibleAgentRuntime._style_option_matches)
     _style_model_label = FlexibleAgentRuntime._style_model_label
     _style_preset_label = staticmethod(FlexibleAgentRuntime._style_preset_label)
@@ -102,6 +103,12 @@ def _callbacks(host: _StyleHost) -> list[str]:
     return [button.callback_data for button in _buttons(host)]
 
 
+def _token(host: _StyleHost, index: int) -> str:
+    """The stable identity the models menu binds to entry ``index``."""
+
+    return host._style_model_options()[index]["token"]
+
+
 def test_menu_lists_configured_models_dynamically(tmp_path):
     host = _StyleHost(tmp_path)
 
@@ -116,8 +123,10 @@ def test_menu_lists_configured_models_dynamically(tmp_path):
     assert "OpenRouter · openai/gpt-x" in text
     # A Provider without a key is not offered as a working choice.
     assert "other-api" not in text
-    assert "style:pick:1" in callbacks
-    assert "style:pick:3" in callbacks
+    # Each button carries the identity of its own Provider and model, never a
+    # position that a changed list could point at a different Provider.
+    assert f"style:pick:{_token(host, 0)}" in callbacks
+    assert f"style:pick:{_token(host, 2)}" in callbacks
     assert "style:model:follow" in callbacks
 
 
@@ -214,6 +223,126 @@ async def test_reset_clears_preferences_but_keeps_the_switch(tmp_path):
     assert settings.custom_prompt == ""
 
 
+def _dual_provider_host(tmp_path: Path) -> _StyleHost:
+    """Two Providers, one adapter, the same model on both."""
+
+    return _StyleHost(
+        tmp_path,
+        options=[
+            {
+                "provider_id": "vllm_lan",
+                "engine": "vllm",
+                "label": "vLLM LAN",
+                "models": ["qwen3-32b"],
+                "available": True,
+            },
+            {
+                "provider_id": "relay_cloud",
+                "engine": "vllm",
+                "label": "Relay",
+                "models": ["qwen3-32b"],
+                "available": True,
+            },
+        ],
+    )
+
+
+def _set_catalogue(host: _StyleHost, options: list[dict]) -> None:
+    host.backend_manager = SimpleNamespace(
+        get_her_v3_provider_options=lambda: options
+    )
+
+
+def test_two_providers_offering_the_same_model_stay_separate_choices(tmp_path):
+    host = _dual_provider_host(tmp_path)
+
+    entries = host._style_model_options()
+    text = host._style_models_text()
+
+    assert [entry["provider_id"] for entry in entries] == ["vllm_lan", "relay_cloud"]
+    assert entries[0]["token"] != entries[1]["token"]
+    assert "vLLM LAN · qwen3-32b" in text
+    assert "Relay · qwen3-32b" in text
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_provider_name_selects_that_provider(tmp_path):
+    host = _dual_provider_host(tmp_path)
+
+    await _run(host, "model", "relay_cloud:qwen3-32b")
+
+    settings = final_style_policy.read_settings(host)
+    assert settings.model.provider_id == "relay_cloud"
+    assert settings.model.model == "qwen3-32b"
+
+
+@pytest.mark.asyncio
+async def test_a_bare_model_name_offered_by_two_providers_is_reported(tmp_path):
+    host = _dual_provider_host(tmp_path)
+
+    await _run(host, "model", "qwen3-32b")
+
+    assert final_style_policy.read_settings(host).model.mode == "follow_main"
+    assert ui_language.tr("menu.style.model.ambiguous") in host.replies[-2]["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_stale_model_button_refreshes_instead_of_saving_another_provider(
+    tmp_path,
+):
+    host = _dual_provider_host(tmp_path)
+    stale = f"style:pick:{_token(host, 0)}"
+    _set_catalogue(
+        host,
+        [
+            {
+                "provider_id": "relay_cloud",
+                "engine": "vllm",
+                "label": "Relay",
+                "models": ["qwen3-32b"],
+                "available": True,
+            }
+        ],
+    )
+
+    query = _Query(stale)
+    await host.callback_style(SimpleNamespace(callback_query=query), None)
+
+    assert final_style_policy.read_settings(host).model.mode == "follow_main"
+    assert query.answers[0]["text"] == ui_language.tr("menu.style.models.stale")
+    refreshed = [
+        button.callback_data
+        for row in query.edits[-1]["reply_markup"].inline_keyboard
+        for button in row
+    ]
+    assert f"style:pick:{_token(host, 0)}" in refreshed
+
+
+@pytest.mark.asyncio
+async def test_a_surviving_choice_keeps_working_after_the_list_reorders(tmp_path):
+    host = _dual_provider_host(tmp_path)
+    relay = _token(host, 1)
+    _set_catalogue(
+        host,
+        [
+            {
+                "provider_id": "relay_cloud",
+                "engine": "vllm",
+                "label": "Relay",
+                "models": ["qwen3-32b"],
+                "available": True,
+            }
+        ],
+    )
+
+    query = _Query(f"style:pick:{relay}")
+    await host.callback_style(SimpleNamespace(callback_query=query), None)
+
+    settings = final_style_policy.read_settings(host)
+    assert settings.model.provider_id == "relay_cloud"
+    assert settings.model.model == "qwen3-32b"
+
+
 class _Query:
     def __init__(self, data: str) -> None:
         self.data = data
@@ -242,7 +371,7 @@ async def test_button_callbacks_apply_the_same_changes_as_the_command(tmp_path):
     ]
     assert "style:toggle:off" in rendered
 
-    pick = _Query("style:pick:2")
+    pick = _Query(f"style:pick:{_token(host, 1)}")
     await host.callback_style(SimpleNamespace(callback_query=pick), None)
     assert final_style_policy.read_settings(host).model.model == "deepseek-reasoner"
 
@@ -259,7 +388,7 @@ async def test_button_callbacks_apply_the_same_changes_as_the_command(tmp_path):
 async def test_stale_model_button_refreshes_instead_of_choosing_silently(tmp_path):
     host = _StyleHost(tmp_path)
 
-    query = _Query("style:pick:9")
+    query = _Query("style:pick:ffffffffffffffff")
     await host.callback_style(SimpleNamespace(callback_query=query), None)
 
     assert final_style_policy.read_settings(host).model.mode == "follow_main"
@@ -269,7 +398,7 @@ async def test_stale_model_button_refreshes_instead_of_choosing_silently(tmp_pat
 def test_workbench_action_resolves_to_the_same_handler(tmp_path):
     host = _StyleHost(tmp_path)
 
-    resolved = _resolve(host, "style:pick:1")
+    resolved = _resolve(host, f"style:pick:{_token(host, 0)}")
 
     assert resolved is not None
     assert resolved[3] == "callback_style"
