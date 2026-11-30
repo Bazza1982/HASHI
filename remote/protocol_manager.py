@@ -22,7 +22,7 @@ import ssl
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from urllib.parse import quote, urlsplit
 from urllib import request as urllib_request
 from urllib.error import HTTPError
@@ -2032,6 +2032,7 @@ class ProtocolManager:
                 else body.get("text")
                 or ""
             ),
+            "reply_policy": self._declared_reply_policy(payload),
         }
         if attachments:
             enqueue_kwargs["attachments"] = attachments
@@ -2399,6 +2400,78 @@ class ProtocolManager:
             "normalized_ttl": normalized_ttl,
         }
 
+    @staticmethod
+    def _declared_reply_policy(payload: Mapping[str, Any]) -> str | None:
+        """Read the sender's reply policy from a LAN frame.
+
+        The frame carries the field at the top level; ``body`` is accepted for
+        older senders.  ``None`` means the documented default (receipt) and is
+        left off the wire.
+        """
+
+        from orchestrator.hchat_reply_policy import wire_reply_policy
+
+        body = payload.get("body")
+        body = body if isinstance(body, Mapping) else {}
+        declared = payload.get("reply_policy") or body.get("reply_policy")
+        return wire_reply_policy(declared) if declared else None
+
+    def _archive_hchat_reply_locally(
+        self,
+        *,
+        to_agent: str,
+        message_id: str,
+        text: str,
+        from_agent: str,
+        from_instance: str,
+    ) -> dict[str, str] | None:
+        """Project a receipt reply into the local Session without a turn."""
+
+        from orchestrator.hchat_freshness_gate import _resolve_hchat_owner
+
+        clean = str(text or "").strip()
+        if not clean:
+            return None
+        store = self._frontend_session_store()
+        try:
+            owner_id = _resolve_hchat_owner(store, to_agent=to_agent)
+            session = store.resolve_primary_session(
+                owner_id=owner_id,
+                agent_id=to_agent,
+                establish=True,
+            )
+            displayed = store.append_presentation_message(
+                session_id=session["session_id"],
+                owner_id=owner_id,
+                agent_id=to_agent,
+                role="assistant",
+                text=clean,
+                source="hchat-reply",
+                idempotency_key=f"hchat-display:{message_id}",
+                presentation_channel="hchat-reply",
+                history_eligible=True,
+                message_context={
+                    "system_exchange": True,
+                    "system_exchange_kind": "reply",
+                    "system_exchange_terminal": True,
+                    "hchat_message_id": message_id,
+                    "hchat_from_agent": str(from_agent or "").strip().lower(),
+                    "hchat_from_instance": str(from_instance or "").strip().upper(),
+                    "hchat_reply_archived": True,
+                },
+            )
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.warning(
+                "Hchat receipt reply could not be archived for %s: %s",
+                to_agent,
+                exc,
+            )
+            return None
+        return {
+            "session_id": str(session["session_id"]),
+            "message_id": str(displayed.get("message_id") or ""),
+        }
+
     async def _handle_agent_reply(self, payload: dict) -> tuple[int, dict]:
         message_id = str(payload.get("message_id") or "").strip()
         idempotency_key = str(payload.get("idempotency_key") or "").strip()
@@ -2508,6 +2581,20 @@ class ProtocolManager:
                 error["body"]["details"] = {"moved_to": moved["address"]}
                 return 410, error
             return 404, self._error_payload("target_agent_unavailable", f"Reply target '{to_agent}' is unavailable", retryable=True, payload=payload)
+        from orchestrator.hchat_reply_policy import (
+            REPLY_POLICY_ACT_ON_REPLY,
+            normalize_reply_policy,
+        )
+
+        # What the answer means was decided when *we* sent the original
+        # message, so our own durable record wins over a field on the reply.
+        recorded_policy = str(
+            (outbound_correlation or correlated or {}).get("reply_policy") or ""
+        ).strip()
+        reply_policy = normalize_reply_policy(
+            recorded_policy or self._declared_reply_policy(payload)
+        )
+        act_on_reply = reply_policy == REPLY_POLICY_ACT_ON_REPLY
         from orchestrator.hchat_freshness_gate import (
             check_hchat_freshness_and_register,
             hchat_payload_digest,
@@ -2593,7 +2680,75 @@ class ProtocolManager:
                 ),
                 "normalized_ttl": normalized_ttl,
             }
-        prompt_text = self._render_remote_reply_prompt(from_agent, from_instance, body)
+        from orchestrator.hchat_reply_policy import wire_reply_policy
+
+        archived: dict[str, str] | None = None
+        if not act_on_reply:
+            # A receipt is a fresh answer that still starts no turn.  Stale
+            # answers already stopped above and need the user's confirmation.
+            archived = self._archive_hchat_reply_locally(
+                to_agent=to_agent,
+                message_id=message_id,
+                text=str((body or {}).get("text") or "").strip(),
+                from_agent=from_agent,
+                from_instance=from_instance,
+            )
+            if archived is not None:
+                now_ts = int(time.time())
+                if correlated:
+                    correlated["state"] = "reply_delivered_locally"
+                    correlated["reply_message_id"] = message_id
+                    correlated["reply_delivered_at"] = now_ts
+                if outbound_correlation:
+                    self._mark_outbound_reply_delivered(
+                        in_reply_to,
+                        reply_message_id=message_id,
+                        delivered_at=now_ts,
+                    )
+                self._inflight[message_id] = {
+                    "message_id": message_id,
+                    "conversation_id": conversation_id,
+                    "in_reply_to": in_reply_to,
+                    "from_instance": from_instance,
+                    "from_agent": from_agent,
+                    "to_instance": local_instance,
+                    "to_agent": to_agent,
+                    "session_id": archived["session_id"],
+                    "state": "reply_delivered_locally",
+                    "correlation_state": correlation_state,
+                    "route_trace": route_trace,
+                    "ttl": normalized_ttl,
+                    "created_at": now_ts,
+                    "updated_at": now_ts,
+                    "reply_policy": reply_policy,
+                }
+                self._save_inflight()
+                return 202, {
+                    "ok": True,
+                    "message_type": "ack",
+                    "message_id": message_id,
+                    "accepted": True,
+                    "state": "reply_delivered_locally",
+                    "archived": True,
+                    "session_id": archived["session_id"],
+                    "in_reply_to": in_reply_to,
+                    "conversation_id": conversation_id,
+                    "correlation_state": correlation_state,
+                    "normalized_ttl": normalized_ttl,
+                }
+            # An instance with ambiguous ownership cannot pick a Session to
+            # archive into.  Fall through to the presentation-only projection
+            # rather than dropping the peer's answer.
+            logger.warning(
+                "Hchat receipt reply for %s could not be archived; "
+                "falling back to a presentation-only turn",
+                to_agent,
+            )
+        prompt_text = (
+            self._render_remote_act_on_reply_prompt(from_agent, from_instance, body)
+            if act_on_reply
+            else self._render_remote_reply_prompt(from_agent, from_instance, body)
+        )
         local_acceptance = await self._enqueue_local_prompt(
             to_agent,
             prompt_text,
@@ -2606,7 +2761,8 @@ class ProtocolManager:
             originated_at=originated_at,
             idempotency_key=idempotency_key,
             payload_digest=payload_digest,
-            reply_policy=(body or {}).get("reply_policy"),
+            reply_policy=wire_reply_policy(reply_policy),
+            act_on_reply=act_on_reply,
         )
         if isinstance(local_acceptance, dict):
             request_id = str(local_acceptance.get("request_id") or "")
@@ -2682,6 +2838,20 @@ class ProtocolManager:
             "exchange."
         )
 
+    def _render_remote_act_on_reply_prompt(
+        self,
+        from_agent: str,
+        from_instance: str,
+        body: dict,
+    ) -> str:
+        from orchestrator.hchat_reply_policy import ACT_ON_REPLY_INSTRUCTION
+
+        text = str((body or {}).get("text") or "").strip()
+        return (
+            f"System exchange reply from {from_agent}@{from_instance}:\n{text}\n\n"
+            f"{ACT_ON_REPLY_INSTRUCTION}"
+        )
+
     async def _enqueue_local_prompt(
         self,
         agent_name: str,
@@ -2707,6 +2877,7 @@ class ProtocolManager:
         in_reply_to: str | None = None,
         payload_digest: str | None = None,
         reply_policy: str | None = None,
+        act_on_reply: bool = False,
     ) -> dict[str, str] | None:
         terminal = exchange_kind in {"reply", "status"}
         hchat_message_type = (
@@ -2769,6 +2940,7 @@ class ProtocolManager:
                     "conversation_id": conversation_id,
                     "in_reply_to": in_reply_to,
                     **({"reply_policy": reply_policy} if reply_policy else {}),
+                    **({"act_on_reply": True} if act_on_reply else {}),
                     "origin_instance": {
                         "id": from_instance,
                         "assurance": (
@@ -2840,10 +3012,16 @@ class ProtocolManager:
             request_metadata.pop(key, None)
         if connector_evidence is not None:
             request_metadata["_connector_evidence"] = connector_evidence
-        if terminal:
-            # A reply is presentation-only.  Freezing the tool catalogue at
-            # the Workbench boundary prevents a model-generated ACK/Hchat
-            # from starting a new cross-instance conversation.
+        if terminal and act_on_reply:
+            # The sender asked this reply to start real work, so the turn keeps
+            # its tools.  It still may not answer the peer: the runtime
+            # suppresses the automatic reply and the egress fence blocks a
+            # direct HChat send back to the original sender.
+            request_metadata["hchat_act_on_reply"] = True
+        elif terminal:
+            # A receipt reply never starts a turn, and the legacy presentation
+            # projection keeps the tool catalogue frozen so a model-generated
+            # ACK/Hchat cannot start a new cross-instance conversation.
             request_metadata["tool_allowlist"] = []
             normalized_terminal_text = str(terminal_response_text or "").strip()
             if normalized_terminal_text:

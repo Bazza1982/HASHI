@@ -14424,6 +14424,14 @@ class WorkbenchApiServer:
                         "message_id": displayed["message_id"],
                     }
                 )
+            from orchestrator.hchat_reply_policy import (
+                normalize_reply_policy,
+                wire_reply_policy,
+            )
+
+            declared_reply_policy = normalize_reply_policy(
+                payload.get("reply_policy")
+            )
             hchat_metadata = {
                 HCHAT_CONTEXT_METADATA_KEY: {
                     "from_agent": from_agent,
@@ -14438,6 +14446,11 @@ class WorkbenchApiServer:
                     "message_type": message_type,
                     "conversation_id": conversation_id,
                     "in_reply_to": in_reply_to,
+                    **(
+                        {"reply_policy": wire_reply_policy(declared_reply_policy)}
+                        if wire_reply_policy(declared_reply_policy)
+                        else {}
+                    ),
                 }
             }
             from orchestrator.hchat_freshness_gate import (

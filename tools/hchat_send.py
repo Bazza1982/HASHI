@@ -293,6 +293,24 @@ def _hchat_channel_egress_allowed(
     source_instance: str,
 ) -> bool:
     global_cfg = cfg.get("global", {}) if isinstance(cfg, dict) else {}
+    # An act-on-reply turn may act, but it must never answer the peer it is
+    # reading.  The fence is checked here, at the point where a message would
+    # actually leave, so an Agent that calls this tool directly is covered too.
+    from orchestrator.hchat_egress_fence import fence_blocking
+
+    fenced = fence_blocking(
+        global_cfg.get("bridge_home") or ROOT,
+        agent=from_agent,
+        to_agent=to_agent,
+        target_instance=str(target_instance or ""),
+    )
+    if fenced is not None:
+        print(
+            "❌ HChat egress denied: this turn is acting on a reply from "
+            f"{fenced.get('peer_agent')} and must not send back to it.",
+            file=sys.stderr,
+        )
+        return record_hchat_failure(reason="act_on_reply_fence", phase="validate")
     profile = str(global_cfg.get("deployment_profile") or "personal").strip().lower()
     if profile == "personal":
         return True
@@ -1158,8 +1176,14 @@ def _register_hchat_outbound_correlation(
     from_agent: str,
     target_instance: str,
     to_agent: str,
+    reply_policy: str | None = None,
 ) -> bool:
-    """Durably bind one logical HChat before any fallback transport sends it."""
+    """Durably bind one logical HChat before any fallback transport sends it.
+
+    The record also keeps the reply policy this sender chose.  A reply answers a
+    message *we* sent, so the receiver of that reply reads the policy from here
+    instead of trusting a field on the answer itself.
+    """
 
     payload = {
         "message_id": message_id,
@@ -1169,6 +1193,8 @@ def _register_hchat_outbound_correlation(
         "to_instance": target_instance,
         "to_agent": to_agent,
     }
+    if reply_policy:
+        payload["reply_policy"] = reply_policy
     try:
         from remote.protocol_outbound import get_outbound_correlation
         from tools.protocol_send import (
@@ -1380,7 +1406,19 @@ def _send_via_exchange_transport(
     in_reply_to: str | None,
     originated_at: str | None = None,
     idempotency_key: str | None = None,
+    reply_policy: str | None = None,
 ) -> bool:
+    if wire_reply_policy(reply_policy):
+        # Exchange v1 delivery frames are validated by the Exchange authority,
+        # which is not part of this repository, and they have no field for the
+        # reply policy.  Accepting the message here would silently downgrade an
+        # explicit mode into "receipt", so refuse instead.
+        print(
+            "❌ The independent Exchange route cannot carry a reply policy; "
+            "only the default receipt mode is supported there.",
+            file=sys.stderr,
+        )
+        return record_hchat_failure(reason="capability_missing", phase="validate")
     payload = {
         "from_instance": source_instance,
         "from_agent": from_agent.lower(),
@@ -2059,6 +2097,7 @@ def _send_hchat(
             in_reply_to=in_reply_to,
             originated_at=originated_at,
             idempotency_key=idempotency_key,
+            reply_policy=policy,
         )
 
     to_agent, inline_instance = _split_target_address(parsed_target.canonical)
@@ -2129,6 +2168,7 @@ def _send_hchat(
                     from_agent=from_agent,
                     target_instance=instance_id,
                     to_agent=to_agent,
+                    reply_policy=wire_reply_policy(policy),
                 )
             ):
                 return False
@@ -2175,6 +2215,7 @@ def _send_hchat(
                     from_agent=from_agent,
                     target_instance=target_instance,
                     to_agent=to_agent,
+                    reply_policy=wire_reply_policy(policy),
                 )
             ):
                 return False
@@ -2213,6 +2254,7 @@ def _send_hchat(
             from_agent=from_agent,
             target_instance=target_instance,
             to_agent=to_agent,
+            reply_policy=wire_reply_policy(policy),
         )
     ):
         return False

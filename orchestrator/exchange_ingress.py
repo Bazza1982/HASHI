@@ -1220,7 +1220,19 @@ class ExchangeIngressService:
                 agent_id=recipient.agent_id,
                 establish=True,
             )
-            if delivery["message_type"] == "agent_reply":
+            from orchestrator.hchat_reply_policy import (
+                ACT_ON_REPLY_INSTRUCTION,
+                REPLY_POLICY_ACT_ON_REPLY,
+                normalize_reply_policy,
+                wire_reply_policy,
+            )
+
+            reply_policy = normalize_reply_policy(delivery.get("reply_policy"))
+            act_on_reply = (
+                delivery["message_type"] == "agent_reply"
+                and reply_policy == REPLY_POLICY_ACT_ON_REPLY
+            )
+            if delivery["message_type"] == "agent_reply" and not act_on_reply:
                 from orchestrator.hchat_delivery_status import (
                     delivery_status_display_text,
                 )
@@ -1302,7 +1314,23 @@ class ExchangeIngressService:
                 "ingress_transport": "exchange.wss",
                 "session_surface": "workbench",
                 "session_channel_key": "default",
+                **(
+                    {
+                        "_hchat_context": {
+                            "from_agent": principal.agent_id,
+                            "from_instance": principal.registered_instance_id,
+                            "message_type": delivery["message_type"],
+                            "message_id": delivery["message_id"],
+                            "reply_policy": wire_reply_policy(reply_policy),
+                        }
+                    }
+                    if wire_reply_policy(reply_policy)
+                    else {}
+                ),
+                **({"hchat_act_on_reply": True} if act_on_reply else {}),
             }
+            if act_on_reply:
+                prompt = f"{ACT_ON_REPLY_INSTRUCTION}\n\n{prompt}"
             request_id = await runtime.enqueue_api_text(
                 prompt,
                 source=EXCHANGE_SOURCE,

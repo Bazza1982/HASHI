@@ -4272,6 +4272,10 @@ class FlexibleAgentRuntime:
     ):
         if self._should_redirect_after_transfer() and not source.startswith(("bridge-transfer:", "bridge-fork:")):
             runtime_transfer.require_untransferred(self)
+        if isinstance(request_metadata, Mapping) and request_metadata.get(
+            "hchat_act_on_reply"
+        ):
+            self._arm_hchat_egress_fence(request_metadata)
         _print_user_message(self.name, text)
         return await self.enqueue_request(
             self._primary_chat_id() if chat_id is None else chat_id,
@@ -4282,6 +4286,38 @@ class FlexibleAgentRuntime:
             request_metadata=request_metadata,
             request_content=request_content,
             idempotency_key=idempotency_key,
+        )
+
+    def _hchat_bridge_home(self) -> Any:
+        return getattr(getattr(self, "global_config", None), "bridge_home", None)
+
+    def _arm_hchat_egress_fence(self, metadata: Mapping[str, Any]) -> bool:
+        """Forbid this Agent from messaging the peer it is acting on."""
+
+        from orchestrator.hchat_egress_fence import arm_fence
+
+        context = metadata.get("_hchat_context")
+        context = context if isinstance(context, Mapping) else {}
+        peer_agent = str(context.get("from_agent") or "").strip()
+        if not peer_agent:
+            return False
+        return arm_fence(
+            self._hchat_bridge_home(),
+            agent=self.name,
+            peer_agent=peer_agent,
+            peer_instance=str(context.get("from_instance") or ""),
+            request_id=str(context.get("message_id") or ""),
+        )
+
+    def _release_hchat_egress_fence(self, metadata: Mapping[str, Any]) -> bool:
+        from orchestrator.hchat_egress_fence import release_fence
+
+        context = metadata.get("_hchat_context")
+        context = context if isinstance(context, Mapping) else {}
+        return release_fence(
+            self._hchat_bridge_home(),
+            agent=self.name,
+            peer_agent=str(context.get("from_agent") or ""),
         )
 
     def archive_hchat_reply(
@@ -4368,6 +4404,9 @@ class FlexibleAgentRuntime:
         )
 
         if metadata.get("hchat_act_on_reply"):
+            # The turn that reads the reply is over, so the send fence it
+            # needed is over too.
+            self._release_hchat_egress_fence(metadata)
             self.logger.info(
                 "Hchat reply suppressed: an act-on-reply turn never answers the peer"
             )
@@ -4549,6 +4588,15 @@ class FlexibleAgentRuntime:
                                         "system_exchange_kind": "reply",
                                         "system_exchange_terminal": True,
                                         "hchat_act_on_reply": True,
+                                        "_hchat_context": {
+                                            "from_agent": self.name,
+                                            "from_instance": local_instance,
+                                            "message_type": "agent_reply",
+                                            "message_id": str(
+                                                getattr(item, "request_id", "") or ""
+                                            ),
+                                            "reply_policy": REPLY_POLICY_ACT_ON_REPLY,
+                                        },
                                     },
                                 )
                                 if request_id:

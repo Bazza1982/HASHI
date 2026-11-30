@@ -260,6 +260,7 @@ def _record_outbound_correlation_via_sidecar(
         "from_agent": payload.get("from_agent"),
         "to_instance": payload.get("to_instance"),
         "to_agent": payload.get("to_agent"),
+        "reply_policy": payload.get("reply_policy"),
         "state": state,
     }
     if result is not None:
@@ -294,6 +295,7 @@ def _record_outbound_correlation_file(payload: dict, *, state: str, result: dict
             "from_agent": payload.get("from_agent"),
             "to_instance": payload.get("to_instance"),
             "to_agent": payload.get("to_agent"),
+            "reply_policy": payload.get("reply_policy"),
             "state": state,
             **({"result": result} if result is not None else {}),
         },

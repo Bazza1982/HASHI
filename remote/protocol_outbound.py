@@ -113,6 +113,9 @@ def register_outbound_correlation(
         }
     )
     item.setdefault("created_at", now)
+    declared_policy = str((payload or {}).get("reply_policy") or "").strip()
+    if declared_policy:
+        item["reply_policy"] = declared_policy
     result = (payload or {}).get("result")
     if isinstance(result, dict):
         item["last_result"] = result
@@ -141,3 +144,4 @@ def get_outbound_correlation(
     path = state_path or outbound_state_path(normalized_instance)
     item = load_outbound_state(path).get(normalized_message_id)
     return dict(item) if isinstance(item, dict) else None
+# HASHI-Fingerprint: hfp_52490f8f2620471fa9a29b8b74570828

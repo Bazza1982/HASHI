@@ -1508,6 +1508,25 @@ def recent_exchanges(
     )
 
 
+def pending_hchat_replies(
+    runtime: Any, item: Any, *, limit: int = 8
+) -> list[dict[str, Any]]:
+    """Archived replies the next turn has not seen yet, for incremental prompts."""
+
+    session_id = str(getattr(item, "session_id", "") or "")
+    if not session_id:
+        return []
+    store = ensure_store(runtime)
+    try:
+        return store.pending_hchat_replies(
+            session_id,
+            context_generation=int(getattr(item, "context_generation", 0) or 0) or None,
+            limit=limit,
+        )
+    except Exception:
+        return []
+
+
 def agent_activity_origin_exchanges(
     runtime: Any,
     item: Any,
@@ -2947,6 +2966,7 @@ __all__ = [
     "promotion_is_due",
     "publish_frontend_media_notification",
     "publish_frontend_media_notification_for_update",
+    "pending_hchat_replies",
     "publish_frontend_message",
     "recent_exchanges",
     "record_assistant_delivery",

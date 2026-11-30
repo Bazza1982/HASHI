@@ -589,6 +589,7 @@ class ProtocolOutboundRegisterPayload(BaseModel):
     to_agent: str
     state: str = "sending"
     result: Optional[dict] = None
+    reply_policy: Optional[str] = None
 
 
 class ProtocolAckPayload(BaseModel):
