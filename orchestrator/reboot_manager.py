@@ -99,6 +99,19 @@ def _capture_payloads(
     """Normalise the per-target records into the manifest's agent payloads."""
     payloads: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for name, record in records.items():
+        unconfirmed = [
+            dict(item)
+            for item in (record.get("unconfirmed") or ())
+            if isinstance(item, Mapping)
+        ]
+        # A planned cancellation that never got the Scheduler's receipt is not
+        # evidence the message was removed, so it is not restored (that could
+        # schedule it twice); it stays visible instead of disappearing.
+        unconfirmed.extend(
+            {"kind": "delayed", "entry": dict(item), "reason": "cancel_not_confirmed"}
+            for item in (record.get("delayed_planned") or ())
+            if isinstance(item, Mapping)
+        )
         payloads[str(name)] = {
             "pending": [
                 dict(item)
@@ -115,11 +128,7 @@ def _capture_payloads(
                 for item in (record.get("interrupted") or ())
                 if isinstance(item, Mapping)
             ],
-            "unconfirmed": [
-                dict(item)
-                for item in (record.get("unconfirmed") or ())
-                if isinstance(item, Mapping)
-            ],
+            "unconfirmed": unconfirmed,
             "unknown": [],
         }
     return payloads
@@ -166,26 +175,33 @@ def _recoverable_payload(
 
     The stops write before they remove, so everything listed here was at least
     attempted: a turn is re-run, a queued request is re-admitted (admission
-    itself refuses one that survived), and a planned cancellation is kept as
-    unknown instead of being restored twice.
+    itself refuses one that survived), and a cancellation the Scheduler really
+    confirmed is put back the same way a finished record restores it.  Only a
+    planned-but-unconfirmed cancellation stays unknown, because restoring it
+    could schedule a message that still exists.
     """
     pending = [dict(item) for item in (payload.get("pending") or ()) if isinstance(item, Mapping)]
     delayed = [dict(item) for item in (payload.get("delayed") or ()) if isinstance(item, Mapping)]
+    planned = [
+        dict(item)
+        for item in (payload.get("delayed_planned") or ())
+        if isinstance(item, Mapping)
+    ]
     interrupted = [
         dict(item) for item in (payload.get("interrupted") or ()) if isinstance(item, Mapping)
     ]
     unconfirmed = [
         dict(item) for item in (payload.get("unconfirmed") or ()) if isinstance(item, Mapping)
     ]
-    for entry in delayed:
+    for entry in planned:
         # A listed cancellation is not a confirmed one, so putting it back could
         # schedule it twice. It stays visible instead of being restored.
         unconfirmed.append(
-            {"kind": "delayed", "entry": dict(entry), "reason": "capture_incomplete"}
+            {"kind": "delayed", "entry": dict(entry), "reason": "cancel_not_confirmed"}
         )
     return {
         "pending": pending,
-        "delayed": [],
+        "delayed": delayed,
         "interrupted": interrupted,
         "unconfirmed": unconfirmed,
         "unknown": [
@@ -197,7 +213,7 @@ def _recoverable_payload(
                 error=payload.get("error") or None,
                 pending=_prompt_projection(pending),
                 interrupted=_prompt_projection(interrupted),
-                delayed=_prompt_projection(delayed),
+                delayed=_prompt_projection([*delayed, *planned]),
             )
         ],
     }

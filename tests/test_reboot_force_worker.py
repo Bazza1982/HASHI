@@ -14,7 +14,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from orchestrator import reboot_capture, runtime_control, runtime_pending
+from orchestrator import (
+    reboot_capture,
+    reboot_manager,
+    runtime_control,
+    runtime_delivery_order,
+    runtime_pending,
+)
+from orchestrator.reboot_manager import RebootManager
+from tests.test_reboot_manager import _Kernel
 from orchestrator.agent_stop_fence import current_runtime_epoch, store_for_runtime
 from orchestrator.function_worker_host import FunctionWorkerHost
 from orchestrator.runtime_common import QueuedRequest
@@ -718,4 +726,205 @@ async def test_the_force_stop_carries_its_operation_to_the_worker(tmp_path, monk
     operation_id = accepted["record"]["id"]
     assert seen and seen[0]["text"] == "/stop"
     assert seen[0]["operation_id"] == operation_id
+
+
+@pytest.mark.asyncio
+async def test_a_failing_stop_waits_for_the_recall_it_started(tmp_path, monkeypatch):
+    """Regression: one failed branch closed the record while the recall that
+    drains the queue was still running.
+
+    The manager then read a record that had no pending work, and the recall
+    finished afterwards, removing the request from a queue nobody would look at
+    again. The record may only be finished once every branch that can remove
+    work has come to rest.
+    """
+    runtime = _stop_runtime(tmp_path)
+    runtime.queue.put_nowait(_queued("queued while stopping"))
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+
+    class _SlowScheduler:
+        async def list_delayed_messages(self, agent_name):
+            entered.set()
+            await gate.wait()
+            return []
+
+        async def cancel_delayed_messages(self, agent_name, *, delay_ids=None):
+            return []
+
+    runtime.orchestrator = SimpleNamespace(scheduler=_SlowScheduler())
+    capture = reboot_capture.arm(runtime, "op-32")
+
+    async def failing_jobs(*_args, **_kwargs):
+        # Fail only once the recall is inside its scheduler query, so the race
+        # is the same one a real scheduler timeout produced.
+        await entered.wait()
+        raise ValueError("background job listing failed")
+
+    monkeypatch.setattr(
+        runtime_control, "_cancel_managed_background_jobs", failing_jobs
+    )
+
+    stop = asyncio.ensure_future(
+        runtime_control.cmd_stop(
+            runtime,
+            _stop_update(),
+            SimpleNamespace(
+                args=[],
+                source_channel="reboot",
+                _hashi_reboot_operation_id="op-32",
+            ),
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 1.0)
+        deadline = asyncio.get_running_loop().time() + 0.2
+        while not stop.done() and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        assert not stop.done(), (
+            "the record was finished while the queue recall was still running"
+        )
+        assert capture.phase == "recording"
+    finally:
+        gate.set()
+    with pytest.raises(ValueError):
+        await stop
+
+    payload = json.loads(capture.path.read_text(encoding="utf-8"))
+    assert payload["phase"] == "incomplete"
+    assert [item["prompt"] for item in payload["pending"]] == [
+        "queued while stopping"
+    ]
+    assert runtime.queue.qsize() == 0, "the recall still drained the queue"
+    assert reboot_capture.armed(runtime) is None
+    # And that recorded request is what the aborted cutover hands back.
+    hand_back = reboot_manager._recoverable_payload("op-32", "zelda", payload)
+    assert [item["prompt"] for item in hand_back["pending"]] == [
+        "queued while stopping"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_stop_still_closes_its_record(tmp_path):
+    """A stop cancelled mid-recall must not read like one that is still running."""
+    runtime = _stop_runtime(tmp_path)
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+
+    class _SlowScheduler:
+        async def list_delayed_messages(self, agent_name):
+            entered.set()
+            await gate.wait()
+            return []
+
+        async def cancel_delayed_messages(self, agent_name, *, delay_ids=None):
+            return []
+
+    runtime.orchestrator = SimpleNamespace(scheduler=_SlowScheduler())
+    capture = reboot_capture.arm(runtime, "op-35")
+
+    stop = asyncio.ensure_future(
+        runtime_control.cmd_stop(
+            runtime,
+            _stop_update(),
+            SimpleNamespace(
+                args=[],
+                source_channel="reboot",
+                _hashi_reboot_operation_id="op-35",
+            ),
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 1.0)
+    assert capture.phase == "recording"
+    stop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop
+
+    payload = json.loads(capture.path.read_text(encoding="utf-8"))
+    assert payload["phase"] == "incomplete"
+    assert payload["error"] == "CancelledError"
+    assert reboot_capture.armed(runtime) is None
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_cancellation_survives_an_incomplete_stop(
+    tmp_path, monkeypatch
+):
+    """Regression: the Scheduler cancelled the delayed message and said so, but
+    the record only kept "planned cancellations": the hand-back restored none
+    and the message was gone for good."""
+    runtime = _stop_runtime(tmp_path)
+    delayed = {
+        "id": "delay-1",
+        "chat_id": 42,
+        "prompt": "later reminder",
+        "due_at": 4102444800.0,
+    }
+    runtime.scheduler = _Scheduler(delayed=[delayed])
+    runtime.orchestrator = SimpleNamespace(scheduler=runtime.scheduler)
+    runtime.queue.put_nowait(_queued("queued"))
+    capture = reboot_capture.arm(runtime, "op-33")
+
+    async def failing_turn(*_args, **_kwargs):
+        raise ValueError("request completion notification failed")
+
+    monkeypatch.setattr(runtime_delivery_order, "complete_turn", failing_turn)
+
+    with pytest.raises(ValueError):
+        await runtime_control.cmd_stop(
+            runtime,
+            _stop_update(),
+            SimpleNamespace(
+                args=[],
+                source_channel="reboot",
+                _hashi_reboot_operation_id="op-33",
+            ),
+        )
+
+    payload = json.loads(capture.path.read_text(encoding="utf-8"))
+    assert payload["phase"] == "incomplete"
+    assert [item["id"] for item in payload["delayed"]] == ["delay-1"]
+    assert payload.get("delayed_planned") == []
+    assert runtime.scheduler.delayed == [], "the Scheduler really removed it"
+
+    hand_back = reboot_manager._recoverable_payload("op-33", "zelda", payload)
+    assert [item["id"] for item in hand_back["delayed"]] == ["delay-1"]
+
+    kernel = _Kernel(names=("zelda",))
+    kernel.paths = SimpleNamespace(bridge_home=tmp_path)
+    kernel.scheduler = runtime.scheduler
+    manager = RebootManager(kernel, None)
+    # No receipt row exists for this synthetic operation, so the resume is run
+    # without the receipt projection the real hand-back writes.
+    totals = await manager._resume_agents(
+        "", {"zelda": hand_back}, handles={}, discard_when_done=False
+    )
+
+    assert totals["delayed"] == 1
+    assert [record["id"] for record in runtime.scheduler.restored] == ["delay-1"]
+
+
+def test_a_planned_cancellation_is_never_restored():
+    """A cancellation nobody confirmed may still exist: restoring it would
+    schedule the message twice, so it stays visible with its reason instead."""
+    payload = reboot_manager._recoverable_payload(
+        "op-34",
+        "zelda",
+        {
+            "phase": "incomplete",
+            "delayed": [],
+            "delayed_planned": [
+                {
+                    "id": "delay-2",
+                    "chat_id": 42,
+                    "prompt": "maybe cancelled",
+                    "due_at": 4102444800.0,
+                }
+            ],
+        },
+    )
+
+    assert payload["delayed"] == []
+    assert payload["unconfirmed"][0]["reason"] == "cancel_not_confirmed"
+    assert payload["unconfirmed"][0]["entry"]["prompt"] == "maybe cancelled"
 # HASHI-Fingerprint: hfp_14ad2738c68841b893afa64e3b1c853e

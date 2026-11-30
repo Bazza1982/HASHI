@@ -406,6 +406,32 @@ def _runtime_tasks_to_cancel(runtime: Any) -> tuple[asyncio.Task[Any], ...]:
     return tuple(tasks)
 
 
+async def _settle_stop_steps(
+    steps: list[asyncio.Task[Any]],
+) -> tuple[list[Any], bool]:
+    """Wait until every stop step has stopped removing work, then report.
+
+    ``asyncio.gather`` re-raises the first failure while its siblings keep
+    running.  One of those siblings is the queue recall, and a recall that is
+    still in flight after the record was closed removes work the hand-back never
+    saw.  So the record may only be finalised once all of them have come to
+    rest; the same holds when the stop itself is cancelled.
+    """
+
+    try:
+        results = await asyncio.gather(*steps, return_exceptions=True)
+    except asyncio.CancelledError:
+        # The stop was cancelled while its steps were still running. They are
+        # the writers of the record and the drainers of the queue: let them
+        # settle before the caller closes the record over what they did.
+        try:
+            results = await asyncio.gather(*steps, return_exceptions=True)
+        except asyncio.CancelledError:
+            results = [asyncio.CancelledError() for _ in steps]
+        return list(results), True
+    return list(results), False
+
+
 async def _cancel_runtime_tasks(tasks: tuple[asyncio.Task[Any], ...]) -> int:
     """Cancel the pre-fence snapshot without consuming post-stop work."""
 
@@ -862,19 +888,35 @@ async def cmd_stop(runtime: Any, update: Any, context: Any) -> None:
                         request_meta=meta,
                     )
 
-        cancelled_tasks, removed, cancelled_jobs = await asyncio.gather(
-            _cancel_runtime_tasks(runtime_tasks),
-            runtime_pending.recall_pending(
-                runtime,
-                session_id=None,
-                before_agent_stop_epoch=fence.epoch,
-                capture=reboot_record,
+        # Every branch below can still take work away. They are settled as a
+        # group: a failure in one must not leave the queue recall running after
+        # the record has been closed (and after the abort hand-back read it).
+        stop_steps = [
+            asyncio.ensure_future(_cancel_runtime_tasks(runtime_tasks)),
+            asyncio.ensure_future(
+                runtime_pending.recall_pending(
+                    runtime,
+                    session_id=None,
+                    before_agent_stop_epoch=fence.epoch,
+                    capture=reboot_record,
+                )
             ),
-            _cancel_managed_background_jobs(
-                runtime,
-                before_agent_stop_epoch=fence.epoch,
+            asyncio.ensure_future(
+                _cancel_managed_background_jobs(
+                    runtime,
+                    before_agent_stop_epoch=fence.epoch,
+                )
             ),
+        ]
+        results, cancelled_while_stopping = await _settle_stop_steps(stop_steps)
+        failed_step = next(
+            (item for item in results if isinstance(item, BaseException)), None
         )
+        if cancelled_while_stopping:
+            raise asyncio.CancelledError()
+        if failed_step is not None:
+            raise failed_step
+        cancelled_tasks, removed, cancelled_jobs = results
         dropped = removed.total
     except BaseException as exc:
         if reboot_record is not None:
