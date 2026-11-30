@@ -406,6 +406,32 @@ def _runtime_tasks_to_cancel(runtime: Any) -> tuple[asyncio.Task[Any], ...]:
     return tuple(tasks)
 
 
+async def _settle_stop_steps(
+    steps: list[asyncio.Task[Any]],
+) -> tuple[list[Any], bool]:
+    """Wait until every stop step has stopped removing work, then report.
+
+    ``asyncio.gather`` re-raises the first failure while its siblings keep
+    running.  One of those siblings is the queue recall, and a recall that is
+    still in flight after the record was closed removes work the hand-back never
+    saw.  So the record may only be finalised once all of them have come to
+    rest; the same holds when the stop itself is cancelled.
+    """
+
+    try:
+        results = await asyncio.gather(*steps, return_exceptions=True)
+    except asyncio.CancelledError:
+        # The stop was cancelled while its steps were still running. They are
+        # the writers of the record and the drainers of the queue: let them
+        # settle before the caller closes the record over what they did.
+        try:
+            results = await asyncio.gather(*steps, return_exceptions=True)
+        except asyncio.CancelledError:
+            results = [asyncio.CancelledError() for _ in steps]
+        return list(results), True
+    return list(results), False
+
+
 async def _cancel_runtime_tasks(tasks: tuple[asyncio.Task[Any], ...]) -> int:
     """Cancel the pre-fence snapshot without consuming post-stop work."""
 
@@ -817,70 +843,94 @@ async def cmd_stop(runtime: Any, update: Any, context: Any) -> None:
         if reboot_operation_id
         else None
     )
-    if reboot_record is not None and interrupted_tasks:
-        try:
-            reboot_record.record_interrupted(interrupted_tasks)
-        except OSError:
-            runtime.logger.warning(
-                "Reboot capture: interrupted turns not recorded for %s",
-                runtime.name,
-            )
-    # Mark every foreground and detached request before cancelling work so each
-    # terminal callback suppresses the expected backend exit independently.
-    if active_metas:
-        for meta in active_metas:
-            request_id = str(meta.get("request_id") or "")
-            with runtime_execution.bind(execution_by_request.get(request_id)):
-                mark_user_interrupt(runtime, "user_stop", request_meta=meta)
-    elif busy:
-        mark_user_interrupt(runtime, "user_stop", request_meta=active_meta)
-    if busy:
-        try:
-            from orchestrator.context_compaction import cancel_runtime_compaction
-
-            await cancel_runtime_compaction(runtime)
-        except Exception as exc:
-            runtime.logger.warning(
-                "Context compaction cancellation warning during /stop: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-        await _interrupt_agent_backends(
-            runtime,
-            active_executions,
-            reason="USER_STOP",
-        )
-        for meta in active_metas or ([active_meta] if active_meta else []):
-            request_id = str((meta or {}).get("request_id") or "")
-            with runtime_execution.bind(execution_by_request.get(request_id)):
-                await _notify_interrupted(
-                    runtime,
-                    reason="user_stop",
-                    error="/stop received while right brain was running",
-                    summary="Manual stop",
-                    request_meta=meta,
+    try:
+        if reboot_record is not None and interrupted_tasks:
+            try:
+                reboot_record.record_interrupted(interrupted_tasks)
+            except OSError:
+                runtime.logger.warning(
+                    "Reboot capture: interrupted turns not recorded for %s",
+                    runtime.name,
                 )
+        # Mark every foreground and detached request before cancelling work so each
+        # terminal callback suppresses the expected backend exit independently.
+        if active_metas:
+            for meta in active_metas:
+                request_id = str(meta.get("request_id") or "")
+                with runtime_execution.bind(execution_by_request.get(request_id)):
+                    mark_user_interrupt(runtime, "user_stop", request_meta=meta)
+        elif busy:
+            mark_user_interrupt(runtime, "user_stop", request_meta=active_meta)
+        if busy:
+            try:
+                from orchestrator.context_compaction import cancel_runtime_compaction
 
-    cancelled_tasks, removed, cancelled_jobs = await asyncio.gather(
-        _cancel_runtime_tasks(runtime_tasks),
-        runtime_pending.recall_pending(
-            runtime,
-            session_id=None,
-            before_agent_stop_epoch=fence.epoch,
-            capture=reboot_record,
-        ),
-        _cancel_managed_background_jobs(
-            runtime,
-            before_agent_stop_epoch=fence.epoch,
-        ),
-    )
-    dropped = removed.total
-    # Everything this stop removed is recorded by now. Finish the record before
-    # replying, so it either says it is usable or it says it is not. Without a
-    # record this stop never looked for, nothing is finished here: complete()
-    # with no capture would find (and close) an armed force capture itself.
-    if reboot_record is not None:
-        reboot_capture.complete(runtime, reboot_record)
+                await cancel_runtime_compaction(runtime)
+            except Exception as exc:
+                runtime.logger.warning(
+                    "Context compaction cancellation warning during /stop: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+            await _interrupt_agent_backends(
+                runtime,
+                active_executions,
+                reason="USER_STOP",
+            )
+            for meta in active_metas or ([active_meta] if active_meta else []):
+                request_id = str((meta or {}).get("request_id") or "")
+                with runtime_execution.bind(execution_by_request.get(request_id)):
+                    await _notify_interrupted(
+                        runtime,
+                        reason="user_stop",
+                        error="/stop received while right brain was running",
+                        summary="Manual stop",
+                        request_meta=meta,
+                    )
+
+        # Every branch below can still take work away. They are settled as a
+        # group: a failure in one must not leave the queue recall running after
+        # the record has been closed (and after the abort hand-back read it).
+        stop_steps = [
+            asyncio.ensure_future(_cancel_runtime_tasks(runtime_tasks)),
+            asyncio.ensure_future(
+                runtime_pending.recall_pending(
+                    runtime,
+                    session_id=None,
+                    before_agent_stop_epoch=fence.epoch,
+                    capture=reboot_record,
+                )
+            ),
+            asyncio.ensure_future(
+                _cancel_managed_background_jobs(
+                    runtime,
+                    before_agent_stop_epoch=fence.epoch,
+                )
+            ),
+        ]
+        results, cancelled_while_stopping = await _settle_stop_steps(stop_steps)
+        failed_step = next(
+            (item for item in results if isinstance(item, BaseException)), None
+        )
+        if cancelled_while_stopping:
+            raise asyncio.CancelledError()
+        if failed_step is not None:
+            raise failed_step
+        cancelled_tasks, removed, cancelled_jobs = results
+        dropped = removed.total
+    except BaseException as exc:
+        if reboot_record is not None:
+            # A stop that fails half-way has still removed work: close the
+            # record with the failure that ended it, so it never reads like a
+            # stop that is still running.
+            reboot_record.fail(exc)
+            reboot_capture.disarm(runtime, reboot_record.operation_id)
+        raise
+    else:
+        if reboot_record is not None:
+            reboot_capture.complete(runtime, reboot_record)
+    # The record is finished above on both paths, so the reply below can never be
+    # sent for a stop whose record is still half-written.
 
     unconfirmed = await asyncio.to_thread(
         _unconfirmed_stopped_requests, runtime, stopped_request_ids
