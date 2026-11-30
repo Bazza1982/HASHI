@@ -375,6 +375,31 @@ def supported_commands(runtime) -> list[str]:
     return sorted(set(supported))
 
 
+def allowed_commands(runtime) -> list[str] | None:
+    """Commands this Agent may actually run, not just the ones it registered.
+
+    ``supported_commands`` answers "is a handler bound?", which is what callers
+    building the command menu or the admission matrix need.  A panel, though,
+    needs "would the backend accept this right now?", and that also depends on
+    the Agent's own command policy (enterprise governance, ``limited_policy``).
+
+    Returns ``None`` when this runtime has no policy to evaluate, so a caller
+    can tell "nothing to say" apart from "everything is refused".
+    """
+
+    policy = getattr(runtime, "_is_command_allowed", None)
+    if not callable(policy):
+        return None
+    allowed: list[str] = []
+    for name in supported_commands(runtime):
+        try:
+            if policy(name):
+                allowed.append(name)
+        except Exception:  # pragma: no cover - a broken policy must not lie
+            continue
+    return allowed
+
+
 def _runtime_audit_path(runtime) -> Path:
     workspace_dir = getattr(runtime, "workspace_dir", None)
     if workspace_dir is None:

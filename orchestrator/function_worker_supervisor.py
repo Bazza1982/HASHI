@@ -2797,7 +2797,7 @@ class FunctionWorkerSupervisor:
         if method.startswith("core.background_jobs."):
             return await self._background_job_request(method, params)
         if method.startswith("core.route."):
-            return await self._route_worker_request(method, params)
+            return await self._route_worker_request(client, method, params)
         if method.startswith("core.scheduler."):
             return await self._scheduler_request(client, method, params)
         if method.startswith("core.capability."):
@@ -3096,7 +3096,12 @@ class FunctionWorkerSupervisor:
             "cos_id": cos_id,
         }
 
-    async def _route_worker_request(self, method: str, params: dict[str, Any]) -> Any:
+    async def _route_worker_request(
+        self,
+        client: FunctionWorkerClient,
+        method: str,
+        params: dict[str, Any],
+    ) -> Any:
         target = self.kernel._runtime_map().get(str(params["agent_name"]))
         if target is None:
             raise FunctionWorkerError(f"Target Agent is offline: {params['agent_name']}")
@@ -3129,19 +3134,67 @@ class FunctionWorkerSupervisor:
             # The Core owns every Worker handle, so it is the only hop that can
             # reach the owning runtime; the owning Worker then runs the job in
             # its own scope, exactly as if it had been started locally.
-            job = params.get("job")
-            if not isinstance(job, Mapping):
-                raise FunctionWorkerProtocolError(
-                    "core.route.run_job requires a job mapping"
-                )
-            runner = getattr(target, "_run_job_now", None)
-            if not callable(runner):
-                raise FunctionWorkerError(
-                    f"Target Agent cannot start jobs: {params['agent_name']}"
-                )
-            result = await runner(dict(job), kind=params.get("kind"))
-            return list(result)
+            return list(
+                await self._run_registered_job(client, params, target)
+            )
         raise FunctionWorkerProtocolError(f"Unknown Agent route method: {method}")
+
+    async def _run_registered_job(
+        self,
+        client: FunctionWorkerClient,
+        params: Mapping[str, Any],
+        target: Any,
+    ) -> tuple[bool, str]:
+        """Start a scheduled job exactly as the Scheduler registered it.
+
+        The caller names a job; it never supplies the definition that will run.
+        Core resolves that definition from its own persistent job registry,
+        confirms the job belongs to the Agent it is about to wake, and only then
+        hands it over.  Anything the caller sends as a definition is ignored on
+        purpose: otherwise one Agent could ask another to execute arbitrary text
+        under that Agent's identity.
+        """
+
+        agent_name = str(params.get("agent_name") or "").strip()
+        kind = str(params.get("kind") or "").strip().casefold()
+        job_id = str(params.get("job_id") or "").strip()
+        if not job_id:
+            # Compatibility with a caller from before the id was named
+            # explicitly: read the id, never the definition.
+            supplied = params.get("job")
+            if isinstance(supplied, Mapping):
+                job_id = str(supplied.get("id") or "").strip()
+        if kind not in {"cron", "heartbeat", "nudge"}:
+            raise FunctionWorkerProtocolError(
+                f"core.route.run_job requires a known job kind, got {kind!r}"
+            )
+        if not job_id:
+            raise FunctionWorkerProtocolError(
+                "core.route.run_job requires a registered job id"
+            )
+        # Dispatch permission: only the Worker currently registered for its
+        # Agent may dispatch, so a stale connection or a forger cannot ask on
+        # another Agent's behalf.
+        source = self.kernel._runtime_map().get(client.agent_name)
+        if source is None or getattr(source, "client", None) is not client:
+            raise FunctionWorkerProtocolError(
+                "Scheduled job dispatch came from an inactive Worker"
+            )
+        registry = getattr(self.kernel, "skill_manager", None)
+        resolver = getattr(registry, "get_job", None)
+        job = resolver(kind, job_id) if callable(resolver) else None
+        if not isinstance(job, Mapping):
+            raise FunctionWorkerError(f"Job {job_id} is not registered")
+        if str(job.get("agent") or "") != agent_name:
+            raise FunctionWorkerProtocolError(
+                f"Job {job_id} does not belong to Agent {agent_name!r}"
+            )
+        runner = getattr(target, "_run_job_now", None)
+        if not callable(runner):
+            raise FunctionWorkerError(
+                f"Target Agent cannot start jobs: {agent_name}"
+            )
+        return await runner(dict(job), kind=kind)
 
     async def _scheduler_request(
         self,

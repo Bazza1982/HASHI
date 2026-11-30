@@ -796,7 +796,16 @@ def resolve_agent_availability(runtime: Any) -> Callable[[str], bool] | None:
 
 
 def _advertised_command_set(runtime: Any) -> frozenset[str] | None:
-    """The capability set a Worker-hosted Agent reported, if it reported one."""
+    """The capability set a Worker-hosted Agent reported, if it reported one.
+
+    A Worker reports two different facts.  ``supported_commands`` is its
+    handler registry -- what it *could* dispatch if policy allowed, which other
+    callers still need in full.  ``available_commands`` is that list after the
+    Worker evaluated its own command policy, which is the only one that answers
+    "may this Agent run this".  The evaluated list wins whenever the Worker
+    could produce one; the registry list stays as the coarse fallback so an
+    Agent still never appears to support a command it never registered.
+    """
 
     if not getattr(runtime, "is_function_worker_proxy", False):
         return None
@@ -804,9 +813,20 @@ def _advertised_command_set(runtime: Any) -> frozenset[str] | None:
     if not isinstance(metadata, Mapping):
         reader = getattr(runtime, "get_runtime_metadata", None)
         metadata = reader() if callable(reader) else None
-    if not isinstance(metadata, Mapping) or "supported_commands" not in metadata:
+    if not isinstance(metadata, Mapping):
         return None
-    raw = metadata.get("supported_commands") or ()
+    if "available_commands" in metadata:
+        evaluated = metadata.get("available_commands")
+        if isinstance(evaluated, (list, tuple, set, frozenset)):
+            raw: Any = evaluated
+        else:
+            # The Worker has a policy but could not evaluate it: fall through
+            # to the registry list rather than pretending nothing is known.
+            raw = metadata.get("supported_commands") or ()
+    elif "supported_commands" in metadata:
+        raw = metadata.get("supported_commands") or ()
+    else:
+        return None
     if isinstance(raw, str):
         raw = (raw,)
     try:

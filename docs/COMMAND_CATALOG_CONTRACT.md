@@ -90,13 +90,15 @@ Field notes:
   command module registers at runtime.
 * `available.<panel>` — whether that panel may offer the command for the Agent
   the request named. Only the Agent panel is narrowed: it reflects what that
-  Agent may actually run. A Worker-hosted Agent answers with the capability
-  set its Worker advertised (the same list the Worker uses for its own
-  admission and menus); an in-process Agent answers with its own command
-  policy. A command either of those rejects keeps its row but leaves
-  `panels.agent` and the Agent panel list, so the panel never offers a button
-  whose execution the backend would refuse. Without `agent_id` nothing is
-  narrowed.
+  Agent may actually run. A Worker-hosted Agent answers with the set its
+  Worker evaluated against its own command policy (`available_commands`, the
+  subset of the handler registry the policy still allows); the Worker keeps
+  publishing the full registry as `supported_commands` for callers that need
+  it, but the catalog never uses the registry as if it were availability. An
+  in-process Agent answers with its own command policy. A command either of
+  those rejects keeps its row but leaves `panels.agent` and the Agent panel
+  list, so the panel never offers a button whose execution the backend would
+  refuse. Without `agent_id` nothing is narrowed.
 * `agent_filter` — `{"applied": bool, "hidden": [...]}`: whether an Agent
   judgement was applied, and which commands it removed from the Agent panel.
 * `{agent}` in a `command_template` — the Agent this panel is scoped to. The
@@ -109,7 +111,12 @@ Field notes:
   `run all` starts the job in the owning Agent's own runtime (routed through
   the Core when that Agent lives in another Worker) and reports the dispatch
   result: a refused or failed start is reported as such, never as a started
-  job.
+  job. The dispatch names a job id; it never carries a definition. The Core
+  resolves that id from its own Scheduler registry, requires the job to belong
+  to the Agent being started and the request to come from that Worker's active
+  connection, and the receiving Worker resolves the id again against its own
+  registry before running anything. A job that is missing, owned by someone
+  else, or sent from an inactive Worker is refused rather than executed.
 
 Errors: `401 not_authenticated`, `404 agent_not_found`,
 `400 command_catalog_query_invalid` (unsupported `panel`).

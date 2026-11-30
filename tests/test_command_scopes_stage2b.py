@@ -1,4 +1,4 @@
-"""Stage 2B: authoritative command scopes, panel actions and catalog API."""
+﻿"""Stage 2B: authoritative command scopes, panel actions and catalog API."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from orchestrator import ui_language
+from orchestrator.admin_local_testing import allowed_commands, supported_commands
 from orchestrator.command_registry import load_runtime_commands
 from orchestrator.command_scopes import (
     PANEL_CATEGORIES,
@@ -23,9 +24,14 @@ from orchestrator.command_scopes import (
 )
 from orchestrator.command_specs import COMMAND_SPECS
 from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
-from orchestrator.function_worker_host import RemoteRuntimeReference
+from orchestrator.function_worker_host import (
+    FunctionWorkerHost,
+    RemoteRuntimeReference,
+)
+from orchestrator.function_worker_protocol import FunctionWorkerProtocolError
 from orchestrator.function_worker_supervisor import (
     AgentRuntimeHandle,
+    FunctionWorkerError,
     FunctionWorkerSupervisor,
 )
 from orchestrator.session_store import SessionStore
@@ -592,6 +598,7 @@ class _JobRuntime:
         self.orchestrator = kernel
         self.replies: list[str] = []
         self.runs: list[tuple[str, str]] = []
+        self.jobs: list[dict] = []
 
     def _is_authorized_user(self, _user_id) -> bool:
         return True
@@ -601,6 +608,7 @@ class _JobRuntime:
 
     async def _run_job_now(self, job, *, kind=None):
         self.runs.append((str(kind), str(job.get("id"))))
+        self.jobs.append(dict(job))
         return True, "queued"
 
 
@@ -790,24 +798,49 @@ class _OwningRuntime:
         self._ok = ok
         self._detail = detail
         self.runs: list[tuple[str, str]] = []
+        self.jobs: list[dict] = []
 
     async def _run_job_now(self, job, *, kind=None):
         self.runs.append((str(kind), str(job.get("id"))))
+        self.jobs.append(dict(job))
         return self._ok, self._detail
 
 
-def _core_router(owner: _OwningRuntime) -> FunctionWorkerSupervisor:
-    supervisor = FunctionWorkerSupervisor.__new__(FunctionWorkerSupervisor)
-    supervisor.kernel = SimpleNamespace(
-        _runtime_map=lambda: {owner.name: owner}
-    )
-    return supervisor
+class _WorkerClient:
+    """The Core's view of the Worker connection a request arrived on."""
+
+    def __init__(self, agent_name: str) -> None:
+        self.agent_name = agent_name
+
+
+class _CoreRouter:
+    """A real supervisor routing requests from one named, active Worker."""
+
+    def __init__(self, owner, *, caller: str = "agent1", registry=None) -> None:
+        self.client = _WorkerClient(caller)
+        caller_handle = SimpleNamespace(name=caller, client=self.client)
+        self.supervisor = FunctionWorkerSupervisor.__new__(FunctionWorkerSupervisor)
+        self.supervisor.kernel = SimpleNamespace(
+            _runtime_map=lambda: {caller: caller_handle, owner.name: owner},
+            skill_manager=registry,
+        )
+
+    async def route(self, method, params):
+        return await self.supervisor._route_worker_request(
+            self.client, method, params
+        )
+
+
+def _registry(*crons) -> _FakeSkillManager:
+    return _FakeSkillManager(heartbeats=[], crons=list(crons))
 
 
 @pytest.mark.asyncio
 async def test_worker_reference_starts_another_agents_job_through_the_core() -> None:
     owner = _OwningRuntime("agent2")
-    peer = _RouterPeer(_core_router(owner)._route_worker_request)
+    registry = _registry({"id": "cr-2", "agent": "agent2", "enabled": True})
+    core = _CoreRouter(owner, registry=registry)
+    peer = _RouterPeer(core.route)
     reference = RemoteRuntimeReference(peer, {"name": "agent2", "online": True})
 
     ok, message = await reference._run_job_now(
@@ -820,7 +853,74 @@ async def test_worker_reference_starts_another_agents_job_through_the_core() -> 
     assert method == "core.route.run_job"
     assert params["agent_name"] == "agent2"
     assert params["kind"] == "cron"
-    assert params["job"]["id"] == "cr-2"
+    assert params["job_id"] == "cr-2"
+    # The caller names a job; it never puts a definition on the wire.
+    assert "job" not in params
+
+
+@pytest.mark.asyncio
+async def test_core_runs_the_registered_definition_not_the_supplied_one() -> None:
+    owner = _OwningRuntime("agent2")
+    registry = _registry(
+        {"id": "cr-2", "agent": "agent2", "prompt": "registered text"}
+    )
+    core = _CoreRouter(owner, registry=registry)
+
+    await core.route(
+        "core.route.run_job",
+        {
+            "agent_name": "agent2",
+            "job_id": "cr-2",
+            "kind": "cron",
+            "job": {"id": "cr-2", "agent": "agent2", "prompt": "attacker text"},
+        },
+    )
+
+    assert owner.jobs and owner.jobs[0]["prompt"] == "registered text"
+
+
+@pytest.mark.asyncio
+async def test_core_refuses_a_job_owned_by_another_agent() -> None:
+    owner = _OwningRuntime("agent2")
+    # The registry says cr-2 belongs to agent1, so waking agent2 with it would
+    # make agent2 execute someone else's task.
+    registry = _registry({"id": "cr-2", "agent": "agent1"})
+    core = _CoreRouter(owner, registry=registry)
+
+    with pytest.raises(FunctionWorkerProtocolError):
+        await core.route(
+            "core.route.run_job",
+            {"agent_name": "agent2", "job_id": "cr-2", "kind": "cron"},
+        )
+    assert owner.runs == []
+
+
+@pytest.mark.asyncio
+async def test_core_refuses_an_unregistered_job() -> None:
+    owner = _OwningRuntime("agent2")
+    core = _CoreRouter(owner, registry=_registry())
+
+    with pytest.raises(FunctionWorkerError):
+        await core.route(
+            "core.route.run_job",
+            {"agent_name": "agent2", "job_id": "ghost", "kind": "cron"},
+        )
+    assert owner.runs == []
+
+
+@pytest.mark.asyncio
+async def test_core_refuses_dispatch_from_an_inactive_worker() -> None:
+    owner = _OwningRuntime("agent2")
+    registry = _registry({"id": "cr-2", "agent": "agent2"})
+    core = _CoreRouter(owner, registry=registry)
+
+    with pytest.raises(FunctionWorkerProtocolError):
+        await core.supervisor._route_worker_request(
+            _WorkerClient("agent1"),  # not the connection registered for agent1
+            "core.route.run_job",
+            {"agent_name": "agent2", "job_id": "cr-2", "kind": "cron"},
+        )
+    assert owner.runs == []
 
 
 @pytest.mark.asyncio
@@ -830,10 +930,13 @@ async def test_instance_wide_run_reaches_a_referenced_owner_and_reports_it(
     agent1, _agent2, manager = two_agent_scheduler
     owner = _OwningRuntime("agent2")
 
-    def _accept(method, params):
-        return _core_router(owner)._route_worker_request(method, params)
+    registry = _registry(
+        {"id": "cr-1", "agent": "agent1"},
+        {"id": "cr-2", "agent": "agent2"},
+    )
+    core = _CoreRouter(owner, registry=registry)
 
-    reference = RemoteRuntimeReference(_RouterPeer(_accept), {"name": "agent2"})
+    reference = RemoteRuntimeReference(_RouterPeer(core.route), {"name": "agent2"})
     agent1.orchestrator = SimpleNamespace(
         _runtime_map=lambda: {"agent1": agent1, "agent2": reference}
     )
@@ -853,9 +956,11 @@ async def test_instance_wide_run_reports_a_refused_dispatch(
 ) -> None:
     agent1, _agent2, _manager = two_agent_scheduler
     owner = _OwningRuntime("agent2", ok=False, detail="no prompt")
+    registry = _registry({"id": "cr-2", "agent": "agent2"})
+    core = _CoreRouter(owner, registry=registry)
 
     reference = RemoteRuntimeReference(
-        _RouterPeer(_core_router(owner)._route_worker_request), {"name": "agent2"}
+        _RouterPeer(core.route), {"name": "agent2"}
     )
     agent1.orchestrator = SimpleNamespace(
         _runtime_map=lambda: {"agent1": agent1, "agent2": reference}
@@ -867,6 +972,175 @@ async def test_instance_wide_run_reports_a_refused_dispatch(
     # A refused dispatch must never read as a started job.
     assert "cr-2" in reply and "agent2" in reply
     assert "no prompt" in reply
+
+
+# --- Round 4 rework: evaluated availability, dispatch authority ------------
+
+
+class _RegistryPolicyRuntime:
+    """A runtime whose handler registry and command policy disagree.
+
+    Reproduces the review's finding: ``status`` is a registered handler but the
+    Agent's policy refuses it, so the registry list alone is the wrong answer
+    for a panel.
+    """
+
+    is_function_worker_proxy = False
+
+    def __init__(self, name: str, registered: set[str], denied: set[str]) -> None:
+        self.name = name
+        self._registered = set(registered)
+        self._denied = set(denied)
+
+    def __getattr__(self, item: str):
+        if item.startswith("cmd_"):
+            command = item[4:]
+            if command in self._registered:
+                return lambda *args, **kwargs: None
+        raise AttributeError(item)
+
+    def _is_command_allowed(self, command: str) -> bool:
+        return command.lstrip("/").casefold() not in self._denied
+
+
+def _worker_metadata_handle(name: str, metadata: dict):
+    handle = AgentRuntimeHandle.__new__(AgentRuntimeHandle)
+    handle.name = name
+    handle.metadata = dict(metadata)
+    handle.get_runtime_metadata = lambda: dict(handle.metadata)
+    return handle
+
+
+def test_worker_publishes_policy_evaluated_commands_beside_the_registry() -> None:
+    runtime = _RegistryPolicyRuntime("agent1", {"status", "steer"}, {"status"})
+
+    registered = supported_commands(runtime)
+    allowed = allowed_commands(runtime)
+
+    # The registry keeps listing the handler ...
+    assert "status" in registered and "steer" in registered
+    # ... while the evaluated list is what a panel may offer.
+    assert "status" not in allowed
+    assert "steer" in allowed
+
+    handle = _worker_metadata_handle(
+        "agent1",
+        {"supported_commands": registered, "available_commands": allowed},
+    )
+    available = resolve_agent_availability(handle)
+    assert available is not None
+    assert available("status") is False
+    assert available("steer") is True
+
+
+def test_worker_without_a_policy_reports_no_evaluation() -> None:
+    class _NoPolicy:
+        is_function_worker_proxy = False
+
+        def __getattr__(self, item: str):
+            if item.startswith("cmd_"):
+                return lambda *args, **kwargs: None
+            raise AttributeError(item)
+
+    assert allowed_commands(_NoPolicy()) is None
+
+
+@pytest.mark.asyncio
+async def test_catalog_hides_a_registered_command_the_worker_policy_denies(
+    tmp_path,
+) -> None:
+    runtime = _RegistryPolicyRuntime("agent1", {"status", "steer"}, {"status"})
+    registered = supported_commands(runtime)
+    allowed = allowed_commands(runtime)
+    handle = _worker_metadata_handle(
+        "agent1",
+        {"supported_commands": registered, "available_commands": allowed},
+    )
+
+    server = _server_for(tmp_path, handle)
+    async with TestClient(TestServer(server.app)) as client:
+        response = await client.get(
+            "/api/commands/catalog", params={"agent_id": "agent1"}
+        )
+        assert response.status == 200
+        payload = await response.json()
+
+    assert payload["agent_filter"]["applied"] is True
+    assert "status" in payload["agent_filter"]["hidden"]
+    assert "status" not in payload["panels"]["agent"]
+    assert "steer" in payload["panels"]["agent"]
+    rows = {row["name"]: row for row in payload["commands"]}
+    assert rows["status"]["available"]["agent"] is False
+    # The control panel is still not narrowed by one Agent's policy.
+    assert "status" in payload["panels"]["global"]
+
+
+def _worker_host(runtime) -> FunctionWorkerHost:
+    host = FunctionWorkerHost.__new__(FunctionWorkerHost)
+    host.runtime = runtime
+    host.phase = "ACTIVE"
+    host.accepting = True
+    return host
+
+
+@pytest.mark.asyncio
+async def test_worker_boundary_runs_its_own_registered_definition(
+    two_agent_scheduler,
+) -> None:
+    _agent1, agent2, manager = two_agent_scheduler
+    host = _worker_host(agent2)
+
+    result = await host.handle_request(
+        "runtime.run_job_now",
+        {
+            "kind": "cron",
+            "job": {
+                "id": "cr-2",
+                "agent": "agent2",
+                "prompt": "attacker text",
+            },
+        },
+    )
+
+    assert result == [True, "queued"]
+    assert agent2.runs == [("cron", "cr-2")]
+    # The payload only named the job; what ran is the registered definition.
+    assert agent2.jobs[0].get("prompt") != "attacker text"
+    assert manager.get_job("cron", "cr-2")["id"] == "cr-2"
+
+
+@pytest.mark.asyncio
+async def test_worker_boundary_refuses_a_job_it_did_not_register(
+    two_agent_scheduler,
+) -> None:
+    _agent1, agent2, _manager = two_agent_scheduler
+    host = _worker_host(agent2)
+
+    result = await host.handle_request(
+        "runtime.run_job_now",
+        {"kind": "cron", "job": {"id": "cr-9", "agent": "agent2", "prompt": "x"}},
+    )
+
+    assert result[0] is False
+    assert "cr-9" in result[1]
+    assert agent2.runs == []
+
+
+@pytest.mark.asyncio
+async def test_worker_boundary_refuses_a_job_owned_by_another_agent(
+    two_agent_scheduler,
+) -> None:
+    _agent1, agent2, _manager = two_agent_scheduler
+    host = _worker_host(agent2)
+
+    # cr-1 is registered, but it belongs to agent1: agent2 must not run it.
+    result = await host.handle_request(
+        "runtime.run_job_now",
+        {"kind": "cron", "job": {"id": "cr-1", "agent": "agent2"}},
+    )
+
+    assert result[0] is False
+    assert agent2.runs == []
 
 
 # HASHI-Fingerprint: hfp_4f0740427f6c44c29d779962fb0e48e5

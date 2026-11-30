@@ -278,6 +278,37 @@ class WorkerBackgroundJobManagerFacade:
         return self._record(result)
 
 
+def _registered_job_for(
+    runtime: Any,
+    kind: Any,
+    job_id: str,
+) -> dict[str, Any] | None:
+    """This Worker's own definition of a scheduled job, or ``None``.
+
+    The receiving boundary must not execute a job definition handed to it: it
+    resolves the id against the registry this Agent owns and refuses anything
+    whose owner is someone else.  Returning ``None`` is a refusal, never a
+    fallback to the payload.
+    """
+
+    if not job_id:
+        return None
+    registry = getattr(runtime, "skill_manager", None)
+    resolver = getattr(registry, "get_job", None)
+    if not callable(resolver):
+        return None
+    try:
+        job = resolver(str(kind or ""), job_id)
+    except Exception:  # pragma: no cover - an unreadable registry is a refusal
+        return None
+    if not isinstance(job, Mapping):
+        return None
+    owner = str(getattr(runtime, "name", "") or "")
+    if str(job.get("agent") or "") != owner:
+        return None
+    return dict(job)
+
+
 class RemoteRuntimeReference:
     """Worker-side view of another Agent routed by the stable Core."""
 
@@ -378,9 +409,16 @@ class RemoteRuntimeReference:
         the dispatch result reportable instead of an AttributeError.
         """
 
+        # Name the job; let the Core resolve what will actually run from the
+        # Scheduler's registry.  Sending a definition would invite Core (or the
+        # owning Worker) to trust text this side chose.
         result = await self.peer.request(
             "core.route.run_job",
-            {"agent_name": self.name, "job": dict(job), "kind": kind},
+            {
+                "agent_name": self.name,
+                "job_id": str(job.get("id") or ""),
+                "kind": kind,
+            },
         )
         values = list(result or (False, ""))
         if not values:
@@ -1332,6 +1370,16 @@ class FunctionWorkerHost:
             commands = supported_commands(runtime)
         except Exception:
             commands = []
+        # ``commands`` is the handler registry, which other callers keep using
+        # as-is.  The Core's command catalog needs the extra step: the subset
+        # this Agent's own policy still allows, evaluated here where the policy
+        # actually lives.  ``None`` means "no policy to evaluate", not "deny".
+        try:
+            from orchestrator.admin_local_testing import allowed_commands
+
+            allowed = allowed_commands(runtime)
+        except Exception:
+            allowed = None
         try:
             from orchestrator.command_registry import runtime_registry_notices
 
@@ -1425,6 +1473,7 @@ class FunctionWorkerHost:
                     else {"profile": None, "profiles": []}
                 ),
                 "supported_commands": commands,
+                "available_commands": allowed,
                 "command_registry_notices": command_registry_notices,
                 "active_transfer": bool(runtime.has_active_transfer()),
                 "transfer_redirect": transfer_redirect_snapshot(runtime),
@@ -2200,10 +2249,22 @@ class FunctionWorkerHost:
             )
             return list(result)
         if method == "runtime.run_job_now":
-            result = await runtime._run_job_now(
-                dict(params.get("job") or {}),
-                kind=params.get("kind"),
+            # The definition that runs is this Worker's own registered one; the
+            # payload only names which job, so a request that arrives through
+            # any route cannot substitute its own text for a scheduled task.
+            received = params.get("job")
+            job_id = (
+                str(received.get("id") or "").strip()
+                if isinstance(received, Mapping)
+                else ""
             )
+            resolved = _registered_job_for(runtime, params.get("kind"), job_id)
+            if resolved is None:
+                return [
+                    False,
+                    f"Job {job_id or '?'} is not registered for this Agent",
+                ]
+            result = await runtime._run_job_now(resolved, kind=params.get("kind"))
             return list(result)
         if method == "runtime.invoke_scheduler_skill":
             result = await runtime.invoke_scheduler_skill(
