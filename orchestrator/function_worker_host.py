@@ -349,6 +349,7 @@ class RemoteRuntimeReference:
         request_id: str | None = None,
         purpose: str = "response",
         parse_mode: str | None = None,
+        publication_key: str | None = None,
     ) -> tuple[float, int]:
         result = await self.peer.request(
             "core.route.send_long_message",
@@ -359,6 +360,7 @@ class RemoteRuntimeReference:
                 "request_id": request_id,
                 "purpose": purpose,
                 "parse_mode": parse_mode,
+                **({"publication_key": publication_key} if publication_key else {}),
             },
         )
         values = list(result or (0.0, 0))
@@ -2174,6 +2176,11 @@ class FunctionWorkerHost:
                 request_id=params.get("request_id"),
                 purpose=str(params.get("purpose") or "response"),
                 parse_mode=params.get("parse_mode"),
+                **(
+                    {"publication_key": str(params["publication_key"])}
+                    if params.get("publication_key")
+                    else {}
+                ),
             )
             return list(result)
         if method == "runtime.run_job_now":

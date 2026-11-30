@@ -11547,6 +11547,7 @@ class FlexibleAgentRuntime:
         frontend_owner_id: str | None = None,
         frontend_outbox: bool = False,
         include_canonical_text: bool = True,
+        publication_key: str | None = None,
     ):
         return await runtime_delivery.send_long_message(
             self,
@@ -11561,6 +11562,7 @@ class FlexibleAgentRuntime:
             frontend_owner_id=frontend_owner_id,
             frontend_outbox=frontend_outbox,
             include_canonical_text=include_canonical_text,
+            publication_key=publication_key,
         )
 
     async def typing_loop(

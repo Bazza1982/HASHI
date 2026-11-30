@@ -10466,6 +10466,41 @@ class SessionStore:
             ).fetchall()
         return [self._message_dict(row) for row in reversed(rows)]
 
+    def latest_visible_assistant_replies(
+        self,
+        session_id: str,
+        *,
+        owner_id: str | None = None,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Return canonical Agent replies, newest first, for exact replay.
+
+        Only what the Agent actually said in the current context generation
+        qualifies: presentation-only cards, command output and handoff plumbing
+        are excluded by role, visibility and history eligibility.  The canonical
+        content parts are returned intact so the caller can replay text and the
+        attachments the reply carried.
+        """
+
+        session = self.get_session(session_id, owner_id=owner_id)
+        generation = int(session["context_generation"])
+        bounded = max(1, min(int(limit), 50))
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT m.*, r.request_id, r.state AS run_state
+                FROM messages AS m
+                LEFT JOIN runs AS r ON r.run_id = m.run_id
+                WHERE m.session_id = ? AND m.context_generation = ?
+                  AND m.role = 'assistant' AND m.visibility = 'visible'
+                  AND m.history_eligible = 1
+                ORDER BY m.ordinal DESC
+                LIMIT ?
+                """,
+                (str(session_id), generation, bounded),
+            ).fetchall()
+        return [self._message_dict(row) for row in rows]
+
     @staticmethod
     def _agent_history_boundary(row: Mapping[str, Any]) -> dict[str, Any]:
         """Return the stable, internal ordering key for one visible message."""

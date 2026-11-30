@@ -91,7 +91,7 @@ configuration, transition, migration, and regression contract.
 - `/delay <minutes> <message>` — persist a FUTURE message and append it to this agent's normal FIFO when due; `/delay list` and `/delay cancel <id>` inspect or cancel records
 - `/queue [list|show <id>|cancel <id>|clear|history]` — inspect or manage READY and FUTURE pending requests without interrupting the active task
 - `/recall [count]` — remove all or the newest `count` pending requests across READY and FUTURE without changing cron, heartbeat, nudge, or automation jobs
-- `/resend` — replay the previous model or Bridge output without model work
+- `/resend` — resend my last reply in this Session, with its attachments, without model work
 - `/model` — switch model (inline keyboard), then optionally choose or keep effort when the model supports it
 - `/mode [fixed|flex]` — switch working mode; `/mode memory+` only enables Memory+ and keeps the current mode
 - `/language [en|zh|default]` — choose the HASHI interface language for this user across all agents. The setting applies to Telegram command menus, buttons, common cards, and system notices, without translating agent replies, terminal output, transcripts, or logs.
