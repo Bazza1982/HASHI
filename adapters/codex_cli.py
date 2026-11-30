@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import sqlite3
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -174,6 +175,10 @@ class CodexCLIAdapter(BaseBackend):
         self.tool_registry = None
         self._hashi_mcp_enabled = False
         self._native_hook_supported = False
+        # One request's question decision, resolved before its Gateway is
+        # written and consumed by the turn's own execution.
+        self._question_channels: dict[str, dict] = {}
+        self._question_channel_lock = threading.Lock()
 
     def _should_use_stdin_transport(self, prompt: str) -> bool:
         if (
@@ -864,30 +869,104 @@ class CodexCLIAdapter(BaseBackend):
             raise ValueError('Codex question Run scope is not active')
         return RunQuestions(store)
 
+    def _question_channel_cache(self) -> dict[str, dict]:
+        cache = getattr(self, "_question_channels", None)
+        if cache is None:
+            cache = {}
+            self._question_channels = cache
+            self._question_channel_lock = threading.Lock()
+        return cache
+
+    def _take_question_channel(self, request_id):
+        key = str(request_id or "")
+        cache = self._question_channel_cache()
+        lock = getattr(self, "_question_channel_lock", None)
+        if lock is None:
+            return cache.pop(key, None) if key else None
+        with lock:
+            return cache.pop(key, None) if key else None
+
+    def reserve_question_channel(self, request_id):
+        """Resolve one turn's question capability before its Gateway is written.
+
+        The request-scoped HASHI Gateway is built before the provider starts, so
+        a turn that must run without interactive questions has to be known then:
+        its tool list must not offer ask_user/get_user_answer at all.
+        """
+        key = str(request_id or "")
+        cache = self._question_channel_cache()
+        lock = getattr(self, "_question_channel_lock", None)
+        cached = None
+        if key:
+            cached = cache.get(key) if lock is None else None
+            if lock is not None:
+                with lock:
+                    cached = cache.get(key)
+        return cached if cached is not None else self._probe_question_channel(key)
+
+    def _probe_question_channel(self, request_id):
+        """Probe the question database once; never let the probe kill the turn."""
+        from orchestrator.frontend_database import DatabaseWorkBusy
+        from orchestrator.run_questions import prepare_schema_in_background
+        key = str(request_id or "")
+        try:
+            state = {"service": self._run_question_service(key),
+                     "degradation": None, "error": None}
+        except DatabaseWorkBusy as exc:
+            # A busy question database costs this turn its question channel and
+            # nothing else; the work itself is unaffected.
+            self.logger.warning(
+                "Codex interactive questions degraded for %s: %s", request_id, exc
+            )
+            # The one-time migration keeps the Store budget, but only off the
+            # request path, so a later turn can ask again.
+            try:
+                prepare_schema_in_background(self._question_store(), log=self.logger)
+            except Exception as setup_exc:  # noqa: BLE001 - degradation is not fatal
+                self.logger.warning(
+                    "Codex question schema preparation could not start: %s", setup_exc
+                )
+            state = {
+                "service": None,
+                "degradation": {
+                    "reason": "question_storage_busy",
+                    "detail": str(exc) or "question write reservation busy",
+                },
+                "error": None,
+            }
+        except Exception as exc:  # noqa: BLE001 - re-raised at the turn's own entry
+            # A scope failure is a genuine error, not storage pressure. It is
+            # carried, not raised here, so the turn still fails at its own call.
+            state = {"service": None, "degradation": None, "error": exc}
+        cache = self._question_channel_cache()
+        lock = getattr(self, "_question_channel_lock", None)
+        if key:
+            if lock is None:
+                cache[key] = state
+            else:
+                with lock:
+                    if len(cache) > 64:
+                        cache.clear()
+                    cache[key] = state
+        return state
+
     def _question_service_for_turn(self, request_id):
-        """Reserve the question service, or run this turn without it.
+        """Consume this turn's question decision, or probe it when unprepared.
 
         Only the write-reservation phase reaches the busy branch: a granted
         reservation never raises DatabaseWorkBusy, so an executed or committed
-        effect still surfaces through its own exception unchanged.  A scope
-        failure (not this Agent's active Run) is a genuine error, not storage
-        pressure, and keeps propagating.
+        effect still surfaces through its own exception unchanged.
 
         A busy question database must not kill the turn: the work is unaffected
         by the missing question channel, so the turn degrades to the ordinary
         exec path and reports the degradation instead of dying.
         """
-        from orchestrator.frontend_database import DatabaseWorkBusy
-        try:
-            return self._run_question_service(request_id), None
-        except DatabaseWorkBusy as exc:
-            self.logger.warning(
-                "Codex interactive questions degraded for %s: %s", request_id, exc
-            )
-            return None, {
-                "reason": "question_storage_busy",
-                "detail": str(exc) or "question write reservation busy",
-            }
+        state = self._take_question_channel(request_id)
+        if state is None:
+            state = self._probe_question_channel(request_id)
+        if state.get("error") is not None:
+            raise state["error"]
+        return state.get("service"), state.get("degradation")
 
     def _event_log_writer(self) -> CodexEventLogWriter:
         return CodexEventLogWriter(
@@ -1249,8 +1328,10 @@ class CodexCLIAdapter(BaseBackend):
             image_paths=native_image_paths,
             native_hook_receipt=native_hook_receipt,
         )
-        question_service, question_degradation = self._question_service_for_turn(
-            request_id
+        # The question database is never touched on the event loop: a busy
+        # writer must cost this turn its question channel, not stall it.
+        question_service, question_degradation = await asyncio.to_thread(
+            self._question_service_for_turn, request_id
         )
         if question_service is not None:
             from adapters.codex_interactive import InteractiveTurn, app_server_command

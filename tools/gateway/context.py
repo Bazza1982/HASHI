@@ -104,6 +104,7 @@ class GatewayContext:
         *,
         backend: str = "her",
         additional_allowed_tools: set[str] | None = None,
+        excluded_tools: set[str] | None = None,
         media_roots: list[Path] | None = None,
         workbench_api_base_url: str = "",
         scheduler_api_base_url: str = "",
@@ -120,6 +121,9 @@ class GatewayContext:
         allowed_tools = set(registry._allowed)
         allowed_tools.update(additional_allowed_tools or set())
         allowed_tools.intersection_update(ALL_TOOL_NAMES)
+        # A request that lost a capability must not be handed it back: the
+        # exclusion applies before any scoped secret is minted for a tool.
+        allowed_tools.difference_update(excluded_tools or set())
         for tool_name in allowed_tools:
             required_secret_keys.update(_TOOL_SECRET_KEYS.get(tool_name, set()))
             if tool_name.startswith("obsidian_"):
@@ -273,6 +277,7 @@ def write_gateway_context(
     path: Path,
     *,
     additional_allowed_tools: set[str] | None = None,
+    excluded_tools: set[str] | None = None,
     media_roots: list[Path] | None = None,
     workbench_api_base_url: str = "",
     scheduler_api_base_url: str = "",
@@ -284,6 +289,7 @@ def write_gateway_context(
         registry,
         backend=backend,
         additional_allowed_tools=additional_allowed_tools,
+        excluded_tools=excluded_tools,
         media_roots=media_roots,
         workbench_api_base_url=workbench_api_base_url,
         scheduler_api_base_url=scheduler_api_base_url,

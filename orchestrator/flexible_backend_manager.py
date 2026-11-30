@@ -2701,7 +2701,10 @@ class FlexibleBackendManager:
                                 ],
                             },
                         )
-        invocation = self._refresh_tool_runtime_context(request_id)
+        excluded_tools = await self._question_tool_exclusion(request_id)
+        invocation = self._refresh_tool_runtime_context(
+            request_id, excluded_tools=excluded_tools
+        )
         try:
             return await self.current_backend.generate_response(
                 prompt,
@@ -2712,7 +2715,22 @@ class FlexibleBackendManager:
             if invocation is not None:
                 invocation.close()
 
-    def _refresh_tool_runtime_context(self, request_id: str):
+    async def _question_tool_exclusion(self, request_id: str):
+        """Decide which tools this request must not be offered.
+
+        The request-scoped Gateway is written before the provider starts, so a
+        turn that lost its question channel has to lose the tools too. The probe
+        touches a database, so it runs off the event loop.
+        """
+        reserve_questions = getattr(self.current_backend, "reserve_question_channel", None)
+        if not callable(reserve_questions):
+            return None
+        decision = await asyncio.to_thread(reserve_questions, request_id)
+        if isinstance(decision, dict) and decision.get("degradation"):
+            return {"ask_user", "get_user_answer"}
+        return None
+
+    def _refresh_tool_runtime_context(self, request_id: str, *, excluded_tools=None):
         registry = getattr(self.current_backend, "tool_registry", None)
         if registry is None:
             return
@@ -2833,6 +2851,7 @@ class FlexibleBackendManager:
                 self.current_backend,
                 backend=str(self.config.active_backend),
                 audit_context=context,
+                excluded_tools=excluded_tools,
             )
         registry.audit_context = context
         return None

@@ -108,6 +108,7 @@ def prepare_hashi_mcp(
     *,
     backend: str,
     audit_context: Mapping[str, Any] | None = None,
+    excluded_tools: set[str] | None = None,
 ) -> HashiMcpInvocation | None:
     registry = getattr(adapter, "tool_registry", None)
     if registry is None or not registry.allowed_tool_names():
@@ -163,6 +164,7 @@ def prepare_hashi_mcp(
             workbench_api_base_url=workbench_url,
             backend=backend,
             audit_context=request_audit,
+            excluded_tools=excluded_tools,
         )
         project_root = Path(adapter.global_config.project_root).resolve()
         server_script = project_root / "tools" / "gateway" / "mcp_stdio.py"
@@ -193,6 +195,7 @@ def prepare_hashi_mcp(
                 "context_path": str(context_path),
                 "exposed_tools": [
                     exposed_tool_name(name) for name in registry.allowed_tool_names()
+                    if name not in (excluded_tools or set())
                 ],
             },
             owner=adapter,

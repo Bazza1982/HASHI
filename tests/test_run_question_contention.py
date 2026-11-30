@@ -581,9 +581,9 @@ def test_codex_turn_degrades_instead_of_dying_when_the_question_lock_stays_held(
     from orchestrator import run_questions
 
     store, run, backend = _codex_question_turn_entry(tmp_path)
-    # Stand in for a setup budget that a persistent writer outlasts; the real
-    # budget is the Store's 30 s one, which must not be waited out here.
-    monkeypatch.setattr(run_questions, "QUESTION_SCHEMA_BUSY_TIMEOUT_MS", 100)
+    # Stand in for a request-path budget that a persistent writer outlasts; the
+    # real one is short by construction, never the Store's 30 s policy.
+    monkeypatch.setattr(run_questions, "QUESTION_SCHEMA_REQUEST_BUDGET_MS", 100)
     started = time.perf_counter()
     with writer_lock(store, seconds=3.0):
         service, degradation = backend._question_service_for_turn(run.request_id)
@@ -592,7 +592,7 @@ def test_codex_turn_degrades_instead_of_dying_when_the_question_lock_stays_held(
     assert service is None
     assert degradation == {
         "reason": "question_storage_busy",
-        "detail": "question write reservation busy",
+        "detail": "question schema initialization busy",
     }
     # Bounded: the reservation budget never becomes an open-ended wait.
     assert elapsed < 2.5, elapsed
@@ -630,19 +630,47 @@ def test_question_schema_setup_runs_once_per_database(tmp_path):
     assert not any("CREATE TABLE" in sql for sql in second_observed), second_observed
 
 
-def test_question_schema_setup_waits_on_the_store_budget_not_the_interactive_one(tmp_path):
-    """A release shortly after 200 ms must delay setup, not fail the turn."""
+def test_question_schema_setup_never_holds_a_request_for_the_store_budget(tmp_path):
+    """Contention costs a caller its question channel, never a 30 s stall.
+
+    The long budget still exists, but only for the off-path migration; a request
+    path (turn or interactive route) pays one short, bounded wait.
+    """
+    from orchestrator.frontend_database import DatabaseWorkBusy
+    from orchestrator.run_questions import ensure_schema
+
     db_path = tmp_path / "state" / "sessions.sqlite3"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     store = SessionStore(db_path, instance_id="TEST")
     started = time.monotonic()
-    # Longer than the interactive reservation budget (3 x 200 ms), far shorter
-    # than the Store budget, so only the schema policy can absorb it.
-    with writer_lock(store, seconds=1.2):
-        service = RunQuestions(store)
+    with writer_lock(store, seconds=3.0):
+        with pytest.raises(DatabaseWorkBusy):
+            RunQuestions(store)
     elapsed = time.monotonic() - started
-    assert service.store is store
-    assert 1.1 <= elapsed < 8.0, elapsed
+    # Far below the 3 s writer and nowhere near the Store's 30 s policy.
+    assert elapsed < 2.5, elapsed
+    with store._connection() as connection:
+        names = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert not {"run_questions", "run_question_preferences"} & names
+
+    # The one-time migration waits the writer out, off the request path.
+    completed = []
+
+    def migrate():
+        try:
+            ensure_schema(store, budget_seconds=10.0)
+            completed.append("created")
+        except Exception as error:  # noqa: BLE001 - surfaced by the assertion
+            completed.append(error)
+
+    with writer_lock(store, seconds=1.5):
+        migration = threading.Thread(target=migrate)
+        migration.start()
+        time.sleep(0.3)
+        assert migration.is_alive(), "the migration must wait, not fail"
+    migration.join(15)
+    assert completed == ["created"], completed
     with store._connection() as connection:
         names = {row[0] for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -676,13 +704,6 @@ def test_codex_turn_completes_while_the_question_database_is_locked(tmp_path, mo
         json.dumps({"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 2}}),
     ]
 
-    async def _create_subprocess_exec(*_args, **_kwargs):
-        proc = _HangingProc(lines)
-        proc.finish(0)
-        return proc
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _create_subprocess_exec)
-
     async def _no_external_mcp_servers():
         return ()
 
@@ -693,15 +714,39 @@ def test_codex_turn_completes_while_the_question_database_is_locked(tmp_path, mo
                           "args": [], "cwd": str(tmp_path)},
     )
     from orchestrator import run_questions
-    monkeypatch.setattr(run_questions, "QUESTION_SCHEMA_BUSY_TIMEOUT_MS", 100)
+    # Long enough that a wait on the event loop would be visible to the probe.
+    monkeypatch.setattr(run_questions, "QUESTION_SCHEMA_REQUEST_BUDGET_MS", 400)
+    launched = []
 
-    with writer_lock(store, seconds=1.0):
-        response = asyncio.run(adapter.generate_response("hello", request_id))
+    async def _counting_subprocess_exec(*args, **kwargs):
+        launched.append(args)
+        proc = _HangingProc(lines)
+        proc.finish(0)
+        return proc
 
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _counting_subprocess_exec)
+
+    async def turn():
+        loop = asyncio.get_running_loop()
+        started_at = time.monotonic()
+        delays = []
+        loop.call_later(0.04, lambda: delays.append(
+            round(time.monotonic() - started_at - 0.04, 3)))
+        response = await adapter.generate_response("hello", request_id)
+        return response, delays
+
+    with writer_lock(store, seconds=1.2):
+        response, delays = asyncio.run(turn())
+
+    assert delays, "the event loop never got to run while the probe waited"
+    # The question probe waits in a worker thread, never on the turn's loop.
+    assert max(delays) < 0.25, delays
     assert response.is_success is True
     assert "work done" in response.text
     assert CODEX_QUESTION_DEGRADED_NOTE in response.text
     assert response.stream_metadata["question_service_degraded"]["reason"] == "question_storage_busy"
+    # One turn, one provider launch: a busy question store never re-runs work.
+    assert len(launched) == 1, launched
     assert store.get_run(run.run_id)["state"] == "running"
     assert store.get_run_by_request(request_id)["state"] == "running"
 
@@ -711,3 +756,66 @@ def test_codex_turn_keeps_a_scope_failure_as_an_error(tmp_path):
     backend.config = SimpleNamespace(name="lily")
     with pytest.raises(ValueError, match="scope is not active"):
         backend._question_service_for_turn(run.request_id)
+
+
+@pytest.mark.asyncio
+async def test_degraded_turn_is_never_offered_the_question_tools(tmp_path):
+    """A turn that lost its question channel cannot ask once the lock frees."""
+    from tools.gateway.context import GatewayContext
+    from tools.registry import ToolRegistry
+
+    store, run, backend = _codex_question_turn_entry(tmp_path)
+    with writer_lock(store, seconds=2.0):
+        decision = backend.reserve_question_channel(run.request_id)
+    assert decision["degradation"]["reason"] == "question_storage_busy"
+
+    cfg = SimpleNamespace(bridge_home=tmp_path, project_root=tmp_path, instance_id="TEST")
+    audit = {"agent_name": "zelda", "request_id": run.request_id,
+             "instance_id": "TEST", "global_config": cfg}
+    registry = ToolRegistry(
+        allowed_tools=["ask_user", "get_user_answer", "file_list"],
+        workspace_dir=tmp_path, access_root=tmp_path,
+        secrets={"workbench_admin_token": SECRET}, audit_context=audit,
+    )
+    excluded = {"ask_user", "get_user_answer"}
+    # Positive control: this exact registry does hand out the question tools.
+    full = GatewayContext.from_registry(registry, backend="codex-cli")
+    assert excluded <= set(full.allowed_tools)
+    assert "run_question_token" in full.secrets
+
+    gateway = GatewayContext.from_registry(
+        registry, backend="codex-cli", excluded_tools=excluded
+    )
+    # Tool list and authority both disappear for this request only.
+    assert not excluded & set(gateway.allowed_tools)
+    assert "file_list" in gateway.allowed_tools
+    assert "run_question_token" not in gateway.secrets
+    assert "workbench_admin_token" not in gateway.secrets
+    child = gateway.build_registry()
+    assert not child.is_allowed("ask_user")
+    assert not child.is_allowed("get_user_answer")
+    refused = await child.execute("ask_user", spec(), "call-degraded")
+    assert refused.is_error
+    # The call entry refuses by itself; nothing reaches the question API.
+    assert "not in your allowed tools list" in str(refused.output)
+    with store._connection() as connection:
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "run_questions" in tables:
+            assert connection.execute("SELECT COUNT(*) FROM run_questions").fetchone()[0] == 0
+    await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_manager_strips_question_tools_when_the_question_store_is_busy(tmp_path):
+    """The exclusion is decided on a real held lock, before the Gateway exists."""
+    from orchestrator.flexible_backend_manager import FlexibleBackendManager
+
+    store, run, backend = _codex_question_turn_entry(tmp_path)
+    manager = FlexibleBackendManager.__new__(FlexibleBackendManager)
+    manager.current_backend = backend
+    with writer_lock(store, seconds=2.0):
+        assert await manager._question_tool_exclusion(run.request_id) == {
+            "ask_user", "get_user_answer"}
+    backend._question_channels.clear()
+    assert await manager._question_tool_exclusion(run.request_id) is None
