@@ -121,9 +121,18 @@ Test-Path "C:\Users\thene\projects\HASHI4\workspaces\rika\_retired\anatta_config
 
 ### 验收（三条必须同时成立）
 
-**第 1 条｜目标进程已加载目标版本**：取受影响进程自身的版本回执（`orchestrator/version_info.py` 输出的 `commit`／`build_time`／`generation_id`／`build_id`），与本 PR 合并后的目标提交逐项比对一致。
+**第 1 条｜目标进程已加载目标版本**：取受影响进程自身的版本回执（`orchestrator/version_info.py` 输出的 `commit`／`build_time`／`generation_id`／`build_id`），与**后续 BGE 代码卡的合并提交**逐项比对一致。
 
-**第 2 条｜该进程的启动时刻晚于热更新时刻**：从热更新回执拿到完成时间，再确认受影响进程的启动时间晚于它；若进程没换过，说明热更新没真正落到它身上，判未生效。
+目标版本一律取那张代码卡的合并提交，**不是**本清单 PR 的提交：本 PR 只增删文档，不产生任何进程版本；拿它当目标版本，等于要求进程报告一个不存在的版本。
+
+**第 2 条｜该进程确实被换过，且新进程的启动／采用晚于本次热更新的**发起**时刻**：
+
+1. **身份变化**（必须先成立）：`pid` 变了（`old_pid` → `new_pid`），Worker nonce 由旧值换成新值（`old_worker_nonce` → `expected_worker_nonce`），且 `generation_id`／`observed_generation_id` 等于本次提交的新代际（回执里的 `shared_generation_id`）。
+2. **时间关系**：Worker 自报的 `worker_started_at`／`worker_adopted_at` 晚于**热更新回执里的 `created_at`（操作发起时刻）**。
+
+**不得用 `finished_at` 作比较基准**。`orchestrator/reboot_manager.py` 的 `_finish()`（:3299-3368）是在**运行证据采集全部完成之后**才写 `finished_at`（:3350）；证据本身来自 :3043 `_replacement_worker_evidence()` → :3441 `worker.metadata`，其中就含 `worker_started_at`／`worker_adopted_at`（:3445-3446）。也就是说，一次**成功**的切换必然「新进程先启动、回执后完成」；用 `finished_at` 当基准，会把每一次成功发布和每一次成功回滚都判成未生效。
+
+回执来源：Core 的 `GET /api/runtime/reboot/operations/{operation_id}`（`orchestrator/workbench_api.py:1443`），可读到 `created_at`、`finished_at`、`shared_generation_id`、`status`、`lifecycle_state`。
 
 **第 3 条｜告警条数下降**：按进程统计，不要按全局扫。
 
@@ -200,15 +209,44 @@ Copy-Item "C:\ProgramData\HASHIWorkbenchNP\state\connections.json.bak-<时间戳
 
 ### 验收
 
+验收分两层，缺任一层即判未通过：
+
+- **A 层｜配置**：两份 `connections.json` 各自回读目标条目的 `enabled` 必须为 `false`；
+- **B 层｜运行态**：各实例的进程也已采纳（不是只改了文件）。`server/index.js:2051` 的探活只遍历 `enabled` 连接，所以「进程真的采纳了」才是噪声停止的起点，也是本项验收计时的起点。
+
 ```powershell
-# 回读启用状态
-(Get-Content "C:\ProgramData\HASHIWorkbenchV2\state\connections.json" -Raw | ConvertFrom-Json).connections |
-  ForEach-Object { "{0,-8} enabled={1}" -f $_.id, $_.enabled }
+# A 层：两份配置分别回读（生产 V2 与 NP，目标条目不同）
+$instances = @{
+  V2 = @{ cfg = "C:\ProgramData\HASHIWorkbenchV2\state\connections.json"; targets = @('hashi1','hashi2','hashi7') }
+  NP = @{ cfg = "C:\ProgramData\HASHIWorkbenchNP\state\connections.json";   targets = @('hashi1','hashi2') }
+}
+foreach ($k in $instances.Keys) {
+  $cfg = (Get-Content $instances[$k].cfg -Raw | ConvertFrom-Json).connections
+  $cfg | ForEach-Object { "{0,-6} {1,-8} enabled={2}" -f $k, $_.id, $_.enabled }
+  $still = $instances[$k].targets | Where-Object { $n = $_; ($cfg | Where-Object id -eq $n).enabled }
+  "{0}: 仍启用的目标 = {1}" -f $k, ($(if ($still) { $still -join ',' } else { '无（A 层通过）' }))
+}
 ```
 
-`ECONNREFUSED` 的验收**不能**用日志尾部窗口：旧错误会一直留在文件里，即使变更完全生效也会被判失败并触发回滚、把噪声重新打开。必须用「变更前记录游标 + 变更后只数游标之后的新增」，并且**生产 V2 与 NP 两份分别回读**。
+```powershell
+# B 层：各实例进程的实际连接状态（不带 probe 参数 → 只读，不触发探活）
+# 本机直连客户端（Host 为 127.0.0.1/localhost/::1、无 Origin/Referer）即满足
+# server/local_workbench_request.js:41-42 的本机判定，无需额外构造请求头。
+foreach ($u in "http://127.0.0.1:5176", "http://127.0.0.1:5185") {
+  try {
+    $state = Invoke-RestMethod -Uri "$u/api/hashi/connections" -TimeoutSec 10
+    $state.connections | ForEach-Object { "{0,-24} {1,-8} enabled={2}" -f $u, $_.id, $_.enabled }
+  } catch {
+    "{0}: B 层读取失败（{1}）→ 以该实例重启完成时刻为生效起点" -f $u, $_.Exception.Message
+  }
+}
+```
 
-变更前（先执行，把游标落盘）：
+B 层里目标条目全部为 `enabled=false` 的那个实例，才算「变更已生效」，才为它记生效起点。若拿不到 B 层结果（例如守卫拒绝），则以该实例**重启完成**的时刻为生效起点，并把这一替代写进记录。
+
+`ECONNREFUSED` 的验收**不能**用日志尾部窗口：旧错误会一直留在文件里，即使变更完全生效也会被判失败并触发回滚、把噪声重新打开。也不能用全实例共用一个时间点：本项是人工**逐条、逐实例**禁用，某实例还有目标处于启用时，它的探活本来就会正常落错误，共用起点会把这些合法记录算成本轮失败。必须「每实例各自的生效起点 + 该实例只数起点之后的新增」，且**生产 V2 与 NP 两份分别回读**。
+
+变更前（仅作取证基线，**不作为验收起点**；验收起点是上面 B 层的生效确认时刻）：
 
 ```powershell
 $instances = @{
@@ -221,35 +259,55 @@ foreach ($k in $instances.Keys) { $cursor[$k] = (Get-Item $instances[$k]).Length
   ConvertTo-Json -Depth 4 | Set-Content "C:\ProgramData\_ops-cleanup-probe-cursor.json" -Encoding utf8
 ```
 
-变更后观察 30 分钟，再执行（只统计游标之后、且 `at` 不早于 `t0` 的记录）：
+B 层确认某个实例生效后，立刻为该实例落一个**独立**的生效起点（每个实例一个文件，互不影响）：
+
+```powershell
+# 逐实例落生效起点：A 层（配置）与 B 层（进程）同时满足才记
+$instances = @{
+  V2 = @{ log = "C:\ProgramData\HASHIWorkbenchV2\state\logs\workbench-server-observability.jsonl"; targets = @('hashi1','hashi2','hashi7'); cfg = "C:\ProgramData\HASHIWorkbenchV2\state\connections.json"; api = "http://127.0.0.1:5176" }
+  NP = @{ log = "C:\ProgramData\HASHIWorkbenchNP\state\logs\workbench-server-observability.jsonl";   targets = @('hashi1','hashi2');          cfg = "C:\ProgramData\HASHIWorkbenchNP\state\connections.json";   api = "http://127.0.0.1:5185" }
+}
+foreach ($k in $instances.Keys) {
+  $cfg = (Get-Content $instances[$k].cfg -Raw | ConvertFrom-Json).connections
+  $still = $instances[$k].targets | Where-Object { $n = $_; ($cfg | Where-Object id -eq $n).enabled }
+  if ($still) { "{0}: 配置里仍有启用目标（{1}），不记起点" -f $k, ($still -join ','); continue }
+  try {
+    $live = (Invoke-RestMethod -Uri "$($instances[$k].api)/api/hashi/connections" -TimeoutSec 10).connections
+  } catch {
+    "{0}: 运行态读不到（{1}）→ 先重启该实例，确认后在重启完成时刻手工补记起点" -f $k, $_.Exception.Message; continue
+  }
+  $liveStill = $instances[$k].targets | Where-Object { $n = $_; ($live | Where-Object id -eq $n).enabled }
+  if ($liveStill) { "{0}: 配置已禁用但进程仍启用（{1}）→ 尚未生效，重启后再来" -f $k, ($liveStill -join ','); continue }
+  @{ instance = $k; effective_at = (Get-Date).ToUniversalTime().ToString("o") } |
+    ConvertTo-Json | Set-Content ("C:\ProgramData\_ops-cleanup-t0-$k.json") -Encoding utf8
+  "{0}: A+B 均满足，生效起点已落盘" -f $k
+}
+```
+
+每个实例生效后各观察 30 分钟，再按**各自**的起点计数（只用该实例自己的起点，不用另一个实例的、也不用全局 t0）：
 
 ```powershell
 $instances = @{
   V2 = "C:\ProgramData\HASHIWorkbenchV2\state\logs\workbench-server-observability.jsonl"
   NP = "C:\ProgramData\HASHIWorkbenchNP\state\logs\workbench-server-observability.jsonl"
 }
-$probe = Get-Content "C:\ProgramData\_ops-cleanup-probe-cursor.json" -Raw | ConvertFrom-Json
-$t0 = [datetime]::Parse($probe.t0).ToUniversalTime()
 foreach ($k in $instances.Keys) {
+  $stampFile = "C:\ProgramData\_ops-cleanup-t0-$k.json"
+  if (-not (Test-Path $stampFile)) { "{0}: 尚无生效起点，跳过（未生效不参与判定）" -f $k; continue }
+  $t0 = [datetime]::Parse((Get-Content $stampFile -Raw | ConvertFrom-Json).effective_at).ToUniversalTime()
   $f = $instances[$k]
-  $start = [long]$probe.cursor.PSObject.Properties[$k].Value
-  if ((Get-Item $f).Length -lt $start) { $start = 0 }   # 文件轮转过则从头读，仍按时间过滤
-  $fs = [IO.File]::Open($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-  try {
-    [void]$fs.Seek($start, [IO.SeekOrigin]::Begin)
-    $sr = New-Object IO.StreamReader($fs)
-    try { $text = $sr.ReadToEnd() } finally { $sr.Dispose() }
-  } finally { $fs.Dispose() }
-  $hits = @($text -split "`r?`n" | Where-Object { $_ -match 'ECONNREFUSED' } | ForEach-Object {
+  $hits = @(Get-Content $f | Where-Object { $_ -match 'ECONNREFUSED' } | ForEach-Object {
       try { $_ | ConvertFrom-Json } catch { $null }
     } | Where-Object { $_ -and ([datetime]$_.at).ToUniversalTime() -ge $t0 })
-  "{0}: 游标之后新增 ECONNREFUSED = {1}" -f $k, $hits.Count
+  "{0}: 生效起点之后新增 ECONNREFUSED = {1}（起点 {2:o}）" -f $k, $hits.Count, $t0
 }
 ```
 
-期望：V2 与 NP 都为 0。任一份不为 0 判失败，按回滚步骤恢复。
+期望：**已生效的两个实例各自为 0**。任一已生效实例不为 0 判失败，按回滚步骤恢复；尚未生效（无起点文件）的实例不参与判定。
 
-**归因说明**：日志记录里没有连接身份字段（`details` 只有 `method`／`target`／`cause_code` 等，`target` 是上游路径而非 `connection_id`），所以无法按连接名过滤。本项之所以成立，前提是**三条死连接一次性全部禁用**：此后同窗口内任何新增 `ECONNREFUSED`，都只能来自仍在启用的六条连接，属真问题而非历史噪声，按失败处理。
+**边界如实写明**：起点之前、该实例仍有目标处于启用时产生的 `ECONNREFUSED` 属**合法**记录，既不计入失败，也不作为「噪声已止」的证据——它们只保留在取证基线里。
+
+**归因说明**：日志记录里没有连接身份字段（`details` 只有 `method`／`target`／`cause_code` 等，`target` 是上游路径而非 `connection_id`），所以无法按连接名过滤。本项之所以成立，前提是**按实例**把该实例的目标连接全部禁用并确认进程已采纳：此后该实例起点之后任何新增 `ECONNREFUSED`，都只能来自它仍在启用的连接，属真问题而非历史噪声，按失败处理。跨实例的计数互不干扰：V2 的起点不影响 NP 的判定，反之亦然。
 
 ---
 
@@ -293,21 +351,46 @@ curl.exe -s -i https://remote.barryli.phd/healthz
 
 #### 第 ② 段｜HASHI4 客户端实际 ready
 
-`GET /exchange/status` 在本机 Remote 上（HASHI4：`127.0.0.1:8771`），但它要求回环来源**且**共享令牌证明（`remote/api/server.py:4689-4708`）：
+`GET /exchange/status` 在本机 Remote 上（HASHI4：`127.0.0.1:8771`）：路由在 `remote/api/server.py:4672-4684`，要求回环来源**且**共享令牌证明（同文件 `:4645-4658`，缺失时 `401 Shared token required`）。
 
 ```powershell
 curl.exe -s http://127.0.0.1:8771/exchange/status
 ```
 
-- 取消用配置（`enabled=false`）时该接口返回 **503** 且 `{"state":"disabled"}` —— 这是「未恢复」，必须原样记录。
-- 朴素 curl 不带共享令牌证明会得到 **401 `Shared token required`** —— 这是「证据未取得」，同样不算恢复。
-- 取得证据的前提：按 `remote/security/auth.py` 的共享令牌证明机制构造请求（或用已持有该令牌的本机客户端发起），记录返回正文。
+**判据必须用该接口真实返回的字段，不要用 `ready`**——`remote/exchange_transport.py:152-196` 的 `status()` 里没有 `ready` 字段，写成 `ready=true` 的条件永远无法满足。实际字段是：
 
-判据：返回正文里 `ready` 为 `true`、`routes_stale` 为 `false`。禁用状态或 401 一律判未恢复。
+| 字段 | 含义 | 恢复时需要 |
+| --- | --- | --- |
+| `ok` | 接口是否正常返回 | `true` |
+| `enabled` | 该端配置是否启用 Exchange | `true` |
+| `connected` | 握手是否已就绪 | `true` |
+| `state` | `ready`／`disconnected`／`disabled` | `ready` |
+| `routes_stale` | 路由授权是否已过期 | `false` |
+| `authority_id`／`registered_instance_id`／`instance_alias` | 对端身份 | 原样留档 |
+| `connection_epoch`／`connected_at` | 本次连接代际与建立时刻 | 原样留档 |
+| `capabilities` | 协商到的能力（含授权路由能力） | 原样留档 |
+| `last_error_code` | 最近一次失败码 | 原样留档 |
+
+**两种「disabled」形态要分清**：
+
+- **transport 未装配**（`_exchange_transport is None`）→ 该路由返回 **503**，正文 `{"ok":false,"state":"disabled","error":"Exchange transport unavailable"}`；
+- **transport 已装配、但配置关闭** → 返回 **200**，正文 `enabled=false`、`connected=false`、`state="disabled"`。
+
+所以判未恢复的正确写法是「`state != "ready"` 或 `enabled=false`」，而不是「看到 503 才是禁用」。带 `routes_stale=true` 同样判未恢复。
+
+朴素 curl 不带共享令牌证明会得到 `401 Shared token required` —— 这是「证据未取得」，不算恢复，也不算恢复失败；取得证据的前提是按 `remote/security/auth.py` 的共享令牌证明机制构造请求（或用已持有该令牌的本机客户端发起），并原样记录返回正文。
 
 #### 第 ③ 段｜已授权消息路由
 
-从第 ② 段的 `authorized_routes` 里确认存在 HASHI4 参与的收发双向授权（记录 route id 与两端 instance）；若条件允许，再记录一次真实投递的 route id 与两端回执。查不到 HASHI4 参与的授权，判「连上但用不了」，不得算恢复。
+`authorized_routes` 是**该端自己的出站视图**：`remote/exchange_transport.py:182-189` 给的是 `to`（对端地址）、`message_kinds`、`available`，**没有 route id**。它只说明「本端被授权向谁发什么」，不能证明反方向，也不能证明真实投递。
+
+所以双向授权必须**按方向、按端**分别取证：
+
+1. **HASHI4 → 对端**：HASHI4 自己的 `/exchange/status` 里，`authorized_routes` 必须存在 `to` 指向对端、`available=true` 的条目；同时记录 `authorized_routes_supported`、`routes_grant_revision`、`routes_refreshed_at`、`routes_observed_at`（授权版本与刷新时刻，替代并不存在的 route id）。
+2. **对端 → HASHI4**：到**对端自己的** Remote 上取同一接口的 `authorized_routes`，确认其中存在 `to` 指向 HASHI4 且 `available=true` 的条目。对端的取法与第 ② 段相同（回环来源 + 共享令牌证明）。
+3. **授权侧佐证（可选但有据可查）**：在 Exchange origin 上跑 `pilot-status`（`src/hashi_exchange/cli.py` 的 `pilot-status`），记录 `enabled_grants`、`enabled_grant_routes`、`active_grant_routes` 三个计数；它们来自 `pilot.py:707-733` 的 `grants` 表，是授权事实的来源，但只是计数，不能替代 1、2 两向的具体条目。
+
+**真实投递证据要单独记录，不能当授权证据**：发一条消息（拿到 `message_id` 与对端回执）说明链路可用，但它不证明双向授权存在；反过来，两向授权齐全也不证明投递成功。两者分开列，缺任一向的授权条目即判「连上但用不了」，不得算恢复。
 
 #### 汇总口径
 
