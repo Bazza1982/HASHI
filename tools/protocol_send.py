@@ -177,6 +177,7 @@ def _build_message_payload(
     idempotency_key: str | None = None,
     message_type: str = "agent_message",
     in_reply_to: str | None = None,
+    reply_policy: str | None = None,
 ) -> dict:
     mid = message_id or f"msg-{uuid.uuid4().hex[:16]}"
     orig = originated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -199,6 +200,7 @@ def _build_message_payload(
         "route_trace": [source_instance],
         "created_at": orig,
         "in_reply_to": in_reply_to,
+        **({"reply_policy": reply_policy} if reply_policy else {}),
     }
 
 
@@ -258,6 +260,7 @@ def _record_outbound_correlation_via_sidecar(
         "from_agent": payload.get("from_agent"),
         "to_instance": payload.get("to_instance"),
         "to_agent": payload.get("to_agent"),
+        "reply_policy": payload.get("reply_policy"),
         "state": state,
     }
     if result is not None:
@@ -292,6 +295,7 @@ def _record_outbound_correlation_file(payload: dict, *, state: str, result: dict
             "from_agent": payload.get("from_agent"),
             "to_instance": payload.get("to_instance"),
             "to_agent": payload.get("to_agent"),
+            "reply_policy": payload.get("reply_policy"),
             "state": state,
             **({"result": result} if result is not None else {}),
         },
@@ -758,6 +762,7 @@ def send_protocol_message(
     idempotency_key: str | None = None,
     message_type: str = "agent_message",
     in_reply_to: str | None = None,
+    reply_policy: str | None = None,
     timeout: int = 10,
 ) -> bool:
     cfg = _load_config()
@@ -786,6 +791,7 @@ def send_protocol_message(
         idempotency_key=idempotency_key,
         message_type=message_type,
         in_reply_to=in_reply_to,
+        reply_policy=reply_policy,
     )
     selected_credentials = list(private_credential_ids or [])
     selected_resources = list(authorization_resources or [])
@@ -973,3 +979,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+# HASHI-Fingerprint: hfp_9078080fd7d64fda8caddf9eef06a043

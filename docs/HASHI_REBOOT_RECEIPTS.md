@@ -78,6 +78,13 @@ useful retry condition. A terminal safety rejection is the delivered command's
 outcome; it must not turn the submitted command row into a chat send failure.
 4. The terminal outcome is saved before notification delivery. Delivery never
    changes that outcome and never runs the operation again.
+5. After a forced reboot is abandoned, a stop that settles late can return its
+   work to the original Worker. Its outcome is merged into the latest valid
+   recovery manifest. If the manifest cannot be read, validated or updated,
+   preserve it and the original stop records. Retry only the disk update
+   within the existing settle window. The confirmed Worker counts appear in
+   the per-Agent receipt with `manifest_recorded: false` if the update remains
+   unavailable. The operation summary retains the last recorded counts.
 
 | Lifecycle state | Required evidence | User meaning |
 |---|---|---|

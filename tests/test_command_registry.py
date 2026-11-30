@@ -109,8 +109,8 @@ def test_runtime_command_registry_loads_external_private_commands(monkeypatch, t
 
     commands = {command.name: command for command in load_runtime_commands()}
 
-    assert commands["rebuild"].description == "已停用的 /rebuild 提示"
-    assert commands["compact"].description.startswith("Compact eligible HERV3 history")
+    assert "rebuild" not in commands
+    assert "compact" not in commands
     assert "private_sample" in commands
     assert any(command.command == "private_sample" for command in runtime_bot_commands())
 
@@ -436,7 +436,7 @@ def test_admin_supported_commands_include_runtime_bound_native_commands():
 
     assert "mode" in commands
     assert "notepad" in commands
-    assert "brain" in commands
+    assert "brain" not in commands
 
 
 @pytest.mark.asyncio

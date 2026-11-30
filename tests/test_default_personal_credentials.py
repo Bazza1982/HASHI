@@ -14,7 +14,7 @@ def test_personal_install_prepares_instance_credentials_once(tmp_path, monkeypat
     path = tmp_path / "secrets.json"
     path.write_text(json.dumps(initial), encoding="utf-8")
     first = ensure_local_api_credential(
-        read_config_json(path), profile="personal", remote_runtime_sids=(),
+        read_config_json(path), profile="personal", instance_root=tmp_path, remote_runtime_sids=(),
     )
     assert len(first["hashi_remote_shared_token"]) >= 48
     assert len(first["workbench_admin_token"]) >= 48
@@ -22,7 +22,7 @@ def test_personal_install_prepares_instance_credentials_once(tmp_path, monkeypat
     assert all(first[key] == value for key, value in initial.items())
     published = path.read_bytes()
     again = ensure_local_api_credential(
-        read_config_json(path), profile="personal", remote_runtime_sids=(),
+        read_config_json(path), profile="personal", instance_root=tmp_path, remote_runtime_sids=(),
     )
     assert dict(again) == dict(first)
     assert path.read_bytes() == published
@@ -33,7 +33,7 @@ def test_environment_network_key_is_not_copied_into_instance_file(tmp_path, monk
     path = tmp_path / "secrets.json"
     path.write_text("{}", encoding="utf-8")
     result = ensure_local_api_credential(
-        read_config_json(path), profile="personal", remote_runtime_sids=(),
+        read_config_json(path), profile="personal", instance_root=tmp_path, remote_runtime_sids=(),
     )
     assert result["workbench_admin_token"]
     assert "hashi_remote_shared_token" not in result
@@ -48,7 +48,7 @@ def test_invalid_existing_credential_is_reported_without_overwriting(tmp_path, m
     path.write_text(original, encoding="utf-8")
     with pytest.raises(ValueError, match=field):
         ensure_local_api_credential(
-            read_config_json(path), profile="personal", remote_runtime_sids=(),
+            read_config_json(path), profile="personal", instance_root=tmp_path, remote_runtime_sids=(),
         )
     assert path.read_text(encoding="utf-8") == original
 
@@ -58,9 +58,9 @@ def test_personal_credential_bootstrap_keeps_revision_conflicts_and_enterprise_p
     path = tmp_path / "secrets.json"
     path.write_text("{}", encoding="utf-8")
     snapshot = read_config_json(path)
-    assert ensure_local_api_credential(snapshot, profile="enterprise", remote_runtime_sids=()) is snapshot
+    assert ensure_local_api_credential(snapshot, profile="enterprise", instance_root=tmp_path, remote_runtime_sids=()) is snapshot
     assert path.read_text(encoding="utf-8") == "{}"
     path.write_text('{"concurrent": "winner"}', encoding="utf-8")
     with pytest.raises(ConfigConflictError):
-        ensure_local_api_credential(snapshot, profile="personal", remote_runtime_sids=())
+        ensure_local_api_credential(snapshot, profile="personal", instance_root=tmp_path, remote_runtime_sids=())
     assert json.loads(path.read_text(encoding="utf-8")) == {"concurrent": "winner"}

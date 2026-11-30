@@ -370,7 +370,9 @@ def test_delete_preserves_remote_credential_reader(tmp_path, monkeypatch, separa
     preview = service.preview("momo")
     result = service.delete("momo", preview_token=preview.preview_token, confirmed_agent_id="momo")
     assert result["ok"]
-    assert resolved == [paths.bridge_home]
+    # The credential publication resolves the instance it writes into; the
+    # preceding agents.json publication resolves its own document root.
+    assert resolved[-1] == paths.bridge_home
     if readers:
         assert protection == [readers]
     assert json.loads(paths.secrets_path.read_text(encoding="utf-8")) == {
@@ -401,12 +403,12 @@ def test_delete_reports_pending_when_credential_publication_fails(tmp_path, monk
     if failure_mode == 'publication':
         monkeypatch.setattr(deletion, "write_config_json", fail_secret)
     else:
-        from orchestrator import workbench_auth
-
+        # Fail only this module's credential publication: the agents.json
+        # publication resolves its principal through the declaration policy.
         def fail_principal(root):
             raise RuntimeError('synthetic principal lookup failure')
 
-        monkeypatch.setattr(workbench_auth, '_windows_remote_runtime_sids', fail_principal)
+        monkeypatch.setattr(deletion, 'resolve_remote_runtime_sids', fail_principal)
     service = AgentDeletionService(paths)
     preview = service.preview("momo")
     with pytest.raises(CleanupPendingError) as error:

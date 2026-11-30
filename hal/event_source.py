@@ -27,10 +27,23 @@ EVENT_SYSTEM_IDLE = "#system_idle"
 EVENT_WHITEBOARD_STAGE = "#whiteboard_stage"
 FEED_KIND_WHITEBOARD_STAGE = "whiteboard.stage"
 
+# Derived context event: HAL raises it itself on the board transition that
+# exhausts a card's rework round budget, and only while the card is still
+# allowed its ONE automatic takeover. It is not a feed kind, because it has no
+# independent source: without the transition that spent the last round there is
+# no card context to carry.
+EVENT_REWORK_EXHAUSTED = "#rework_exhausted"
+
 # Which durable source a trigger came from. Two cursors stay independent so a
 # slow whiteboard read can never rewind the Agent Run feed (or the reverse).
 SOURCE_FEED = "feed"
 SOURCE_WHITEBOARD = "whiteboard"
+
+# Board accounts that identify a connection, not a person: every LAN/HMAC
+# client writes the same id, so the real person is only in ``actor_display``.
+# The label derived from it is for routing only and is never an authorization
+# claim.
+SHARED_BOARD_ACTORS = frozenset({"lan-shared"})
 
 # Agent-scoped events mapped 1:1 from real feed kinds. The feed projects the
 # raw kind into "agent.run.*"; both spellings map to the same HAL event.
@@ -102,18 +115,49 @@ def feed_event_hal_event(event: Mapping[str, Any]) -> HalTrigger | None:
     )
 
 
+def attributable_actor(event: Mapping[str, Any]) -> tuple[str, str]:
+    """Return ``(routing label, source)`` for the person behind a transition.
+
+    LAN/HMAC board clients all write the same shared account into ``actor``, so
+    the real person is only in the self-declared ``actor_display``. That label
+    is usable as a *routing* label and nothing else: it is unverified and must
+    never grant rights. When no person can be attributed the result is empty,
+    so an ``actor`` condition never matches on a guess.
+    """
+    raw = str(event.get("actor") or "").strip()
+    display = str(event.get("actor_display") or "").strip()
+    if raw and raw.casefold() not in SHARED_BOARD_ACTORS:
+        return raw, "actor"
+    if display and display.casefold() not in SHARED_BOARD_ACTORS:
+        return display, "actor_display"
+    return "", ""
+
+
 def whiteboard_event_trigger(event: Mapping[str, Any]) -> HalTrigger | None:
     """Map one whiteboard stage-transition document to a HAL trigger.
 
     Identity is the board's own ``event_id`` (``<card_id>:<revision>``), so a
     replay of the same transition can never create a second execution. The
     cursor is the board's monotonic ``seq``.
+
+    Person fields are mapped here, once, so every matcher sees the same view:
+    ``actor`` becomes the attributable person's routing label (falling back to
+    the self-declared ``actor_display`` on shared LAN accounts), the raw shared
+    account stays in ``actor_account``, and ``actor_source``/``actor_verified``
+    record where the label came from. A rule may route on the label; nothing may
+    treat it as an authorization claim.
     """
     card_id = str(event.get("card_id") or "")
     revision = event.get("revision")
     if not card_id or not isinstance(revision, int):
         return None
     seq = event.get("seq")
+    context = dict(event)
+    actor_label, actor_source = attributable_actor(event)
+    context["actor_account"] = str(event.get("actor") or "")
+    context["actor"] = actor_label
+    context["actor_source"] = actor_source
+    context["actor_verified"] = actor_source == "actor"
     return HalTrigger(
         event=EVENT_WHITEBOARD_STAGE,
         # A stage transition is board state, not an Agent event: it has no
@@ -125,7 +169,7 @@ def whiteboard_event_trigger(event: Mapping[str, Any]) -> HalTrigger | None:
         automation_origin=False,
         feed_cursor=(int(seq) if isinstance(seq, int) else None),
         source=SOURCE_WHITEBOARD,
-        context=dict(event),
+        context=context,
     )
 
 
@@ -135,6 +179,12 @@ def event_availability(event_name: str) -> tuple[bool, str]:
         return True, "real durable run-terminal feed event"
     if event_name == EVENT_WHITEBOARD_STAGE:
         return True, "whiteboard stage-transition feed (requires a configured board endpoint)"
+    if event_name == EVENT_REWORK_EXHAUSTED:
+        return (
+            True,
+            "derived from the whiteboard rework budget on the exhausting stage "
+            "transition (requires a configured board endpoint)",
+        )
     reason = UNAVAILABLE_EVENT_REASONS.get(event_name)
     if reason is not None:
         return False, reason

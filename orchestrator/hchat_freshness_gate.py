@@ -12,6 +12,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from orchestrator.message_freshness import (
@@ -322,12 +323,63 @@ async def execute_confirmed_hchat(
     *,
     runtime_map_fn: Callable[[], dict[str, Any]],
     session_store: Any,
+    hashi_root: str | Path | None = None,
 ) -> str | None:
     """Release one immutable confirmed HChat request or terminal reply."""
     p = rec_dict.get("payload") or {}
     to_agent = str(p.get("to_agent") or "").strip()
 
     if bool(p.get("is_reply")):
+        from orchestrator.hchat_reply_policy import (
+            ACT_ON_REPLY_INSTRUCTION,
+            REPLY_POLICY_ACT_ON_REPLY,
+            normalize_reply_policy,
+        )
+
+        if normalize_reply_policy(p.get("reply_policy")) == REPLY_POLICY_ACT_ON_REPLY:
+            # Our own record asked for this answer to start work when it
+            # arrived.  The freshness delay postponed that decision; it did not
+            # turn the answer into a receipt, so the release starts exactly the
+            # one turn the original sender asked for.
+            runtime = runtime_map_fn().get(to_agent)
+            if runtime is None:
+                raise ValueError(
+                    f"Agent runtime {to_agent!r} not found for confirmed HChat reply"
+                )
+            reply_from_agent = str(p.get("from_agent") or "").strip().lower()
+            reply_from_instance = str(p.get("from_instance") or "").strip().upper()
+            reply_message_id = str(p.get("message_id") or "").strip()
+            request_id = await runtime.enqueue_api_text(
+                f"{ACT_ON_REPLY_INSTRUCTION}\n\n{str(p.get('text') or '')}",
+                source=f"hchat-reply:{reply_from_agent}",
+                deliver_to_telegram=True,
+                request_metadata={
+                    "system_exchange": True,
+                    "system_exchange_kind": "reply",
+                    "system_exchange_terminal": True,
+                    "hchat_act_on_reply": True,
+                    "_hchat_context": {
+                        "from_agent": reply_from_agent,
+                        "from_instance": reply_from_instance,
+                        "message_type": "agent_reply",
+                        "message_id": reply_message_id,
+                        "reply_policy": REPLY_POLICY_ACT_ON_REPLY,
+                    },
+                },
+                idempotency_key=(
+                    str(p.get("idempotency_key") or "").strip()
+                    or f"hchat-act:{reply_message_id or rec_dict['confirmation_id']}"
+                ),
+            )
+            if not request_id:
+                raise RuntimeError(
+                    "Agent runtime did not accept the confirmed HChat reply"
+                )
+            try:
+                run = session_store.get_run_by_request(str(request_id))
+                return str(run.get("run_id") or "") or None
+            except Exception:
+                return str(request_id)
         message = session_store.append_presentation_message(
             session_id=str(rec_dict.get("session_id") or p.get("session_id") or ""),
             owner_id=str(rec_dict.get("owner_id") or p.get("owner_id") or ""),
@@ -337,7 +389,7 @@ async def execute_confirmed_hchat(
             source=str(p.get("source") or "hchat-reply"),
             idempotency_key=f"hchat-display:{p.get('message_id') or rec_dict['confirmation_id']}",
             presentation_channel="hchat-reply",
-            history_eligible=False,
+            history_eligible=True,
             message_context={
                 "system_exchange": True,
                 "system_exchange_kind": "reply",
@@ -346,6 +398,7 @@ async def execute_confirmed_hchat(
                 "hchat_from_agent": p.get("from_agent"),
                 "hchat_from_instance": p.get("from_instance"),
                 "confirmation_id": rec_dict.get("confirmation_id"),
+                "hchat_reply_archived": True,
             },
         )
         if not message.get("message_id"):
@@ -362,6 +415,28 @@ async def execute_confirmed_hchat(
     text = str(runtime_payload.get("text") or p.get("prompt_text") or p.get("text") or "")
     source = str(runtime_payload.get("source") or p.get("source") or "hchat")
     request_metadata = dict(runtime_payload.get("request_metadata") or p.get("request_metadata") or {})
+    if p.get("connector_id") == "hchat_workbench_exchange":
+        from orchestrator.hchat_reply_policy import inbound_reply_policy, wire_reply_policy
+        from orchestrator.message_context import (
+            CONNECTOR_EVIDENCE_METADATA_KEY,
+            HCHAT_CONTEXT_METADATA_KEY,
+            seal_connector_evidence,
+        )
+
+        context = request_metadata.get(HCHAT_CONTEXT_METADATA_KEY)
+        if isinstance(context, Mapping):
+            # The confirmation recorded these local connector facts before
+            # waiting. Bind them to this admission without reusing stale proof.
+            evidence = (
+                seal_connector_evidence(
+                    hashi_root, claims={HCHAT_CONTEXT_METADATA_KEY: context}, prompt=text
+                )
+                if hashi_root is not None else None
+            )
+            if evidence is not None:
+                request_metadata[CONNECTOR_EVIDENCE_METADATA_KEY] = evidence
+            elif wire_reply_policy(inbound_reply_policy(request_metadata)):
+                raise ValueError("HChat reply policy could not be handed to the Agent")
     idempotency_key = p.get("idempotency_key") or f"hchat-exec:{rec_dict['confirmation_id']}"
 
     request_id = await runtime.enqueue_api_text(
@@ -380,3 +455,4 @@ async def execute_confirmed_hchat(
         return str(run.get("run_id") or "") or None
     except Exception:
         return str(request_id)
+# HASHI-Fingerprint: hfp_9a71fe9ba841444592ed3e51265a01cc

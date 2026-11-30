@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from orchestrator.command_scopes import PanelActionSpec, decorate_command_specs
+
 
 @dataclass(frozen=True)
 class CommandGuide:
@@ -26,6 +28,15 @@ class CommandSpec:
     alias_of: str | None = None
     guide: CommandGuide | None = None
     picker_visible: bool | None = None
+    # Panel contract (Stage 2B).  ``scope`` is filled from the authoritative
+    # table in ``command_scopes`` and is mandatory for every retained command;
+    # ``decorate_command_specs`` fails the import if a row is missing.
+    scope: str | None = None
+    panel_category: str | None = None
+    panel_visible: bool = True
+    danger_confirm: bool = False
+    agent_actions: tuple[PanelActionSpec, ...] = ()
+    global_actions: tuple[PanelActionSpec, ...] = ()
 
 
 COMMAND_GROUPS: tuple[tuple[str, str, str], ...] = (
@@ -66,6 +77,18 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             "/version [full|all|<instance>]",
             ("full", "all"),
             example="/version full",
+        ),
+    ),
+    CommandSpec(
+        "config",
+        "cmd_config",
+        "Configure HERV3 Providers and models",
+        "models",
+        sensitive=True,
+        guide=CommandGuide(
+            "/config her [add|edit|test|remove] [name=...]",
+            ("her", "add", "edit", "test", "remove"),
+            example="/config her",
         ),
     ),
     CommandSpec(
@@ -233,27 +256,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             "/nudge <minutes> <exit-condition>", example="/nudge 15 task is complete"
         ),
     ),
-    CommandSpec(
-        "whisper",
-        "cmd_whisper",
-        "Choose the Whisper model size",
-        "session",
-        guide=CommandGuide(
-            "/whisper [small|medium|large]",
-            ("small", "medium", "large"),
-            example="/whisper medium",
-        ),
-    ),
-    CommandSpec(
-        "active",
-        "cmd_active",
-        "Toggle proactive heartbeat",
-        guide=CommandGuide(
-            "/active [on [minutes]|off]",
-            ("on", "off"),
-            example="/active on 30",
-        ),
-    ),
     CommandSpec("fyi", "cmd_fyi", "Refresh bridge environment awareness", "session"),
     CommandSpec(
         "debug",
@@ -309,15 +311,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         guide=CommandGuide("/handoff [request]"),
     ),
     CommandSpec(
-        "ticket",
-        "cmd_ticket",
-        "Submit an IT support ticket",
-        "everyday",
-        guide=CommandGuide(
-            "/ticket <description>", example="/ticket TUI command menu is unclear"
-        ),
-    ),
-    CommandSpec(
         "park",
         "cmd_park",
         "List or save parked topics",
@@ -350,13 +343,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Fork this session to another agent",
         "everyday",
         guide=CommandGuide("/fork <agent> [instance]", choice_source="agents"),
-    ),
-    CommandSpec(
-        "cos",
-        "cmd_cos",
-        "Control Chief of Staff routing",
-        "models",
-        guide=CommandGuide("/cos [on|off]", ("on", "off"), example="/cos on"),
     ),
     CommandSpec(
         "provider",
@@ -428,41 +414,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         ),
     ),
     CommandSpec(
-        "wrapper",
-        "cmd_retired_agent_mode",
-        "Retired working-mode compatibility notice",
-        "models",
-        menu_visible=False,
-    ),
-    CommandSpec(
-        "audit",
-        "cmd_retired_agent_mode",
-        "Retired working-mode compatibility notice",
-        "models",
-        menu_visible=False,
-    ),
-    CommandSpec(
-        "brain",
-        "cmd_retired_agent_mode",
-        "Retired working-mode compatibility notice",
-        "models",
-        menu_visible=False,
-    ),
-    CommandSpec(
-        "core",
-        "cmd_retired_agent_mode",
-        "Retired working-mode compatibility notice",
-        "models",
-        menu_visible=False,
-    ),
-    CommandSpec(
-        "wrap",
-        "cmd_retired_agent_mode",
-        "Retired working-mode compatibility notice",
-        "models",
-        menu_visible=False,
-    ),
-    CommandSpec(
         "workzone",
         "cmd_workzone",
         "View or set the working directory",
@@ -475,47 +426,63 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         ),
     ),
     CommandSpec(
-        "worzone",
-        "cmd_workzone",
-        "Alias for /workzone",
-        "session",
-        menu_visible=False,
-        alias_of="workzone",
-    ),
-    CommandSpec(
         "new",
         "cmd_new",
         "Create and use a new Session",
         "session",
         guide=CommandGuide("/new [title]", example="/new research notes"),
     ),
-    CommandSpec("fresh", "cmd_fresh", "Start a fresh context generation", "session"),
     CommandSpec(
         "sessions",
         "cmd_sessions",
-        "List this Agent's Sessions",
+        "Manage Sessions: switch, archive, memory",
         "session",
-        guide=CommandGuide("/sessions [all]", ("all",), example="/sessions all"),
+        guide=CommandGuide(
+            "/sessions [use <number-or-id>|archive|promote [status|now|auto on|auto off]|all]",
+            ("use", "archive", "promote", "all"),
+            example="/sessions use 1",
+        ),
     ),
+    # Stage 2A folded /use, /current, /archive and /promote into /sessions.
+    # They stay callable so existing habits, scripts and bookmarks keep working,
+    # but none of them occupies a Telegram or Workbench menu slot any more.
     CommandSpec(
         "use",
         "cmd_use",
         "Switch the current channel to a Session",
         "session",
-        guide=CommandGuide("/use <session-number-or-id>", example="/use 1"),
+        menu_visible=False,
+        alias_of="sessions",
+        guide=CommandGuide("/sessions use <session-number-or-id>", example="/sessions use 1"),
     ),
-    CommandSpec("current", "cmd_current", "Show the current Session", "session"),
-    CommandSpec("archive", "cmd_archive", "Archive the current Session", "session"),
+    CommandSpec(
+        "current",
+        "cmd_current",
+        "Show the current Session",
+        "session",
+        menu_visible=False,
+        alias_of="sessions",
+    ),
+    CommandSpec(
+        "archive",
+        "cmd_archive",
+        "Archive the current Session",
+        "session",
+        menu_visible=False,
+        alias_of="sessions",
+    ),
     CommandSpec(
         "promote",
         "cmd_promote",
         "Promote Session history to Agent memory",
         "session",
+        menu_visible=False,
+        alias_of="sessions",
         sensitive=True,
         guide=CommandGuide(
-            "/promote [status|now|all now|auto on|auto off|time HH:MM]",
+            "/sessions promote [status|now|all now|auto on|auto off|time HH:MM]",
             ("status", "now", "all", "auto", "time"),
-            example="/promote status",
+            example="/sessions promote status",
         ),
     ),
     CommandSpec(
@@ -552,7 +519,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         ),
     ),
     CommandSpec("wipe", "cmd_wipe", "Wipe local session state", "execution", menu_visible=False),
-    CommandSpec("reset", "cmd_reset", "Reset agent state", "execution", menu_visible=False),
     CommandSpec("clear", "cmd_clear", "Clear media/history", "execution"),
     CommandSpec("stop", "cmd_stop", "Stop execution", "execution"),
     CommandSpec(
@@ -563,13 +529,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         guide=CommandGuide(
             "/steer <new-direction>", example="/steer keep the current files"
         ),
-    ),
-    CommandSpec(
-        "focus",
-        "cmd_focus",
-        "Narrow scope and continue the original task",
-        "execution",
-        guide=CommandGuide("/focus <scope>", example="/focus tests only"),
     ),
     CommandSpec(
         "recall",
@@ -597,24 +556,19 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "resend",
         "cmd_resend",
-        "Replay previous model or Bridge output",
+        "Resend my last reply in this Session",
         "execution",
-        guide=CommandGuide(
-            "/resend [response|prompt]",
-            ("response", "prompt"),
-            example="/resend response",
-        ),
+        guide=CommandGuide("/resend"),
     ),
-    CommandSpec("retry", "cmd_retry", "Reset context and rerun last prompt", "execution"),
     CommandSpec(
         "language",
         "cmd_language",
         "Choose interface language",
         "session",
         guide=CommandGuide(
-            "/language [en|zh|default]",
-            ("en", "zh", "default"),
-            example="/language zh",
+            "/language [en|zh|zh-tw|default]",
+            ("en", "zh", "zh-tw", "default"),
+            example="/language zh-tw",
         ),
     ),
     CommandSpec(
@@ -683,9 +637,18 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Control HERV3 final style check",
         "session",
         guide=CommandGuide(
-            "/style [on|off|status]",
-            ("on", "off", "status"),
-            example="/style on",
+            "/style [on|off|status|model ...|length ...|detail ...|prompt ...|reset]",
+            (
+                "on",
+                "off",
+                "status",
+                "model",
+                "length",
+                "detail",
+                "prompt",
+                "reset",
+            ),
+            example="/style model",
         ),
     ),
     CommandSpec(
@@ -695,20 +658,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "session",
         menu_visible=False,
         alias_of="meter",
-    ),
-    CommandSpec(
-        "stream",
-        "cmd_stream",
-        "Moved to /typing, /verbose and /think",
-        "session",
-        menu_visible=False,
-    ),
-    CommandSpec(
-        "preview",
-        "cmd_preview",
-        "Live answer preview has been retired",
-        "session",
-        menu_visible=False,
     ),
     CommandSpec("jobs", "cmd_jobs", "Show cron and heartbeat jobs", "tools"),
     CommandSpec(
@@ -753,9 +702,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         ),
     ),
     CommandSpec("group", "cmd_group", "Manage agent groups", "everyday", menu_visible=False),
-    CommandSpec("token", "cmd_token", "Manage API tokens", "tools", menu_visible=False, sensitive=True),
-    CommandSpec("usage", "cmd_usage", "View detailed usage", "tools", menu_visible=False),
-    CommandSpec("logo", "cmd_logo", "Play startup animation", "tools", menu_visible=False),
     CommandSpec("move", "cmd_move", "Move an agent to another instance", "tools", menu_visible=False, picker_visible=True, guide=CommandGuide("/move [<agent> [<target>]] [--identity-memory|--workspace] [--dry-run]", ("--identity-memory", "--workspace", "--dry-run"))),
     CommandSpec("clone", "cmd_clone", "Clone an agent locally or to another instance", "tools", menu_visible=False, picker_visible=True, guide=CommandGuide("/clone [<agent> [<target>]] [--as <new-agent>] [--dry-run]")),
     CommandSpec("wa_on", "cmd_wa_on", "Start WhatsApp transport", "tools"),
@@ -779,14 +725,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             ("on", "off"),
             example="/usecomputer on",
         ),
-    ),
-    CommandSpec(
-        "usercomputer",
-        "cmd_usercomputer",
-        "Alias for /usecomputer",
-        "tools",
-        menu_visible=False,
-        alias_of="usecomputer",
     ),
     CommandSpec(
         "browser",
@@ -820,6 +758,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("wol", "cmd_wol", "Send Wake-on-LAN magic packet [pc_name]", "tools", menu_visible=False),
 )
 
+
+COMMAND_SPECS = decorate_command_specs(COMMAND_SPECS)
 
 COMMAND_SPEC_BY_NAME = {spec.name: spec for spec in COMMAND_SPECS}
 SENSITIVE_COMMAND_NAMES = frozenset(

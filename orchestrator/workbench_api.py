@@ -176,6 +176,7 @@ from orchestrator.message_context import (
     REMOTE_WORKBENCH_INGRESS_SCOPE,
     normalize_external_source,
     public_source_capabilities,
+    seal_connector_evidence,
     verify_connector_evidence,
 )
 from orchestrator.private_authorization import (
@@ -389,6 +390,54 @@ def _saml_assertion_xml_from_payload(payload: dict) -> str:
         raise ValueError("SAMLResponse must be base64 encoded XML") from exc
 
 
+_PANEL_SCOPES = frozenset({"agent", "global"})
+
+
+def declared_panel_scope(payload: Mapping | None) -> str | None:
+    """Read the optional panel a frontend says issued this command.
+
+    ``None`` means the caller declares no panel, which keeps every existing
+    caller (Telegram, TUI, older Workbench builds) unchanged.  A malformed
+    declaration is refused instead of being ignored: silently dropping it would
+    run a panel command with no boundary at all while the frontend believes it
+    asked for one.
+    """
+
+    value = payload.get("panel_scope") if isinstance(payload, Mapping) else None
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("command panel scope is invalid")
+    selected = value.strip().casefold()
+    if selected not in _PANEL_SCOPES:
+        raise ValueError("command panel scope is invalid")
+    return selected
+
+
+def panel_scope_refusal(
+    panel_scope: str,
+    command: str,
+    agent_name: str | None,
+) -> str | None:
+    """Return the panel-boundary error for a plain slash line, else ``None``.
+
+    The encoded ``command_ui`` transport is judged on its own path: only there
+    is the Session resolved, and the judgement must run on the decoded command
+    rather than on the transport blob.
+    """
+
+    from orchestrator.command_interaction_transport import TRANSPORT_PREFIX
+
+    text = str(command or "")
+    if text.startswith(TRANSPORT_PREFIX):
+        return None
+    from orchestrator.command_scopes import check_panel_scope_line
+
+    return check_panel_scope_line(
+        text, panel_scope, str(agent_name or "").strip() or None
+    )
+
+
 class _FrontendSettingsRequest:
     """Narrow adapter for reusing HASHI's existing scheduler owner handlers."""
 
@@ -414,6 +463,14 @@ class _FrontendSettingsRequest:
 
     async def json(self):
         return dict(self._payload)
+
+
+class FrontendReadBusy(RuntimeError):
+    """Bounded frontend database capacity was exhausted; the read was not run."""
+
+    def __init__(self, operation: str):
+        super().__init__(f"frontend read capacity reached for {operation}")
+        self.operation = operation
 
 
 class WorkbenchApiServer:
@@ -787,6 +844,23 @@ class WorkbenchApiServer:
         self.app.router.add_get(
             "/api/backends/catalogue", self.handle_backend_catalogue
         )
+        self.app.router.add_get(
+            "/api/admin/her-providers", self.handle_admin_her_providers
+        )
+        self.app.router.add_post(
+            "/api/admin/her-providers", self.handle_admin_her_provider_create
+        )
+        self.app.router.add_post(
+            "/api/admin/her-providers/test", self.handle_admin_her_provider_test
+        )
+        self.app.router.add_patch(
+            "/api/admin/her-providers/{name}",
+            self.handle_admin_her_provider_update,
+        )
+        self.app.router.add_delete(
+            "/api/admin/her-providers/{name}",
+            self.handle_admin_her_provider_delete,
+        )
         self.app.router.add_get("/api/agents", self.handle_agents)
         self.app.router.add_post(
             "/api/admin/add-agent", self.handle_admin_add_agent
@@ -835,6 +909,13 @@ class WorkbenchApiServer:
         self.app.router.add_get(
             "/api/v2/frontend/capabilities",
             self.handle_v2_frontend_capabilities,
+        )
+        # Stage 2B: one read-only command catalog drives both Workbench panels.
+        self.app.router.add_get(
+            "/api/commands/catalog", self.handle_command_catalog
+        )
+        self.app.router.add_get(
+            "/api/v1/commands/catalog", self.handle_command_catalog
         )
         self.app.router.add_get("/api/v1/agents", self.handle_v1_agents)
         self.app.router.add_get(
@@ -1073,6 +1154,24 @@ class WorkbenchApiServer:
             async def hal_rule_disable(request):
                 return await hal_service.handle_hal_rule_disable(self, request)
 
+            async def hal_rule_delete(request):
+                return await hal_service.handle_hal_rule_delete(self, request)
+
+            async def hal_canvases_get(request):
+                return await hal_service.handle_hal_canvases_get(self, request)
+
+            async def hal_canvas_activate(request):
+                return await hal_service.handle_hal_canvas_activate(self, request)
+
+            async def hal_canvas_open(request):
+                return await hal_service.handle_hal_canvas_open(self, request)
+
+            async def hal_canvas_close(request):
+                return await hal_service.handle_hal_canvas_close(self, request)
+
+            async def hal_canvas_delete(request):
+                return await hal_service.handle_hal_canvas_delete(self, request)
+
             async def hal_runs_get(request):
                 return await hal_service.handle_hal_runs_get(self, request)
 
@@ -1105,6 +1204,28 @@ class WorkbenchApiServer:
             )
             self.app.router.add_post(
                 "/api/v1/hal/rules/{rule_id}/disable", session_handler(hal_rule_disable)
+            )
+            self.app.router.add_delete(
+                "/api/v1/hal/rules/{rule_id}", session_handler(hal_rule_delete)
+            )
+            self.app.router.add_get(
+                "/api/v1/hal/canvases", session_handler(hal_canvases_get)
+            )
+            self.app.router.add_post(
+                "/api/v1/hal/canvases/{canvas_id}/activate",
+                session_handler(hal_canvas_activate),
+            )
+            self.app.router.add_post(
+                "/api/v1/hal/canvases/{canvas_id}/open",
+                session_handler(hal_canvas_open),
+            )
+            self.app.router.add_post(
+                "/api/v1/hal/canvases/{canvas_id}/close",
+                session_handler(hal_canvas_close),
+            )
+            self.app.router.add_delete(
+                "/api/v1/hal/canvases/{canvas_id}",
+                session_handler(hal_canvas_delete),
             )
             self.app.router.add_get(
                 "/api/v1/hal/runs", session_handler(hal_runs_get)
@@ -1366,6 +1487,47 @@ class WorkbenchApiServer:
             return web.json_response(data,headers={'Cache-Control':'no-store'})
         except (ValueError,TypeError):
             return web.json_response({'ok':False,'error_code':'diagnostic_limit_invalid'},status=400)
+
+    async def _frontend_read(self, operation, function, *args, **kwargs):
+        """Run a frontend read on the bounded database executor, never the loop.
+
+        SessionStore takes one process-wide re-entrant lock for every
+        transaction and keeps a 30s busy timeout, so calling it inline from an
+        aiohttp handler stalls *every* route in the process while one writer
+        holds the lock. Reads are idempotent, so exhausted admission capacity is
+        reported instead of being queued behind the event loop.
+        """
+
+        from orchestrator.frontend_database import (
+            DatabaseWorkBusy,
+            run_database_work,
+        )
+
+        try:
+            return await run_database_work(
+                function,
+                *args,
+                _db_role="backend_api",
+                _db_instance=self.session_store.instance_id,
+                _db_operation=operation,
+                **kwargs,
+            )
+        except DatabaseWorkBusy as exc:
+            raise FrontendReadBusy(operation) from exc
+
+    @staticmethod
+    def _frontend_read_busy_response(exc):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "frontend database capacity reached",
+                "error_code": "frontend_read_busy",
+                "operation": exc.operation,
+                "retry_after_ms": 250,
+            },
+            status=503,
+            headers={"Cache-Control": "no-store", "Retry-After": "1"},
+        )
 
     async def _question_work(self, operation, **scope):
         from orchestrator.frontend_database import run_database_work
@@ -5464,6 +5626,146 @@ class WorkbenchApiServer:
             }
         )
 
+    # -- HERV3 Provider administration ---------------------------------
+    def _her_provider_service(self):
+        from orchestrator.her_provider_admin import HerProviderAdminService
+
+        secrets_path = (
+            getattr(self.global_config, "secrets_path", None)
+            or Path(self.config_path).parent / "secrets.json"
+        )
+        # Nothing Windows-specific is resolved while building the service.
+        # Listing Providers and testing an address publish nothing, so they
+        # must not wait on — or fail with — a Task Scheduler query; the
+        # secrets.json publication funnel resolves the Remote reader itself,
+        # at the moment a credential is actually written.
+        return HerProviderAdminService(
+            self.config_path,
+            secrets_path,
+            global_config=self.global_config,
+        )
+
+    @staticmethod
+    def _her_provider_error(exc) -> "web.Response":
+        return web.json_response(
+            {"ok": False, "error": str(exc), "error_code": exc.error_code},
+            status=exc.status_code,
+        )
+
+    def _her_provider_auth_failure(self) -> "web.Response":
+        return web.json_response(
+            {"ok": False, "error": "admin auth failed", "error_code": "admin_auth_failed"},
+            status=403,
+        )
+
+    async def _her_provider_payload(self, request):
+        try:
+            payload = await request.json()
+        except Exception:
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _her_provider_saved(self, result: dict) -> dict:
+        published = self._her_provider_service().apply_runtime_state(self.secrets)
+        result["runtime_state_refreshed"] = published
+        return result
+
+    async def handle_admin_her_providers(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import (
+            PROVIDER_ENGINES,
+            PROVIDER_STATUSES,
+            REASONING_STYLES,
+            HerProviderError,
+        )
+
+        try:
+            providers = self._her_provider_service().list_providers()
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        return web.json_response(
+            {
+                "ok": True,
+                "providers": providers,
+                "engines": list(PROVIDER_ENGINES),
+                "reasoning_styles": list(REASONING_STYLES),
+                "statuses": list(PROVIDER_STATUSES),
+                "schema_version": 1,
+            }
+        )
+
+    async def handle_admin_her_provider_create(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import HerProviderError
+
+        payload = await self._her_provider_payload(request)
+        if payload is None:
+            return web.json_response(
+                {"ok": False, "error": "JSON object is required", "error_code": "invalid_request"},
+                status=400,
+            )
+        try:
+            result = self._her_provider_service().create_provider(payload)
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        return web.json_response(self._her_provider_saved(result), status=201)
+
+    async def handle_admin_her_provider_update(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import HerProviderError
+
+        payload = await self._her_provider_payload(request)
+        if payload is None:
+            return web.json_response(
+                {"ok": False, "error": "JSON object is required", "error_code": "invalid_request"},
+                status=400,
+            )
+        name = request.match_info.get("name", "")
+        try:
+            result = self._her_provider_service().update_provider(name, payload)
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        return web.json_response(self._her_provider_saved(result))
+
+    async def handle_admin_her_provider_delete(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import HerProviderError
+
+        name = request.match_info.get("name", "")
+        try:
+            result = self._her_provider_service().delete_provider(name)
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        self._her_provider_service().apply_runtime_state(self.secrets)
+        return web.json_response(result)
+
+    async def handle_admin_her_provider_test(self, request):
+        if not self._check_admin_auth(request):
+            return self._her_provider_auth_failure()
+        from orchestrator.her_provider_admin import HerProviderError
+
+        payload = await self._her_provider_payload(request)
+        if payload is None:
+            return web.json_response(
+                {"ok": False, "error": "JSON object is required", "error_code": "invalid_request"},
+                status=400,
+            )
+        try:
+            result = await self._her_provider_service().test_connection(
+                engine=payload.get("engine"),
+                base_url=payload.get("base_url"),
+                api_key=payload.get("api_key"),
+                provider=payload.get("provider") or payload.get("name"),
+                default_model=payload.get("default_model"),
+            )
+        except HerProviderError as exc:
+            return self._her_provider_error(exc)
+        return web.json_response(result)
+
     async def handle_backend_catalogue(self, request):
         del request
         public_fields = (
@@ -5530,7 +5832,9 @@ class WorkbenchApiServer:
                         default_model = next(iter(models), "")
                     status = str(raw_profile.get("status") or "stable").strip().lower()
                     public_provider = public_model_provider(provider)
-                    providers[public_provider] = {
+                    provider_id = str(name).strip() or public_provider
+                    providers[provider_id] = {
+                        "provider_id": provider_id,
                         "engine": public_provider,
                         "label": str(provider_entry.get("label") or provider),
                         "models": models,
@@ -7456,7 +7760,9 @@ class WorkbenchApiServer:
                 status=401,
             )
         try:
-            run = self.session_store.get_run_by_request(
+            run = await self._frontend_read(
+                "frontend.run.by_request",
+                self.session_store.get_run_by_request,
                 request_id,
                 owner_id=owner_id,
                 agent_id=name,
@@ -7470,6 +7776,8 @@ class WorkbenchApiServer:
                 },
                 status=404,
             )
+        except FrontendReadBusy as exc:
+            return self._frontend_read_busy_response(exc)
         if callable(poll_activity):
             result = await poll_activity(
                 request_id,
@@ -7489,13 +7797,18 @@ class WorkbenchApiServer:
             "agent_id": run["agent_id"],
             "context_generation": int(run["context_generation"]),
         }
-        failure = (
-            self.session_store.request_failure_detail(
-                request_id, owner_id=owner_id, agent_id=name,
-            )
-            if result.get("state") == "failed" or run.get("state") == "failed"
-            else None
-        )
+        failure = None
+        if result.get("state") == "failed" or run.get("state") == "failed":
+            try:
+                failure = await self._frontend_read(
+                    "frontend.run.failure_detail",
+                    self.session_store.request_failure_detail,
+                    request_id,
+                    owner_id=owner_id,
+                    agent_id=name,
+                )
+            except FrontendReadBusy as exc:
+                return self._frontend_read_busy_response(exc)
         if result.get("ok"):
             result = _public_request_activity(runtime, result)
             result.update(identity)
@@ -8257,6 +8570,64 @@ class WorkbenchApiServer:
             "event_source": "persistent_session_events",
         }
         return web.json_response(capabilities)
+
+    async def handle_command_catalog(self, request):
+        """Expose the authoritative command scope catalog to both panels.
+
+        Read-only metadata: it describes where a retained command belongs and
+        which panel actions it offers.  It grants no execution authority; the
+        normal admission, permission and confirmation paths still gate every
+        invocation.
+        """
+
+        owner = self._v1_owner_id(request)
+        if owner is None:
+            return self._v1_error(ValueError("not authenticated"), status=401)
+        from orchestrator.command_registry import load_runtime_commands
+        from orchestrator.command_scopes import (
+            build_command_catalog,
+            resolve_agent_availability,
+        )
+
+        locale = (request.query.get("locale") or "").strip() or None
+        panel = (request.query.get("panel") or "").strip() or None
+        agent_id = (request.query.get("agent_id") or "").strip() or None
+        agent_runtime = None
+        if agent_id is not None:
+            agent_runtime = self._runtime_map().get(agent_id)
+            if agent_runtime is None:
+                return web.json_response(
+                    {"ok": False, "error_code": "agent_not_found"}, status=404
+                )
+        # The per-Agent panel must offer what *this* Agent may actually run.
+        # Reuse the runtime's own judgement -- its advertised capability for a
+        # Worker-hosted Agent, its command policy for an in-process one --
+        # instead of describing either again here, so a policy or capability
+        # change can never leave the panel showing a button the backend
+        # refuses.
+        agent_available = resolve_agent_availability(agent_runtime)
+        try:
+            payload = build_command_catalog(
+                locale=locale,
+                panel=panel,
+                runtime_commands=load_runtime_commands(),
+                agent_available=agent_available,
+            )
+        except ValueError as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error_code": "command_catalog_query_invalid",
+                    "error": str(exc),
+                },
+                status=400,
+            )
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
+            payload["agent_available"] = agent_available is not None
+        return web.json_response(
+            payload, headers={"Cache-Control": "private, no-store"}
+        )
 
     async def handle_v1_agent_settings_privacy_get(self, request):
         if self._strict_authenticated_owner(request) is None:
@@ -10326,6 +10697,7 @@ class WorkbenchApiServer:
                         rec,
                         runtime_map_fn=self._runtime_map,
                         session_store=self.session_store,
+                        hashi_root=self.config_path.parent,
                     )
                 saved_payload = rec["payload"]
                 exec_result = await self._execute_session_run_from_payload(
@@ -10398,6 +10770,10 @@ class WorkbenchApiServer:
                 "ui_locale",
                 "context_generation",
                 "request_metadata",
+                # Optional panel declaration: when a frontend says which panel
+                # issued the command, the backend enforces that panel's scope
+                # boundary.  Omitting it keeps every existing caller unchanged.
+                "panel_scope",
             }
             if set(payload) - allowed_fields:
                 raise ValueError("command invocation contains unsupported fields")
@@ -10447,12 +10823,37 @@ class WorkbenchApiServer:
                 ord(character) < 32 for character in ui_locale
             ):
                 raise ValueError("command locale is invalid")
+            panel_scope = payload.get("panel_scope")
+            if panel_scope is not None:
+                if not isinstance(panel_scope, str):
+                    raise ValueError("command panel scope is invalid")
+                panel_scope = panel_scope.strip().casefold()
+                if panel_scope not in {"agent", "global"}:
+                    raise ValueError("command panel scope is invalid")
             if (
                 not isinstance(context_generation, int)
                 or isinstance(context_generation, bool)
                 or context_generation < 1
             ):
                 raise ValueError("command context generation is invalid")
+
+            if panel_scope is not None:
+                # Judge the re-parsed form, so whitespace cannot hide a
+                # global-only argument from this boundary.
+                from orchestrator.command_scopes import check_panel_scope
+
+                violation = check_panel_scope(
+                    gated_command or command, gated_arguments, panel_scope
+                )
+                if violation is not None:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error_code": violation,
+                            "panel_scope": panel_scope,
+                        },
+                        status=400,
+                    )
 
             session_id = str(request.match_info.get("session_id") or "")
             session = self.session_store.get_session(
@@ -10463,6 +10864,28 @@ class WorkbenchApiServer:
             runtime = self._runtime_map().get(str(session.get("agent_id") or ""))
             if runtime is None:
                 raise SessionNotFound("agent runtime not found")
+            if panel_scope is not None:
+                # The per-Agent panel speaks for one Agent.  Actions that name
+                # their target (``/clone``, ``/move``) must name *this* Session's
+                # Agent; the identity is only known after the Session resolves,
+                # which is still before any command executes.
+                from orchestrator.command_scopes import check_panel_agent_target
+
+                target_violation = check_panel_agent_target(
+                    gated_command or command,
+                    gated_arguments,
+                    panel_scope,
+                    str(session.get("agent_id") or ""),
+                )
+                if target_violation is not None:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error_code": target_violation,
+                            "panel_scope": panel_scope,
+                        },
+                        status=400,
+                    )
             if command == "forget":
                 denied = self._guard_agent_management_access(request, str(session["agent_id"]))
                 if denied is not None:
@@ -10890,7 +11313,9 @@ class WorkbenchApiServer:
                 channel_key=channel_key,
             )
             session_id = request.match_info["session_id"]
-            feed = poll_frontend_feed(
+            feed = await self._frontend_read(
+                "frontend.feed.poll",
+                poll_frontend_feed,
                 self.session_store,
                 session_id,
                 owner_id=owner,
@@ -10919,7 +11344,9 @@ class WorkbenchApiServer:
                     ephemeral_replay_complete=False,
                     ephemeral_gap=True,
                 )
-                run = self.session_store.get_run_by_request(
+                run = await self._frontend_read(
+                    "frontend.run.by_request",
+                    self.session_store.get_run_by_request,
                     request_id,
                     owner_id=owner,
                 )
@@ -10990,40 +11417,17 @@ class WorkbenchApiServer:
                         ephemeral_epoch=current_epoch,
                         ephemeral_reset=epoch_reset,
                     )
-            accepted_event_ids: list[str] = []
             worker_id = f"feed:{connector_id}:{endpoint_id}"
-            for event in feed["durable_events"]:
-                claims = self.session_store.claim_delivery_outbox(
-                    session_id=session_id,
-                    owner_id=owner,
-                    worker_id=worker_id,
-                    event_id=event["event_id"],
-                    connector_id=connector_id,
-                    endpoint_id=endpoint_id,
-                    limit=1,
-                    lease_seconds=30,
-                )
-                if not claims:
-                    continue
-                claim = claims[0]
-                self.session_store.record_frontend_delivery_receipt(
-                    session_id=session_id,
-                    owner_id=owner,
-                    receipt={
-                        "type": "hashi.delivery-receipt",
-                        "version": 1,
-                        "event_id": event["event_id"],
-                        "endpoint_id": endpoint_id,
-                        "status": "accepted",
-                        "proof": None,
-                    },
-                )
-                self.session_store.complete_delivery_outbox(
-                    outbox_id=claim["outbox_id"],
-                    lease_token=claim["lease_token"],
-                    status="completed",
-                )
-                accepted_event_ids.append(event["event_id"])
+            accepted_event_ids = await self._frontend_read(
+                "frontend.feed.deliveries",
+                self._confirm_feed_deliveries,
+                session_id=session_id,
+                owner_id=owner,
+                events=feed["durable_events"],
+                connector_id=connector_id,
+                endpoint_id=endpoint_id,
+                worker_id=worker_id,
+            )
             return web.json_response(
                 {
                     "ok": True,
@@ -11034,8 +11438,61 @@ class WorkbenchApiServer:
                     "accepted_event_ids": accepted_event_ids,
                 }
             )
+        except FrontendReadBusy as exc:
+            return self._frontend_read_busy_response(exc)
         except Exception as exc:
             return self._v1_error(exc)
+
+    def _confirm_feed_deliveries(
+        self,
+        *,
+        session_id: str,
+        owner_id: str,
+        events: list,
+        connector_id: str,
+        endpoint_id: str,
+        worker_id: str,
+    ) -> list[str]:
+        """Claim, receipt and complete every delivered event in one bounded call.
+
+        Previously this ran 3 transactions per event directly on the event
+        loop; a 200-event history meant 600 loop-blocking transactions.
+        """
+
+        accepted: list[str] = []
+        for event in events:
+            claims = self.session_store.claim_delivery_outbox(
+                session_id=session_id,
+                owner_id=owner_id,
+                worker_id=worker_id,
+                event_id=event["event_id"],
+                connector_id=connector_id,
+                endpoint_id=endpoint_id,
+                limit=1,
+                lease_seconds=30,
+            )
+            if not claims:
+                continue
+            claim = claims[0]
+            self.session_store.record_frontend_delivery_receipt(
+                session_id=session_id,
+                owner_id=owner_id,
+                receipt={
+                    "type": "hashi.delivery-receipt",
+                    "version": 1,
+                    "event_id": event["event_id"],
+                    "endpoint_id": endpoint_id,
+                    "status": "accepted",
+                    "proof": None,
+                },
+            )
+            self.session_store.complete_delivery_outbox(
+                outbox_id=claim["outbox_id"],
+                lease_token=claim["lease_token"],
+                status="completed",
+            )
+            accepted.append(event["event_id"])
+        return accepted
 
     async def handle_v1_event_consumer_create(self, request):
         owner = self._v1_owner_id(request)
@@ -13420,6 +13877,27 @@ class WorkbenchApiServer:
                     "payload_digest": logical_digest,
                 }
             )
+            if is_reply:
+                # A reply answers a message *we* sent, so only our own durable
+                # record decides whether it starts work.  The claim carried by
+                # the answer itself is overwritten, so neither the turn
+                # metadata nor a delayed confirmation can re-decide it.
+                from orchestrator.hchat_reply_policy import local_reply_policy_for
+
+                decided_reply_policy = local_reply_policy_for(
+                    in_reply_to,
+                    local_instance=(
+                        str(getattr(self.global_config, "instance_id", "") or "")
+                        .strip()
+                        .upper()
+                        or to_instance
+                    ),
+                    conversation_id=conversation_id,
+                    from_instance=from_instance,
+                    from_agent=from_agent,
+                    to_agent=agent_name,
+                )
+                context["reply_policy"] = decided_reply_policy
             session_metadata.update(
                 {
                     HCHAT_CONTEXT_METADATA_KEY: context,
@@ -13438,6 +13916,11 @@ class WorkbenchApiServer:
             if remote_attachments is not None:
                 runtime_payload["remote_attachments"] = normalized_remote_attachments
             pending_execution_payload = {"runtime_payload": runtime_payload}
+            if is_reply:
+                # The confirmation record must carry the decision this sender
+                # actually made, otherwise a delayed act-on-reply degrades into
+                # an archive when the user confirms it.
+                pending_execution_payload["reply_policy"] = decided_reply_policy
             if not source_norm.startswith("protocol:"):
                 pending_execution_payload["status_notification"] = {
                     "to_agent": from_agent,
@@ -13508,6 +13991,31 @@ class WorkbenchApiServer:
                     headers={"Cache-Control": "no-store"},
                 )
             if is_reply:
+                from orchestrator.hchat_reply_policy import (
+                    ACT_ON_REPLY_INSTRUCTION,
+                    REPLY_POLICY_ACT_ON_REPLY,
+                )
+
+                reply_policy = decided_reply_policy
+                if reply_policy == REPLY_POLICY_ACT_ON_REPLY:
+                    act_metadata = dict(session_metadata)
+                    act_metadata["hchat_act_on_reply"] = True
+                    request_id = await runtime.enqueue_api_text(
+                        f"{ACT_ON_REPLY_INSTRUCTION}\n\n{text}",
+                        source=source,
+                        request_metadata=act_metadata,
+                        idempotency_key=idempotency_key,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": bool(request_id),
+                            "accepted": bool(request_id),
+                            "state": "queued" if request_id else "rejected",
+                            "request_id": request_id,
+                            "act_on_reply": True,
+                        },
+                        status=200 if request_id else 409,
+                    )
                 resolved_owner = _resolve_hchat_owner(
                     self.session_store,
                     to_agent=agent_name,
@@ -13530,7 +14038,7 @@ class WorkbenchApiServer:
                     source="hchat-reply",
                     idempotency_key=f"hchat-display:{message_id}",
                     presentation_channel="hchat-reply",
-                    history_eligible=False,
+                    history_eligible=True,
                     message_context={
                         "system_exchange": True,
                         "system_exchange_kind": "reply",
@@ -13538,6 +14046,7 @@ class WorkbenchApiServer:
                         "hchat_message_id": message_id,
                         "hchat_from_agent": from_agent,
                         "hchat_from_instance": from_instance,
+                        "hchat_reply_archived": True,
                     },
                 )
                 return web.json_response(
@@ -14106,6 +14615,29 @@ class WorkbenchApiServer:
                         "message_id": displayed["message_id"],
                     }
                 )
+            from orchestrator.hchat_freshness_gate import is_hchat_terminal_reply
+            from orchestrator.hchat_reply_policy import (
+                local_reply_policy_for,
+                normalize_reply_policy,
+                wire_reply_policy,
+            )
+
+            is_reply = is_hchat_terminal_reply(message_type, text)
+            if is_reply:
+                # This is the fallback entry used when the protocol route is
+                # unavailable.  It applies the same rule as every other
+                # transport: our own send record decides what the answer means,
+                # never a field carried by the answer itself.
+                reply_policy = local_reply_policy_for(
+                    in_reply_to,
+                    local_instance=local_instance,
+                    conversation_id=conversation_id,
+                    from_instance=from_instance,
+                    from_agent=from_agent,
+                    to_agent=to_agent,
+                )
+            else:
+                reply_policy = normalize_reply_policy(payload.get("reply_policy"))
             hchat_metadata = {
                 HCHAT_CONTEXT_METADATA_KEY: {
                     "from_agent": from_agent,
@@ -14120,15 +14652,18 @@ class WorkbenchApiServer:
                     "message_type": message_type,
                     "conversation_id": conversation_id,
                     "in_reply_to": in_reply_to,
+                    **(
+                        {"reply_policy": wire_reply_policy(reply_policy)}
+                        if wire_reply_policy(reply_policy)
+                        else {}
+                    ),
                 }
             }
             from orchestrator.hchat_freshness_gate import (
                 _resolve_hchat_owner,
                 check_hchat_freshness_and_register,
-                is_hchat_terminal_reply,
             )
 
-            is_reply = is_hchat_terminal_reply(message_type, text)
             is_fresh, confirmation = check_hchat_freshness_and_register(
                 store=self.session_store,
                 originated_at=originated_at,
@@ -14159,6 +14694,9 @@ class WorkbenchApiServer:
                             payload.get("conversation_id") or ""
                         ).strip(),
                     },
+                    # A delayed confirmation releases the decision this sender
+                    # already made, not a fresh guess at release time.
+                    "reply_policy": reply_policy,
                 },
             )
             if confirmation is not None:
@@ -14189,6 +14727,32 @@ class WorkbenchApiServer:
                     headers={"Cache-Control": "no-store"},
                 )
             if is_reply:
+                from orchestrator.hchat_reply_policy import (
+                    ACT_ON_REPLY_INSTRUCTION,
+                    REPLY_POLICY_ACT_ON_REPLY,
+                )
+
+                if reply_policy == REPLY_POLICY_ACT_ON_REPLY:
+                    act_metadata = dict(hchat_metadata)
+                    act_metadata["hchat_act_on_reply"] = True
+                    request_id = await runtime.enqueue_api_text(
+                        f"{ACT_ON_REPLY_INSTRUCTION}\n\n{text}",
+                        source="hchat",
+                        request_metadata=act_metadata,
+                        idempotency_key=idempotency_key,
+                    )
+                    return web.json_response(
+                        {
+                            "ok": bool(request_id),
+                            "relayed": True,
+                            "exchange": True,
+                            "accepted": bool(request_id),
+                            "state": "queued" if request_id else "rejected",
+                            "request_id": request_id,
+                            "act_on_reply": True,
+                        },
+                        status=200 if request_id else 409,
+                    )
                 owner_id = _resolve_hchat_owner(
                     self.session_store,
                     to_agent=to_agent,
@@ -14207,7 +14771,16 @@ class WorkbenchApiServer:
                     source="hchat-reply",
                     idempotency_key=f"hchat-display:{message_id}",
                     presentation_channel="hchat-reply",
-                    history_eligible=False,
+                    history_eligible=True,
+                    message_context={
+                        "system_exchange": True,
+                        "system_exchange_kind": "reply",
+                        "system_exchange_terminal": True,
+                        "hchat_message_id": message_id,
+                        "hchat_from_agent": from_agent,
+                        "hchat_from_instance": from_instance,
+                        "hchat_reply_archived": True,
+                    },
                 )
                 return web.json_response(
                     {
@@ -14218,6 +14791,16 @@ class WorkbenchApiServer:
                         "session_id": session["session_id"],
                         "message_id": displayed["message_id"],
                     }
+                )
+            evidence = seal_connector_evidence(
+                self.config_path.parent, claims=hchat_metadata, prompt=message_text
+            )
+            if evidence is not None:
+                hchat_metadata[CONNECTOR_EVIDENCE_METADATA_KEY] = evidence
+            elif wire_reply_policy(reply_policy):
+                return web.json_response(
+                    {"ok": False, "error": "HChat reply policy could not be handed to the Agent"},
+                    status=503,
                 )
             request_id = await runtime.enqueue_api_text(
                 message_text,
@@ -14256,6 +14839,7 @@ class WorkbenchApiServer:
 
         # Target is a different instance: relay via send_hchat
         try:
+            from orchestrator.hchat_reply_policy import wire_reply_policy
             from tools.hchat_send import send_hchat
 
             ok = send_hchat(
@@ -14273,6 +14857,7 @@ class WorkbenchApiServer:
                 in_reply_to=in_reply_to,
                 originated_at=originated_at,
                 idempotency_key=idempotency_key,
+                reply_policy=wire_reply_policy(payload.get("reply_policy")),
             )
             if ok:
                 return web.json_response(
@@ -14847,9 +15432,25 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "agent not found"}, status=404
             )
-        return web.json_response(
-            {"ok": True, "agent": name, "commands": supported_commands(runtime)}
-        )
+        commands = list(supported_commands(runtime))
+        # ``supported_commands`` is this Agent's handler registry: what it could
+        # dispatch *if* policy allowed.  A caller that has to choose which Agent
+        # carries an instance command needs the other fact, or it hands the
+        # command to an Agent whose own policy will refuse it.  Both are
+        # reported; the evaluated list is omitted when nothing authoritative
+        # can be said, so the caller falls back to the registry instead of
+        # treating silence as a refusal.
+        from orchestrator.command_scopes import resolve_agent_availability
+
+        payload: dict[str, object] = {
+            "ok": True,
+            "agent": name,
+            "commands": commands,
+        }
+        available = resolve_agent_availability(runtime)
+        if available is not None:
+            payload["available"] = [item for item in commands if available(item)]
+        return web.json_response(payload)
 
     async def handle_admin_command(self, request):
         if not self._check_admin_auth(request):
@@ -14870,6 +15471,17 @@ class WorkbenchApiServer:
         elif not is_sys_command_line(command):
             command = command.strip()
         chat_id = payload.get("chat_id")
+        try:
+            panel_scope = declared_panel_scope(payload)
+        except ValueError:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "command panel scope is invalid",
+                    "error_code": "command_panel_scope_invalid",
+                },
+                status=400,
+            )
 
         runtime = self._runtime_map().get(agent_name)
         if runtime is None:
@@ -14880,6 +15492,21 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "command is required"}, status=400
             )
+        if panel_scope is not None:
+            # A declared panel is a boundary, not a hint: refuse before the
+            # command reaches the executor, exactly like the typed Session
+            # boundary does for the v1 API.
+            refusal = panel_scope_refusal(panel_scope, command, agent_name)
+            if refusal is not None:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": refusal,
+                        "error_code": refusal,
+                        "panel_scope": panel_scope,
+                    },
+                    status=400,
+                )
 
         from orchestrator.command_interaction_transport import is_forget_interaction
         forget_command = bool(re.match(r"^/?forget(?:@[A-Za-z0-9_]+)?(?:\s|$)", command, re.IGNORECASE)) or is_forget_interaction(command)
@@ -14904,6 +15531,10 @@ class WorkbenchApiServer:
                     "fc_compatibility_adapter_id": "backend_api.admin_command",
                     "_hashi_owner_id": owner_id,
                     **({"_hashi_forget_authenticated": True} if forget_command else {}),
+                    # Only the encoded transport path needs it downstream: it is
+                    # judged there, on the decoded command and the Session's own
+                    # Agent.
+                    **({"_hashi_panel_scope": panel_scope} if panel_scope else {}),
                 },
             )
         status = 200 if result.get("ok") else 400
@@ -14924,6 +15555,17 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "not authenticated"}, status=401
             )
+        try:
+            panel_scope = declared_panel_scope(payload)
+        except ValueError:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": "command panel scope is invalid",
+                    "error_code": "command_panel_scope_invalid",
+                },
+                status=400,
+            )
 
         runtime = self._runtime_map().get(agent_name)
         if runtime is None:
@@ -14934,6 +15576,18 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "command is required"}, status=400
             )
+        if panel_scope is not None:
+            refusal = panel_scope_refusal(panel_scope, command, agent_name)
+            if refusal is not None:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": refusal,
+                        "error_code": refusal,
+                        "panel_scope": panel_scope,
+                    },
+                    status=400,
+                )
 
         from orchestrator.command_interaction_transport import is_forget_interaction
         forget_command = bool(re.match(r"^/?forget(?:@[A-Za-z0-9_]+)?(?:\s|$)", command, re.IGNORECASE)) or is_forget_interaction(command)
@@ -14957,6 +15611,7 @@ class WorkbenchApiServer:
                     "fc_compatibility_adapter_id": "backend_api.agent_command",
                     "_hashi_owner_id": owner_id,
                     **({"_hashi_forget_authenticated": True} if forget_command else {}),
+                    **({"_hashi_panel_scope": panel_scope} if panel_scope else {}),
                 },
             )
         status_code = 200 if result.get("ok") else 400

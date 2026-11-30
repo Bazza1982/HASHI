@@ -45,6 +45,16 @@ It preserves the original schedule, frozen route and idempotency policy. Other
 control commands keep their existing meaning. Older Functions reject this
 optional field; the paired Workbench change does not fall back to a model Run.
 
+### Session-manager card continuity
+
+A Session-manager button operates on the validated Session and generation in
+the current request. If it changes the binding, the response includes
+`active_session` so Workbench can render the same live card in the selected
+view. The underlying presentation message remains in the Session that
+published it. Rebinding actions may edit that original card, including the
+result of archiving its original Session. Owner, Agent, generation and
+presentation-only checks still apply.
+
 ## 1. Definition
 
 A registered ingress transport retains its identity when PAO selects an Agent

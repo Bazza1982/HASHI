@@ -1,14 +1,13 @@
 # CI execution policy
 
-Updated 2026-11-09. Optimize confidence per minute, retaining security and failure checks.
+## PR verification
 
-- Ordinary commits run the owning component and its direct consumers.
-- Docs/metadata alone do not run product, browser or native suites.
-- Major/global dependency or interpreter changes, unbounded impact, shared test
-  infrastructure and stable cross-domain release candidates retain full checks.
-- A PR-ready event or small routine release alone is not a full-suite requirement.
-- Use the workflow's manual full input (or an existing ci-full PR label where
-  applicable) for an explicitly requested full candidate.
+- Each PR runs focused checks for the changed behavior and direct consumers.
+  Record what ran, actual results, and any unverified scope in the PR.
+- Docs/metadata alone use focused static checks.
+- Global dependency or interpreter changes, unbounded impact, shared test
+  infrastructure and stable cross-domain release candidates can justify a full
+  CI request. Regular PR updates and small releases use focused checks.
 - Preserve native/browser qualification for their actual platform boundaries.
 - Feature branches use PR checks; default-branch pushes still verify direct
   updates. Cancel obsolete runs for the same workflow and PR/ref.
@@ -17,10 +16,22 @@ Updated 2026-11-09. Optimize confidence per minute, retaining security and failu
 - Preserve required Core/authority, privacy and source-publication guards.
 - Reuse earlier results only when code/combined tree, dependencies, tests and
   environment still match; matching head SHA alone is insufficient proof.
-- Local and hosted execution are separate choices from scope. A local result
-  never fabricates a provider-bound required status.
-- No schedules, paid upgrades, new approval counts, visibility changes or
-  runtime/service deployment are introduced by this policy.
+- Report local verification and provider-bound required statuses accurately.
+
+## Full CI and runner selection
+
+- A designated CI Agent schedules and records full CI. Run routine full CI on
+  the default branch at most once per repository per day.
+- Before a major version release, run full CI once against the exact release
+  candidate. Reuse a passing full result for that same candidate when the
+  test inputs and environment still match. If the day's routine run tested a
+  different candidate, schedule a separate release verification.
+- Outside those runs, submit a request on the existing Whiteboard task card.
+  Include the repository, PR or commit, why focused checks are insufficient,
+  the risk to verify, and when verification is needed. The designated CI Agent
+  approves, schedules, runs, and records the result. Other Agents must not
+  trigger or rerun full CI, including through a workflow input or PR label.
+- For public repositories, run full CI on GitHub Actions.
 
 Additive leaf Node test aliases and append-only component test registrations
 are checked statically and do not imply a global runtime upgrade. Owning tests

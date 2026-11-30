@@ -18,11 +18,12 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from aiohttp import web
 
@@ -30,15 +31,17 @@ from hal import compile_hal
 from hal.dispatch import DispatchAdapter, DispatchResult, resolve_agent_target, split_agent_spec
 from hal.peer import RemoteTerminalUnavailable, handle_hal_peer_request
 from hal.event_source import (
+    EVENT_REWORK_EXHAUSTED,
     EVENT_WHITEBOARD_STAGE,
+    SOURCE_WHITEBOARD,
     HalTrigger,
     feed_event_hal_event,
     whiteboard_event_trigger,
 )
+from hal.language import agent_base_name
 from hal.runtime import (
     EXEC_ACTIVE,
     EXEC_COMPLETED,
-    EXEC_FAILED,
     EXEC_UNVERIFIED,
     RECEIPT_DISPATCHED,
     RECEIPT_FAILED,
@@ -46,8 +49,13 @@ from hal.runtime import (
     directive_for_exec_stage,
     program_from_json,
     plan_for_trigger,
+    advancing_workflows_match,
+    escalation_creates,
+    escalation_rules_for,
     entry_rules_match,
+    observer_workflows_for,
     halted_execs_for,
+    rework_budget_exhausted,
     rework_budget_reason,
     rule_waits_for_whiteboard,
     stage_after_dispatch,
@@ -57,6 +65,8 @@ from hal.runtime import (
     whiteboard_stop_is_exceptional,
 )
 from hal.store import HalStore, HalStoreError
+from orchestrator.automation_events import hal_takeover_round
+from orchestrator.message_context import SYSTEM_SOURCE_NAMESPACE
 
 RECEIPT_PENDING = "pending_retry"
 RECEIPT_UNKNOWN = "unknown"
@@ -64,6 +74,26 @@ RECEIPT_UNKNOWN = "unknown"
 POLL_INTERVAL_SECONDS = 5.0
 MAX_SCRIPT_BYTES = 64 * 1024
 MAX_PAGE_EVENTS = 100
+
+# Board identities that ARE a person, authenticated by the board itself. Only
+# these may reopen an exhausted rework budget. The shared LAN account
+# (``lan-shared``) is written by every client, so the human behind it is only a
+# self-declared display label and never counts; an Agent posting with its own
+# key is not the owner either. Extend this set only with identities the board
+# authenticates to a real person.
+HUMAN_BOARD_ACTORS = frozenset({"human-owner"})
+
+def trusted_human_run(event: Mapping[str, Any]) -> bool:
+    """Use the frozen PAO sender and source facts to recognize human input."""
+    source = str(event.get("message_source_id") or "")
+    return (
+        not event.get("automation_origin")
+        and bool(source)
+        and source != "unknown"
+        and not source.startswith(SYSTEM_SOURCE_NAMESPACE)
+        and event.get("sender_kind") in ("human", "human_or_client")
+    )
+
 
 # Bounded transient-prompt retry: a failed dispatch is deferred with an
 # exponential backoff and never retried more than a small number of times, so a
@@ -78,6 +108,19 @@ def _retry_backoff(attempts: int) -> float:
     return min(RETRY_BASE_SECONDS * (2.0 ** max(0, attempts - 1)), RETRY_MAX_SECONDS)
 
 SCHEMA_ID = "hashi.hal/v1"
+# One Canvas document cannot exceed this many nodes; the activation node list
+# is bounded the same way so a malformed request cannot inflate the transaction.
+_MAX_CANVAS_NODES = 2000
+_CANVAS_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$")
+
+
+def _canvas_ref(value: str | None, field: str) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if not _CANVAS_REF.match(text):
+        raise HalStoreError(f"{field} is invalid")
+    return text
 
 
 class HalService:
@@ -108,14 +151,27 @@ class HalService:
 
     # ------------------------------------------------------------------ API
 
-    def status(self) -> dict[str, Any]:
+    def status(self, owner_id: str | None = None) -> dict[str, Any]:
         enabled = self.store.enabled_rule_count()
+        active_canvas = None
+        canvases: list[dict[str, Any]] = []
+        if owner_id:
+            active_canvas = self.store.active_canvas_id(owner_id)
+            canvases = self.store.list_canvases(owner_id)
+        dispatchable = sum(
+            int(canvas.get("enabled_count") or 0)
+            for canvas in canvases
+            if canvas.get("active") and str(canvas.get("state")) == "open"
+        ) if owner_id else None
         return {
             "ok": True,
             "schema": SCHEMA_ID,
             "available": True,
             "instance_id": getattr(self.session_store, "instance_id", None),
             "enabled_rule_count": enabled,
+            "active_canvas_id": active_canvas,
+            "canvas_count": len(canvases) if owner_id else None,
+            "dispatchable_rule_count": dispatchable,
             "runtime_loop_running": self._loop_task is not None and not self._loop_task.done(),
             "event_availability": {
                 event: {
@@ -146,16 +202,38 @@ class HalService:
         rule_id: str | None = None,
         expected_revision: int | None = None,
         migration_key: str | None = None,
+        canvas_id: str | None = None,
+        node_id: str | None = None,
+        save_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         result = validate_script(script)
         if not result["ok"]:
             raise HalStoreError(result["error"] or "invalid HAL script")
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        node_id = _canvas_ref(node_id, "node_id")
+        save_id = _canvas_ref(save_id, "save_id")
+        if node_id and not canvas_id:
+            bound = self.store.get_rule(owner_id, rule_id) if rule_id else None
+            canvas_id = str(bound.get("canvas_id") or "").strip() if bound else None
+            if not canvas_id:
+                raise HalStoreError("canvas_id is required when node_id is given")
+        if canvas_id:
+            # The rule's canvas must exist in the lifecycle registry before a
+            # rule can point at it; this does not change the active canvas.
+            self.store.ensure_canvas(owner_id, canvas_id)
         # Idempotent migration create: a repeated create for the same source HEA
         # rule + target instance returns the SAME draft unchanged — it never
         # bumps revision, overwrites user edits, or disables an enabled rule.
         if rule_id is None and migration_key:
             existing = self.store.find_rule_by_migration_key(owner_id, migration_key)
             if existing is not None:
+                # Idempotent migration must also repair a legacy draft with no
+                # Canvas binding: the rule is visible on this Canvas, so bind it
+                # here rather than leaving a draft that can never be enabled.
+                if canvas_id and not str(existing.get("canvas_id") or "").strip():
+                    existing = self.store.set_rule_canvas(
+                        owner_id, str(existing["rule_id"]), canvas_id, node_id,
+                    ) or existing
                 return existing, False
         rule, created = self.store.upsert_rule(
             owner_id=owner_id,
@@ -164,6 +242,9 @@ class HalService:
             rule_id=rule_id,
             expected_revision=expected_revision,
             migration_key=migration_key,
+            canvas_id=canvas_id,
+            node_id=node_id,
+            save_id=save_id,
         )
         if not created:
             # Saving a modification returns the rule to draft (disabled); settle
@@ -172,6 +253,40 @@ class HalService:
                 owner_id, rule["rule_id"], "rule saved as a new draft; execution settled"
             )
         return rule, created
+
+    def _canvas_binding_reason(self, rule: Mapping[str, Any]) -> str | None:
+        """Why this rule may not run, or None when its canvas is eligible.
+
+        The Canvas is the single source of truth: no rule runs unless it is
+        bound to a canvas, that canvas is open, and it is the owner's active
+        canvas. Only one canvas dispatches at a time, so switching canvases
+        can never leave another canvas's automation running behind it.
+        """
+        canvas_id = str(rule.get("canvas_id") or "").strip()
+        if not canvas_id:
+            return "rule has no canvas binding; save it on a Canvas before enabling"
+        # A Canvas is not enough on its own: the rule must still be attached to
+        # a node the operator can see. Otherwise a node-less rule stays enabled
+        # and dispatches invisibly (the Canvas is supposed to be the whole set).
+        if not str(rule.get("node_id") or "").strip():
+            return "rule is not bound to a Canvas node; save it on a node before enabling"
+        # A node id is not proof the node exists: a legacy binding came from a
+        # migration key, and that node may have been deleted before the
+        # upgrade. Only a Canvas activation that reports its real node list can
+        # confirm a binding; until then the rule may not run.
+        if not int(rule.get("node_verified") or 0):
+            return (
+                "the rule's Canvas node is not confirmed yet; open the Canvas it "
+                "belongs to once so HAL can verify the node still exists"
+            )
+        canvas = self.store.get_canvas(str(rule.get("owner_id") or ""), canvas_id)
+        if canvas is None:
+            return "the rule's canvas is not registered; reopen the Canvas before enabling"
+        if str(canvas.get("state") or "") != "open":
+            return "the rule's canvas is closed; reopen the Canvas before enabling"
+        if not bool(canvas.get("active")):
+            return "the rule's canvas is not the active Canvas; open that Canvas before enabling"
+        return None
 
     async def enable_rule(
         self,
@@ -194,6 +309,9 @@ class HalService:
         # must never spend a board round-trip, and must never move a baseline.
         if expected_revision is not None and int(rule["revision"]) != expected_revision:
             raise HalStoreError("rule revision conflict; refresh before saving")
+        reason = self._canvas_binding_reason(rule)
+        if reason:
+            raise HalStoreError(reason)
         wb_baseline: int | None = None
         if _script_has_whiteboard_entry(rule["script"]):
             if self.whiteboard is None:
@@ -223,6 +341,7 @@ class HalService:
         enabled: bool,
         expected_revision: int | None = None,
         wb_baseline: int | None = None,
+        canvas_binding: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         """Flip a rule's enabled state in one transaction (no network here).
 
@@ -243,8 +362,11 @@ class HalService:
             raise HalStoreError("rule revision conflict; refresh before saving")
         if not enabled:
             updated = self.store.set_enabled(
-                owner_id, rule_id, enabled, expected_revision=expected_revision
+                owner_id, rule_id, enabled, expected_revision=expected_revision,
+                canvas_binding=canvas_binding,
             )
+            if updated is None:
+                raise HalStoreError("rule binding not found")
             # Explicit, consistent settle for unfinished executions: disabling a
             # rule never leaves its in-flight workflows silently active.
             self.store.mark_rule_execs_disabled(
@@ -254,6 +376,9 @@ class HalService:
             return updated
 
         # --- enable path ---
+        reason = self._canvas_binding_reason(rule)
+        if reason:
+            raise HalStoreError(reason)
         result = validate_script(rule["script"])
         if not result["ok"]:
             raise HalStoreError(f"stored script no longer compiles: {result['error']}")
@@ -324,7 +449,13 @@ class HalService:
                 "name": rule["name"],
                 "script": rule["script"],
                 "revision": rule["revision"],
+                "save_id": rule.get("save_id"),
                 "enabled": bool(rule["enabled"]),
+                "canvas_id": rule.get("canvas_id"),
+                "node_id": rule.get("node_id"),
+                # False means HAL has not confirmed this binding against the
+                # Canvas's real node list, so the rule cannot run yet.
+                "node_verified": bool(rule.get("node_verified")),
                 "created_at": rule["created_at"],
                 "updated_at": rule["updated_at"],
             }
@@ -383,6 +514,73 @@ class HalService:
         task = self._loop_task
         if task is not None and not task.done():
             task.cancel()
+
+    # --- canvas lifecycle ------------------------------------------------
+
+    def list_canvases(self, owner_id: str) -> list[dict[str, Any]]:
+        return self.store.list_canvases(owner_id)
+
+    def active_canvas(self, owner_id: str) -> str | None:
+        return self.store.active_canvas_id(owner_id)
+
+    def activate_canvas(
+        self,
+        owner_id: str,
+        canvas_id: str,
+        node_bindings: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Activate a Canvas and verify exact bindings when provided."""
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        if not canvas_id:
+            raise HalStoreError("canvas_id is required")
+        canvas = self.store.activate_canvas(owner_id, canvas_id, node_bindings=node_bindings)
+        self._note_rules_changed()
+        return canvas
+
+    def open_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+        """Reopen a closed Canvas without making it the active one."""
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        if not canvas_id:
+            raise HalStoreError("canvas_id is required")
+        return self.store.open_canvas(owner_id, canvas_id)
+
+    def close_canvas(self, owner_id: str, canvas_id: str) -> dict[str, Any]:
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        if not canvas_id:
+            raise HalStoreError("canvas_id is required")
+        # Settle in-flight executions first: a closed canvas must not keep
+        # dispatching through an already-created execution.
+        for rule in self.store.list_rules(owner_id):
+            if str(rule.get("canvas_id") or "").strip() == canvas_id:
+                self.store.mark_rule_execs_disabled(
+                    owner_id, str(rule["rule_id"]), "canvas closed; execution settled"
+                )
+        canvas = self.store.close_canvas(owner_id, canvas_id)
+        self._note_rules_changed()
+        return canvas
+
+    def delete_canvas(self, owner_id: str, canvas_id: str) -> int:
+        canvas_id = _canvas_ref(canvas_id, "canvas_id")
+        if not canvas_id:
+            raise HalStoreError("canvas_id is required")
+        removed = self.store.delete_canvas(owner_id, canvas_id)
+        self._note_rules_changed()
+        return removed
+
+    def delete_rule(
+        self, owner_id: str, rule_id: str, canvas_id: str | None = None
+    ) -> dict[str, Any]:
+        rule = self.store.get_rule(owner_id, rule_id)
+        if rule is None:
+            raise HalStoreError("rule not found")
+        expected_canvas = _canvas_ref(canvas_id, "canvas_id")
+        if expected_canvas:
+            bound = str(rule.get("canvas_id") or "").strip()
+            if bound != expected_canvas:
+                raise HalStoreError("rule does not belong to this canvas")
+        self.store.delete_rule(owner_id, rule_id)
+        self._note_rules_changed()
+        return rule
 
     def _note_rules_changed(self) -> None:
         if self._stopping:
@@ -471,6 +669,11 @@ class HalService:
             await asyncio.to_thread(self.store.set_cursor, owner_id, new_cursor)
             return False
 
+        # A human instruction that reached an implementer outside HAL reopens a
+        # card whose rework budget is closed. Judged BEFORE this page is
+        # planned, so the same page's events already see the new baseline.
+        await self._record_feed_interventions(owner_id, events)
+
         execs = await asyncio.to_thread(self.store.list_active_execs, owner_id)
         for row in execs:
             try:
@@ -478,6 +681,10 @@ class HalService:
             except (ValueError, KeyError, TypeError):
                 row["program"] = None
         execs = [row for row in execs if row.get("program") is not None]
+        # Canvas isolation also covers already-created executions: a workflow
+        # belonging to a rule that is not on the active canvas must not resume.
+        active_rule_ids = {str(rule["rule_id"]) for rule in rules}
+        execs = [row for row in execs if str(row.get("rule_id")) in active_rule_ids]
         execs_by_id = {str(e["exec_id"]): e for e in execs}
         receipts = await self._load_receipts(execs)
         consumed: dict[str, set[str]] = {}
@@ -509,6 +716,7 @@ class HalService:
             except (ValueError, KeyError, TypeError):
                 row["program"] = None
         execs = [row for row in execs if row.get("program") is not None]
+        execs = [row for row in execs if str(row.get("rule_id")) in active_rule_ids]
         execs_by_id = {str(e["exec_id"]): e for e in execs}
         receipts = await self._load_receipts(execs)
 
@@ -539,7 +747,10 @@ class HalService:
 
     def _event_source_enabled(self, event: str) -> bool:
         """A board event is only available when this instance has a board."""
-        if event == EVENT_WHITEBOARD_STAGE and self.whiteboard is None:
+        if self.whiteboard is None and event in (
+            EVENT_WHITEBOARD_STAGE,
+            EVENT_REWORK_EXHAUSTED,
+        ):
             return False
         return True
 
@@ -586,17 +797,117 @@ class HalService:
     ) -> bool:
         """Stop the chain when the board says so, otherwise plan normally."""
         context = dict(trigger.context or {})
+        # A transition INTO a stage is the moment a card re-enters it. Only that
+        # event clears the card's batch row: a plain content edit raises the
+        # revision without a transition and must never re-count the card.
+        await self._forget_stage_entry(owner_id, context)
+        # A trusted human acting on this card reopens a closed budget BEFORE the
+        # guard is judged, so the human's own push is never the move that trips
+        # the fuse. It rewrites only HAL's baseline, never the board's round.
+        await self._maybe_board_intervention(owner_id, context)
+        # HAL's own takeover fact is read AFTER the intervention above (a human
+        # push may just have spent the one-shot back) and BEFORE any rule is
+        # judged, so ``escalated`` and the budget guard describe one moment.
+        context = await self._card_escalation_state(owner_id, context)
         # The guard verdict is read from the board's own stage table. Its reason
         # is kept verbatim: "the table could not be read", "this stage is
         # human-gated" and "this rework is over budget" are different facts and
         # must not be merged into one.
-        guard_reason, guard_exceptional = await self._board_guard(context)
-        if guard_reason and "human decision" in guard_reason:
+        guard_kind, guard_reason, guard_exceptional = await self._board_guard(
+            owner_id, context
+        )
+        # That guard may SETTLE a takeover before it answers: ``_card_rework_reason``
+        # commits a receipt an older HAL left uncommitted, which moves the ledger.
+        # The fact injected above is then stale, and a rule matched against it
+        # would hand a card HAL has just taken over back to the Lane that lost
+        # it — the takeover's own return would never reach the rescuer. Re-read
+        # after the guard so the budget verdict and the rules describe the same
+        # ledger, in the same event.
+        context = await self._card_escalation_state(owner_id, context)
+        if guard_kind == "gate":
             context["human_gate"] = True
         trigger = dataclasses.replace(trigger, context=context)
 
         active = await self._load_active_execs(owner_id)
         reason = guard_reason or whiteboard_halt_reason(trigger)
+        if reason and guard_kind == "gate":
+            # A human gate governs who may MOVE a card into the stage. A rule
+            # that only counts the cards already standing there (``stage_count``)
+            # advances nothing and therefore cannot jump the approval, so it runs
+            # exactly as it does on an ungated stage — even when an ordinary rule
+            # matches the same transition. That ordinary rule keeps the gate's
+            # full stop; only the observer is evaluated independently.
+            # The exemption is per WORKFLOW: one script may hold both an
+            # advancing workflow and a counting one, and only the counting one
+            # may pass the gate. Advancing workflows in the same script keep the
+            # full stop (and must not be dispatched, then failed, as a side
+            # effect of running the whole script through the observer path).
+            observer_workflows = observer_workflows_for(
+                trigger, rules, current_instance=self._current_instance_id() or None
+            )
+            observer_rules = [
+                rule
+                for rule in rules
+                if str(rule.get("rule_id") or "") in observer_workflows
+            ]
+            other_matched = advancing_workflows_match(
+                trigger,
+                rules,
+                observer_workflows,
+                current_instance=self._current_instance_id() or None,
+            )
+            halts = halted_execs_for(trigger, list(active.values()), reason=reason)
+            stopped = 0
+            halted_ids: set[str] = set()
+            for halt in halts:
+                halted_ids.add(halt.exec_id)
+                if await asyncio.to_thread(
+                    self.store.fail_exec_if_active,
+                    owner_id=owner_id,
+                    exec_id=halt.exec_id,
+                    detail=f"stopped by the board: {reason}",
+                ):
+                    stopped += 1
+            if halts:
+                await self._notify_stop(owner_id, context, reason)
+                self.logger.info(
+                    "HAL stopped %s execution(s) for card %s: %s",
+                    stopped, context.get("card_id"), reason,
+                )
+            if other_matched:
+                # The ordinary rule would MOVE this card into the gated stage:
+                # it is blocked and recorded exactly as before, while the
+                # observer below still gets its own dispatch.
+                await self._notify_stop(owner_id, context, reason)
+                self.logger.info(
+                    "HAL gate blocked an advancing rule for card %s: %s",
+                    context.get("card_id"), reason,
+                )
+            # The observer is judged INDEPENDENTLY of the stop above: a live
+            # chain halted here proves the gate still stops advancing rules, and
+            # says nothing about a rule that only counts the cards already
+            # standing in the stage. Its batch must still start on this event,
+            # otherwise the merged cards wait for some later board change.
+            observer_activity = False
+            if observer_rules:
+                observer_execs = {
+                    exec_id: row
+                    for exec_id, row in active.items()
+                    if exec_id not in halted_ids
+                }
+                observer_receipts = await self._load_receipts(
+                    list(observer_execs.values())
+                )
+                observer_activity = await self._apply_trigger(
+                    owner_id,
+                    trigger,
+                    list(observer_rules),
+                    observer_execs,
+                    observer_receipts,
+                    {},
+                    only_workflows=observer_workflows,
+                )
+            return observer_activity or bool(stopped) or other_matched
         if reason:
             # The resolved reason is authoritative: the budget and the stage
             # table are judged here, so a stop this helper cannot re-derive must
@@ -615,8 +926,22 @@ class HalService:
                 # did not take a protective action: a human-gated move nobody
                 # automated is ordinary traffic, not an automation stop.
                 return False
+            # A queued takeover is the ONE execution the closed budget is
+            # holding the card for. Settling it here would strand the card with
+            # a spent fuse and no rescuer, while the board still reported that a
+            # receipt was awaited — the retry would simply never happen.
+            queued_exec = ""
+            if guard_kind == "budget":
+                queued = await asyncio.to_thread(
+                    self.store.get_card_escalation,
+                    owner_id,
+                    str(context.get("card_id") or ""),
+                )
+                queued_exec = str((queued or {}).get("exec_id") or "")
             stopped = 0
             for halt in halts:
+                if queued_exec and halt.exec_id == queued_exec:
+                    continue
                 if await asyncio.to_thread(
                     self.store.fail_exec_if_active,
                     owner_id=owner_id,
@@ -624,12 +949,26 @@ class HalService:
                     detail=f"stopped by the board: {reason}",
                 ):
                     stopped += 1
+            # The takeover goes out AFTER the halts: a single stop must never
+            # settle the very execution it just started.
+            escalated = False
+            if guard_kind == "budget":
+                # Judged from the STORE's current activity, never from the
+                # snapshot taken before the halts above: a takeover this pass
+                # just settled would otherwise be reported as "awaiting a
+                # receipt" forever.
+                live = await self._load_active_execs(owner_id)
+                note, escalated = await self._maybe_escalate(
+                    owner_id, trigger, rules, live
+                )
+                if note:
+                    reason = f"{reason}{note}"
             await self._notify_stop(owner_id, context, reason)
             self.logger.info(
                 "HAL stopped %s execution(s) for card %s: %s",
                 stopped, context.get("card_id"), reason,
             )
-            return stopped > 0
+            return stopped > 0 or escalated
 
         receipts = await self._load_receipts(list(active.values()))
         consumed: dict[str, set[str]] = {}
@@ -650,40 +989,377 @@ class HalService:
             if row.get("program") is not None
         }
 
-    async def _board_guard(self, context: Mapping[str, Any]) -> tuple[str | None, bool]:
+    async def _card_escalation_state(
+        self, owner_id: str, context: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Inject HAL's own takeover fact for this card into the event context.
+
+        The value comes from HAL's rework ledger, never from a board field and
+        never from an Agent's claim: a rule can route on "this card is already
+        under automatic takeover" without depending on the rescuer remembering
+        to rewrite the card's implementer. That convention is exactly the
+        silent failure this key removes — a missed edit used to hand the card
+        back to the original Lane with no error at all.
+
+        A ledger that cannot be read leaves the key ABSENT rather than False:
+        an ``escalated`` condition then fails to match, which holds the card
+        where it is instead of guessing that no takeover ever happened.
+        """
+        merged = dict(context)
+        # Always answer from the ledger: a value already on the event is a
+        # previous read of the same event, never an input. Dropping it first is
+        # what makes an unreadable ledger mean "unknown" (absent) instead of
+        # silently keeping the answer that has just gone stale.
+        merged.pop("escalated", None)
+        card_id = str(context.get("card_id") or "")
+        if not card_id:
+            return merged
+        try:
+            record = await asyncio.to_thread(
+                self.store.get_card_rework, owner_id, card_id
+            )
+        except Exception as exc:  # noqa: BLE001 — an unreadable ledger is "unknown"
+            self.logger.warning(
+                "HAL could not read its rework ledger for card %s: %s", card_id, exc
+            )
+            return merged
+        merged["escalated"] = bool((record or {}).get("escalated"))
+        return merged
+
+    async def _board_guard(
+        self, owner_id: str, context: Mapping[str, Any]
+    ) -> tuple[str | None, str | None, bool]:
         """Reasons the board's own stage table forbids continuing here.
 
-        Returns ``(reason, exceptional)``. The table decides two things HAL must
-        not re-derive: whether the destination is human-gated, and whether this
-        move spends a rework round the budget cannot afford. A forward move at
-        the budget boundary is legal, so only rework destinations are checked.
+        Returns ``(kind, reason, exceptional)``. The table decides two things
+        HAL must not re-derive: whether the destination is human-gated, and
+        whether this move spends a rework round the budget cannot afford. A
+        forward move at the budget boundary is legal, so only rework
+        destinations are checked.
+
+        ``kind`` separates the two: a gate forbids MOVING a card here and leaves
+        observation alone, while an exhausted budget or an unreadable table
+        stops the chain outright.
         """
         project = str(context.get("project") or "")
         stage = str(context.get("to_stage") or "")
         if not stage:
-            return None, False
+            return None, None, False
         try:
             stages = await self.whiteboard.stages(project)
         except Exception as exc:  # noqa: BLE001
             # Firing work into a stage we cannot classify would bypass a gate we
             # simply failed to see, so an unreadable table stops the chain.
-            return f"whiteboard stage table unavailable ({exc}); refusing to auto-advance", True
+            return (
+                "unavailable",
+                f"whiteboard stage table unavailable ({exc}); refusing to auto-advance",
+                True,
+            )
         entry = stages.get(stage)
         if entry is None:
-            return None, False
+            return None, None, False
         if entry.get("human_gate"):
-            return f"stage {stage} requires a human decision", False
-        budget = rework_budget_reason(
-            stage, entry, context.get("round"), context.get("max_rounds")
+            return "gate", f"stage {stage} requires a human decision", False
+        card_id = str(context.get("card_id") or "")
+        budget = await self._card_rework_reason(
+            owner_id, card_id, stage, entry, context.get("round"), context.get("max_rounds"),
         )
         if budget:
-            return budget, True
-        return None, False
+            return "budget", budget, True
+        return None, None, False
+
+    async def _card_rework_reason(
+        self, owner_id: str, card_id: str, stage: str, entry: Mapping[str, Any] | None,
+        round_no: Any, max_rounds: Any,
+    ) -> str | None:
+        record = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
+        reason = rework_budget_reason(stage, entry, round_no, max_rounds, (record or {}).get("baseline"))
+        if reason and not (record or {}).get("escalated"):
+            # An older HAL may have settled the Run but left its takeover
+            # queued because its receipt lacked a round. Repair before deciding
+            # whether to continue this return or dispatch another takeover.
+            queued = await asyncio.to_thread(self.store.get_card_escalation, owner_id, card_id)
+            if queued:
+                exec_row = await asyncio.to_thread(self.store.get_exec, owner_id, queued["exec_id"])
+                if exec_row and await self._commit_escalation_if_queued(owner_id, exec_row):
+                    record = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
+                    return rework_budget_reason(
+                        stage, entry, round_no, max_rounds, (record or {}).get("baseline"),
+                    )
+        return reason
+
+    async def _reopen_rework_batch(
+        self,
+        owner_id: str,
+        *,
+        card_id: str,
+        round_no: Any,
+        max_rounds: Any,
+        reason: str,
+    ) -> bool:
+        """A trusted human intervention reopens a budget the board has closed.
+
+        The board's own historical ``round`` is never rewritten: HAL only moves
+        its per-card baseline to the round the intervention happened at, which
+        buys the card a fresh batch of ``max_rounds`` COMPLETE round trips and
+        clears the one-shot escalation flag. A card still inside its budget is
+        left alone: an intervention RECOVERS a stopped card, it does not hand
+        out extra rounds to a card nobody rescued.
+        """
+        if not card_id:
+            return False
+        record = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
+        if not rework_budget_exhausted(round_no, max_rounds, (record or {}).get("baseline")):
+            return False
+        # The queued takeover belonged to the CLOSED fuse. Reopening the batch
+        # retires it in the same transaction: an old, already-scheduled rescue
+        # must never take the card back or commit a baseline over the human's.
+        retired = await asyncio.to_thread(
+            self.store.reopen_rework_batch,
+            owner_id=owner_id,
+            card_id=card_id,
+            baseline=int(round_no),
+        )
+        if retired:
+            self.logger.info(
+                "HAL retired the queued takeover %s of card %s: %s",
+                retired, card_id, reason,
+            )
+        self.logger.info(
+            "HAL reopened the rework budget of card %s at round %s: %s",
+            card_id, round_no, reason,
+        )
+        return True
+
+    async def _maybe_board_intervention(
+        self, owner_id: str, context: Mapping[str, Any]
+    ) -> bool:
+        """A board move by the VERIFIED human owner reopens a closed budget.
+
+        ``actor_source`` distinguishes the board's own authenticated human from
+        the shared LAN account every client writes (whose ``actor_display`` is
+        a self-declared label and therefore never grants anything). An Agent
+        posting with its own key is not in ``HUMAN_BOARD_ACTORS`` either, so
+        HAL's own traffic can never reopen a budget.
+        """
+        if context.get("actor_source") != "actor":
+            return False
+        if str(context.get("actor") or "").casefold() not in HUMAN_BOARD_ACTORS:
+            return False
+        return await self._reopen_rework_batch(
+            owner_id,
+            card_id=str(context.get("card_id") or ""),
+            round_no=context.get("round"),
+            max_rounds=context.get("max_rounds"),
+            reason=(
+                "the board's human owner moved the card "
+                f"({context.get('from_stage') or '?'} -> {context.get('to_stage') or '?'})"
+            ),
+        )
+
+    async def _record_feed_interventions(
+        self, owner_id: str, events: Sequence[Mapping[str, Any]]
+    ) -> bool:
+        """A human instruction to the implementer reopens a closed budget.
+
+        The Run feed carries no card reference, so the honest link is the Agent
+        the instruction reached: the card's CURRENT implementer. ONLY a run that
+        :func:`trusted_human_run` accepts counts — HAL's own traffic, a
+        scheduler's recovery question and any Run whose provenance this runtime
+        does not recognise are all excluded — and only a card whose budget is
+        already closed, so an unrelated chat cannot inflate a healthy budget.
+        """
+        if self.whiteboard is None:
+            return False
+        agents = {
+            agent_base_name(event.get("agent_id"))
+            for event in events
+            if trusted_human_run(event)
+        }
+        agents.discard("")
+        if not agents:
+            return False
+        try:
+            cards = await self.whiteboard.cards()
+        except Exception as exc:  # noqa: BLE001 - a board outage never resets anything
+            self.logger.warning(
+                "HAL could not read cards for a human-intervention check: %s", exc
+            )
+            return False
+        reopened = 0
+        for card in cards.values():
+            if agent_base_name(card.get("implementer")) not in agents:
+                continue
+            if await self._reopen_rework_batch(
+                owner_id,
+                card_id=str(card.get("id") or ""),
+                round_no=card.get("round"),
+                max_rounds=card.get("max_rounds"),
+                reason="a human instruction reached the current implementer outside HAL",
+            ):
+                reopened += 1
+        return reopened > 0
+
+    async def _maybe_escalate(
+        self,
+        owner_id: str,
+        trigger: HalTrigger,
+        rules: list[dict[str, Any]],
+        active: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> tuple[str | None, bool]:
+        """One automatic takeover per card, and only while it is still unspent.
+
+        Three states are kept apart on purpose:
+
+        * QUEUED — this pass selected exactly ONE takeover workflow and wrote
+          its execution id to the queue. Nothing about the budget changed yet;
+          the queue row is what lets that one execution past the fuse.
+        * ACCEPTED — the dispatcher took the prompt. Only THEN is the new batch
+          opened and the one-shot spent (see ``_dispatch_stage``).
+        * REFUSED — the prompt never landed: the queue row is dropped, the batch
+          is untouched, and the fuse stays closed exactly as the board left it.
+
+        A second exhaustion NEVER escalates again — it stops for a human.
+        """
+        if self.whiteboard is None:
+            return None, False
+        context = dict(trigger.context or {})
+        card_id = str(context.get("card_id") or "")
+        if not card_id:
+            return None, False
+        record = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
+        if record and record.get("escalated"):
+            return (
+                "; the one automatic escalation was already used, so a human decision is required",
+                False,
+            )
+        current = dict(active or {})
+        queued = await asyncio.to_thread(self.store.get_card_escalation, owner_id, card_id)
+        if queued is not None:
+            queued_exec = str(queued.get("exec_id") or "")
+            if queued_exec in current:
+                return (
+                    "; the automatic escalation is queued and still awaiting a receipt, "
+                    "so the budget stays closed until it is accepted",
+                    False,
+                )
+            receipt = await asyncio.to_thread(self.store.get_receipt, queued_exec, 0)
+            if receipt and receipt["state"] == RECEIPT_DISPATCHED:
+                return (
+                    "; the automatic escalation was accepted, but neither the "
+                    "receipt nor the trigger carried a usable round",
+                    False,
+                )
+            # The queued attempt is gone without having been accepted. Nothing
+            # was spent (no baseline move, ``escalated`` still 0), so drop the
+            # dead queue row and let this exhaustion try again.
+            await asyncio.to_thread(self.store.clear_card_escalation, owner_id, card_id)
+        escalation_rules = escalation_rules_for(rules)
+        if not escalation_rules:
+            return None, False
+        escalation_trigger = dataclasses.replace(trigger, event=EVENT_REWORK_EXHAUSTED)
+        # The pre-check IS the planner. A separate matcher could disagree with
+        # the dispatch about ``stage_count`` (or anything else) and either open
+        # a batch for a takeover that never fires or fire two of them.
+        cards, batch_receipts = await self._batch_inputs(
+            owner_id, escalation_trigger, escalation_rules
+        )
+        creates = await asyncio.to_thread(
+            escalation_creates,
+            escalation_trigger,
+            escalation_rules,
+            current_instance=self._current_instance_id() or None,
+            cards=cards,
+            batch_receipts=batch_receipts,
+            batch_reserved=_batch_reservations(current.values()),
+        )
+        if not creates:
+            return None, False
+        chosen = creates[0]
+        if len(creates) > 1:
+            self.logger.warning(
+                "HAL takeover for card %s matches %s workflows; dispatching only "
+                "rule %s workflow %s so the card has exactly one rescue",
+                card_id,
+                len(creates),
+                chosen.rule_id,
+                chosen.workflow_index,
+            )
+        await asyncio.to_thread(
+            self.store.mark_card_escalation_pending,
+            owner_id=owner_id,
+            card_id=card_id,
+            exec_id=chosen.exec_id,
+        )
+        receipts = await self._load_receipts(list(current.values()))
+        await self._apply_trigger(
+            owner_id,
+            escalation_trigger,
+            escalation_rules,
+            current,
+            receipts,
+            {},
+            only_workflows={chosen.rule_id: {chosen.workflow_index}},
+        )
+        committed = await asyncio.to_thread(self.store.get_card_rework, owner_id, card_id)
+        if committed and committed.get("escalated"):
+            self.logger.info("HAL escalated card %s after an exhausted rework budget", card_id)
+            return "; one automatic escalation was dispatched", True
+        receipt = await asyncio.to_thread(self.store.get_receipt, chosen.exec_id, 0)
+        if receipt and receipt["state"] == RECEIPT_DISPATCHED:
+            return (
+                "; the automatic escalation was accepted, but no usable round was available",
+                True,
+            )
+        execution = await asyncio.to_thread(self.store.get_exec, owner_id, chosen.exec_id)
+        if execution and execution["state"] == EXEC_ACTIVE:
+            return (
+                "; the automatic escalation is awaiting acceptance and will be retried",
+                False,
+            )
+        await asyncio.to_thread(self.store.clear_card_escalation, owner_id, card_id)
+        self.logger.warning("HAL takeover dispatch failed for card %s; no retry remains", card_id)
+        return (
+            "; the automatic escalation dispatch failed and will not be retried; "
+            "the budget stays closed",
+            False,
+        )
+
+    async def _commit_escalation_if_queued(
+        self, owner_id: str, exec_row: Mapping[str, Any]
+    ) -> bool:
+        """Spend the one shot for an ACCEPTED takeover, in one transaction.
+
+        Called from every place that learns about the acceptance — the live
+        dispatch response, a terminal Run receipt and the crash recovery that
+        re-reads an already dispatched receipt — so the queue row, the new
+        baseline and ``escalated`` can never disagree: a takeover that was
+        never accepted leaves all three untouched, one accepted on a retry
+        commits exactly like one accepted on the first attempt, and a crash
+        between the receipt write and this commit is repaired by the next pass
+        instead of surfacing as a second rescue.
+
+        Old receipts may use the round frozen on the takeover trigger.
+        """
+        context = exec_context(exec_row) or {}
+        card_id = str(context.get("card_id") or "")
+        if not card_id:
+            return False
+        status = await asyncio.to_thread(
+            self.store.commit_card_escalation,
+            owner_id=owner_id,
+            card_id=card_id,
+            exec_id=str(exec_row.get("exec_id") or ""),
+            fallback_round=hal_takeover_round(context.get("round")),
+        )
+        if status == "committed":
+            self.logger.info("HAL opened the takeover batch for card %s", card_id)
+        return status == "committed"
 
     async def _card_stop_state(
-        self, card: Mapping[str, Any], project: str
-    ) -> tuple[str | None, bool]:
-        """(stop reason, confirmed) from the card's CURRENT board projection.
+        self, owner_id: str, card: Mapping[str, Any], project: str
+    ) -> tuple[str | None, str | None, bool]:
+        """(kind, stop reason, confirmed) from the card's CURRENT projection.
 
         The card document already carries the board's own ``stage_category``,
         ``stage``, ``round`` and effective ``max_rounds``, projected with the
@@ -702,26 +1378,26 @@ class HalService:
         """
         stage = str(card.get("stage") or "")
         if not stage:
-            return None, True
+            return None, None, True
         if str(card.get("stage_category") or "") == "halted":
-            return f"card is on halted stage {stage}", True
+            return "halted", f"card is on halted stage {stage}", True
         try:
             stages = await self.whiteboard.stages(project)
         except Exception as exc:  # noqa: BLE001
-            return f"whiteboard stage table unavailable ({exc})", False
+            return "unavailable", f"whiteboard stage table unavailable ({exc})", False
         entry = stages.get(stage)
         if entry is not None and entry.get("human_gate"):
-            return f"stage {stage} requires a human decision", True
-        budget = rework_budget_reason(
-            stage, entry, card.get("round"), card.get("max_rounds")
+            return "gate", f"stage {stage} requires a human decision", True
+        budget = await self._card_rework_reason(
+            owner_id, str(card.get("id") or ""), stage, entry, card.get("round"), card.get("max_rounds"),
         )
         if budget:
-            return budget, True
-        return None, True
+            return "budget", budget, True
+        return None, None, True
 
     async def _card_allows_dispatch(
         self, owner_id: str, exec_row: Mapping[str, Any]
-    ) -> bool:
+    ) -> tuple[bool, Mapping[str, Any] | None]:
         """May this execution dispatch now? The card, not the feed, decides.
 
         The Run feed is processed before the board on every pass, so a reviewer
@@ -729,29 +1405,47 @@ class HalService:
         otherwise dispatch the remediation first and only then process the stop.
         Holding when the board cannot answer keeps the chain intact (its
         receipt/stage are untouched) and retries on a later pass.
+
+        Returns ``(allowed, card)``. The card is the document this verdict was
+        read from — the very same snapshot the caller records as a takeover's
+        start line, so the veto and the evidence can never disagree.
         """
         if self.whiteboard is None:
-            return True
+            return True, None
         context = exec_context(exec_row) or {}
         card_id = str(context.get("card_id") or "")
         if not card_id:
-            return True  # an independent Run rule owns no card and is untouched
+            return (True, None)  # an independent Run rule owns no card
         try:
             card = await self.whiteboard.card(card_id)
         except Exception as exc:  # noqa: BLE001
             self.logger.warning(
                 "HAL holding card %s chain: card state unreadable (%s)", card_id, exc
             )
-            return False
+            return False, None
         project = str(card.get("project") or context.get("project") or "")
-        reason, confirmed = await self._card_stop_state(card, project)
+        kind, reason, confirmed = await self._card_stop_state(owner_id, card, project)
         if reason is None:
-            return True
+            return True, card
+        if kind == "budget":
+            queued = await asyncio.to_thread(
+                self.store.get_card_escalation, owner_id, card_id
+            )
+            if str((queued or {}).get("exec_id") or "") == str(exec_row.get("exec_id")):
+                # The queued automatic takeover is precisely the dispatch the
+                # closed fuse is holding the card for. Only IT may pass; every
+                # other execution on this card is still stopped below.
+                return True, card
+        if kind == "gate" and context.get("gate_observer"):
+            # This execution only observes the cards standing on the gate stage;
+            # it advances nothing, so the gate has nothing to protect here. The
+            # approval still governs every MOVE into that stage.
+            return True, card
         if not confirmed:
             self.logger.warning("HAL holding card %s chain: %s", card_id, reason)
-            return False
+            return False, card
         await self._stop_card_chain(owner_id, card_id, reason, card=card)
-        return False
+        return False, card
 
     async def _stop_card_chain(
         self,
@@ -769,6 +1463,8 @@ class HalService:
         on the event is recorded and posted once, not twice.
         """
         active = await self._load_active_execs(owner_id)
+        queued = await asyncio.to_thread(self.store.get_card_escalation, owner_id, card_id)
+        queued_exec = str((queued or {}).get("exec_id") or "")
         stopped = 0
         context: Mapping[str, Any] = {}
         for exec_row in active.values():
@@ -777,6 +1473,11 @@ class HalService:
                 continue
             if not context:
                 context = row_context
+            if queued_exec and str(exec_row.get("exec_id")) == queued_exec:
+                # The automatic takeover the closed budget is holding the card
+                # for: stopping it here would strand the card with a spent fuse
+                # and no rescuer.
+                continue
             if await asyncio.to_thread(
                 self.store.fail_exec_if_active,
                 owner_id=owner_id,
@@ -828,7 +1529,7 @@ class HalService:
                 continue
             seen.add(card_id)
             project = str(card.get("project") or context.get("project") or "")
-            reason, confirmed = await self._card_stop_state(card, project)
+            _kind, reason, confirmed = await self._card_stop_state(owner_id, card, project)
             if reason is None or not confirmed:
                 continue
             await self._stop_card_chain(owner_id, card_id, reason, card=card)
@@ -872,9 +1573,26 @@ class HalService:
 
     async def _load_enabled_rules(self, owner_id: str) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self.store.list_rules, owner_id)
+        # Canvas isolation: only the owner's active, open canvas dispatches.
+        # A closed or merely inactive canvas never contributes a rule, even
+        # when its rules are still enabled in storage.
+        active_canvas = await asyncio.to_thread(self.store.active_canvas_id, owner_id)
+        if not active_canvas:
+            return []
         loaded = []
         for row in rows:
             if not row["enabled"]:
+                continue
+            if str(row.get("canvas_id") or "").strip() != active_canvas:
+                continue
+            # An enabled rule with no Canvas node is invisible data: it must not
+            # dispatch, even if a legacy row still says enabled. The atomic
+            # admission below repeats this check inside the dispatch transaction.
+            if not str(row.get("node_id") or "").strip():
+                continue
+            # An unconfirmed binding is a claim, not a node: it must never
+            # dispatch, even while its Canvas is open and active.
+            if not int(row.get("node_verified") or 0):
                 continue
             try:
                 program = compile_hal(row["script"])
@@ -900,8 +1618,10 @@ class HalService:
         execs_by_id: dict[str, dict[str, Any]],
         receipts: dict[tuple[str, int], dict[str, Any]],
         consumed: dict[str, set[str]],
+        only_workflows: dict[str, set[int]] | None = None,
     ) -> bool:
         activity = False
+        cards, batch_receipts = await self._batch_inputs(owner_id, trigger, rules)
         creates, advances, hints = await asyncio.to_thread(
             plan_for_trigger,
             trigger,
@@ -910,6 +1630,10 @@ class HalService:
             list(receipts.values()),
             _flatten_consumed(consumed),
             current_instance=self._current_instance_id() or None,
+            cards=cards,
+            batch_receipts=batch_receipts,
+            batch_reserved=_batch_reservations(execs_by_id.values()),
+            only_workflows=only_workflows,
         )
         # A rule disabled concurrently (between the rule load and this dispatch)
         # must not fire again. Re-check the store's enabled state for exactly the
@@ -948,10 +1672,7 @@ class HalService:
                 trigger_kind=intent.trigger_kind,
                 program_blob=_program_for_rule(rules, intent.rule_id),
                 detail=None,
-                context_blob=(
-                    json.dumps(dict(intent.context), ensure_ascii=False)
-                    if intent.context is not None else None
-                ),
+                context_blob=_exec_context_blob(intent),
             )
             exec_row = await asyncio.to_thread(self.store.get_exec, owner_id, intent.exec_id)
             if exec_row is None:
@@ -985,10 +1706,139 @@ class HalService:
     def _current_instance_id(self) -> str:
         return str(getattr(self.session_store, "instance_id", "") or "")
 
+    async def _forget_stage_entry(
+        self, owner_id: str, context: Mapping[str, Any]
+    ) -> None:
+        """Let a card that ENTERS a stage again count into a new batch.
+
+        The board emits one transition document per move, so this is the only
+        honest evidence of a re-entry. An ordinary edit (a new next_step or a
+        comment) raises the card revision with no transition, never reaches
+        here, and therefore never re-counts the card.
+        """
+        card_id = str(context.get("card_id") or "")
+        stage = str(context.get("to_stage") or "")
+        if not card_id or not stage:
+            return
+        # The entry's own revision is the identity of THIS entry. A page can
+        # deliver four transitions after the board already shows all four cards
+        # in the stage, so the rows written by the batch carry those same
+        # revisions; comparing them keeps the older events in the page from
+        # deleting the ledger the batch just wrote (only a strictly newer entry
+        # is a re-entry).
+        try:
+            entered_revision = int(context.get("revision"))
+        except (TypeError, ValueError):
+            entered_revision = None
+        await asyncio.to_thread(
+            self.store.clear_batch_receipts_for_card_stage,
+            owner_id,
+            card_id,
+            stage,
+            entered_revision=entered_revision,
+        )
+
+    async def _batch_inputs(
+        self,
+        owner_id: str,
+        trigger,
+        rules: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]]]:
+        """Live board cards + this rule family's batch ledger, when needed.
+
+        Read once per trigger. Only ``stage_count`` rules need it, so a normal
+        rule never pays for a board sweep. An unreadable board yields
+        ``cards=None`` and the planner then refuses to guess a batch.
+        """
+        from hal.language import COUNT_CONDITION_KEYS, _as_conditions
+
+        if trigger.source != SOURCE_WHITEBOARD:
+            return None, []
+        uses_batch = False
+        for rule in rules:
+            program = rule.get("program")
+            if program is None:
+                continue
+            for workflow in program.workflows:
+                if any(
+                    condition.key in COUNT_CONDITION_KEYS
+                    for stage_rule in workflow
+                    for condition in _as_conditions(stage_rule.conditions)
+                ):
+                    uses_batch = True
+                    break
+            if uses_batch:
+                break
+        if not uses_batch:
+            return None, []
+        cards: list[dict[str, Any]] | None = None
+        if self.whiteboard is not None:
+            try:
+                board = await self.whiteboard.cards()
+                cards = [card for card in board.values() if isinstance(card, dict)]
+            except Exception as exc:  # noqa: BLE001 — a batch count is never guessed
+                self.logger.warning("HAL could not read the board for a batch count: %s", exc)
+                cards = None
+        if cards is None:
+            return None, []
+        batch_receipts: list[dict[str, Any]] = []
+        for rule in rules:
+            program = rule.get("program")
+            if program is None or not rule.get("enabled"):
+                continue
+            for workflow_index in range(len(program.workflows)):
+                batch_receipts.extend(
+                    await asyncio.to_thread(
+                        self.store.list_batch_receipts,
+                        owner_id,
+                        str(rule["rule_id"]),
+                        workflow_index,
+                    )
+                )
+        return cards, batch_receipts
+
+    def _resolve_idle_target(self, members: Sequence[str]) -> str | None:
+        """Pick the first idle, locally observable member of an idle pool."""
+        current = self._current_instance_id().casefold()
+        local: list[str] = []
+        for spec in members:
+            name, instance = split_agent_spec(spec)
+            if not name:
+                continue
+            if instance and instance != current:
+                # A remote Agent's busy state is not observable from here; never
+                # claim it is idle and never substitute someone outside the pool.
+                continue
+            local.append(name)
+        if not local:
+            return None
+        pick = getattr(self.dispatch, "pick_idle_member", None)
+        if pick is None:
+            return None
+        chosen = pick(tuple(local))
+        return f"@{chosen}" if chosen else None
+
     async def _prompt_result(
-        self, owner_id: str, exec_row: Mapping[str, Any], directive, exec_id: str, stage: int
+        self, owner_id: str, exec_row: Mapping[str, Any], directive, exec_id: str, stage: int,
+        *, takeover_round: int | None = None,
     ) -> DispatchResult:
         target = directive.target
+        idle_members = tuple(getattr(directive, "idle_members", ()) or ())
+        if idle_members:
+            target = self._resolve_idle_target(idle_members)
+            if target is None:
+                # Safe queueing: the stage is deferred and retried with the same
+                # idempotency key. Work never leaks to an Agent outside the pool
+                # and is never silently dropped.
+                return DispatchResult(
+                    accepted=False,
+                    transient=True,
+                    detail=(
+                        "idle pool "
+                        + ", ".join(idle_members)
+                        + " has no member that is live and idle; queued for a later retry"
+                    ),
+                )
         if target == "@agent_trigger":
             target = exec_row.get("trigger_agent") or None
             if not target:
@@ -999,11 +1849,12 @@ class HalService:
                 )
         target_name, instance = split_agent_spec(target)
         current = self._current_instance_id().casefold()
+        takeover = {"takeover_round": takeover_round} if takeover_round is not None else {}
         if target_name and instance and instance != current and self.peer is not None:
             if owner_id.startswith("enterprise:"):
                 return DispatchResult(False, False, "cross-instance HAL requires the instance owner")
             return await self.peer.dispatch_prompt(
-                instance, target_name, directive.payload, directive.idempotency_key,
+                instance, target_name, directive.payload, directive.idempotency_key, **takeover,
             )
         name, error = resolve_agent_target(target, current)
         if error:
@@ -1014,6 +1865,7 @@ class HalService:
             idempotency_key=directive.idempotency_key,
             exec_id=exec_id,
             stage=stage,
+            **takeover,
         )
 
     async def _command_result(
@@ -1057,7 +1909,8 @@ class HalService:
         # every recovery retry all pass through here, so a card the board has
         # already stopped can never receive one more prompt — regardless of
         # whether the Run feed or the board pass happens to run first.
-        if not await self._card_allows_dispatch(owner_id, exec_row):
+        allowed, card = await self._card_allows_dispatch(owner_id, exec_row)
+        if not allowed:
             return False
         exec_id = directive.exec_id
         stage = directive.stage
@@ -1102,6 +1955,20 @@ class HalService:
             )
             return False
 
+        # Send the round from the card snapshot that authorized this attempt.
+        # The target Run freezes it only if this attempt is the first accepted.
+        takeover_round = None
+        context = exec_context(exec_row) or {}
+        evidence_card_id = str(context.get("card_id") or "")
+        if evidence_card_id and stage == 0:
+            queued = await asyncio.to_thread(
+                self.store.get_card_escalation, owner_id, evidence_card_id
+            )
+            if queued is not None and str(queued.get("exec_id") or "") == str(exec_id):
+                takeover_round = hal_takeover_round((card or {}).get("round"))
+                if takeover_round is None:
+                    takeover_round = hal_takeover_round(context.get("round"))
+
         # Atomic admission: rule-enabled + exec-active + pre-state receipt in
         # ONE transaction. A concurrent disable can no longer land between the
         # state check and the receipt write, so "disable returned" implies "no
@@ -1123,11 +1990,25 @@ class HalService:
             return False
 
         if directive.kind == "prompt":
-            result = await self._prompt_result(owner_id, exec_row, directive, exec_id, stage)
+            result = await self._prompt_result(
+                owner_id, exec_row, directive, exec_id, stage, takeover_round=takeover_round,
+            )
         else:
             result = await self._command_result(exec_row, directive)
 
         if result.accepted:
+            accepted_round = hal_takeover_round((result.evidence or {}).get("hal_takeover_round"))
+            # A first dispatch has a known board round. For a legacy replay
+            # without evidence, keep the trigger round rather than dating a
+            # previously accepted Run to the latest retry.
+            if accepted_round is None and existing is None:
+                accepted_round = takeover_round
+            if stage == 0:
+                # Count the batch only now that the dispatch was ACCEPTED, and
+                # at this single choke point so a batch accepted on a recovery
+                # retry is recorded exactly like one accepted on first try. A
+                # failed dispatch still burns nothing.
+                await self._record_batch_receipts(owner_id, exec_row)
             # Preserve the true dispatch receipt even if a concurrent disable
             # settled the execution while the adapter was in flight.
             await asyncio.to_thread(
@@ -1140,7 +2021,9 @@ class HalService:
                 payload=directive.payload,
                 state=RECEIPT_DISPATCHED,
                 detail=result.detail,
+                accepted_round=accepted_round,
             )
+            await self._commit_escalation_if_queued(owner_id, exec_row)
             program = program_from_json(json.loads(exec_row["program_blob"]))
             workflow = program.workflows[int(exec_row["workflow_index"])]
             next_stage, state = stage_after_dispatch(stage, len(workflow))
@@ -1211,6 +2094,33 @@ class HalService:
             )
         return False
 
+    async def _record_batch_receipts(
+        self, owner_id: str, exec_row: Mapping[str, Any]
+    ) -> int:
+        """Write this execution's batch into the ledger (after acceptance)."""
+        context = exec_context(exec_row) or {}
+        batch = context.get("batch")
+        stage = str(context.get("to_stage") or "")
+        if not isinstance(batch, list) or not batch or not stage:
+            return 0
+        cards: list[tuple[str, int | None]] = []
+        for pair in batch:
+            if not isinstance(pair, (list, tuple)) or not pair:
+                continue
+            revision = pair[1] if len(pair) > 1 else None
+            cards.append((str(pair[0]), revision if isinstance(revision, int) else None))
+        if not cards:
+            return 0
+        return await asyncio.to_thread(
+            self.store.record_batch,
+            owner_id=owner_id,
+            rule_id=str(exec_row["rule_id"]),
+            workflow_index=int(exec_row["workflow_index"]),
+            stage=stage,
+            batch_id=str(exec_row["exec_id"]),
+            cards=cards,
+        )
+
     async def _reconcile(
         self,
         owner_id: str,
@@ -1245,6 +2155,15 @@ class HalService:
             )
             return
         if receipt["state"] == RECEIPT_DISPATCHED:
+            # A dispatched receipt PROVES the prompt was accepted; for a
+            # takeover that proof is its acceptance. The batch and the
+            # one-shot must be committed BEFORE the stage advances, or a crash
+            # between the receipt write and the commit strands a dispatched
+            # receipt beside a live queue row and an unspent one-shot — and the
+            # rescuer's first return then orders a SECOND takeover. The commit
+            # is idempotent (no queue row, no effect), so the live path and
+            # this crash-recovery path can both run it.
+            await self._commit_escalation_if_queued(owner_id, exec_row)
             next_stage, state = stage_after_dispatch(stage, len(workflow))
             detail = None
             if receipt.get("kind") == "native_command" and state == EXEC_COMPLETED:
@@ -1284,6 +2203,13 @@ class HalService:
         """
         from hal.runtime import DispatchDirective
 
+        # Only executions of rules loaded for the active canvas may recover;
+        # an execution on another canvas is paused, not silently resumed.
+        active_rule_ids = {str(rule["rule_id"]) for rule in rules}
+        execs_by_id = {
+            exec_id: row for exec_id, row in execs_by_id.items()
+            if str(row.get("rule_id")) in active_rule_ids
+        }
         did_work = False
         now = self._clock()
         for exec_row in execs_by_id.values():
@@ -1409,14 +2335,23 @@ class HalService:
             next_retry_at = receipt.get("next_retry_at")
             if next_retry_at is not None and float(next_retry_at) > now:
                 continue
-            directive = DispatchDirective(
-                exec_id=exec_row["exec_id"],
-                stage=stage,
-                kind=receipt["kind"],
-                target=receipt["target"],
-                payload=receipt["payload"],
-                idempotency_key=receipt["idempotency_key"],
-            )
+            # Rebuild from the FROZEN program, not from the receipt alone: the
+            # receipt stores the raw target (``@idle(@@team)``), and a directive
+            # made only of receipt fields loses the pool's candidate list, so
+            # the retry could never route once a member went idle — it would
+            # fail trying to mail a literal "idle" target. The reconstruction is
+            # deterministic per (exec, stage), so the idempotency key still
+            # matches and no accepted side effect can be repeated.
+            directive = directive_for_exec_stage(exec_row)
+            if directive is None or directive.idempotency_key != receipt["idempotency_key"]:
+                directive = DispatchDirective(
+                    exec_id=exec_row["exec_id"],
+                    stage=stage,
+                    kind=receipt["kind"],
+                    target=receipt["target"],
+                    payload=receipt["payload"],
+                    idempotency_key=receipt["idempotency_key"],
+                )
             await self._dispatch_stage(owner_id, exec_row, directive, rules, receipts)
             did_work = True
         if await self._recover_dependent_stages(owner_id, rules):
@@ -1449,8 +2384,11 @@ class HalService:
         0.1s fast loop).
         """
         execs = await asyncio.to_thread(self.store.list_active_execs, owner_id)
+        active_rule_ids = {str(rule["rule_id"]) for rule in rules}
         loaded: list[dict[str, Any]] = []
         for e in execs:
+            if str(e.get("rule_id")) not in active_rule_ids:
+                continue
             try:
                 e["program"] = program_from_json(json.loads(e["program_blob"]))
             except (ValueError, KeyError, TypeError):
@@ -1577,7 +2515,15 @@ class HalService:
             payload=receipt["payload"],
             state=RECEIPT_DISPATCHED,
             detail=f"prompt accepted ({outcome} run observed)",
+            accepted_round=terminal.get("hal_takeover_round"),
         )
+        # A proven acceptance is a proven acceptance, however it was learned:
+        # the live response and this durable terminal receipt go through the
+        # SAME idempotent commit, so a takeover that timed out on the wire still
+        # opens its batch and spends its one shot exactly once. Skipping it here
+        # left the queue row alive with the one-shot unspent, and the rescuer's
+        # very first return then dispatched a SECOND takeover.
+        await self._commit_escalation_if_queued(owner_id, exec_row)
         program = program_from_json(json.loads(exec_row["program_blob"]))
         workflow = program.workflows[int(exec_row["workflow_index"])]
         next_stage, state = stage_after_dispatch(stage, len(workflow))
@@ -1606,7 +2552,9 @@ def _with_agent_identity(trigger: HalTrigger, identity: str) -> HalTrigger:
 def _feed_page(session_store, owner_id: str, after: int, limit: int) -> dict[str, Any]:
     from orchestrator.automation_events import terminal_events_page
 
-    return terminal_events_page(session_store, owner_id=owner_id, after=after, limit=limit)
+    return terminal_events_page(
+        session_store, owner_id=owner_id, after=after, limit=limit, include_message_source=True,
+    )
 
 
 def _event_run_id(event: Mapping[str, Any]) -> str:
@@ -1621,11 +2569,64 @@ def _flatten_consumed(consumed: dict[str, set[str]]) -> set[tuple[str, str]]:
     return out
 
 
+def _batch_reservations(execs: Any) -> list[dict[str, Any]]:
+    """Cards held by batches that are still waiting, in ledger-row shape.
+
+    A queued batch (idle pool busy) has an ACTIVE execution whose frozen context
+    carries the cards it selected, but no ledger rows yet — rows are written
+    only once the dispatch is accepted. Without this, the fifth card would
+    build a second overlapping batch while the first still waited, and both
+    would dispatch when the pool freed up.
+
+    Reservations are derived, never stored: an accepted batch becomes ledger
+    rows, and a batch that settles (fails) simply stops being active, which
+    releases its cards.
+    """
+    reserved: list[dict[str, Any]] = []
+    for exec_row in execs:
+        if str(exec_row.get("state") or "") != "active":
+            continue
+        context = exec_context(exec_row) or {}
+        batch = context.get("batch")
+        stage = str(context.get("to_stage") or "")
+        if not isinstance(batch, list) or not stage:
+            continue
+        for pair in batch:
+            if not isinstance(pair, (list, tuple)) or not pair:
+                continue
+            reserved.append(
+                {
+                    "rule_id": str(exec_row.get("rule_id") or ""),
+                    "workflow_index": int(exec_row.get("workflow_index") or 0),
+                    "stage": stage,
+                    "card_id": str(pair[0]),
+                }
+            )
+    return reserved
+
+
 def _program_for_rule(rules: list[dict[str, Any]], rule_id: str):
     for rule in rules:
         if str(rule["rule_id"]) == str(rule_id):
             return rule["program"]
     return None
+
+
+def _exec_context_blob(intent) -> str | None:
+    """The frozen card context, with the batch membership persisted on it.
+
+    The ledger must be written when the dispatch is finally ACCEPTED, which can
+    happen on a retry pass long after the intent was planned, so the batch
+    travels with the execution instead of living only in memory.
+    """
+    context = intent.context
+    batch = tuple(getattr(intent, "batch", ()) or ())
+    if context is None and not batch:
+        return None
+    blob = dict(context or {})
+    if batch:
+        blob["batch"] = [[str(card_id), revision] for card_id, revision in batch]
+    return json.dumps(blob, ensure_ascii=False)
 
 
 def _rule_waits_for_whiteboard(program) -> bool:
@@ -1646,6 +2647,11 @@ _ALL_EVENT_AVAILABILITY = {
     "#whiteboard_stage": (
         True,
         "whiteboard stage-transition feed (requires a configured board endpoint)",
+    ),
+    "#rework_exhausted": (
+        True,
+        "derived from the whiteboard rework budget on the exhausting stage "
+        "transition (requires a configured board endpoint)",
     ),
     "#system_idle": (False, "no reliable active-to-idle transition event source in v0.1"),
     "#turn_commentary": (False, "no commentary event source exists in the durable event feed"),
@@ -1842,7 +2848,7 @@ async def handle_hal_status(server, request):
     service, error = _service_or_503(server)
     if error is not None:
         return error
-    return web.json_response(service.status(), headers={"Cache-Control": "no-store"})
+    return web.json_response(service.status(owner_id), headers={"Cache-Control": "no-store"})
 
 
 async def handle_hal_notices(server, request):
@@ -1926,6 +2932,9 @@ async def handle_hal_rules_post(server, request):
         rule_id = payload.get("rule_id")
         expected_revision = payload.get("expected_revision")
         migration_key = payload.get("migration_key")
+        canvas_id = payload.get("canvas_id")
+        node_id = payload.get("node_id")
+        save_id = payload.get("save_id")
         enable = bool(payload.get("enabled"))
         if not isinstance(name, str) or not isinstance(script, str):
             return web.json_response(
@@ -1935,6 +2944,11 @@ async def handle_hal_rules_post(server, request):
             return web.json_response(
                 {"ok": False, "error_code": "invalid_rule_id"}, status=400
             )
+        for value, field in ((canvas_id, "canvas_id"), (node_id, "node_id"), (save_id, "save_id")):
+            if value is not None and not isinstance(value, str):
+                return web.json_response(
+                    {"ok": False, "error_code": f"invalid_{field}"}, status=400
+                )
         if migration_key is not None:
             if not isinstance(migration_key, str) or not migration_key.strip():
                 return web.json_response(
@@ -1958,6 +2972,9 @@ async def handle_hal_rules_post(server, request):
             rule_id=rule_id,
             expected_revision=expected_revision,
             migration_key=migration_key if rule_id is None else None,
+            canvas_id=canvas_id,
+            node_id=node_id,
+            save_id=save_id,
         )
         if enable:
             await service.enable_rule(owner_id=owner_id, rule_id=rule["rule_id"])
@@ -1978,6 +2995,10 @@ async def handle_hal_rules_post(server, request):
                 "script": rule["script"],
                 "revision": rule["revision"],
                 "enabled": bool(rule["enabled"]),
+                "canvas_id": rule.get("canvas_id"),
+                "node_id": rule.get("node_id"),
+                "node_verified": bool(rule.get("node_verified")),
+                "save_id": rule.get("save_id"),
                 "created_at": rule["created_at"],
                 "updated_at": rule["updated_at"],
             },
@@ -2025,6 +3046,10 @@ async def _handle_hal_rule_toggle(server, request, enabled: bool):
                 expected_revision=expected_revision,
             )
         else:
+            canvas_id = (request.query.get("canvas_id") or "").strip()
+            node_id = (request.query.get("node_id") or "").strip()
+            if bool(canvas_id) != bool(node_id):
+                return web.json_response({"ok": False, "error_code": "canvas_binding_invalid"}, status=400)
             # Disabling never reads the board: an outage must not pin
             # automation on.
             rule = service.set_enabled(
@@ -2032,6 +3057,7 @@ async def _handle_hal_rule_toggle(server, request, enabled: bool):
                 rule_id=rule_id,
                 enabled=False,
                 expected_revision=expected_revision,
+                canvas_binding=(canvas_id, node_id) if canvas_id else None,
             )
     except HalStoreError as exc:
         status = 404 if "not found" in str(exc) else (409 if "revision" in str(exc) else 409)
@@ -2054,6 +3080,174 @@ async def _handle_hal_rule_toggle(server, request, enabled: bool):
                 "enabled": bool(rule["enabled"]),
             },
         }
+    )
+
+
+async def handle_hal_rule_delete(server, request):
+    """Delete one rule together with its Canvas node binding.
+
+    Deleting the Canvas node must call this endpoint: the rule is settled and
+    removed, so no automation keeps running after its visible node is gone.
+    A supplied canvas_id is a hard guard against deleting a rule that belongs
+    to a different Canvas.
+    """
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    rule_id = request.match_info.get("rule_id")
+    canvas_id = (request.query.get("canvas_id") or "").strip() or None
+    try:
+        rule = service.delete_rule(owner_id, rule_id, canvas_id)
+    except HalStoreError as exc:
+        status = 404 if "not found" in str(exc) else 409
+        return web.json_response(
+            {"ok": False, "error_code": "hal_store_error", "detail": str(exc)},
+            status=status,
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "deleted": True,
+            "rule_id": rule["rule_id"],
+            "name": rule["name"],
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_hal_canvases_get(server, request):
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "active_canvas_id": service.active_canvas(owner_id),
+            "canvases": service.list_canvases(owner_id),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def _handle_hal_canvas_action(server, request, action: str):
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    canvas_id = request.match_info.get("canvas_id")
+    try:
+        # Activation has its own handler: it also settles rule bindings against
+        # the Canvas's real node list, so it must not share this path.
+        if action == "open":
+            canvas = service.open_canvas(owner_id, canvas_id)
+        elif action == "close":
+            canvas = service.close_canvas(owner_id, canvas_id)
+        else:  # pragma: no cover - routes only register the two actions
+            return web.json_response(
+                {"ok": False, "error_code": "unknown_canvas_action"}, status=404
+            )
+    except HalStoreError as exc:
+        return web.json_response(
+            {"ok": False, "error_code": "hal_store_error", "detail": str(exc)},
+            status=400,
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "canvas": canvas,
+            "active_canvas_id": service.active_canvas(owner_id),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_hal_canvas_activate(server, request):
+    """Activate a Canvas; a legacy list of node IDs alone proves no binding."""
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    canvas_id = request.match_info.get("canvas_id")
+    node_bindings: dict[str, str] | None = None
+    if request.can_read_body:
+        try:
+            payload = await request.json()
+        except Exception:  # noqa: BLE001 - an empty activation body is supported
+            payload = None
+        if isinstance(payload, dict) and "bindings" in payload:
+            raw = payload["bindings"]
+            if not isinstance(raw, dict) or len(raw) > _MAX_CANVAS_NODES or any(
+                not node_id.strip() or len(node_id) > 160
+                or not isinstance(rule_id, str) or not rule_id.strip() or len(rule_id) > 160
+                for node_id, rule_id in raw.items()
+            ):
+                return web.json_response(
+                    {"ok": False, "error_code": "canvas_bindings_invalid"}, status=400,
+                )
+            node_bindings = raw
+    try:
+        canvas = service.activate_canvas(owner_id, canvas_id, node_bindings=node_bindings)
+    except HalStoreError as exc:
+        return web.json_response(
+            {"ok": False, "error_code": "hal_store_error", "detail": str(exc)},
+            status=400,
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "canvas": canvas,
+            "active_canvas_id": service.active_canvas(owner_id),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_hal_canvas_open(server, request):
+    return await _handle_hal_canvas_action(server, request, "open")
+
+
+async def handle_hal_canvas_close(server, request):
+    return await _handle_hal_canvas_action(server, request, "close")
+
+
+async def handle_hal_canvas_delete(server, request):
+    """Delete a Canvas and every rule bound to it (explicit destruction)."""
+    owner_id, error = _require_auth(server, request)
+    if error is not None:
+        return error
+    service, error = _service_or_503(server)
+    if error is not None:
+        return error
+    canvas_id = request.match_info.get("canvas_id")
+    try:
+        removed = service.delete_canvas(owner_id, canvas_id)
+    except HalStoreError as exc:
+        return web.json_response(
+            {"ok": False, "error_code": "hal_store_error", "detail": str(exc)},
+            status=400,
+        )
+    return web.json_response(
+        {
+            "ok": True,
+            "schema": SCHEMA_ID,
+            "canvas_id": canvas_id,
+            "deleted_rule_count": removed,
+        },
+        headers={"Cache-Control": "no-store"},
     )
 
 

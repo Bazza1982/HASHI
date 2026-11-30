@@ -146,7 +146,7 @@ if #whiteboard_stage where [project="Hashi", to_stage="in_review"] then
 if @agent_any #turn_finish then @{implementer} $prompt "【整改】{card_id}：{next_step}".
 ```
 
-- **条件**：`where [key="value", ...]`，可用键为 `project`、`from_stage`、`to_stage`、`category`，取值来自事件本身；阶段名是作者数据，代码里不写死，白板新增自定义阶段无需改 HAL。
+- **条件**：`where [key="value", ...]`，可用键为 `project`、`from_stage`、`to_stage`、`category`，取值来自事件本身；阶段名是作者数据，代码里不写死，白板新增自定义阶段无需改 HAL。角色字段见 §3.7。
 - **变量**：`{card_id}`、`{work_key}`、`{project}`、`{from_stage}`、`{to_stage}`、`{revision}`、`{round}`、`{max_rounds}`、`{implementer}`、`{reviewer}`、`{tester}`、`{pr_url}`、`{head_sha}`、`{last_verdict}`、`{test_env}`、`{next_step}`。
 - **角色路由**：`@{reviewer}` / `@{implementer}` / `@{tester}` 取卡片上该字段的值；写 `yun` 即本实例，写 `yun@hashi6` 走既有点对点通道。字段为空时如实失败，不猜测接收人。
 - **幂等**：同一张卡的同一 `revision` 只派发一次（键为 `<card_id>:rev:<revision>`）。
@@ -155,6 +155,68 @@ if @agent_any #turn_finish then @{implementer} $prompt "【整改】{card_id}：
 - **游标**：启用规则时只记下当前白板位置，不重放历史；与 Agent Run 事件游标互相独立。出现缺口（事件已被清理）时按白板契约改读卡片当前状态，缺口之前的跃迁无法重放也不假装重放。
 - **阶段表**：门禁与返工预算的判定每次都读白板的当前定义，不使用缓存——白板主人随时可以改定义，旧表会让自动化穿过刚加上的门禁。
 - **配置**：`HASHI_HAL_WHITEBOARD_URL`（默认 `http://127.0.0.1:4417`，设为空字符串即停用该事件源）、`HASHI_HAL_WHITEBOARD_TOKEN`（`key` 模式下的 Bearer 令牌）。
+
+### 3.7 逻辑分组 `@@team` 与按角色过滤（v3a）
+
+多条并行 Lane 共用同一项目时，用 `define` 把一组 Agent 命名，再按卡片上的角色字段过滤：
+
+```hal
+define @@lane2 = [@may@HASHI4, @lin_yueru@HASHI4].
+if #whiteboard_stage where [implementer in @@lane2, to_stage="in_review"] then @lin_yueru@HASHI4 $prompt "卡片 {card_id} 待复审，HEAD {head_sha}".
+if #whiteboard_stage where [reviewer in @@lane2, to_stage="changes_requested"] then @may@HASHI4 $prompt "卡片 {card_id} 需整改（第 {round}/{max_rounds} 轮）".
+```
+
+- **声明**：`define @@name = [成员, ...].`，组名格式 `@@[A-Za-z_][A-Za-z0-9_-]*`，成员为 `@agent` 或 `@agent@instance`，至少一个。同一组名不得重复声明；引用未声明的组在编译期报错（带行号/列号）。作用域是本脚本，不含 `define` 的旧脚本语义完全不变。
+- **角色条件键**：`implementer`、`reviewer`、`tester`、`actor`，可与 `project`、`from_stage`、`to_stage`、`category` 自由组合，全部 AND。
+- **两种写法**：`implementer="may"`（等价比较）与 `implementer in @@lane2`（成员归属）；`in` 只用于角色字段。
+- **身份归一化（防手抖）**：角色字段比较的是归一化后的 Agent 基本名——去掉前导 `@` 与 `@instance` 后缀、忽略大小写。因此卡片上写成 `may`、`@may@HASHI4`、甚至误写成 `may@HASHI7` 都能命中 `@may@HASHI4` 这条规则，不会因为手抖漏触发。空值永不匹配；事件里缺少该字段也永不匹配。
+- **Lane 隔离**：各组员集合互不相交时，一条跃迁只会命中本 Lane 的规则；归一化只吸收后缀差异，不会把一个 Agent 变成另一个 Agent。
+- **`actor` 的来源映射**：白板事件里 `actor` 是连接账号，局域网/HMAC 客户端一律写成共享账号（如 `lan-shared`），真实的人只出现在自报的 `actor_display` 里。HAL 在映射事件时统一处理一次：`actor` 取可归属的人员标签（共享账号时回退到 `actor_display`），原始账号保留在 `actor_account`，来源记在 `actor_source`（`actor` / `actor_display`），并带 `actor_verified`。**`actor_display` 是自报标签，只可用于路由，不构成任何授权依据**；两者都拿不到可归属人员时 `actor` 为空，`actor` 条件一律不匹配，不做猜测。
+- **冻结**：`in @@team` 的成员在编译期展开并随执行冻结，之后修改脚本里的组定义不会改变已在跑的执行。
+- **诊断**：`/api/hal/validate` 的返回包含 `teams` 摘要（组名与成员），条件里带 `op`（`equals`/`in`）、`team` 与 `members`。
+
+### 3.8 批量聚合与空闲池路由（v3b）
+
+卡片一张张到位时，不必每来一张就派一次活：按「该阶段已积攒多少张卡」触发一次批量处理，并把活分给组里第一个空闲的人。
+
+```hal
+define @@qa_pool = [@ajiao@HASHI4, @mimi@HASHI4].
+if #whiteboard_stage where [project="Hashi", to_stage="merged", stage_count>=4] then @idle(@@qa_pool) $prompt "本批 {stage_count} 张卡待测：{batch_cards}" .
+```
+
+- **`stage_count` 聚合条件**：只支持数值比较 `>=`、`==`、`>`，阈值必须是正整数；写成 `stage_count="4"`、`stage_count>=0`、`stage_count in @@team` 都在编译期报错，**不会静默不匹配**。只允许用于 `#whiteboard_stage`（其他事件没有「该阶段有多少张卡」这个概念）。
+- **条件键清单**：`project`、`from_stage`、`to_stage`、`category`（§3.6）；`implementer`、`reviewer`、`tester`、`actor`（§3.7）；`stage_count`（§3.8）；`escalated`（§3.9）。
+- **计数口径**：统计当前停在「本条规则声明的 `to_stage`」（未声明时用事件本身的 `to_stage`）、且属于「本条规则声明的 `project`」（未声明则不限项目）的卡片；已进入本批次账本的卡不重复计数。**计数永远来自白板实时读取**：读不到白板时该规则本轮不匹配，不做猜测。
+- **按「进入阶段」计数，不按 revision 计数**：卡片只是被改了「下一步」或加了评论时 revision 会上升，但它并没有离开该阶段，**不得因此重新计入**。只有白板发出的跃迁事件（卡片真正重新进入该阶段）才会清掉该卡在本阶段的账本行，从而重新计数。
+- **入场身份以事件的 revision 为准**：一页里可能同时送来四条跃迁事件，而白板快照此时已经显示四张卡都在该阶段，账本行记的正是这些 revision。因此只有 **严格更新** 的入场事件（`revision` 大于账本里记的值；revision 对每张卡单调递增）才算重新入场，才会清行；同一页里更早的那些事件 revision 相等，属于「已经被这批计过」的卡，**不得删除自己刚写的账本**。
+- **模板变量**：`{stage_count}` 是本批张数；`{batch_cards}` 是每张卡一行的紧凑清单（卡片 ID、work_key、PR 链接、短 HEAD），按 `updated_at` 排序。
+- **防重复轰炸账本**：`hal_batch_receipts` 以 `(owner, rule_id, workflow_index, stage, card_id)` 为主键，记录每张卡被计入哪一批。1→2→3 张不触发，第 4 张触发一次并记账；5/6/7 张不触发，第 8 张才开第二批。**账本按规则、工作流、阶段各自独立计算**：同一阶段上另一条规则已派发过的卡，不会让这条规则以为自己已经派过；同一阶段在不同工作流里也是不同的批次。
+- **记账时机**：批次成员随执行冻结保存，**只在该批派发被接受之后才记账**，并且记账发生在唯一的派发出口，所以排队后重试成功的批次同样会记账（不会出现「重试成功了却没记账、下一张卡又把旧四张重派一遍」），而派发失败的批次不会白白吞掉四张卡。
+- **等待中的批次先占住自己的卡**：批次还在排队（空闲池全忙）时没有账本行，但它冻结的成员就是「这批要处理谁」。所以规划时把**仍在活动的执行所持有的卡片**一并视为已占用，第 5 张卡到来时只看到 1 张未计卡，不会另开一个重叠批次。该批被接受后转为正式账本，终止失败后自动释放（占位是从活动执行推导的，不另存副本）。
+- **`@idle(...)` 的两种写法**：`@idle(@@team)` 引用已声明的命名团队；`@idle([@a, @b@HASHI4])` 直接内联候选名单（原卡要求的形式）。两种写法的成员校验、编译期冻结、忙碌判定与排队/重试逻辑完全相同，只是名单来源不同（内联形式不依赖 `define`，也不再被误报为语法错误）。
+- **`@idle(@@team)` 路由**：按 `@@team` 的声明顺序挑第一个「在线且空闲」的成员；忙碌判断复用运行时既有的 busy 判据，不另立一套。池内全部忙碌时**排队**（沿用既有的瞬时失败重试，幂等键不变），**绝不静默丢单，也绝不派给池外的人**。本实例无法观测的成员（`@name@其他实例`）一律跳过而不假定其空闲。重试时按冻结的程序重建派发意图（而不是只读回执里的目标），因此候选名单不会丢——有成员空闲后就能正常派出去，不会退化成永久失败。
+- **人类门禁与聚合规则**：人类门禁管的是「谁可以把卡**推进**这个阶段」，而聚合规则只**观察**已经停在该阶段的卡片、不推进任何卡，因此门禁不会拦住它——「四张卡合并完成后派测试」在 `merged` 这类受控阶段上照样能触发。**同一阶段上另有普通规则命中时也不影响它**：观察规则独立评估、独立派发，而那条普通规则照旧被门禁挡住并留下停转记录。门禁对其它规则的停转行为一条都没改：卡片上有在跑的链路时照旧停转并通知。合并与部署本身仍由白板门禁把关（Agent 身份不可进入受控阶段），HAL 不会替人放行。
+- **Lane 隔离**：每条规则只引用自己 Lane 的组，`@idle` 的候选集合在编译期冻结，跨 Lane 不可能互相串台。
+
+### 3.9 升级接管状态条件 `escalated`（v3c）
+
+卡片被自动接管时，救援者通常要先把 `implementer` 改成自己，原车道的规则才不再命中。这套约定漏做一步，卡片就会被静默退回原车道。`escalated` 让规则直接判断「这张卡是否已经被自动升级接管过」，不再依赖任何人去改字段：
+
+```hal
+define @@lane3 = [@yun@HASHI4, @zelda@HASHI4].
+if #whiteboard_stage where [to_stage="changes_requested", escalated="false"] then @yun@HASHI4 $prompt "卡片 {card_id} 需整改（第 {round}/{max_rounds} 轮）".
+if #whiteboard_stage where [to_stage="changes_requested", escalated="true"] then @mimi@HASHI4 $prompt "卡片 {card_id} 处于接管中，请由接管者处理（第 {round}/{max_rounds} 轮）".
+```
+
+- **取值只有两个**：`escalated="true"` 与 `escalated="false"`（大小写不敏感）。写成 `escalated="1"`、`escalated=yes`、`escalated in @@team` 都在编译期报错——布尔条件写成别的形式会永远不匹配，那比报错更难查。
+- **来源是 HAL 自己的账本**：值取自 HAL 的返工账本（`hal_card_rework.escalated`），即「这条卡是否已经用掉那一次自动接管」。不读白板字段，不采信 Agent 自报，也不看 `implementer` 写的是谁。
+- **只用于带卡片上下文的事件**：`#whiteboard_stage` 与 `#rework_exhausted`。写到 `#turn_finish`、`#turn_error` 这类没有卡片上下文的事件上时，编译期直接报错并点名 `escalated`（不是静默不匹配）；`/api/hal/validate` 会原样返回该诊断。
+- **可与其它条件并列**：和 `project`、`to_stage`、角色字段等自由组合，全部 AND；不引入新语法符号。
+- **读不到账本就不匹配**：账本读不出来时该键不注入，带 `escalated` 的条件一律不命中——卡片停在原地等下一次可读的跃迁，绝不猜成「没有接管过」。
+- **在 `#rework_exhausted` 上恒为 `false`**：这个事件只在该卡尚未用掉那一次自动接管时才会被 HAL 派生出来；用掉之后 HAL 不再派生它，而是停下等人工。因此写在这个事件上的 `escalated="false"` 是等价写法，写 `escalated="true"` 则永远不命中。
+- **与预算判定的时序**：人工介入可能刚刚把一次性额度还回来，因此该键在「人工介入处理之后、任何规则判定之前」读取，与熔断判定看到的是同一时刻的账本。
+- **向后兼容**：不含 `escalated` 的脚本编译结果与运行行为完全不变（旧脚本无需任何修改）。
+- **诊断**：`/api/hal/validate` 的条件摘要里 `escalated` 显示为 `key=escalated`、`op=equals`、`value=true|false`。
 
 ## 4. `.` 与 `;`：最重要的执行规则
 
@@ -196,6 +258,10 @@ if #hashideploy_finish then /reboot max.
 5. **复用现有事件、会话和命令能力**；HAL 不应再引入第二套同类事件或 Agent Run 执行机制。
 6. **HAL 与 HASHI Protected Core 解耦**：优先以独立模块集成现有接口，不把脚本解释器硬塞进 Agent 核心执行循环。
 7. 现有 Workbench HEA 的持久化、事件监听、幂等及恢复能力值得复用，但具体迁移方案须经代码审查确认，不能假定文件可以直接搬迁。
+8. **画布是自动化规则的唯一真相来源**。每条 HAL 规则必须记录 `canvas_id` 与 `node_id`，只能在所属画布处于打开状态、且该画布是当前活动画布、且仍绑定到一个可见节点时启用和派发；删除画布节点必须先停用并移除对应规则。画布被显式关闭（不是关闭浏览器标签）后规则保留但不再派发；删除画布则连同规则一并删除。同一时刻只有一张画布参与派发，其他画布（含已关闭画布）的规则不得执行。该判定与派发准入在同一事务内完成，因此切换画布后，已排队的派发和重试都不会落到旧画布上。
+9. 存量迁移只补录 `migration_key` 中可解析的画布归属；已启用但没有任何画布归属的孤儿规则在升级时停用并写 notice，绝不静默删除。自动选定活动画布只发生在那次引入画布注册表的迁移中；之后重启一律沿用已记录的状态，已关闭的画布保持关闭，要重新打开必须显式 open，且 open 不会抢占当前活动画布。
+10. **Canvas binding confirmation.** Activation checks the exact saved node-to-rule bindings supplied by Workbench in `{"bindings": {"node-id": "rule-id"}}`. A list of node IDs alone activates the Canvas without confirming legacy rules. Removing a binding stops its rule and settles its active executions. The rule is kept so its node can be rebound and enabled. Undo uses the existing disable endpoint with the Canvas and node IDs to stop just that binding.
+11. **画布级联删除与画布写入共用一条提交边界**。删除节点要先删 HAL 规则、再提交画布命令，中间必然等待远端服务；这期间对该画布的其它写入必须被拒绝（`canvas_write_in_progress`，409，可重试），而不是抢先把版本推进、让原请求在规则已删后返回冲突。只有原请求确实还能完成时，`retry_safe` 才为 true。
 
 ## 7. 正确性约束（不是新增语法）
 
@@ -225,3 +291,116 @@ if #hashideploy_finish then /reboot max.
 ---
 
 **规范原则：由语言作者定义语言；实现方只负责忠实执行、验证与提供简洁 UI。**
+
+---
+
+## 9. Rework round trips, human intervention and the takeover event (v4)
+
+This section is written in English because it pins exact arithmetic that must be
+readable next to the code; it does not replace the Chinese sections above.
+
+### 9.1 `max_rounds = N` buys N COMPLETE round trips
+
+The board starts a card at `round = 1` and raises `round` by one each time the
+card enters a stage the definition marks `counts_round` (`changes_requested` in
+the shipped definition). So:
+
+| `changes_requested` return | board `round` | verdict with `max_rounds = N` |
+|---|---|---|
+| 1st | 2 | dispatch |
+| ... | ... | dispatch |
+| N-th | N+1 | dispatch |
+| (N+1)-th | N+2 | refused: `refusing another rework cycle` |
+
+The old rule compared raw `round` against `max_rounds` (`round >= max_rounds`)
+and therefore stopped long before the N-th return. `max_rounds <= 0` keeps its
+meaning: no cap, never "closed". A forward move (a stage that does not
+`counts_round`) is never budgeted, at any round.
+
+### 9.2 A trusted human intervention reopens a closed budget
+
+HAL keeps its own per-card baseline in `hal_v1.sqlite` (`hal_card_rework`). The
+board's `round` is never rewritten: it stays the audit record. Two signals
+reopen a card whose budget is already closed (`spent >= max_rounds`), by moving
+the baseline to the card's current round, which buys a fresh N complete trips:
+
+1. **Board side.** A transition whose authenticated actor is the board's human
+   owner. The shared LAN account every client writes is NOT a person: its
+   `actor_display` is a self-declared label and never reopens anything.
+2. **Run side.** A Run on the card's current implementer whose frozen PAO
+   source and sender identify a person or their client. This includes Agent
+   Presence and valid external clients. HASHI system sources, Agent senders,
+   unknown provenance, and automation Run keys (`hal:` / `hea:`) do not reopen
+   budgets. The Run need not name a card. A card with budget remaining is left
+   alone.
+
+Reopening also clears the one-shot takeover latch, and it RETIRES the takeover
+queued by the closed fuse in the same durable step: the queue row is dropped and
+its execution is settled, so a rescue that was already scheduled can never come
+back after its backoff, take the card away from the human, or commit a baseline
+over the new batch. A Run dispatched by HAL (`hal:` / `hea:` idempotency keys)
+never reopens anything.
+
+### 9.3 `#rework_exhausted` and the one automatic takeover
+
+`#rework_exhausted` is a derived context event: HAL raises it itself on the
+transition that spends trip N+1, carrying the same card context as
+`#whiteboard_stage` (so every `where` condition - `project`, `implementer`,
+`implementer in @@team`, `reviewer`, ... - and every card variable works).
+
+```hal
+if #rework_exhausted then @mimi@HASHI4 $prompt "白板卡片 {card_id}（项目：{project}，PR：{pr_url}，原实施者：{implementer}，原评审：{reviewer}）已达返工往返上限。请你接管修复，将 implementer 改为 @mimi@HASHI4（保留原 reviewer 不变），修完推送后切回 in_review".
+```
+
+- The exhausted card's own remediation is NOT dispatched; the chain stops and the
+  humans hear it on the card.
+- `stage_count` and every other `where` condition are judged by the SAME
+  planner the dispatcher runs, with the same aggregated context and batch
+  ledger. A takeover rule can never look "matching" to a pre-check and then be
+  refused (or silently skipped) at dispatch.
+- ONE takeover per card: when several workflows match, HAL dispatches the FIRST
+  in rule-load order and then workflow order, logs the ambiguity, and sends
+  nothing else. Two rescues would edit the same branch in parallel.
+- A takeover is QUEUED first and COMMITTED only when its dispatch is ACCEPTED
+  (a receipt exists). Until then the budget stays closed and only that queued
+  execution may pass the fuse; a takeover that is refused permanently is
+  dropped without spending the one shot, so the card stays stopped instead of
+  silently reopening the original lane.
+- Acceptance is proven EITHER by the live dispatch response OR by a durable
+  terminal Run carrying the same idempotency key (the prompt timed out on the
+  wire but really landed). Both proofs run through the same idempotent commit,
+  so a rescue is opened exactly once however its acceptance was learned.
+- A queued takeover is the ONE execution a closed fuse holds the card for: a
+  later return on the same card settles every other execution but leaves it
+  alive and retrying, and the stop notice reports the queue's REAL state
+  instead of a snapshot taken before those halts.
+- The dispatched receipt and the takeover commit are two separate writes. The
+  recovery pass closes that window from the other side: an already dispatched
+  receipt commits the takeover it proves BEFORE the stage advances. A crash
+  between the two can therefore never leave a live queue row beside an unspent
+  one-shot, which the rescuer's first return would answer with a SECOND rescue.
+- If a matching takeover rule exists and the card has not escalated since the
+  last human intervention, the accepted takeover records `escalated = true` and
+  opens a new batch of N complete round trips for the rescuer. The batch starts
+  at the board round carried by the attempt that first created the accepted
+  Run. Each attempt sends its current round, and PAO freezes that round on the
+  new Run. Retrying with the same key returns the existing Run and its original
+  round. If no earlier attempt created the Run, the retry's round applies.
+- The live dispatch response and the durable terminal Run both report this
+  same round. HAL saves it with the dispatched receipt before opening the new
+  budget, so a late response, board outage, or restart cannot move the start.
+  An accepted legacy receipt without a round uses the known board round for a
+  first dispatch, or the frozen trigger round for a replay or recovery. HAL
+  can reopen the budget without resending that takeover. Permanent dispatch
+  failure keeps the existing budget closed and is reported as a failure with
+  no retry for that dispatch.
+- A SECOND exhaustion never escalates again: it stops for a human decision, and
+  the stop notice says the automatic escalation was already used.
+- Only the owner's intervention (9.2) re-arms the takeover.
+
+### 9.4 Why the board default matters
+
+`max_rounds` is board configuration, resolved card -> project -> global and read
+live on every judgement. HAL never invents a floor: raising the global default
+to 5 is a board change, and it is what turns `max_rounds = 5` into five complete
+round trips under this contract.

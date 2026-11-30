@@ -206,6 +206,7 @@ testpaths = [
     "tests/test_workbench_enterprise_health.py",
     "tests/test_workbench_device_capabilities.py",
     "tests/test_workspace_state.py",
+    "tests/test_worker_standard_streams.py",
 ]
 python_files = ["test_*.py"]
 norecursedirs = [

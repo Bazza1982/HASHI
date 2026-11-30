@@ -531,6 +531,14 @@ async def _send_standard_event_media_to_telegram(
         else:
             method = runtime.app.bot.send_document
             field = "document"
+        if field == "document":
+            # Telegram names a download after the uploaded handle, which is the
+            # opaque storage name (att_<id>.pdf). Send the name the user saw.
+            logical_name = str(
+                attachment.get("filename") or media_ref.get("filename") or ""
+            ).strip()
+            if logical_name:
+                kwargs["filename"] = Path(logical_name).name or logical_name
         if suppressed(runtime):
             # The attachment lookup and any audio conversion above are
             # asynchronous, so the cut may be armed after the batch entry
@@ -791,6 +799,12 @@ def format_backend_error_for_user(
         )
     elif error_code == "PROVIDER_BAD_REQUEST":
         lines.append(ui_language.tr("error.action_bad_request", locale=selected))
+    elif error_code == "CODEX_THREAD_WRITER_BUSY":
+        # The fix is local and non-retryable: release the other writer or
+        # start a fresh session.  Retry guidance would be wrong here.
+        lines.append(
+            ui_language.tr("error.action_codex_thread_busy", locale=selected)
+        )
     elif context.get("error_retryable") is True and not replay_blocked:
         lines.append(ui_language.tr("error.action_retryable", locale=selected))
 
@@ -1739,8 +1753,15 @@ async def send_long_message(
     frontend_outbox: bool = False,
     reply_markup: Any = None,
     include_canonical_text: bool = True,
+    publication_key: str | None = None,
 ):
-    """Send through Telegram, fencing canonical Run output with its FC outbox."""
+    """Send through Telegram, fencing canonical Run output with its FC outbox.
+
+    ``publication_key`` lets an explicit repeat (a command that replays the same
+    stored text on purpose) carry its own delivery identity.  Without it the
+    publication is bound to request, purpose and text, so a second identical
+    delivery of one finished Run could never be claimed again.
+    """
 
     if (
         not frontend_outbox
@@ -1809,7 +1830,11 @@ async def send_long_message(
             publication_id=(
                 "long_"
                 + hashlib.sha256(
-                    f"{request_id}\0{purpose}\0{text}".encode("utf-8")
+                    (
+                        f"{request_id}\0{purpose}\0{text}"
+                        if not publication_key
+                        else f"explicit\0{publication_key}"
+                    ).encode("utf-8")
                 ).hexdigest()
             ),
             surface="telegram",

@@ -176,6 +176,42 @@ the temporary `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` aliases for
 legacy configuration, but menus do not present retired aliases as current
 models.
 
+### HERV3 Provider administration
+
+HERV3 Providers are configured through one authority — the Workbench admin API
+and the `/config her` command both use it, so there is no second config path.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/admin/her-providers` | List Providers (no credential value is ever returned) |
+| POST | `/api/admin/her-providers` | Create one Provider |
+| PATCH | `/api/admin/her-providers/{name}` | Update fields; omit `api_key` to keep the current credential |
+| DELETE | `/api/admin/her-providers/{name}` | Remove a Provider and its unreferenced credential |
+| POST | `/api/admin/her-providers/test` | Probe `base_url` and discover models |
+
+The Provider *id* (the `name` field) is the configuration key; `engine`
+(`openai-compatible-api`, `ollama-api`, `deepseek-api`, `openrouter-api`,
+`hashi-api`, `hli-api`) only selects the adapter. Two custom
+`openai-compatible-api` Providers therefore coexist instead of overwriting each
+other. `agents.json` stores only the secret *reference*; the key itself lives in
+`secrets.json` and responses report `secret_configured` instead.
+
+```bash
+curl -X POST http://127.0.0.1:<workbench_port>/api/admin/her-providers \
+  -H "Content-Type: application/json" \
+  -H "X-Workbench-Token: <workbench_admin_token>" \
+  -d '{"name":"vllm-lab","engine":"openai-compatible-api",
+       "base_url":"http://10.0.0.5:8000","api_key":"...",
+       "models":["qwen-72b"],"default_model":"qwen-72b"}'
+```
+
+`POST /api/admin/her-providers/test` accepts either a Provider name (using its
+stored credential) or an explicit `engine` + `base_url` + `api_key`. It returns
+`models` discovered from `/v1/models` (or Ollama `/api/tags`) when the endpoint
+advertises them, `provider_auth_rejected` when the credential is refused, and
+`provider_unreachable` when nothing answers. Saving a Provider refreshes the
+main process immediately and sets `requires_worker_restart` for running Workers.
+
 ### Claw execution effort
 
 Claw providers currently do not expose a model reasoning-effort control. HASHI

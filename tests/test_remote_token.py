@@ -75,7 +75,9 @@ def test_clear_sets_the_disabled_marker_and_survives_startup(tmp_path: Path) -> 
     assert stored["other_key"] == "keep-me"
 
     # Startup provisioning must not recreate what the owner removed.
-    reprovisioned = ensure_local_api_credential(stored, profile="personal")
+    reprovisioned = ensure_local_api_credential(
+        stored, profile="personal", instance_root=stored.source.parent
+    )
     assert "hashi_remote_shared_token" not in reprovisioned
     assert reprovisioned[REMOTE_SHARED_TOKEN_DISABLED_KEY] is True
 

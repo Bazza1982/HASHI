@@ -22,7 +22,7 @@ import ssl
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from urllib.parse import quote, urlsplit
 from urllib import request as urllib_request
 from urllib.error import HTTPError
@@ -111,6 +111,8 @@ TERMINAL_INFLIGHT_STATES = {
     "reply_sent",
     "reply_unknown",
     "reply_failed",
+    # A one-way (DO NOT REPLY) message finished without answering the sender.
+    "reply_suppressed",
     "failed",
     # Read-only compatibility for records written before reply wall-clock
     # ceilings were retired. New protocol messages never enter this state.
@@ -652,12 +654,109 @@ class ProtocolManager:
         """
         return hashlib.sha256(raw).hexdigest()[:16]
 
-    def _agent_directory_state(self, *, agents_readable: bool, core_online: bool, has_cache: bool) -> str:
-        if core_online and agents_readable:
-            return "fresh"
-        if agents_readable or has_cache:
+    _DIRECTORY_ALERT_WINDOW_SECONDS = 300
+    _TRUSTWORTHY_DIRECTORY_STATES = frozenset({"fresh", "stale"})
+
+    @staticmethod
+    def _describe_os_error(exc: BaseException) -> str:
+        parts = [type(exc).__name__]
+        errno_value = getattr(exc, "errno", None)
+        if errno_value is not None:
+            parts.append(f"errno={errno_value}")
+        winerror = getattr(exc, "winerror", None)
+        if winerror is not None:
+            parts.append(f"winerror={winerror}")
+        return " ".join(parts)
+
+    @classmethod
+    def _classify_directory_read_error(cls, exc: BaseException) -> tuple[str, str]:
+        """Map an agents.json read failure onto a stable, non-sensitive code."""
+        if isinstance(exc, PermissionError):
+            return "permission_denied", cls._describe_os_error(exc)
+        if isinstance(exc, FileNotFoundError):
+            return "missing", cls._describe_os_error(exc)
+        if isinstance(exc, json.JSONDecodeError):
+            return "invalid_json", f"JSONDecodeError line={exc.lineno} column={exc.colno}"
+        if isinstance(exc, UnicodeDecodeError):
+            return "invalid_json", f"UnicodeDecodeError reason={exc.reason}"
+        if isinstance(exc, (TypeError, KeyError)):
+            # Readable file, unusable directory structure. Report it as an
+            # unreadable configuration instead of a valid empty directory.
+            return "invalid_json", f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, OSError):
+            return "read_error", cls._describe_os_error(exc)
+        return "read_error", type(exc).__name__
+
+    def _agent_directory_state(
+        self,
+        *,
+        agents_readable: bool,
+        core_online: bool,
+        has_cache: bool,
+        error_code: str = "",
+    ) -> str:
+        """Name the directory state by its real cause.
+
+        ``core_offline`` is reserved for "Core is down and we hold no data".
+        A read failure while Core answers must never masquerade as that.
+        """
+        if agents_readable:
+            return "fresh" if core_online else "stale"
+        if has_cache:
             return "stale"
+        if core_online:
+            return "config_missing" if error_code == "missing" else "config_unreadable"
         return "core_offline"
+
+    def _agent_directory_meta(
+        self,
+        *,
+        version: str,
+        directory_state: str,
+        error_code: str = "",
+        detail: str = "",
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "version": version,
+            "directory_state": directory_state,
+            "updated_at": int(time.time()),
+        }
+        if error_code:
+            meta["error_code"] = error_code
+            meta["error_detail"] = detail
+            meta["retryable"] = True
+        return meta
+
+    def _note_directory_read_failure(
+        self,
+        *,
+        path: Path,
+        error_code: str,
+        detail: str,
+        directory_state: str,
+    ) -> None:
+        """Warn about an unreadable directory at most once per window."""
+        key = (str(path), error_code, directory_state)
+        now = time.time()
+        alerts = getattr(self, "_directory_alert_state", None)
+        if alerts is None:
+            alerts = self._directory_alert_state = {}
+        entry = dict(alerts.get(key) or {})
+        suppressed = int(entry.get("suppressed") or 0)
+        last_logged_at = float(entry.get("last_logged_at") or 0.0)
+        if last_logged_at and (now - last_logged_at) < self._DIRECTORY_ALERT_WINDOW_SECONDS:
+            entry["suppressed"] = suppressed + 1
+            alerts[key] = entry
+            return
+        alerts[key] = {"last_logged_at": now, "suppressed": 0}
+        logger.warning(
+            "Agent directory unreadable: state=%s error_code=%s path=%s detail=%s suppressed_since_last_warning=%d",
+            directory_state,
+            error_code,
+            path,
+            detail,
+            suppressed,
+        )
 
     def get_local_agent_directory_state(self) -> dict[str, Any]:
         if not hasattr(self, "_agent_snapshot_meta"):
@@ -680,6 +779,114 @@ class ProtocolManager:
             )
         )
 
+    def _publish_directory_read_failure(
+        self,
+        *,
+        agents_path: Path,
+        error_code: str,
+        detail: str,
+        core_online: bool,
+        cache: list[dict],
+    ) -> list[dict]:
+        """Report a directory we could not read without adopting it as baseline.
+
+        Nothing from a failed read may become the new signature: otherwise the
+        next call would take the fast path and call a corrupt file ``fresh``.
+        """
+        self._last_agent_file_signature = None
+        directory_state = self._agent_directory_state(
+            agents_readable=False,
+            core_online=core_online,
+            has_cache=bool(cache),
+            error_code=error_code,
+        )
+        # Warn on the actual read error, not on the derived state: a directory
+        # that degrades to ``stale`` behind a usable cache is still a fault
+        # worth seeing. Only a genuinely absent file on a first run stays
+        # quiet -- once a directory has been read, its disappearance is news.
+        if error_code != "missing" or cache:
+            self._note_directory_read_failure(
+                path=agents_path,
+                error_code=error_code,
+                detail=detail,
+                directory_state=directory_state,
+            )
+        snapshot = [dict(item, directory_state=directory_state) for item in cache]
+        self._agent_snapshot_meta = self._agent_directory_meta(
+            version=getattr(self, "_last_agent_snapshot_version", ""),
+            directory_state=directory_state,
+            error_code="" if directory_state == "core_offline" else error_code,
+            detail=detail,
+        )
+        self._last_agent_directory_state = directory_state
+        return snapshot
+
+    def _project_cached_snapshot(
+        self,
+        cache: list[dict],
+        *,
+        core_online: bool,
+        version: str,
+        signature: tuple[int, int],
+    ) -> list[dict]:
+        """Reuse a snapshot whose content this process already verified."""
+        self._last_agent_file_signature = signature
+        self._last_agent_snapshot_version = version
+        directory_state = self._agent_directory_state(
+            agents_readable=True, core_online=core_online, has_cache=True
+        )
+        snapshot = [dict(item, directory_state=directory_state) for item in cache]
+        self._agent_snapshot_cache = snapshot
+        self._agent_snapshot_meta = {
+            "version": version,
+            "directory_state": directory_state,
+            "updated_at": int(time.time()),
+        }
+        self._last_agent_directory_state = directory_state
+        return snapshot
+
+    @staticmethod
+    def _build_agent_snapshot(
+        data: Any,
+        *,
+        version: str,
+        directory_state: str,
+        instance_id: str,
+    ) -> list[dict]:
+        """Project agents.json, rejecting a directory we cannot trust.
+
+        Structure is validated here so a malformed file fails as a directory
+        read fault instead of escaping the handler as an unstructured 500.
+        """
+        if not isinstance(data, dict):
+            raise TypeError("agents.json root is not an object")
+        agents = data.get("agents", [])
+        if agents is None:
+            raise TypeError("agents field is null")
+        if not isinstance(agents, list):
+            raise TypeError(f"agents field is {type(agents).__name__}, not a list")
+        snapshot: list[dict] = []
+        for agent in agents:
+            if not isinstance(agent, dict):
+                raise TypeError("agent entry is not an object")
+            name = agent.get("name")
+            if not isinstance(name, str) or not name.strip():
+                raise TypeError("agent entry has no usable name")
+            if not agent.get("is_active", True):
+                continue
+            snapshot.append(
+                {
+                    "agent_name": name,
+                    "agent_address": f"{name}@{instance_id.lower()}",
+                    "display_name": agent.get("display_name", name),
+                    "is_active": True,
+                    "directory_state": directory_state,
+                    "updated_at": int(time.time()),
+                    "agent_snapshot_version": version,
+                }
+            )
+        return snapshot
+
     def get_local_agents_snapshot(self, *, refresh: bool = False) -> list[dict]:
         if not getattr(self, "_hashi_root", None):
             self._agent_snapshot_meta = {"version": "", "directory_state": "core_offline", "updated_at": int(time.time())}
@@ -687,97 +894,93 @@ class ProtocolManager:
         agents_path = self._hashi_root / "agents.json"
         core_online = self._core_online()
         cache = list(getattr(self, "_agent_snapshot_cache", []) or [])
-        if not agents_path.exists():
-            self._last_agent_file_signature = None
-            directory_state = self._agent_directory_state(agents_readable=False, core_online=core_online, has_cache=bool(cache))
-            snapshot = [dict(item, directory_state=directory_state) for item in cache]
-            self._agent_snapshot_meta = {
-                "version": getattr(self, "_last_agent_snapshot_version", ""),
-                "directory_state": directory_state,
-                "updated_at": int(time.time()),
-            }
-            return snapshot
+        # Path.exists() propagates a denied stat() on supported Pythons, so ask
+        # for the metadata directly and classify whatever comes back: a denied
+        # location is not a missing file.
         try:
             stat = agents_path.stat()
-            signature = (int(stat.st_mtime_ns), int(stat.st_size))
-            last_version = getattr(self, "_last_agent_snapshot_version", "")
-            if (
-                not refresh
-                and signature == getattr(self, "_last_agent_file_signature", None)
-                and last_version
-            ):
-                directory_state = self._agent_directory_state(
-                    agents_readable=True,
-                    core_online=core_online,
-                    has_cache=True,
-                )
-                snapshot = [
-                    dict(item, directory_state=directory_state) for item in cache
-                ]
-                self._agent_snapshot_cache = snapshot
-                self._agent_snapshot_meta = {
-                    "version": last_version,
-                    "directory_state": directory_state,
-                    "updated_at": int(time.time()),
-                }
-                return snapshot
+        except Exception as exc:
+            error_code, detail = self._classify_directory_read_error(exc)
+            return self._publish_directory_read_failure(
+                agents_path=agents_path,
+                error_code=error_code,
+                detail=detail,
+                core_online=core_online,
+                cache=cache,
+            )
+        signature = (int(stat.st_mtime_ns), int(stat.st_size))
+        last_version = getattr(self, "_last_agent_snapshot_version", "")
+        if (
+            not refresh
+            and signature == getattr(self, "_last_agent_file_signature", None)
+            and last_version
+        ):
+            return self._project_cached_snapshot(
+                cache, core_online=core_online, version=last_version, signature=signature
+            )
+        try:
             raw = agents_path.read_bytes()
             self._count_activity("agent_snapshot_file_reads")
             version = self._agent_snapshot_version(raw)
             if refresh and last_version and version == last_version:
                 # Owner refresh verified the content is unchanged: project the
                 # cached snapshot without re-parsing JSON.
-                directory_state = self._agent_directory_state(
-                    agents_readable=True,
-                    core_online=core_online,
-                    has_cache=True,
+                return self._project_cached_snapshot(
+                    cache, core_online=core_online, version=version, signature=signature
                 )
-                snapshot = [
-                    dict(item, directory_state=directory_state) for item in cache
-                ]
-                self._agent_snapshot_cache = snapshot
-                self._agent_snapshot_meta = {
-                    "version": version,
-                    "directory_state": directory_state,
-                    "updated_at": int(time.time()),
-                }
-                return snapshot
             data = json.loads(raw.decode("utf-8-sig"))
-        except Exception:
-            directory_state = self._agent_directory_state(agents_readable=False, core_online=core_online, has_cache=bool(cache))
-            snapshot = [dict(item, directory_state=directory_state) for item in cache]
-            self._agent_snapshot_meta = {
-                "version": getattr(self, "_last_agent_snapshot_version", ""),
-                "directory_state": directory_state,
-                "updated_at": int(time.time()),
-            }
-            return snapshot
+            directory_state = self._agent_directory_state(
+                agents_readable=True, core_online=core_online, has_cache=bool(cache)
+            )
+            snapshot = self._build_agent_snapshot(
+                data,
+                version=version,
+                directory_state=directory_state,
+                instance_id=str(self._instance_info.get("instance_id", "HASHI")),
+            )
+        except Exception as exc:
+            error_code, detail = self._classify_directory_read_error(exc)
+            return self._publish_directory_read_failure(
+                agents_path=agents_path,
+                error_code=error_code,
+                detail=detail,
+                core_online=core_online,
+                cache=cache,
+            )
+        # Publish the new baseline only after the whole directory parsed.
         self._last_agent_file_signature = signature
         self._last_agent_snapshot_version = version
-        directory_state = self._agent_directory_state(agents_readable=True, core_online=core_online, has_cache=bool(cache))
-        snapshot = []
-        for agent in data.get("agents", []):
-            if not agent.get("is_active", True):
-                continue
-            snapshot.append(
-                {
-                    "agent_name": agent["name"],
-                    "agent_address": f"{agent['name']}@{str(self._instance_info.get('instance_id', 'HASHI')).lower()}",
-                    "display_name": agent.get("display_name", agent["name"]),
-                    "is_active": True,
-                    "directory_state": directory_state,
-                    "updated_at": int(time.time()),
-                    "agent_snapshot_version": version,
-                }
-            )
-        self._last_agent_snapshot_version = version
         self._agent_snapshot_cache = [dict(item) for item in snapshot]
-        self._agent_snapshot_meta = {
-            "version": version,
-            "directory_state": directory_state,
-            "updated_at": int(time.time()),
-        }
+        self._agent_snapshot_meta = self._agent_directory_meta(
+            version=version,
+            directory_state=directory_state,
+        )
+        self._last_agent_directory_state = directory_state
         return snapshot
+
+    def local_agent_directory_is_trustworthy(self) -> bool:
+        """Whether the cached projection may answer "this agent does not exist"."""
+        state = str(
+            self.get_cached_local_agent_directory_state().get("directory_state") or ""
+        )
+        return state in self._TRUSTWORTHY_DIRECTORY_STATES
+
+    def _directory_unavailable_error(self, *, payload: dict) -> dict:
+        """503 body for "the local directory cannot answer right now"."""
+        directory = self.get_cached_local_agent_directory_state()
+        directory_state = str(directory.get("directory_state") or "unknown")
+        instance_id = str(self._instance_info.get("instance_id") or "")
+        error = self._error_payload(
+            "directory_unavailable",
+            f"Agent directory on {instance_id} is not readable ({directory_state}); retry once it recovers",
+            retryable=True,
+            payload=payload,
+        )
+        error["body"]["details"] = {
+            "directory_state": directory_state,
+            "directory_error_code": str(directory.get("error_code") or ""),
+        }
+        return error
 
     def _refresh_local_agent_snapshot_if_changed(self) -> bool:
         if not getattr(self, "_hashi_root", None):
@@ -1767,6 +1970,11 @@ class ProtocolManager:
 
         local_agents = {item["agent_name"] for item in self.get_local_agents_snapshot()}
         if to_agent not in local_agents:
+            # "No such agent" is only a valid answer when the directory behind
+            # the lookup is readable. Otherwise report the real fault so the
+            # sender retries instead of dropping the message as undeliverable.
+            if not self.local_agent_directory_is_trustworthy():
+                return 503, self._directory_unavailable_error(payload=payload)
             from orchestrator.agent_move.service import moved_agent_destination
 
             moved = moved_agent_destination(self._hashi_root, to_agent)
@@ -1798,6 +2006,14 @@ class ProtocolManager:
         prompt_text = self._render_remote_message_prompt(
             from_agent, from_instance, body
         )
+        from orchestrator.hchat_reply_policy import normalize_reply_policy
+
+        # What the sender wants to happen to our answer is decided by the
+        # sender, so the frame is the right source here.  Resolve it once and
+        # keep it on every inflight entry: the completion and restart-recovery
+        # paths dispatch the answer themselves and must not lose it.
+        declared_reply_policy = self._declared_reply_policy(payload)
+        message_reply_policy = normalize_reply_policy(declared_reply_policy)
         enqueue_kwargs = {
             "exchange_kind": "message",
             "message_id": message_id,
@@ -1826,6 +2042,7 @@ class ProtocolManager:
                 else body.get("text")
                 or ""
             ),
+            "reply_policy": declared_reply_policy,
         }
         if attachments:
             enqueue_kwargs["attachments"] = attachments
@@ -1912,6 +2129,7 @@ class ProtocolManager:
                 "owner_id": conf["owner_id"],
                 "state": protocol_state,
                 "reply_target_agent": from_agent,
+                "reply_policy": message_reply_policy,
                 "updated_at": int(time.time()),
                 "ttl": normalized_ttl,
             }
@@ -1966,6 +2184,7 @@ class ProtocolManager:
             "run_id": run_id,
             "state": "delivered_to_local_queue",
             "reply_target_agent": from_agent,
+            "reply_policy": message_reply_policy,
             "updated_at": int(time.time()),
             "ttl": normalized_ttl,
         }
@@ -2193,6 +2412,78 @@ class ProtocolManager:
             "normalized_ttl": normalized_ttl,
         }
 
+    @staticmethod
+    def _declared_reply_policy(payload: Mapping[str, Any]) -> str | None:
+        """Read the sender's reply policy from a LAN frame.
+
+        The frame carries the field at the top level; ``body`` is accepted for
+        older senders.  ``None`` means the documented default (receipt) and is
+        left off the wire.
+        """
+
+        from orchestrator.hchat_reply_policy import wire_reply_policy
+
+        body = payload.get("body")
+        body = body if isinstance(body, Mapping) else {}
+        declared = payload.get("reply_policy") or body.get("reply_policy")
+        return wire_reply_policy(declared) if declared else None
+
+    def _archive_hchat_reply_locally(
+        self,
+        *,
+        to_agent: str,
+        message_id: str,
+        text: str,
+        from_agent: str,
+        from_instance: str,
+    ) -> dict[str, str] | None:
+        """Project a receipt reply into the local Session without a turn."""
+
+        from orchestrator.hchat_freshness_gate import _resolve_hchat_owner
+
+        clean = str(text or "").strip()
+        if not clean:
+            return None
+        store = self._frontend_session_store()
+        try:
+            owner_id = _resolve_hchat_owner(store, to_agent=to_agent)
+            session = store.resolve_primary_session(
+                owner_id=owner_id,
+                agent_id=to_agent,
+                establish=True,
+            )
+            displayed = store.append_presentation_message(
+                session_id=session["session_id"],
+                owner_id=owner_id,
+                agent_id=to_agent,
+                role="assistant",
+                text=clean,
+                source="hchat-reply",
+                idempotency_key=f"hchat-display:{message_id}",
+                presentation_channel="hchat-reply",
+                history_eligible=True,
+                message_context={
+                    "system_exchange": True,
+                    "system_exchange_kind": "reply",
+                    "system_exchange_terminal": True,
+                    "hchat_message_id": message_id,
+                    "hchat_from_agent": str(from_agent or "").strip().lower(),
+                    "hchat_from_instance": str(from_instance or "").strip().upper(),
+                    "hchat_reply_archived": True,
+                },
+            )
+        except Exception as exc:  # pragma: no cover - defensive logging
+            logger.warning(
+                "Hchat receipt reply could not be archived for %s: %s",
+                to_agent,
+                exc,
+            )
+            return None
+        return {
+            "session_id": str(session["session_id"]),
+            "message_id": str(displayed.get("message_id") or ""),
+        }
+
     async def _handle_agent_reply(self, payload: dict) -> tuple[int, dict]:
         message_id = str(payload.get("message_id") or "").strip()
         idempotency_key = str(payload.get("idempotency_key") or "").strip()
@@ -2284,6 +2575,11 @@ class ProtocolManager:
 
         local_agents = {item["agent_name"] for item in self.get_local_agents_snapshot()}
         if to_agent not in local_agents:
+            # "No such agent" is only a valid answer when the directory behind
+            # the lookup is readable. Otherwise report the real fault so the
+            # sender retries instead of dropping the message as undeliverable.
+            if not self.local_agent_directory_is_trustworthy():
+                return 503, self._directory_unavailable_error(payload=payload)
             from orchestrator.agent_move.service import moved_agent_destination
 
             moved = moved_agent_destination(self._hashi_root, to_agent)
@@ -2297,6 +2593,20 @@ class ProtocolManager:
                 error["body"]["details"] = {"moved_to": moved["address"]}
                 return 410, error
             return 404, self._error_payload("target_agent_unavailable", f"Reply target '{to_agent}' is unavailable", retryable=True, payload=payload)
+        from orchestrator.hchat_reply_policy import (
+            REPLY_POLICY_ACT_ON_REPLY,
+            normalize_reply_policy,
+        )
+
+        # What the answer means was decided when *we* sent the original
+        # message.  Only our own durable record decides it: a policy field on
+        # the answer is the peer's claim, and a missing record means the
+        # documented default (a receipt), not permission to trust the frame.
+        recorded_policy = str(
+            (outbound_correlation or correlated or {}).get("reply_policy") or ""
+        ).strip()
+        reply_policy = normalize_reply_policy(recorded_policy)
+        act_on_reply = reply_policy == REPLY_POLICY_ACT_ON_REPLY
         from orchestrator.hchat_freshness_gate import (
             check_hchat_freshness_and_register,
             hchat_payload_digest,
@@ -2333,6 +2643,11 @@ class ProtocolManager:
                 "text": str((body or {}).get("text") or "").strip(),
                 "reply_target_agent": from_agent,
                 "originated_at": originated_at,
+                "message_id": message_id,
+                "from_instance": from_instance,
+                # The decision our own record produced must survive the delay,
+                # otherwise a confirmed act-on-reply degrades into an archive.
+                "reply_policy": reply_policy,
             },
         )
         if not is_fresh and conf:
@@ -2382,7 +2697,75 @@ class ProtocolManager:
                 ),
                 "normalized_ttl": normalized_ttl,
             }
-        prompt_text = self._render_remote_reply_prompt(from_agent, from_instance, body)
+        from orchestrator.hchat_reply_policy import wire_reply_policy
+
+        archived: dict[str, str] | None = None
+        if not act_on_reply:
+            # A receipt is a fresh answer that still starts no turn.  Stale
+            # answers already stopped above and need the user's confirmation.
+            archived = self._archive_hchat_reply_locally(
+                to_agent=to_agent,
+                message_id=message_id,
+                text=str((body or {}).get("text") or "").strip(),
+                from_agent=from_agent,
+                from_instance=from_instance,
+            )
+            if archived is not None:
+                now_ts = int(time.time())
+                if correlated:
+                    correlated["state"] = "reply_delivered_locally"
+                    correlated["reply_message_id"] = message_id
+                    correlated["reply_delivered_at"] = now_ts
+                if outbound_correlation:
+                    self._mark_outbound_reply_delivered(
+                        in_reply_to,
+                        reply_message_id=message_id,
+                        delivered_at=now_ts,
+                    )
+                self._inflight[message_id] = {
+                    "message_id": message_id,
+                    "conversation_id": conversation_id,
+                    "in_reply_to": in_reply_to,
+                    "from_instance": from_instance,
+                    "from_agent": from_agent,
+                    "to_instance": local_instance,
+                    "to_agent": to_agent,
+                    "session_id": archived["session_id"],
+                    "state": "reply_delivered_locally",
+                    "correlation_state": correlation_state,
+                    "route_trace": route_trace,
+                    "ttl": normalized_ttl,
+                    "created_at": now_ts,
+                    "updated_at": now_ts,
+                    "reply_policy": reply_policy,
+                }
+                self._save_inflight()
+                return 202, {
+                    "ok": True,
+                    "message_type": "ack",
+                    "message_id": message_id,
+                    "accepted": True,
+                    "state": "reply_delivered_locally",
+                    "archived": True,
+                    "session_id": archived["session_id"],
+                    "in_reply_to": in_reply_to,
+                    "conversation_id": conversation_id,
+                    "correlation_state": correlation_state,
+                    "normalized_ttl": normalized_ttl,
+                }
+            # An instance with ambiguous ownership cannot pick a Session to
+            # archive into.  Fall through to the presentation-only projection
+            # rather than dropping the peer's answer.
+            logger.warning(
+                "Hchat receipt reply for %s could not be archived; "
+                "falling back to a presentation-only turn",
+                to_agent,
+            )
+        prompt_text = (
+            self._render_remote_act_on_reply_prompt(from_agent, from_instance, body)
+            if act_on_reply
+            else self._render_remote_reply_prompt(from_agent, from_instance, body)
+        )
         local_acceptance = await self._enqueue_local_prompt(
             to_agent,
             prompt_text,
@@ -2395,6 +2778,8 @@ class ProtocolManager:
             originated_at=originated_at,
             idempotency_key=idempotency_key,
             payload_digest=payload_digest,
+            reply_policy=wire_reply_policy(reply_policy),
+            act_on_reply=act_on_reply,
         )
         if isinstance(local_acceptance, dict):
             request_id = str(local_acceptance.get("request_id") or "")
@@ -2464,10 +2849,24 @@ class ProtocolManager:
         text = str((body or {}).get("text") or "").strip()
         return (
             f"System exchange reply from {from_agent}@{from_instance}:\n{text}\n\n"
-            "Terminal protocol notice: show the reply body above verbatim in "
-            "your normal assistant response so the user can see it. Do not answer "
-            "the peer, summarize the body, acknowledge, confirm, or send any "
-            "Hchat/protocol message. This reply closes the exchange."
+            "Terminal protocol notice: this reply is archived for the user as its "
+            "own message. Do not answer the peer, summarize the body, acknowledge, "
+            "confirm, or send any Hchat/protocol message. This reply closes the "
+            "exchange."
+        )
+
+    def _render_remote_act_on_reply_prompt(
+        self,
+        from_agent: str,
+        from_instance: str,
+        body: dict,
+    ) -> str:
+        from orchestrator.hchat_reply_policy import ACT_ON_REPLY_INSTRUCTION
+
+        text = str((body or {}).get("text") or "").strip()
+        return (
+            f"System exchange reply from {from_agent}@{from_instance}:\n{text}\n\n"
+            f"{ACT_ON_REPLY_INSTRUCTION}"
         )
 
     async def _enqueue_local_prompt(
@@ -2494,6 +2893,8 @@ class ProtocolManager:
         idempotency_key: str | None = None,
         in_reply_to: str | None = None,
         payload_digest: str | None = None,
+        reply_policy: str | None = None,
+        act_on_reply: bool = False,
     ) -> dict[str, str] | None:
         terminal = exchange_kind in {"reply", "status"}
         hchat_message_type = (
@@ -2555,6 +2956,8 @@ class ProtocolManager:
                     "message_type": hchat_message_type,
                     "conversation_id": conversation_id,
                     "in_reply_to": in_reply_to,
+                    **({"reply_policy": reply_policy} if reply_policy else {}),
+                    **({"act_on_reply": True} if act_on_reply else {}),
                     "origin_instance": {
                         "id": from_instance,
                         "assurance": (
@@ -2626,10 +3029,16 @@ class ProtocolManager:
             request_metadata.pop(key, None)
         if connector_evidence is not None:
             request_metadata["_connector_evidence"] = connector_evidence
-        if terminal:
-            # A reply is presentation-only.  Freezing the tool catalogue at
-            # the Workbench boundary prevents a model-generated ACK/Hchat
-            # from starting a new cross-instance conversation.
+        if terminal and act_on_reply:
+            # The sender asked this reply to start real work, so the turn keeps
+            # its tools.  It still may not answer the peer: the runtime
+            # suppresses the automatic reply and the egress fence blocks a
+            # direct HChat send back to the original sender.
+            request_metadata["hchat_act_on_reply"] = True
+        elif terminal:
+            # A receipt reply never starts a turn, and the legacy presentation
+            # projection keeps the tool catalogue frozen so a model-generated
+            # ACK/Hchat cannot start a new cross-instance conversation.
             request_metadata["tool_allowlist"] = []
             normalized_terminal_text = str(terminal_response_text or "").strip()
             if normalized_terminal_text:
@@ -2647,6 +3056,7 @@ class ProtocolManager:
             "message_id": message_id,
             "originated_at": originated_at,
             "message_type": hchat_message_type,
+            **({"reply_policy": reply_policy} if reply_policy else {}),
         }
         if normalized_attachments:
             payload["remote_attachments"] = normalized_attachments
@@ -3031,6 +3441,20 @@ class ProtocolManager:
         result = await self._poll_session_result(agent_name, session_id, run_id)
         state = str(result.get("state") or "queued")
         if state == "completed":
+            from orchestrator.hchat_reply_policy import (
+                REPLY_POLICY_NO_REPLY,
+                normalize_reply_policy,
+            )
+
+            if normalize_reply_policy(item.get("reply_policy")) == REPLY_POLICY_NO_REPLY:
+                # A one-way notice: the work is done and nothing goes back to
+                # the sender.  This runs before the canonical-final-message
+                # requirement because a one-way turn may answer with nothing,
+                # and because this path is also the restart-recovery path.
+                item["state"] = "reply_suppressed"
+                item["delivery_status_pending"] = "executed"
+                item["updated_at"] = int(now)
+                return await self._flush_pending_delivery_status(item, now=now)
             reply_text = str(result.get("text") or "").strip()
             reply_attachments = [
                 dict(item)

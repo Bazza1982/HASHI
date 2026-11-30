@@ -13,8 +13,9 @@ import asyncio
 import builtins
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
+from orchestrator.automation_events import hal_takeover_round
 from orchestrator.function_worker_protocol import (
     FunctionWorkerDisconnected,
     FunctionWorkerRemoteError,
@@ -126,6 +127,14 @@ class DispatchAdapter:
     def ready_for_events(self) -> bool:
         return True
 
+    def pick_idle_member(self, members: Sequence[str]) -> str | None:
+        """First member (in given order) that is live and not busy, else None.
+
+        ``None`` means "the whole pool is busy": the caller queues the stage
+        instead of routing outside the pool.
+        """
+        return None
+
     async def dispatch_prompt(
         self,
         *,
@@ -134,6 +143,7 @@ class DispatchAdapter:
         idempotency_key: str,
         exec_id: str,
         stage: int,
+        takeover_round: int | None = None,
     ) -> DispatchResult:
         raise NotImplementedError
 
@@ -195,6 +205,34 @@ class GatewayDispatchAdapter(DispatchAdapter):
             application, "_handoff_draining", False
         )
 
+    def pick_idle_member(self, members: Sequence[str]) -> str | None:
+        """First live, non-busy member in team order.
+
+        Reuses the existing busy predicate (``_agent_is_busy``) instead of
+        inventing a second notion of "busy". A member with no live runtime on
+        this instance is skipped, never silently replaced by another Agent.
+        """
+        from orchestrator.runtime_control import _agent_is_busy
+
+        runtimes = self._server._runtime_map()
+        if not runtimes:
+            return None
+        for spec in members:
+            name, _instance = split_agent_spec(spec)
+            if not name:
+                continue
+            runtime = runtimes.get(name)
+            if runtime is None:
+                continue
+            try:
+                if _agent_is_busy(runtime):
+                    continue
+            except Exception:  # noqa: BLE001 — unreadable state is not idle
+                self._logger.warning("HAL idle check failed for @%s", name, exc_info=True)
+                continue
+            return spec
+        return None
+
     def _runtime_for(self, agent_name: str | None):
         runtimes = self._server._runtime_map()
         if not runtimes:
@@ -217,6 +255,7 @@ class GatewayDispatchAdapter(DispatchAdapter):
         idempotency_key: str,
         exec_id: str,
         stage: int,
+        takeover_round: int | None = None,
     ) -> DispatchResult:
         runtime = self._runtime_for(target_agent)
         if runtime is None:
@@ -240,25 +279,43 @@ class GatewayDispatchAdapter(DispatchAdapter):
                     "HAL could not resolve the target Agent's Telegram route",
                     exc_info=True,
                 )
+        metadata = {"hal_exec_id": exec_id, "hal_stage": stage, "origin": "hal"}
+        if takeover_round is not None:
+            metadata["hal_takeover_round"] = takeover_round
         try:
-            await runtime.enqueue_api_text(
+            request_id = await runtime.enqueue_api_text(
                 text,
                 source="hal",
                 # None lets the Worker fill in its legacy primary Telegram chat.
                 chat_id=telegram_chat_id if telegram_chat_id is not None else 0,
                 deliver_to_telegram=telegram_chat_id is not None,
                 idempotency_key=idempotency_key,
-                request_metadata={
-                    "hal_exec_id": exec_id,
-                    "hal_stage": stage,
-                    "origin": "hal",
-                },
+                request_metadata=metadata,
             )
+            evidence = {"run_idempotency_key": idempotency_key}
+            if takeover_round is not None:
+                from orchestrator.runtime_session import owner_id
+                from orchestrator.session_store import SessionNotFound
+
+                if not request_id:
+                    return DispatchResult(False, True, "takeover Run receipt unavailable")
+                try:
+                    run = await asyncio.to_thread(
+                        self._server.session_store.get_run_by_request, request_id,
+                        owner_id=owner_id(runtime), agent_id=target_agent,
+                    )
+                except SessionNotFound:
+                    return DispatchResult(False, True, "takeover Run receipt unavailable")
+                if run["source"] != "hal" or run["idempotency_key"] != idempotency_key:
+                    return DispatchResult(False, False, "takeover Run receipt mismatch")
+                evidence["hal_takeover_round"] = hal_takeover_round(
+                    run["message_context"].get("hal_takeover_round")
+                )
             return DispatchResult(
                 accepted=True,
                 transient=False,
                 detail="prompt accepted",
-                evidence={"run_idempotency_key": idempotency_key},
+                evidence=evidence,
             )
         except Exception as exc:  # noqa: BLE001 — adapter must never raise
             transient, error_type = classify_dispatch_error(exc)
@@ -330,12 +387,26 @@ class RecordingDispatchAdapter(DispatchAdapter):
         prompts: dict | None = None,
         commands: dict | None = None,
         prompt_script=None,
+        idle: set[str] | None = None,
     ):
         self.prompt_calls: list[dict[str, Any]] = []
         self.command_calls: list[dict[str, Any]] = []
         self._prompt_results = prompts or {}
         self._command_results = commands or {}
         self._prompt_script = prompt_script
+        # ``None`` = every member idle (default); a set names the idle ones.
+        self._idle = None if idle is None else {name.casefold().lstrip("@") for name in idle}
+
+    def pick_idle_member(self, members: Sequence[str]) -> str | None:
+        if not members:
+            return None
+        if self._idle is None:
+            return members[0]
+        for spec in members:
+            name, _instance = split_agent_spec(spec)
+            if name and name in self._idle:
+                return spec
+        return None
 
     async def dispatch_prompt(
         self,
@@ -345,6 +416,7 @@ class RecordingDispatchAdapter(DispatchAdapter):
         idempotency_key: str,
         exec_id: str,
         stage: int,
+        takeover_round: int | None = None,
     ) -> DispatchResult:
         self.prompt_calls.append(
             {
@@ -359,7 +431,10 @@ class RecordingDispatchAdapter(DispatchAdapter):
             scripted = self._prompt_script(idempotency_key)
             if scripted is not None:
                 return scripted
-        default = DispatchResult(accepted=True, transient=False, detail="recorded")
+        default = DispatchResult(
+            accepted=True, transient=False, detail="recorded",
+            evidence={"hal_takeover_round": takeover_round} if takeover_round is not None else None,
+        )
         return self._prompt_results.get(idempotency_key, default)
 
     async def dispatch_command(

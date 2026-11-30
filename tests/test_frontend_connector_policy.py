@@ -360,13 +360,34 @@ def test_terminal_hchat_reply_routes_to_user_without_acknowledgement_loop():
         terminal_exchange=True,
     )
 
+    # The answer belongs to the conversation that received it: the Workbench
+    # Session stays primary and Telegram is a mirror the owner switch can stop.
+    # It is still not a peer destination, so no acknowledgement loop returns.
     assert project_run_delivery_route(route) == {
-        "surface": "telegram",
+        "surface": "workbench",
+        "mirrors": ["telegram"],
+        "automatic": True,
+        "telegram_mirror": True,
+    }
+    assert route_destination(route, "hchat") is None
+
+    # With the mirror switched off there is no Telegram destination at all.
+    silenced = freeze_run_delivery_route(
+        message_source_id="hchat",
+        session_surface="workbench",
+        session_channel_key="default",
+        primary_channel_key="peer@HASHI2",
+        chat_id=123,
+        telegram_requested=False,
+        terminal_exchange=True,
+    )
+    assert project_run_delivery_route(silenced) == {
+        "surface": "workbench",
         "mirrors": [],
         "automatic": True,
         "telegram_mirror": False,
     }
-    assert route_destination(route, "hchat") is None
+    assert route_destination(silenced, "telegram") is None
 
 
 def test_legacy_run_route_projects_to_endpoint_level_delivery_intent():

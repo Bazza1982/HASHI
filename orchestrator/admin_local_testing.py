@@ -88,6 +88,10 @@ class _PublishingCapture:
         self.runtime, self.store, self.update = runtime, store, update
         self.active = True
         self.index = 0
+        # The Session this command's own rendition was published on.  Late
+        # notices follow this binding instead of re-resolving the route, which
+        # would follow a shared primary conversation that moved in the meantime.
+        self.session_binding: dict[str, Any] | None = None
 
     async def capture_reply(self, text, **kwargs):
         return await self.capture_send(self.update.effective_chat.id, text, **kwargs)
@@ -116,6 +120,24 @@ class _PublishingCapture:
             source="frontend.command", publication_id=f"{self.update.update_id}:output:{self.index}",
             content_format=content_format, message_context=context,
         )
+        # The receipt carries the generation this rendition was actually written
+        # to.  A delayed notice keeps that publication boundary; otherwise a
+        # /fresh that only advances the shared session would let an old notice
+        # into the new context.
+        published_generation = publication.get("context_generation")
+        if published_generation is None:
+            published_generation = getattr(
+                self.update, "_hashi_session_context_generation", None
+            )
+        self.session_binding = {
+            "session_id": publication["session_id"],
+            "owner_id": publication["owner_id"],
+            "surface": publication["surface"],
+            "channel_key": publication["channel_key"],
+            "context_generation": (
+                int(published_generation) if published_generation is not None else None
+            ),
+        }
         bind = getattr(sent, "_hashi_bind_presentation_message", None)
         if callable(bind):
             bind(publication)
@@ -143,6 +165,46 @@ class _PublishingCapture:
                                           lease_token=claim["lease_token"], status="completed")
         return sent
 
+    async def publish_late_notice(
+        self,
+        text: str,
+        *,
+        publication_id: str,
+        content_format: str = "plain-text",
+        message_context: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Publish a notice after the command returned, on the command's own route.
+
+        The synchronous rendition is already over, so the closed capture store is
+        never touched and the Session publication is the only source of truth.
+        The target Session is the one this command's own output was published on,
+        including the context generation it was written to; a shared primary
+        conversation that moved, or a ``/fresh`` that only advanced the same
+        Session, must not receive the notice.
+        """
+
+        from orchestrator import runtime_delivery, runtime_session
+
+        context = message_context
+        if not isinstance(context, Mapping):
+            context = runtime_delivery.telegram_presentation_context(
+                text=text,
+                content_format=content_format,
+                presentation_channel="command",
+                reply_markup=None,
+            )
+        return runtime_session.publish_frontend_message_for_update(
+            self.runtime,
+            self.update,
+            role="assistant",
+            text=text,
+            source="frontend.command",
+            publication_id=publication_id,
+            content_format=content_format,
+            message_context=context,
+            session_binding=self.session_binding,
+        )
+
 
 def local_command_capture(runtime):
     capture = _LOCAL_OUTPUT_CAPTURE.get()
@@ -158,6 +220,19 @@ def _capture_local_output(runtime, store):
     finally:
         store.active = False
         _LOCAL_OUTPUT_CAPTURE.reset(token)
+
+
+def local_command_late_capture(runtime, update):
+    """Return this update's local-command capture once the synchronous window ended.
+
+    A finished command must never write into the closed rendition; a late notice
+    belongs to the Session the command was published on.
+    """
+
+    capture = getattr(update, "_hashi_local_command_capture", None)
+    if not isinstance(capture, _PublishingCapture) or capture.runtime is not runtime:
+        return None
+    return None if capture.active else capture
 
 
 async def capture_local_command_output(runtime, chat_id, text, **kwargs) -> bool:
@@ -210,12 +285,19 @@ class _FakeUpdate:
         # the typed frontend invocation identity so each command response gets
         # its own stable Session presentation idempotency key.
         self.update_id = metadata.get("frontend_invocation_id") or "local_" + uuid4().hex
+        self._hashi_capture = store
 
 
     def _hashi_bind_session_projection(self, *, session_id: str, context_generation: int) -> None:
         """Follow a deliberate PAO binding; the original invocation stays immutable."""
         self._hashi_session_id = session_id
         self._hashi_session_context_generation = context_generation
+        # Publish the same fact to the response so a frontend that pins an
+        # explicit Session can follow the switch instead of asking again about
+        # the Session the user has just left.
+        record = getattr(self._hashi_capture, "record_session_binding", None)
+        if callable(record):
+            record(session_id=session_id, context_generation=context_generation)
 
 
 def _trusted_command_session_metadata(
@@ -291,6 +373,31 @@ def supported_commands(runtime) -> list[str]:
             supported.append(binding.name)
     supported.extend(runtime_command_map().keys())
     return sorted(set(supported))
+
+
+def allowed_commands(runtime) -> list[str] | None:
+    """Commands this Agent may actually run, not just the ones it registered.
+
+    ``supported_commands`` answers "is a handler bound?", which is what callers
+    building the command menu or the admission matrix need.  A panel, though,
+    needs "would the backend accept this right now?", and that also depends on
+    the Agent's own command policy (enterprise governance, ``limited_policy``).
+
+    Returns ``None`` when this runtime has no policy to evaluate, so a caller
+    can tell "nothing to say" apart from "everything is refused".
+    """
+
+    policy = getattr(runtime, "_is_command_allowed", None)
+    if not callable(policy):
+        return None
+    allowed: list[str] = []
+    for name in supported_commands(runtime):
+        try:
+            if policy(name):
+                allowed.append(name)
+        except Exception:  # pragma: no cover - a broken policy must not lie
+            continue
+    return allowed
 
 
 def _runtime_audit_path(runtime) -> Path:
@@ -741,6 +848,9 @@ async def execute_local_command(
         )
         publishing_capture = _PublishingCapture(runtime, store, update)
         update.message._store = publishing_capture
+        # Keep the closed capture reachable so a background notice can be
+        # published on this command's Session instead of the dead rendition.
+        update._hashi_local_command_capture = publishing_capture
         context = SimpleNamespace(
             args=args,
             source_channel=source_channel,

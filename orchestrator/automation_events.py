@@ -10,6 +10,9 @@ cannot silently rewind or skip new events.
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import Mapping
+from typing import Any
 
 from aiohttp import web
 
@@ -21,7 +24,35 @@ MAX_LIMIT = 100
 MAX_WAIT_SECONDS = 12
 
 
-def terminal_events_page(store, *, owner_id: str, after: int, limit: int = 50) -> dict:
+def hal_takeover_round(value: Any) -> int | None:
+    """Validate the board round carried by an accepted HAL Run."""
+    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+
+def _run_context(raw: Any) -> Mapping:
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, Mapping) else {}
+
+
+def _run_provenance(raw: Any, *, include_message_source: bool = False) -> dict[str, str]:
+    """Project the sender and, for in-process consumers, the frozen source ID."""
+    context = _run_context(raw)
+    sender = context.get("sender")
+    sender_kind = str(sender.get("kind") or "").strip() if isinstance(sender, Mapping) else ""
+    provenance = {"sender_kind": sender_kind}
+    if include_message_source:
+        source = context.get("message_source")
+        if isinstance(source, Mapping):
+            provenance["message_source_id"] = str(source.get("id") or "").strip()
+    return provenance
+
+
+def terminal_events_page(
+    store, *, owner_id: str, after: int, limit: int = 50, include_message_source: bool = False,
+) -> dict:
     """Read committed events across an owner's Sessions with one DB query window."""
     if not isinstance(after, int) or after < -1:
         raise ValueError("after must be -1 or a non-negative integer")
@@ -52,7 +83,9 @@ def terminal_events_page(store, *, owner_id: str, after: int, limit: int = 50) -
         rows = connection.execute(
             """SELECT i.feed_id AS cursor, i.event_id, i.run_id, i.session_id,
                       i.kind, i.created_at, i.agent_id,
-                      COALESCE(r.idempotency_key, '') AS run_idempotency_key
+                      COALESCE(r.idempotency_key, '') AS run_idempotency_key,
+                      COALESCE(r.source, '') AS run_source,
+                      COALESCE(r.message_context_json, '{}') AS run_context
                FROM automation_event_index AS i
                JOIN sessions AS s ON s.session_id = i.session_id
                LEFT JOIN runs AS r ON r.run_id = i.run_id
@@ -79,6 +112,10 @@ def terminal_events_page(store, *, owner_id: str, after: int, limit: int = 50) -
             # Keep prefixes in sync with hal/event_source.py.
             "run_idempotency_key": str(row["run_idempotency_key"] or ""),
             "automation_origin": str(row["run_idempotency_key"]).startswith(("hea:", "hal:")),
+            # Provenance, so a consumer can tell a person from the runtime
+            # itself WITHOUT inferring it from the absence of a prefix.
+            "run_source": str(row["run_source"] or ""),
+            **_run_provenance(row["run_context"], include_message_source=include_message_source),
         }
         for row in selected
     ]
@@ -105,7 +142,9 @@ def terminal_event_for_key(store, *, owner_id: str, run_idempotency_key: str) ->
         row = connection.execute(
             """SELECT i.feed_id AS cursor, i.event_id, i.run_id, i.session_id,
                       i.kind, i.created_at, i.agent_id,
-                      COALESCE(r.idempotency_key, '') AS run_idempotency_key
+                      COALESCE(r.idempotency_key, '') AS run_idempotency_key,
+                      COALESCE(r.source, '') AS run_source,
+                      COALESCE(r.message_context_json, '{}') AS run_context
                FROM runs AS r
                JOIN automation_event_index AS i ON i.run_id = r.run_id
                JOIN sessions AS s ON s.session_id = i.session_id
@@ -117,7 +156,7 @@ def terminal_event_for_key(store, *, owner_id: str, run_idempotency_key: str) ->
         ).fetchone()
     if row is None:
         return None
-    return {
+    event = {
         "cursor": int(row["cursor"]),
         "event_id": str(row["event_id"]),
         "type": EVENT_KINDS[str(row["kind"])],
@@ -127,7 +166,14 @@ def terminal_event_for_key(store, *, owner_id: str, run_idempotency_key: str) ->
         "occurred_at": str(row["created_at"]),
         "run_idempotency_key": str(row["run_idempotency_key"] or ""),
         "automation_origin": str(row["run_idempotency_key"]).startswith(("hea:", "hal:")),
+        "run_source": str(row["run_source"] or ""),
+        **_run_provenance(row["run_context"]),
     }
+    if event["run_source"] == "hal" and run_idempotency_key.startswith("hal:"):
+        round_number = hal_takeover_round(_run_context(row["run_context"]).get("hal_takeover_round"))
+        if round_number is not None:
+            event["hal_takeover_round"] = round_number
+    return event
 
 
 async def handle_automation_events(server, request):

@@ -1220,7 +1220,25 @@ class ExchangeIngressService:
                 agent_id=recipient.agent_id,
                 establish=True,
             )
-            if delivery["message_type"] == "agent_reply":
+            from orchestrator.hchat_reply_policy import (
+                REPLY_POLICY_RECEIPT,
+                normalize_reply_policy,
+                wire_reply_policy,
+            )
+
+            # A message's sender may say what should happen to our answer, but
+            # a *reply* answers a message we sent: only our own record decides
+            # whether it starts a turn.  Exchange v1 send frames cannot carry
+            # the field and the sender refuses the explicit modes on this
+            # route, so a reply here is always the documented default receipt.
+            # A policy claimed by the answer itself never starts a turn.
+            delivery_is_reply = delivery["message_type"] == "agent_reply"
+            reply_policy = (
+                REPLY_POLICY_RECEIPT
+                if delivery_is_reply
+                else normalize_reply_policy(delivery.get("reply_policy"))
+            )
+            if delivery_is_reply:
                 from orchestrator.hchat_delivery_status import (
                     delivery_status_display_text,
                 )
@@ -1247,11 +1265,12 @@ class ExchangeIngressService:
                         else f"hchat-display:{delivery['message_id']}"
                     ),
                     presentation_channel=f"hchat-{presentation_kind}",
-                    history_eligible=False,
+                    history_eligible=presentation_kind == "reply",
                     message_context={
                         "system_exchange": True,
                         "system_exchange_kind": presentation_kind,
                         "system_exchange_terminal": True,
+                        "hchat_reply_archived": presentation_kind == "reply",
                         "hchat_message_id": delivery["message_id"],
                         "hchat_from_agent": principal.agent_id,
                         "hchat_from_instance": principal.registered_instance_id,
@@ -1301,6 +1320,19 @@ class ExchangeIngressService:
                 "ingress_transport": "exchange.wss",
                 "session_surface": "workbench",
                 "session_channel_key": "default",
+                **(
+                    {
+                        "_hchat_context": {
+                            "from_agent": principal.agent_id,
+                            "from_instance": principal.registered_instance_id,
+                            "message_type": delivery["message_type"],
+                            "message_id": delivery["message_id"],
+                            "reply_policy": wire_reply_policy(reply_policy),
+                        }
+                    }
+                    if wire_reply_policy(reply_policy)
+                    else {}
+                ),
             }
             request_id = await runtime.enqueue_api_text(
                 prompt,

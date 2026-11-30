@@ -15,7 +15,6 @@ from adapters.her_v2 import _ExecutionStageCompactionProvider
 from orchestrator import runtime_cancel, runtime_pipeline, runtime_session, ui_language
 from orchestrator.admin_local_testing import execute_local_command
 from orchestrator.bridge_memory import BridgeContextAssembler, BridgeMemoryStore
-from orchestrator.commands.compact import _outcome_text
 from orchestrator.context_compaction import (
     CAPSULE_FORMAT,
     CONTEXT_PROTECTED_SET_TOO_LARGE,
@@ -694,11 +693,6 @@ async def test_manual_compact_is_unnecessary_only_below_64k(tmp_path):
     assert outcome.before_tokens == DEFAULT_MANUAL_COMPACTION_MIN_TOKENS - 1
     assert f"{DEFAULT_MANUAL_COMPACTION_MIN_TOKENS:,}" in outcome.message
     assert outcome.message_key == "compact.message.below_manual_window"
-    with ui_language.language_scope(runtime, locale="zh-CN"):
-        rendered = _outcome_text(outcome)
-    assert "当前上下文为 63,999 个 Token" in rendered
-    assert "低于 64,000 个 Token 的手动压缩阈值" in rendered
-    assert "Current context is" not in rendered
     assert calls == []
 
 
@@ -2106,7 +2100,6 @@ async def test_execution_stage_retry_exhaustion_warns_and_does_not_block_model(
         item,
         result.final_prompt,
         on_stream_event=None,
-        audit_active=False,
     )
 
     assert generation.response.is_success is True
@@ -2229,7 +2222,7 @@ async def test_wip_recovery_warning_is_visible_with_verbose_off_and_dedicated_me
     assert "<code>req-&lt;failed&gt;&amp;</code>" in warning
     assert warning.index("<b>Status</b>") < warning.index("<b>Records</b>")
     assert warning.index("raw Journal data stays local") < warning.index(
-        "Run <code>/compact</code>"
+        "Nothing is required"
     )
     assert request_context_warning_fields(runtime, "req-warning") == {
         "wip_recovery_warnings": warnings
@@ -2237,7 +2230,7 @@ async def test_wip_recovery_warning_is_visible_with_verbose_off_and_dedicated_me
     await asyncio.gather(*tasks)
     assert sent[0][2]["purpose"] == "wip-recovery-warning"
     assert sent[0][2]["parse_mode"] == "HTML"
-    assert "/compact" in sent[0][1]
+    assert "/compact" not in sent[0][1]
 
 
 @pytest.mark.asyncio
@@ -2689,136 +2682,6 @@ def test_status_reports_effective_route_and_pointer(tmp_path):
     assert "1,000,000 tokens" in text
 
 
-@pytest.mark.asyncio
-async def test_registered_compact_command_executes_through_local_command_path(tmp_path):
-    runtime = _Runtime(tmp_path)
-
-    result = await execute_local_command(runtime, "/compact status")
-
-    assert result["ok"] is True
-    assert result["command"] == "compact"
-    assert "HASHI Context Compact" in result["messages"][0]["text"]
-    assert "deepseek-api / deepseek-v4-flash" in result["messages"][0]["text"]
-
-
-@pytest.mark.asyncio
-async def test_compact_below_64k_preserves_wip_capsule_then_clears_journal(tmp_path):
-    runtime = _Runtime(tmp_path)
-    runtime._last_full_prompt_tokens = 25_459
-
-    def unavailable_model_route():
-        raise RuntimeError("model route intentionally unavailable")
-
-    runtime.backend_manager.get_her_v2_configuration = unavailable_model_route
-    session = runtime_session.initialize_runtime_sessions(runtime)
-    workspace = runtime_session.ensure_store(runtime).session_workspace(
-        session["session_id"], int(session["context_generation"])
-    )
-    journal = WIPJournal(
-        workspace / "backend_state" / "her_v2" / "wip_journal.jsonl"
-    )
-    journal.begin_turn(
-        request_id="req-failed",
-        prompt="composed provider prompt",
-        request_summary="finish the recovery test",
-        session_id=session["session_id"],
-        context_generation=int(session["context_generation"]),
-    )
-    journal.append_audit(
-        {
-            "event": "stage_attempt_failed",
-            "stage": "execution",
-            "request_ref": "hashi-request:req-failed",
-            "payload": {
-                "error_code": "PROVIDER_TIMEOUT",
-                "human_description": "provider timed out",
-            },
-        }
-    )
-    session_metadata = {
-        "session_id": session["session_id"],
-        "session_surface": "workbench",
-        "session_channel_key": "default",
-    }
-
-    status = await execute_local_command(
-        runtime,
-        "/compact status",
-        session_metadata=session_metadata,
-    )
-    result = await execute_local_command(
-        runtime,
-        "/compact",
-        session_metadata=session_metadata,
-    )
-
-    assert "WIP recovery</b> · <code>ACTIVE" in status["messages"][0]["text"]
-    text = result["messages"][0]["text"]
-    assert "WIP recovery compacted" in text
-    assert "WIP_RECOVERY_COMPACTED" in text
-    assert "Context compaction not needed" in text
-    assert "25,459" in text
-    assert journal.snapshot().active is False
-    memory = BridgeMemoryStore(workspace)
-    with sqlite3.connect(memory.db_path) as connection:
-        row = connection.execute(
-            "SELECT role, source, text FROM turns WHERE role = 'recovery'"
-        ).fetchone()
-    assert row is not None
-    assert row[0] == "recovery"
-    assert row[1].startswith("wip-recovery:sha256:")
-    assert "PROVIDER_TIMEOUT" in row[2]
-
-
-@pytest.mark.asyncio
-async def test_compact_wip_commit_failure_preserves_journal_and_stops_history_phase(
-    tmp_path,
-    monkeypatch,
-):
-    runtime = _Runtime(tmp_path)
-    runtime._last_full_prompt_tokens = 80_000
-    session = runtime_session.initialize_runtime_sessions(runtime)
-    workspace = runtime_session.ensure_store(runtime).session_workspace(
-        session["session_id"], int(session["context_generation"])
-    )
-    journal = WIPJournal(
-        workspace / "backend_state" / "her_v2" / "wip_journal.jsonl"
-    )
-    journal.begin_turn(
-        request_id="req-failed",
-        prompt="composed provider prompt",
-        request_summary="preserve this unfinished task",
-        session_id=session["session_id"],
-        context_generation=int(session["context_generation"]),
-    )
-    before = journal.path.read_bytes()
-
-    def fail_recovery_write(_self, _content, *, origin_ref):
-        raise OSError(f"simulated recovery write failure for {origin_ref}")
-
-    monkeypatch.setattr(
-        BridgeMemoryStore,
-        "record_recovery_capsule",
-        fail_recovery_write,
-    )
-    result = await execute_local_command(
-        runtime,
-        "/compact",
-        session_metadata={
-            "session_id": session["session_id"],
-            "session_surface": "workbench",
-            "session_channel_key": "default",
-        },
-    )
-
-    text = result["messages"][0]["text"]
-    assert "WIP recovery failed safely" in text
-    assert "WIP_RECOVERY_FAILED_PRESERVED" in text
-    assert "Context compaction started" not in text
-    assert journal.path.read_bytes() == before
-    assert journal.snapshot().active is True
-
-
 def test_recovery_turn_renders_as_quoted_context_and_remains_compactable(tmp_path):
     runtime = _Runtime(tmp_path)
     memory = BridgeMemoryStore(tmp_path)
@@ -2871,3 +2734,4 @@ def test_invalid_pointer_falls_back_to_complete_raw_history_without_rewriting_it
     assert "user-0:" in sections[0][1]
     assert store.state_path.read_text(encoding="utf-8") == '{"format":"wrong"}\n'
     assert "CONTEXT_COMPACTION_STATE_INVALID" in compact_status_text(runtime)
+# HASHI-Fingerprint: hfp_83eaacca945e4f48adea809cf54f0d46

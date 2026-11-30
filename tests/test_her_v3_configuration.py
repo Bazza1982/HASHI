@@ -247,7 +247,11 @@ def test_v3_provider_choices_respect_instance_model_restrictions(tmp_path, avail
         return
 
     target = manager.prepare_her_v3_provider("ollama")
-    assert target == HERv3ModelTarget("ollama-api", available[0])
+    # The selection also records which configured Provider it names, so a
+    # second Provider on the same adapter stays selectable.
+    assert target == HERv3ModelTarget(
+        "ollama-api", available[0], provider_id="ollama"
+    )
     manager._her_v3_configuration_override = target.to_dict()
     assert manager.prepare_her_v3_model(available[1]).model == available[1]
     with pytest.raises(ValueError, match="not available"):
@@ -396,3 +400,4 @@ def test_v3_rejects_malformed_or_out_of_scope_provider_policy(policies, message)
 
     with pytest.raises(ValueError, match=message):
         normalise_v3_config(raw)
+# HASHI-Fingerprint: hfp_bc1bb0db315f47e382abf952beffe563

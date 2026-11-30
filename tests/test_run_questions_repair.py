@@ -194,8 +194,10 @@ def test_config_reads_do_not_repeat_local_api_credential_maintenance(tmp_path, m
     )
     maintenance_calls = []
 
-    def observe_maintenance(document, *, profile, remote_runtime_sids=None):
-        maintenance_calls.append((profile, remote_runtime_sids))
+    def observe_maintenance(
+        document, *, profile, instance_root, instance_id=None, remote_runtime_sids=None
+    ):
+        maintenance_calls.append((profile, remote_runtime_sids, instance_root, instance_id))
         return document
 
     monkeypatch.setattr(
@@ -208,7 +210,12 @@ def test_config_reads_do_not_repeat_local_api_credential_maintenance(tmp_path, m
     manager.load()
     assert maintenance_calls == []
     manager.load(bootstrap_local_api_credential=True)
-    assert maintenance_calls == [("personal", None)]
+    # Ordinary reads must not repeat the maintenance; the one bootstrap call
+    # must name the instance it serves, not the credential file's directory.
+    assert len(maintenance_calls) == 1
+    call_profile, call_sids, call_root, call_instance_id = maintenance_calls[0]
+    assert (call_profile, call_sids, call_root) == ("personal", None, tmp_path)
+    assert call_instance_id == "HASHI"
 
 
 @pytest.mark.asyncio
@@ -295,7 +302,12 @@ def test_bootstrap_retains_existing_key_and_rejects_a_stale_secret_snapshot(tmp_
     original = ("\ufeff" + json.dumps(value) + "\r\n").encode()
     path.write_bytes(original)
     snapshot = read_config_json(path)
-    assert ensure_local_api_credential(snapshot, profile="personal")["workbench_admin_token"] == "existing-local-key"
+    assert (
+        ensure_local_api_credential(snapshot, profile="personal", instance_root=tmp_path)[
+            "workbench_admin_token"
+        ]
+        == "existing-local-key"
+    )
     assert path.read_bytes() == original
     value.pop("workbench_admin_token")
     path.write_text(json.dumps(value), encoding="utf-8")
@@ -303,7 +315,7 @@ def test_bootstrap_retains_existing_key_and_rejects_a_stale_secret_snapshot(tmp_
     value["unrelated"] = "external-winner"
     path.write_text(json.dumps(value), encoding="utf-8")
     with pytest.raises(ConfigConflictError):
-        ensure_local_api_credential(snapshot, profile="personal")
+        ensure_local_api_credential(snapshot, profile="personal", instance_root=tmp_path)
     assert json.loads(path.read_text()) == value
 
 
@@ -485,6 +497,7 @@ def test_bootstrap_preserves_and_repairs_the_registered_remote_runtime_acl(tmp_p
     first = ensure_local_api_credential(
         read_config_json(path),
         profile="personal",
+        instance_root=tmp_path,
         remote_runtime_sids=("S-1-5-19",),
     )
     saved = path.read_bytes()
@@ -499,6 +512,7 @@ def test_bootstrap_preserves_and_repairs_the_registered_remote_runtime_acl(tmp_p
     repaired = ensure_local_api_credential(
         read_config_json(path),
         profile="personal",
+        instance_root=tmp_path,
         remote_runtime_sids=("S-1-5-19",),
     )
     assert repaired["workbench_admin_token"] == first["workbench_admin_token"]
@@ -1028,3 +1042,4 @@ def test_legacy_owner_telegram_endpoint_migrates_without_allowlist_order(tmp_pat
     assert binding["channel_key"] == "8872"
     assert binding["actor_id"] == "8872"
     assert binding["actor_role"] == "owner"
+# HASHI-Fingerprint: hfp_3b06e353b1b540a59a0e85dedbcfb3cc

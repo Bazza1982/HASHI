@@ -30,6 +30,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib import request as urllib_request
 from urllib.error import HTTPError, URLError
 
@@ -54,6 +55,14 @@ from orchestrator.hchat_submit_result import (  # noqa: E402
 )
 from orchestrator.hchat_delivery_status import (  # noqa: E402
     default_hchat_conversation_id,
+)
+from orchestrator.hchat_reply_policy import (  # noqa: E402
+    NO_REPLY_INSTRUCTION,
+    REPLY_POLICY_NO_REPLY,
+    normalize_reply_policy,
+    reply_policy_instruction,
+    split_reply_policy_tag,
+    wire_reply_policy,
 )
 from orchestrator.runtime_defaults import (  # noqa: E402
     DEFAULT_HASHI_REMOTE_PORT,
@@ -82,12 +91,8 @@ HCHAT_AUTOREPLY_INSTRUCTION = (
     "sender; the runtime will route your response automatically. Use explicit "
     "HChat only when the user asks you to contact a third party or broadcast."
 )
-HCHAT_TERMINAL_REPLY_INSTRUCTION = (
-    "HChat terminal reply notice: show the reply body above verbatim in your "
-    "normal assistant response. The reply body is the text after the "
-    "[hchat reply from ...] marker. Do not answer the peer, summarize the "
-    "body, acknowledge, confirm, or send another HChat/protocol message."
-)
+# A reply is archived by the runtime; it is never asked to be repeated by a
+# model turn.  Only an explicit act-on-reply appends an instruction.
 
 
 def _configure_cli_console_encoding() -> None:
@@ -288,6 +293,24 @@ def _hchat_channel_egress_allowed(
     source_instance: str,
 ) -> bool:
     global_cfg = cfg.get("global", {}) if isinstance(cfg, dict) else {}
+    # An act-on-reply turn may act, but it must never answer the peer it is
+    # reading.  The fence is checked here, at the point where a message would
+    # actually leave, so an Agent that calls this tool directly is covered too.
+    from orchestrator.hchat_egress_fence import fence_blocking
+
+    fenced = fence_blocking(
+        global_cfg.get("bridge_home") or ROOT,
+        agent=from_agent,
+        to_agent=to_agent,
+        target_instance=str(target_instance or ""),
+    )
+    if fenced is not None:
+        print(
+            "❌ HChat egress denied: this turn is acting on a reply from "
+            f"{fenced.get('peer_agent')} and must not send back to it.",
+            file=sys.stderr,
+        )
+        return record_hchat_failure(reason="act_on_reply_fence", phase="validate")
     profile = str(global_cfg.get("deployment_profile") or "personal").strip().lower()
     if profile == "personal":
         return True
@@ -481,15 +504,21 @@ def _is_hchat_reply_body(text: str) -> bool:
     return (text or "").lstrip().lower().startswith("[hchat reply from ")
 
 
-def _with_terminal_reply_instruction(text: str) -> str:
-    if HCHAT_TERMINAL_REPLY_INSTRUCTION in text:
+def _with_terminal_reply_instruction(text: str, *, reply_policy: Any = None) -> str:
+    instruction = reply_policy_instruction(reply_policy)
+    if not instruction or instruction in text:
         return text
-    return f"{text}\n\n{HCHAT_TERMINAL_REPLY_INSTRUCTION}"
+    return f"{text}\n\n{instruction}"
 
 
-def format_hchat_terminal_reply(from_agent: str, text: str) -> str:
+def format_hchat_terminal_reply(
+    from_agent: str,
+    text: str,
+    *,
+    reply_policy: Any = None,
+) -> str:
     reply = f"[hchat reply from {from_agent}] {text}"
-    return _with_terminal_reply_instruction(reply)
+    return _with_terminal_reply_instruction(reply, reply_policy=reply_policy)
 
 
 def format_hchat_message(
@@ -498,11 +527,15 @@ def format_hchat_message(
     text: str,
     *,
     include_autoreply_instruction: bool = True,
+    reply_policy: Any = None,
 ) -> str:
+    policy = normalize_reply_policy(reply_policy)
     body = text
     if include_autoreply_instruction:
         if _is_hchat_reply_body(text):
-            body = _with_terminal_reply_instruction(text)
+            body = _with_terminal_reply_instruction(text, reply_policy=policy)
+        elif policy == REPLY_POLICY_NO_REPLY:
+            body = f"{NO_REPLY_INSTRUCTION}\n\n{text}"
         else:
             body = f"{HCHAT_AUTOREPLY_INSTRUCTION}\n\n{text}"
     return f"[hchat from {from_agent}@{source_instance}] {body}"
@@ -585,7 +618,84 @@ def _load_remote_agents(instance_id: str, instance_info: dict) -> list[str]:
         return []
 
 
-def _load_remote_agents_live(instance_info: dict) -> list[str]:
+_UNTRUSTWORTHY_DIRECTORY_STATES = frozenset({"config_unreadable", "config_missing", "core_offline"})
+
+
+def _note_remote_directory_problem(
+    diagnostics: list[dict] | None,
+    *,
+    instance_id: str,
+    host: str,
+    problem: str,
+    detail: str = "",
+    directory_state: str = "",
+    error_code: str = "",
+    status_code: int | None = None,
+) -> None:
+    """Remember why a peer could not answer with its agent directory."""
+    if diagnostics is None:
+        return
+    diagnostics.append(
+        {
+            "instance_id": str(instance_id or "").strip().upper(),
+            "host": host,
+            "problem": problem,
+            "detail": detail,
+            "directory_state": directory_state,
+            "error_code": error_code,
+            "status_code": status_code,
+        }
+    )
+
+
+def _report_remote_directory_faults(
+    to_agent: str, diagnostics: list[dict] | None
+) -> bool:
+    """Explain a remote directory fault instead of claiming the agent is missing."""
+    faults = [
+        item
+        for item in (diagnostics or [])
+        if item.get("problem") in {"directory_unavailable", "directory_degraded"}
+    ]
+    if not faults:
+        return False
+    for item in faults:
+        facts = [f"directory_state={item.get('directory_state') or 'unknown'}"]
+        if item.get("error_code"):
+            facts.append(f"error_code={item['error_code']}")
+        if item.get("status_code"):
+            facts.append(f"HTTP {item['status_code']}")
+        print(
+            f"❌ Cannot locate {to_agent}: instance {item.get('instance_id') or '?'} "
+            f"could not read its agent directory ({', '.join(facts)}).",
+            file=sys.stderr,
+        )
+    print(
+        "❌ Remote agent directory unavailable - this is not 'agent not found'. "
+        "Fix that instance's agents.json readability (permissions), then retry.",
+        file=sys.stderr,
+    )
+    return True
+
+
+def _read_http_error_body(exc: HTTPError) -> dict:
+    try:
+        raw = exc.read()
+    except Exception:
+        return {}
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _load_remote_agents_live(
+    instance_info: dict,
+    *,
+    instance_id: str = "",
+    diagnostics: list[dict] | None = None,
+) -> list[str]:
     remote_port = instance_info.get("remote_port")
     if not remote_port:
         return []
@@ -595,6 +705,7 @@ def _load_remote_agents_live(instance_info: dict) -> list[str]:
         url = f"http://{host}:{int(remote_port)}/protocol/directory"
         cfg = _load_config()
         source_instance = _normalize_instance_id(_get_instance_id(cfg))
+        peer_instance = instance_id or str(instance_info.get("instance_id") or "")
         try:
             req = urllib_request.Request(
                 url,
@@ -611,13 +722,62 @@ def _load_remote_agents_live(instance_info: dict) -> list[str]:
             )
             with urllib_request.urlopen(req, timeout=3) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
+            directory = body.get("agent_directory")
+            directory = directory if isinstance(directory, dict) else {}
+            directory_state = str(directory.get("directory_state") or "")
+            if directory_state in _UNTRUSTWORTHY_DIRECTORY_STATES or directory.get("error_code"):
+                _note_remote_directory_problem(
+                    diagnostics,
+                    instance_id=peer_instance,
+                    host=host,
+                    problem="directory_degraded",
+                    detail=f"/protocol/directory reported {directory_state}",
+                    directory_state=directory_state,
+                    error_code=str(directory.get("error_code") or ""),
+                )
             return [
                 str(agent.get("agent_name") or agent.get("name") or agent.get("id") or "").strip().lower()
                 for agent in body.get("agents", [])
                 if agent.get("is_active", True) and str(agent.get("agent_name") or agent.get("name") or agent.get("id") or "").strip()
             ]
-        except Exception:
-            pass
+        except HTTPError as exc:
+            status = int(getattr(exc, "code", 0) or 0)
+            payload = _read_http_error_body(exc)
+            error_code = str(
+                payload.get("error_code") or payload.get("error") or ""
+            )
+            if status == 503 and error_code == "directory_unavailable":
+                # The peer answered, but it cannot read its own directory.
+                # Falling back to /protocol/agents would return the same empty
+                # truth, so stop here and report the real cause upwards.
+                _note_remote_directory_problem(
+                    diagnostics,
+                    instance_id=peer_instance,
+                    host=host,
+                    problem="directory_unavailable",
+                    detail="remote agent directory is not readable",
+                    directory_state=str(payload.get("directory_state") or ""),
+                    error_code=str(payload.get("directory_error_code") or ""),
+                    status_code=status,
+                )
+                return []
+            if status != 404:
+                _note_remote_directory_problem(
+                    diagnostics,
+                    instance_id=peer_instance,
+                    host=host,
+                    problem="directory_request_failed",
+                    detail=f"HTTP {status}",
+                    status_code=status,
+                )
+        except Exception as exc:
+            _note_remote_directory_problem(
+                diagnostics,
+                instance_id=instance_id or str(instance_info.get("instance_id") or ""),
+                host=host,
+                problem="directory_request_failed",
+                detail=type(exc).__name__,
+            )
     url = f"http://{host}:{int(remote_port)}/protocol/agents"
     try:
         headers = {}
@@ -678,9 +838,16 @@ def _load_remote_agents_workbench(
     return []
 
 
-def _remote_agent_names(instance_id: str, instance_info: dict) -> list[str]:
+def _remote_agent_names(
+    instance_id: str,
+    instance_info: dict,
+    *,
+    diagnostics: list[dict] | None = None,
+) -> list[str]:
     return (
-        _load_remote_agents_live(instance_info)
+        _load_remote_agents_live(
+            instance_info, instance_id=instance_id, diagnostics=diagnostics
+        )
         or _load_remote_agents_workbench(instance_id, instance_info)
         or _load_remote_agents(instance_id, instance_info)
     )
@@ -856,6 +1023,7 @@ def _send_via_local_workbench(
     conversation_id: str | None = None,
     message_type: str = "agent_message",
     in_reply_to: str | None = None,
+    reply_policy: str | None = None,
 ) -> bool:
     expected_instance = _get_instance_id(cfg)
     for host in _local_workbench_hosts(cfg):
@@ -878,6 +1046,7 @@ def _send_via_local_workbench(
             conversation_id=conversation_id,
             message_type=message_type,
             in_reply_to=in_reply_to,
+            reply_policy=reply_policy,
         ):
             return True
     return record_hchat_failure(reason="route_unavailable", phase="scope", preserve=True)
@@ -926,6 +1095,8 @@ def _find_remote_instance(
     target_agent: str,
     local_instance_id: str,
     target_instance: str | None = None,
+    *,
+    diagnostics: list[dict] | None = None,
 ) -> dict | None:
     instances = _load_instances()
     candidates = []
@@ -942,7 +1113,10 @@ def _find_remote_instance(
         if not wb_port:
             continue
 
-        agents = _remote_agent_names(inst_id, inst_info)
+        if diagnostics is None:
+            agents = _remote_agent_names(inst_id, inst_info)
+        else:
+            agents = _remote_agent_names(inst_id, inst_info, diagnostics=diagnostics)
         matches = target_agent.lower() in agents
 
         if not matches:
@@ -1002,8 +1176,14 @@ def _register_hchat_outbound_correlation(
     from_agent: str,
     target_instance: str,
     to_agent: str,
+    reply_policy: str | None = None,
 ) -> bool:
-    """Durably bind one logical HChat before any fallback transport sends it."""
+    """Durably bind one logical HChat before any fallback transport sends it.
+
+    The record also keeps the reply policy this sender chose.  A reply answers a
+    message *we* sent, so the receiver of that reply reads the policy from here
+    instead of trusting a field on the answer itself.
+    """
 
     payload = {
         "message_id": message_id,
@@ -1013,6 +1193,8 @@ def _register_hchat_outbound_correlation(
         "to_instance": target_instance,
         "to_agent": to_agent,
     }
+    if reply_policy:
+        payload["reply_policy"] = reply_policy
     try:
         from remote.protocol_outbound import get_outbound_correlation
         from tools.protocol_send import (
@@ -1224,7 +1406,19 @@ def _send_via_exchange_transport(
     in_reply_to: str | None,
     originated_at: str | None = None,
     idempotency_key: str | None = None,
+    reply_policy: str | None = None,
 ) -> bool:
+    if wire_reply_policy(reply_policy):
+        # Exchange v1 delivery frames are validated by the Exchange authority,
+        # which is not part of this repository, and they have no field for the
+        # reply policy.  Accepting the message here would silently downgrade an
+        # explicit mode into "receipt", so refuse instead.
+        print(
+            "❌ The independent Exchange route cannot carry a reply policy; "
+            "only the default receipt mode is supported there.",
+            file=sys.stderr,
+        )
+        return record_hchat_failure(reason="capability_missing", phase="validate")
     payload = {
         "from_instance": source_instance,
         "from_agent": from_agent.lower(),
@@ -1323,6 +1517,7 @@ def _send_via_protocol_transport(
     conversation_id: str | None = None,
     message_type: str = "agent_message",
     in_reply_to: str | None = None,
+    reply_policy: str | None = None,
 ) -> bool:
     shared_token = _shared_token_for_protocol()
     if not shared_token:
@@ -1356,6 +1551,9 @@ def _send_via_protocol_transport(
         protocol_kwargs["message_type"] = message_type
     if in_reply_to is not None:
         protocol_kwargs["in_reply_to"] = in_reply_to
+    policy_wire = wire_reply_policy(reply_policy)
+    if policy_wire:
+        protocol_kwargs["reply_policy"] = policy_wire
     try:
         return send_protocol_message(
             f"{to_agent}@{target_instance}", from_agent, text, **protocol_kwargs,
@@ -1382,6 +1580,7 @@ def _send_via_workbench(
     conversation_id: str | None = None,
     message_type: str = "agent_message",
     in_reply_to: str | None = None,
+    reply_policy: str | None = None,
 ) -> bool:
     if not expected_instance:
         print("❌ Hchat Workbench route has no expected instance identity.", file=sys.stderr)
@@ -1403,7 +1602,12 @@ def _send_via_workbench(
     full_text = (
         text
         if message_type == "delivery_status"
-        else format_hchat_message(from_agent, source_instance, text)
+        else format_hchat_message(
+            from_agent,
+            source_instance,
+            text,
+            reply_policy=reply_policy,
+        )
     )
     mid = message_id or f"hchat-{uuid.uuid4().hex[:20]}"
     orig_at = originated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -1444,6 +1648,10 @@ def _send_via_workbench(
             "in_reply_to": in_reply_to,
         },
     }
+    policy_wire = wire_reply_policy(reply_policy)
+    if policy_wire:
+        payload["reply_policy"] = policy_wire
+        payload["hchat_context"]["reply_policy"] = policy_wire
     selected = list(private_credential_ids or [])
     if selected:
         from orchestrator.private_authorization import build_configured_proofs
@@ -1526,11 +1734,17 @@ def _send_via_remote(
     conversation_id: str | None = None,
     message_type: str = "agent_message",
     in_reply_to: str | None = None,
+    reply_policy: str | None = None,
 ) -> bool:
     full_text = (
         text
         if message_type == "delivery_status"
-        else format_hchat_message(from_agent, source_instance, text)
+        else format_hchat_message(
+            from_agent,
+            source_instance,
+            text,
+            reply_policy=reply_policy,
+        )
     )
     mid = message_id or f"hchat-{uuid.uuid4().hex[:20]}"
     orig_at = originated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -1547,6 +1761,9 @@ def _send_via_remote(
         "message_type": message_type,
         "in_reply_to": in_reply_to,
     }
+    policy_wire = wire_reply_policy(reply_policy)
+    if policy_wire:
+        payload["reply_policy"] = policy_wire
     if to_instance:
         payload["to_instance"] = _normalize_instance_id(to_instance)
     if reply_route:
@@ -1645,6 +1862,7 @@ def _deliver_remote_route(
     conversation_id: str | None = None,
     message_type: str = "agent_message",
     in_reply_to: str | None = None,
+    reply_policy: str | None = None,
 ) -> bool:
     host = route.get("host")
     wb_port = route.get("wb_port")
@@ -1670,6 +1888,7 @@ def _deliver_remote_route(
                     conversation_id=conversation_id,
                     message_type=message_type,
                     in_reply_to=in_reply_to,
+                    reply_policy=reply_policy,
                 ):
                     update_contact(to_agent, route["instance_id"], candidate_host, remote_port or DEFAULT_REMOTE_PORT, wb_port=wb_port)
                     return True
@@ -1695,6 +1914,7 @@ def _deliver_remote_route(
             conversation_id=conversation_id,
             message_type=message_type,
             in_reply_to=in_reply_to,
+            reply_policy=reply_policy,
         ):
             update_contact(to_agent, route["instance_id"], remote_host, remote_port, wb_port=wb_port or remote_port)
             return True
@@ -1716,6 +1936,7 @@ def _send_via_exchange(
     conversation_id: str | None = None,
     message_type: str = "agent_message",
     in_reply_to: str | None = None,
+    reply_policy: str | None = None,
 ) -> bool:
     exchange_instance = str(exchange_route.get("instance_id") or "exchange")
     host = exchange_route.get("host")
@@ -1740,6 +1961,7 @@ def _send_via_exchange(
             "conversation_id": conversation_id,
             "message_type": message_type,
             "in_reply_to": in_reply_to,
+            "reply_policy": wire_reply_policy(reply_policy),
         }
         req = urllib_request.Request(
             url,
@@ -1784,6 +2006,7 @@ def _send_via_exchange(
             conversation_id=conversation_id,
             message_type=message_type,
             in_reply_to=in_reply_to,
+            reply_policy=reply_policy,
         )
     return False
 
@@ -1805,7 +2028,10 @@ def _send_hchat(
     in_reply_to: str | None = None,
     originated_at: str | None = None,
     idempotency_key: str | None = None,
+    reply_policy: str | None = None,
 ) -> bool:
+    tag_policy, text = split_reply_policy_tag(text)
+    policy = normalize_reply_policy(reply_policy) if reply_policy else tag_policy
     if not message_id:
         message_id = f"hchat-{uuid.uuid4().hex[:20]}"
     conversation_id = str(conversation_id or "").strip() or (
@@ -1871,6 +2097,7 @@ def _send_hchat(
             in_reply_to=in_reply_to,
             originated_at=originated_at,
             idempotency_key=idempotency_key,
+            reply_policy=policy,
         )
 
     to_agent, inline_instance = _split_target_address(parsed_target.canonical)
@@ -1941,6 +2168,7 @@ def _send_hchat(
                     from_agent=from_agent,
                     target_instance=instance_id,
                     to_agent=to_agent,
+                    reply_policy=wire_reply_policy(policy),
                 )
             ):
                 return False
@@ -1958,6 +2186,7 @@ def _send_hchat(
                 conversation_id=conversation_id,
                 message_type=message_type,
                 in_reply_to=in_reply_to,
+                reply_policy=policy,
                 **authorization_kwargs,
             ):
                 return True
@@ -1986,6 +2215,7 @@ def _send_hchat(
                     from_agent=from_agent,
                     target_instance=target_instance,
                     to_agent=to_agent,
+                    reply_policy=wire_reply_policy(policy),
                 )
             ):
                 return False
@@ -2003,6 +2233,7 @@ def _send_hchat(
                 conversation_id=conversation_id,
                 message_type=message_type,
                 in_reply_to=in_reply_to,
+                reply_policy=policy,
                 **authorization_kwargs,
             ):
                 return True
@@ -2023,6 +2254,7 @@ def _send_hchat(
             from_agent=from_agent,
             target_instance=target_instance,
             to_agent=to_agent,
+            reply_policy=wire_reply_policy(policy),
         )
     ):
         return False
@@ -2041,6 +2273,7 @@ def _send_hchat(
         conversation_id=conversation_id,
         message_type=message_type,
         in_reply_to=in_reply_to,
+        reply_policy=policy,
         **protocol_kwargs,
     ):
         return True
@@ -2076,6 +2309,7 @@ def _send_hchat(
             conversation_id=conversation_id,
             message_type=message_type,
             in_reply_to=in_reply_to,
+            reply_policy=policy,
         ):
             return True
         print(
@@ -2108,11 +2342,18 @@ def _send_hchat(
             conversation_id=conversation_id,
             message_type=message_type,
             in_reply_to=in_reply_to,
+            reply_policy=policy,
         ):
             return True
         print("⚠️ Contacts cache route failed, falling back to discovery...", file=sys.stderr)
 
-    remote = _find_remote_instance(to_agent, instance_id, target_instance=target_instance)
+    directory_diagnostics: list[dict] = []
+    remote = _find_remote_instance(
+        to_agent,
+        instance_id,
+        target_instance=target_instance,
+        diagnostics=directory_diagnostics,
+    )
     if remote:
         print(f"ℹ️ {to_agent} found on {remote['instance_id']} ({remote['host']})", file=sys.stderr)
         if _deliver_remote_route(
@@ -2129,10 +2370,14 @@ def _send_hchat(
             conversation_id=conversation_id,
             message_type=message_type,
             in_reply_to=in_reply_to,
+            reply_policy=policy,
         ):
             return True
         print(f"❌ Remote delivery to {remote['instance_id']} failed.", file=sys.stderr)
         return False
+
+    if _report_remote_directory_faults(to_agent, directory_diagnostics):
+        return record_hchat_failure(reason="remote_directory_unavailable", phase="scope", preserve=True)
 
     if target_instance:
         print(f"❌ Failed to deliver to {to_agent}@{target_instance}. Target instance may be offline.", file=sys.stderr)
@@ -2442,6 +2687,18 @@ def main() -> None:
         help="Resource scope bound to private proofs; may be repeated",
     )
     parser.add_argument("--check", "--dry-run", action="store_true", help="Validate route availability without sending a message")
+    parser.add_argument(
+        "--reply-policy",
+        choices=["receipt", "no-reply", "act-on-reply"],
+        default=None,
+        help=(
+            "What the peer's answer means for you: receipt (default, archived "
+            "without a turn), no-reply (one-way notice; the peer will not "
+            "answer), act-on-reply (the answer starts one turn here). "
+            "An explicit option wins over a leading [DO NOT REPLY] / "
+            "[ACT ON REPLY] tag."
+        ),
+    )
     args = parser.parse_args()
 
     if args.check:
@@ -2454,6 +2711,11 @@ def main() -> None:
     if not args.to or not args.from_agent or not args.text:
         parser.error("--to, --from, and --text are required for sending messages")
 
+    requested_policy = (
+        normalize_reply_policy(args.reply_policy)
+        if args.reply_policy
+        else split_reply_policy_tag(args.text)[0]
+    )
     success = send_hchat(
         args.to,
         args.from_agent,
@@ -2461,7 +2723,10 @@ def main() -> None:
         target_instance=args.instance,
         private_credential_ids=args.private_credential,
         authorization_resources=args.authorization_resource,
+        reply_policy=requested_policy,
     )
+    if success and requested_policy == REPLY_POLICY_NO_REPLY:
+        print("📨 HChat delivered · the peer will not reply (one-way notice).")
     if not success:
         target = args.to
         if args.instance and "@" not in target:
@@ -2473,3 +2738,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+# HASHI-Fingerprint: hfp_c070d149ab4b471bbb3bfc2035deb48a

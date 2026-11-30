@@ -3654,6 +3654,46 @@ class SessionStore:
                 ).fetchall()
         return [self._session_dict(row) for row in rows]
 
+    def session_message_counts(
+        self,
+        *,
+        owner_id: str,
+        agent_id: str,
+        session_ids: Iterable[str] | None = None,
+    ) -> dict[str, int]:
+        """Count visible user/assistant messages per Session.
+
+        The Session manager card shows one number per Session; presentation-only
+        rows and hidden rows are excluded so the number matches the transcript a
+        reader would actually see.
+        """
+        clauses = [
+            "sessions.instance_id = ?",
+            "sessions.owner_id = ?",
+            "sessions.agent_id = ?",
+            "messages.visibility = 'visible'",
+            "messages.role IN ('user', 'assistant')",
+        ]
+        params: list[Any] = [self.instance_id, str(owner_id), str(agent_id).lower()]
+        requested = [str(value) for value in (session_ids or []) if str(value).strip()]
+        if requested:
+            clauses.append(
+                f"messages.session_id IN ({','.join('?' for _ in requested)})"
+            )
+            params.extend(requested)
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT messages.session_id AS session_id, COUNT(*) AS value
+                FROM messages
+                JOIN sessions ON sessions.session_id = messages.session_id
+                WHERE {" AND ".join(clauses)}
+                GROUP BY messages.session_id
+                """,
+                params,
+            ).fetchall()
+        return {str(row["session_id"]): int(row["value"]) for row in rows}
+
     def set_memory_policy(
         self,
         session_id: str,
@@ -4918,6 +4958,10 @@ class SessionStore:
                 "message_context": dict(message_context or {}),
                 "delivery_route": dict(delivery_route or {}),
             }
+            if source == "hal" and str(idempotency_key).startswith("hal:"):
+                # A delivery retry can observe a later board round. The first
+                # accepted Run retains its round, which is not prompt intent.
+                digest_payload["message_context"].pop("hal_takeover_round", None)
             legacy_digest_payload = dict(digest_payload)
             legacy_digest_payload["content"] = blocks
             legacy_digest_payload["attachments"] = legacy_attachment_fingerprints
@@ -5506,6 +5550,7 @@ class SessionStore:
         text: str,
         message_context: Mapping[str, Any],
         content_format: str | None = None,
+        allow_archived: bool = False,
     ) -> dict[str, Any]:
         """Update one non-semantic UI row and make its revision poll-visible."""
 
@@ -5540,13 +5585,15 @@ class SessionStore:
                 """
                 SELECT * FROM sessions
                 WHERE session_id = ? AND instance_id = ? AND owner_id = ?
-                  AND agent_id = ? AND status = 'active'
+                  AND agent_id = ?
+                  AND (status = 'active' OR (? AND status = 'archived'))
                 """,
                 (
                     str(session_id),
                     self.instance_id,
                     str(owner_id),
                     str(agent_id).lower(),
+                    bool(allow_archived),
                 ),
             ).fetchone()
             if session is None:
@@ -10419,6 +10466,41 @@ class SessionStore:
             ).fetchall()
         return [self._message_dict(row) for row in reversed(rows)]
 
+    def latest_visible_assistant_replies(
+        self,
+        session_id: str,
+        *,
+        owner_id: str | None = None,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Return canonical Agent replies, newest first, for exact replay.
+
+        Only what the Agent actually said in the current context generation
+        qualifies: presentation-only cards, command output and handoff plumbing
+        are excluded by role, visibility and history eligibility.  The canonical
+        content parts are returned intact so the caller can replay text and the
+        attachments the reply carried.
+        """
+
+        session = self.get_session(session_id, owner_id=owner_id)
+        generation = int(session["context_generation"])
+        bounded = max(1, min(int(limit), 50))
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT m.*, r.request_id, r.state AS run_state
+                FROM messages AS m
+                LEFT JOIN runs AS r ON r.run_id = m.run_id
+                WHERE m.session_id = ? AND m.context_generation = ?
+                  AND m.role = 'assistant' AND m.visibility = 'visible'
+                  AND m.history_eligible = 1
+                ORDER BY m.ordinal DESC
+                LIMIT ?
+                """,
+                (str(session_id), generation, bounded),
+            ).fetchall()
+        return [self._message_dict(row) for row in rows]
+
     @staticmethod
     def _agent_history_boundary(row: Mapping[str, Any]) -> dict[str, Any]:
         """Return the stable, internal ordering key for one visible message."""
@@ -11857,6 +11939,149 @@ class SessionStore:
                 )
             return session_ids
 
+    def _standalone_history_messages(
+        self,
+        session_id: str,
+        *,
+        generations: list[int] | tuple[int, ...],
+        high_water: int | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Return visible history messages that belong to no Run.
+
+        A default HChat receipt is archived as its own message so the next turn
+        can read it without a Run of its own.  Only those archives qualify:
+        imported conversation continuity also stores run-less messages, and
+        those keep their existing projection.
+        """
+
+        if not generations:
+            return []
+        placeholders = ",".join("?" for _ in generations)
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM messages
+                WHERE session_id = ? AND run_id IS NULL
+                  AND context_generation IN ({placeholders})
+                  AND visibility = 'visible' AND history_eligible = 1
+                  AND (? IS NULL OR ordinal <= ?)
+                ORDER BY ordinal DESC LIMIT ?
+                """,
+                (
+                    str(session_id),
+                    *generations,
+                    high_water,
+                    high_water,
+                    max(1, min(int(limit), 100)),
+                ),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            item = self._message_dict(row)
+            context = item.get("message_context")
+            if not isinstance(context, Mapping):
+                continue
+            if not (
+                bool(context.get("hchat_reply_archived"))
+                or str(context.get("system_exchange_kind") or "") == "reply"
+            ):
+                continue
+            result.append(item)
+        return result
+
+    def _archived_hchat_replies(
+        self,
+        session_id: str,
+        *,
+        generations: list[int] | tuple[int, ...],
+        high_water: int | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Project archived HChat replies as read-only exchange units."""
+
+        exchanges: list[dict[str, Any]] = []
+        for item in self._standalone_history_messages(
+            session_id,
+            generations=generations,
+            high_water=high_water,
+            limit=limit,
+        ):
+            role = str(item.get("role") or "").strip().casefold()
+            context = item.get("message_context")
+            context = context if isinstance(context, Mapping) else {}
+            message_id = str(item.get("message_id") or "")
+            exchanges.append(
+                {
+                    "run_id": None,
+                    "exchange_id": f"message:{message_id}",
+                    "sequence": int(item.get("ordinal") or 0),
+                    "user_message_id": message_id if role == "user" else None,
+                    "assistant_message_id": message_id if role == "assistant" else None,
+                    "user_ts": item.get("created_at") if role == "user" else None,
+                    "assistant_ts": item.get("created_at") if role == "assistant" else None,
+                    "user_source": item.get("source") if role == "user" else None,
+                    "assistant_source": (
+                        item.get("source") if role == "assistant" else None
+                    ),
+                    "user_text": str(item.get("text") or "") if role == "user" else "",
+                    "assistant_text": (
+                        str(item.get("text") or "") if role == "assistant" else ""
+                    ),
+                    "user_transcript_provenance": "",
+                    "assistant_transcript_provenance": "",
+                    "hchat_reply_from_agent": str(
+                        context.get("hchat_from_agent") or ""
+                    ).strip(),
+                    "hchat_reply_from_instance": str(
+                        context.get("hchat_from_instance") or ""
+                    ).strip(),
+                }
+            )
+        return exchanges
+
+    def pending_hchat_replies(
+        self,
+        session_id: str,
+        *,
+        context_generation: int | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Return archived replies that arrived after the last completed turn.
+
+        Fixed-incremental providers keep their own durable transcript and get no
+        ``recent_exchanges`` projection, so these are injected as an explicit
+        section until the next Run raises the high-water mark.  If the turn
+        fails, nothing is lost: the reply simply stays pending.
+        """
+
+        session = self.get_session(session_id)
+        generation = int(context_generation or session["context_generation"])
+        generations = self._visible_history_generations(session_id, generation)
+        placeholders = ",".join("?" for _ in generations)
+        with self._lock, self._connection() as connection:
+            row = connection.execute(
+                f"""
+                SELECT MAX(u.ordinal) AS high_water
+                FROM runs AS r
+                JOIN messages AS u ON u.message_id = r.user_message_id
+                WHERE r.session_id = ? AND r.context_generation IN ({placeholders})
+                  AND r.state = 'completed'
+                """,
+                (str(session_id), *generations),
+            ).fetchone()
+        high_water = int(row["high_water"] or 0) if row is not None else 0
+        result: list[dict[str, Any]] = []
+        for item in self._standalone_history_messages(
+            session_id,
+            generations=generations,
+            limit=max(1, min(int(limit), 100)),
+        ):
+            if int(item.get("ordinal") or 0) <= high_water:
+                continue
+            result.append(item)
+        return result
+
     def recent_exchanges(
         self,
         session_id: str,
@@ -11909,6 +12134,14 @@ class SessionStore:
         exchanges = [dict(row) for row in reversed(rows)]
         for exchange in exchanges:
             exchange["exchange_id"] = str(exchange.get("run_id") or "")
+
+        for item in self._archived_hchat_replies(
+            session_id,
+            generations=generations,
+            high_water=high_water,
+            limit=max(1, min(int(limit), 100)),
+        ):
+            exchanges.append(item)
 
         live_units: dict[str, list[dict[str, Any]]] = {}
         if high_water is None:

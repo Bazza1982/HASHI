@@ -840,7 +840,9 @@ async def test_canonical_telegram_delivery_sends_ordered_media_once(
     assert runtime.app.bot.media == [
         {
             "type": "document",
-            "filename": Path(staged["attachment_id"]).name + ".txt",
+            # Telegram names a download after the handle unless the canonical
+            # name is carried through; the user saw report.txt, not att_<id>.
+            "filename": "report.txt",
             "payload": payload,
             "chat_id": 7,
             "caption": "the report",
@@ -1222,6 +1224,67 @@ def test_format_backend_error_for_user_adds_upgrade_action_for_version_gated_mod
     assert "Error details: The 'gpt-5.6-sol' model requires a newer version of Codex." in text
     assert "Action: this model is not supported by the installed Codex." in text
     assert "Raw error:" in text
+
+
+def test_busy_codex_thread_action_names_the_other_writer_and_the_way_out():
+    raw = (
+        "thread 01a21edf-633f-75a0-ac5f-5de195a84022 "
+        "already has an active writer"
+    )
+
+    text = runtime_delivery.format_backend_error_for_user(
+        "codex-cli",
+        raw,
+        locale="en",
+        error_context={
+            "error_code": "CODEX_THREAD_WRITER_BUSY",
+            "error_retryable": False,
+        },
+    )
+
+    assert raw in text
+    assert "another Codex process" in text
+    assert "Close the client or session holding this thread" in text
+    assert "/new" in text
+    # A non-retryable local condition must not invite a plain retry.
+    assert "temporary failure" not in text
+
+
+@pytest.mark.parametrize(
+    ("locale", "expected"),
+    [
+        ("zh-CN", "另一个 Codex 进程占用"),
+        ("zh-TW", "另一個 Codex 程序佔用"),
+    ],
+)
+def test_busy_codex_thread_action_is_localized(locale, expected):
+    text = runtime_delivery.format_backend_error_for_user(
+        "codex-cli",
+        "thread 01a21edf-633f-75a0-ac5f-5de195a84022 already has an active writer",
+        locale=locale,
+        error_context={
+            "error_code": "CODEX_THREAD_WRITER_BUSY",
+            "error_retryable": False,
+        },
+    )
+
+    assert expected in text
+    assert "/new" in text
+
+
+def test_busy_codex_thread_public_failure_asks_for_inspection_not_retry():
+    public = runtime_delivery.build_public_failure(
+        "codex-cli",
+        "thread 01a21edf-633f-75a0-ac5f-5de195a84022 already has an active writer",
+        locale="en",
+        error_context={
+            "error_code": "CODEX_THREAD_WRITER_BUSY",
+            "error_retryable": False,
+        },
+    )
+
+    assert public["retry_action"] == "inspect_failure"
+    assert "/new" in public["text"]
 
 
 def test_backend_error_reports_confirmed_and_unverified_effects_separately():

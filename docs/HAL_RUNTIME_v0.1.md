@@ -47,6 +47,14 @@ HAL is an optional Layer-2 Function with zero effect when unused:
 - **`hal/service.py`** — runtime loop + Workbench API handlers, hosted by the
   existing `WorkbenchApiServer` process.
 
+## Rule save receipts
+
+A rule write may supply an opaque `save_id`. HAL stores it in the same
+transaction as the new script revision and returns it in the save response
+and rule list. A subsequent save replaces it, or clears it if the editor
+supplies no ID. A client recovering a lost response can use the revision and
+ID together to identify the write before issuing a revision-checked enable.
+
 ## Cross-instance prompt chains
 
 The instance hosting an enabled rule owns the workflow and its durable
@@ -158,6 +166,12 @@ detail (`waiting for #reboot_ok (no reboot-completion event source exists)`).
 | POST | `/api/v1/hal/rules` | create/update (revision-aware, 409 on conflict) |
 | POST | `/api/v1/hal/rules/{id}/enable` | enable (entry event must be available) |
 | POST | `/api/v1/hal/rules/{id}/disable` | disable |
+| DELETE | `/api/v1/hal/rules/{id}?canvas_id=` | delete a Canvas node's rule (Canvas guard; settles in-flight executions) |
+| GET | `/api/v1/hal/canvases` | Canvas lifecycle list (open/closed, active, rule counts) |
+| POST | `/api/v1/hal/canvases/{id}/activate` | make this the open, active Canvas (only its rules dispatch); `{"bindings": {"node_id": "rule_id"}}` verifies exact saved Canvas bindings — rules whose node is gone stop with a notice, and no binding is confirmed without the list |
+| POST | `/api/v1/hal/canvases/{id}/open` | reopen a closed Canvas without changing the active one (a restart never reopens it) |
+| POST | `/api/v1/hal/canvases/{id}/close` | close a Canvas: rules stay stored but stop dispatching; the closed state survives a restart |
+| DELETE | `/api/v1/hal/canvases/{id}` | delete a Canvas and every rule bound to it |
 | GET | `/api/v1/hal/runs` | workflow executions |
 | GET | `/api/v1/hal/runs/{exec_id}` | execution detail with receipts |
 | GET | `/api/v1/hal/notices` | owner-scoped Whiteboard notices |

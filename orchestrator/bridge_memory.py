@@ -2505,6 +2505,18 @@ class BridgeContextAssembler:
                 if assistant_provenance
                 else "ASSISTANT"
             )
+            reply_peer = str(exchange.get("hchat_reply_from_agent") or "").strip()
+            if reply_peer:
+                # An archived receipt is somebody else's answer, not this
+                # Agent's own words.
+                reply_instance = str(
+                    exchange.get("hchat_reply_from_instance") or ""
+                ).strip()
+                assistant_label = (
+                    f"HCHAT REPLY FROM {reply_peer}@{reply_instance}"
+                    if reply_instance
+                    else f"HCHAT REPLY FROM {reply_peer}"
+                )
             exchange_identity = str(exchange.get("exchange_id") or sequence)
             exchange_key = f"recent_exchange:{exchange_identity}"
             exchange_lines = [

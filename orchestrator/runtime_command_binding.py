@@ -90,7 +90,6 @@ CALLBACK_BINDINGS: tuple[CallbackBinding, ...] = (
         HER_V3_MODEL_CALLBACK_PATTERN,
         "callback_model",
     ),
-    CallbackBinding(r"^(wcfg|acfg|bcfg):", "callback_retired_agent_mode"),
     CallbackBinding(r"^habit:", "callback_habit"),
     CallbackBinding(r"^dream:", "callback_dream"),
     CallbackBinding(r"^npad:", "callback_notepad"),
@@ -106,10 +105,12 @@ CALLBACK_BINDINGS: tuple[CallbackBinding, ...] = (
     CallbackBinding(r"^agents:", "callback_agents"),
     CallbackBinding(r"^(skill|skilljob|nudgejob):", "callback_skill"),
     CallbackBinding(r"^tgl:", "callback_toggle"),
+    CallbackBinding(r"^style:", "callback_style"),
     CallbackBinding(r"^group:", "callback_group"),
     CallbackBinding(r"^move:", "callback_move"),
     CallbackBinding(r"^clone:", "callback_clone"),
     CallbackBinding(r"^language:", "callback_language"),
+    CallbackBinding(r"^sessions:", "callback_sessions"),
 )
 
 
@@ -201,15 +202,25 @@ def fit_telegram_bot_commands(
     *,
     limit: int = TELEGRAM_BOT_COMMAND_MENU_LIMIT,
 ) -> list[BotCommand]:
-    """Bound only the Telegram setMyCommands payload to Telegram's 100-item limit."""
+    """Bound the Telegram setMyCommands payload without ever dropping ``/start``.
+
+    ``/start`` is the entry point Telegram guarantees in every supported
+    configuration, so overflow trims the tail of the menu while reserving a
+    slot for it instead of removing it.
+    """
     fitted = list(commands)
-    for alias in ("fresh", "start"):
-        if len(fitted) <= limit:
-            break
-        fitted = [command for command in fitted if command.command != alias]
-    if len(fitted) > limit:
-        fitted = fitted[:limit]
-    return fitted
+    if len(fitted) <= limit:
+        return fitted
+    protected = [command for command in fitted if command.command == "start"]
+    room = max(limit - len(protected), 0)
+    kept: list[BotCommand] = []
+    for command in fitted:
+        if command.command == "start":
+            kept.append(command)
+        elif room > 0:
+            kept.append(command)
+            room -= 1
+    return kept
 
 
 def get_flexible_bot_commands(runtime, *, locale: str | None = None) -> list[BotCommand]:
@@ -347,3 +358,4 @@ async def sync_user_command_menus(
                 exc,
             )
     return CommandMenuSyncResult(attempted, succeeded, tuple(failures))
+# HASHI-Fingerprint: hfp_b4f99d39107a40cfbb522b6508344c28

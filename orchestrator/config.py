@@ -55,6 +55,9 @@ SESSION_MODE_BACKENDS = frozenset(
 DEFAULT_AGENT_MODE = "fixed"
 SUPPORTED_AGENT_MODES = frozenset({"fixed", "flex"})
 RETIRED_AGENT_MODES = frozenset({"wrapper", "audit", "dual-brain"})
+# Source tag for turns that begin a fresh session; such turns are excluded from
+# episodic/history memory writes.
+SESSION_RESET_SOURCE = "session_reset"
 LEGACY_FIXED_CONFIG_BACKUP_SUFFIX = ".pre-flex-migration.bak"
 LEGACY_PCM_CONFIG_BACKUP_SUFFIX = ".pre-pcm-migration.bak"
 config_logger = logging.getLogger("BridgeU.Config")
@@ -872,6 +875,14 @@ class ConfigManager:
 
         if bootstrap_local_api_credential:
             from orchestrator.workbench_auth import ensure_local_api_credential
-            secrets = ensure_local_api_credential(secrets, profile=profile_ctx.profile.value)
+            secrets = ensure_local_api_credential(
+                secrets,
+                profile=profile_ctx.profile.value,
+                # The instance this runtime serves, so Remote is looked up in
+                # the instance directory even when the legacy layout keeps
+                # secrets.json elsewhere.
+                instance_root=bridge_home,
+                instance_id=getattr(global_cfg, "instance_id", None),
+            )
         return global_cfg, agents, secrets
 # HASHI-Fingerprint: hfp_0c64bda3dc654ffabe8cf0faabcaf9fb

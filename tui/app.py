@@ -48,6 +48,15 @@ from tui.attachments import PendingAttachment, TuiAttachmentError, snapshot_byte
 from tui.audio import TuiAudioError, decode_tui_audio, play_ogg_bytes
 from tui.clipboard import copy_to_windows_clipboard, read_windows_clipboard_png
 from tui.command_catalog import load_runtime_command_info
+from tui.her_providers import (
+    HerProviderScreen,
+    admin_token_for,
+    is_her_scope,
+    parse_tokens,
+    provider_payload,
+    redact_secrets,
+    truthy,
+)
 from tui.instances import InstanceResolver, InstanceTarget, load_launch_instance
 from tui.light_onboarding import LightOnboardingPhase, is_onboarding_complete
 from tui.onboarding import (
@@ -77,15 +86,15 @@ TUI_COMMAND_HELP = {
     "attach": ("附加文件或剪贴板图片", "Attach a file or clipboard image"),
     "connect": ("打开本地后端接通／修复页", "Open local backend connection/repair"),
     "theme": ("查看或切换终端主题", "Inspect or change the terminal theme"),
-    "help": ("查看 TUI 与 Agent 命令", "Show TUI and Agent commands"),
+    "help": ("查看 TUI 与智能体命令", "Show TUI and Agent commands"),
     "to": ("切换聊天目标", "Change the chat target"),
     "instance": ("查看或切换 HASHI 实例", "List or switch HASHI instances"),
     "layout": ("调整日志与聊天布局", "Resize log and chat panes"),
     "log": ("显示、隐藏或暂停主机日志", "Show, hide, or pause the host log"),
-    "agents": ("查看可用 Agent", "List available Agents"),
+    "agents": ("查看可用智能体", "List available Agents"),
     "clear": ("清空当前 TUI 显示", "Clear the current TUI view"),
     "quit": ("退出 TUI", "Exit the TUI"),
-    "say": ("在本机朗读最近一至四条代理回复", "Read one to four Agent replies on this computer"),
+    "say": ("在本机朗读最近一至四条智能体回复", "Read one to four Agent replies on this computer"),
     "tui": ("设置 TUI 语言及客户端选项", "Set TUI language and client options"),
     "voice": ("设置本机自动朗读与共享声音", "Set local auto-read and the shared voice"),
     "doctor": ("本机环境、端口、日志与依赖体检", "Local environment, port, log and dependency checks"),
@@ -502,7 +511,7 @@ class FooterInfoBox(Static):
         labels = (
             {
                 "instance": "实例",
-                "agent": "代理",
+                "agent": "智能体",
                 "engine": "Engine",
                 "model": "模型",
                 "provider": "模型提供商",
@@ -535,7 +544,7 @@ class FooterInfoBox(Static):
             or backend
             or ""
         ).strip()
-        no_agent = "未选择代理" if language == "zh" else "No agent"
+        no_agent = "未选择智能体" if language == "zh" else "No agent"
         agent_label = display_name or agent_id or no_agent
         if agent_id and display_name and agent_id != display_name:
             agent_label = f"{display_name} ({agent_id})"
@@ -873,6 +882,9 @@ class HASHITuiApp(App):
             fallback_base_urls=local_urls[1:],
             expected_instance_id=self.launch_instance_id,
         )
+        # Administrator token for /config her: the same credential Workbench
+        # uses, read from this instance's secrets.json and never logged.
+        self.api.admin_token = admin_token_for(self.bridge_home)
         self._instance_resolver = InstanceResolver(self.bridge_home, local_urls)
         self._instance_switch_lock = asyncio.Lock()
         self._connection_generation = 0
@@ -1451,7 +1463,7 @@ class HASHITuiApp(App):
             self._save_tui_preferences()
             if self.is_mounted:
                 message = (
-                    f"先前记住的 Agent ‘{remembered_name}’ 已不在 {self.current_instance_id}，已选择可用 Agent。"
+                    f"先前记住的智能体 ‘{remembered_name}’ 已不在 {self.current_instance_id}，已选择可用智能体。"
                     if self._ui_language == "zh" else
                     f"Remembered Agent ‘{remembered_name}’ no longer exists on {self.current_instance_id}; selecting an available Agent."
                 )
@@ -1533,7 +1545,7 @@ class HASHITuiApp(App):
             self._save_tui_preferences()
             if self.is_mounted:
                 message = (
-                    f"Agent ‘{missing}’ 已不在 {self.current_instance_id}；发送已暂停，请重新选择。"
+                    f"智能体 ‘{missing}’ 已不在 {self.current_instance_id}；发送已暂停，请重新选择。"
                     if self._ui_language == "zh" else
                     f"Agent ‘{missing}’ no longer exists on {self.current_instance_id}; sending is paused until you select another Agent."
                 )
@@ -1601,7 +1613,7 @@ class HASHITuiApp(App):
         self._forgotten_agent_instances.discard(self.current_instance_id)
         if not self._save_tui_preferences() and self.is_mounted:
             message = (
-                "Agent 已选择，但无法保存下次启动偏好。"
+                "智能体已选择，但无法保存下次启动偏好。"
                 if self._ui_language == "zh" else
                 "Agent selected, but the next-launch preference could not be saved."
             )
@@ -1864,6 +1876,9 @@ class HASHITuiApp(App):
         if is_command and (normalized == "/log" or normalized.startswith("/log ")):
             self._handle_log_cmd(normalized)
             return
+        if is_command and (normalized == "/config" or normalized.startswith("/config ")):
+            if await self._handle_config_cmd(normalized):
+                return
 
         # Everything else → send to agent
         if not self.gateway_ok:
@@ -1908,7 +1923,7 @@ class HASHITuiApp(App):
                 chat.write(markup("[hashi.error]No active Agents are available on the current instance; nothing was sent.[/]"))
                 return
             input_box.value = ""
-            chat.write(chat_message_renderable("user", "You", normalized))
+            chat.write(chat_message_renderable("user", "You", redact_secrets(normalized)))
             self._play_message_sound("sent")
             self._send_broadcast(
                 normalized,
@@ -1934,7 +1949,7 @@ class HASHITuiApp(App):
                 chat.write(markup("[hashi.error]The pending attachment belonged to an earlier target and was cleared; nothing was sent.[/]"))
                 return
             input_box.value = ""
-            chat.write(chat_message_renderable("user", "You", normalized))
+            chat.write(chat_message_renderable("user", "You", redact_secrets(normalized)))
             self._play_message_sound("sent")
             self._pending_attachment = None
             self._send_attachment_message(
@@ -1950,7 +1965,7 @@ class HASHITuiApp(App):
             )
             return
         input_box.value = ""
-        chat.write(chat_message_renderable("user", "You", normalized))
+        chat.write(chat_message_renderable("user", "You", redact_secrets(normalized)))
         self._play_message_sound("sent")
         self._submission_sequence += 1
         submission_ref = (
@@ -2461,7 +2476,7 @@ class HASHITuiApp(App):
         if name == "model":
             return "可用模型" if self._ui_language == "zh" else "Available model"
         if name in {"to", "start", "transfer", "fork", "hchat"}:
-            return "可用 Agent" if self._ui_language == "zh" else "Available Agent"
+            return "可用智能体" if self._ui_language == "zh" else "Available Agent"
         return "可用参数" if self._ui_language == "zh" else "Available option"
 
     def _guide_example(self, name: str, choices: list[str]) -> str | None:
@@ -2557,6 +2572,231 @@ class HASHITuiApp(App):
         from tui import rescue_cli
 
         return rescue_cli
+
+    # -- /config her (local, never routed through the agent) -------------
+
+    def _her_error_line(self, payload: dict) -> str:
+        code = str(payload.get("error_code") or payload.get("code") or "failed")
+        detail = str(payload.get("error") or payload.get("message") or "").strip()
+        return f"{code}: {detail}" if detail else code
+
+    def _her_probe_text(self, probe: dict, name: str = "") -> str:
+        prefix = f"{name}: " if name else ""
+        note = ""
+        if probe.get("credential_source") == "address_changed":
+            note = (
+                "\nThe saved key belongs to the previous address and was not sent "
+                "here. Provide the new key (api_key=...) or probe without one."
+            )
+        if probe.get("ok"):
+            models = probe.get("models") or []
+            listing = ", ".join(models[:12]) if models else "no model list advertised"
+            return (
+                f"{prefix}verified and reachable ({probe.get('latency_ms')} ms).\n"
+                f"{listing}{note}"
+            )
+        state = "reachable, not verified" if probe.get("reachable") else "unreachable"
+        return f"{prefix}{state} — {self._her_error_line(probe)}{note}"
+
+    def _her_provider_lines(self, providers: list[dict]) -> str:
+        if not providers:
+            return "No HERV3 Provider is configured. Use /config her add."
+        lines = [f"HERV3 Providers ({len(providers)})"]
+        for provider in providers:
+            secret = "key set" if provider.get("secret_configured") else "no key"
+            lines.append(
+                f"• {provider.get('name')} · {provider.get('engine')} · "
+                f"{provider.get('status')} · {secret} · "
+                f"{len(provider.get('models') or [])} model(s) · "
+                f"default {provider.get('default_model') or '-'}\n"
+                f"    {provider.get('base_url') or ''}"
+            )
+        return "\n".join(lines)
+
+    def _her_provider_saved(self, result: dict | None) -> None:
+        """Report the wizard outcome without ever showing the credential."""
+
+        if not result:
+            return
+        chat = self.query_one("#chat-history", ChatHistory)
+        provider = result.get("provider") or {}
+        name = str(provider.get("name") or "")
+        verb = "Added" if result.get("created") else "Updated"
+        state = (
+            " Connectivity was not verified."
+            if not result.get("verified")
+            else ""
+        )
+        chat.write(
+            Text(
+                f"{verb} Provider {name}.{state} "
+                "Workers pick this up after the next restart.",
+                style="hashi.success",
+            )
+        )
+
+    async def _handle_config_cmd(self, text: str) -> bool:
+        """Configure HERV3 Providers through the admin API, never via chat.
+
+        The provider scope is owned here so an API key typed into the composer
+        is neither echoed nor forwarded to an Agent. Other scopes return False
+        and keep their existing routing.
+        """
+
+        parts = text.split()
+        # A bare ``/config`` shows the same list as ``/config her``; every other
+        # scope keeps its previous routing to the Agent.
+        if not is_her_scope(parts) and len(parts) > 1:
+            return False
+        chat = self.query_one("#chat-history", ChatHistory)
+        self.query_one("#chat-input", ChatInput).value = ""
+        positional, options = parse_tokens(parts[2:])
+        action = positional[0].casefold() if positional else "list"
+        chat.write(Text(redact_secrets(text), style="hashi.secondary"))
+
+        if action == "add" and len(positional) == 1 and not options:
+            self.push_screen(
+                HerProviderScreen(self.api, language=self._ui_language),
+                self._her_provider_saved,
+            )
+            return True
+
+        if action in {"list", "show"}:
+            listing = await self.api.her_providers()
+            if not listing.get("ok"):
+                chat.write(Text(self._her_error_line(listing), style="hashi.error"))
+                return True
+            chat.write(
+                Text(
+                    self._her_provider_lines(listing.get("providers") or []),
+                    style="hashi.secondary",
+                )
+            )
+            return True
+
+        if action == "test":
+            if len(positional) < 2:
+                chat.write(Text("Usage: /config her test <name>", style="hashi.error"))
+                return True
+            name = positional[1]
+            probe = await self.api.her_provider_test({"provider": name})
+            chat.write(
+                Text(
+                    self._her_probe_text(probe, name),
+                    style="hashi.secondary" if probe.get("ok") else "hashi.error",
+                )
+            )
+            return True
+
+        if action in {"remove", "delete"}:
+            if len(positional) < 2:
+                chat.write(
+                    Text("Usage: /config her remove <name> confirm=yes", style="hashi.error")
+                )
+                return True
+            name = positional[1]
+            if not truthy(options.get("confirm")):
+                chat.write(
+                    Text(
+                        f"Will remove Provider {name}.\n"
+                        f"Re-send: /config her remove {name} confirm=yes",
+                        style="hashi.secondary",
+                    )
+                )
+                return True
+            result = await self.api.her_provider_delete(name)
+            if not result.get("ok"):
+                chat.write(Text(self._her_error_line(result), style="hashi.error"))
+                return True
+            chat.write(
+                Text(
+                    f"Removed Provider {name}. Workers pick this up after the "
+                    "next restart.",
+                    style="hashi.success",
+                )
+            )
+            return True
+
+        if action in {"add", "edit", "update", "set"}:
+            editing = action != "add"
+            payload = provider_payload(options)
+            name = positional[1] if editing and len(positional) > 1 else ""
+            if editing and not name:
+                chat.write(
+                    Text(
+                        "Usage: /config her edit <name> field=value ...",
+                        style="hashi.error",
+                    )
+                )
+                return True
+            if not editing:
+                missing = [
+                    field
+                    for field in ("name", "engine", "base_url")
+                    if not str(payload.get(field) or "").strip()
+                ]
+                if missing:
+                    chat.write(
+                        Text(
+                            "Missing " + ", ".join(missing) + ". "
+                            "Use /config her add for the form, or "
+                            "/config her add name=... engine=... base_url=...",
+                            style="hashi.error",
+                        )
+                    )
+                    return True
+            if not truthy(options.get("skip_test")):
+                probe_payload = {**payload, "provider": name} if editing else payload
+                probe = await self.api.her_provider_test(probe_payload)
+                if not probe.get("ok"):
+                    chat.write(
+                        Text(
+                            self._her_probe_text(probe, name)
+                            + "\nNothing was saved. Re-run with skip_test=yes to "
+                            "save it as unverified.",
+                            style="hashi.error",
+                        )
+                    )
+                    return True
+                discovered = probe.get("models") or []
+                if discovered and not payload.get("models"):
+                    payload["models"] = discovered
+                    payload.setdefault("default_model", discovered[0])
+            result = (
+                await self.api.her_provider_update(name, payload)
+                if editing
+                else await self.api.her_provider_create(payload)
+            )
+            if not result.get("ok"):
+                chat.write(Text(self._her_error_line(result), style="hashi.error"))
+                return True
+            provider = result.get("provider") or payload
+            state = (
+                " Connectivity was not verified."
+                if truthy(options.get("skip_test"))
+                else ""
+            )
+            chat.write(
+                Text(
+                    f"{'Updated' if editing else 'Added'} Provider "
+                    f"{provider.get('name')}.{state} "
+                    "Workers pick this up after the next restart.",
+                    style="hashi.success",
+                )
+            )
+            return True
+
+        chat.write(
+            Text(
+                "/config her — list\n"
+                "/config her add — form (hidden API key)\n"
+                "/config her edit <name> field=value ...\n"
+                "/config her test <name>\n"
+                "/config her remove <name> confirm=yes",
+                style="hashi.secondary",
+            )
+        )
+        return True
 
     def _handle_doctor_cmd(self):
         """Run the local rescue checks without touching the backend."""
@@ -2743,11 +2983,11 @@ class HASHITuiApp(App):
         if language == "zh":
             help_text = """## ❔ HASHI TUI 帮助
 
-**常用 Agent 命令**
+**常用智能体命令**
 
 `/backend`　选择或查看后端
 `/mode`　选择或查看工作模式
-`/status`　查看当前 Agent 状态
+`/status`　查看当前智能体状态
 `/version [full|all]`　查看实际运行版本
 
 **TUI 导航与布局**
@@ -2759,7 +2999,7 @@ class HASHITuiApp(App):
 `/sidepanel [on|off|toggle|refresh]`　控制只读信息面板
 `/sidepanel auto on|off|toggle`　设置自动巡览
 `/attach <路径|clipboard|cancel>`　发送文件或剪贴板图片
-`@相对路径`　发送当前 Agent Workzone 中的文件
+`@相对路径`　发送当前智能体 Workzone 中的文件
 `/say [1..4|1-3]`　仅在本机按先后顺序朗读代理回复
 `/voice [on|off|档案|advanced]`　设置本机自动朗读与共享声音
 `/tui language zh|en`　切换界面语言
@@ -2768,7 +3008,7 @@ class HASHITuiApp(App):
 `/logs [行数]`　查看最近的启动与后端日志
 `/clear`　清空当前显示　　`/quit`　退出
 
-输入命令前缀可自动补全；未知命令不会发送给 Agent。输入 `/help en` 查看英文版。"""
+输入命令前缀可自动补全；未知命令不会发送给智能体。输入 `/help en` 查看英文版。"""
         else:
             help_text = """## ❔ HASHI TUI HELP
 
@@ -3336,14 +3576,14 @@ Command prefixes autocomplete; unknown commands are never sent to an Agent. Use 
             chat.write(Text("用法：/say、/say 1 至 /say 4，或 /say 1-3。" if self._ui_language == "zh" else "Use /say, /say 1-4, or /say 1-3.", style="hashi.error"))
             return
         if not self.current_agent or self.current_agent_display == "ALL":
-            chat.write(Text("使用 /say 前请先选择一个 Agent。" if self._ui_language == "zh" else "Select one Agent before using /say.", style="hashi.error"))
+            chat.write(Text("使用 /say 前请先选择一个智能体。" if self._ui_language == "zh" else "Select one Agent before using /say.", style="hashi.error"))
             return
         messages, available = select_recent_replies(
             self._assistant_replies_by_target.get(self._voice_target_key(), []),
             selection,
         )
         if not messages:
-            chat.write(Text("当前没有可朗读的已显示代理最终回复。" if self._ui_language == "zh" else "No visible final Agent reply is available to read.", style="hashi.error"))
+            chat.write(Text("当前没有可朗读的已显示智能体最终回复。" if self._ui_language == "zh" else "No visible final Agent reply is available to read.", style="hashi.error"))
             return
         if available < selection.end:
             chat.write(Text(
@@ -3374,7 +3614,7 @@ Command prefixes autocomplete; unknown commands are never sent to an Agent. Use 
     async def _handle_voice_cmd(self, text: str) -> None:
         chat = self.query_one("#chat-history", ChatHistory)
         if not self.current_agent or self.current_agent_display == "ALL":
-            chat.write(Text("更改语音设置前请先选择一个 Agent。" if self._ui_language == "zh" else "Select one Agent before changing voice settings.", style="hashi.error"))
+            chat.write(Text("更改语音设置前请先选择一个智能体。" if self._ui_language == "zh" else "Select one Agent before changing voice settings.", style="hashi.error"))
             return
         parts = text.split(maxsplit=1)
         action = parts[1].strip().casefold() if len(parts) > 1 else "status"
@@ -3412,7 +3652,7 @@ Command prefixes autocomplete; unknown commands are never sent to an Agent. Use 
         }
         if action == "advanced":
             advanced = (
-                "高级共享 Agent 语音控制：\n"
+                "高级共享智能体语音控制：\n"
                 "/voice provider <名称> · /voice name <声音> · /voice rate <数值>\n"
                 "/voice mode <off|tts|native> · /voice target <Provider> <Model>\n"
                 "/voice native-voice <名称> · /voice native-format <格式>\n"
@@ -3441,7 +3681,7 @@ Command prefixes autocomplete; unknown commands are never sent to an Agent. Use 
                 chat.write(Text((f"声音档案未更改：{detail}" if self._ui_language == "zh" else f"Voice profile was not changed: {detail}"), style="hashi.error"))
                 return
             voice_state = updated
-            chat.write(Text((f"✓ Agent 的共享声音已设为 {profiles[action]}（{action}）。" if self._ui_language == "zh" else f"✓ Shared Agent voice set to {profiles[action]} ({action})."), style="hashi.accent"))
+            chat.write(Text((f"✓ 智能体的共享声音已设为 {profiles[action]}（{action}）。" if self._ui_language == "zh" else f"✓ Shared Agent voice set to {profiles[action]} ({action})."), style="hashi.accent"))
             return
         current = str(voice_state.get("profile") or "custom")
         auto = "ON" if self._voice_auto_enabled() else "OFF"
@@ -3452,7 +3692,7 @@ Command prefixes autocomplete; unknown commands are never sent to an Agent. Use 
         summary = (
             f"本机自动朗读：{auto}\nAgent 共享声音：{current}\n{choices}\n"
             "/voice on|off · /say · /voice advanced\n"
-            "自动朗读属于此 TUI 电脑；声音档案是 Agent 的共享声音身份。"
+            "自动朗读属于此 TUI 电脑；声音档案是智能体的共享声音身份。"
             if self._ui_language == "zh"
             else
             f"Local auto-read: {auto}\nShared Agent voice: {current}\n{choices}\n"
@@ -4006,11 +4246,17 @@ Command prefixes autocomplete; unknown commands are never sent to an Agent. Use 
     def _client_for_instance(self, target: InstanceTarget) -> TuiApiClient:
         if target.transport == "direct":
             urls = list(target.workbench_urls)
-            return TuiApiClient(
+            client = TuiApiClient(
                 base_url=urls[0],
                 fallback_base_urls=urls[1:],
                 expected_instance_id=target.instance_id,
             )
+            # Only this instance's own home yields its administrator token; a
+            # peer keeps the client unauthenticated so a 403 is reported
+            # rather than this token being sent to another instance.
+            if str(target.instance_id or "").upper() == str(self.launch_instance_id or "").upper():
+                client.admin_token = admin_token_for(self.bridge_home)
+            return client
         return TuiApiClient(
             remote_url=target.remote_url,
             target_instance=target.instance_id,

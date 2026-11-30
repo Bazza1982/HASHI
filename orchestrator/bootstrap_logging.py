@@ -142,6 +142,43 @@ def receive_worker_log(payload: dict) -> None:
     logging.getLogger(record.name).handle(record)
 
 
+STANDARD_STREAM_NAMES = ("stdout", "stderr")
+
+
+def configure_standard_stream_encoding(
+    *,
+    streams: tuple[str, ...] = STANDARD_STREAM_NAMES,
+) -> tuple[str, ...]:
+    """Point the inherited standard streams at UTF-8.
+
+    A Function Worker is spawned with ``python -I -B``, which makes the
+    interpreter ignore ``PYTHONUTF8``/``PYTHONIOENCODING`` even though Core
+    exports both.  The Worker then inherits the operator's redirected
+    stdout/stderr handles and encodes against the ANSI code page, so ordinary
+    Unicode output raises ``UnicodeEncodeError`` and drops to the escaped
+    fallback.  Reconfiguring the streams is the same policy Core applies in
+    :func:`configure_console_encoding`, exposed on its own so a process that
+    shares Core's console can adopt it without changing the code page.
+
+    Returns the names of the streams that were reconfigured.  A stream that
+    is absent, closed, or not reconfigurable is skipped: encoding setup must
+    never be the reason a Worker fails to start.
+    """
+
+    applied: list[str] = []
+    for name in streams:
+        stream = getattr(sys, name, None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+        except Exception:
+            continue
+        applied.append(name)
+    return tuple(applied)
+
+
 def configure_console_encoding() -> None:
     os.environ["PYTHONUTF8"] = "1"
     os.environ["PYTHONIOENCODING"] = "utf-8"
@@ -154,13 +191,7 @@ def configure_console_encoding() -> None:
             kernel32.SetConsoleCP(65001)
             kernel32.SetConsoleOutputCP(65001)
 
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if callable(reconfigure):
-            try:
-                reconfigure(encoding="utf-8", errors="backslashreplace")
-            except Exception:
-                pass
+    configure_standard_stream_encoding()
 
 
 class ColorFormatter(logging.Formatter):

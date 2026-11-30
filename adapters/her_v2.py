@@ -25,6 +25,7 @@ from adapters.her_v2_provider import (
     _ConfiguredFinalStyleRenderer,
     _ConfiguredPersonaPackager,
     _manager_authorises_profile,
+    _provider_authorisation_error,
     _provider_exception_error,
     _UnboundedToolRegistry,
 )
@@ -250,6 +251,10 @@ class HERv2Adapter(BaseBackend):
         self._pending_delivery_receipts: dict[str, dict[str, Any]] = {}
         self._recorded_delivery_ids: set[str] = set()
         self._initialized = False
+        # The manager turns this into the failure receipt an ordinary request
+        # receives; an empty value reduces every cause to
+        # "initialize() returned false".
+        self.last_initialize_error = ""
         self.effort = "medium"
         self._session_id: str | None = None
         self._session_coordinator: HerBackendSessionCoordinator | None = None
@@ -273,16 +278,127 @@ class HERv2Adapter(BaseBackend):
         )
         return Path(root) / "compute_services.json" if root else None
 
-    def _final_style_enabled(self) -> bool:
-        """Resolve the workspace switch at turn start for immediate on/off changes."""
+    def _final_style_settings(self) -> final_style_policy.FinalStyleSettings:
+        """Resolve the whole workspace policy at turn start.
+
+        Reading the switch, the chosen rewrite model and the style preferences
+        together keeps them consistent for the turn and makes an in-session
+        change effective without a restart.
+        """
 
         try:
-            return final_style_policy.get_enabled(self._runtime_context() or self)
+            return final_style_policy.read_settings(self._runtime_context() or self)
         except Exception as exc:  # noqa: BLE001 - keep the configured fallback
             self.logger.warning(
                 "HERV3 final style preference unavailable: %s", type(exc).__name__
             )
-            return False
+            return final_style_policy.DISABLED
+
+    def _final_style_provider_option(self, choice: Any) -> Mapping[str, Any] | None:
+        """Resolve the configured Provider entry for one saved model choice."""
+
+        try:
+            manager = self._backend_manager()
+        except Exception:  # noqa: BLE001 - no manager means no extra catalogue
+            return None
+        provider_id = str(getattr(choice, "provider_id", "") or "").strip()
+        engine = str(getattr(choice, "engine", "") or "").strip()
+        try:
+            exact = getattr(manager, "_her_v3_provider_option_by_id", None)
+            if provider_id:
+                # An identified choice resolves by its Provider id or not at
+                # all: a same-named adapter entry is a different endpoint.
+                if callable(exact):
+                    return exact(provider_id)
+                lookup = getattr(manager, "_her_v3_provider_option", None)
+                if not callable(lookup):
+                    return None
+                option = lookup(provider_id)
+                resolved_id = str((option or {}).get("provider_id") or "").strip()
+                if resolved_id and resolved_id.casefold() == provider_id.casefold():
+                    return option
+                return None
+            lookup = getattr(manager, "_her_v3_provider_option", None)
+            if callable(lookup):
+                return lookup(engine)
+        except Exception:  # noqa: BLE001 - configuration drift is not a turn failure
+            return None
+        return None
+
+    def _final_style_profile(
+        self,
+        runtime_config: HERv2Config,
+        settings: final_style_policy.FinalStyleSettings,
+    ) -> ProviderProfile:
+        """Resolve the configured rewrite model, else fall back to the main one.
+
+        A saved choice outlives its Provider, so an unavailable model must
+        never block the final answer: the main model performs the check and the
+        fallback is named in the log.
+        """
+
+        main_profile = runtime_config.profile_for(Stage.IMMEDIATE_RESPONSE)
+        choice = settings.model
+        if not choice.is_fixed:
+            return main_profile
+        # The Provider catalogue decides first: it knows the exact Provider the
+        # user picked and whether that Provider can run right now. A disabled
+        # entry is not a usable choice, even though the routing slots still
+        # name the same model, and its failure would only lose the rewrite.
+        option = self._final_style_provider_option(choice)
+        if option is not None:
+            if option.get("available") and choice.model in tuple(
+                option.get("models") or ()
+            ):
+                provider_id = str(
+                    option.get("provider_id") or choice.provider_id or ""
+                ).strip()
+                return ProviderProfile(
+                    name="final_style",
+                    engine=str(option.get("engine") or choice.engine),
+                    model=choice.model,
+                    options={"provider_id": provider_id} if provider_id else {},
+                )
+            reason = str(option.get("reason") or "").strip()
+            self.logger.warning(
+                "HERV3 final style model %s is not available%s; the main model "
+                "%s/%s performs the presentation check instead",
+                choice.identity,
+                f" ({reason})" if reason else "",
+                main_profile.engine,
+                main_profile.model,
+            )
+            return main_profile
+        if choice.provider_id:
+            # The saved Provider is gone.  A routing slot may still carry the
+            # same model without naming a Provider, and the backend would then
+            # bind it to whichever Provider runs that adapter: a different
+            # endpoint, and a different bill, from the one the user selected.
+            self.logger.warning(
+                "HERV3 final style model %s is no longer configured; the main "
+                "model %s/%s performs the presentation check instead",
+                choice.identity,
+                main_profile.engine,
+                main_profile.model,
+            )
+            return main_profile
+        # A legacy engine-only choice keeps the routing-slot lookup: such a
+        # selection never named a Provider, so the slots are all it can mean.
+        wanted_engine = choice.engine.strip().casefold()
+        for candidate in runtime_config.all_provider_profiles():
+            if candidate.model != choice.model:
+                continue
+            if wanted_engine and candidate.engine.strip().casefold() != wanted_engine:
+                continue
+            return candidate
+        self.logger.warning(
+            "HERV3 final style model %s is not configured; the main model %s/%s "
+            "performs the presentation check instead",
+            choice.identity,
+            main_profile.engine,
+            main_profile.model,
+        )
+        return main_profile
 
     def _execution_owner(self) -> dict[str, Any]:
         runtime = self._runtime_context()
@@ -1041,6 +1157,7 @@ class HERv2Adapter(BaseBackend):
         return None
 
     async def initialize(self) -> bool:
+        self.last_initialize_error = ""
         try:
             raw = self._extra.get("her_v2")
             if not isinstance(raw, Mapping):
@@ -1089,8 +1206,12 @@ class HERv2Adapter(BaseBackend):
                             "as an internal HERV3 Provider; use hashi-api for GPT models"
                         )
                     if not _manager_authorises_profile(manager, profile):
+                        # Name the Provider and the recovery step: a saved
+                        # selection outlives a deleted Provider, so a generic
+                        # "not configured" text left ordinary requests with
+                        # nothing to act on.
                         raise HERv2ConfigurationError(
-                            f"profile {profile.name!r} provider/model is not configured on this HASHI instance"
+                            _provider_authorisation_error(manager, profile)
                         )
 
             services = getattr(self.config, "_her_v3_session_services", None)
@@ -1209,6 +1330,9 @@ class HERv2Adapter(BaseBackend):
         ) as exc:
             self.logger.error("HERV3 initialization failed: %s", exc)
             self._initialized = False
+            # Keep the reason for the caller: the manager reads it back and
+            # composes the receipt the requesting Session actually sees.
+            self.last_initialize_error = str(exc).strip() or type(exc).__name__
             return False
 
     def commentary_effective_mode(self, mode: str) -> str:
@@ -2459,7 +2583,8 @@ class HERv2Adapter(BaseBackend):
             )
 
         final_style = None
-        if self._final_style_enabled():
+        final_style_settings = self._final_style_settings()
+        if final_style_settings.enabled:
             final_style = getattr(
                 self.config, "_her_v2_final_style_renderer", None
             )
@@ -2470,10 +2595,15 @@ class HERv2Adapter(BaseBackend):
             ):
                 final_style = _ConfiguredFinalStyleRenderer(
                     provider=provider,
-                    profile=runtime_config.profile_for(Stage.IMMEDIATE_RESPONSE),
+                    profile=self._final_style_profile(
+                        runtime_config, final_style_settings
+                    ),
                     source=persona_source,
                     request_id=request_id,
                     logger=self.logger,
+                    preferences=final_style_policy.style_guidance(
+                        final_style_settings
+                    ),
                 )
 
         commentary = getattr(self.config, "_her_v2_commentary_port", None)
@@ -2521,9 +2651,6 @@ class HERv2Adapter(BaseBackend):
                 turn_id=(fixed_turn.turn_id if fixed_turn is not None else request_id),
                 downstream=commentary,
                 commentary_interval_s=runtime_config.commentary_interval_s,
-                liveness_delivery=(
-                    delivery if commentary_mode != "off" else None
-                ),
             )
             provider.bind_commentary_port(turn_services)
             provider.bind_turn_services(turn_services)

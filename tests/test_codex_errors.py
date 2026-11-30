@@ -224,3 +224,43 @@ def test_codex_event_log_bounds_non_json_content_and_oversized_event_setting(tmp
     assert path.stat().st_size <= 64 * 1024
     assert "model output that must not persist verbatim" not in persisted
     assert decoded["content"]["redacted"] is True
+
+
+def test_parse_codex_thread_writer_busy_is_classified_not_unknown():
+    """A locked thread is a local concurrency fact, not an unknown failure."""
+
+    failure = parse_codex_failure(
+        {
+            "type": "turn.failed",
+            "error": {
+                "message": (
+                    "thread 01a21edf-633f-75a0-ac5f-5de195a84022 "
+                    "already has an active writer"
+                )
+            },
+        }
+    )
+
+    assert failure.code == "CODEX_THREAD_WRITER_BUSY"
+    assert failure.retryable is False
+    assert failure.http_status is None
+    assert failure.message.startswith("thread 01a21edf-633f-75a0-ac5f-5de195a84022")
+    assert "another Codex process" in failure.description
+    # The public failure contract accepts the code unchanged.
+    from orchestrator.frontend_contracts import normalize_public_error_code
+
+    assert normalize_public_error_code(failure.code) == "CODEX_THREAD_WRITER_BUSY"
+
+
+def test_parse_codex_thread_writer_busy_matches_case_insensitively_from_stderr():
+    failure = parse_codex_failure(
+        fallback_message=(
+            "Error: Thread 01a21edf-633f-75a0-ac5f-5de195a84022 "
+            "ALREADY HAS AN ACTIVE WRITER"
+        )
+    )
+
+    assert failure.code == "CODEX_THREAD_WRITER_BUSY"
+    assert failure.retryable is False
+    assert failure.description
+# HASHI-Fingerprint: hfp_f59abb4d4ef8461099b53188e593b34b

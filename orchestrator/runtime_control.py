@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import inspect
 import re
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 from orchestrator import (
     reboot_capture,
@@ -404,6 +407,32 @@ def _runtime_tasks_to_cancel(runtime: Any) -> tuple[asyncio.Task[Any], ...]:
                 and not task.done()
             )
     return tuple(tasks)
+
+
+async def _settle_stop_steps(
+    steps: list[asyncio.Task[Any]],
+) -> tuple[list[Any], bool]:
+    """Wait until every stop step has stopped removing work, then report.
+
+    ``asyncio.gather`` re-raises the first failure while its siblings keep
+    running.  One of those siblings is the queue recall, and a recall that is
+    still in flight after the record was closed removes work the hand-back never
+    saw.  So the record may only be finalised once all of them have come to
+    rest; the same holds when the stop itself is cancelled.
+    """
+
+    try:
+        results = await asyncio.gather(*steps, return_exceptions=True)
+    except asyncio.CancelledError:
+        # The stop was cancelled while its steps were still running. They are
+        # the writers of the record and the drainers of the queue: let them
+        # settle before the caller closes the record over what they did.
+        try:
+            results = await asyncio.gather(*steps, return_exceptions=True)
+        except asyncio.CancelledError:
+            results = [asyncio.CancelledError() for _ in steps]
+        return list(results), True
+    return list(results), False
 
 
 async def _cancel_runtime_tasks(tasks: tuple[asyncio.Task[Any], ...]) -> int:
@@ -817,70 +846,94 @@ async def cmd_stop(runtime: Any, update: Any, context: Any) -> None:
         if reboot_operation_id
         else None
     )
-    if reboot_record is not None and interrupted_tasks:
-        try:
-            reboot_record.record_interrupted(interrupted_tasks)
-        except OSError:
-            runtime.logger.warning(
-                "Reboot capture: interrupted turns not recorded for %s",
-                runtime.name,
-            )
-    # Mark every foreground and detached request before cancelling work so each
-    # terminal callback suppresses the expected backend exit independently.
-    if active_metas:
-        for meta in active_metas:
-            request_id = str(meta.get("request_id") or "")
-            with runtime_execution.bind(execution_by_request.get(request_id)):
-                mark_user_interrupt(runtime, "user_stop", request_meta=meta)
-    elif busy:
-        mark_user_interrupt(runtime, "user_stop", request_meta=active_meta)
-    if busy:
-        try:
-            from orchestrator.context_compaction import cancel_runtime_compaction
-
-            await cancel_runtime_compaction(runtime)
-        except Exception as exc:
-            runtime.logger.warning(
-                "Context compaction cancellation warning during /stop: %s: %s",
-                type(exc).__name__,
-                exc,
-            )
-        await _interrupt_agent_backends(
-            runtime,
-            active_executions,
-            reason="USER_STOP",
-        )
-        for meta in active_metas or ([active_meta] if active_meta else []):
-            request_id = str((meta or {}).get("request_id") or "")
-            with runtime_execution.bind(execution_by_request.get(request_id)):
-                await _notify_interrupted(
-                    runtime,
-                    reason="user_stop",
-                    error="/stop received while right brain was running",
-                    summary="Manual stop",
-                    request_meta=meta,
+    try:
+        if reboot_record is not None and interrupted_tasks:
+            try:
+                reboot_record.record_interrupted(interrupted_tasks)
+            except OSError:
+                runtime.logger.warning(
+                    "Reboot capture: interrupted turns not recorded for %s",
+                    runtime.name,
                 )
+        # Mark every foreground and detached request before cancelling work so each
+        # terminal callback suppresses the expected backend exit independently.
+        if active_metas:
+            for meta in active_metas:
+                request_id = str(meta.get("request_id") or "")
+                with runtime_execution.bind(execution_by_request.get(request_id)):
+                    mark_user_interrupt(runtime, "user_stop", request_meta=meta)
+        elif busy:
+            mark_user_interrupt(runtime, "user_stop", request_meta=active_meta)
+        if busy:
+            try:
+                from orchestrator.context_compaction import cancel_runtime_compaction
 
-    cancelled_tasks, removed, cancelled_jobs = await asyncio.gather(
-        _cancel_runtime_tasks(runtime_tasks),
-        runtime_pending.recall_pending(
-            runtime,
-            session_id=None,
-            before_agent_stop_epoch=fence.epoch,
-            capture=reboot_record,
-        ),
-        _cancel_managed_background_jobs(
-            runtime,
-            before_agent_stop_epoch=fence.epoch,
-        ),
-    )
-    dropped = removed.total
-    # Everything this stop removed is recorded by now. Finish the record before
-    # replying, so it either says it is usable or it says it is not. Without a
-    # record this stop never looked for, nothing is finished here: complete()
-    # with no capture would find (and close) an armed force capture itself.
-    if reboot_record is not None:
-        reboot_capture.complete(runtime, reboot_record)
+                await cancel_runtime_compaction(runtime)
+            except Exception as exc:
+                runtime.logger.warning(
+                    "Context compaction cancellation warning during /stop: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+            await _interrupt_agent_backends(
+                runtime,
+                active_executions,
+                reason="USER_STOP",
+            )
+            for meta in active_metas or ([active_meta] if active_meta else []):
+                request_id = str((meta or {}).get("request_id") or "")
+                with runtime_execution.bind(execution_by_request.get(request_id)):
+                    await _notify_interrupted(
+                        runtime,
+                        reason="user_stop",
+                        error="/stop received while right brain was running",
+                        summary="Manual stop",
+                        request_meta=meta,
+                    )
+
+        # Every branch below can still take work away. They are settled as a
+        # group: a failure in one must not leave the queue recall running after
+        # the record has been closed (and after the abort hand-back read it).
+        stop_steps = [
+            asyncio.ensure_future(_cancel_runtime_tasks(runtime_tasks)),
+            asyncio.ensure_future(
+                runtime_pending.recall_pending(
+                    runtime,
+                    session_id=None,
+                    before_agent_stop_epoch=fence.epoch,
+                    capture=reboot_record,
+                )
+            ),
+            asyncio.ensure_future(
+                _cancel_managed_background_jobs(
+                    runtime,
+                    before_agent_stop_epoch=fence.epoch,
+                )
+            ),
+        ]
+        results, cancelled_while_stopping = await _settle_stop_steps(stop_steps)
+        failed_step = next(
+            (item for item in results if isinstance(item, BaseException)), None
+        )
+        if cancelled_while_stopping:
+            raise asyncio.CancelledError()
+        if failed_step is not None:
+            raise failed_step
+        cancelled_tasks, removed, cancelled_jobs = results
+        dropped = removed.total
+    except BaseException as exc:
+        if reboot_record is not None:
+            # A stop that fails half-way has still removed work: close the
+            # record with the failure that ended it, so it never reads like a
+            # stop that is still running.
+            reboot_record.fail(exc)
+            reboot_capture.disarm(runtime, reboot_record.operation_id)
+        raise
+    else:
+        if reboot_record is not None:
+            reboot_capture.complete(runtime, reboot_record)
+    # The record is finished above on both paths, so the reply below can never be
+    # sent for a stop whose record is still half-written.
 
     unconfirmed = await asyncio.to_thread(
         _unconfirmed_stopped_requests, runtime, stopped_request_ids
@@ -1597,14 +1650,6 @@ async def cmd_steer(
 
 
 @session_control
-async def cmd_focus(
-    runtime: Any, update: Any, context: Any
-) -> dict[str, Any] | None:
-    """Apply a predefined one-off scope correction using the /steer control path."""
-    return await cmd_steer(runtime, update, context, command_name="focus")
-
-
-@session_control
 async def cmd_recall(runtime: Any, update: Any, context: Any) -> None:
     """Remove waiting requests without interrupting the active task."""
     if not _user_is_authorized(runtime, update):
@@ -1673,229 +1718,301 @@ async def cmd_recall(runtime: Any, update: Any, context: Any) -> None:
     )
 
 
-@session_control
-async def cmd_retry(runtime: Any, update: Any, context: Any) -> None:
-    if not _user_is_authorized(runtime, update):
-        return
-    args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-    if args and args[0] in {"response", "resp"}:
-        await _reply(
-            runtime,
-            update,
-            "Response replay has moved to /resend. Nothing was retried.",
-        )
-        return
-    if args and (len(args) != 1 or args[0] not in {"prompt", "req", "request"}):
-        await _reply(
-            runtime,
-            update,
-            "Usage: /retry\n"
-            "/retry stops the current execution, creates a clean session, restores recent "
-            "handoff context, and reruns the last prompt.\n"
-            "Use /resend to replay the previous output without model work.",
-        )
-        return
+_RESEND_REPLAYABLE_PART_TYPES = frozenset({"attachment", "media", "audio"})
+_RESEND_TELEGRAM_MAX_BYTES = 50_000_000
 
-    chat_id = update.effective_chat.id
-    session_id = _command_session_id(runtime, update)
-    active_meta = _active_request_meta(runtime)
-    active_session_id = _meta_session_id(active_meta)
-    if (
-        session_id
-        and active_session_id
-        and active_session_id != session_id
-    ):
-        await _reply(
-            runtime,
-            update,
-            "Retry is blocked while another Session is running.",
-        )
-        return
-    prompt_snapshot = runtime_retry.capture_retryable_prompt(
-        runtime,
-        fallback_chat_id=chat_id,
-        session_id=session_id,
+
+def _resend_attachment_parts(content: Any) -> list[dict[str, Any]]:
+    """Return the attachment parts one persisted reply carried, in order."""
+
+    parts: list[dict[str, Any]] = []
+    for raw in content if isinstance(content, (list, tuple)) else ():
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("type") or "").strip().casefold()
+        if kind not in _RESEND_REPLAYABLE_PART_TYPES:
+            continue
+        attachment_id = str(
+            raw.get("attachment_id") or (raw.get("asset_id") if kind == "audio" else "") or ""
+        ).strip()
+        if attachment_id:
+            parts.append({**raw, "attachment_id": attachment_id})
+    return parts
+
+
+def _resend_invocation(update: Any) -> str:
+    """Return one stable identity for this command invocation.
+
+    A transport redelivery of the same update keeps the identity (so the replay
+    stays idempotent) while a second, deliberate ``/resend`` gets its own.
+    """
+
+    candidate = (
+        getattr(update, "_hashi_frontend_invocation_id", None)
+        or getattr(update, "update_id", None)
+        or getattr(getattr(update, "effective_message", None), "message_id", None)
+        or getattr(getattr(update, "callback_query", None), "id", None)
     )
-    if prompt_snapshot is None:
-        await _reply(
+    text = str(candidate or "").strip()
+    return text or uuid4().hex
+
+
+def _persisted_resend_reply(
+    runtime: Any,
+    session_id: str | None,
+) -> dict[str, Any] | None:
+    """Return the newest persisted Agent reply of this Session, if any."""
+
+    store = getattr(runtime, "session_store", None)
+    lookup = getattr(store, "latest_visible_assistant_replies", None)
+    if not session_id or not callable(lookup):
+        return None
+    try:
+        owner_id = runtime_session.owner_id(runtime)
+        messages = lookup(session_id, owner_id=owner_id)
+    except Exception:
+        return None
+    for message in messages or ():
+        if not isinstance(message, dict):
+            continue
+        if str(message.get("source") or "") == runtime_retry.RETRY_HANDOFF_SOURCE:
+            continue
+        if str(message.get("text") or "").strip():
+            return message
+        if _resend_attachment_parts(message.get("content")):
+            return message
+    return None
+
+
+async def _replay_persisted_attachments(
+    runtime: Any,
+    update: Any,
+    *,
+    session_id: str,
+    message: dict[str, Any],
+    parts: list[dict[str, Any]],
+    invocation: str,
+) -> tuple[int, int]:
+    """Re-publish the attachments of one stored reply on the same transport."""
+
+    store = runtime_session.ensure_store(runtime)
+    owner = runtime_session.owner_id(runtime)
+    message_id = str(message.get("message_id") or "")
+    surface = str(getattr(update, "_hashi_session_surface", None) or "telegram").strip().casefold()
+    if surface == "telegram":
+        limit = _RESEND_TELEGRAM_MAX_BYTES
+    else:
+        from orchestrator.session_store import MAX_SESSION_ATTACHMENT_BYTES
+
+        limit = int(MAX_SESSION_ATTACHMENT_BYTES)
+    missing = 0
+    too_large = 0
+    for index, part in enumerate(parts, start=1):
+        try:
+            canonical = await asyncio.to_thread(
+                store.visible_message_attachment,
+                session_id,
+                owner_id=owner,
+                message_id=message_id,
+                attachment_id=str(part["attachment_id"]),
+            )
+        except Exception:
+            missing += 1
+            continue
+        local_ref = str(canonical.get("local_ref") or "").strip()
+        source_path = Path(local_ref) if local_ref else None
+        if source_path is None or not source_path.is_file():
+            missing += 1
+            continue
+        try:
+            size = source_path.stat().st_size
+        except OSError:
+            missing += 1
+            continue
+        if limit and size > limit:
+            too_large += 1
+            continue
+        try:
+            payload = await asyncio.to_thread(source_path.read_bytes)
+        except OSError:
+            missing += 1
+            continue
+        media_type = str(
+            canonical.get("mime_type") or canonical.get("media_type") or "application/octet-stream"
+        )
+        # Keep the name the user saw, not the opaque storage file name.
+        filename = str(
+            canonical.get("filename")
+            or part.get("filename")
+            or part.get("name")
+            or source_path.name
+            or "attachment"
+        )
+        semantic_role = str(canonical.get("semantic_role") or "").strip().casefold()
+        if not media_type.casefold().startswith("audio/"):
+            semantic_role = ""
+        elif semantic_role not in {"audio_attachment", "voice_message"}:
+            semantic_role = "audio_attachment"
+        publication = runtime_session.publish_frontend_media_notification_for_update(
             runtime,
             update,
-            "Nothing to retry — no previous user request was found. No session state was changed.",
+            filename=filename,
+            media_type=media_type,
+            payload=payload,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            caption=str(canonical.get("caption") or "")[:1024] or filename,
+            publication_id=f"resend:{message_id}:{index}:{invocation}",
+            semantic_role=semantic_role,
+            presentation_role=_resend_presentation_role(media_type),
         )
-        return
-
-    # Save before shutdown/reset so a stuck or failed turn remains retryable even
-    # if the recovery sequence itself is interrupted.
-    runtime_retry.remember_retryable_prompt(runtime, prompt_snapshot)
-
-    retry_lock = getattr(runtime, "_retry_command_lock", None)
-    if retry_lock is None:
-        retry_lock = asyncio.Lock()
-        runtime._retry_command_lock = retry_lock
-    if retry_lock.locked():
-        await _reply(runtime, update, "A retry recovery is already being prepared.")
-        return
-
-    async with retry_lock:
-        active_meta = getattr(runtime, "current_request_meta", None)
-        has_active_request = bool(
-            getattr(runtime, "is_generating", False)
-            and isinstance(active_meta, dict)
-            and active_meta.get("request_id")
-        )
-        if has_active_request:
-            mark_user_interrupt(runtime, "user_retry")
-        runtime.logger.warning(
-            "Recovery retry requested for agent %s "
-            "(request_id=%s, source=%s, queue_size=%s)",
-            runtime.name,
-            prompt_snapshot.request_id or "unknown",
-            prompt_snapshot.source,
-            runtime.queue.qsize(),
-        )
-
-        await _interrupt_active_backend(runtime, reason="USER_RETRY")
-        if has_active_request:
-            await _notify_interrupted(
-                runtime,
-                reason="user_retry",
-                error="/retry reset a stuck or stale model context",
-                summary="Recovery retry",
-            )
-        dropped = await _clear_request_queue(runtime, session_id=session_id)
-        delayed_preserved = await runtime_pending.delayed_count(
-            runtime, session_id=session_id
-        )
-
-        try:
-            reset_mode = await runtime_session.reset_for_retry(runtime)
-        except Exception as exc:
-            runtime.logger.exception("Could not reset context for /retry: %s", exc)
-            await _reply(
-                runtime,
-                update,
-                f"Retry recovery stopped because the clean session could not be created: {exc}",
-            )
-            return
-
-        try:
-            retry_session = runtime_session.current_session_for_update(runtime, update)
-            retry_builder = runtime_session.session_handoff_builder(
-                runtime, update=update
-            )
-        except (AttributeError, runtime_session.SessionNotFound):
-            retry_session = {"session_id": ""}
-            retry_builder = getattr(runtime, "handoff_builder", None)
-        handoff = runtime_retry.build_retry_handoff(
-            runtime, handoff_builder=retry_builder
-        )
-        handoff_queued = False
-        if handoff is not None:
-            try:
-                arm_primer = getattr(runtime, "_arm_session_primer", None)
-                if callable(arm_primer):
-                    primer_text = (
-                        "This is an automatic /retry recovery. Restore only the recent bridge "
-                        "history needed for continuity, then process the retried user request."
-                    )
-                    try:
-                        arm_primer(
-                            primer_text,
-                            session_id=retry_session["session_id"],
-                        )
-                    except TypeError:
-                        arm_primer(primer_text)
-                enqueue_bootstrap = getattr(runtime, "enqueue_startup_bootstrap", None)
-                backend_manager = getattr(runtime, "backend_manager", None)
-                backend = (
-                    getattr(backend_manager, "current_backend", None)
-                    if backend_manager is not None
-                    else getattr(runtime, "backend", None)
-                )
-                supports_sessions = bool(
-                    getattr(getattr(backend, "capabilities", None), "supports_sessions", False)
-                )
-                if supports_sessions and callable(enqueue_bootstrap):
-                    await enqueue_bootstrap(chat_id)
-                handoff_request_id = await _enqueue_command_request(
-                    runtime,
-                    update,
-                    handoff.prompt,
-                    runtime_retry.RETRY_HANDOFF_SOURCE,
-                    f"Retry handoff restore [{handoff.exchange_count} exchanges]",
-                    is_retry=True,
-                    deliver_to_telegram=True,
-                    skip_memory_injection=True,
-                )
-                handoff_queued = bool(handoff_request_id)
-            except Exception as exc:
-                runtime.logger.exception(
-                    "Could not queue handoff context for /retry: %s",
-                    exc,
-                )
-
-        try:
-            request_id = await _enqueue_command_request(
-                runtime,
-                update,
-                prompt_snapshot.prompt,
-                "retry",
-                f"Recovery retry: {prompt_snapshot.summary}",
-                is_retry=True,
-                request_content=prompt_snapshot.request_content,
-            )
-        except Exception as exc:
-            runtime.logger.exception("Could not requeue the prompt for /retry: %s", exc)
-            request_id = None
-        if not request_id:
-            await _reply(
-                runtime,
-                update,
-                "The context was reset, but the previous request could not be queued again.",
-            )
-            return
-
-        continuity = (
-            f"{handoff.exchange_count} recent exchange(s)"
-            if handoff_queued and handoff is not None
-            else (
-                "handoff restore could not be queued"
-                if handoff is not None
-                else "no recent handoff history"
-            )
-        )
-        await _reply(
+        await _dispatch_resend_attachment(
             runtime,
             update,
-            "↻ Recovery retry started.\n"
-            f"Stopped stale execution and cleared {dropped} waiting request(s).\n"
-            + (
-                f"Preserved {delayed_preserved} delayed message(s); use /recall to cancel them.\n"
-                if delayed_preserved
-                else ""
-            )
-            + f"Clean context: /{reset_mode} semantics.\n"
-            f"Continuity: {continuity}.\n"
-            f"Requeued the last prompt as {request_id}.",
+            store=store,
+            publication=publication,
+            session_id=session_id,
+            owner=owner,
+            surface=surface,
+            job_key=f"resend:{message_id}:{index}:{invocation}",
         )
+    return missing, too_large
+
+
+async def _dispatch_resend_attachment(
+    runtime: Any,
+    update: Any,
+    *,
+    store: Any,
+    publication: Any,
+    session_id: str,
+    owner: str,
+    surface: str,
+    job_key: str,
+) -> None:
+    """Deliver a re-published attachment to the chat that asked for it.
+
+    Publishing commits the attachment and its delivery event; the origin chat is
+    only reached when the connector claim is taken and dispatched, exactly as
+    ``/getfile`` does.  Mirrors alone never prove the user received anything.
+    """
+
+    if surface != "telegram" or not isinstance(publication, dict):
+        return
+    if not getattr(runtime, "telegram_connected", False):
+        return
+    try:
+        from orchestrator.frontend_connector_registry import endpoint_id_for
+        from orchestrator.runtime_delivery import dispatch_claimed_telegram_event
+
+        endpoint = endpoint_id_for(
+            "telegram",
+            ingress_transport="telegram",
+            channel_key=str(publication.get("channel_key") or owner),
+        )
+        claims = store.claim_delivery_outbox(
+            session_id=str(publication.get("session_id") or session_id),
+            owner_id=str(publication.get("owner_id") or owner),
+            worker_id=job_key,
+            event_id=str(publication.get("delivery_event_id") or ""),
+            connector_id="telegram",
+            endpoint_id=endpoint,
+            limit=1,
+        )
+        chat = getattr(update, "effective_chat", None)
+        chat_id = getattr(chat, "id", None)
+        for claim in claims or ():
+            await dispatch_claimed_telegram_event(
+                runtime,
+                chat_id=int(chat_id),
+                store=store,
+                claim=claim,
+                frontend_owner_id=str(publication.get("owner_id") or owner),
+                request_id=job_key,
+                purpose="explicit-media-notification",
+                # The reply's words were already resent as their own message.
+                # This claim carries only the attachment, so the event's
+                # presentation text must not be posted a second time.
+                include_text=False,
+            )
+    except Exception as exc:  # delivery failure must not mask the replay itself
+        target_logger = getattr(runtime, "logger", None)
+        warning = getattr(target_logger, "warning", None)
+        if callable(warning):
+            warning(
+                "Resend attachment delivery failed for %s (%s)",
+                getattr(runtime, "name", "unknown"),
+                type(exc).__name__,
+            )
+
+
+def _resend_presentation_role(media_type: str) -> str:
+    normalized = str(media_type or "").strip().casefold()
+    if normalized.startswith("image/"):
+        return "image"
+    if normalized.startswith("video/"):
+        return "video"
+    if normalized.startswith("audio/"):
+        return "audio"
+    return "document"
 
 
 @session_control
 async def cmd_resend(runtime: Any, update: Any, context: Any) -> None:
+    """Resend the last reply this Agent persisted in the current Session."""
+
     if not _user_is_authorized(runtime, update):
         return
     args = [str(arg).strip() for arg in (getattr(context, "args", None) or []) if str(arg).strip()]
     if args:
-        await _reply(
-            runtime,
-            update,
-            "Usage: /resend\n"
-            "/resend replays the previous model or Bridge output exactly, without model work.",
-        )
+        await _reply(runtime, update, ui_language.tr("control.resend_usage"))
+        return
+    session_id = _command_session_id(runtime, update)
+    store_backed = getattr(runtime, "session_store", None) is not None
+    message = _persisted_resend_reply(runtime, session_id)
+    if message is not None:
+        invocation = _resend_invocation(update)
+        text = str(message.get("text") or "")
+        if text.strip():
+            await runtime.send_long_message(
+                chat_id=update.effective_chat.id,
+                text=text,
+                request_id=str(message.get("request_id") or "") or None,
+                purpose="resend-output",
+                # One command invocation is one delivery: a Telegram redelivery
+                # of the same command must not send twice, and a second /resend
+                # must not be deduplicated against the first.
+                publication_key=(
+                    f"resend:{invocation}:{message.get('message_id') or ''}"
+                ),
+            )
+        parts = _resend_attachment_parts(message.get("content"))
+        if parts:
+            missing, too_large = await _replay_persisted_attachments(
+                runtime,
+                update,
+                session_id=str(session_id),
+                message=message,
+                parts=parts,
+                invocation=invocation,
+            )
+            if missing:
+                await _reply(
+                    runtime, update, ui_language.tr("control.resend_attachment_missing", count=missing)
+                )
+            if too_large:
+                await _reply(
+                    runtime, update, ui_language.tr("control.resend_attachment_too_large", count=too_large)
+                )
+        return
+    if store_backed:
+        # The Session record is authoritative.  A state file or an in-memory
+        # copy cannot prove which context generation the text belonged to, so
+        # it must never resurrect a reply from a context that /fresh closed.
+        await _reply(runtime, update, ui_language.tr("control.resend_none"))
         return
     snapshot = runtime_retry.capture_resend_output(
         runtime,
-        session_id=_command_session_id(runtime, update),
+        session_id=session_id,
     )
     if snapshot is None:
         await _reply(runtime, update, ui_language.tr("control.resend_none"))
@@ -1908,38 +2025,4 @@ async def cmd_resend(runtime: Any, update: Any, context: Any) -> None:
     )
 
 
-async def callback_retry_toggle(runtime: Any, query: Any, value: str) -> None:
-    chat_id = query.message.chat_id
-    if value == "response":
-        update = SimpleNamespace(
-            effective_chat=SimpleNamespace(id=chat_id),
-            callback_query=query,
-        )
-        snapshot = runtime_retry.capture_resend_output(
-            runtime,
-            session_id=_command_session_id(runtime, update),
-        )
-        if snapshot is None:
-            await query.answer(ui_language.tr("control.resend_none_short"), show_alert=True)
-            return
-        await query.answer(ui_language.tr("control.resending"))
-        await runtime.send_long_message(
-            chat_id=chat_id,
-            text=snapshot.text,
-            request_id=snapshot.request_id,
-            purpose="resend-output",
-        )
-        return
-
-    if value not in {"prompt", "req", "request"}:
-        await query.answer(ui_language.tr("control.retry_retired"), show_alert=True)
-        return
-    await query.answer(ui_language.tr("control.retry_starting"))
-    update = SimpleNamespace(
-        effective_user=query.from_user,
-        effective_chat=SimpleNamespace(id=chat_id),
-        effective_message=query.message,
-        message=query.message,
-    )
-    await cmd_retry(runtime, update, SimpleNamespace(args=[]))
 # HASHI-Fingerprint: hfp_48733e91cbc144f092f1a98ce5b0f137

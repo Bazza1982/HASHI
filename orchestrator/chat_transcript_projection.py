@@ -232,6 +232,14 @@ def _canonical_projection_row(
         "command_ui": command_ui,
         "canonical": True,
     }
+    # An archived HChat reply is somebody else's answer.  The bubble must name
+    # its actual sender instead of the Agent whose conversation shows it.
+    reply_author = str(context.get("hchat_from_agent") or "").strip().lower()
+    if reply_author:
+        row["hchat_from_agent"] = reply_author
+        row["hchat_from_instance"] = (
+            str(context.get("hchat_from_instance") or "").strip().upper()
+        )
     message_content = message.get("content")
     typed_reply_ids = {
         str(part.get("event_id") or "")

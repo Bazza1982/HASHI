@@ -111,7 +111,9 @@ def test_invalid_registration_cannot_publish_credentials(registered_scheduler, m
     document = read_config_json(path)
 
     with pytest.raises(RuntimeError, match="Could not resolve"):
-        workbench_auth.ensure_local_api_credential(document, profile="personal")
+        workbench_auth.ensure_local_api_credential(
+            document, profile="personal", instance_root=registered_scheduler
+        )
 
     assert path.read_bytes() == original
     assert sorted(p.name for p in registered_scheduler.iterdir()) == ["secrets.json"]
@@ -137,7 +139,9 @@ def test_query_timeout_fails_before_credential_publication(tmp_path, monkeypatch
 
     monkeypatch.setattr(workbench_auth.subprocess, "run", timeout)
     with pytest.raises(RuntimeError, match="Timed out.*Remote runtime principal") as error:
-        workbench_auth.ensure_local_api_credential(document, profile="personal")
+        workbench_auth.ensure_local_api_credential(
+            document, profile="personal", instance_root=tmp_path
+        )
     assert f"stage={phase}" in str(error.value)
     assert path.read_bytes() == original
 
@@ -154,6 +158,8 @@ def test_malformed_query_result_fails_before_credential_publication(tmp_path, mo
         lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout=output, stderr=""),
     )
     with pytest.raises(RuntimeError, match="invalid SID"):
-        workbench_auth.ensure_local_api_credential(read_config_json(path), profile="personal")
+        workbench_auth.ensure_local_api_credential(
+            read_config_json(path), profile="personal", instance_root=tmp_path
+        )
     assert path.read_bytes() == original
 # HASHI-Fingerprint: hfp_2e994ff6fd124df0aa95cff7985f66f4

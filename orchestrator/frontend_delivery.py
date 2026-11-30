@@ -179,14 +179,16 @@ def freeze_run_delivery_route(
     elif source_id == "whatsapp":
         primary = _destination("whatsapp", primary_channel)
     elif source_id == "hchat" and terminal_exchange:
-        if telegram_requested:
-            primary = (
-                _destination("telegram", telegram_channel)
-                if telegram_channel is not None
-                else None
-            )
-        else:
+        # A terminal HChat/Exchange reply belongs to the conversation that
+        # received it.  Telegram is a mirror there — the owner/instance switch
+        # can stop it — and it is never the primary destination, unless the
+        # receiving conversation really is a Telegram conversation.
+        if resolved_surface == "telegram" and telegram_channel is not None:
+            primary = _destination("telegram", telegram_channel)
+        elif resolved_surface not in {"unknown", "hashi.internal"}:
             primary = _destination(resolved_surface, resolved_channel)
+        else:
+            primary = None
     elif source_id == "hchat":
         # HChat is the message semantic.  The authenticated transport remains
         # its own Connector so Remote and Exchange can use separate adapters,
@@ -221,7 +223,10 @@ def freeze_run_delivery_route(
         telegram_requested
         and telegram_channel is not None
         and primary_surface != "telegram"
-        and not terminal_exchange
+        # A terminal Exchange reply keeps Telegram as an optional mirror: it
+        # answers a peer, so the acknowledgement-loop suppression still applies
+        # to the peer surface, not to the owner's own switchable mirror.
+        and (not terminal_exchange or source_id == "hchat")
     ):
         mirrors.append(_destination("telegram", telegram_channel))
     if (
@@ -660,7 +665,11 @@ def telegram_delivery_for_admission(
         ingress_transport=str(metadata.get("ingress_transport") or ""),
         surface=str(metadata.get("session_surface") or ""),
     )
-    if connector_id == "telegram":
+    if connector_id == "telegram" and source_is_telegram_ingress(source) is not False:
+        # Only a message a Telegram user really sent keeps an unconditional
+        # Telegram destination.  An internal dispatch (HAL, an HChat receipt)
+        # borrows the Agent's chat id for its notification; the Connector alone
+        # must not turn that into a Telegram primary that ignores the switch.
         return True
     instance_enabled = owner_mirror_for_admission(
         request_metadata=metadata,
@@ -705,6 +714,160 @@ def _resolve_agent_telegram_mirror(
         return False
 
 
+_TELEGRAM_INGRESS_SOURCES = frozenset(
+    {
+        "telegram",
+        "text",
+        "photo",
+        "voice",
+        "audio",
+        "video",
+        "document",
+        "sticker",
+        "multimodal",
+    }
+)
+
+# Sources that are generated inside this instance.  A Telegram chat id they
+# carry is a borrowed display handle, never proof of Telegram ingress.
+_INTERNAL_ORIGIN_PREFIXES = (
+    "hchat",
+    "protocol:",
+    "scheduler",
+    "cron",
+    "heartbeat",
+    "proactive",
+    "bridge:",
+    "bridge-transfer:",
+    "bridge-fork:",
+    "hal",
+    "startup",
+    "system",
+    "session_reset",
+    "api",
+    "browser",
+    "workbench",
+    "session-api",
+    "cos-query:",
+    "ticket:",
+    "loop_skill",
+    "background",
+)
+
+
+def source_is_telegram_ingress(source: Any) -> bool | None:
+    """Classify a Run's legacy source as Telegram ingress.
+
+    ``None`` means the source label does not prove either way; callers keep the
+    historical behaviour instead of guessing.
+    """
+
+    normalized = str(source or "").strip().casefold()
+    if not normalized:
+        return None
+    if normalized in _TELEGRAM_INGRESS_SOURCES or normalized.startswith("telegram."):
+        return True
+    if normalized.startswith(_INTERNAL_ORIGIN_PREFIXES):
+        return False
+    return None
+
+
+def run_origin_is_telegram_ingress(
+    run: Mapping[str, Any] | None, metadata: Mapping[str, Any] | None
+) -> bool | None:
+    """Return whether this Run's message really came in through Telegram."""
+
+    metadata_map = metadata if isinstance(metadata, Mapping) else {}
+    run_map = run if isinstance(run, Mapping) else {}
+    # The Run's own source is the explicit ingress record written at admission.
+    # A snapshot can only ever infer a Telegram label from the chat id, so an
+    # explicit internal source outranks an inferred one.  This is what stops a
+    # HAL dispatch queued by an older build (source=hal, snapshot id=telegram
+    # because it borrowed the chat id) from answering as a Telegram
+    # conversation after a restart.
+    run_source = source_is_telegram_ingress(run_map.get("source"))
+    try:
+        from orchestrator.message_context import MESSAGE_CONTEXT_METADATA_KEY
+    except Exception:  # pragma: no cover - import cycle guard
+        MESSAGE_CONTEXT_METADATA_KEY = "message_context_snapshot"
+    snapshot = metadata_map.get(MESSAGE_CONTEXT_METADATA_KEY)
+    if isinstance(snapshot, Mapping):
+        message_source = snapshot.get("message_source")
+        if isinstance(message_source, Mapping):
+            source_id = str(message_source.get("id") or "").strip().casefold()
+            if source_id:
+                if source_id != "telegram":
+                    return False
+                return run_source is not False
+        legacy = source_is_telegram_ingress(snapshot.get("legacy_source"))
+        if legacy is False:
+            return False
+        if legacy is True:
+            return run_source is not False
+    return run_source
+
+
+def persisted_run_record(
+    runtime: Any,
+    request_id: str | None,
+    owner_id: str | None = None,
+) -> Mapping[str, Any] | None:
+    """Read one persisted Run, the only evidence left after a restart."""
+
+    key = str(request_id or "").strip()
+    if not key:
+        return None
+    try:
+        from orchestrator.runtime_session import ensure_store
+
+        store = getattr(runtime, "session_store", None)
+        if store is None:
+            store = ensure_store(runtime)
+    except Exception:  # noqa: BLE001 - evidence is optional, never a crash
+        return None
+    loader = getattr(store, "get_run_by_request", None)
+    if not callable(loader):
+        return None
+    owner_scope = str(owner_id or "").strip() or None
+    agent_scope = getattr(runtime, "name", None)
+    scopes: list[tuple[str | None, Any]] = [(owner_scope, agent_scope)]
+    if agent_scope is not None:
+        scopes.append((owner_scope, None))
+    if owner_scope is not None:
+        scopes.append((None, None))
+    for scope_owner, scope_agent in scopes:
+        try:
+            stored = loader(key, owner_id=scope_owner, agent_id=scope_agent)
+        except Exception:  # noqa: BLE001 - a missing Run keeps old behaviour
+            continue
+        if isinstance(stored, Mapping):
+            return stored
+    return None
+
+
+def persisted_run_origin_is_telegram_ingress(
+    runtime: Any,
+    request_id: str | None,
+    owner_id: str | None = None,
+) -> bool | None:
+    """Recover a Run's admission evidence from its persisted row.
+
+    A Run admitted before a restart no longer has frozen metadata in memory, so
+    the in-memory check cannot tell a real Telegram conversation from a
+    borrowed chat id.  The stored Run keeps both the legacy source and the
+    admission snapshot; the same classification applies to them, so an internal
+    receipt that was queued as a Telegram primary still obeys the switch after
+    recovery.
+    """
+
+    stored = persisted_run_record(runtime, request_id, owner_id)
+    if not isinstance(stored, Mapping):
+        return None
+    return run_origin_is_telegram_ingress(
+        stored, {"message_context_snapshot": stored.get("message_context")}
+    )
+
+
 def telegram_mirror_allowed_for_run(
     runtime: Any,
     request_id: str | None,
@@ -726,7 +889,15 @@ def telegram_mirror_allowed_for_run(
     run = request_metadata(runtime, request_id)
     metadata = run.get("request_metadata") if isinstance(run, Mapping) else None
     metadata = metadata if isinstance(metadata, Mapping) else {}
+    stored_run: Mapping[str, Any] | None = None
     route_value = frozen_route or metadata.get(RUN_DELIVERY_ROUTE_METADATA_KEY)
+    if not route_value and str(request_id or "").strip():
+        # A task recovered from the outbox can arrive without the frozen route
+        # in memory.  Its Run still remembers where the answer was admitted to
+        # go, so recovery judges the same route instead of skipping the check.
+        stored_run = persisted_run_record(runtime, request_id, owner_id)
+        if isinstance(stored_run, Mapping):
+            route_value = stored_run.get("delivery_route")
     if not route_value:
         return True
     try:
@@ -734,9 +905,44 @@ def telegram_mirror_allowed_for_run(
     except ValueError:
         return False
     primary = route.get("primary")
-    if isinstance(primary, Mapping) and primary.get("surface") == "telegram":
+    primary_is_telegram = (
+        isinstance(primary, Mapping) and primary.get("surface") == "telegram"
+    )
+    origin_is_telegram = run_origin_is_telegram_ingress(run, metadata)
+    if origin_is_telegram is None and primary_is_telegram:
+        # A queued task that outlived the Worker has no frozen metadata left in
+        # memory.  Read the same evidence from the persisted Run instead of
+        # treating an unknown origin as a real Telegram conversation.
+        if stored_run is None:
+            stored_run = persisted_run_record(
+                runtime,
+                request_id,
+                owner_id
+                or (run.get("owner_id") if isinstance(run, Mapping) else None),
+            )
+        if isinstance(stored_run, Mapping):
+            origin_is_telegram = run_origin_is_telegram_ingress(
+                stored_run,
+                {"message_context_snapshot": stored_run.get("message_context")},
+            )
+    if primary_is_telegram and origin_is_telegram is not False:
+        # Only a conversation that really arrived from Telegram answers as a
+        # Telegram primary.  Anything else in the primary slot is a borrowed
+        # chat id and obeys the same switch as a mirror.
         return True
-    if not any(destination.get("surface") == "telegram" for destination in route["mirrors"]):
+    if primary_is_telegram:
+        logger = getattr(runtime, "logger", None)
+        if logger is not None:
+            logged_source = (run or {}).get("source") or (
+                stored_run.get("source") if isinstance(stored_run, Mapping) else ""
+            )
+            logger.info(
+                "Telegram primary for %s is not Telegram ingress (source=%s); "
+                "applying the instance/owner switch",
+                request_id,
+                str(logged_source or ""),
+            )
+    elif not any(destination.get("surface") == "telegram" for destination in route["mirrors"]):
         return False
     owner = str(owner_id or run.get("owner_id") or metadata.get("owner_id") or "").strip()
     # The instance-wide switch also stops mirrors this Run has not sent yet.
@@ -818,6 +1024,8 @@ __all__ = [
     "normalize_tui_run_delivery_policy",
     "normalize_run_delivery_route",
     "owner_mirror_for_admission",
+    "persisted_run_origin_is_telegram_ingress",
+    "persisted_run_record",
     "project_run_delivery_route",
     "route_destination",
     "telegram_delivery_for_admission",

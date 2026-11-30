@@ -229,6 +229,26 @@ def _remote_log_handler(
     return handler, trimmed
 
 
+def _diag_remote_log_file(log_file: Optional[Path], hashi_root: Path) -> Optional[str]:
+    """Path of this Remote's own process log.
+
+    The diagnostics gate serves the instance's configured log directory; the
+    Remote may keep its own log somewhere else (``--log-file``).  The *file* is
+    handed over, not its directory: the gate exposes that file and its rotated
+    copies only, so whatever else lives next to it stays private.
+    """
+
+    if log_file is None:
+        return None
+    path = Path(log_file)
+    if not path.is_absolute():
+        path = Path(hashi_root) / path
+    try:
+        return str(path.expanduser().resolve())
+    except OSError:
+        return None
+
+
 def _build_local_capabilities(*, rescue_start_enabled: bool) -> list[str]:
     capabilities = build_default_capabilities(
         rescue_start_enabled=rescue_start_enabled
@@ -288,15 +308,45 @@ def _load_remote_config(hashi_root: Path) -> dict:
     return {"server": server, "security": security, "discovery": discovery}
 
 
+_AGENTS_CONFIG_ALERT_WINDOW_SECONDS = 300
+_AGENTS_CONFIG_ALERTS: dict[str, float] = {}
+
+
+def _note_agents_config_failure(path: Path, exc: BaseException) -> None:
+    """Say why the startup directory is unusable, at most once per window."""
+    key = str(path)
+    now = time.time()
+    last = _AGENTS_CONFIG_ALERTS.get(key)
+    if last is not None and (now - last) < _AGENTS_CONFIG_ALERT_WINDOW_SECONDS:
+        return
+    _AGENTS_CONFIG_ALERTS[key] = now
+    logger.warning(
+        "agents.json could not be read: path=%s detail=%s:%s",
+        path,
+        type(exc).__name__,
+        getattr(exc, "errno", ""),
+    )
+
+
 def _load_agents_config(hashi_root: Path) -> dict:
-    """Load agents.json to get instance info."""
+    """Load agents.json to get instance info.
+
+    Startup continues without an agent directory, so a file we cannot stat or
+    read must be reported here instead of escaping as a crash; a file that is
+    simply absent is a normal first run.
+    """
     path = hashi_root / "agents.json"
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            pass
-    return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        _note_agents_config_failure(path, exc)
+        return {}
+    if not isinstance(data, dict):
+        _note_agents_config_failure(path, TypeError(f"root is {type(data).__name__}"))
+        return {}
+    return data
 
 
 def _resolve_configured_remote_port(hashi_root: Path, config: dict | None = None) -> int:
@@ -771,6 +821,7 @@ class HashiRemoteApplication:
             hashi_root=str(self._hashi_root),
             control_hashi_root=str(self._control_hashi_root),
             control_code_root=str(self._control_code_root),
+            diag_remote_log_file=_diag_remote_log_file(self._log_file, self._hashi_root),
         )
 
         # Perform one initial local HASHI liveness probe so initial mDNS TXT and /health

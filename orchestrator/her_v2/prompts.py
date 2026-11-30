@@ -33,22 +33,32 @@ _SCHEMAS = {
 }
 
 
+# One set of wording rules serves every mode that may speak to the user. The
+# mode only decides who applies the Persona, never what counts as useful news.
+_COMMENTARY_USEFULNESS_RULES = (
+    "a 1-3 sentence update in the language the user is writing in, only for a "
+    "concrete new finding, verified result, key decision or real blocker, and "
+    "what it means for the user's request; never report that work started, that "
+    "a Tool is running, how long something took or how long it will take (no "
+    "estimated durations), and never include logs, file paths, tool arguments or "
+    "command text"
+)
+
 _COMMENTARY_MODE_DESCRIPTIONS = {
     "off": "always omit — do not author optional commentary",
     "raw": (
-        "optional concise objective technical-progress update based only on this "
-        "completed stage result; never apply Persona styling; omit when no useful "
-        "update exists"
+        f"optional objective technical progress update: {_COMMENTARY_USEFULNESS_RULES}; "
+        "never apply Persona styling; omit when no useful update exists"
     ),
     "original": (
-        "optional concise user-facing update written directly in the active PCM "
-        "presentation Persona and grounded only in this completed stage result; "
-        "omit when no useful update exists"
+        "optional user-facing progress update written directly in the active PCM "
+        f"presentation Persona: {_COMMENTARY_USEFULNESS_RULES}; omit when no useful "
+        "update exists"
     ),
     "packaged": (
-        "optional concise neutral technical-facts update based only on this "
-        "completed stage result; never apply Persona styling (a separate step "
-        "applies it); omit when no useful update exists"
+        f"optional neutral technical-facts progress update: {_COMMENTARY_USEFULNESS_RULES}; "
+        "never apply Persona styling (a separate step applies it); omit when no "
+        "useful update exists"
     ),
 }
 

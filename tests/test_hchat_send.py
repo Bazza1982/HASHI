@@ -228,7 +228,8 @@ def test_format_hchat_message_preserves_reply_body_for_loop_guard():
     parsed = hchat_send.parse_hchat_message(message)
     assert parsed is not None
     assert parsed["body"].startswith("[hchat reply from akane] done")
-    assert "show the reply body above verbatim" in parsed["body"]
+    # A receipt is archived by the runtime; it is never replayed by a turn.
+    assert "show the reply body above verbatim" not in parsed["body"]
 
 
 def test_send_via_workbench_uses_autoreply_envelope(monkeypatch, capsys):
@@ -1260,3 +1261,4 @@ def test_public_route_probe_reports_an_unpublished_sender(monkeypatch):
     assert result["ok"] is False
     assert result["route_type"] == "independent_exchange"
     assert result["error"] == "sender is not published"
+# HASHI-Fingerprint: hfp_62d85fee677f4fe897f0bd8bdaea6c52

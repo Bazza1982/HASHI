@@ -50,6 +50,7 @@ Current stable classifications include:
 | `PROVIDER_EMPTY_RESPONSE` | Successful exit without deliverable content | Yes |
 | `PROVIDER_UNKNOWN` | No stable classification was possible | No |
 | `CODEX_PROCESS_EXIT_UNCONFIRMED` | Codex exited without a terminal JSONL turn event; exit code is reported and effects are unknown | No |
+| `CODEX_THREAD_WRITER_BUSY` | Another Codex process holds this thread's writer lock, for example a desktop client that resumed the same session | No |
 
 `error_retryable=true` never proves that replay is safe.  Runtime retry logic
 must also require `side_effects_possible=false` and no observed tool activity.
@@ -68,6 +69,13 @@ Transient failures preserve a newly reported Codex thread ID so a later retry
 can resume it.  `CONTEXT_CAPACITY_REJECTED` clears that provider thread before
 HASHI's one typed compaction retry; resuming the rejected full thread would
 recreate the same overflow.
+
+`CODEX_THREAD_WRITER_BUSY` is a local concurrency condition, not a provider
+failure.  Codex keeps a per-thread writer lock, so a second process (commonly
+the desktop app with the same session open) makes the resume fail until that
+writer exits.  HASHI classifies it explicitly, keeps it non-retryable, and
+tells the user to close the process holding the thread or send `/new`; no
+automatic unlock, no `CODEX_HOME` isolation, and no forced session switch.
 
 The API Gateway pools adapters by `(engine, model)`.  A pooled adapter's model
 is immutable, and each entry has an exclusive request lease.  Calls using the

@@ -24,7 +24,12 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, constan
 from telegram.error import RetryAfter
 from telegram.ext import ApplicationBuilder
 
-from orchestrator.config import DEFAULT_AGENT_MODE, FlexibleAgentConfig, GlobalConfig
+from orchestrator.config import (
+    DEFAULT_AGENT_MODE,
+    SESSION_RESET_SOURCE,
+    FlexibleAgentConfig,
+    GlobalConfig,
+)
 from orchestrator.config_json import (
     ConfigDocument,
     new_config_json,
@@ -44,7 +49,6 @@ from orchestrator.command_ui import (
 )
 from orchestrator import (
     final_style_policy,
-    runtime_audit,
     runtime_common,
     runtime_pending,
     terminal_console,
@@ -87,7 +91,6 @@ from orchestrator import runtime_status
 from orchestrator import runtime_timeout
 from orchestrator import runtime_transfer
 from orchestrator import runtime_workspace
-from orchestrator import runtime_wrapper
 from orchestrator import runtime_workzone
 from orchestrator.slash_command_audit import (
     SlashCommandAuditSession,
@@ -118,9 +121,7 @@ from orchestrator.flexible_backend_registry import (
     CLAUDE_MODEL_ALIASES,
     HER_V2_ENGINE,
     canonical_backend_engine,
-    get_available_models,
     allows_custom_models,
-    get_backend_label,
     is_selectable_backend,
     normalize_model,
     public_backend_engine,
@@ -135,6 +136,7 @@ from orchestrator.runtime_effort_options import (
 from orchestrator.memory_index import MemoryIndex
 from orchestrator.memory_search_mode import apply_memory_injection_preferences
 from orchestrator.handoff_builder import HandoffBuilder
+from orchestrator.her_v2.v3_config import resolve_provider_option
 from orchestrator.media_utils import is_image_file, normalize_image_file
 from orchestrator.parked_topics import ParkedTopicStore
 from orchestrator.pcm import load_pcm_document
@@ -145,6 +147,7 @@ from orchestrator.post_turn_observer import (
 )
 from orchestrator import runtime_observers
 from orchestrator.memory_plus_mode import (
+    apply_memory_plus_block,
     append_memory_plus_manual_note,
     clear_memory_plus_notepad,
     compact_memory_plus,
@@ -171,18 +174,6 @@ from orchestrator.telegram_notifications import (
 )
 from orchestrator.voice_manager import VoiceManager
 from orchestrator.phone_manager import PhoneConfigError, PhoneManager
-from orchestrator.wrapper_mode import SESSION_RESET_SOURCE, load_wrapper_config, visible_wrapper_slots
-from orchestrator.audit_mode import (
-    AuditTelemetryCollector,
-    load_audit_config,
-)
-from orchestrator.dual_brain_mode import (
-    DEFAULT_AFTER_ACTION_PROMPT,
-    DEFAULT_LEFT_PROMPT,
-    dual_brain_block_with,
-    ensure_dual_brain_observer,
-    load_dual_brain_config,
-)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from orchestrator.enterprise.channel_gate import EnterpriseChannelGate
@@ -387,10 +378,6 @@ class FlexibleAgentRuntime:
             self, "meter", default=False
         )
         self._meter_receipt_by_id: dict[str, Any] = {}
-        # The retained compatibility toggle now emits a HERV3 runtime report.
-        # It reports real Provider/model reasoning through the standard backend,
-        # effort and meter surfaces without reviving Quick/Pro orchestration.
-        self._herv2 = False
         # Load persisted Telegram notification preference, including final-only Quiet mode.
         self._notify_mode = notification_mode(self)
         self._notify_enabled = self._notify_mode == "on"
@@ -415,7 +402,6 @@ class FlexibleAgentRuntime:
         self.runtime_session_path = self.workspace_dir / ".runtime_session.json"
         self.transfer_state_path = self.workspace_dir / "active_transfer.json"
         runtime_transfer.transfer_admission_lock(self)
-        self._cos_enabled: bool = (self.workspace_dir / ".cos_on").exists()
         runtime_session.initialize_runtime_sessions(self)
         workzone_state = self.session_store.get_agent_workzone_set(
             owner_id=runtime_session.owner_id(self),
@@ -1041,20 +1027,14 @@ class FlexibleAgentRuntime:
                             )
                         elif error_code == "connector_local_command":
                             session.block("connector_local_command")
-                            if cmd == "logo":
-                                await self._reply_text(
-                                    update,
-                                    ui_language.tr("runtime.logo_terminal_only"),
-                                )
-                            else:
-                                await self._reply_text(
-                                    update,
-                                    ui_language.tr(
-                                        "runtime.connector_local_unsupported",
-                                        command=cmd,
-                                        default=f"/{cmd} is not available on Telegram.",
-                                    ),
-                                )
+                            await self._reply_text(
+                                update,
+                                ui_language.tr(
+                                    "runtime.connector_local_unsupported",
+                                    command=cmd,
+                                    default=f"/{cmd} is not available on Telegram.",
+                                ),
+                            )
                         else:
                             session.fail(error_code)
                             error_message = str(
@@ -2177,9 +2157,13 @@ class FlexibleAgentRuntime:
                         await self.enqueue_request(chat_id, prompt, "startup", "Startup bootstrap", silent=True)
 
     async def _reply_text(self, update: Update, text: str, **kwargs):
-        from orchestrator.admin_local_testing import local_command_capture
+        from orchestrator.admin_local_testing import (
+            local_command_capture,
+            local_command_late_capture,
+        )
         from orchestrator.telegram_delivery_errors import telegram_request_not_submitted
 
+        late_publication_id = kwargs.pop("_late_publication_id", None)
         capture = local_command_capture(self)
         if capture is not None:
             sent = await capture.capture_send(update.effective_chat.id, text, **kwargs)
@@ -2198,6 +2182,27 @@ class FlexibleAgentRuntime:
                 }
             )
             return sent
+        late_capture = local_command_late_capture(self, update)
+        if late_capture is not None:
+            # The command already returned its response: its synchronous
+            # rendition is closed. Publish the late notice on the same Session
+            # route with a stable id instead of writing into that dead capture.
+            late_parse_mode = str(kwargs.get("parse_mode") or "").strip().casefold()
+            late_content_format = (
+                "telegram-html"
+                if late_parse_mode == "html"
+                else "markdown"
+                if late_parse_mode in {"markdown", "markdownv2"}
+                else "plain-text"
+            )
+            stable_id = late_publication_id or "late_" + hashlib.sha256(
+                f"{getattr(update, 'update_id', '')}\0{text}".encode("utf-8")
+            ).hexdigest()
+            return await late_capture.publish_late_notice(
+                text,
+                publication_id=stable_id,
+                content_format=late_content_format,
+            )
         from orchestrator.telegram_silent import suppressed
 
         if suppressed(self):
@@ -3104,9 +3109,7 @@ class FlexibleAgentRuntime:
             row = dict(configured)
             if canonical_backend_engine(row.get("engine")) == HER_V2_ENGINE:
                 target = self.backend_manager.get_her_v3_target()
-                option = self.backend_manager._her_v3_provider_option(
-                    target.provider
-                )
+                option = resolve_provider_option(self.backend_manager, target)
                 effort = str(configured.get("effort") or "").casefold() or None
                 if effort in {"none", "zero"}:
                     effort = "off"
@@ -3138,6 +3141,11 @@ class FlexibleAgentRuntime:
                         ),
                     }
                 )
+                provider_id = str(getattr(target, "provider_id", "") or "").strip()
+                if provider_id:
+                    # Callers that switch Providers need the identity of the
+                    # adapter they are allowed to keep, not only its name.
+                    row["provider_id"] = provider_id
             else:
                 row = backend_model_view(configured)
             public_allowed_backends.append(row)
@@ -4049,9 +4057,6 @@ class FlexibleAgentRuntime:
             "request_id": str(request_id or ""),
         }
 
-    def _format_status_mode_block(self, mode: str, state: Mapping[str, Any], detailed: bool) -> list[str]:
-        return runtime_status.format_status_mode_block(mode, state, detailed)
-
     def _build_status_text(
         self, detailed: bool = False, *, update: Update | None = None
     ) -> str:
@@ -4257,6 +4262,12 @@ class FlexibleAgentRuntime:
         if self._should_redirect_after_transfer() and not source.startswith(("bridge-transfer:", "bridge-fork:")):
             runtime_transfer.require_untransferred(self)
         _print_user_message(self.name, text)
+        # The send restriction belongs to the turn that actually reads the
+        # reply, so it is armed when that turn starts (see
+        # runtime_lifecycle.arm_hchat_egress_fence_for_request), not here.
+        # Arming at admission left a second, ownerless entry behind whenever a
+        # retry reused the existing Run instead of queueing a new one: the
+        # caller got a live request id back and nothing ever released it.
         return await self.enqueue_request(
             self._primary_chat_id() if chat_id is None else chat_id,
             text,
@@ -4267,6 +4278,129 @@ class FlexibleAgentRuntime:
             request_content=request_content,
             idempotency_key=idempotency_key,
         )
+
+    def arm_hchat_egress_fence_for_turn(self, metadata: dict[str, Any]) -> str:
+        """Arm this act-on-reply turn's own fence entry, or reuse a live one.
+
+        Called once the turn really starts running.  A turn resumed after a
+        parked permission re-arms, because its previous entry was already
+        released by the lifecycle ``finally`` that ran when it parked.
+        """
+
+        from orchestrator.hchat_egress_fence import (
+            FENCE_ID_METADATA_KEY,
+            fence_entry_exists,
+        )
+
+        existing = str(metadata.get(FENCE_ID_METADATA_KEY) or "").strip()
+        if existing and fence_entry_exists(self._hchat_bridge_home(), existing):
+            return existing
+        fence_id = self._arm_hchat_egress_fence(metadata) or ""
+        if fence_id:
+            metadata[FENCE_ID_METADATA_KEY] = fence_id
+        return fence_id
+
+    def _hchat_bridge_home(self) -> Any:
+        return getattr(getattr(self, "global_config", None), "bridge_home", None)
+
+    def _arm_hchat_egress_fence(self, metadata: Mapping[str, Any]) -> str | None:
+        """Forbid the turn reading this reply from answering the same peer.
+
+        Returns the id of this turn's own fence entry so that the release can
+        name exactly that entry and never another turn's.
+        """
+
+        from orchestrator.hchat_egress_fence import arm_fence
+
+        context = metadata.get("_hchat_context")
+        context = context if isinstance(context, Mapping) else {}
+        peer_agent = str(context.get("from_agent") or "").strip()
+        if not peer_agent:
+            return None
+        return arm_fence(
+            self._hchat_bridge_home(),
+            agent=self.name,
+            peer_agent=peer_agent,
+            peer_instance=str(context.get("from_instance") or ""),
+            request_id=str(context.get("message_id") or ""),
+        )
+
+    def release_hchat_egress_fence(self, metadata: Any) -> bool:
+        """Release the fence owned by one turn, named by its own metadata."""
+
+        from orchestrator.hchat_egress_fence import FENCE_ID_METADATA_KEY, release_fence
+
+        if not isinstance(metadata, Mapping):
+            return False
+        fence_id = str(metadata.get(FENCE_ID_METADATA_KEY) or "").strip()
+        if not fence_id:
+            # Without the turn's own entry id a release could only be a
+            # peer-wide sweep, which may drop a concurrent turn's fence.
+            return False
+        context = metadata.get("_hchat_context")
+        context = context if isinstance(context, Mapping) else {}
+        return release_fence(
+            self._hchat_bridge_home(),
+            agent=self.name,
+            peer_agent=str(context.get("from_agent") or ""),
+            fence_id=fence_id,
+        )
+
+    def archive_hchat_reply(
+        self,
+        *,
+        from_agent: str,
+        from_instance: str = "",
+        text: str,
+        message_id: str = "",
+    ) -> bool:
+        """Store a terminal HChat reply for the next turn without starting one.
+
+        The reply stays visible as its own bubble and becomes eligible for model
+        history, so the next turn can read it; no turn runs now.
+        """
+
+        clean = str(text or "").strip()
+        if not clean:
+            return False
+        store = getattr(self, "session_store", None)
+        if store is None:
+            return False
+        from orchestrator.runtime_session import owner_id as resolve_owner_id
+
+        try:
+            owner = resolve_owner_id(self)
+            session = store.resolve_primary_session(
+                owner_id=owner,
+                agent_id=self.name,
+                establish=True,
+            )
+        except Exception:
+            return False
+        stable = str(message_id or "") or hashlib.sha256(
+            f"{from_agent}\0{from_instance}\0{clean}".encode("utf-8")
+        ).hexdigest()
+        store.append_presentation_message(
+            session_id=session["session_id"],
+            owner_id=owner,
+            agent_id=self.name,
+            role="assistant",
+            text=clean,
+            source="hchat-reply",
+            idempotency_key=f"hchat-display:{stable}",
+            presentation_channel="hchat-reply",
+            history_eligible=True,
+            message_context={
+                "system_exchange": True,
+                "system_exchange_kind": "reply",
+                "system_exchange_terminal": True,
+                "hchat_message_id": stable,
+                "hchat_from_agent": str(from_agent or "").strip().lower(),
+                "hchat_from_instance": str(from_instance or "").strip().upper(),
+                "hchat_reply_archived": True,
+            },
+        )
+        return True
 
     async def _hchat_route_reply(self, item, response_text: str):
         """Route hchat reply back to the sender.
@@ -4288,7 +4422,36 @@ class FlexibleAgentRuntime:
                 "Automatic debug report reply suppressed after one-way diagnosis"
             )
             return
-        from orchestrator.message_context import MESSAGE_CONTEXT_METADATA_KEY
+        from orchestrator.hchat_reply_policy import (
+            REPLY_POLICY_ACT_ON_REPLY,
+            REPLY_POLICY_NO_REPLY,
+            inbound_reply_policy,
+            wire_reply_policy,
+        )
+
+        if metadata.get("hchat_act_on_reply"):
+            # The turn that reads the reply never answers the peer.  Its fence
+            # is released by the turn lifecycle, which runs for normal
+            # completion, backend failure and cancellation alike; releasing it
+            # here would drop a concurrent turn's fence for the same peer.
+            self.logger.info(
+                "Hchat reply suppressed: an act-on-reply turn never answers the peer"
+            )
+            return
+        inbound_policy = inbound_reply_policy(metadata)
+        if inbound_policy == REPLY_POLICY_NO_REPLY:
+            self.logger.info(
+                "Hchat reply suppressed by a one-way (DO NOT REPLY) request"
+            )
+            return
+        from orchestrator.message_context import (
+            HCHAT_CONTEXT_METADATA_KEY,
+            MESSAGE_CONTEXT_METADATA_KEY,
+        )
+
+        def reply_id_for(original_id: str) -> str:
+            stable = f"{original_id}\0{self.name}\0{getattr(item, 'request_id', '')}"
+            return "reply_" + hashlib.sha256(stable.encode("utf-8")).hexdigest()[:32]
 
         message_context = metadata.get(MESSAGE_CONTEXT_METADATA_KEY)
         if isinstance(message_context, Mapping):
@@ -4313,14 +4476,7 @@ class FlexibleAgentRuntime:
                     from tools.hchat_send import send_hchat
                     import functools
 
-                    stable = (
-                        f"{in_reply_to}\0{self.name}\0"
-                        f"{getattr(item, 'request_id', '')}"
-                    )
-                    reply_message_id = (
-                        "reply_"
-                        + hashlib.sha256(stable.encode("utf-8")).hexdigest()[:32]
-                    )
+                    reply_message_id = reply_id_for(in_reply_to)
                     loop = asyncio.get_running_loop()
                     ok = await loop.run_in_executor(
                         None,
@@ -4433,7 +4589,11 @@ class FlexibleAgentRuntime:
             local_instance = str(_get_instance_id(_load_config()) or "").upper()
         except Exception:
             local_instance = ""
-        reply_text = format_hchat_terminal_reply(self.name, response_text)
+        reply_text = format_hchat_terminal_reply(
+            self.name,
+            response_text,
+            reply_policy=inbound_policy,
+        )
 
         # ── 1. Try local runtime only when sender is local/unspecified ────────
         if not sender_instance or sender_instance == local_instance:
@@ -4441,46 +4601,119 @@ class FlexibleAgentRuntime:
             if orchestrator:
                 for rt in getattr(orchestrator, "runtimes", []):
                     if getattr(rt, "name", "") == sender_name and hasattr(rt, "enqueue_api_text"):
-                        try:
-                            request_id = await rt.enqueue_api_text(
-                                reply_text,
-                                source=f"hchat-reply:{self.name}",
-                                deliver_to_telegram=True,
-                                request_metadata={
-                                    "system_exchange": True,
-                                    "system_exchange_kind": "reply",
-                                    "system_exchange_terminal": True,
-                                },
-                            )
-                            if request_id:
-                                self.logger.info(f"Hchat reply routed to local runtime '{sender_name}'")
+                        # Default receipt: archive the answer on the sender's
+                        # side without starting a turn.  Only an explicit
+                        # act-on-reply buys a second turn.
+                        if inbound_policy == REPLY_POLICY_ACT_ON_REPLY:
+                            try:
+                                request_id = await rt.enqueue_api_text(
+                                    reply_text,
+                                    source=f"hchat-reply:{self.name}",
+                                    deliver_to_telegram=True,
+                                    request_metadata={
+                                        "system_exchange": True,
+                                        "system_exchange_kind": "reply",
+                                        "system_exchange_terminal": True,
+                                        "hchat_act_on_reply": True,
+                                        "_hchat_context": {
+                                            "from_agent": self.name,
+                                            "from_instance": local_instance,
+                                            "message_type": "agent_reply",
+                                            "message_id": str(
+                                                getattr(item, "request_id", "") or ""
+                                            ),
+                                            "reply_policy": REPLY_POLICY_ACT_ON_REPLY,
+                                        },
+                                    },
+                                )
+                                if request_id:
+                                    self.logger.info(
+                                        "Hchat act-on-reply turned over to local runtime '%s'",
+                                        sender_name,
+                                    )
+                                    return outcome(
+                                        False,
+                                        "local_agent_enqueued",
+                                        state="queued",
+                                    )
+                                self.logger.warning(
+                                    "Hchat reply to local runtime '%s' was not admitted",
+                                    sender_name,
+                                )
+                                return outcome(False, "local_agent_not_admitted")
+                            except Exception as e:
+                                self.logger.warning(
+                                    f"Failed to route hchat reply to '{sender_name}': {e}"
+                                )
                                 return outcome(
                                     False,
-                                    "local_agent_enqueued",
-                                    state="queued",
+                                    "local_agent_exception",
+                                    error_type=type(e).__name__,
                                 )
-                            self.logger.warning(
-                                "Hchat reply to local runtime '%s' was not admitted",
-                                sender_name,
+                        try:
+                            archived = rt.archive_hchat_reply(
+                                from_agent=self.name,
+                                from_instance=local_instance,
+                                text=response_text,
+                                message_id=str(getattr(item, "request_id", "") or ""),
                             )
-                            return outcome(False, "local_agent_not_admitted")
                         except Exception as e:
-                            self.logger.warning(f"Failed to route hchat reply to '{sender_name}': {e}")
+                            self.logger.warning(
+                                "Failed to archive hchat reply to '%s': %s",
+                                sender_name,
+                                e,
+                            )
                             return outcome(
                                 False,
                                 "local_agent_exception",
                                 error_type=type(e).__name__,
                             )
+                        if archived:
+                            self.logger.info(
+                                "Hchat reply archived for local runtime '%s' without a turn",
+                                sender_name,
+                            )
+                            return outcome(
+                                True,
+                                "local_reply_archived",
+                                state="archived",
+                            )
+                        return outcome(False, "local_agent_not_admitted")
 
         # ── 2. Explicit cross-instance reply when sender instance is known ────
         if sender_instance and sender_instance != local_instance:
+            reply_link = {}
+            context = metadata.get(HCHAT_CONTEXT_METADATA_KEY)
+            if (
+                isinstance(context, Mapping)
+                and context.get("message_type") == "agent_message"
+                and str(context.get("from_agent") or "").strip().casefold() == sender_name
+                and str(context.get("from_instance") or "").strip().upper() == sender_instance
+            ):
+                original_id = str(context.get("message_id") or "").strip()
+                conversation_id = str(context.get("conversation_id") or "").strip()
+                if original_id and conversation_id:
+                    reply_link = {
+                        "message_id": reply_id_for(original_id),
+                        "conversation_id": conversation_id,
+                        "message_type": "agent_reply",
+                        "in_reply_to": original_id,
+                    }
             try:
                 from tools.hchat_send import send_hchat
                 import functools
                 loop = asyncio.get_event_loop()
                 ok = await loop.run_in_executor(
                     None,
-                    functools.partial(send_hchat, sender_name, self.name, reply_text, target_instance=sender_instance),
+                    functools.partial(
+                        send_hchat,
+                        sender_name,
+                        self.name,
+                        reply_text,
+                        target_instance=sender_instance,
+                        reply_policy=wire_reply_policy(inbound_policy),
+                        **reply_link,
+                    ),
                 )
                 if ok:
                     self.logger.info(f"Hchat reply cross-instance enqueued for '{sender_name}@{sender_instance}'")
@@ -4491,6 +4724,10 @@ class FlexibleAgentRuntime:
                     )
             except Exception as e:
                 self.logger.warning(f"Hchat reply: cross-instance delivery to '{sender_name}@{sender_instance}' failed: {e}")
+            if reply_link:
+                # send_hchat already tries the compatible Workbench routes with
+                # this envelope. The legacy branches below cannot retain it.
+                return outcome(False, "route_unavailable")
 
         # ── 3. Fall back to contacts.json (legacy external callers) ───────────
         try:
@@ -4506,6 +4743,7 @@ class FlexibleAgentRuntime:
                     payload = {
                         "agent": sender_name,
                         "text": reply_text,
+                        "reply_policy": wire_reply_policy(inbound_policy),
                     }
                     async with aiohttp.ClientSession() as session:
                         async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
@@ -4528,7 +4766,16 @@ class FlexibleAgentRuntime:
             from tools.hchat_send import send_hchat
             import functools
             loop = asyncio.get_event_loop()
-            ok = await loop.run_in_executor(None, functools.partial(send_hchat, sender_name, self.name, reply_text))
+            ok = await loop.run_in_executor(
+                None,
+                functools.partial(
+                    send_hchat,
+                    sender_name,
+                    self.name,
+                    reply_text,
+                    reply_policy=wire_reply_policy(inbound_policy),
+                ),
+            )
             if ok:
                 self.logger.info(f"Hchat reply cross-instance enqueued for '{sender_name}'")
                 return outcome(
@@ -4812,33 +5059,29 @@ class FlexibleAgentRuntime:
                 if generations.get(key) != generation or not result.failures:
                     return
                 codes = {item["code"] for item in result.failures}
-                if locale == "zh-CN":
-                    if "request_timeout" in codes:
-                        cause = "菜单同步超时"
-                    elif "connection_unavailable" in codes:
-                        cause = "菜单同步无法连接"
-                    else:
-                        cause = "菜单同步失败"
-                    if result.succeeded:
-                        cause = "部分 Agent 菜单已更新；" + cause
-                    warning = (
-                        f"语言偏好已保存，但{cause}（{result.failure_count} 个 Agent）。"
-                        "稍后会在重连时重试。"
-                    )
+                if "request_timeout" in codes:
+                    cause_key = "language.menu_sync_cause.timeout"
+                elif "connection_unavailable" in codes:
+                    cause_key = "language.menu_sync_cause.unavailable"
                 else:
-                    if "request_timeout" in codes:
-                        cause = "menu synchronization timed out"
-                    elif "connection_unavailable" in codes:
-                        cause = "menu synchronization could not connect"
-                    else:
-                        cause = "menu synchronization failed"
-                    if result.succeeded:
-                        cause = "some Agent menus updated; " + cause
-                    warning = (
-                        f"Language preference was saved, but {cause} for "
-                        f"{result.failure_count} Agent(s). It will retry on reconnect."
-                    )
-                await self._reply_text(update, f"⚠️ {warning}")
+                    cause_key = "language.menu_sync_cause.failed"
+                warning_key = (
+                    "language.menu_sync_warning_partial"
+                    if result.succeeded
+                    else "language.menu_sync_warning"
+                )
+                warning = ui_language.tr(
+                    warning_key,
+                    locale=locale,
+                    cause=ui_language.tr(cause_key, locale=locale),
+                    count=result.failure_count,
+                )
+                await self._reply_text(
+                    update,
+                    f"⚠️ {warning}",
+                    _late_publication_id="%s:language-menu:%s"
+                    % (getattr(update, "update_id", "") or "local", generation),
+                )
 
         tasks = getattr(self, "_language_menu_sync_tasks", None)
         if not isinstance(tasks, set):
@@ -4846,7 +5089,24 @@ class FlexibleAgentRuntime:
             self._language_menu_sync_tasks = tasks
         task = asyncio.create_task(run(), name=f"language-menu-sync:{key}:{generation}")
         tasks.add(task)
-        task.add_done_callback(tasks.discard)
+
+        def finished(done: asyncio.Task) -> None:
+            tasks.discard(done)
+            if done.cancelled():
+                return
+            failure = done.exception()
+            if failure is None:
+                return
+            getattr(
+                self, "logger", logging.getLogger("FlexRuntime.LanguageMenuSync")
+            ).warning(
+                "Language menu sync for chat %s failed after the command returned (%s): %s",
+                key,
+                type(failure).__name__,
+                failure,
+            )
+
+        task.add_done_callback(finished)
 
     async def cmd_language(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
@@ -5865,10 +6125,8 @@ class FlexibleAgentRuntime:
     # ── toggle callback ──────────────────────────────────────────────────────────
     # Handles: tgl:terminal:quiet/activity/debug/raw, tgl:verbose:on/off,
     #          tgl:think:on/off, tgl:commentary:on/off,
-    #          tgl:typing:on/off,
-    #          tgl:mode:fixed/flex,
-    #          tgl:retry:response/prompt, tgl:whisper:small/medium/large,
-    #          tgl:active:on/off/<minutes>, tgl:reboot:min/max/same/<name>
+    #          tgl:typing:on/off, tgl:meter:on/off, tgl:style:on/off,
+    #          tgl:mode:fixed/flex, tgl:reboot:min/max/same/<name>
     async def callback_toggle(self, update: Update, context: Any):
         query = update.callback_query
         if not self._is_authorized_user(query.from_user.id):
@@ -6023,146 +6281,13 @@ class FlexibleAgentRuntime:
                 )
             )
 
-        elif target == "stream":
-            await query.answer(
-                ui_language.tr("menu.stream.moved"),
-                show_alert=True,
-            )
-
         elif target == "mode":
             await runtime_mode.callback_mode_toggle(self, query, value)
-
-        elif target == "retry":
-            await runtime_control.callback_retry_toggle(self, query, value)
-
-        elif target == "whisper":
-            from orchestrator.voice_transcriber import get_transcriber
-            mapping = {"small": "small", "medium": "medium", "large": "large-v3"}
-            new_size = mapping.get(value)
-            if not new_size:
-                await query.answer(
-                    ui_language.tr("menu.whisper.usage"), show_alert=True
-                )
-                return
-            transcriber = get_transcriber()
-            transcriber.model_size = new_size
-            transcriber._model = None
-            await query.edit_message_text(
-                self._whisper_menu_text(new_size),
-                parse_mode="HTML",
-                reply_markup=self._whisper_keyboard(new_size),
-            )
-            await query.answer(
-                ui_language.tr("menu.whisper.notice", size=new_size)
-            )
-
-        elif target == "active":
-            if not self.skill_manager:
-                await query.answer(
-                    ui_language.tr("menu.active.error.manager"), show_alert=True
-                )
-                return
-            if value == "off":
-                self.skill_manager.set_active_heartbeat(self.name, enabled=False)
-                msg = ui_language.tr(
-                    "menu.active.notice.off",
-                    minutes=self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES,
-                )
-            elif value == "on":
-                minutes = self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES
-                self.skill_manager.set_active_heartbeat(
-                    self.name, enabled=True, minutes=minutes
-                )
-                msg = ui_language.tr("menu.active.notice.on", minutes=minutes)
-            else:
-                try:
-                    mins = int(value)
-                    self.skill_manager.set_active_heartbeat(
-                        self.name, enabled=True, minutes=mins
-                    )
-                    msg = ui_language.tr("menu.active.notice.on", minutes=mins)
-                except ValueError:
-                    await query.answer(
-                        ui_language.tr("menu.active.error.minutes"),
-                        show_alert=True,
-                    )
-                    return
-            await query.edit_message_text(
-                self._active_menu_text(notice=msg),
-                parse_mode="HTML",
-                reply_markup=self._active_keyboard(),
-            )
-            await query.answer()
 
         elif target == "reboot":
             return await runtime_reboot.callback(self, update, query, value)
         else:
             await query.answer()
-
-    def _active_keyboard(self) -> InlineKeyboardMarkup:
-        status = self.skill_manager.describe_active_heartbeat(self.name) if self.skill_manager else ""
-        enabled = "OFF" not in status.upper() and "DISABLED" not in status.upper()
-        return InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    selected_label(ui_language.tr("menu.toggle.on"), enabled),
-                    callback_data="tgl:active:on",
-                ),
-                InlineKeyboardButton(
-                    selected_label(ui_language.tr("menu.toggle.off"), not enabled),
-                    callback_data="tgl:active:off",
-                ),
-            ],
-            [
-                InlineKeyboardButton("10m", callback_data="tgl:active:10"),
-                InlineKeyboardButton("30m", callback_data="tgl:active:30"),
-                InlineKeyboardButton("60m", callback_data="tgl:active:60"),
-            ],
-        ])
-
-    def _active_menu_text(self, *, notice: str | None = None) -> str:
-        job = (
-            self.skill_manager.get_active_heartbeat_job(self.name)
-            if self.skill_manager
-            else None
-        )
-        default_minutes = (
-            self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES
-            if self.skill_manager
-            else 10
-        )
-        enabled = bool(job and job.get("enabled"))
-        minutes = max(
-            1,
-            int(
-                (job or {}).get("interval_seconds", default_minutes * 60)
-                // 60
-            ),
-        )
-        current = status_label(enabled) if self.skill_manager else ui_language.tr(
-            "menu.active.unavailable"
-        )
-        facts = [
-            f"<b>{html.escape(ui_language.tr('menu.active.fact_agent'))}</b> · "
-            f"<code>{html.escape(self.name)}</code>",
-            f"<b>{html.escape(ui_language.tr('menu.active.interval'))}</b> · "
-            f"<code>{minutes}</code> {html.escape(ui_language.tr('common.minutes_short'))}",
-        ]
-        if job:
-            facts.append(
-                f"<b>{html.escape(ui_language.tr('menu.active.job'))}</b> · "
-                f"<code>{html.escape(str(job.get('id') or ''))}</code>"
-            )
-        if notice:
-            facts.append(f"✅ {html.escape(str(notice))}")
-        return setting_card(
-            "🫧",
-            "Active continuation",
-            current=f"<b>{html.escape(current)}</b>",
-            facts=facts,
-            consequence=ui_language.tr("menu.active.effect"),
-            action=ui_language.tr("menu.active.action"),
-        )
 
     # ── lifecycle commands ───────────────────────────────────────────────────────
     async def cmd_terminate(self, update: Update, context: Any):
@@ -6584,39 +6709,14 @@ class FlexibleAgentRuntime:
     async def cmd_fork(self, update: Update, context: Any):
         await self._cmd_bridge_handoff(update, context, mode="fork")
 
-    async def cmd_cos(self, update: Update, context: Any):
-        """Chief of Staff: route human-in-the-loop decisions to Lily for precedent-based answers."""
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        if self.name == "lily":
-            await self._reply_text(update, ui_language.tr("cos.self_blocked"))
-            return
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        if not args:
-            await self._reply_text(
-                update,
-                runtime_menu_views.cos_menu_text(enabled=self._cos_enabled),
-                parse_mode="HTML",
-            )
-            return
-        if args[0] == "on":
-            self._cos_enabled = True
-            (self.workspace_dir / ".cos_on").touch()
-            await self._reply_text(update, ui_language.tr("cos.enabled"))
-        elif args[0] == "off":
-            self._cos_enabled = False
-            (self.workspace_dir / ".cos_on").unlink(missing_ok=True)
-            await self._reply_text(update, ui_language.tr("cos.disabled"))
-        else:
-            await self._reply_text(update, ui_language.tr("cos.usage"))
-
     async def cos_query(self, question: str) -> dict[str, Any]:
         """Send a decision query to Lily (Chief of Staff) via hchat and wait for response.
 
+        Explicit bridge callers own the enablement contract; the retired
+        ``/cos`` marker no longer gates this service.
+
         Returns: {"answered": True/False, "response": str or None, "reason": str}
         """
-        if not self._cos_enabled:
-            return {"answered": False, "response": None, "reason": "cos_disabled"}
         if self.name == "lily":
             return {"answered": False, "response": None, "reason": "self_referential"}
 
@@ -6727,7 +6827,6 @@ class FlexibleAgentRuntime:
             "AGENT FYI refresh",
         )
 
-
     async def cmd_sys(self, update, context):
         from orchestrator import runtime_sys_prompts
 
@@ -6835,9 +6934,6 @@ class FlexibleAgentRuntime:
             "usecomputer",
             "Computer-use task",
         )
-
-    async def cmd_usercomputer(self, update, context):
-        await self.cmd_usecomputer(update, context)
 
     async def cmd_browser(self, update, context):
         if not self._is_authorized_user(update.effective_user.id):
@@ -7656,6 +7752,12 @@ class FlexibleAgentRuntime:
         args_text = parts[1].strip() if len(parts) > 1 else ""
         await runtime_nudge.handle_nudge_command(self, update, args_text)
 
+    async def cmd_config(self, update: Update, context: Any):
+        """Configure HERV3 Providers through the single admin backend."""
+        from orchestrator.commands import config_her
+
+        await config_her.config_command(self, update, context)
+
     async def cmd_superloop(self, update: Update, context: Any):
         """Create/manage recording-first superloops."""
         if not self._is_authorized_user(update.effective_user.id):
@@ -7666,93 +7768,6 @@ class FlexibleAgentRuntime:
         parts = raw.split(None, 1)
         args_text = parts[1].strip() if len(parts) > 1 else ""
         await runtime_superloop.handle_superloop_command(self, update, args_text)
-
-    def _whisper_keyboard(self, current: str) -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.whisper.small"), current == "small"),
-                callback_data="tgl:whisper:small",
-            ),
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.whisper.medium"), current == "medium"),
-                callback_data="tgl:whisper:medium",
-            ),
-            InlineKeyboardButton(
-                selected_label(
-                    ui_language.tr("menu.whisper.large"),
-                    current.startswith("large"),
-                ),
-                callback_data="tgl:whisper:large",
-            ),
-        ]])
-
-    def _whisper_menu_text(self, current: str) -> str:
-        return setting_card(
-            "🎙️",
-            "Whisper transcription",
-            current=f"<code>{html.escape(current)}</code>",
-            facts=[
-                f"<b>{html.escape(ui_language.tr('common.scope'))}</b> · "
-                f"{html.escape(ui_language.tr('menu.whisper.scope'))}"
-            ],
-            consequence=ui_language.tr("menu.whisper.effect"),
-            action=ui_language.tr("menu.whisper.action"),
-        )
-
-    async def cmd_whisper(self, update: Update, context: Any):
-        """Set the local voice transcription model size.
-
-        Usage:
-          /whisper                -> show current
-          /whisper small          -> faster, less accurate
-          /whisper medium         -> balanced
-          /whisper large          -> best accuracy (largest download/slowest)
-
-        Notes:
-        - This controls **local** transcription of Telegram voice/audio messages.
-        - Changes take effect in the isolated helper on the next transcription.
-        """
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-
-        from orchestrator.voice_transcriber import get_transcriber
-
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        transcriber = get_transcriber()
-
-        if not args:
-            cur = transcriber.model_size
-            await self._reply_text(
-                update,
-                self._whisper_menu_text(cur),
-                parse_mode="HTML",
-                reply_markup=self._whisper_keyboard(cur),
-            )
-            return
-
-        value = args[0]
-        mapping = {
-            "small": "small",
-            "medium": "medium",
-            # In Whisper naming, the common best-performing option is large-v3.
-            "large": "large-v3",
-            "large-v3": "large-v3",
-        }
-        if value not in mapping:
-            await self._reply_text(update, ui_language.tr("menu.whisper.usage"))
-            return
-
-        new_size = mapping[value]
-        # Reset model so it reloads with the new size on next use.
-        transcriber.model_size = new_size
-        transcriber._model = None
-
-        await self._reply_text(
-            update,
-            self._whisper_menu_text(new_size),
-            parse_mode="HTML",
-            reply_markup=self._whisper_keyboard(new_size),
-        )
 
     async def _invoke_prompt_skill_from_command(self, update: Update, skill_id: str, args: list[str]):
         if not self.skill_manager:
@@ -8171,20 +8186,39 @@ class FlexibleAgentRuntime:
                 update, ui_language.tr("jobs.scheduler_unconfigured")
             )
             return
-        if not args or args[0].strip().lower() in {"list", "show"}:
+        # ``list all`` / ``run all <task>`` are the instance-wide forms the
+        # control panel offers; the bare forms stay on this Agent.  Mirrors
+        # ``/jobs all`` so both panels use one wording for one idea.
+        raw = [str(item) for item in (args or [])]
+        words = [item.strip().lower() for item in raw]
+        if not raw or words[0] in {"list", "show"}:
             from orchestrator.runtime_jobs import _build_jobs_with_buttons
-            text, markup = _build_jobs_with_buttons(self, self.name, self.skill_manager, filter_agent=self.name)
+            instance_wide = words[1:2] == ["all"]
+            text, markup = _build_jobs_with_buttons(
+                self,
+                self.name,
+                self.skill_manager,
+                filter_agent=None if instance_wide else self.name,
+            )
             await self._reply_text(update, text, parse_mode="HTML", reply_markup=markup)
             return
-        if args[0].strip().lower() != "run" or len(args) < 2:
+        if words[0] != "run":
             await self._reply_text(
                 update,
                 ui_language.tr("jobs.usage_kind", kind=kind),
             )
             return
-        task_id = args[1].strip()
+        instance_wide = words[1:2] == ["all"]
+        offset = 2 if instance_wide else 1
+        if len(raw) <= offset or not raw[offset].strip():
+            await self._reply_text(
+                update,
+                ui_language.tr("jobs.usage_kind", kind=kind),
+            )
+            return
+        task_id = raw[offset].strip()
         job = self.skill_manager.get_job(kind, task_id)
-        if not job or job.get("agent") != self.name:
+        if not job or (not instance_wide and job.get("agent") != self.name):
             await self._reply_text(
                 update,
                 ui_language.tr(
@@ -8194,11 +8228,89 @@ class FlexibleAgentRuntime:
                 ),
             )
             return
+        owner = str(job.get("agent") or "")
+        if instance_wide and owner and owner != self.name:
+            # A global action starts another Agent's job in *that* Agent's own
+            # scope; this runtime only routes it and reports the outcome.
+            await self._run_remote_job(
+                update, owner, job, kind=kind, task_id=task_id
+            )
+            return
         await self._reply_text(
             update,
             ui_language.tr("jobs.running_kind", kind=kind, task_id=task_id),
         )
         await self._run_job_now(job, kind=kind)
+
+    async def _run_remote_job(
+        self,
+        update: Update,
+        owner: str,
+        job: dict[str, Any],
+        *,
+        kind: str,
+        task_id: str,
+    ) -> None:
+        """Start another Agent's job through its runtime and report the result.
+
+        Inside a Worker the owning Agent is a reference routed by the Core, so
+        the dispatch is awaited through that reference.  Whatever comes back
+        is reported as-is: a refused or failed dispatch must never look like a
+        started job.
+        """
+
+        kernel = getattr(self, "orchestrator", None)
+        runtime_map = getattr(kernel, "_runtime_map", None)
+        target_runtime = (
+            runtime_map().get(owner) if callable(runtime_map) else None
+        )
+        if target_runtime is None:
+            await self._reply_text(
+                update, ui_language.tr("jobs.agent_offline", agent=owner)
+            )
+            return
+        runner = getattr(target_runtime, "_run_job_now", None)
+        if not callable(runner):
+            await self._reply_text(
+                update, ui_language.tr("jobs.agent_offline", agent=owner)
+            )
+            return
+        try:
+            outcome = await runner(job, kind=kind)
+        except Exception as exc:
+            await self._reply_text(
+                update,
+                ui_language.tr(
+                    "jobs.run_unconfirmed",
+                    kind=kind,
+                    task_id=task_id,
+                    agent=owner,
+                    reason=type(exc).__name__,
+                ),
+            )
+            return
+        started = True
+        detail = ""
+        if isinstance(outcome, (tuple, list)) and outcome:
+            started = bool(outcome[0])
+            if len(outcome) > 1:
+                detail = str(outcome[1] or "")
+        if not started:
+            await self._reply_text(
+                update,
+                ui_language.tr(
+                    "jobs.run_unconfirmed",
+                    kind=kind,
+                    task_id=task_id,
+                    agent=owner,
+                    reason=detail.strip() or kind,
+                ),
+            )
+            return
+        await self._reply_text(
+            update,
+            ui_language.tr("jobs.running_kind", kind=kind, task_id=task_id),
+        )
 
     async def cmd_cron(self, update: Update, context: Any):
         await self._handle_job_command(update, "cron", list(context.args or []))
@@ -8686,30 +8798,228 @@ class FlexibleAgentRuntime:
         )
 
     def _style_enabled(self) -> bool:
-        return final_style_policy.get_enabled(self)
+        return self._style_settings().enabled
+
+    def _style_settings(self) -> final_style_policy.FinalStyleSettings:
+        """Read the whole presentation policy; a broken file reads as off."""
+
+        try:
+            return final_style_policy.read_settings(self)
+        except Exception:  # noqa: BLE001 - a menu must never crash on bad state
+            return final_style_policy.DISABLED
+
+    def _style_model_options(self) -> list[dict[str, str]]:
+        """Every Provider/model this Agent's HERV3 configuration can select.
+
+        The list is derived from the running configuration on every render, so
+        it follows providers being added, removed or losing their key. No model
+        name is ever hardcoded here.
+        """
+
+        try:
+            options = self.backend_manager.get_her_v3_provider_options()
+        except Exception:  # noqa: BLE001 - configuration drift must not break the menu
+            return []
+        entries: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for option in options:
+            if not option.get("available"):
+                continue
+            provider_id = str(option.get("provider_id") or "").strip()
+            engine = str(option.get("engine") or "").strip()
+            # The adapter label is shared by every Provider that runs on that
+            # adapter: the real catalogue labels both vllm_lan and relay_cloud
+            # "OpenAI-compatible", so a button built from it cannot say which
+            # endpoint it selects.  The configured Provider name is the
+            # identity a user recognises; an adapter-only entry (legacy
+            # engine selection) has no separate Provider and keeps the label.
+            provider_label = str(option.get("name") or "").strip() or str(
+                option.get("label") or option.get("provider_id") or engine
+            ).strip()
+            for raw_model in option.get("models") or []:
+                model = str(raw_model or "").strip()
+                if not model:
+                    continue
+                # Two Providers may offer the same model through the same
+                # adapter. They stay separate choices: the identity is the
+                # Provider, and only a legacy entry without an id falls back
+                # to the adapter name.
+                key = (provider_id.casefold() or engine.casefold(), model)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entry = {
+                    "provider_id": provider_id,
+                    "engine": engine,
+                    "model": model,
+                    "label": f"{provider_label} · {model}",
+                }
+                entry["token"] = self._style_choice_token(entry)
+                entries.append(entry)
+        return entries
+
+    @staticmethod
+    def _style_choice_token(entry: Mapping[str, str]) -> str:
+        """A stable, short identity for one catalogue choice.
+
+        Buttons carry this instead of their position: a list that changed
+        between rendering and tapping must not turn "Provider A + model" into
+        "Provider B + model".  An unknown token means the choice is stale.
+        """
+
+        identity = "\u0000".join(
+            (
+                str(entry.get("provider_id") or "").casefold(),
+                str(entry.get("engine") or "").casefold(),
+                str(entry.get("model") or ""),
+            )
+        )
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _style_option_matches(
+        option: Mapping[str, str],
+        choice: final_style_policy.FinalStyleModel,
+    ) -> bool:
+        if not choice.is_fixed:
+            return False
+        if option.get("model") != choice.model:
+            return False
+        engine = str(option.get("engine") or "").strip().casefold()
+        if choice.engine and engine != choice.engine.strip().casefold():
+            return False
+        provider_id = str(option.get("provider_id") or "").strip()
+        if choice.provider_id and provider_id and provider_id != choice.provider_id:
+            return False
+        return True
+
+    def _style_find_entry(
+        self, model: final_style_policy.FinalStyleModel
+    ) -> dict[str, str] | None:
+        """The catalogue entry a saved choice names, when it is still there.
+
+        An identified choice is matched by Provider id only: a different
+        Provider that happens to run the same model on the same adapter is not
+        the saved endpoint and must not be displayed as if it were.
+        """
+
+        if not model.is_fixed:
+            return None
+        entries = self._style_model_options()
+        provider_id = str(model.provider_id or "").strip().casefold()
+        if provider_id:
+            for entry in entries:
+                if (
+                    entry["model"] == model.model
+                    and str(entry.get("provider_id") or "").strip().casefold()
+                    == provider_id
+                ):
+                    return entry
+            return None
+        for entry in entries:
+            if self._style_option_matches(entry, model):
+                return entry
+        return None
+
+    def _style_model_label(
+        self, settings: final_style_policy.FinalStyleSettings
+    ) -> str:
+        if not settings.model.is_fixed:
+            return ui_language.tr("menu.style.model.follow")
+        # Show the same wording the models menu shows, so the current state and
+        # the saved receipt name the Provider the user actually picked instead
+        # of the adapter the model happens to run on.
+        entry = self._style_find_entry(settings.model)
+        if entry is not None:
+            return entry["label"]
+        return settings.model.identity
+
+    @staticmethod
+    def _style_preset_label(value: str, kind: str) -> str:
+        if not value:
+            return ui_language.tr("common.default")
+        return ui_language.tr(f"menu.style.{kind}.{value}")
+
+    def _style_prompt_summary(self, prompt: str) -> str:
+        text = str(prompt or "").strip()
+        if not text:
+            return ui_language.tr("menu.style.prompt.empty")
+        compact = " ".join(text.split())
+        if len(compact) > 80:
+            compact = compact[:80].rstrip() + "…"
+        return compact
 
     def _style_keyboard(self) -> InlineKeyboardMarkup:
-        enabled = self._style_enabled()
-        return InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.toggle.on"), enabled),
-                callback_data="tgl:style:on",
-            ),
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.toggle.off"), not enabled),
-                callback_data="tgl:style:off",
-            ),
-        ]])
+        settings = self._style_settings()
+        enabled = settings.enabled
+        follow = not settings.model.is_fixed
+
+        def preset_row(kind: str, values: tuple[str, ...]) -> list[InlineKeyboardButton]:
+            return [
+                InlineKeyboardButton(
+                    selected_label(ui_language.tr(f"menu.style.{kind}.{value}"), getattr(settings, kind) == value),
+                    callback_data=f"style:{kind}:{value}",
+                )
+                for value in values
+            ]
+
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    selected_label(ui_language.tr("menu.toggle.on"), enabled),
+                    callback_data="style:toggle:on",
+                ),
+                InlineKeyboardButton(
+                    selected_label(ui_language.tr("menu.toggle.off"), not enabled),
+                    callback_data="style:toggle:off",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    selected_label(
+                        ui_language.tr("menu.style.model.follow"), follow
+                    ),
+                    callback_data="style:model:follow",
+                ),
+                InlineKeyboardButton(
+                    ui_language.tr("menu.style.model.choose"),
+                    callback_data="style:models:list",
+                ),
+            ],
+            preset_row("length", final_style_policy.STYLE_LENGTHS),
+            preset_row("detail", final_style_policy.STYLE_DETAIL_MODES),
+            [
+                InlineKeyboardButton(
+                    ui_language.tr("menu.style.prompt.view"),
+                    callback_data="style:prompt:view",
+                ),
+                InlineKeyboardButton(
+                    ui_language.tr("menu.style.prompt.clear"),
+                    callback_data="style:prompt:clear",
+                ),
+                InlineKeyboardButton(
+                    ui_language.tr("menu.style.reset"),
+                    callback_data="style:reset:all",
+                ),
+            ],
+        ])
 
     def _style_menu_text(self) -> str:
-        enabled = self._style_enabled()
+        settings = self._style_settings()
+        enabled = settings.enabled
         return setting_card(
             "✨",
             "Final answer style",
             current=f"<b>{status_label(enabled)}</b>",
             facts=[
-                f"<b>{html.escape(ui_language.tr('common.default'))}</b> · "
-                f"<code>{html.escape(ui_language.tr('common.off'))}</code>",
+                f"<b>{html.escape(ui_language.tr('menu.style.model'))}</b> · "
+                f"{html.escape(self._style_model_label(settings))}",
+                f"<b>{html.escape(ui_language.tr('menu.style.length'))}</b> · "
+                f"{html.escape(self._style_preset_label(settings.length, 'length'))}",
+                f"<b>{html.escape(ui_language.tr('menu.style.detail'))}</b> · "
+                f"{html.escape(self._style_preset_label(settings.detail, 'detail'))}",
+                f"<b>{html.escape(ui_language.tr('menu.style.prompt'))}</b> · "
+                f"{html.escape(self._style_prompt_summary(settings.custom_prompt))}",
                 f"<b>{html.escape(ui_language.tr('common.scope'))}</b> · "
                 f"{html.escape(ui_language.tr('menu.style.scope'))}",
                 f"<b>{html.escape(ui_language.tr('common.saved'))}</b> · "
@@ -8721,43 +9031,56 @@ class FlexibleAgentRuntime:
             action=ui_language.tr("menu.setting.immediate_persistent_reboot"),
         )
 
-    def _herv2_enabled(self) -> bool:
-        return bool(
-            telegram_stream_policy.get_display_preference(self, "herv2", default=False)
-        )
+    def _style_models_text(self) -> str:
+        settings = self._style_settings()
+        entries = self._style_model_options()
+        lines = [
+            card_title("🤖", "Final style model"),
+            "",
+            f"<b>{html.escape(ui_language.tr('menu.style.models.current'))}</b> · "
+            f"{html.escape(self._style_model_label(settings))}",
+        ]
+        if not entries:
+            lines.extend(["", ui_language.tr("menu.style.models.empty")])
+            return "\n".join(lines)
+        lines.append("")
+        for index, entry in enumerate(entries, start=1):
+            marker = " ✓" if self._style_option_matches(entry, settings.model) else ""
+            lines.append(f"{index}. {html.escape(entry['label'])}{marker}")
+        return "\n".join(lines)
 
-    def _herv2_keyboard(self) -> InlineKeyboardMarkup:
-        enabled = self._herv2_enabled()
-        return InlineKeyboardMarkup([[
+    def _style_models_keyboard(self) -> InlineKeyboardMarkup:
+        settings = self._style_settings()
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton(
+                    selected_label(
+                        ui_language.tr("menu.style.model.follow"),
+                        not settings.model.is_fixed,
+                    ),
+                    callback_data="style:model:follow",
+                )
+            ]
+        ]
+        for entry in self._style_model_options():
+            rows.append([
+                InlineKeyboardButton(
+                    selected_label(
+                        entry["label"],
+                        self._style_option_matches(entry, settings.model),
+                    ),
+                    # The token names this exact Provider and model. A tap
+                    # after the list changed refreshes the menu instead of
+                    # silently saving whatever now sits in that slot.
+                    callback_data=f"style:pick:{entry['token']}",
+                )
+            ])
+        rows.append([
             InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.toggle.on"), enabled),
-                callback_data="tgl:herv2:on",
-            ),
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.toggle.off"), not enabled),
-                callback_data="tgl:herv2:off",
-            ),
-        ]])
-
-    def _herv2_menu_text(self) -> str:
-        enabled = self._herv2_enabled()
-        return setting_card(
-            "🧭",
-            "HERV3 runtime report",
-            current=f"<b>{status_label(enabled)}</b>",
-            facts=[
-                f"<b>{html.escape(ui_language.tr('common.default'))}</b> · "
-                f"<code>{html.escape(ui_language.tr('common.off'))}</code>",
-                f"<b>{html.escape(ui_language.tr('common.scope'))}</b> · "
-                f"{html.escape(ui_language.tr('menu.herv2.scope'))}",
-                f"<b>{html.escape(ui_language.tr('common.saved'))}</b> · "
-                f"{html.escape(ui_language.tr('menu.setting.workspace'))}",
-            ],
-            consequence=ui_language.tr(
-                "menu.herv2.enabled" if enabled else "menu.herv2.disabled"
-            ),
-            action=ui_language.tr("menu.setting.immediate_persistent_reboot"),
-        )
+                back_label(), callback_data="style:menu:main"
+            )
+        ])
+        return InlineKeyboardMarkup(rows)
 
     async def cmd_meter(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
@@ -8848,19 +9171,7 @@ class FlexibleAgentRuntime:
             reply_markup=self._meter_keyboard(),
         )
 
-    async def cmd_style(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        if len(args) > 1 or (args and args[0] not in {"on", "off", "status"}):
-            await self._reply_text(
-                update,
-                ui_language.tr("menu.style.usage"),
-                parse_mode="HTML",
-            )
-            return
-        if args and args[0] in {"on", "off"}:
-            final_style_policy.set_enabled(self, args[0] == "on")
+    async def _reply_style_menu(self, update: Update) -> None:
         await self._reply_text(
             update,
             self._style_menu_text(),
@@ -8868,57 +9179,287 @@ class FlexibleAgentRuntime:
             reply_markup=self._style_keyboard(),
         )
 
-    async def cmd_herv2(self, update: Update, context: Any):
+    async def _reply_style_models(self, update: Update) -> None:
+        await self._reply_text(
+            update,
+            self._style_models_text(),
+            parse_mode="HTML",
+            reply_markup=self._style_models_keyboard(),
+        )
+
+    async def _style_select_model(
+        self, selector: str, *, allow_index: bool = True
+    ) -> str:
+        """Select a configured rewrite model by token, list number or name.
+
+        Returns ``saved``, ``unknown`` or ``ambiguous``.  The name form needs
+        ``provider:model`` (or ``adapter:model``) whenever two Providers offer
+        the same model; a bare model name is accepted only when it names one
+        choice, so an ambiguous name is reported instead of guessed.
+
+        ``allow_index`` is for the typed command: ``/style model 3`` means the
+        third row of the list it just showed.  A button never uses it: its
+        payload is a stable identity token, which may consist of digits only
+        and must not be re-read as a position.
+        """
+
+        entries = self._style_model_options()
+        choice: final_style_policy.FinalStyleModel | None = None
+        matches: list[dict[str, str]] = []
+        value = selector.strip()
+        if allow_index and value.isdigit():
+            index = int(value)
+            if 1 <= index <= len(entries):
+                entry = entries[index - 1]
+                choice = final_style_policy.FinalStyleModel(
+                    mode=final_style_policy.STYLE_MODEL_FIXED,
+                    engine=entry["engine"],
+                    model=entry["model"],
+                    provider_id=entry["provider_id"],
+                )
+        else:
+            wanted = value.casefold()
+            matches = [
+                entry
+                for entry in entries
+                if wanted in {
+                    str(entry.get("token") or "").casefold(),
+                    f"{entry['engine']}:{entry['model']}".casefold(),
+                    f"{entry['provider_id']}:{entry['model']}".casefold(),
+                    entry["model"].casefold(),
+                    entry["label"].casefold(),
+                }
+            ]
+            if len(matches) == 1:
+                entry = matches[0]
+                choice = final_style_policy.FinalStyleModel(
+                    mode=final_style_policy.STYLE_MODEL_FIXED,
+                    engine=entry["engine"],
+                    model=entry["model"],
+                    provider_id=entry["provider_id"],
+                )
+        if choice is None:
+            return "ambiguous" if len(matches) > 1 else "unknown"
+        final_style_policy.set_model(self, choice)
+        return "saved"
+
+    async def cmd_style(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
             return
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        current = self._herv2_enabled()
-        if len(args) > 1 or (args and args[0] not in {"on", "off", "status"}):
+        raw = [str(item) for item in (context.args or [])]
+        words = [item.strip() for item in raw if item.strip()]
+        head = words[0].casefold() if words else ""
+        try:
+            if head == "prompt":
+                remainder = " ".join(raw).split(None, 1)
+                text = remainder[1].strip() if len(remainder) > 1 else ""
+                if text.casefold() == "clear":
+                    final_style_policy.set_custom_prompt(self, None)
+                    await self._reply_text(
+                        update,
+                        ui_language.tr("menu.style.prompt.cleared"),
+                        parse_mode="HTML",
+                    )
+                    return
+                if text:
+                    final_style_policy.set_custom_prompt(self, text)
+                    await self._reply_text(
+                        update,
+                        ui_language.tr("menu.style.prompt.saved"),
+                        parse_mode="HTML",
+                    )
+                    return
+                settings = self._style_settings()
+                await self._reply_text(
+                    update,
+                    ui_language.tr(
+                        "menu.style.prompt.current",
+                        prompt=html.escape(
+                            settings.custom_prompt
+                            or ui_language.tr("menu.style.prompt.empty")
+                        ),
+                    ),
+                    parse_mode="HTML",
+                )
+                return
+            if head == "model":
+                selectors = words[1:]
+                if not selectors:
+                    await self._reply_style_models(update)
+                    return
+                selector = selectors[0].casefold()
+                if len(selectors) == 1 and selector in {
+                    "follow",
+                    "follow_main",
+                    "main",
+                    "default",
+                }:
+                    final_style_policy.set_model(self, None)
+                    await self._reply_style_menu(update)
+                    return
+                status = await self._style_select_model(" ".join(selectors))
+                if status != "saved":
+                    await self._reply_text(
+                        update,
+                        ui_language.tr(
+                            "menu.style.model.ambiguous"
+                            if status == "ambiguous"
+                            else "menu.style.model.unknown"
+                        ),
+                        parse_mode="HTML",
+                    )
+                    await self._reply_style_models(update)
+                    return
+                await self._reply_style_menu(update)
+                return
+            if head in {"length", "detail"}:
+                values = words[1:]
+                if not values:
+                    await self._reply_text(
+                        update,
+                        ui_language.tr("menu.style.usage"),
+                        parse_mode="HTML",
+                    )
+                    return
+                value = values[0].casefold()
+                cleared = value in {"default", "none", "off", "clear"}
+                if head == "length":
+                    final_style_policy.set_length(self, None if cleared else value)
+                else:
+                    final_style_policy.set_detail(self, None if cleared else value)
+                await self._reply_style_menu(update)
+                return
+            if head == "reset":
+                final_style_policy.reset_preferences(self)
+                await self._reply_text(
+                    update,
+                    ui_language.tr("menu.style.reset.done"),
+                    parse_mode="HTML",
+                )
+                await self._reply_style_menu(update)
+                return
+            if words and head not in {"on", "off", "status"}:
+                await self._reply_text(
+                    update,
+                    ui_language.tr("menu.style.usage"),
+                    parse_mode="HTML",
+                )
+                return
+            if head in {"on", "off"}:
+                final_style_policy.set_enabled(self, head == "on")
+            await self._reply_style_menu(update)
+        except final_style_policy.FinalStyleConflictError:
             await self._reply_text(
                 update,
-                ui_language.tr("menu.herv2.usage"),
+                ui_language.tr("menu.style.conflict"),
                 parse_mode="HTML",
             )
-            return
-        if args and args[0] == "on":
-            enabled = True
-        elif args and args[0] == "off":
-            enabled = False
-        else:
-            enabled = current
-        if args and args[0] in {"on", "off"}:
-            telegram_stream_policy.set_display_preference(self, "herv2", enabled)
-            self._herv2 = enabled
-        await self._reply_text(
-            update,
-            self._herv2_menu_text(),
-            parse_mode="HTML",
-            reply_markup=self._herv2_keyboard(),
-        )
+        except final_style_policy.FinalStylePreferenceError:
+            await self._reply_text(
+                update,
+                ui_language.tr("menu.style.usage"),
+                parse_mode="HTML",
+            )
 
-    async def cmd_stream(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
+    async def callback_style(self, update: Update, context: Any):
+        query = update.callback_query
+        if not self._is_authorized_user(query.from_user.id):
+            await query.answer()
             return
-        await self._reply_text(
-            update,
-            (
-                f"📡 <b>{ui_language.tr('stream.retired_title')}</b>\n\n"
-                f"{ui_language.tr('stream.retired_effect')}\n\n"
-                f"{ui_language.tr('stream.retired_delivery')}"
-            ),
-            parse_mode="HTML",
-        )
-
-    async def cmd_preview(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            await query.answer()
             return
-        await self._reply_text(
-            update,
-            (
-                f"👁️ <b>{ui_language.tr('preview.retired_title')}</b>\n\n"
-                f"{ui_language.tr('preview.retired_effect')}"
-            ),
+        action = parts[1]
+        value = ":".join(parts[2:])
+        try:
+            if action == "toggle":
+                enabled = value == "on"
+                final_style_policy.set_enabled(self, enabled)
+                await query.answer(
+                    ui_language.tr(
+                        "menu.style.changed", state=status_label(enabled)
+                    )
+                )
+            elif action == "model" and value == "follow":
+                final_style_policy.set_model(self, None)
+                await query.answer(
+                    ui_language.tr(
+                        "menu.style.model.saved",
+                        model=ui_language.tr("menu.style.model.follow"),
+                    )
+                )
+            elif action == "models" and value == "list":
+                await query.answer()
+                await query.edit_message_text(
+                    self._style_models_text(),
+                    parse_mode="HTML",
+                    reply_markup=self._style_models_keyboard(),
+                )
+                return
+            elif action == "pick":
+                # A button payload is a token, never a position.
+                picked = await self._style_select_model(value, allow_index=False)
+                if picked != "saved":
+                    await query.answer(
+                        ui_language.tr("menu.style.models.stale"), show_alert=True
+                    )
+                    await query.edit_message_text(
+                        self._style_models_text(),
+                        parse_mode="HTML",
+                        reply_markup=self._style_models_keyboard(),
+                    )
+                    return
+                settings = self._style_settings()
+                await query.answer(
+                    ui_language.tr(
+                        "menu.style.model.saved",
+                        model=self._style_model_label(settings),
+                    )
+                )
+            elif action in {"length", "detail"}:
+                if action == "length":
+                    final_style_policy.set_length(self, value)
+                else:
+                    final_style_policy.set_detail(self, value)
+                await query.answer(
+                    ui_language.tr(
+                        "menu.style.preset.saved",
+                        value=self._style_preset_label(value, action),
+                    )
+                )
+            elif action == "prompt" and value == "view":
+                settings = self._style_settings()
+                await query.answer(
+                    self._style_prompt_summary(settings.custom_prompt),
+                    show_alert=True,
+                )
+                return
+            elif action == "prompt" and value == "clear":
+                final_style_policy.set_custom_prompt(self, None)
+                await query.answer(ui_language.tr("menu.style.prompt.cleared"))
+            elif action == "reset":
+                final_style_policy.reset_preferences(self)
+                await query.answer(ui_language.tr("menu.style.reset.done"))
+            elif action == "menu":
+                await query.answer()
+            else:
+                await query.answer()
+                return
+        except final_style_policy.FinalStyleConflictError:
+            await query.answer(
+                ui_language.tr("menu.style.conflict"), show_alert=True
+            )
+            return
+        except final_style_policy.FinalStylePreferenceError:
+            await query.answer(
+                ui_language.tr("menu.style.usage"), show_alert=True
+            )
+            return
+        await query.edit_message_text(
+            self._style_menu_text(),
             parse_mode="HTML",
+            reply_markup=self._style_keyboard(),
         )
 
     async def cmd_jobs(self, update: Update, context: Any):
@@ -9095,9 +9636,6 @@ class FlexibleAgentRuntime:
             parse_hchat_draft,
             validate_hchat_target_format,
         )
-        from orchestrator.wrapper_mode import passthrough_result
-
-        wrapper_result = passthrough_result(core_raw or "", fallback_reason="hchat_runtime_delivery")
         try:
             request_metadata = (
                 item.request_metadata if isinstance(item.request_metadata, Mapping) else {}
@@ -9122,7 +9660,6 @@ class FlexibleAgentRuntime:
                 core_raw=core_raw,
                 visible_text=visible_text,
                 completion_path=completion_path,
-                wrapper_result=wrapper_result,
             )
             await self._notify_request_listeners(
                 item.request_id,
@@ -9139,7 +9676,6 @@ class FlexibleAgentRuntime:
             return runtime_pipeline.SuccessfulResponse(
                 display_text=core_raw or "",
                 visible_text=visible_text,
-                wrapper_result=wrapper_result,
             )
 
         sender = getattr(self, "_hchat_draft_sender", None)
@@ -9235,7 +9771,6 @@ class FlexibleAgentRuntime:
             core_raw=core_raw,
             visible_text=visible_text,
             completion_path=completion_path,
-            wrapper_result=wrapper_result,
         )
         await self._notify_request_listeners(
             item.request_id,
@@ -9260,7 +9795,6 @@ class FlexibleAgentRuntime:
         return runtime_pipeline.SuccessfulResponse(
             display_text=core_raw or "",
             visible_text=visible_text,
-            wrapper_result=wrapper_result,
         )
 
     # ── /group ────────────────────────────────────────────────────────────────
@@ -9284,42 +9818,6 @@ class FlexibleAgentRuntime:
         from orchestrator import runtime_groups
 
         await runtime_groups.callback_group(self, update, context)
-
-    # ── /usage ────────────────────────────────────────────────────────────────
-
-    async def cmd_usage(self, update: Update, context: Any):
-        from orchestrator import runtime_usage
-
-        await runtime_usage.cmd_usage(self, update, context)
-
-    async def cmd_token(self, update: Update, context: Any):
-        from orchestrator import runtime_usage
-
-        await runtime_usage.cmd_token(self, update, context)
-
-    async def cmd_logo(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        from orchestrator.frontend_connector_registry import (
-            get_connector_customization,
-        )
-
-        # Local command admission supplies the verified Connector identity;
-        # native Telegram callbacks have no such local command context.
-        connector_id = getattr(context, "frontend_connector_id", None) or "telegram"
-        customization = get_connector_customization(
-            connector_id,
-            kind="command_override",
-            key="logo",
-        )
-        if customization and customization["route"] == "connector_local":
-            await self._reply_text(update, ui_language.tr("runtime.logo_terminal_only"))
-            return
-        import asyncio
-        from orchestrator.runtime_display import _show_logo_animation
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, _show_logo_animation)
-        await self._reply_text(update, ui_language.tr("runtime.logo_displayed"))
 
     async def cmd_backend(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
@@ -9476,88 +9974,6 @@ class FlexibleAgentRuntime:
             f"Handoff restore [{exchange_count} exchanges]",
             skip_memory_injection=True,
         )
-
-    async def cmd_ticket(self, update: Update, context: Any):
-        """Submit an IT support ticket. Usage: /ticket <description>"""
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        from orchestrator.ticket_manager import (
-            create_ticket, format_ticket_notification,
-            list_tickets, _resolve_tickets_dir,
-        )
-
-        args_text = " ".join(context.args).strip() if context.args else ""
-
-        # /ticket with no args → list open tickets
-        if not args_text:
-            tickets_dir = _resolve_tickets_dir(self.global_config.project_root)
-            open_tickets = list_tickets(tickets_dir, "open")
-            ip_tickets = list_tickets(tickets_dir, "in_progress")
-            await self._reply_text(
-                update,
-                runtime_menu_views.ticket_list_text(open_tickets, ip_tickets),
-                parse_mode="HTML",
-            )
-            return
-
-        # Create the ticket (program-driven, no LLM needed)
-        instance = str(getattr(self.global_config, "instance_id", None) or "HASHI").upper()
-        ticket = create_ticket(
-            project_root=self.global_config.project_root,
-            source_agent=self.name,
-            source_instance=instance,
-            workspace_dir=self.workspace_dir,
-            summary=args_text,
-        )
-
-        # Confirm to the submitting agent
-        await self._reply_text(
-            update,
-            ui_language.tr("ticket.created", ticket_id=ticket["ticket_id"]),
-        )
-
-        # Notify Arale via bridge (local) or hchat (cross-instance)
-        notification = format_ticket_notification(ticket)
-        orchestrator = getattr(self, "orchestrator", None)
-        notified = False
-
-        if orchestrator is not None:
-            # Try to deliver via bridge to arale's runtime (same instance)
-            for rt in getattr(orchestrator, "runtimes", []):
-                if getattr(rt, "name", "") == "arale" and hasattr(rt, "enqueue_api_text"):
-                    try:
-                        await rt.enqueue_api_text(
-                            f"[TICKET RECEIVED]\n{notification}\n\n"
-                            f"Ticket file: {self.global_config.project_root / 'tickets' / 'open' / (ticket['ticket_id'] + '.json')}\n"
-                            f"Please investigate and resolve per IT support protocol.",
-                            source=f"ticket:{ticket['ticket_id']}",
-                            deliver_to_telegram=True,
-                        )
-                        notified = True
-                    except Exception as e:
-                        self.logger.warning(f"Failed to notify arale via bridge: {e}")
-                    break
-
-        if not notified:
-            # Arale not on this instance — deliver via hchat (real-time cross-instance)
-            try:
-                from tools.hchat_send import send_hchat
-                hchat_text = (
-                    f"[TICKET RECEIVED]\n{notification}\n\n"
-                    f"Ticket file: {self.global_config.project_root / 'tickets' / 'open' / (ticket['ticket_id'] + '.json')}\n"
-                    f"Please investigate and resolve per IT support protocol."
-                )
-                ok = send_hchat("arale", self.name, hchat_text)
-                if ok:
-                    notified = True
-                    self.logger.info(f"Ticket {ticket['ticket_id']} notified to arale via hchat.")
-                else:
-                    self.logger.warning(f"Ticket {ticket['ticket_id']} hchat delivery to arale failed. Arale may be offline.")
-            except Exception as e:
-                self.logger.warning(f"Failed to notify arale via hchat: {e}")
-
-        if not notified:
-            self.logger.warning(f"Ticket {ticket['ticket_id']} created but could not notify arale. She will pick it up on next patrol.")
 
     async def cmd_park(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
@@ -9731,69 +10147,10 @@ class FlexibleAgentRuntime:
             ui_language.tr("park.loading", slot=slot_id, title=title),
         )
 
-    async def cmd_active(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        if not self.skill_manager:
-            await self._reply_text(
-                update, ui_language.tr("menu.active.error.manager")
-            )
-            return
-
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        if not args:
-            await self._reply_text(
-                update,
-                self._active_menu_text(),
-                parse_mode="HTML",
-                reply_markup=self._active_keyboard(),
-            )
-            return
-
-        mode = args[0]
-        if mode == "off":
-            self.skill_manager.set_active_heartbeat(self.name, enabled=False)
-            message = ui_language.tr(
-                "menu.active.notice.off",
-                minutes=self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES,
-            )
-            await self._reply_text(
-                update,
-                self._active_menu_text(notice=message),
-                parse_mode="HTML",
-                reply_markup=self._active_keyboard(),
-            )
-            return
-        if mode != "on":
-            await self._reply_text(update, ui_language.tr("menu.active.usage"))
-            return
-
-        minutes = self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES
-        if len(args) > 1:
-            try:
-                minutes = max(1, int(args[1]))
-            except ValueError:
-                await self._reply_text(
-                    update, ui_language.tr("menu.active.error.minutes")
-                )
-                return
-
-        self.skill_manager.set_active_heartbeat(
-            self.name, enabled=True, minutes=minutes
-        )
-        message = ui_language.tr("menu.active.notice.on", minutes=minutes)
-        await self._reply_text(
-            update,
-            self._active_menu_text(notice=message),
-            parse_mode="HTML",
-            reply_markup=self._active_keyboard(),
-        )
-
-
     def _get_available_models(self) -> list[str]:
         if self.config.active_backend == HER_V2_ENGINE:
             selected = self.backend_manager.get_her_v3_target()
-            option = self.backend_manager._her_v3_provider_option(selected.provider)
+            option = resolve_provider_option(self.backend_manager, selected)
             return list(option["models"]) if option and option["available"] else []
         return self._get_available_models_for(self.config.active_backend)
 
@@ -9803,7 +10160,7 @@ class FlexibleAgentRuntime:
     ) -> list[str]:
         if engine == HER_V2_ENGINE:
             selected = self.backend_manager.get_her_v3_target()
-            option = self.backend_manager._her_v3_provider_option(selected.provider)
+            option = resolve_provider_option(self.backend_manager, selected)
             return list(option["models"]) if option and option["available"] else []
         backend_cfg = self._get_backend_cfg(engine)
         return runtime_available_models(engine, backend=backend_cfg)
@@ -10268,1467 +10625,22 @@ class FlexibleAgentRuntime:
             reply_markup=self._effort_keyboard(current_effort),
         )
 
-    def _is_wrapper_mode(self) -> bool:
-        return getattr(self.backend_manager, "agent_mode", DEFAULT_AGENT_MODE) == "wrapper"
-
-    def _is_audit_mode(self) -> bool:
-        return getattr(self.backend_manager, "agent_mode", DEFAULT_AGENT_MODE) == "audit"
-
-    def _is_dual_brain_mode(self) -> bool:
-        return getattr(self.backend_manager, "agent_mode", DEFAULT_AGENT_MODE) == "dual-brain"
-
-    def _is_managed_core_mode(self) -> bool:
-        return getattr(self.backend_manager, "agent_mode", DEFAULT_AGENT_MODE) in {"wrapper", "audit"}
-
-    async def _require_wrapper_mode(self, update: Update, command_name: str) -> bool:
-        if self._is_wrapper_mode():
-            return True
-        await self._reply_text(
-            update,
-            ui_language.tr("advanced.require_wrapper", command=command_name),
-            parse_mode="Markdown",
-        )
-        return False
-
-    async def _require_managed_core_mode(self, update: Update, command_name: str) -> bool:
-        if self._is_managed_core_mode():
-            return True
-        await self._reply_text(
-            update,
-            ui_language.tr("advanced.require_managed", command=command_name),
-            parse_mode="Markdown",
-        )
-        return False
-
-    def _parse_backend_model_args(self, args: list[str]) -> tuple[dict[str, str], list[str]]:
-        values: dict[str, str] = {}
-        positional: list[str] = []
-        for raw in args:
-            if "=" in raw:
-                key, value = raw.split("=", 1)
-                key = key.strip().lower().replace("-", "_")
-                value = value.strip()
-                if key and value:
-                    values[key] = value
-            elif raw.strip():
-                positional.append(raw.strip())
-        return values, positional
-
-    def _allowed_wrapper_engine(self, engine: str) -> bool:
-        return any(b.get("engine") == engine for b in self.config.allowed_backends)
-
-    def _normalize_wrapper_model(self, engine: str, model: str) -> str:
-        if engine == "claude-cli":
-            model = CLAUDE_MODEL_ALIASES.get(model.lower(), model)
-        return normalize_model(engine, model) or model
-
-    def _validate_wrapper_backend_model(self, engine: str, model: str) -> str | None:
-        if not self._allowed_wrapper_engine(engine):
-            allowed = ", ".join(b.get("engine", "?") for b in self.config.allowed_backends)
-            return ui_language.tr(
-                "advanced.backend_not_allowed",
-                backend=engine,
-                allowed=allowed,
-            )
-        available = self._get_available_models_for(engine)
-        if not allows_custom_models(engine) and available and model not in available:
-            return ui_language.tr(
-                "advanced.unknown_model",
-                backend=engine,
-                model=model,
-            )
-        return None
-
-    @staticmethod
-    def _advanced_mode_label(mode: str) -> str:
-        return ui_language.tr(f"advanced.mode.{mode}")
-
-    @staticmethod
-    def _advanced_core_updated_text(
-        *,
-        mode: str,
-        backend: str,
-        model: str,
-        switch_ok: bool,
-        switch_message: str,
-    ) -> str:
-        return ui_language.tr(
-            "advanced.core_updated",
-            mode=FlexibleAgentRuntime._advanced_mode_label(mode),
-            backend=backend,
-            model=model,
-            state=ui_language.tr(
-                "advanced.active_core.updated"
-                if switch_ok
-                else "advanced.active_core.not_changed"
-            ),
-            message=switch_message,
-        )
-
-    @staticmethod
-    def _wrapper_translator_updated_text(
-        *,
-        backend: str,
-        model: str,
-        context_window: int,
-        fallback: str,
-    ) -> str:
-        return ui_language.tr(
-            "advanced.translator_updated",
-            backend=backend,
-            model=model,
-            context_window=context_window,
-            fallback=fallback,
-        )
-
-    def _wrapper_core_keyboard(self, cfg) -> InlineKeyboardMarkup:
-        models = get_available_models("codex-cli")
-        rows: list[list[InlineKeyboardButton]] = []
-        for model in models:
-            label = selected_label(
-                model,
-                cfg.core_backend == "codex-cli" and cfg.core_model == model,
-            )
-            rows.append([InlineKeyboardButton(label, callback_data=f"wcfg:core:codex-cli:{model}")])
-        rows.append([
-            InlineKeyboardButton(
-                ui_language.tr("wrapper.button.wrapper_model"),
-                callback_data="wcfg:menu:wrap",
-            ),
-            InlineKeyboardButton(back_label(), callback_data="wcfg:menu:wrapper"),
-        ])
-        return InlineKeyboardMarkup(rows)
-
-    def _wrapper_model_choices(self) -> list[tuple[str, str, str, str]]:
-        return [
-            ("claude_haiku", "Claude Haiku", "claude-cli", "claude-haiku-4-5"),
-            ("claude_sonnet", "Claude Sonnet", "claude-cli", "claude-sonnet-4-6"),
-            ("deepseek_flash", "DeepSeek Flash", "deepseek-api", "deepseek-flash"),
-            ("deepseek_pro", "DeepSeek Pro", "deepseek-api", "deepseek-v4-pro"),
-            ("or_v32", "OR DeepSeek V3.2 Exp", "openrouter-api", "deepseek/deepseek-v3.2-exp"),
-            ("or_v4_flash", "OR DeepSeek V4 Flash", "openrouter-api", "deepseek/deepseek-v4-flash"),
-            ("or_v4_pro", "OR DeepSeek V4 Pro", "openrouter-api", "deepseek/deepseek-v4-pro"),
-            ("or_gemini", "OR Gemini 3.8 Flash", "openrouter-api", "google/gemini-3.8-flash"),
-        ]
-
-    def _wrapper_model_choice(self, choice_id: str) -> tuple[str, str, str, str] | None:
-        return next((choice for choice in self._wrapper_model_choices() if choice[0] == choice_id), None)
-
-    def _wrapper_wrap_keyboard(self, cfg) -> InlineKeyboardMarkup:
-        rows: list[list[InlineKeyboardButton]] = []
-        choices = {choice_id: (label, backend, model) for choice_id, label, backend, model in self._wrapper_model_choices()}
-        grouped_rows = [
-            ["claude_haiku", "claude_sonnet"],
-            ["deepseek_flash", "deepseek_pro"],
-            ["or_v32", "or_v4_flash"],
-            ["or_v4_pro", "or_gemini"],
-        ]
-        for group in grouped_rows:
-            row: list[InlineKeyboardButton] = []
-            for choice_id in group:
-                label, backend, model = choices[choice_id]
-                active = cfg.wrapper_backend == backend and cfg.wrapper_model == model
-                row.append(
-                    InlineKeyboardButton(
-                        selected_label(label, active),
-                        callback_data=f"wcfg:wrapid:{choice_id}:{cfg.context_window}",
-                    )
-                )
-            rows.append(row)
-        rows.append([
-            InlineKeyboardButton(
-                f"{ui_language.tr('wrapper.context_button', value=value)}"
-                f"{' ✅' if cfg.context_window == value else ''}",
-                callback_data=f"wcfg:wrapctx:{value}",
-            )
-            for value in (0, 3, 5)
-        ])
-        rows.append([
-            InlineKeyboardButton(
-                ui_language.tr("wrapper.button.core_model"),
-                callback_data="wcfg:menu:core",
-            ),
-            InlineKeyboardButton(back_label(), callback_data="wcfg:menu:wrapper"),
-        ])
-        return InlineKeyboardMarkup(rows)
-
-    def _wrapper_status_keyboard(self) -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        ui_language.tr("wrapper.button.core_model"),
-                        callback_data="wcfg:menu:core",
-                    ),
-                    InlineKeyboardButton(
-                        ui_language.tr("wrapper.button.wrapper_model"),
-                        callback_data="wcfg:menu:wrap",
-                    ),
-                ],
-                [InlineKeyboardButton(refresh_label(), callback_data="wcfg:menu:wrapper")],
-            ]
-        )
-
-    def _wrapper_core_text(self, cfg) -> str:
-        return setting_card(
-            "🧠",
-            "Wrapper core model",
-            current=f"<code>{html.escape(cfg.core_backend)} / {html.escape(cfg.core_model)}</code>",
-            facts=[
-                f"<b>{html.escape(ui_language.tr('wrapper.role'))}</b> · "
-                f"{ui_language.tr('wrapper.core_role')}"
-            ],
-            consequence=ui_language.tr("wrapper.core_effect"),
-            action=ui_language.tr("wrapper.core_action"),
-        )
-
-    def _audit_core_model_choices(self) -> list[tuple[str, str, str, str]]:
-        return runtime_audit.audit_core_model_choices(self)
-
-    def _audit_auditor_model_choices(self) -> list[tuple[str, str, str, str]]:
-        return runtime_audit.audit_auditor_model_choices(self)
-
     def _filter_allowed_model_choices(
         self,
         choices: list[tuple[str, str, str, str]],
     ) -> list[tuple[str, str, str, str]]:
         filtered: list[tuple[str, str, str, str]] = []
+        allowed_engines = {
+            str(b.get("engine") or "") for b in self.config.allowed_backends
+        }
         for choice_id, label, backend, model in choices:
-            if not self._allowed_wrapper_engine(backend):
+            if backend not in allowed_engines:
                 continue
             available = self._get_available_models_for(backend)
             if available and model not in available:
                 continue
             filtered.append((choice_id, label, backend, model))
         return filtered
-
-    def _audit_choice_by_id(self, target: str, choice_id: str) -> tuple[str, str, str, str] | None:
-        return runtime_audit.audit_choice_by_id(self, target, choice_id)
-
-    def _audit_model_keyboard(self, cfg, *, target: str) -> InlineKeyboardMarkup:
-        return runtime_audit.audit_model_keyboard(self, cfg, target=target)
-
-    def _audit_core_keyboard(self, cfg) -> InlineKeyboardMarkup:
-        return self._audit_model_keyboard(cfg, target="core")
-
-    def _audit_core_text(self, cfg) -> str:
-        return runtime_audit.audit_core_text(cfg)
-
-    def _audit_auditor_text(self, cfg) -> str:
-        return runtime_audit.audit_auditor_text(cfg)
-
-    def _audit_auditor_keyboard(self, cfg) -> InlineKeyboardMarkup:
-        return self._audit_model_keyboard(cfg, target="audit")
-
-    def _audit_config_keyboard(self, cfg) -> InlineKeyboardMarkup:
-        return runtime_audit.audit_config_keyboard(cfg)
-
-    def _audit_block_with(
-        self,
-        cfg,
-        *,
-        delivery: str | None = None,
-        severity_threshold: str | None = None,
-        backend: str | None = None,
-        model: str | None = None,
-    ) -> dict[str, Any]:
-        return runtime_audit.audit_block_with(
-            cfg,
-            delivery=delivery,
-            severity_threshold=severity_threshold,
-            backend=backend,
-            model=model,
-        )
-
-    def _wrapper_wrap_text(self, cfg) -> str:
-        return setting_card(
-            "🎭",
-            "Wrapper translator model",
-            current=f"<code>{html.escape(cfg.wrapper_backend)} / {html.escape(cfg.wrapper_model)}</code>",
-            facts=[
-                f"<b>{html.escape(ui_language.tr('wrapper.context_window'))}</b> · "
-                f"<code>{cfg.context_window}</code> {ui_language.tr('wrapper.visible_turns')}",
-                f"<b>{html.escape(ui_language.tr('wrapper.fallback'))}</b> · "
-                f"<code>{html.escape(cfg.fallback)}</code>",
-                f"<b>{html.escape(ui_language.tr('wrapper.recommended'))}</b> · "
-                "<code>claude-cli / claude-haiku-4-5</code>",
-            ],
-            consequence=ui_language.tr("wrapper.model_effect"),
-            action=ui_language.tr("wrapper.model_action"),
-        )
-
-    def _wrapper_status_text(self, state: dict, slots: dict) -> str:
-        cfg = load_wrapper_config(state)
-        visible_slots = visible_wrapper_slots(slots)
-        lines = [
-            card_title("🎭", "Wrapper configuration"),
-            "",
-            f"<b>{html.escape(ui_language.tr('common.current'))}</b> · "
-            f"{ui_language.tr('wrapper.current_core', backend_model=f'<code>{html.escape(cfg.core_backend)} / {html.escape(cfg.core_model)}</code>')}",
-            f"<b>{html.escape(ui_language.tr('common.wrapper'))}</b> · "
-            f"<code>{html.escape(cfg.wrapper_backend)} / {html.escape(cfg.wrapper_model)}</code>",
-            f"<b>{html.escape(ui_language.tr('wrapper.context_window'))}</b> · "
-            f"<code>{cfg.context_window}</code> {ui_language.tr('wrapper.visible_turns')}",
-            f"<b>{html.escape(ui_language.tr('common.slot'))}</b> · "
-            f"{ui_language.tr('wrapper.slots_count', count=f'<code>{len(visible_slots)}</code>')}",
-            "",
-            ui_language.tr("wrapper.status_effect"),
-            "",
-            f"<b>{html.escape(ui_language.tr('wrapper.slots_heading').upper())}</b>",
-        ]
-        if visible_slots:
-            for key in sorted(visible_slots, key=lambda value: (not str(value).isdigit(), int(value) if str(value).isdigit() else str(value))):
-                lines.append(f"• <code>{html.escape(str(key))}</code>: {html.escape(str(visible_slots[key]))}")
-        else:
-            lines.append(f"• {ui_language.tr('common.none')}")
-        lines.extend(
-            [
-                "",
-                ui_language.tr("wrapper.status_action"),
-            ]
-        )
-        return "\n".join(lines)
-
-    async def _activate_wrapper_core_backend(
-        self,
-        chat_id: int,
-        *,
-        backend: str,
-        model: str,
-    ) -> tuple[bool, str]:
-        current_model = self.get_current_model() if self.backend_manager.current_backend else None
-        if self.config.active_backend == backend and current_model == model:
-            return True, ui_language.tr("advanced.core_already_active")
-        return await self._switch_backend_mode(
-            chat_id,
-            backend,
-            target_model=model,
-            with_context=False,
-        )
-
-    async def cmd_core(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        if not await self._require_managed_core_mode(update, "core"):
-            return
-
-        state = self.backend_manager.get_state_snapshot()
-        mode = getattr(self.backend_manager, "agent_mode", DEFAULT_AGENT_MODE)
-        cfg = load_wrapper_config(state) if mode == "wrapper" else load_audit_config(state)
-        args = context.args or []
-        if not args:
-            text = self._wrapper_core_text(cfg) if mode == "wrapper" else self._audit_core_text(cfg)
-            keyboard = self._wrapper_core_keyboard(cfg) if mode == "wrapper" else self._audit_core_keyboard(cfg)
-            await self._reply_text(
-                update,
-                text,
-                parse_mode="HTML",
-                reply_markup=keyboard,
-            )
-            return
-
-        values, positional = self._parse_backend_model_args(args)
-        backend = values.get("backend") or (positional[0] if positional else cfg.core_backend)
-        model = values.get("model") or (positional[1] if len(positional) > 1 else cfg.core_model)
-        backend = backend.strip().lower()
-        model = self._normalize_wrapper_model(backend, model.strip())
-
-        error = self._validate_wrapper_backend_model(backend, model)
-        if error:
-            await self._reply_text(update, error)
-            return
-
-        if mode == "wrapper":
-            self.backend_manager.update_wrapper_blocks(core={"backend": backend, "model": model})
-        else:
-            self.backend_manager.update_audit_blocks(core={"backend": backend, "model": model})
-        switch_ok, switch_message = await self._activate_wrapper_core_backend(
-            update.effective_chat.id,
-            backend=backend,
-            model=model,
-        )
-        await self._reply_text(
-            update,
-            self._advanced_core_updated_text(
-                mode=mode,
-                backend=backend,
-                model=model,
-                switch_ok=switch_ok,
-                switch_message=switch_message,
-            ),
-            parse_mode="Markdown",
-        )
-
-    async def cmd_wrap(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        if not await self._require_wrapper_mode(update, "wrap"):
-            return
-
-        state = self.backend_manager.get_state_snapshot()
-        cfg = load_wrapper_config(state)
-        args = context.args or []
-        if not args:
-            await self._reply_text(
-                update,
-                self._wrapper_wrap_text(cfg),
-                parse_mode="HTML",
-                reply_markup=self._wrapper_wrap_keyboard(cfg),
-            )
-            return
-
-        values, positional = self._parse_backend_model_args(args)
-        backend = values.get("backend") or (positional[0] if positional else cfg.wrapper_backend)
-        model = values.get("model") or (positional[1] if len(positional) > 1 else cfg.wrapper_model)
-        context_value = values.get("context_window") or values.get("context") or values.get("window")
-        fallback = values.get("fallback") or cfg.fallback
-        backend = backend.strip().lower()
-        model = self._normalize_wrapper_model(backend, model.strip())
-
-        error = self._validate_wrapper_backend_model(backend, model)
-        if error:
-            await self._reply_text(update, error)
-            return
-
-        context_window = cfg.context_window
-        if context_value is not None:
-            try:
-                context_window = max(0, min(int(context_value), 20))
-            except ValueError:
-                await self._reply_text(update, ui_language.tr("advanced.context_integer"))
-                return
-
-        self.backend_manager.update_wrapper_blocks(
-            wrapper={
-                "backend": backend,
-                "model": model,
-                "context_window": context_window,
-                "fallback": fallback,
-            }
-        )
-        await self._reply_text(
-            update,
-            self._wrapper_translator_updated_text(
-                backend=backend,
-                model=model,
-                context_window=context_window,
-                fallback=fallback,
-            ),
-            parse_mode="Markdown",
-        )
-
-    async def cmd_wrapper(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        if not await self._require_wrapper_mode(update, "wrapper"):
-            return
-
-        args = context.args or []
-        action = (args[0].lower() if args else "list").strip()
-        state = self.backend_manager.get_state_snapshot()
-        slots = state.get("wrapper_slots")
-        if not isinstance(slots, dict):
-            slots = {}
-
-        if action in {"list", "status"}:
-            await self._reply_text(
-                update,
-                self._wrapper_status_text(state, slots),
-                parse_mode="HTML",
-                reply_markup=self._wrapper_status_keyboard(),
-            )
-            return
-
-        if action == "set":
-            if len(args) < 3:
-                await self._reply_text(update, ui_language.tr("wrapper.usage.set"))
-                return
-            slot = args[1].strip()
-            text = " ".join(args[2:]).strip()
-            if not slot or not text:
-                await self._reply_text(update, ui_language.tr("wrapper.usage.set"))
-                return
-            slots[slot] = text
-            self.backend_manager.update_wrapper_blocks(wrapper_slots=slots)
-            await self._reply_text(
-                update,
-                ui_language.tr("wrapper.slot_updated", slot=slot),
-                parse_mode="Markdown",
-            )
-            return
-
-        if action == "clear":
-            if len(args) < 2:
-                await self._reply_text(update, ui_language.tr("wrapper.usage.clear"))
-                return
-            target = args[1].strip()
-            if target.lower() == "all":
-                slots = {"9": ""}
-                message = ui_language.tr("wrapper.slots_cleared")
-            else:
-                if target == "9":
-                    slots[target] = ""
-                else:
-                    slots.pop(target, None)
-                message = ui_language.tr("wrapper.slot_cleared", slot=target)
-            self.backend_manager.update_wrapper_blocks(wrapper_slots=slots)
-            await self._reply_text(update, message, parse_mode="Markdown")
-            return
-
-        await self._reply_text(update, ui_language.tr("wrapper.usage.full"))
-
-    def _audit_status_text(self, state: dict, criteria: dict) -> str:
-        return runtime_audit.audit_status_text(state, criteria)
-
-    def _audit_status_keyboard(self, cfg) -> InlineKeyboardMarkup:
-        return self._audit_config_keyboard(cfg)
-
-    async def cmd_audit(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        if not self._is_audit_mode():
-            await self._reply_text(
-                update,
-                ui_language.tr("advanced.require_audit"),
-                parse_mode="Markdown",
-            )
-            return
-
-        args = context.args or []
-        action = (args[0].lower() if args else "list").strip()
-        state = self.backend_manager.get_state_snapshot()
-        criteria = state.get("audit_criteria")
-        if not isinstance(criteria, dict):
-            criteria = {}
-        cfg = load_audit_config(state)
-
-        if action in {"list", "status"}:
-            await self._reply_text(
-                update,
-                self._audit_status_text(state, criteria),
-                parse_mode="HTML",
-                reply_markup=self._audit_status_keyboard(cfg),
-            )
-            return
-
-        if action == "model":
-            if len(args) == 1:
-                await self._reply_text(
-                    update,
-                    self._audit_auditor_text(cfg),
-                    parse_mode="HTML",
-                    reply_markup=self._audit_auditor_keyboard(cfg),
-                )
-                return
-            values, positional = self._parse_backend_model_args(args[1:])
-            backend = values.get("backend") or (positional[0] if positional else cfg.audit_backend)
-            model = values.get("model") or (positional[1] if len(positional) > 1 else cfg.audit_model)
-            backend = backend.strip().lower()
-            model = self._normalize_wrapper_model(backend, model.strip())
-            error = self._validate_wrapper_backend_model(backend, model)
-            if error:
-                await self._reply_text(update, error)
-                return
-            self.backend_manager.update_audit_blocks(
-                audit={
-                    "backend": backend,
-                    "model": model,
-                    "context_window": cfg.context_window,
-                    "delivery": cfg.delivery,
-                    "severity_threshold": cfg.severity_threshold,
-                    "fail_policy": cfg.fail_policy,
-                }
-            )
-            await self._reply_text(
-                update,
-                ui_language.tr(
-                    "audit.model_updated",
-                    backend=backend,
-                    model=model,
-                ),
-                parse_mode="Markdown",
-            )
-            return
-
-        if action in {"delivery", "threshold"}:
-            if len(args) < 2:
-                await self._reply_text(
-                    update,
-                    ui_language.tr("audit.usage.setting", action=action),
-                )
-                return
-            value = args[1].strip().lower()
-            audit_block = self._audit_block_with(cfg)
-            if action == "delivery":
-                if value not in {"silent", "issues_only", "always"}:
-                    await self._reply_text(update, ui_language.tr("audit.delivery.invalid"))
-                    return
-                audit_block["delivery"] = value
-            elif action == "threshold":
-                if value not in {"low", "medium", "high", "critical"}:
-                    await self._reply_text(update, ui_language.tr("audit.threshold.invalid"))
-                    return
-                audit_block["severity_threshold"] = value
-            self.backend_manager.update_audit_blocks(audit=audit_block)
-            result_key = {"delivery": "delivery", "threshold": "severity_threshold"}[action]
-            await self._reply_text(
-                update,
-                ui_language.tr(
-                    "audit.setting_updated",
-                    action=action,
-                    value=audit_block[result_key],
-                ),
-                parse_mode="Markdown",
-            )
-            return
-
-        if action == "set":
-            if len(args) < 3:
-                await self._reply_text(update, ui_language.tr("audit.usage.set"))
-                return
-            slot = args[1].strip()
-            text = " ".join(args[2:]).strip()
-            if not slot or not text:
-                await self._reply_text(update, ui_language.tr("audit.usage.set"))
-                return
-            criteria[slot] = text
-            self.backend_manager.update_audit_blocks(audit_criteria=criteria)
-            await self._reply_text(
-                update,
-                ui_language.tr("audit.criterion_updated", slot=slot),
-                parse_mode="Markdown",
-            )
-            return
-
-        if action == "clear":
-            if len(args) < 2:
-                await self._reply_text(update, ui_language.tr("audit.usage.clear"))
-                return
-            target = args[1].strip()
-            if target.lower() == "all":
-                criteria = {"9": ""}
-                message = ui_language.tr("audit.criteria_cleared")
-            else:
-                if target == "9":
-                    criteria[target] = ""
-                else:
-                    criteria.pop(target, None)
-                message = ui_language.tr("audit.criterion_cleared", slot=target)
-            self.backend_manager.update_audit_blocks(audit_criteria=criteria)
-            await self._reply_text(update, message, parse_mode="Markdown")
-            return
-
-        await self._reply_text(
-            update,
-            ui_language.tr("audit.usage.full"),
-        )
-
-    def _dual_brain_config(self):
-        return load_dual_brain_config(
-            self.backend_manager.get_state_snapshot(),
-            current_backend=getattr(self.config, "active_backend", ""),
-            current_model=self.get_current_model(),
-        )
-
-    def _dual_brain_status_keyboard(self, cfg) -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(ui_language.tr("brain.left"), callback_data="bcfg:menu:left"),
-                    InlineKeyboardButton(ui_language.tr("brain.right"), callback_data="bcfg:menu:right"),
-                ],
-                [
-                    InlineKeyboardButton(ui_language.tr("brain.prompts"), callback_data="bcfg:menu:prompts"),
-                    InlineKeyboardButton(refresh_label(), callback_data="bcfg:menu:status"),
-                ],
-            ]
-        )
-
-    def _dual_brain_allowed_backend_ids(self) -> list[str]:
-        return [
-            str(backend.get("engine"))
-            for backend in self.config.allowed_backends
-            if backend.get("engine") and is_selectable_backend(backend.get("engine"))
-        ]
-
-    def _dual_brain_backend_keyboard(self, cfg, *, target: str) -> InlineKeyboardMarkup:
-        current_backend = cfg.left_backend if target == "left" else cfg.right_backend
-        rows: list[list[InlineKeyboardButton]] = []
-        engines = self._dual_brain_allowed_backend_ids()
-        for i in range(0, len(engines), 2):
-            row: list[InlineKeyboardButton] = []
-            for engine in engines[i : i + 2]:
-                label = get_backend_label(engine)
-                if engine == current_backend:
-                    label = selected_label(label, True)
-                row.append(InlineKeyboardButton(label, callback_data=f"bcfg:backend:{target}:{engine}"))
-            rows.append(row)
-        rows.append([InlineKeyboardButton(back_label(), callback_data="bcfg:menu:status")])
-        return InlineKeyboardMarkup(rows)
-
-    def _dual_brain_model_keyboard(self, cfg, *, target: str, backend: str | None = None) -> InlineKeyboardMarkup:
-        current_backend = cfg.left_backend if target == "left" else cfg.right_backend
-        current_model = cfg.left_model if target == "left" else cfg.right_model
-        selected_backend = backend or current_backend
-        models = self._get_available_models_for(selected_backend)
-        rows: list[list[InlineKeyboardButton]] = []
-        for index, model in enumerate(models):
-            active = selected_backend == current_backend and model == current_model
-            label = selected_label(model, active)
-            rows.append([InlineKeyboardButton(label, callback_data=f"bcfg:modelidx:{target}:{selected_backend}:{index}")])
-        rows.append([
-            InlineKeyboardButton(
-                ui_language.tr("brain.back_backends"),
-                callback_data=f"bcfg:menu:{target}",
-            )
-        ])
-        rows.append([InlineKeyboardButton(back_label(), callback_data="bcfg:menu:status")])
-        return InlineKeyboardMarkup(rows)
-
-    def _dual_brain_status_text(self, cfg) -> str:
-        memory_prompt = ui_language.tr(
-            "brain.prompt.default" if cfg.left_prompt == DEFAULT_LEFT_PROMPT else "brain.prompt.custom"
-        )
-        notepad_prompt = ui_language.tr(
-            "brain.prompt.default"
-            if cfg.after_action_prompt == DEFAULT_AFTER_ACTION_PROMPT
-            else "brain.prompt.custom"
-        )
-        return setting_card(
-            "🧠",
-            "Dual-brain configuration",
-            current=f"<b>{html.escape(str(self.backend_manager.agent_mode).upper())}</b>",
-            facts=[
-                f"<b>{html.escape(ui_language.tr('brain.left'))}</b> · "
-                f"<code>{html.escape(cfg.left_backend)} / {html.escape(cfg.left_model)}</code>",
-                f"<b>{html.escape(ui_language.tr('brain.right'))}</b> · "
-                f"<code>{html.escape(cfg.right_backend)} / {html.escape(cfg.right_model)}</code>",
-                f"<b>{html.escape(ui_language.tr('brain.memory_prompt'))}</b> · "
-                f"<code>{memory_prompt}</code>",
-                f"<b>{html.escape(ui_language.tr('brain.notepad_prompt'))}</b> · "
-                f"<code>{notepad_prompt}</code>",
-            ],
-            consequence=ui_language.tr("brain.status_effect"),
-            action=ui_language.tr("brain.status_action"),
-        )
-
-    def _dual_brain_model_text(self, cfg, *, target: str) -> str:
-        backend = cfg.left_backend if target == "left" else cfg.right_backend
-        model = cfg.left_model if target == "left" else cfg.right_model
-        label = ui_language.tr("brain.left" if target == "left" else "brain.right")
-        return setting_card(
-            "🧠",
-            ui_language.tr("brain.backend_title", brain=label),
-            current=f"<code>{html.escape(backend)} / {html.escape(model)}</code>",
-            facts=[
-                f"<b>{html.escape(ui_language.tr('common.target'))}</b> · "
-                f"<code>{ui_language.tr('brain.target_value', target=label)}</code>"
-            ],
-            consequence=ui_language.tr("brain.backend_effect"),
-            action=ui_language.tr("brain.backend_action", target=target),
-        )
-
-    def _dual_brain_backend_model_text(self, cfg, *, target: str, backend: str) -> str:
-        current_backend = cfg.left_backend if target == "left" else cfg.right_backend
-        current_model = cfg.left_model if target == "left" else cfg.right_model
-        label = ui_language.tr("brain.left" if target == "left" else "brain.right")
-        active = ui_language.tr(
-            "brain.state.current" if backend == current_backend else "brain.state.not_current"
-        )
-        return setting_card(
-            "🧠",
-            ui_language.tr("brain.model_title", brain=label),
-            current=f"<code>{html.escape(current_backend)} / {html.escape(current_model)}</code>",
-            facts=[
-                f"<b>{html.escape(ui_language.tr('brain.selected_backend'))}</b> · "
-                f"<code>{html.escape(backend)}</code>",
-                f"<b>{html.escape(ui_language.tr('brain.backend_state'))}</b> · "
-                f"<code>{active}</code>",
-            ],
-            consequence=ui_language.tr("brain.model_effect"),
-            action=ui_language.tr("brain.model_action"),
-        )
-
-    def _dual_brain_prompts_text(self, cfg) -> str:
-        def section(title: str, command_target: str, value: str) -> str:
-            text = value or ui_language.tr("common.empty")
-            char_count = f"<code>{len(value or '')}</code>"
-            max_chars = 1100
-            if len(text) > max_chars:
-                text = (
-                    text[:max_chars]
-                    + "\n"
-                    + ui_language.tr("brain.prompt_truncated", target=command_target)
-                )
-            return (
-                f"<b>{title}</b> · "
-                f"{ui_language.tr('brain.prompt_chars', count=char_count)}\n"
-                f"<pre>{html.escape(text)}</pre>"
-            )
-
-        return (
-            f"{card_title('🧠', 'Dual-brain prompts')}\n\n"
-            f"<b>{html.escape(ui_language.tr('common.current'))}</b> · "
-            f"{ui_language.tr('brain.prompts_current')}\n"
-            f"<b>{html.escape(ui_language.tr('common.scope'))}</b> · "
-            f"{ui_language.tr('brain.prompts_scope')}\n\n"
-            f"{section(ui_language.tr('brain.memory_prompt'), 'memory', cfg.left_prompt)}\n\n"
-            f"{section(ui_language.tr('brain.notepad_prompt'), 'notepad', cfg.after_action_prompt)}\n\n"
-            f"<b>{html.escape(ui_language.tr('common.use'))}</b>\n"
-            f"<code>/brain prompt memory &lt;text&gt;</code> · {ui_language.tr('brain.use.memory')}\n"
-            f"<code>/brain prompt notepad &lt;text&gt;</code> · {ui_language.tr('brain.use.notepad')}\n"
-            f"<code>/brain prompt memory|notepad show|clear</code> · {ui_language.tr('brain.use.inspect')}\n\n"
-            f"{ui_language.tr('brain.aliases')}"
-        )
-
-    async def cmd_brain(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        ensure_dual_brain_observer(self.workspace_dir)
-        self.reload_post_turn_observers()
-        cfg = self._dual_brain_config()
-        args = [a.strip() for a in (context.args or []) if a.strip()]
-        if not args or args[0].lower() in {"status", "menu", "config"}:
-            await self._reply_text(
-                update,
-                self._dual_brain_status_text(cfg),
-                parse_mode="HTML",
-                reply_markup=self._dual_brain_status_keyboard(cfg),
-            )
-            return
-
-        action = args[0].lower()
-        if action in {"prompts", "prompt"} and len(args) == 1:
-            await self._reply_text(
-                update,
-                self._dual_brain_prompts_text(cfg),
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(back_label(), callback_data="bcfg:menu:status")]]),
-            )
-            return
-
-        if action in {"left", "right"}:
-            values = _parse_key_values(args[1:])
-            backend = values.get("backend") or (args[1] if len(args) > 1 and "=" not in args[1] else "")
-            model = values.get("model") or (args[2] if len(args) > 2 and "=" not in args[2] else "")
-            if not backend or not model:
-                await self._reply_text(
-                    update,
-                    ui_language.tr("brain.usage.model", side=action),
-                )
-                return
-            backend = backend.strip().lower()
-            model = self._normalize_wrapper_model(backend, model.strip())
-            error = self._validate_wrapper_backend_model(backend, model)
-            if error:
-                await self._reply_text(update, error)
-                return
-            block = (
-                dual_brain_block_with(cfg, left_backend=backend, left_model=model)
-                if action == "left"
-                else dual_brain_block_with(cfg, right_backend=backend, right_model=model)
-            )
-            self.backend_manager.update_dual_brain_block(block)
-            if action == "right" and self._is_dual_brain_mode():
-                switch_ok, switch_message = await self._activate_wrapper_core_backend(
-                    update.effective_chat.id,
-                    backend=backend,
-                    model=model,
-                )
-                if not switch_ok:
-                    await self._reply_text(
-                        update,
-                        ui_language.tr("brain.switch_failed", message=switch_message),
-                    )
-                    return
-            await self._reply_text(
-                update,
-                ui_language.tr(
-                    "brain.model_saved",
-                    side=ui_language.tr(f"brain.{action}"),
-                    backend=backend,
-                    model=model,
-                ),
-                parse_mode="Markdown",
-            )
-            return
-
-        if action == "prompt":
-            if len(args) < 3:
-                await self._reply_text(update, ui_language.tr("brain.usage.prompt"))
-                return
-            target = args[1].lower()
-            prompt_aliases = {
-                "left": "left",
-                "memory": "left",
-                "briefing": "left",
-                "after": "after_action",
-                "after_action": "after_action",
-                "notepad": "after_action",
-                "update": "after_action",
-            }
-            key = prompt_aliases.get(target)
-            if key is None:
-                await self._reply_text(
-                    update,
-                    ui_language.tr("brain.prompt_target_invalid"),
-                )
-                return
-            sub = args[2].lower()
-            current = {
-                "left": cfg.left_prompt,
-                "after_action": cfg.after_action_prompt,
-            }[key]
-            if sub == "show":
-                await self._reply_text(
-                    update,
-                    current or ui_language.tr("brain.empty"),
-                    parse_mode=None,
-                )
-                return
-            new_prompt = "" if sub == "clear" else " ".join(args[2:]).strip()
-            block = dual_brain_block_with(
-                cfg,
-                left_prompt=new_prompt if key == "left" else None,
-                after_action_prompt=new_prompt if key == "after_action" else None,
-            )
-            self.backend_manager.update_dual_brain_block(block)
-            await self._reply_text(
-                update,
-                ui_language.tr(
-                    "brain.prompt_updated",
-                    target=key,
-                    count=len(new_prompt),
-                ),
-            )
-            return
-
-        await self._reply_text(
-            update,
-            ui_language.tr("brain.usage.full"),
-        )
-
-    async def callback_audit_config(self, update: Update, context: Any):
-        query = update.callback_query
-        if not self._is_authorized_user(query.from_user.id):
-            return
-        if not self._is_audit_mode():
-            await query.answer(
-                ui_language.tr("advanced.require_audit_controls"),
-                show_alert=True,
-            )
-            return
-
-        data = query.data or ""
-        try:
-            state = self.backend_manager.get_state_snapshot()
-            criteria = state.get("audit_criteria")
-            if not isinstance(criteria, dict):
-                criteria = {}
-            cfg = load_audit_config(state)
-
-            if data == "acfg:menu:core":
-                await query.edit_message_text(
-                    self._audit_core_text(cfg),
-                    parse_mode="HTML",
-                    reply_markup=self._audit_core_keyboard(cfg),
-                )
-            elif data == "acfg:menu:auditmodel":
-                await query.edit_message_text(
-                    self._audit_auditor_text(cfg),
-                    parse_mode="HTML",
-                    reply_markup=self._audit_auditor_keyboard(cfg),
-                )
-            elif data == "acfg:menu:audit":
-                await query.edit_message_text(
-                    self._audit_status_text(state, criteria),
-                    parse_mode="HTML",
-                    reply_markup=self._audit_status_keyboard(cfg),
-                )
-            elif data.startswith("acfg:coreid:") or data.startswith("acfg:auditid:"):
-                parts = data.split(":", 2)
-                if len(parts) != 3:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_model_selection"),
-                        show_alert=True,
-                    )
-                    return
-                _, target_raw, choice_id = parts
-                target = "core" if target_raw == "coreid" else "audit"
-                choice = self._audit_choice_by_id(target, choice_id)
-                if choice is None:
-                    await query.answer(
-                        ui_language.tr("callback.unknown_model_choice"),
-                        show_alert=True,
-                    )
-                    return
-                _, _label, backend, model = choice
-                error = self._validate_wrapper_backend_model(backend, model)
-                if error:
-                    await query.answer(error, show_alert=True)
-                    return
-                if target == "core":
-                    self.backend_manager.update_audit_blocks(core={"backend": backend, "model": model})
-                    switch_ok, switch_message = await self._activate_wrapper_core_backend(
-                        query.message.chat_id,
-                        backend=backend,
-                        model=model,
-                    )
-                    refreshed = load_audit_config(self.backend_manager.get_state_snapshot())
-                    await query.edit_message_text(
-                        self._advanced_core_updated_text(
-                            mode="audit",
-                            backend=backend,
-                            model=model,
-                            switch_ok=switch_ok,
-                            switch_message=switch_message,
-                        ),
-                        parse_mode="Markdown",
-                        reply_markup=self._audit_core_keyboard(refreshed),
-                    )
-                else:
-                    self.backend_manager.update_audit_blocks(audit=self._audit_block_with(cfg, backend=backend, model=model))
-                    refreshed = load_audit_config(self.backend_manager.get_state_snapshot())
-                    await query.edit_message_text(
-                        ui_language.tr(
-                            "audit.model_updated",
-                            backend=backend,
-                            model=model,
-                        ),
-                        parse_mode="Markdown",
-                        reply_markup=self._audit_auditor_keyboard(refreshed),
-                    )
-            elif data.startswith("acfg:delivery:") or data.startswith("acfg:threshold:"):
-                parts = data.split(":", 2)
-                if len(parts) != 3:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_audit_setting"),
-                        show_alert=True,
-                    )
-                    return
-                _, setting, value = parts
-                value = value.strip().lower()
-                if setting == "delivery":
-                    if value not in {"silent", "issues_only", "always"}:
-                        await query.answer(
-                            ui_language.tr("callback.invalid_delivery"),
-                            show_alert=True,
-                        )
-                        return
-                    self.backend_manager.update_audit_blocks(audit=self._audit_block_with(cfg, delivery=value))
-                else:
-                    if value not in {"low", "medium", "high", "critical"}:
-                        await query.answer(
-                            ui_language.tr("callback.invalid_threshold"),
-                            show_alert=True,
-                        )
-                        return
-                    self.backend_manager.update_audit_blocks(audit=self._audit_block_with(cfg, severity_threshold=value))
-                refreshed_state = self.backend_manager.get_state_snapshot()
-                refreshed = load_audit_config(refreshed_state)
-                refreshed_criteria = refreshed_state.get("audit_criteria")
-                if not isinstance(refreshed_criteria, dict):
-                    refreshed_criteria = {}
-                await query.edit_message_text(
-                    self._audit_status_text(refreshed_state, refreshed_criteria),
-                    parse_mode="HTML",
-                    reply_markup=self._audit_status_keyboard(refreshed),
-                )
-            elif data.startswith("acfg:core:"):
-                parts = data.split(":", 3)
-                if len(parts) != 4:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_core_selection"),
-                        show_alert=True,
-                    )
-                    return
-                _, _, backend, model = parts
-                backend = backend.strip().lower()
-                model = self._normalize_wrapper_model(backend, model.strip())
-                error = self._validate_wrapper_backend_model(backend, model)
-                if error:
-                    await query.answer(error, show_alert=True)
-                    return
-                self.backend_manager.update_audit_blocks(core={"backend": backend, "model": model})
-                switch_ok, switch_message = await self._activate_wrapper_core_backend(
-                    query.message.chat_id,
-                    backend=backend,
-                    model=model,
-                )
-                refreshed = load_audit_config(self.backend_manager.get_state_snapshot())
-                await query.edit_message_text(
-                    self._advanced_core_updated_text(
-                        mode="audit",
-                        backend=backend,
-                        model=model,
-                        switch_ok=switch_ok,
-                        switch_message=switch_message,
-                    ),
-                    parse_mode="Markdown",
-                    reply_markup=self._audit_core_keyboard(refreshed),
-                )
-            else:
-                await query.answer(
-                    ui_language.tr("callback.unknown_audit_control"),
-                    show_alert=True,
-                )
-                return
-        except Exception as e:
-            self.error_logger.error(f"callback_audit_config error: {e}", exc_info=True)
-            await query.answer(
-                ui_language.tr("callback.error", reason=e),
-                show_alert=True,
-            )
-            return
-        await query.answer()
-
-    async def callback_brain_config(self, update: Update, context: Any):
-        query = update.callback_query
-        if not self._is_authorized_user(query.from_user.id):
-            return
-        data = query.data or ""
-        try:
-            ensure_dual_brain_observer(self.workspace_dir)
-            self.reload_post_turn_observers()
-            cfg = self._dual_brain_config()
-            if data == "bcfg:menu:status":
-                await query.edit_message_text(
-                    self._dual_brain_status_text(cfg),
-                    parse_mode="HTML",
-                    reply_markup=self._dual_brain_status_keyboard(cfg),
-                )
-            elif data == "bcfg:menu:left":
-                await query.edit_message_text(
-                    self._dual_brain_model_text(cfg, target="left"),
-                    parse_mode="HTML",
-                    reply_markup=self._dual_brain_backend_keyboard(cfg, target="left"),
-                )
-            elif data == "bcfg:menu:right":
-                await query.edit_message_text(
-                    self._dual_brain_model_text(cfg, target="right"),
-                    parse_mode="HTML",
-                    reply_markup=self._dual_brain_backend_keyboard(cfg, target="right"),
-                )
-            elif data == "bcfg:menu:prompts":
-                await query.edit_message_text(
-                    self._dual_brain_prompts_text(cfg),
-                    parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(back_label(), callback_data="bcfg:menu:status")]]),
-                )
-            elif data.startswith("bcfg:backend:"):
-                parts = data.split(":", 3)
-                if len(parts) != 4:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_backend_selection"),
-                        show_alert=True,
-                    )
-                    return
-                _, _, target, backend = parts
-                if target not in {"left", "right"}:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_brain_target"),
-                        show_alert=True,
-                    )
-                    return
-                backend = backend.strip()
-                if not self._allowed_wrapper_engine(backend):
-                    await query.answer(
-                        ui_language.tr(
-                            "callback.backend_not_allowed",
-                            backend=backend,
-                        ),
-                        show_alert=True,
-                    )
-                    return
-                if not self._get_available_models_for(backend):
-                    await query.answer(
-                        ui_language.tr("callback.no_models", backend=backend),
-                        show_alert=True,
-                    )
-                    return
-                await query.edit_message_text(
-                    self._dual_brain_backend_model_text(cfg, target=target, backend=backend),
-                    parse_mode="HTML",
-                    reply_markup=self._dual_brain_model_keyboard(cfg, target=target, backend=backend),
-                )
-            elif data.startswith("bcfg:modelidx:"):
-                parts = data.split(":", 4)
-                if len(parts) != 5:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_model_selection"),
-                        show_alert=True,
-                    )
-                    return
-                _, _, target, backend, raw_index = parts
-                if target not in {"left", "right"}:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_brain_target"),
-                        show_alert=True,
-                    )
-                    return
-                models = self._get_available_models_for(backend)
-                try:
-                    model = models[int(raw_index)]
-                except (ValueError, IndexError):
-                    await query.answer(
-                        ui_language.tr("callback.unknown_model_choice"),
-                        show_alert=True,
-                    )
-                    return
-                error = self._validate_wrapper_backend_model(backend, model)
-                if error:
-                    await query.answer(error, show_alert=True)
-                    return
-                block = (
-                    dual_brain_block_with(cfg, left_backend=backend, left_model=model)
-                    if target == "left"
-                    else dual_brain_block_with(cfg, right_backend=backend, right_model=model)
-                )
-                self.backend_manager.update_dual_brain_block(block)
-                if target == "right" and self._is_dual_brain_mode():
-                    switch_ok, switch_message = await self._activate_wrapper_core_backend(
-                        query.message.chat_id,
-                        backend=backend,
-                        model=model,
-                    )
-                    if not switch_ok:
-                        await query.answer(
-                            ui_language.tr(
-                                "callback.saved_switch_failed",
-                                message=switch_message,
-                            ),
-                            show_alert=True,
-                        )
-                refreshed = self._dual_brain_config()
-                await query.edit_message_text(
-                    self._dual_brain_backend_model_text(refreshed, target=target, backend=backend),
-                    parse_mode="HTML",
-                    reply_markup=self._dual_brain_model_keyboard(refreshed, target=target, backend=backend),
-                )
-            else:
-                await query.answer(
-                    ui_language.tr("callback.unknown_brain_control"),
-                    show_alert=True,
-                )
-                return
-        except Exception as e:
-            self.error_logger.error(f"callback_brain_config error: {e}", exc_info=True)
-            await query.answer(
-                ui_language.tr("callback.error", reason=e),
-                show_alert=True,
-            )
-            return
-        await query.answer()
-
-    async def callback_wrapper_config(self, update: Update, context: Any):
-        query = update.callback_query
-        if not self._is_authorized_user(query.from_user.id):
-            return
-        if not self._is_wrapper_mode():
-            await query.answer(
-                ui_language.tr("advanced.require_wrapper_controls"),
-                show_alert=True,
-            )
-            return
-
-        data = query.data or ""
-        try:
-            state = self.backend_manager.get_state_snapshot()
-            slots = state.get("wrapper_slots")
-            if not isinstance(slots, dict):
-                slots = {}
-            cfg = load_wrapper_config(state)
-
-            if data == "wcfg:menu:core":
-                await query.edit_message_text(
-                    self._wrapper_core_text(cfg),
-                    parse_mode="HTML",
-                    reply_markup=self._wrapper_core_keyboard(cfg),
-                )
-            elif data == "wcfg:menu:wrap":
-                await query.edit_message_text(
-                    self._wrapper_wrap_text(cfg),
-                    parse_mode="HTML",
-                    reply_markup=self._wrapper_wrap_keyboard(cfg),
-                )
-            elif data == "wcfg:menu:wrapper":
-                await query.edit_message_text(
-                    self._wrapper_status_text(state, slots),
-                    parse_mode="HTML",
-                    reply_markup=self._wrapper_status_keyboard(),
-                )
-            elif data.startswith("wcfg:core:"):
-                parts = data.split(":", 3)
-                if len(parts) != 4:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_core_selection"),
-                        show_alert=True,
-                    )
-                    return
-                _, _, backend, model = parts
-                backend = backend.strip().lower()
-                model = self._normalize_wrapper_model(backend, model.strip())
-                error = self._validate_wrapper_backend_model(backend, model)
-                if error:
-                    await query.answer(error, show_alert=True)
-                    return
-                self.backend_manager.update_wrapper_blocks(core={"backend": backend, "model": model})
-                switch_ok, switch_message = await self._activate_wrapper_core_backend(
-                    query.message.chat_id,
-                    backend=backend,
-                    model=model,
-                )
-                refreshed = load_wrapper_config(self.backend_manager.get_state_snapshot())
-                await query.edit_message_text(
-                    self._advanced_core_updated_text(
-                        mode="wrapper",
-                        backend=backend,
-                        model=model,
-                        switch_ok=switch_ok,
-                        switch_message=switch_message,
-                    ),
-                    parse_mode="Markdown",
-                    reply_markup=self._wrapper_core_keyboard(refreshed),
-                )
-            elif data.startswith("wcfg:wrap:"):
-                parts = data.split(":", 4)
-                if len(parts) != 5:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_wrapper_selection"),
-                        show_alert=True,
-                    )
-                    return
-                _, _, backend, model, context_value = parts
-                backend = backend.strip().lower()
-                model = self._normalize_wrapper_model(backend, model.strip())
-                error = self._validate_wrapper_backend_model(backend, model)
-                if error:
-                    await query.answer(error, show_alert=True)
-                    return
-                try:
-                    context_window = max(0, min(int(context_value), 20))
-                except ValueError:
-                    await query.answer(
-                        ui_language.tr("advanced.context_integer"),
-                        show_alert=True,
-                    )
-                    return
-                self.backend_manager.update_wrapper_blocks(
-                    wrapper={
-                        "backend": backend,
-                        "model": model,
-                        "context_window": context_window,
-                        "fallback": cfg.fallback,
-                    }
-                )
-                refreshed = load_wrapper_config(self.backend_manager.get_state_snapshot())
-                await query.edit_message_text(
-                    self._wrapper_translator_updated_text(
-                        backend=backend,
-                        model=model,
-                        context_window=context_window,
-                        fallback=cfg.fallback,
-                    ),
-                    parse_mode="Markdown",
-                    reply_markup=self._wrapper_wrap_keyboard(refreshed),
-                )
-            elif data.startswith("wcfg:wrapid:"):
-                parts = data.split(":", 3)
-                if len(parts) != 4:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_wrapper_selection"),
-                        show_alert=True,
-                    )
-                    return
-                _, _, choice_id, context_value = parts
-                choice = self._wrapper_model_choice(choice_id)
-                if choice is None:
-                    await query.answer(
-                        ui_language.tr("callback.unknown_wrapper_choice"),
-                        show_alert=True,
-                    )
-                    return
-                _, _label, backend, model = choice
-                error = self._validate_wrapper_backend_model(backend, model)
-                if error:
-                    await query.answer(error, show_alert=True)
-                    return
-                try:
-                    context_window = max(0, min(int(context_value), 20))
-                except ValueError:
-                    await query.answer(
-                        ui_language.tr("advanced.context_integer"),
-                        show_alert=True,
-                    )
-                    return
-                self.backend_manager.update_wrapper_blocks(
-                    wrapper={
-                        "backend": backend,
-                        "model": model,
-                        "context_window": context_window,
-                        "fallback": cfg.fallback,
-                    }
-                )
-                refreshed = load_wrapper_config(self.backend_manager.get_state_snapshot())
-                await query.edit_message_text(
-                    self._wrapper_translator_updated_text(
-                        backend=backend,
-                        model=model,
-                        context_window=context_window,
-                        fallback=cfg.fallback,
-                    ),
-                    parse_mode="Markdown",
-                    reply_markup=self._wrapper_wrap_keyboard(refreshed),
-                )
-            elif data.startswith("wcfg:wrapctx:"):
-                parts = data.split(":", 2)
-                if len(parts) != 3:
-                    await query.answer(
-                        ui_language.tr("callback.invalid_context_selection"),
-                        show_alert=True,
-                    )
-                    return
-                try:
-                    context_window = max(0, min(int(parts[2]), 20))
-                except ValueError:
-                    await query.answer(
-                        ui_language.tr("advanced.context_integer"),
-                        show_alert=True,
-                    )
-                    return
-                self.backend_manager.update_wrapper_blocks(
-                    wrapper={
-                        "backend": cfg.wrapper_backend,
-                        "model": cfg.wrapper_model,
-                        "context_window": context_window,
-                        "fallback": cfg.fallback,
-                    }
-                )
-                refreshed = load_wrapper_config(self.backend_manager.get_state_snapshot())
-                await query.edit_message_text(
-                    self._wrapper_translator_updated_text(
-                        backend=refreshed.wrapper_backend,
-                        model=refreshed.wrapper_model,
-                        context_window=context_window,
-                        fallback=refreshed.fallback,
-                    ),
-                    parse_mode="Markdown",
-                    reply_markup=self._wrapper_wrap_keyboard(refreshed),
-                )
-            else:
-                await query.answer(
-                    ui_language.tr("callback.unknown_wrapper_control"),
-                    show_alert=True,
-                )
-                return
-        except Exception as e:
-            self.error_logger.error(f"callback_wrapper_config error: {e}", exc_info=True)
-            await query.answer(
-                ui_language.tr("callback.error", reason=e),
-                show_alert=True,
-            )
-            return
-        await query.answer()
 
     async def callback_model(self, update: Update, context: Any):
         await runtime_model_selection.callback_model(self, update, context)
@@ -11738,18 +10650,6 @@ class FlexibleAgentRuntime:
 
     async def cmd_mode(self, update: Update, context: Any):
         await runtime_mode.cmd_mode(self, update, context)
-
-    async def cmd_retired_agent_mode(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        await self._reply_text(update, ui_language.tr("mode.retired"))
-
-    async def callback_retired_agent_mode(self, update: Update, context: Any):
-        query = update.callback_query
-        if not self._is_authorized_user(query.from_user.id):
-            await query.answer()
-            return
-        await query.answer(ui_language.tr("mode.retired"), show_alert=True)
 
     async def cmd_privacy(self, update: Update, context: Any):
         await runtime_privacy.cmd_privacy(self, update, context)
@@ -11766,9 +10666,6 @@ class FlexibleAgentRuntime:
     async def cmd_new(self, update: Update, context: Any):
         await runtime_session.cmd_new(self, update, context)
 
-    async def cmd_fresh(self, update: Update, context: Any):
-        await runtime_session.cmd_fresh(self, update, context)
-
     async def cmd_sessions(self, update: Update, context: Any):
         await runtime_session.cmd_sessions(self, update, context)
 
@@ -11783,6 +10680,9 @@ class FlexibleAgentRuntime:
 
     async def cmd_promote(self, update: Update, context: Any):
         await runtime_session.cmd_promote(self, update, context)
+
+    async def callback_sessions(self, update: Update, context: Any):
+        await runtime_session.sessions_callback(self, update, context)
 
     def _get_skill_state(self, *, strict: bool = False) -> dict:
         path = self.workspace_dir / "skill_state.json"
@@ -12267,9 +11167,6 @@ class FlexibleAgentRuntime:
     async def cmd_wipe(self, update: Update, context: Any):
         await runtime_workspace.cmd_wipe(self, update, context)
 
-    async def cmd_reset(self, update: Update, context: Any):
-        await runtime_workspace.cmd_reset(self, update, context)
-
     async def cmd_clear(self, update: Update, context: Any):
         await runtime_workspace.cmd_clear(self, update, context)
 
@@ -12279,14 +11176,8 @@ class FlexibleAgentRuntime:
     async def cmd_steer(self, update: Update, context: Any):
         return await runtime_control.cmd_steer(self, update, context)
 
-    async def cmd_focus(self, update: Update, context: Any):
-        return await runtime_control.cmd_focus(self, update, context)
-
     async def cmd_recall(self, update: Update, context: Any):
         await runtime_control.cmd_recall(self, update, context)
-
-    async def cmd_retry(self, update: Update, context: Any):
-        await runtime_control.cmd_retry(self, update, context)
 
     async def cmd_resend(self, update: Update, context: Any):
         await runtime_control.cmd_resend(self, update, context)
@@ -12753,6 +11644,7 @@ class FlexibleAgentRuntime:
         frontend_owner_id: str | None = None,
         frontend_outbox: bool = False,
         include_canonical_text: bool = True,
+        publication_key: str | None = None,
     ):
         return await runtime_delivery.send_long_message(
             self,
@@ -12767,6 +11659,7 @@ class FlexibleAgentRuntime:
             frontend_owner_id=frontend_owner_id,
             frontend_outbox=frontend_outbox,
             include_canonical_text=include_canonical_text,
+            publication_key=publication_key,
         )
 
     async def typing_loop(
@@ -13154,8 +12047,7 @@ class FlexibleAgentRuntime:
 
     def _make_stream_callback(self, event_queue: asyncio.Queue | None = None,
                               think_buffer: list | None = None,
-                              commentary_buffer: list | None = None,
-                              audit_collector: AuditTelemetryCollector | None = None):
+                              commentary_buffer: list | None = None):
         """Present explicit owners; retain legacy kind routing for old adapters."""
         from adapters.stream_events import (
             DELIVERY_REASONING,
@@ -13192,10 +12084,6 @@ class FlexibleAgentRuntime:
         _chunk_hard_limit = 150
         _chunk_endings = ("。", "！", "？", "\n")
         async def _callback(event):
-            if audit_collector is not None:
-                # Best-effort hot path: audit telemetry must not disrupt stream delivery.
-                with suppress(Exception):
-                    await audit_collector.record(event)
             explicit_owner = str(getattr(event, "delivery_class", "") or "")
             owner = explicit_owner or legacy_delivery_class(event.kind)
             if (
@@ -13387,23 +12275,6 @@ class FlexibleAgentRuntime:
             await self._flush_thinking(chat_id, request_id=request_id)
             await self._flush_commentary(chat_id, request_id=request_id)
 
-    def _wrapper_enabled(self) -> bool:
-        return runtime_wrapper.wrapper_enabled(self)
-
-    def _wrapper_visible_context(
-        self, context_window: int, item: QueuedRequest | None = None
-    ) -> list[dict[str, str]]:
-        return runtime_wrapper.wrapper_visible_context(self, context_window, item=item)
-
-    def _wrapper_audit_fields(self, wrapper_result) -> dict[str, Any]:
-        return runtime_wrapper.wrapper_audit_fields(self, wrapper_result)
-
-    def _wrapper_listener_fields(self, core_raw: str, visible_text: str, wrapper_result) -> dict[str, Any]:
-        return runtime_wrapper.wrapper_listener_fields(core_raw, visible_text, wrapper_result)
-
-    def _core_memory_assistant_text(self, core_raw: str, visible_text: str, wrapper_result) -> str:
-        return runtime_wrapper.core_memory_assistant_text(self, core_raw, visible_text, wrapper_result)
-
     def _append_core_transcript(
         self,
         item: QueuedRequest,
@@ -13411,16 +12282,42 @@ class FlexibleAgentRuntime:
         core_raw: str,
         visible_text: str,
         completion_path: str,
-        wrapper_result,
     ) -> None:
-        runtime_wrapper.append_core_transcript(
-            self,
-            item,
-            core_raw=core_raw,
-            visible_text=visible_text,
-            completion_path=completion_path,
-            wrapper_result=wrapper_result,
+        raw = core_raw or ""
+        if is_memory_plus_enabled(self.workspace_dir):
+            raw = extract_memory_plus_update_details(raw).visible_text
+        path = getattr(self, "core_transcript_log_path", None) or (
+            self.workspace_dir / "core_transcript.jsonl"
         )
+        entry = {
+            "role": "assistant_core",
+            "text": raw,
+            "visible_text": visible_text or "",
+            "source": item.source,
+            "request_id": item.request_id,
+            "summary": item.summary,
+            "completion_path": completion_path,
+            "backend": self.config.active_backend,
+            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry) + "\n")
+        except Exception as exc:
+            self.error_logger.warning(f"Failed to append core transcript: {exc}")
+
+    async def _apply_memory_plus_to_visible_text(
+        self, item: QueuedRequest, visible_text: str
+    ) -> str:
+        """Strip the memory+ update block and persist it; return deliverable text.
+
+        The retired wrapper/audit/dual-brain modes no longer rewrite visible
+        text, so this is the only remaining visible-text transform.
+        """
+        if not is_memory_plus_enabled(self.workspace_dir):
+            return visible_text
+        return apply_memory_plus_block(self, item, visible_text)
 
     def _load_last_text_from_transcript(self, role: str) -> str | None:
         """Read the last transcript message for commands such as /say."""
@@ -13600,25 +12497,6 @@ class FlexibleAgentRuntime:
         except Exception:
             pass
         return []
-
-    async def _send_wrapper_polishing_placeholder(self, item: QueuedRequest):
-        return await runtime_wrapper.send_wrapper_polishing_placeholder(self, item)
-
-    async def _delete_wrapper_polishing_placeholder(self, item: QueuedRequest, placeholder) -> None:
-        await runtime_wrapper.delete_wrapper_polishing_placeholder(self, item, placeholder)
-
-    async def _apply_wrapper_to_visible_text(self, item: QueuedRequest, visible_text: str):
-        return await runtime_wrapper.apply_wrapper_to_visible_text(self, item, visible_text)
-
-    @staticmethod
-    def _wrapper_verbose_excerpt(text: str, *, limit: int = 1800) -> str:
-        return runtime_wrapper.wrapper_verbose_excerpt(text, limit=limit)
-
-    def _format_wrapper_verbose_trace(self, core_raw: str, visible_text: str, wrapper_result) -> str:
-        return runtime_wrapper.format_wrapper_verbose_trace(self, core_raw, visible_text, wrapper_result)
-
-    async def _send_wrapper_verbose_trace(self, item: QueuedRequest, core_raw: str, visible_text: str, wrapper_result) -> None:
-        await runtime_wrapper.send_wrapper_verbose_trace(self, item, core_raw, visible_text, wrapper_result)
 
     async def _send_meter_cost_tail(
         self,
@@ -13900,99 +12778,6 @@ class FlexibleAgentRuntime:
             self.logger.exception("meditation cost tail delivery failed")
             return False
 
-    def _audit_enabled(self) -> bool:
-        return runtime_audit.audit_enabled(self)
-
-    def _audit_visible_context(
-        self, context_window: int, item: QueuedRequest | None = None
-    ) -> list[dict[str, str]]:
-        return runtime_audit.audit_visible_context(self, context_window, item=item)
-
-    def _build_audit_telemetry(self, item: QueuedRequest, response, collector: AuditTelemetryCollector | None) -> dict[str, Any]:
-        return runtime_audit.build_audit_telemetry(self, item, response, collector)
-
-    def _append_audit_transcript(
-        self,
-        item: QueuedRequest,
-        *,
-        core_raw: str,
-        visible_text: str,
-        telemetry: Mapping[str, Any],
-        audit_result,
-        completion_path: str,
-    ) -> None:
-        runtime_audit.append_audit_transcript(
-            self,
-            item,
-            core_raw=core_raw,
-            visible_text=visible_text,
-            telemetry=telemetry,
-            audit_result=audit_result,
-            completion_path=completion_path,
-        )
-
-    def _write_audit_evidence(
-        self,
-        item: QueuedRequest,
-        *,
-        core_raw: str,
-        visible_text: str,
-        telemetry: Mapping[str, Any],
-        completion_path: str,
-        audit_criteria: Mapping[str, Any] | None,
-        visible_context: list[dict[str, str]],
-    ) -> str:
-        return runtime_audit.write_audit_evidence(
-            self,
-            item,
-            core_raw=core_raw,
-            visible_text=visible_text,
-            telemetry=telemetry,
-            completion_path=completion_path,
-            audit_criteria=audit_criteria,
-            visible_context=visible_context,
-        )
-
-    def _schedule_audit_followup(
-        self,
-        item: QueuedRequest,
-        *,
-        core_raw: str,
-        visible_text: str,
-        response,
-        audit_collector: AuditTelemetryCollector | None,
-        completion_path: str,
-    ) -> None:
-        runtime_audit.schedule_audit_followup(
-            self,
-            item,
-            core_raw=core_raw,
-            visible_text=visible_text,
-            response=response,
-            audit_collector=audit_collector,
-            completion_path=completion_path,
-        )
-
-    async def _run_audit_followup(
-        self,
-        item: QueuedRequest,
-        *,
-        core_raw: str,
-        visible_text: str,
-        response,
-        audit_collector: AuditTelemetryCollector | None,
-        completion_path: str,
-    ) -> None:
-        await runtime_audit.run_audit_followup(
-            self,
-            item,
-            core_raw=core_raw,
-            visible_text=visible_text,
-            response=response,
-            audit_collector=audit_collector,
-            completion_path=completion_path,
-        )
-
     # ------------------------------------------------------------------
     # Stage 4: Background-mode helpers
     # ------------------------------------------------------------------
@@ -14179,7 +12964,7 @@ class FlexibleAgentRuntime:
 
             if response.is_success and response.text:
                 display_text = self._strip_transfer_accept_prefix(item, response.text)
-                visible_text, wrapper_result = await self._apply_wrapper_to_visible_text(item, display_text or response.text)
+                visible_text = await self._apply_memory_plus_to_visible_text(item, display_text or response.text)
                 visible_text = normalize_user_visible_paths(visible_text)
                 from orchestrator.runtime_cancel import claim_final_result
 
@@ -14194,7 +12979,6 @@ class FlexibleAgentRuntime:
                     core_raw=safe_core_raw,
                     visible_text=visible_text,
                     completion_path="background",
-                    wrapper_result=wrapper_result,
                 )
                 await self._notify_request_listeners(
                     item.request_id,
@@ -14209,7 +12993,6 @@ class FlexibleAgentRuntime:
                             self, item.request_id
                         ),
                         **runtime_pipeline.backend_diagnostic_fields(response),
-                        **self._wrapper_listener_fields(safe_core_raw, visible_text, wrapper_result),
                     },
                 )
                 is_bridge_request = item.source.startswith("bridge:") or item.source.startswith("bridge-transfer:")
@@ -14323,7 +13106,6 @@ class FlexibleAgentRuntime:
                         "section_chars": _sec_chars,
                         "section_tokens_est": _sec_tokens,
                         "section_counts": _sec_counts,
-                        **self._wrapper_audit_fields(wrapper_result),
                     })
                 except Exception:
                     pass
@@ -14332,7 +13114,7 @@ class FlexibleAgentRuntime:
                     memory_user_text = f"[{item.source}] {item.summary}"
                 is_bridge_request = item.source.startswith("bridge:") or item.source.startswith("bridge-transfer:")
                 if item.source not in {"startup", "system", SESSION_RESET_SOURCE}:
-                    memory_assistant_text = self._core_memory_assistant_text(response.text, visible_text, wrapper_result)
+                    memory_assistant_text = visible_text
                     runtime_session.record_working_exchange(
                         self,
                         item,
@@ -14393,7 +13175,6 @@ class FlexibleAgentRuntime:
                 self.project_chat_logger.log_exchange(item.prompt, visible_text, item.source)
                 _print_final_response(self.name, visible_text)
                 total_s = runtime_pipeline.queued_elapsed_s(item)
-                await self._send_wrapper_verbose_trace(item, safe_core_raw, visible_text, wrapper_result)
                 her_delivery = runtime_pipeline._her_v2_delivery_metadata(response)
                 if her_delivery.get("final_already_delivered"):
                     send_elapsed_s, chunk_count = 0.0, 0
@@ -14430,14 +13211,6 @@ class FlexibleAgentRuntime:
                             response
                         ),
                     )
-                self._schedule_audit_followup(
-                    item,
-                    core_raw=safe_core_raw,
-                    visible_text=visible_text,
-                    response=response,
-                    audit_collector=getattr(item, "_audit_collector", None),
-                    completion_path="background",
-                )
                 self.logger.info(
                     f"Background task {item.request_id} delivered "
                     f"(total_s={total_s:.2f}, chunks={chunk_count}, send_s={send_elapsed_s:.2f})"

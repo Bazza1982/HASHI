@@ -166,11 +166,20 @@ class RebootWorkCapture:
         self.path = path
         self.armed_at = time.time()
         self.broken = False
+        # Why the record could not be finished, if the stop itself failed.  A
+        # record that never reaches a terminal state reads like a stop that is
+        # still running, which is exactly the state that hid the lost turn.
+        self.error = ""
         # Only a finished record is evidence: an armed capture writes nothing
         # until the stop has something to remember.
         self.completed = False
         self.pending: list[dict[str, Any]] = []
+        # ``delayed_planned`` is what the stop is about to cancel; ``delayed`` is
+        # only the cancellations the Scheduler's own receipt confirmed. The two
+        # are kept apart so a recovery never puts back a message that may still
+        # be scheduled, and never drops one that really was cancelled.
         self.delayed: list[dict[str, Any]] = []
+        self.delayed_planned: list[dict[str, Any]] = []
         self.interrupted: list[dict[str, Any]] = []
         self.unconfirmed: list[dict[str, Any]] = []
         self._identities: set[str] = set()
@@ -184,10 +193,10 @@ class RebootWorkCapture:
 
     def record_delayed(self, records: Iterable[Any]) -> None:
         entries = [self._unique("delayed", delayed_entry(record)) for record in records]
-        self._extend("delayed", [entry for entry in entries if entry])
+        self._extend("delayed_planned", [entry for entry in entries if entry])
 
     def confirm_delayed(self, records: Iterable[Any]) -> None:
-        """Replace the planned cancellations with the ones that really happened."""
+        """Move the planned cancellations into the ones that really happened."""
         confirmed: list[dict[str, Any]] = []
         seen: set[str] = set()
         for record in records or ():
@@ -196,8 +205,13 @@ class RebootWorkCapture:
                 continue
             seen.add(entry["id"])
             confirmed.append(entry)
-        dropped = [entry for entry in self.delayed if entry["id"] not in seen]
-        self.delayed = confirmed
+        planned = self.delayed_planned
+        self.delayed_planned = []
+        dropped = [entry for entry in planned if entry["id"] not in seen]
+        known = {entry["id"] for entry in self.delayed}
+        self.delayed.extend(
+            entry for entry in confirmed if entry["id"] not in known
+        )
         if dropped:
             # Cancelled nothing after all: keep the record honest rather than
             # rebuilding a queue entry that still exists.
@@ -241,15 +255,19 @@ class RebootWorkCapture:
         return {
             "pending": [dict(entry) for entry in self.pending],
             "delayed": [dict(entry) for entry in self.delayed],
+            "delayed_planned": [
+                dict(entry) for entry in self.delayed_planned
+            ],
             "interrupted": [dict(entry) for entry in self.interrupted],
             "unconfirmed": [dict(entry) for entry in self.unconfirmed],
             "broken": self.broken,
+            "error": self.error,
             "phase": self.phase,
         }
 
     @property
     def phase(self) -> str:
-        if self.broken:
+        if self.broken or self.error:
             return "incomplete"
         return "stopped" if self.completed else "recording"
 
@@ -257,6 +275,25 @@ class RebootWorkCapture:
         """Finish the record: from here the file says whether it can be used."""
         if self.completed:
             return
+        self.completed = True
+        try:
+            self._flush()
+        except OSError:
+            self.broken = True
+
+    def fail(self, error: BaseException | str) -> None:
+        """Finish the record on an error path: terminal, and honest about why.
+
+        A stop that raises half-way has still removed work.  Leaving the file at
+        ``recording`` makes it indistinguishable from a stop that is still
+        running, so the record is closed here with the failure that ended it and
+        whatever it had already stored.
+        """
+        if self.completed:
+            return
+        self.error = (
+            error if isinstance(error, str) else type(error).__name__
+        ) or "unknown_error"
         self.completed = True
         try:
             self._flush()
@@ -308,8 +345,10 @@ class RebootWorkCapture:
             "recorded_at": time.time(),
             "pending": self.pending,
             "delayed": self.delayed,
+            "delayed_planned": self.delayed_planned,
             "interrupted": self.interrupted,
             "unconfirmed": self.unconfirmed,
+            "error": self.error,
             "phase": self.phase,
         }
         try:
