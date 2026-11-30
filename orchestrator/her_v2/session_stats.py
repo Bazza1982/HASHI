@@ -10,8 +10,8 @@ history:
 
 * ``her_session_stats`` — one aggregate row per Session;
 * ``her_session_provider_stats`` — one aggregate row per Session/Provider/model;
-* ``her_context_observations`` — the latest context-composition estimate per
-  Turn, taken from the exact message boundary that was sent.
+* ``her_context_observations`` — one composition estimate per Provider request,
+  taken from the exact prompt that request sent and keyed by its identity.
 
 Why a projection instead of an index-only read
 ----------------------------------------------
@@ -39,6 +39,11 @@ Correctness rules
   from the real target model and the next real Provider context, so it must
   never read this module; an observation can be stale by definition of
   "latest observed".
+* A measurement and a composition describe one prompt only when both name the
+  same Provider request.  The pairing is that identity, never the newest
+  boundary of a Turn: the newest boundary usually belongs to the next request.
+  When no composition names the measured request, the total is still reported
+  and the split stays unavailable rather than being borrowed.
 * ``rebuild_session_stats()`` recomputes everything from the canonical tables
   and must reproduce the incrementally folded values exactly.
 """

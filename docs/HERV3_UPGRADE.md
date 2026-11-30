@@ -11,8 +11,11 @@ Low-cost status reads use a derived projection over the canonical HER tables:
 Provider-request facts they summarise, keep `unknown` distinct from `0`, and are
 rebuilt from the canonical rows on demand. The latest context occupancy is the
 measured prompt of the last Provider request, with system/messages estimated
-from the stored boundary and the remainder reported as tools rather than a
-guess. The projection is display-only: `usage_summary()` remains the authority
+from the exact prompt that request sent and the remainder reported as tools
+rather than a guess. Because that composition is recorded per physical call
+under the call's own identity, a later request's boundary can never be spliced
+onto an earlier measurement; when no composition names the measured request the
+split is reported unavailable. The projection is display-only: `usage_summary()` remains the authority
 and automatic Compact still decides from the real target model and the next real
 context. See [Session statistics projection](HERV3_SESSION_STATS_PROJECTION.md).
 

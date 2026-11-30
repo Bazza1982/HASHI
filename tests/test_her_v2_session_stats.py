@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
+from adapters.openrouter_api import OpenRouterAdapter
 from orchestrator.her_v2.session_store import HerSessionStore, _digest
 
 
@@ -74,6 +76,39 @@ def _checkpoint(store: HerSessionStore, *, session_id: str = SESSION_ID,
             {"role": "assistant", "content": "hi there"},
         ],
     )
+
+
+def _sent(
+    store: HerSessionStore,
+    *,
+    session_id: str = SESSION_ID,
+    turn_id: str = TURN_ID,
+    provider_request_id: str = "provider-request-1",
+    provider: str = "deepseek",
+    model: str = "deepseek-chat",
+    messages: list[dict] | None = None,
+) -> dict:
+    """Record the exact prompt one Provider request is about to send."""
+
+    return store.record_provider_context_sent(
+        session_id=session_id,
+        turn_id=turn_id,
+        provider=provider,
+        model=model,
+        stage="execution",
+        provider_request_id=provider_request_id,
+        messages=messages
+        or [
+            {"role": "system", "content": "You are HASHI, a careful assistant."},
+            {"role": "user", "content": "hello"},
+        ],
+    )
+
+
+_BIG_SYSTEM = [
+    {"role": "system", "content": "You are HASHI. " + ("policy " * 400)},
+    {"role": "user", "content": "hello"},
+]
 
 
 @pytest.fixture()
@@ -223,7 +258,7 @@ def test_context_occupancy_projects_measured_prompt_shares(
     """Occupancy comes from the measured prompt; shares from the sent boundary."""
 
     _open_session(store)
-    _checkpoint(store)
+    _sent(store)
     store.record_provider_requests(
         session_id=SESSION_ID, turn_id=TURN_ID, line_items=[_line_item()]
     )
@@ -277,22 +312,40 @@ def test_context_components_are_unavailable_without_a_boundary(
 
     context = store.session_stats(SESSION_ID)["context"]
     assert context["tokens"] == 1_000
-    assert context["components"] == {"available": False, "reason": "no_boundary_estimate"}
+    # The request recorded no sent prompt, so the measured total is reported
+    # without a split instead of borrowing another boundary's estimate.
+    assert context["components"] == {
+        "available": False,
+        "reason": "no_sent_context_observation",
+        "occupancy_tokens": 1_000,
+    }
 
 
-def test_repeated_checkpoint_keeps_one_observation(store: HerSessionStore) -> None:
-    """Checkpoint replay must not duplicate or shift the observation."""
+def test_repeated_sent_context_keeps_one_observation(store: HerSessionStore) -> None:
+    """Replaying one request's send must not duplicate or shift its estimate."""
 
     _open_session(store)
-    _checkpoint(store)
+    _sent(store)
     store.record_provider_requests(
         session_id=SESSION_ID, turn_id=TURN_ID, line_items=[_line_item()]
     )
     first = store.session_stats(SESSION_ID)["context"]["components"]
-    _checkpoint(store)
+    _sent(store)
     second = store.session_stats(SESSION_ID)["context"]["components"]
     assert first == second
 
+    with sqlite3.connect(store.path) as connection:
+        rows = connection.execute(
+            "SELECT COUNT(*) FROM her_context_observations WHERE session_id = ?",
+            (SESSION_ID,),
+        ).fetchone()
+    assert rows[0] == 1
+
+    # A continuation checkpoint may still be stored for recovery; it describes a
+    # boundary that a later request may already have replaced, so it must never
+    # become a composition observation.
+    _checkpoint(store)
+    assert store.session_stats(SESSION_ID)["context"]["components"] == second
     with sqlite3.connect(store.path) as connection:
         rows = connection.execute(
             "SELECT COUNT(*) FROM her_context_observations WHERE session_id = ?",
@@ -305,7 +358,7 @@ def test_rebuild_reproduces_the_incremental_projection(store: HerSessionStore) -
     """The projection is derived: a rebuild must reproduce it exactly."""
 
     _open_session(store)
-    _checkpoint(store)
+    _sent(store)
     store.record_provider_requests(
         session_id=SESSION_ID,
         turn_id=TURN_ID,
@@ -540,13 +593,13 @@ def test_sub_micro_costs_accumulate_before_rounding(store: HerSessionStore) -> N
     assert rebuilt["providers"][0]["cost_usd"] == canonical
 
 
-def test_context_split_is_dropped_when_the_boundary_advances(
+def test_a_later_boundary_never_repaints_an_earlier_measurement(
     store: HerSessionStore,
 ) -> None:
-    """A newer boundary must not be spliced onto an older measurement."""
+    """The next request's boundary must not be spliced onto this measurement."""
 
     _open_session(store)
-    _checkpoint(store)
+    _sent(store)
     store.record_provider_requests(
         session_id=SESSION_ID,
         turn_id=TURN_ID,
@@ -555,32 +608,23 @@ def test_context_split_is_dropped_when_the_boundary_advances(
     paired = store.session_stats(SESSION_ID)["context"]
     assert paired["tokens"] == 2_000
     assert paired["components"]["available"] is True
+    system_before = paired["components"]["parts"]["system"]["tokens"]
 
-    # A further checkpoint for the same Turn stores a different boundary, but no
-    # new measurement exists yet.
-    _checkpoint(
-        store,
-        messages=[
-            {"role": "system", "content": "You are HASHI. " + ("policy " * 400)},
-            {"role": "user", "content": "hello"},
-        ],
-    )
+    # A second request in the same Turn stores its own, much larger boundary and
+    # its own sent prompt, but has no receipt yet: the Session still reports the
+    # first request's measurement and must keep the first request's split.
+    _checkpoint(store, messages=_BIG_SYSTEM)
+    _sent(store, provider_request_id="provider-request-2", messages=_BIG_SYSTEM)
     advanced = store.session_stats(SESSION_ID)["context"]
     assert advanced["tokens"] == 2_000
-    assert advanced["components"]["available"] is False
-    assert advanced["components"]["reason"] == "boundary_advanced_since_measurement"
-    assert advanced["components"]["occupancy_tokens"] == 2_000
+    assert advanced["components"] == paired["components"]
 
     rebuilt = store.rebuild_session_stats(SESSION_ID)
     assert rebuilt["context"]["tokens"] == 2_000
-    # A superseded pairing cannot be recomputed from canonical facts (the older
-    # boundary's composition is no longer stored), so a rebuild degrades it to
-    # the same honest answer: the total without a split.
-    assert rebuilt["context"]["components"]["available"] is False
+    assert rebuilt["context"]["components"] == paired["components"]
     assert store.verify_session_stats(SESSION_ID)["consistent"] is True
 
-    # The next measurement re-pairs against the boundary now in force, so
-    # consecutive boundaries on one Turn stay attributable.
+    # The second receipt moves the measurement and brings its own split.
     store.record_provider_requests(
         session_id=SESSION_ID,
         turn_id=TURN_ID,
@@ -591,14 +635,13 @@ def test_context_split_is_dropped_when_the_boundary_advances(
     repacked = store.session_stats(SESSION_ID)["context"]
     assert repacked["tokens"] == 2_500
     assert repacked["components"]["available"] is True
-    assert repacked["components"]["parts"]["system"]["tokens"] > paired[
-        "components"
-    ]["parts"]["system"]["tokens"]
+    assert repacked["components"]["parts"]["system"]["tokens"] > system_before
     rebuilt_again = store.rebuild_session_stats(SESSION_ID)
     assert rebuilt_again["context"] == repacked
     assert store.verify_session_stats(SESSION_ID)["consistent"] is True
 
 
+# --- Review round 4 regressions ------------------------------------------
 def test_verify_reports_money_and_provider_drift(store: HerSessionStore) -> None:
     """A drifted money column must be named, not averaged away."""
 
@@ -627,3 +670,191 @@ def test_verify_reports_money_and_provider_drift(store: HerSessionStore) -> None
     repaired = store.rebuild_session_stats(SESSION_ID)
     assert repaired["totals"]["cost_usd"] == pytest.approx(0.0123)
     assert store.verify_session_stats(SESSION_ID)["consistent"] is True
+
+
+def test_measurement_pairs_only_with_the_request_that_sent_the_prompt(
+    store: HerSessionStore,
+) -> None:
+    """A same-Turn boundary belonging to another request supplies no split."""
+
+    _open_session(store)
+    # The previous request's composition is stored under its own identity.
+    _sent(store, messages=_BIG_SYSTEM)
+    # The next request settles with a much smaller measured prompt and never
+    # records what it sent; the previous boundary must not stand in for it.
+    store.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[
+            _line_item(provider_request_id="provider-request-2", input=2_000)
+        ],
+    )
+
+    context = store.session_stats(SESSION_ID)["context"]
+    assert context["tokens"] == 2_000
+    assert context["components"]["available"] is False
+    assert context["components"]["reason"] == "no_sent_context_observation"
+    assert context["components"]["occupancy_tokens"] == 2_000
+
+    rebuilt = store.rebuild_session_stats(SESSION_ID)
+    assert rebuilt["context"]["components"] == context["components"]
+    assert store.verify_session_stats(SESSION_ID)["consistent"] is True
+
+
+def test_provider_switch_does_not_borrow_a_split(store: HerSessionStore) -> None:
+    """Switching Provider must not carry the previous composition across."""
+
+    _open_session(store)
+    _sent(store)
+    store.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[
+            _line_item(
+                provider_request_id="provider-request-2",
+                engine="openrouter",
+                model="anthropic/claude-sonnet-4-6",
+                input=1_800,
+            )
+        ],
+    )
+
+    context = store.session_stats(SESSION_ID)["context"]
+    assert context["tokens"] == 1_800
+    assert context["provider"] == "openrouter"
+    assert context["components"]["available"] is False
+    assert context["components"]["reason"] == "no_sent_context_observation"
+
+
+def test_sent_observation_after_the_receipt_links_the_same_request(
+    store: HerSessionStore,
+) -> None:
+    """A receipt may settle before its own send is recorded."""
+
+    _open_session(store)
+    store.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[_line_item(input=1_200)],
+    )
+    before = store.session_stats(SESSION_ID)["context"]
+    assert before["components"]["available"] is False
+    assert before["components"]["reason"] == "no_sent_context_observation"
+
+    _sent(store)
+
+    after = store.session_stats(SESSION_ID)["context"]
+    assert after["tokens"] == 1_200
+    assert after["components"]["available"] is True
+    parts = after["components"]["parts"]
+    assert parts["tools"]["tokens"] == (
+        1_200 - parts["system"]["tokens"] - parts["messages"]["tokens"]
+    )
+    rebuilt = store.rebuild_session_stats(SESSION_ID)
+    assert rebuilt["context"] == after
+    assert store.verify_session_stats(SESSION_ID)["consistent"] is True
+
+
+def test_verify_reports_a_split_borrowed_from_another_request(
+    store: HerSessionStore,
+) -> None:
+    """A wrong link is named as drift instead of being averaged away."""
+
+    _open_session(store)
+    _sent(store)
+    store.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[_line_item(provider_request_id="provider-request-2")],
+    )
+    with sqlite3.connect(store.path) as connection:
+        connection.execute(
+            "UPDATE her_session_stats SET context_provider_request_id = ? "
+            "WHERE session_id = ?",
+            ("provider-request-1", SESSION_ID),
+        )
+
+    verification = store.verify_session_stats(SESSION_ID)
+    assert verification["consistent"] is False
+    assert verification["context"]["consistent"] is False
+    assert "context_provider_request_id" in verification["mismatched_fields"]
+
+    repaired = store.rebuild_session_stats(SESSION_ID)
+    assert repaired["context"]["components"]["reason"] == "no_sent_context_observation"
+    assert store.verify_session_stats(SESSION_ID)["consistent"] is True
+
+# --- Send-time identity wiring -------------------------------------------
+
+
+class _SentProbe:
+    """Borrow the adapter's identity and observer methods without its config."""
+
+    _provider_request_identity = OpenRouterAdapter._provider_request_identity
+    _provider_call_record = OpenRouterAdapter._provider_call_record
+    _observe_sent_provider_context = (
+        OpenRouterAdapter._observe_sent_provider_context
+    )
+
+    def __init__(self) -> None:
+        self.config = SimpleNamespace(
+            name="agent1",
+            engine="deepseek",
+            model="deepseek-chat",
+            runtime_generation_id="generation-1",
+        )
+        self.global_config = SimpleNamespace(instance_id="msi")
+        self._provider_call_observer = None
+        self._provider_context_sent_observer = None
+
+
+def test_sent_context_identity_matches_the_settled_usage_receipt() -> None:
+    """The pre-send identity must be the one the receipt settles under."""
+
+    probe = _SentProbe()
+    identity = probe._provider_request_identity(request_id="request-1", serial=2)
+    record = probe._provider_call_record(
+        request_id="request-1", serial=2, payload={"input": 10}
+    )
+
+    assert identity.startswith("hashi-provider:")
+    assert record["provider_request_id"] == identity
+    # A retried physical call keeps its own serial and therefore its own name.
+    assert probe._provider_request_identity(
+        request_id="request-1", serial=3
+    ) != identity
+
+
+def test_sent_context_observer_receives_the_prompt_and_its_request() -> None:
+    """The observer is handed the exact messages under the call's identity."""
+
+    probe = _SentProbe()
+    seen: list[dict] = []
+    probe._provider_context_sent_observer = seen.append
+
+    messages = [{"role": "user", "content": "hello"}]
+    probe._observe_sent_provider_context(
+        messages=messages, request_id="request-1", provider_request_id="identity-1"
+    )
+
+    assert len(seen) == 1
+    assert seen[0]["request_id"] == "request-1"
+    assert seen[0]["provider_request_id"] == "identity-1"
+    assert seen[0]["messages"] == messages
+    assert seen[0]["messages"] is not messages
+
+
+def test_a_failing_sent_context_observer_never_breaks_the_call() -> None:
+    """Composition telemetry degrades to unavailable, it does not abort."""
+
+    probe = _SentProbe()
+
+    def explode(_: object) -> None:
+        raise RuntimeError("projection store is unavailable")
+
+    probe._provider_context_sent_observer = explode
+
+    probe._observe_sent_provider_context(
+        messages=[{"role": "user", "content": "hello"}],
+        request_id="request-1",
+        provider_request_id="identity-1",
+    )

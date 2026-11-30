@@ -464,7 +464,9 @@ class HerSessionStore:
 
                 CREATE TABLE IF NOT EXISTS her_context_observations (
                     session_id TEXT NOT NULL,
-                    turn_id TEXT NOT NULL,
+                    provider_request_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL DEFAULT '',
+                    invocation_id TEXT NOT NULL DEFAULT '',
                     format TEXT NOT NULL DEFAULT '',
                     provider TEXT NOT NULL DEFAULT '',
                     model TEXT NOT NULL DEFAULT '',
@@ -476,9 +478,9 @@ class HerSessionStore:
                     source TEXT NOT NULL DEFAULT 'estimate',
                     boundary_seq INTEGER NOT NULL DEFAULT 0,
                     observed_at TEXT NOT NULL,
-                    PRIMARY KEY(session_id, turn_id),
-                    FOREIGN KEY(session_id, turn_id)
-                        REFERENCES her_turns(session_id, turn_id) ON DELETE CASCADE
+                    PRIMARY KEY(session_id, provider_request_id),
+                    FOREIGN KEY(session_id) REFERENCES her_sessions(session_id)
+                        ON DELETE CASCADE
                 );
                 """
             )
@@ -518,6 +520,7 @@ class HerSessionStore:
                 # bounded first-time backfill produced them.
                 "her_session_stats": {
                     "context_boundary_seq": "INTEGER NOT NULL DEFAULT 0",
+                    "context_provider_request_id": "TEXT NOT NULL DEFAULT ''",
                     "backfilled_at": "TEXT NOT NULL DEFAULT ''",
                 },
                 "her_context_observations": {
@@ -547,6 +550,50 @@ class HerSessionStore:
                         connection.execute(
                             f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
                         )
+
+            # The context-composition observation used to hold one estimate per
+            # Turn, overwritten by every new boundary.  That shape cannot say
+            # which request a measured prompt belonged to, so a later boundary
+            # could be spliced onto an older measurement.  It now describes the
+            # exact prompt one Provider request sent, keyed by that request.
+            # Every row here is recomputable, so the old shape is replaced
+            # atomically and the folded rows are dropped: the next touch
+            # rebuilds them from the canonical record instead of migrating a
+            # value the old shape could not have attributed correctly.
+            observation_columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(her_context_observations)"
+                ).fetchall()
+            }
+            if "provider_request_id" not in observation_columns:
+                connection.execute("DROP TABLE IF EXISTS her_context_observations")
+                connection.execute(
+                    """
+                    CREATE TABLE her_context_observations (
+                        session_id TEXT NOT NULL,
+                        provider_request_id TEXT NOT NULL,
+                        turn_id TEXT NOT NULL DEFAULT '',
+                        invocation_id TEXT NOT NULL DEFAULT '',
+                        format TEXT NOT NULL DEFAULT '',
+                        provider TEXT NOT NULL DEFAULT '',
+                        model TEXT NOT NULL DEFAULT '',
+                        stage TEXT NOT NULL DEFAULT '',
+                        boundary TEXT NOT NULL DEFAULT '',
+                        message_count INTEGER NOT NULL DEFAULT 0,
+                        system_tokens INTEGER NOT NULL DEFAULT 0,
+                        messages_tokens INTEGER NOT NULL DEFAULT 0,
+                        source TEXT NOT NULL DEFAULT 'estimate',
+                        boundary_seq INTEGER NOT NULL DEFAULT 0,
+                        observed_at TEXT NOT NULL,
+                        PRIMARY KEY(session_id, provider_request_id),
+                        FOREIGN KEY(session_id) REFERENCES her_sessions(session_id)
+                            ON DELETE CASCADE
+                    )
+                    """
+                )
+                connection.execute("DELETE FROM her_session_stats")
+                connection.execute("DELETE FROM her_session_provider_stats")
 
             # Lift databases created before deferred tool follow-ups were
             # durably segmented.  her_provider_context_items has no inbound
@@ -1678,49 +1725,13 @@ class HerSessionStore:
                     turn_id,
                 ),
             )
-            # Derived context-composition observation.  It describes the exact
-            # boundary stored above, so a later rebuild reproduces it from
-            # her_provider_context_items alone.  Recovery reads the checkpoint
-            # itself, never this projection.
-            from orchestrator.her_v2 import session_stats as _session_stats
-
-            estimate = _session_stats.estimate_message_tokens(encoded_messages)
-            connection.execute(
-                """
-                INSERT INTO her_context_observations(
-                    session_id, turn_id, format, provider, model, stage, boundary,
-                    message_count, system_tokens, messages_tokens, source,
-                    observed_at, boundary_seq
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id, turn_id) DO UPDATE SET
-                    format = excluded.format,
-                    provider = excluded.provider,
-                    model = excluded.model,
-                    stage = excluded.stage,
-                    boundary = excluded.boundary,
-                    message_count = excluded.message_count,
-                    system_tokens = excluded.system_tokens,
-                    messages_tokens = excluded.messages_tokens,
-                    source = excluded.source,
-                    observed_at = excluded.observed_at,
-                    boundary_seq = excluded.boundary_seq
-                """,
-                (
-                    session_id,
-                    turn_id,
-                    str(context_metadata.get("format") or ""),
-                    str(context_metadata.get("provider") or ""),
-                    str(context_metadata.get("model") or ""),
-                    str(context_metadata.get("stage") or ""),
-                    str(context_metadata.get("boundary") or ""),
-                    len(clean_messages),
-                    int(estimate["system_tokens"]),
-                    int(estimate["messages_tokens"]),
-                    _session_stats.COMPONENT_SOURCE,
-                    now,
-                    int(sequence),
-                ),
-            )
+            # Context composition is recorded per sent prompt instead
+            # (``record_provider_context_sent``), because only the request that
+            # actually sent a prompt can say what that prompt contained.  A
+            # checkpoint describes a boundary that may already have been
+            # replaced by the time the next measurement arrives, so it is not a
+            # source for pairing.  Recovery reads the checkpoint itself and
+            # never this projection.
             if execution_owner_id:
                 connection.execute(
                     """
@@ -1731,6 +1742,148 @@ class HerSessionStore:
                     (now, session_id, turn_id, execution_owner_id),
                 )
         return self._provider_context_metadata(context_metadata, digest=digest)
+
+    def record_provider_context_sent(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        provider: str,
+        model: str,
+        stage: str,
+        provider_request_id: str,
+        invocation_id: str = "",
+        messages: Sequence[Mapping[str, Any]] = (),
+        boundary: str = "ready_provider_request",
+    ) -> dict[str, Any]:
+        """Record the exact prompt one Provider request is about to send.
+
+        The composition is derived, but its *identity* is canonical: it is
+        written as an immutable ``provider_context_sent`` event keyed by the
+        deterministic Provider request id of the physical call that sends this
+        prompt.  A measured ``input_tokens`` value can therefore be paired with
+        this composition only when both name the same request.  Nothing here
+        compares timestamps, uses the newest boundary of a Turn, or assumes the
+        latest estimate belongs to the latest measurement.
+
+        This is deliberately separate from ``record_provider_context_checkpoint``:
+        it never advances ``her_active_turn_recovery``, so crash recovery keeps
+        describing the last completed boundary rather than a prompt in flight.
+        """
+
+        clean_request_id = str(provider_request_id or "").strip()
+        if not clean_request_id:
+            raise HerSessionStoreError(
+                "invalid_provider_request_id",
+                "A sent-context observation must name the Provider request it describes.",
+            )
+        from orchestrator.her_v2 import session_stats as _session_stats
+
+        clean_messages = [
+            dict(item) for item in messages if isinstance(item, Mapping)
+        ]
+        encoded = [_json(item) for item in clean_messages]
+        estimate = _session_stats.estimate_message_tokens(encoded)
+        now = _utc_now()
+        payload = {
+            "turn_id": str(turn_id or ""),
+            "provider_request_id": clean_request_id,
+            "invocation_id": str(invocation_id or ""),
+            "provider": str(provider or ""),
+            "model": str(model or ""),
+            "stage": str(stage or ""),
+            "boundary": str(boundary or ""),
+            "format": _session_stats.CONTEXT_OCCUPANCY_FORMAT,
+            "source": _session_stats.COMPONENT_SOURCE,
+            "message_count": len(clean_messages),
+            "system_tokens": int(estimate["system_tokens"]),
+            "messages_tokens": int(estimate["messages_tokens"]),
+        }
+        with self._transaction() as connection:
+            if connection.execute(
+                "SELECT 1 FROM her_sessions WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone() is None:
+                raise HerSessionStoreError(
+                    "unknown_session", "HER session is unknown."
+                )
+            existing = connection.execute(
+                """
+                SELECT canonical_sequence, payload_json FROM her_session_events
+                WHERE event_id = ? AND kind = 'provider_context_sent'
+                """,
+                (f"{turn_id}:provider-context-sent:{clean_request_id}",),
+            ).fetchone()
+            if existing is not None:
+                # A retried physical call re-uses its serial, so it re-uses this
+                # identity.  The first send of an identity defines what that
+                # request carried; a later retry must not relabel it.
+                stored = _object(existing["payload_json"])
+                if stored:
+                    payload = stored
+                sequence = int(existing["canonical_sequence"] or 0)
+            else:
+                sequence = self._next_event(
+                    connection,
+                    session_id=str(session_id),
+                    event_id=f"{turn_id}:provider-context-sent:{clean_request_id}",
+                    kind="provider_context_sent",
+                    payload=payload,
+                )
+            connection.execute(
+                """
+                INSERT INTO her_context_observations(
+                    session_id, provider_request_id, turn_id, invocation_id,
+                    format, provider, model, stage, boundary, message_count,
+                    system_tokens, messages_tokens, source, boundary_seq,
+                    observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, provider_request_id) DO UPDATE SET
+                    turn_id = excluded.turn_id,
+                    invocation_id = excluded.invocation_id,
+                    format = excluded.format,
+                    provider = excluded.provider,
+                    model = excluded.model,
+                    stage = excluded.stage,
+                    boundary = excluded.boundary,
+                    message_count = excluded.message_count,
+                    system_tokens = excluded.system_tokens,
+                    messages_tokens = excluded.messages_tokens,
+                    source = excluded.source,
+                    boundary_seq = excluded.boundary_seq,
+                    observed_at = excluded.observed_at
+                """,
+                (
+                    str(session_id),
+                    clean_request_id,
+                    str(payload.get("turn_id") or ""),
+                    str(payload.get("invocation_id") or ""),
+                    str(payload.get("format") or ""),
+                    str(payload.get("provider") or ""),
+                    str(payload.get("model") or ""),
+                    str(payload.get("stage") or ""),
+                    str(payload.get("boundary") or ""),
+                    int(payload.get("message_count") or 0),
+                    int(payload.get("system_tokens") or 0),
+                    int(payload.get("messages_tokens") or 0),
+                    str(payload.get("source") or ""),
+                    int(sequence),
+                    now,
+                ),
+            )
+            # A receipt can be folded before its own send observation exists.
+            # Attaching the boundary now keeps the split available without
+            # waiting for another request, and without re-deriving identity from
+            # time: only the request named here may be updated.
+            connection.execute(
+                """
+                UPDATE her_session_stats
+                SET context_boundary_seq = ?
+                WHERE session_id = ? AND context_provider_request_id = ?
+                """,
+                (int(sequence), str(session_id), clean_request_id),
+            )
+        return dict(payload)
 
     def mark_permission_waiting(self, *, session_id: str, turn_id: str,
                                 execution_owner_id: str, expected_digest: str):
@@ -3349,6 +3502,7 @@ class HerSessionStore:
                     # counted twice.
                     inserted_rows.append(
                         {
+                            "provider_request_id": provider_request_id,
                             "provider": facts["provider"],
                             "model": facts["model"],
                             "turn_id": facts["turn_id"],
@@ -3671,34 +3825,34 @@ class HerSessionStore:
         session_id: str,
         row: Mapping[str, Any],
     ) -> None:
-        """Pair one measured prompt with the exact boundary that produced it.
+        """Bind one measured prompt to the composition of that same request.
 
-        The measurement (``input_tokens``) belongs to the request, while the
-        system/messages split comes from a separately stored boundary estimate.
-        They describe the same boundary only when that estimate already existed
-        when the request was recorded.  The pairing therefore records the
-        estimate's boundary sequence: if the turn later stores a newer boundary,
-        the current sequence no longer matches and readers report the measured
-        total without a split, instead of splicing two boundaries together.
+        The measurement (``input_tokens``) and the system/messages split come
+        from two different writers: the usage receipt and the send-time
+        observation.  They describe the same prompt only when both name the same
+        Provider request, so the link stores that request id and every reader
+        joins on it.  Comparing the Turn's newest estimate by timestamp is what
+        previously allowed the next request's boundary to be spliced onto the
+        previous request's measured total; identity, not recency, is what makes
+        the pairing provable.
         """
 
         observed_at = str(row.get("created_at") or "")
         measured = int(row.get("input_tokens") or 0)
-        if measured <= 0 or not observed_at:
-            return
+        provider_request_id = str(row.get("provider_request_id") or "")
         turn_id = str(row.get("turn_id") or "")
+        if measured <= 0 or not observed_at or not provider_request_id:
+            return
         observation = connection.execute(
             """
-            SELECT boundary_seq, observed_at FROM her_context_observations
-            WHERE session_id = ? AND turn_id = ?
+            SELECT boundary_seq FROM her_context_observations
+            WHERE session_id = ? AND provider_request_id = ? AND turn_id = ?
             """,
-            (str(session_id), turn_id),
+            (str(session_id), provider_request_id, turn_id),
         ).fetchone()
-        boundary_seq = 0
-        if observation is not None and (
-            str(observation["observed_at"] or "") <= observed_at
-        ):
-            boundary_seq = int(observation["boundary_seq"] or 0)
+        boundary_seq = (
+            int(observation["boundary_seq"] or 0) if observation is not None else 0
+        )
         connection.execute(
             """
             UPDATE her_session_stats SET
@@ -3708,7 +3862,8 @@ class HerSessionStore:
                 context_provider = ?,
                 context_model = ?,
                 context_observed_at = ?,
-                context_boundary_seq = ?
+                context_boundary_seq = ?,
+                context_provider_request_id = ?
             WHERE session_id = ?
               AND (context_observed_at = '' OR context_observed_at <= ?)
             """,
@@ -3720,6 +3875,7 @@ class HerSessionStore:
                 str(row.get("model") or ""),
                 observed_at,
                 boundary_seq,
+                provider_request_id,
                 str(session_id),
                 observed_at,
             ),
@@ -3731,78 +3887,42 @@ class HerSessionStore:
         *,
         session_id: str,
     ) -> None:
-        """Recompute every stored boundary observation from its items."""
+        """Recompute every sent-prompt observation from its canonical event.
+
+        The immutable ``provider_context_sent`` event carries the numbers, so a
+        rebuild reproduces exactly what the send path recorded.  No mutable row
+        is consulted and no estimate is re-derived from a boundary that a later
+        request has since replaced, which is what made the previous turn-keyed
+        rebuild replay the wrong pairing.
+        """
 
         from orchestrator.her_v2 import session_stats as _session_stats
 
-        recoveries = connection.execute(
+        events = connection.execute(
             """
-            SELECT turn_id, provider_context_json, last_event_sequence,
-                   updated_at
-            FROM her_active_turn_recovery
-            WHERE session_id = ?
+            SELECT canonical_sequence, created_at, payload_json
+            FROM her_session_events
+            WHERE session_id = ? AND kind = 'provider_context_sent'
+            ORDER BY canonical_sequence
             """,
             (str(session_id),),
         ).fetchall()
-        for recovery in recoveries:
-            metadata = _object(recovery["provider_context_json"])
-            if not metadata:
+        for event in events:
+            payload = _object(event["payload_json"])
+            provider_request_id = str(payload.get("provider_request_id") or "")
+            if not provider_request_id:
                 continue
-            # The recovery row is advanced by unrelated work (routing freezes,
-            # recovery projections, archiving), so neither its updated_at nor
-            # its last_event_sequence identifies this boundary.  The immutable
-            # checkpoint event does: its sequence and timestamp are exactly what
-            # the write path recorded.
-            checkpoint_event = connection.execute(
-                """
-                SELECT canonical_sequence, created_at
-                FROM her_session_events
-                WHERE session_id = ?
-                  AND kind = 'provider_context_checkpointed'
-                  AND json_extract(payload_json, '$.turn_id') = ?
-                ORDER BY canonical_sequence DESC
-                LIMIT 1
-                """,
-                (str(session_id), str(recovery["turn_id"])),
-            ).fetchone()
-            if checkpoint_event is not None:
-                boundary_seq = int(checkpoint_event["canonical_sequence"] or 0)
-                boundary_observed_at = str(checkpoint_event["created_at"] or "")
-            else:
-                boundary_seq = 0
-                boundary_observed_at = str(recovery["updated_at"] or _utc_now())
-            if not boundary_observed_at:
-                boundary_observed_at = str(recovery["updated_at"] or _utc_now())
-            encoded: list[str] = []
-            if str(metadata.get("storage") or "") == _PROVIDER_CONTEXT_STORAGE:
-                rows = connection.execute(
-                    """
-                    SELECT payload_json FROM her_provider_context_items
-                    WHERE session_id = ? AND turn_id = ? AND item_kind = 'message'
-                    ORDER BY ordinal
-                    """,
-                    (str(session_id), str(recovery["turn_id"])),
-                ).fetchall()
-                encoded = [str(row["payload_json"] or "") for row in rows]
-            else:
-                messages = metadata.get("messages")
-                if isinstance(messages, list):
-                    encoded = [
-                        _json(dict(item))
-                        for item in messages
-                        if isinstance(item, Mapping)
-                    ]
-            if not encoded:
-                continue
-            estimate = _session_stats.estimate_message_tokens(encoded)
             connection.execute(
                 """
                 INSERT INTO her_context_observations(
-                    session_id, turn_id, format, provider, model, stage, boundary,
-                    message_count, system_tokens, messages_tokens, source,
-                    observed_at, boundary_seq
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id, turn_id) DO UPDATE SET
+                    session_id, provider_request_id, turn_id, invocation_id,
+                    format, provider, model, stage, boundary, message_count,
+                    system_tokens, messages_tokens, source, boundary_seq,
+                    observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, provider_request_id) DO UPDATE SET
+                    turn_id = excluded.turn_id,
+                    invocation_id = excluded.invocation_id,
                     format = excluded.format,
                     provider = excluded.provider,
                     model = excluded.model,
@@ -3812,23 +3932,25 @@ class HerSessionStore:
                     system_tokens = excluded.system_tokens,
                     messages_tokens = excluded.messages_tokens,
                     source = excluded.source,
-                    observed_at = excluded.observed_at,
-                    boundary_seq = excluded.boundary_seq
+                    boundary_seq = excluded.boundary_seq,
+                    observed_at = excluded.observed_at
                 """,
                 (
                     str(session_id),
-                    str(recovery["turn_id"]),
-                    str(metadata.get("format") or ""),
-                    str(metadata.get("provider") or ""),
-                    str(metadata.get("model") or ""),
-                    str(metadata.get("stage") or ""),
-                    str(metadata.get("boundary") or ""),
-                    len(encoded),
-                    int(estimate["system_tokens"]),
-                    int(estimate["messages_tokens"]),
-                    _session_stats.COMPONENT_SOURCE,
-                    boundary_observed_at,
-                    boundary_seq,
+                    provider_request_id,
+                    str(payload.get("turn_id") or ""),
+                    str(payload.get("invocation_id") or ""),
+                    str(payload.get("format") or ""),
+                    str(payload.get("provider") or ""),
+                    str(payload.get("model") or ""),
+                    str(payload.get("stage") or ""),
+                    str(payload.get("boundary") or ""),
+                    int(payload.get("message_count") or 0),
+                    int(payload.get("system_tokens") or 0),
+                    int(payload.get("messages_tokens") or 0),
+                    str(payload.get("source") or _session_stats.COMPONENT_SOURCE),
+                    int(event["canonical_sequence"] or 0),
+                    str(event["created_at"] or ""),
                 ),
             )
 
@@ -3871,14 +3993,22 @@ class HerSessionStore:
                 """,
                 (str(session_id),),
             ).fetchall()
+            linked_request_id = (
+                str(totals_row["context_provider_request_id"] or "")
+                if totals_row is not None
+                else ""
+            )
             observation = None
-            if totals_row is not None and str(totals_row["context_turn_id"] or ""):
+            if linked_request_id:
+                # Only the request that produced the measurement may supply its
+                # split.  A newer boundary belongs to another request and can
+                # never be spliced onto this measured total.
                 observation = connection.execute(
                     """
                     SELECT * FROM her_context_observations
-                    WHERE session_id = ? AND turn_id = ?
+                    WHERE session_id = ? AND provider_request_id = ?
                     """,
-                    (str(session_id), str(totals_row["context_turn_id"])),
+                    (str(session_id), linked_request_id),
                 ).fetchone()
             # A Session carried over from a database without the projection has
             # canonical facts but no folded row yet.  Reporting the zeroed
@@ -3906,22 +4036,23 @@ class HerSessionStore:
         estimate = None
         components_reason: str | None = None
         if observation is not None:
-            linked_seq = int(totals_row["context_boundary_seq"] or 0)
-            current_seq = int(observation["boundary_seq"] or 0)
-            if not linked_seq:
-                # The measurement was recorded when no boundary observation had
-                # been written yet, so no split can be attributed to it.
-                components_reason = "no_boundary_link"
-            elif linked_seq != current_seq:
-                # The Turn has stored a newer boundary since this prompt was
-                # measured.  The total is still the measurement, but its split
-                # belongs to a different boundary and must not be spliced on.
-                components_reason = "boundary_advanced_since_measurement"
+            if str(observation["turn_id"] or "") != str(
+                totals_row["context_turn_id"] or ""
+            ):
+                # The observation names another Turn than the measurement, so
+                # the two do not describe one prompt.
+                components_reason = "observation_turn_mismatch"
             else:
                 estimate = {
                     "system_tokens": int(observation["system_tokens"] or 0),
                     "messages_tokens": int(observation["messages_tokens"] or 0),
                 }
+        elif context_tokens > 0:
+            # The measurement exists but the prompt it sent was never recorded,
+            # so no split may be attributed to it.  This is the honest answer
+            # for a Provider path that cannot prove what it sent; it is never
+            # replaced by another boundary's estimate.
+            components_reason = "no_sent_context_observation"
         return {
             "session_id": str(session_id),
             "projection": {
@@ -4087,6 +4218,9 @@ class HerSessionStore:
                 session_id=str(session_id),
                 rows=[
                     {
+                        "provider_request_id": str(
+                            row["provider_request_id"] or ""
+                        ),
                         "provider": str(row["provider"] or ""),
                         "model": str(row["model"] or ""),
                         "turn_id": str(row["turn_id"] or ""),
@@ -4224,7 +4358,7 @@ class HerSessionStore:
             ).fetchall()
             latest_measurement = connection.execute(
                 """
-                SELECT turn_id, input_tokens
+                SELECT turn_id, provider_request_id, input_tokens
                 FROM her_provider_requests
                 WHERE session_id = ? AND input_tokens > 0
                 ORDER BY created_at DESC, provider_request_id DESC
@@ -4243,6 +4377,21 @@ class HerSessionStore:
                 """,
                 (str(session_id),),
             ).fetchall()
+            projected_context_request_id = (
+                str(projected_row["context_provider_request_id"] or "")
+                if projected_row is not None
+                else ""
+            )
+            observation_row = None
+            if projected_context_request_id:
+                observation_row = connection.execute(
+                    """
+                    SELECT provider_request_id, turn_id, boundary_seq
+                    FROM her_context_observations
+                    WHERE session_id = ? AND provider_request_id = ?
+                    """,
+                    (str(session_id), projected_context_request_id),
+                ).fetchone()
 
         canonical = canonical_values(canonical_row)
         projected = _session_stats.totals_from_row(projected_row)
@@ -4285,6 +4434,28 @@ class HerSessionStore:
         context_match = expected_tokens == projected_tokens and expected_turn == projected_turn
         if not context_match:
             mismatched.append("context_tokens" if expected_tokens != projected_tokens else "context_turn_id")
+        expected_request_id = (
+            str(latest_measurement["provider_request_id"] or "")
+            if latest_measurement is not None
+            else ""
+        )
+        # The split may only come from the request that produced the measured
+        # total.  A link naming another request, or naming an observation this
+        # store does not hold for the projected Turn, is drift and is named here
+        # instead of being averaged away by a later rebuild.
+        link_match = (
+            not expected_request_id and not projected_context_request_id
+        ) or (expected_request_id == projected_context_request_id)
+        if not link_match:
+            mismatched.append("context_provider_request_id")
+        observation_matches_link = observation_row is None or (
+            str(observation_row["provider_request_id"] or "")
+            == projected_context_request_id
+            and str(observation_row["turn_id"] or "") == projected_turn
+        )
+        if not observation_matches_link:
+            mismatched.append("context_observation")
+        components_linked = bool(observation_row is not None and observation_matches_link)
 
         return {
             "session_id": str(session_id),
@@ -4296,11 +4467,15 @@ class HerSessionStore:
             "canonical": canonical,
             "projected": projected,
             "context": {
-                "consistent": context_match,
+                "consistent": context_match and link_match and observation_matches_link,
                 "canonical_tokens": expected_tokens,
                 "canonical_turn_id": expected_turn,
+                "canonical_provider_request_id": expected_request_id,
                 "projected_tokens": projected_tokens,
                 "projected_turn_id": projected_turn,
+                "projected_provider_request_id": projected_context_request_id,
+                "observation_present": observation_row is not None,
+                "components_linked": components_linked,
             },
         }
 

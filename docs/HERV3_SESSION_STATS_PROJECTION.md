@@ -27,12 +27,11 @@ does.
 |---|---|---|
 | `her_session_stats` | one per Session | Derived totals and the latest context-occupancy pointer |
 | `her_session_provider_stats` | one per Session/Provider/model | Derived totals dimension |
-| `her_context_observations` | one per Session/Turn | System/message composition of the last stored boundary |
+| `her_context_observations` | one per Session/Provider request | System/message composition of the exact prompt that request sent |
 
 Everything in them is recomputable from `her_provider_requests`,
-`her_provider_request_valuations`, `her_active_turn_recovery` and
-`her_provider_context_items`. Deleting a Session cascades to all three, and a
-Turn deletion cascades to its observation.
+`her_provider_request_valuations` and the immutable `provider_context_sent`
+events. Deleting a Session cascades to all three.
 
 ## Invariants
 
@@ -70,14 +69,14 @@ Turn deletion cascades to its observation.
   dimensions.
 - **Bounded reads.** `session_stats()` performs a fixed number of primary-key
   lookups: the Session row, the aggregate row, the Provider dimension rows and
-  at most one boundary observation. It never scans request detail.
+  at most one sent-prompt observation. It never scans request detail.
 
 ## Context occupancy
 
-`her_context_observations` is written from the exact message boundary that
-`record_provider_context_checkpoint()` just stored, so it can be rebuilt from
-`her_provider_context_items` alone. Estimates use the same stored JSON payload,
-so a rebuild is byte-stable.
+`her_context_observations` is written by `record_provider_context_sent()`, which
+the Adapter calls **before** each physical Provider call with the exact messages
+that call is about to send. The row is keyed by that call's Provider request
+identity, so it names the request it describes rather than the Turn.
 
 Occupancy itself is the measured `input_tokens` of the latest Provider request.
 The composition splits it as:
@@ -94,36 +93,40 @@ A caller that knows the target model's capacity passes
 `context_window_tokens=` to receive a utilization ratio; the store never stores
 or guesses a model window.
 
-### One measurement belongs to one boundary
+### One measurement belongs to the request that sent it
 
-The total is a measured `input_tokens`, but the split is an estimate of a
-separately stored boundary. They describe the same boundary only when that
-estimate already existed when the request was recorded. Each observation
-therefore carries the boundary sequence it was written from, and the Session row
-records the sequence that was current for its measurement. A reader that finds a
-different current sequence — the Turn stored a newer boundary after the
-measurement, before any new request — publishes the measured total with
-`components.available: false` and `reason:
-"boundary_advanced_since_measurement"`, rather than splicing the new split onto
-the old total. `no_boundary_link` covers the case where no boundary had been
-written when the measurement was recorded.
+The total is a measured `input_tokens`; the split is an estimate of a prompt.
+They describe the same prompt only when both name the same Provider request, so
+the pairing is an identity match and never a recency match:
 
-The boundary identity is the immutable `provider_context_checkpointed` event:
-its `canonical_sequence` and `created_at` are what the write path recorded. The
-recovery row cannot serve that purpose, because unrelated work (routing freezes,
-recovery projections, archiving) advances its `updated_at` and
-`last_event_sequence` without touching the boundary.
+- The Adapter derives the request identity before the call —
+  `sha256(adapter class, model, request_id, call_serial)` — records the prompt
+  under it, and the settled usage receipt carries the same identity. The link is
+  therefore valid in either arrival order: a receipt folded before its send is
+  recorded is attached when the observation arrives, and one folded afterwards
+  finds the observation already there.
+- A send observation with no settled receipt (a failed attempt, an orphan) can
+  never be used, because no measurement names it.
+- A checkpoint stored by `record_provider_context_checkpoint()` is *not* a
+  composition source. It describes a boundary a later request may already have
+  replaced — `completed_provider_response` even contains the response — so it
+  cannot say what any particular request sent. It stays the recovery boundary.
 
-A rebuild reproduces both halves: observations are recomputed from
-`her_provider_context_items` and stamped from that event, and the fold re-links
-each measurement to the boundary that preceded it. One case cannot be recovered:
-if a Turn stored a newer boundary after a measurement and no later measurement
-exists, the older boundary's composition is no longer stored anywhere, so a
-rebuild reports `no_boundary_link` instead of
-`boundary_advanced_since_measurement`. Both answers are the same truthful one —
-the measured total without a split — and the next measurement re-pairs against
-the boundary then in force.
+When no observation names the measured request, the total is still reported and
+the split is `available: false` with `reason: "no_sent_context_observation"`.
+That is the honest answer for a Provider path that cannot prove what it sent, and
+it is never replaced by another boundary's estimate.
 
+A rebuild reproduces both halves from canonical facts: observations are replayed
+from their immutable `provider_context_sent` events, and each measurement is
+re-linked by identity. `verify_session_stats()` names
+`context_provider_request_id` when the Session row does not point at the request
+the canonical record calls the latest measurement, and `context_observation` when
+the stored observation does not match that link.
+
+Send-time recording costs one token estimate per physical call and is
+display-only: if it fails the call proceeds and the composition is reported
+unavailable.
 ## Not a Compact input
 
 The observation is a display fact that can be stale by definition ("latest
