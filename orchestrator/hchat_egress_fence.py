@@ -167,6 +167,16 @@ def release_fence(
     return True
 
 
+def fence_entry_exists(bridge_home: Any, fence_id: str) -> bool:
+    """Return whether one specific fence entry is still live."""
+
+    path = fence_path(bridge_home)
+    wanted = str(fence_id or "").strip()
+    if path is None or not wanted:
+        return False
+    return wanted in _read(path)
+
+
 def fence_blocking(
     bridge_home: Any,
     *,
@@ -203,6 +213,7 @@ __all__ = [
     "FENCE_ID_METADATA_KEY",
     "arm_fence",
     "fence_blocking",
+    "fence_entry_exists",
     "fence_path",
     "release_fence",
 ]

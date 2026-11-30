@@ -4272,40 +4272,44 @@ class FlexibleAgentRuntime:
     ):
         if self._should_redirect_after_transfer() and not source.startswith(("bridge-transfer:", "bridge-fork:")):
             runtime_transfer.require_untransferred(self)
-        fence_id = ""
-        if isinstance(request_metadata, Mapping) and request_metadata.get(
-            "hchat_act_on_reply"
-        ):
-            from orchestrator.hchat_egress_fence import FENCE_ID_METADATA_KEY
-
-            request_metadata = dict(request_metadata)
-            fence_id = str(request_metadata.get(FENCE_ID_METADATA_KEY) or "").strip()
-            if not fence_id:
-                fence_id = self._arm_hchat_egress_fence(request_metadata) or ""
-            if fence_id:
-                request_metadata[FENCE_ID_METADATA_KEY] = fence_id
         _print_user_message(self.name, text)
-        try:
-            request_id = await self.enqueue_request(
-                self._primary_chat_id() if chat_id is None else chat_id,
-                text,
-                source,
-                _safe_excerpt(text),
-                deliver_to_telegram=deliver_to_telegram,
-                request_metadata=request_metadata,
-                request_content=request_content,
-                idempotency_key=idempotency_key,
-            )
-        except BaseException:
-            if fence_id:
-                # The turn never started, so nothing else will release this.
-                self.release_hchat_egress_fence(request_metadata)
-            raise
-        if fence_id and not request_id:
-            # No turn was admitted, so nothing will ever run that could end and
-            # release this fence.
-            self.release_hchat_egress_fence(request_metadata)
-        return request_id
+        # The send restriction belongs to the turn that actually reads the
+        # reply, so it is armed when that turn starts (see
+        # runtime_lifecycle.arm_hchat_egress_fence_for_request), not here.
+        # Arming at admission left a second, ownerless entry behind whenever a
+        # retry reused the existing Run instead of queueing a new one: the
+        # caller got a live request id back and nothing ever released it.
+        return await self.enqueue_request(
+            self._primary_chat_id() if chat_id is None else chat_id,
+            text,
+            source,
+            _safe_excerpt(text),
+            deliver_to_telegram=deliver_to_telegram,
+            request_metadata=request_metadata,
+            request_content=request_content,
+            idempotency_key=idempotency_key,
+        )
+
+    def arm_hchat_egress_fence_for_turn(self, metadata: dict[str, Any]) -> str:
+        """Arm this act-on-reply turn's own fence entry, or reuse a live one.
+
+        Called once the turn really starts running.  A turn resumed after a
+        parked permission re-arms, because its previous entry was already
+        released by the lifecycle ``finally`` that ran when it parked.
+        """
+
+        from orchestrator.hchat_egress_fence import (
+            FENCE_ID_METADATA_KEY,
+            fence_entry_exists,
+        )
+
+        existing = str(metadata.get(FENCE_ID_METADATA_KEY) or "").strip()
+        if existing and fence_entry_exists(self._hchat_bridge_home(), existing):
+            return existing
+        fence_id = self._arm_hchat_egress_fence(metadata) or ""
+        if fence_id:
+            metadata[FENCE_ID_METADATA_KEY] = fence_id
+        return fence_id
 
     def _hchat_bridge_home(self) -> Any:
         return getattr(getattr(self, "global_config", None), "bridge_home", None)

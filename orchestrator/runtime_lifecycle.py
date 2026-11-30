@@ -35,6 +35,32 @@ RUNTIME_SERVICE_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 RUNTIME_TELEGRAM_UPDATER_SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
 
+def arm_hchat_egress_fence_for_request(runtime: Any, item: Any) -> None:
+    """Arm the send fence for the act-on-reply turn that is about to run.
+
+    The fence belongs to the turn that reads the reply.  Arming it when the
+    turn starts -- instead of when the request is admitted -- means a repeated
+    delivery that reuses the existing Run cannot leave an ownerless entry
+    behind, because no turn starts and nothing is armed.
+    """
+
+    metadata = getattr(item, "request_metadata", None)
+    if not isinstance(metadata, dict) or not metadata.get("hchat_act_on_reply"):
+        return
+    arm = getattr(runtime, "arm_hchat_egress_fence_for_turn", None)
+    if not callable(arm):
+        return
+    try:
+        arm(metadata)
+    except Exception as exc:  # pragma: no cover - defensive logging
+        runtime.error_logger.warning(
+            "HChat egress fence arming failed for %s: %s: %s",
+            getattr(item, "request_id", "unknown"),
+            type(exc).__name__,
+            exc,
+        )
+
+
 def release_hchat_egress_fence_for_request(runtime: Any, item: Any) -> None:
     """Release the send fence that this turn armed, whatever its outcome was.
 
@@ -474,6 +500,9 @@ async def _process_single_item(runtime: Any, item: Any) -> None:
                 },
             )
             return
+        # The turn is now going to run, so the act-on-reply fence is armed here
+        # rather than at admission (where a reusable Run could own no turn).
+        arm_hchat_egress_fence_for_request(runtime, item)
         await runtime_workzone.activate_backend_state(runtime)
         turn_prompt = await runtime_pipeline.build_turn_prompt(
             runtime,

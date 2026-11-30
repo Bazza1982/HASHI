@@ -13711,6 +13711,23 @@ class WorkbenchApiServer:
                     "payload_digest": logical_digest,
                 }
             )
+            if is_reply:
+                # A reply answers a message *we* sent, so only our own durable
+                # record decides whether it starts work.  The claim carried by
+                # the answer itself is overwritten, so neither the turn
+                # metadata nor a delayed confirmation can re-decide it.
+                from orchestrator.hchat_reply_policy import local_reply_policy_for
+
+                decided_reply_policy = local_reply_policy_for(
+                    in_reply_to,
+                    local_instance=(
+                        str(getattr(self.global_config, "instance_id", "") or "")
+                        .strip()
+                        .upper()
+                        or to_instance
+                    ),
+                )
+                context["reply_policy"] = decided_reply_policy
             session_metadata.update(
                 {
                     HCHAT_CONTEXT_METADATA_KEY: context,
@@ -13729,6 +13746,11 @@ class WorkbenchApiServer:
             if remote_attachments is not None:
                 runtime_payload["remote_attachments"] = normalized_remote_attachments
             pending_execution_payload = {"runtime_payload": runtime_payload}
+            if is_reply:
+                # The confirmation record must carry the decision this sender
+                # actually made, otherwise a delayed act-on-reply degrades into
+                # an archive when the user confirms it.
+                pending_execution_payload["reply_policy"] = decided_reply_policy
             if not source_norm.startswith("protocol:"):
                 pending_execution_payload["status_notification"] = {
                     "to_agent": from_agent,
@@ -13802,10 +13824,9 @@ class WorkbenchApiServer:
                 from orchestrator.hchat_reply_policy import (
                     ACT_ON_REPLY_INSTRUCTION,
                     REPLY_POLICY_ACT_ON_REPLY,
-                    normalize_reply_policy,
                 )
 
-                reply_policy = normalize_reply_policy(context.get("reply_policy"))
+                reply_policy = decided_reply_policy
                 if reply_policy == REPLY_POLICY_ACT_ON_REPLY:
                     act_metadata = dict(session_metadata)
                     act_metadata["hchat_act_on_reply"] = True
@@ -14424,14 +14445,24 @@ class WorkbenchApiServer:
                         "message_id": displayed["message_id"],
                     }
                 )
+            from orchestrator.hchat_freshness_gate import is_hchat_terminal_reply
             from orchestrator.hchat_reply_policy import (
+                local_reply_policy_for,
                 normalize_reply_policy,
                 wire_reply_policy,
             )
 
-            declared_reply_policy = normalize_reply_policy(
-                payload.get("reply_policy")
-            )
+            is_reply = is_hchat_terminal_reply(message_type, text)
+            if is_reply:
+                # This is the fallback entry used when the protocol route is
+                # unavailable.  It applies the same rule as every other
+                # transport: our own send record decides what the answer means,
+                # never a field carried by the answer itself.
+                reply_policy = local_reply_policy_for(
+                    in_reply_to, local_instance=local_instance
+                )
+            else:
+                reply_policy = normalize_reply_policy(payload.get("reply_policy"))
             hchat_metadata = {
                 HCHAT_CONTEXT_METADATA_KEY: {
                     "from_agent": from_agent,
@@ -14447,8 +14478,8 @@ class WorkbenchApiServer:
                     "conversation_id": conversation_id,
                     "in_reply_to": in_reply_to,
                     **(
-                        {"reply_policy": wire_reply_policy(declared_reply_policy)}
-                        if wire_reply_policy(declared_reply_policy)
+                        {"reply_policy": wire_reply_policy(reply_policy)}
+                        if wire_reply_policy(reply_policy)
                         else {}
                     ),
                 }
@@ -14456,10 +14487,8 @@ class WorkbenchApiServer:
             from orchestrator.hchat_freshness_gate import (
                 _resolve_hchat_owner,
                 check_hchat_freshness_and_register,
-                is_hchat_terminal_reply,
             )
 
-            is_reply = is_hchat_terminal_reply(message_type, text)
             is_fresh, confirmation = check_hchat_freshness_and_register(
                 store=self.session_store,
                 originated_at=originated_at,
@@ -14490,6 +14519,9 @@ class WorkbenchApiServer:
                             payload.get("conversation_id") or ""
                         ).strip(),
                     },
+                    # A delayed confirmation releases the decision this sender
+                    # already made, not a fresh guess at release time.
+                    "reply_policy": reply_policy,
                 },
             )
             if confirmation is not None:
@@ -14523,12 +14555,8 @@ class WorkbenchApiServer:
                 from orchestrator.hchat_reply_policy import (
                     ACT_ON_REPLY_INSTRUCTION,
                     REPLY_POLICY_ACT_ON_REPLY,
-                    normalize_reply_policy,
                 )
 
-                reply_policy = normalize_reply_policy(
-                    payload.get("reply_policy")
-                )
                 if reply_policy == REPLY_POLICY_ACT_ON_REPLY:
                     act_metadata = dict(hchat_metadata)
                     act_metadata["hchat_act_on_reply"] = True

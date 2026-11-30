@@ -126,4 +126,29 @@ def inbound_reply_policy(metadata: Any) -> str:
         ):
             return normalize_reply_policy(exchange_message.get("reply_policy"))
     return REPLY_POLICY_RECEIPT
+
+
+def local_reply_policy_for(original_message_id: Any, *, local_instance: Any) -> str:
+    """Decide what an answer means from our own record of the message we sent.
+
+    Every transport registers a durable outbound correlation before it sends,
+    and that record already carries the policy this sender chose.  A reply is
+    an answer to *our* message, so only that record decides whether it starts
+    work; a field on the answer is the peer's claim and never consulted.
+
+    A missing record is the documented default: a receipt.  That is also what
+    routes which cannot carry the field produce, so an older peer and a lost
+    record behave identically.
+    """
+
+    message_id = str(original_message_id or "").strip()
+    instance = str(local_instance or "").strip().upper()
+    if not message_id or not instance:
+        return REPLY_POLICY_RECEIPT
+    from remote.protocol_outbound import get_outbound_correlation
+
+    correlation = get_outbound_correlation(message_id, local_instance=instance)
+    if not isinstance(correlation, Mapping):
+        return REPLY_POLICY_RECEIPT
+    return normalize_reply_policy(correlation.get("reply_policy"))
 # HASHI-Fingerprint: hfp_9e9198e102df49e4adff314fa05b89c6

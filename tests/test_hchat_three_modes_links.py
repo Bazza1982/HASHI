@@ -695,7 +695,7 @@ def _act_runtime(tmp_path: Path, *, accepted: str | None = "req-act-1"):
     return runtime, bridge_home
 
 
-def test_enqueue_api_text_binds_the_fence_to_the_turns_own_entry(tmp_path):
+def test_admission_arms_no_fence_and_the_turn_arms_its_own(tmp_path):
     runtime, bridge_home = _act_runtime(tmp_path)
     metadata = _act_metadata()
 
@@ -710,13 +710,25 @@ def test_enqueue_api_text_binds_the_fence_to_the_turns_own_entry(tmp_path):
     result = asyncio.run(run_turn())
 
     assert result == "req-act-1"
+    item_metadata = runtime.enqueue_request.await_args.kwargs["request_metadata"]
+    # Admission alone arms nothing, so a reused Run cannot leave an ownerless
+    # entry behind.
+    assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
+    assert "_hchat_fence_id" not in item_metadata
+    assert "_hchat_fence_id" not in metadata
+
+    # The turn that actually reads the reply arms its own entry, and arming it
+    # again for the same turn keeps that one entry.
+    from orchestrator import runtime_lifecycle
+
+    turn = SimpleNamespace(request_id="req-act-1", request_metadata=item_metadata)
+    runtime_lifecycle.arm_hchat_egress_fence_for_request(runtime, turn)
     armed = fence_blocking(bridge_home, agent="yun", to_agent="yuhuan")
     assert armed is not None
-
-    # The turn carries its own entry id, and the caller's dict is left alone.
-    item_metadata = runtime.enqueue_request.await_args.kwargs["request_metadata"]
     assert item_metadata["_hchat_fence_id"] == armed["fence_id"]
-    assert "_hchat_fence_id" not in metadata
+    runtime_lifecycle.arm_hchat_egress_fence_for_request(runtime, turn)
+    still = fence_blocking(bridge_home, agent="yun", to_agent="yuhuan")
+    assert still is not None and still["fence_id"] == armed["fence_id"]
 
     # Suppressing the automatic reply is not the end of the turn, so it must
     # not release anything yet.
@@ -742,7 +754,7 @@ def test_enqueue_api_text_binds_the_fence_to_the_turns_own_entry(tmp_path):
     assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
 
 
-def test_rejected_admission_releases_the_fence_immediately(tmp_path):
+def test_rejected_admission_leaves_no_fence(tmp_path):
     runtime, bridge_home = _act_runtime(tmp_path, accepted=None)
 
     async def run_turn():
@@ -754,11 +766,44 @@ def test_rejected_admission_releases_the_fence_immediately(tmp_path):
         )
 
     assert asyncio.run(run_turn()) is None
-    # Nothing will ever run to release it, so admission released it.
+    # Nothing will ever run, and nothing was armed for it to release.
     assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
 
 
-def test_failed_admission_releases_the_fence_and_reraises(tmp_path):
+def test_replayed_admission_leaves_no_extra_fence(tmp_path):
+    """A repeated delivery reuses the Run; it must not leave a second fence."""
+
+    runtime, bridge_home = _act_runtime(tmp_path)
+
+    async def run_turn():
+        return await runtime.enqueue_api_text(
+            "act on the reply",
+            source="hchat-reply:yuhuan",
+            deliver_to_telegram=False,
+            request_metadata=_act_metadata(),
+            idempotency_key="hchat:msg-original-2",
+        )
+
+    # First delivery admits the turn; the turn starts, is fenced, and finishes.
+    assert asyncio.run(run_turn()) == "req-act-1"
+    from orchestrator import runtime_lifecycle
+
+    first_metadata = runtime.enqueue_request.await_args.kwargs["request_metadata"]
+    first_turn = SimpleNamespace(
+        request_id="req-act-1", request_metadata=first_metadata
+    )
+    runtime_lifecycle.arm_hchat_egress_fence_for_request(runtime, first_turn)
+    assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is not None
+    runtime_lifecycle.release_hchat_egress_fence_for_request(runtime, first_turn)
+    assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
+
+    # The same delivery arrives again and admission hands back the existing
+    # Run instead of queueing a new one.  Nothing starts, so nothing is armed.
+    assert asyncio.run(run_turn()) == "req-act-1"
+    assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
+
+
+def test_failed_admission_leaves_no_fence_and_reraises(tmp_path):
     runtime, bridge_home = _act_runtime(tmp_path)
     runtime.enqueue_request = AsyncMock(side_effect=RuntimeError("admission exploded"))
 
@@ -789,18 +834,25 @@ def test_two_turns_for_the_same_peer_do_not_release_each_other(tmp_path):
             request_metadata=metadata,
         )
 
-    asyncio.run(run_turn(first))
-    first_metadata = runtime.enqueue_request.await_args.kwargs["request_metadata"]
-    asyncio.run(run_turn(second))
-    second_metadata = runtime.enqueue_request.await_args.kwargs["request_metadata"]
-    assert first_metadata["_hchat_fence_id"] != second_metadata["_hchat_fence_id"]
-
     from orchestrator import runtime_lifecycle
 
-    runtime_lifecycle.release_hchat_egress_fence_for_request(
-        runtime,
-        SimpleNamespace(request_id="req-first", request_metadata=first_metadata),
+    asyncio.run(run_turn(first))
+    first_turn = SimpleNamespace(
+        request_id="req-first",
+        request_metadata=runtime.enqueue_request.await_args.kwargs["request_metadata"],
     )
+    runtime_lifecycle.arm_hchat_egress_fence_for_request(runtime, first_turn)
+    asyncio.run(run_turn(second))
+    second_turn = SimpleNamespace(
+        request_id="req-second",
+        request_metadata=runtime.enqueue_request.await_args.kwargs["request_metadata"],
+    )
+    runtime_lifecycle.arm_hchat_egress_fence_for_request(runtime, second_turn)
+    first_metadata = first_turn.request_metadata
+    second_metadata = second_turn.request_metadata
+    assert first_metadata["_hchat_fence_id"] != second_metadata["_hchat_fence_id"]
+
+    runtime_lifecycle.release_hchat_egress_fence_for_request(runtime, first_turn)
     # The second turn is still reading the same peer, so it is still fenced.
     assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is not None
 
@@ -1137,4 +1189,381 @@ def test_confirmed_receipt_reply_is_archived_without_a_turn(tmp_path):
     assert [message["text"] for message in archived] == [
         "I cannot finish this card today"
     ]
+
+
+# --------------------------------------------------------------------------
+# Round 3 P1 2: the running turn owns the fence, not the admission call.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_running_turn_arms_and_releases_its_own_fence(
+    tmp_path, monkeypatch
+):
+    """The fence is live while the turn reads the reply, gone afterwards."""
+
+    from types import MethodType
+    from unittest.mock import AsyncMock
+
+    from orchestrator import runtime_lifecycle
+    from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
+    from orchestrator.phone_context_handoff import PhoneContextError
+    from orchestrator.request_activity import RequestActivityStore
+    from tests.test_runtime_pipeline import _item, _runtime
+
+    runtime = _runtime()
+    bridge_home = tmp_path / "hashi"
+    bridge_home.mkdir()
+    runtime.global_config.bridge_home = str(bridge_home)
+    runtime.session_store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    owner = "owner"
+    session = runtime.session_store.create_session(
+        owner_id=owner, agent_id=runtime.name, title="act on reply"
+    )
+    accepted = runtime.session_store.accept_run(
+        session_id=session["session_id"],
+        owner_id=owner,
+        agent_id=runtime.name,
+        request_id="req-act-turn",
+        text="act on the reply",
+        source="hchat-reply:yuhuan",
+        idempotency_key="hchat-act:msg-turn-1",
+    )
+    item = _item(
+        request_id=accepted.request_id,
+        session_id=session["session_id"],
+        run_id=accepted.run_id,
+        context_generation=1,
+        owner_id=owner,
+        source="hchat-reply:yuhuan",
+        session_surface="workbench",
+        session_channel_key="default",
+    )
+    item.request_metadata = {
+        "hchat_act_on_reply": True,
+        "_hchat_context": {
+            "from_agent": "yuhuan",
+            "from_instance": "HASHI2",
+            "message_id": "msg-turn-1",
+        },
+    }
+    runtime.request_activity = RequestActivityStore()
+    runtime.request_activity.start(item.request_id)
+    runtime.queue = asyncio.Queue()
+    runtime._request_listeners = {}
+    runtime._pending_request_results = {}
+    runtime._notify_request_listeners = MethodType(
+        FlexibleAgentRuntime._notify_request_listeners, runtime
+    )
+    for name in (
+        "arm_hchat_egress_fence_for_turn",
+        "release_hchat_egress_fence",
+        "_arm_hchat_egress_fence",
+        "_hchat_bridge_home",
+    ):
+        setattr(runtime, name, MethodType(getattr(FlexibleAgentRuntime, name), runtime))
+    runtime._remote_backend_block_reason = lambda source: None
+    runtime._notify_right_brain_interrupted = lambda *args, **kwargs: None
+    runtime.error_logger.exception = lambda message: None
+    monkeypatch.setattr(
+        runtime_lifecycle.runtime_workzone, "activate_backend_state", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_media.finish_native_voice_transcript_path", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "orchestrator.frontend_whatsapp_mirror.deliver_whatsapp_mirror", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_debug_reporting.schedule_terminal_diagnostic",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_debug_reporting.schedule_failure_report",
+        lambda *args, **kwargs: None,
+    )
+    observed: list[dict | None] = []
+
+    async def read_fence_then_fail(*args, **kwargs):
+        observed.append(
+            fence_blocking(bridge_home, agent=runtime.name, to_agent="yuhuan")
+        )
+        raise PhoneContextError("isolated turn stop", source=session["session_id"])
+
+    monkeypatch.setattr(
+        runtime_lifecycle.runtime_pipeline, "build_turn_prompt", read_fence_then_fail
+    )
+
+    await runtime.queue.put(item)
+    await runtime_lifecycle._process_single_item(runtime, await runtime.queue.get())
+
+    # Armed exactly while the turn is reading its reply, and released by the
+    # lifecycle afterwards, so nothing is left blocking the peer.
+    assert len(observed) == 1 and observed[0] is not None
+    assert fence_blocking(bridge_home, agent=runtime.name, to_agent="yuhuan") is None
+
+
+# --------------------------------------------------------------------------
+# Round 3 P1 1: the Workbench fallback ingress applies the same decision rule.
+#
+# tools/hchat_send.py falls back to these two entries whenever the protocol
+# route is unavailable, so a reply that returns there must still follow the
+# choice this sender recorded when it sent the original message -- never a
+# field carried by the answer itself.
+# --------------------------------------------------------------------------
+
+
+class _FallbackRequest:
+    content_type = "application/json"
+
+    def __init__(self, payload: dict):
+        self._payload = payload
+        self.headers: dict = {}
+        self.path = "/api/chat"
+
+    async def json(self):
+        return self._payload
+
+
+class _FallbackRuntime:
+    name = "nana"
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    async def enqueue_api_text(self, text, **kwargs):
+        self.calls.append((text, kwargs))
+        return "req-fallback-1"
+
+
+def _fallback_server(tmp_path):
+    from orchestrator.workbench_api import WorkbenchApiServer
+
+    config_path = tmp_path / "agents.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "global": {
+                    "deployment_profile": "personal",
+                    "instance_id": "HASHI1",
+                },
+                "agents": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime = _FallbackRuntime()
+    server = WorkbenchApiServer(
+        config_path=config_path,
+        global_config=SimpleNamespace(
+            bridge_home=tmp_path,
+            project_root=tmp_path,
+            instance_id="HASHI1",
+            workbench_port=18800,
+            deployment_profile="personal",
+        ),
+        runtimes=[runtime],
+    )
+    server.session_store.ensure_default_session(
+        owner_id="user:default", agent_id="nana"
+    )
+    return server, runtime
+
+
+def _outbound_registry(tmp_path, monkeypatch) -> Path:
+    from remote import protocol_outbound
+
+    registry = tmp_path / "remote-state"
+    registry.mkdir(exist_ok=True)
+    monkeypatch.setattr(
+        protocol_outbound,
+        "outbound_state_path",
+        lambda instance: registry
+        / f"protocol_outbound_{str(instance or 'hashi').lower()}.json",
+    )
+    return registry
+
+
+def _record_our_send(
+    registry: Path, *, message_id: str, reply_policy: str | None = None
+) -> None:
+    from remote.protocol_outbound import register_outbound_correlation
+
+    registration = register_outbound_correlation(
+        {
+            "message_id": message_id,
+            "conversation_id": "conv-1",
+            "from_instance": "HASHI1",
+            "from_agent": "nana",
+            "to_instance": "HASHI2",
+            "to_agent": "zelda",
+            "reply_policy": reply_policy,
+            "state": "sending",
+        },
+        local_instance="HASHI1",
+        state_path=registry / "protocol_outbound_hashi1.json",
+    )
+    assert registration["ok"], registration
+
+
+def _exchange_reply(message_id: str, in_reply_to: str, **overrides) -> dict:
+    payload = {
+        "to_agent": "nana",
+        "to_instance": "HASHI1",
+        "from_agent": "zelda",
+        "from_instance": "HASHI2",
+        "text": "[hchat reply from zelda@HASHI2] I could not finish the card",
+        "message_id": message_id,
+        "originated_at": _now(),
+        "idempotency_key": f"hchat:{message_id}",
+        "message_type": "agent_reply",
+        "in_reply_to": in_reply_to,
+        "conversation_id": "conv-1",
+    }
+    payload.update(overrides)
+    return payload
+
+
+@pytest.mark.asyncio
+async def test_exchange_fallback_reply_ignores_the_answers_own_claim(
+    tmp_path, monkeypatch
+):
+    _outbound_registry(tmp_path, monkeypatch)
+    server, runtime = _fallback_server(tmp_path)
+
+    response = await server.handle_hchat_exchange(
+        _FallbackRequest(
+            _exchange_reply("reply-fb-1", "outbound-1", reply_policy="act_on_reply")
+        )
+    )
+
+    assert response.status == 200, response.text
+    body = json.loads(response.text)
+    assert body["state"] == "displayed"
+    assert runtime.calls == []
+
+
+@pytest.mark.asyncio
+async def test_exchange_fallback_reply_with_a_lost_record_is_a_receipt(
+    tmp_path, monkeypatch
+):
+    registry = _outbound_registry(tmp_path, monkeypatch)
+    server, runtime = _fallback_server(tmp_path)
+    _record_our_send(registry, message_id="outbound-2")
+
+    response = await server.handle_hchat_exchange(
+        _FallbackRequest(
+            _exchange_reply("reply-fb-2", "outbound-2", reply_policy="act_on_reply")
+        )
+    )
+
+    assert response.status == 200, response.text
+    assert json.loads(response.text)["state"] == "displayed"
+    assert runtime.calls == []
+
+
+@pytest.mark.asyncio
+async def test_exchange_fallback_reply_starts_one_turn_from_our_own_record(
+    tmp_path, monkeypatch
+):
+    registry = _outbound_registry(tmp_path, monkeypatch)
+    server, runtime = _fallback_server(tmp_path)
+    _record_our_send(registry, message_id="outbound-3", reply_policy="act_on_reply")
+
+    response = await server.handle_hchat_exchange(
+        _FallbackRequest(_exchange_reply("reply-fb-3", "outbound-3"))
+    )
+
+    assert response.status == 200, response.text
+    body = json.loads(response.text)
+    assert body["act_on_reply"] is True
+    assert len(runtime.calls) == 1
+    prompt, kwargs = runtime.calls[0]
+    assert ACT_ON_REPLY_INSTRUCTION in prompt
+    assert kwargs["request_metadata"]["hchat_act_on_reply"] is True
+
+
+@pytest.mark.asyncio
+async def test_workbench_chat_fallback_reply_ignores_the_answers_own_claim(
+    tmp_path, monkeypatch
+):
+    from orchestrator.message_context import seal_connector_evidence
+
+    (tmp_path / "secrets.json").write_text(
+        json.dumps({"hashi_remote_shared_token": "test-network-secret"}),
+        encoding="utf-8",
+    )
+    registry = _outbound_registry(tmp_path, monkeypatch)
+    server, runtime = _fallback_server(tmp_path)
+    text = "[hchat reply from zelda@HASHI2] I could not finish the card"
+    message_id = "reply-chat-1"
+    context = {
+        "from_agent": "zelda",
+        "from_instance": "HASHI2",
+        "to_agent": "nana",
+        "to_instance": "HASHI1",
+        "message_id": message_id,
+        "message_type": "agent_reply",
+        "in_reply_to": "outbound-chat-1",
+        "conversation_id": "conv-1",
+        "originated_at": _now(),
+        "reply_policy": "act_on_reply",
+    }
+    evidence = seal_connector_evidence(
+        tmp_path, claims={"_hchat_context": context}, prompt=text
+    )
+
+    response = await server.handle_chat(
+        _FallbackRequest(
+            {
+                "agent": "nana",
+                "source": "hchat",
+                "text": text,
+                "message_id": message_id,
+                "idempotency_key": f"hchat:{message_id}",
+                "request_metadata": {"_connector_evidence": evidence},
+            }
+        )
+    )
+
+    assert response.status == 200, response.text
+    assert json.loads(response.text)["state"] == "displayed"
+    assert runtime.calls == []
+
+    # With our own record saying act-on-reply, the same answer starts one turn.
+    _record_our_send(
+        registry, message_id="outbound-chat-2", reply_policy="act_on_reply"
+    )
+    second_text = "[hchat reply from zelda@HASHI2] I could not finish the card"
+    second_context = dict(context)
+    second_context.update(
+        {"message_id": "reply-chat-2", "in_reply_to": "outbound-chat-2"}
+    )
+    second_context.pop("reply_policy")
+    second_evidence = seal_connector_evidence(
+        tmp_path, claims={"_hchat_context": second_context}, prompt=second_text
+    )
+    response = await server.handle_chat(
+        _FallbackRequest(
+            {
+                "agent": "nana",
+                "source": "hchat",
+                "text": second_text,
+                "message_id": "reply-chat-2",
+                "idempotency_key": "hchat:reply-chat-2",
+                "request_metadata": {"_connector_evidence": second_evidence},
+            }
+        )
+    )
+
+    assert response.status == 200, response.text
+    assert json.loads(response.text)["act_on_reply"] is True
+    assert len(runtime.calls) == 1
+    prompt, kwargs = runtime.calls[0]
+    assert ACT_ON_REPLY_INSTRUCTION in prompt
+    assert kwargs["request_metadata"]["hchat_act_on_reply"] is True
+    assert (
+        kwargs["request_metadata"]["_hchat_context"]["reply_policy"]
+        == REPLY_POLICY_ACT_ON_REPLY
+    )
 # HASHI-Fingerprint: hfp_59f1fc29b3b041e8b5510fb40604dab1
