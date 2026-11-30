@@ -393,65 +393,6 @@ async def cmd_wipe(runtime: Any, update: Any, context: Any) -> None:
     )
 
 
-async def cmd_reset(runtime: Any, update: Any, context: Any) -> None:
-    if not runtime._is_authorized_user(update.effective_user.id):
-        return
-    if runtime._backend_busy():
-        await runtime._reply_text(
-            update, ui_language.tr("workspace.blocked.busy.reset")
-        )
-        return
-    delayed = await runtime_pending.delayed_count(runtime)
-    if delayed:
-        await runtime._reply_text(
-            update,
-            ui_language.tr(
-                "workspace.blocked.delayed.reset", count=delayed
-            ),
-        )
-        return
-
-    args = [a.strip() for a in (context.args or []) if a.strip()]
-    if not args or args[0].upper() != "CONFIRM":
-        await runtime._reply_text(
-            update,
-            confirm_card(
-                "⚠️",
-                "Reset workspace",
-                target=f"<code>{runtime.name}</code>",
-                consequence=ui_language.tr("workspace.reset.effect"),
-            )
-            + "\n\n"
-            + ui_language.tr("workspace.reset.confirm"),
-            parse_mode="HTML",
-        )
-        return
-
-    keep_names = {"agent.md", "sys_prompts.json", "post_turn_observers.json"} | runtime._observer_workspace_keep_names()
-    preserved_state = _preserve_backend_state(runtime)
-    removed_files, removed_dirs = await _wipe_workspace(runtime, keep_names)
-    _reinitialize_workspace_runtime(runtime)
-    _reset_pending_context(runtime)
-    if preserved_state:
-        with suppress(Exception):
-            runtime.backend_manager._write_state_dict(dict(preserved_state))
-
-    if runtime.backend_manager.current_backend and getattr(runtime.backend_manager.current_backend.capabilities, "supports_sessions", False):
-        with suppress(Exception):
-            await runtime.backend_manager.current_backend.handle_new_session()
-
-    await runtime._reply_text(
-        update,
-        ui_language.tr(
-            "workspace.reset.done",
-            agent=runtime.name,
-            dirs=removed_dirs,
-            files=removed_files,
-        ),
-        parse_mode="HTML",
-    )
-
-
 async def cmd_clear(runtime: Any, update: Any, context: Any) -> None:
     if not runtime._is_authorized_user(update.effective_user.id):
         return

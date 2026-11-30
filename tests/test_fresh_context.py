@@ -477,31 +477,6 @@ async def test_use_preserves_agent_workzones_and_memory_preferences(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_fresh_backend_reset_failure_keeps_generation_and_inputs(tmp_path):
-    runtime, session, replies, _resets = _session_command_runtime(
-        tmp_path, engine="codex-cli", supports_sessions=True
-    )
-    runtime.backend_manager.current_backend.handle_new_session = AsyncMock(
-        side_effect=RuntimeError("reset failed")
-    )
-    runtime.logger = SimpleNamespace(exception=lambda *_args, **_kwargs: None)
-    runtime._pending_voice = {"456": {"prompt": "voice draft"}}
-    runtime_long.begin_batch(runtime, 456, "text draft")
-
-    await runtime.cmd_fresh(fake_update(), fake_context())
-
-    assert runtime.session_store.get_session(session["session_id"])[
-        "context_generation"
-    ] == 1
-    assert runtime_long.is_batch_active(runtime) is True
-    assert runtime._pending_voice == {"456": {"prompt": "voice draft"}}
-    assert replies[-1].splitlines()[0] == (
-        "Could not start a fresh context. The previous Session generation remains active."
-    )
-    assert "session_fresh_reset_backend_internal_error" in replies[-1] and "operr_" in replies[-1]
-
-
-@pytest.mark.asyncio
 async def test_archive_preserves_agent_preferences_and_discards_unfinished_inputs(tmp_path):
     runtime, default, _replies, _resets = _session_command_runtime(tmp_path)
     current = runtime.session_store.create_session(
@@ -589,34 +564,6 @@ async def test_whatsapp_session_command_binds_only_the_originating_chat(tmp_path
     )
     assert whatsapp["session_id"] != default["session_id"]
     assert telegram["session_id"] == default["session_id"]
-
-
-@pytest.mark.asyncio
-async def test_workbench_slash_command_honors_explicit_session(tmp_path):
-    runtime, default, _replies, _resets = _session_command_runtime(tmp_path)
-    target = runtime.session_store.create_session(
-        owner_id="user:123", agent_id="arale", title="Workbench target"
-    )
-
-    result = await execute_local_command(
-        runtime,
-        "/fresh",
-        source_channel="api_chat",
-        session_metadata={
-            "session_id": target["session_id"],
-            "owner_id": "user:123",
-            "session_surface": "workbench",
-            "session_channel_key": "window-a",
-        },
-    )
-
-    assert result["ok"] is True
-    assert runtime.session_store.get_session(target["session_id"])[
-        "context_generation"
-    ] == 2
-    assert runtime.session_store.get_session(default["session_id"])[
-        "context_generation"
-    ] == 1
 
 
 def test_stale_workbench_request_cannot_replace_shared_primary_conversation(tmp_path):
@@ -742,50 +689,6 @@ async def test_stop_from_one_session_interrupts_agent_work_in_another_session(tm
     assert runtime.queue.empty()
     assert runtime.current_request_meta["request_id"] == "req-running-other"
     assert "other Session continues" not in replies[-1]
-
-
-@pytest.mark.asyncio
-async def test_fresh_starts_new_generation_without_deleting_session_or_agent_memory(tmp_path):
-    runtime, session, replies, _resets = _session_command_runtime(tmp_path)
-    store = runtime.session_store
-    accepted = store.accept_run(
-        session_id=session["session_id"],
-        owner_id="user:123",
-        agent_id="arale",
-        request_id="req-before-fresh",
-        text="OLD SESSION CONTENT",
-        source="text",
-        idempotency_key="before-fresh",
-    )
-    store.mark_request_running("req-before-fresh", worker_id="test")
-    store.finish_request(
-        "req-before-fresh",
-        success=True,
-        assistant_text="OLD SESSION ANSWER",
-        assistant_source="test",
-    )
-    runtime.memory_store.record_memory(
-        "episodic", "promoted", "PROMOTED AGENT MEMORY"
-    )
-    set_memory_turns_enabled(runtime.workspace_dir, False)
-    set_memory_search_enabled(runtime.workspace_dir, True)
-    runtime.context_assembler.turns_injection_enabled = True
-    runtime.context_assembler.saved_memory_injection_enabled = False
-
-    await runtime.cmd_fresh(fake_update(), fake_context())
-
-    updated = store.get_session(session["session_id"])
-    assert updated["context_generation"] == 2
-    assert store.recent_exchanges(session["session_id"]) == []
-    assert [row["text"] for row in store.messages(session["session_id"])] == [
-        "OLD SESSION CONTENT",
-        "OLD SESSION ANSWER",
-    ]
-    assert runtime.memory_store.retrieve_memories("PROMOTED AGENT MEMORY")
-    assert accepted.context_generation == 1
-    assert runtime.context_assembler.turns_injection_enabled is False
-    assert runtime.context_assembler.saved_memory_injection_enabled is True
-    assert replies[-1].startswith("Fresh context generation 2 started")
 
 
 def test_pending_primer_is_consumed_only_by_its_session(tmp_path):

@@ -378,10 +378,6 @@ class FlexibleAgentRuntime:
             self, "meter", default=False
         )
         self._meter_receipt_by_id: dict[str, Any] = {}
-        # The retained compatibility toggle now emits a HERV3 runtime report.
-        # It reports real Provider/model reasoning through the standard backend,
-        # effort and meter surfaces without reviving Quick/Pro orchestration.
-        self._herv2 = False
         # Load persisted Telegram notification preference, including final-only Quiet mode.
         self._notify_mode = notification_mode(self)
         self._notify_enabled = self._notify_mode == "on"
@@ -406,7 +402,6 @@ class FlexibleAgentRuntime:
         self.runtime_session_path = self.workspace_dir / ".runtime_session.json"
         self.transfer_state_path = self.workspace_dir / "active_transfer.json"
         runtime_transfer.transfer_admission_lock(self)
-        self._cos_enabled: bool = (self.workspace_dir / ".cos_on").exists()
         runtime_session.initialize_runtime_sessions(self)
         workzone_state = self.session_store.get_agent_workzone_set(
             owner_id=runtime_session.owner_id(self),
@@ -1032,20 +1027,14 @@ class FlexibleAgentRuntime:
                             )
                         elif error_code == "connector_local_command":
                             session.block("connector_local_command")
-                            if cmd == "logo":
-                                await self._reply_text(
-                                    update,
-                                    ui_language.tr("runtime.logo_terminal_only"),
-                                )
-                            else:
-                                await self._reply_text(
-                                    update,
-                                    ui_language.tr(
-                                        "runtime.connector_local_unsupported",
-                                        command=cmd,
-                                        default=f"/{cmd} is not available on Telegram.",
-                                    ),
-                                )
+                            await self._reply_text(
+                                update,
+                                ui_language.tr(
+                                    "runtime.connector_local_unsupported",
+                                    command=cmd,
+                                    default=f"/{cmd} is not available on Telegram.",
+                                ),
+                            )
                         else:
                             session.fail(error_code)
                             error_message = str(
@@ -6136,10 +6125,8 @@ class FlexibleAgentRuntime:
     # ── toggle callback ──────────────────────────────────────────────────────────
     # Handles: tgl:terminal:quiet/activity/debug/raw, tgl:verbose:on/off,
     #          tgl:think:on/off, tgl:commentary:on/off,
-    #          tgl:typing:on/off,
-    #          tgl:mode:fixed/flex,
-    #          tgl:retry:response/prompt, tgl:whisper:small/medium/large,
-    #          tgl:active:on/off/<minutes>, tgl:reboot:min/max/same/<name>
+    #          tgl:typing:on/off, tgl:meter:on/off, tgl:style:on/off,
+    #          tgl:mode:fixed/flex, tgl:reboot:min/max/same/<name>
     async def callback_toggle(self, update: Update, context: Any):
         query = update.callback_query
         if not self._is_authorized_user(query.from_user.id):
@@ -6294,146 +6281,13 @@ class FlexibleAgentRuntime:
                 )
             )
 
-        elif target == "stream":
-            await query.answer(
-                ui_language.tr("menu.stream.moved"),
-                show_alert=True,
-            )
-
         elif target == "mode":
             await runtime_mode.callback_mode_toggle(self, query, value)
-
-        elif target == "retry":
-            await runtime_control.callback_retry_toggle(self, query, value)
-
-        elif target == "whisper":
-            from orchestrator.voice_transcriber import get_transcriber
-            mapping = {"small": "small", "medium": "medium", "large": "large-v3"}
-            new_size = mapping.get(value)
-            if not new_size:
-                await query.answer(
-                    ui_language.tr("menu.whisper.usage"), show_alert=True
-                )
-                return
-            transcriber = get_transcriber()
-            transcriber.model_size = new_size
-            transcriber._model = None
-            await query.edit_message_text(
-                self._whisper_menu_text(new_size),
-                parse_mode="HTML",
-                reply_markup=self._whisper_keyboard(new_size),
-            )
-            await query.answer(
-                ui_language.tr("menu.whisper.notice", size=new_size)
-            )
-
-        elif target == "active":
-            if not self.skill_manager:
-                await query.answer(
-                    ui_language.tr("menu.active.error.manager"), show_alert=True
-                )
-                return
-            if value == "off":
-                self.skill_manager.set_active_heartbeat(self.name, enabled=False)
-                msg = ui_language.tr(
-                    "menu.active.notice.off",
-                    minutes=self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES,
-                )
-            elif value == "on":
-                minutes = self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES
-                self.skill_manager.set_active_heartbeat(
-                    self.name, enabled=True, minutes=minutes
-                )
-                msg = ui_language.tr("menu.active.notice.on", minutes=minutes)
-            else:
-                try:
-                    mins = int(value)
-                    self.skill_manager.set_active_heartbeat(
-                        self.name, enabled=True, minutes=mins
-                    )
-                    msg = ui_language.tr("menu.active.notice.on", minutes=mins)
-                except ValueError:
-                    await query.answer(
-                        ui_language.tr("menu.active.error.minutes"),
-                        show_alert=True,
-                    )
-                    return
-            await query.edit_message_text(
-                self._active_menu_text(notice=msg),
-                parse_mode="HTML",
-                reply_markup=self._active_keyboard(),
-            )
-            await query.answer()
 
         elif target == "reboot":
             return await runtime_reboot.callback(self, update, query, value)
         else:
             await query.answer()
-
-    def _active_keyboard(self) -> InlineKeyboardMarkup:
-        status = self.skill_manager.describe_active_heartbeat(self.name) if self.skill_manager else ""
-        enabled = "OFF" not in status.upper() and "DISABLED" not in status.upper()
-        return InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    selected_label(ui_language.tr("menu.toggle.on"), enabled),
-                    callback_data="tgl:active:on",
-                ),
-                InlineKeyboardButton(
-                    selected_label(ui_language.tr("menu.toggle.off"), not enabled),
-                    callback_data="tgl:active:off",
-                ),
-            ],
-            [
-                InlineKeyboardButton("10m", callback_data="tgl:active:10"),
-                InlineKeyboardButton("30m", callback_data="tgl:active:30"),
-                InlineKeyboardButton("60m", callback_data="tgl:active:60"),
-            ],
-        ])
-
-    def _active_menu_text(self, *, notice: str | None = None) -> str:
-        job = (
-            self.skill_manager.get_active_heartbeat_job(self.name)
-            if self.skill_manager
-            else None
-        )
-        default_minutes = (
-            self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES
-            if self.skill_manager
-            else 10
-        )
-        enabled = bool(job and job.get("enabled"))
-        minutes = max(
-            1,
-            int(
-                (job or {}).get("interval_seconds", default_minutes * 60)
-                // 60
-            ),
-        )
-        current = status_label(enabled) if self.skill_manager else ui_language.tr(
-            "menu.active.unavailable"
-        )
-        facts = [
-            f"<b>{html.escape(ui_language.tr('menu.active.fact_agent'))}</b> · "
-            f"<code>{html.escape(self.name)}</code>",
-            f"<b>{html.escape(ui_language.tr('menu.active.interval'))}</b> · "
-            f"<code>{minutes}</code> {html.escape(ui_language.tr('common.minutes_short'))}",
-        ]
-        if job:
-            facts.append(
-                f"<b>{html.escape(ui_language.tr('menu.active.job'))}</b> · "
-                f"<code>{html.escape(str(job.get('id') or ''))}</code>"
-            )
-        if notice:
-            facts.append(f"✅ {html.escape(str(notice))}")
-        return setting_card(
-            "🫧",
-            "Active continuation",
-            current=f"<b>{html.escape(current)}</b>",
-            facts=facts,
-            consequence=ui_language.tr("menu.active.effect"),
-            action=ui_language.tr("menu.active.action"),
-        )
 
     # ── lifecycle commands ───────────────────────────────────────────────────────
     async def cmd_terminate(self, update: Update, context: Any):
@@ -6855,39 +6709,14 @@ class FlexibleAgentRuntime:
     async def cmd_fork(self, update: Update, context: Any):
         await self._cmd_bridge_handoff(update, context, mode="fork")
 
-    async def cmd_cos(self, update: Update, context: Any):
-        """Chief of Staff: route human-in-the-loop decisions to Lily for precedent-based answers."""
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        if self.name == "lily":
-            await self._reply_text(update, ui_language.tr("cos.self_blocked"))
-            return
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        if not args:
-            await self._reply_text(
-                update,
-                runtime_menu_views.cos_menu_text(enabled=self._cos_enabled),
-                parse_mode="HTML",
-            )
-            return
-        if args[0] == "on":
-            self._cos_enabled = True
-            (self.workspace_dir / ".cos_on").touch()
-            await self._reply_text(update, ui_language.tr("cos.enabled"))
-        elif args[0] == "off":
-            self._cos_enabled = False
-            (self.workspace_dir / ".cos_on").unlink(missing_ok=True)
-            await self._reply_text(update, ui_language.tr("cos.disabled"))
-        else:
-            await self._reply_text(update, ui_language.tr("cos.usage"))
-
     async def cos_query(self, question: str) -> dict[str, Any]:
         """Send a decision query to Lily (Chief of Staff) via hchat and wait for response.
 
+        Explicit bridge callers own the enablement contract; the retired
+        ``/cos`` marker no longer gates this service.
+
         Returns: {"answered": True/False, "response": str or None, "reason": str}
         """
-        if not self._cos_enabled:
-            return {"answered": False, "response": None, "reason": "cos_disabled"}
         if self.name == "lily":
             return {"answered": False, "response": None, "reason": "self_referential"}
 
@@ -6998,7 +6827,6 @@ class FlexibleAgentRuntime:
             "AGENT FYI refresh",
         )
 
-
     async def cmd_sys(self, update, context):
         from orchestrator import runtime_sys_prompts
 
@@ -7106,9 +6934,6 @@ class FlexibleAgentRuntime:
             "usecomputer",
             "Computer-use task",
         )
-
-    async def cmd_usercomputer(self, update, context):
-        await self.cmd_usecomputer(update, context)
 
     async def cmd_browser(self, update, context):
         if not self._is_authorized_user(update.effective_user.id):
@@ -7943,93 +7768,6 @@ class FlexibleAgentRuntime:
         parts = raw.split(None, 1)
         args_text = parts[1].strip() if len(parts) > 1 else ""
         await runtime_superloop.handle_superloop_command(self, update, args_text)
-
-    def _whisper_keyboard(self, current: str) -> InlineKeyboardMarkup:
-        return InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.whisper.small"), current == "small"),
-                callback_data="tgl:whisper:small",
-            ),
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.whisper.medium"), current == "medium"),
-                callback_data="tgl:whisper:medium",
-            ),
-            InlineKeyboardButton(
-                selected_label(
-                    ui_language.tr("menu.whisper.large"),
-                    current.startswith("large"),
-                ),
-                callback_data="tgl:whisper:large",
-            ),
-        ]])
-
-    def _whisper_menu_text(self, current: str) -> str:
-        return setting_card(
-            "🎙️",
-            "Whisper transcription",
-            current=f"<code>{html.escape(current)}</code>",
-            facts=[
-                f"<b>{html.escape(ui_language.tr('common.scope'))}</b> · "
-                f"{html.escape(ui_language.tr('menu.whisper.scope'))}"
-            ],
-            consequence=ui_language.tr("menu.whisper.effect"),
-            action=ui_language.tr("menu.whisper.action"),
-        )
-
-    async def cmd_whisper(self, update: Update, context: Any):
-        """Set the local voice transcription model size.
-
-        Usage:
-          /whisper                -> show current
-          /whisper small          -> faster, less accurate
-          /whisper medium         -> balanced
-          /whisper large          -> best accuracy (largest download/slowest)
-
-        Notes:
-        - This controls **local** transcription of Telegram voice/audio messages.
-        - Changes take effect in the isolated helper on the next transcription.
-        """
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-
-        from orchestrator.voice_transcriber import get_transcriber
-
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        transcriber = get_transcriber()
-
-        if not args:
-            cur = transcriber.model_size
-            await self._reply_text(
-                update,
-                self._whisper_menu_text(cur),
-                parse_mode="HTML",
-                reply_markup=self._whisper_keyboard(cur),
-            )
-            return
-
-        value = args[0]
-        mapping = {
-            "small": "small",
-            "medium": "medium",
-            # In Whisper naming, the common best-performing option is large-v3.
-            "large": "large-v3",
-            "large-v3": "large-v3",
-        }
-        if value not in mapping:
-            await self._reply_text(update, ui_language.tr("menu.whisper.usage"))
-            return
-
-        new_size = mapping[value]
-        # Reset model so it reloads with the new size on next use.
-        transcriber.model_size = new_size
-        transcriber._model = None
-
-        await self._reply_text(
-            update,
-            self._whisper_menu_text(new_size),
-            parse_mode="HTML",
-            reply_markup=self._whisper_keyboard(new_size),
-        )
 
     async def _invoke_prompt_skill_from_command(self, update: Update, skill_id: str, args: list[str]):
         if not self.skill_manager:
@@ -9247,44 +8985,6 @@ class FlexibleAgentRuntime:
         ])
         return InlineKeyboardMarkup(rows)
 
-    def _herv2_enabled(self) -> bool:
-        return bool(
-            telegram_stream_policy.get_display_preference(self, "herv2", default=False)
-        )
-
-    def _herv2_keyboard(self) -> InlineKeyboardMarkup:
-        enabled = self._herv2_enabled()
-        return InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.toggle.on"), enabled),
-                callback_data="tgl:herv2:on",
-            ),
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.toggle.off"), not enabled),
-                callback_data="tgl:herv2:off",
-            ),
-        ]])
-
-    def _herv2_menu_text(self) -> str:
-        enabled = self._herv2_enabled()
-        return setting_card(
-            "🧭",
-            "HERV3 runtime report",
-            current=f"<b>{status_label(enabled)}</b>",
-            facts=[
-                f"<b>{html.escape(ui_language.tr('common.default'))}</b> · "
-                f"<code>{html.escape(ui_language.tr('common.off'))}</code>",
-                f"<b>{html.escape(ui_language.tr('common.scope'))}</b> · "
-                f"{html.escape(ui_language.tr('menu.herv2.scope'))}",
-                f"<b>{html.escape(ui_language.tr('common.saved'))}</b> · "
-                f"{html.escape(ui_language.tr('menu.setting.workspace'))}",
-            ],
-            consequence=ui_language.tr(
-                "menu.herv2.enabled" if enabled else "menu.herv2.disabled"
-            ),
-            action=ui_language.tr("menu.setting.immediate_persistent_reboot"),
-        )
-
     async def cmd_meter(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
             return
@@ -9665,59 +9365,6 @@ class FlexibleAgentRuntime:
             reply_markup=self._style_keyboard(),
         )
 
-    async def cmd_herv2(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        current = self._herv2_enabled()
-        if len(args) > 1 or (args and args[0] not in {"on", "off", "status"}):
-            await self._reply_text(
-                update,
-                ui_language.tr("menu.herv2.usage"),
-                parse_mode="HTML",
-            )
-            return
-        if args and args[0] == "on":
-            enabled = True
-        elif args and args[0] == "off":
-            enabled = False
-        else:
-            enabled = current
-        if args and args[0] in {"on", "off"}:
-            telegram_stream_policy.set_display_preference(self, "herv2", enabled)
-            self._herv2 = enabled
-        await self._reply_text(
-            update,
-            self._herv2_menu_text(),
-            parse_mode="HTML",
-            reply_markup=self._herv2_keyboard(),
-        )
-
-    async def cmd_stream(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        await self._reply_text(
-            update,
-            (
-                f"📡 <b>{ui_language.tr('stream.retired_title')}</b>\n\n"
-                f"{ui_language.tr('stream.retired_effect')}\n\n"
-                f"{ui_language.tr('stream.retired_delivery')}"
-            ),
-            parse_mode="HTML",
-        )
-
-    async def cmd_preview(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        await self._reply_text(
-            update,
-            (
-                f"👁️ <b>{ui_language.tr('preview.retired_title')}</b>\n\n"
-                f"{ui_language.tr('preview.retired_effect')}"
-            ),
-            parse_mode="HTML",
-        )
-
     async def cmd_jobs(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
             return
@@ -10075,42 +9722,6 @@ class FlexibleAgentRuntime:
 
         await runtime_groups.callback_group(self, update, context)
 
-    # ── /usage ────────────────────────────────────────────────────────────────
-
-    async def cmd_usage(self, update: Update, context: Any):
-        from orchestrator import runtime_usage
-
-        await runtime_usage.cmd_usage(self, update, context)
-
-    async def cmd_token(self, update: Update, context: Any):
-        from orchestrator import runtime_usage
-
-        await runtime_usage.cmd_token(self, update, context)
-
-    async def cmd_logo(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        from orchestrator.frontend_connector_registry import (
-            get_connector_customization,
-        )
-
-        # Local command admission supplies the verified Connector identity;
-        # native Telegram callbacks have no such local command context.
-        connector_id = getattr(context, "frontend_connector_id", None) or "telegram"
-        customization = get_connector_customization(
-            connector_id,
-            kind="command_override",
-            key="logo",
-        )
-        if customization and customization["route"] == "connector_local":
-            await self._reply_text(update, ui_language.tr("runtime.logo_terminal_only"))
-            return
-        import asyncio
-        from orchestrator.runtime_display import _show_logo_animation
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, _show_logo_animation)
-        await self._reply_text(update, ui_language.tr("runtime.logo_displayed"))
-
     async def cmd_backend(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
             return
@@ -10266,88 +9877,6 @@ class FlexibleAgentRuntime:
             f"Handoff restore [{exchange_count} exchanges]",
             skip_memory_injection=True,
         )
-
-    async def cmd_ticket(self, update: Update, context: Any):
-        """Submit an IT support ticket. Usage: /ticket <description>"""
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        from orchestrator.ticket_manager import (
-            create_ticket, format_ticket_notification,
-            list_tickets, _resolve_tickets_dir,
-        )
-
-        args_text = " ".join(context.args).strip() if context.args else ""
-
-        # /ticket with no args → list open tickets
-        if not args_text:
-            tickets_dir = _resolve_tickets_dir(self.global_config.project_root)
-            open_tickets = list_tickets(tickets_dir, "open")
-            ip_tickets = list_tickets(tickets_dir, "in_progress")
-            await self._reply_text(
-                update,
-                runtime_menu_views.ticket_list_text(open_tickets, ip_tickets),
-                parse_mode="HTML",
-            )
-            return
-
-        # Create the ticket (program-driven, no LLM needed)
-        instance = str(getattr(self.global_config, "instance_id", None) or "HASHI").upper()
-        ticket = create_ticket(
-            project_root=self.global_config.project_root,
-            source_agent=self.name,
-            source_instance=instance,
-            workspace_dir=self.workspace_dir,
-            summary=args_text,
-        )
-
-        # Confirm to the submitting agent
-        await self._reply_text(
-            update,
-            ui_language.tr("ticket.created", ticket_id=ticket["ticket_id"]),
-        )
-
-        # Notify Arale via bridge (local) or hchat (cross-instance)
-        notification = format_ticket_notification(ticket)
-        orchestrator = getattr(self, "orchestrator", None)
-        notified = False
-
-        if orchestrator is not None:
-            # Try to deliver via bridge to arale's runtime (same instance)
-            for rt in getattr(orchestrator, "runtimes", []):
-                if getattr(rt, "name", "") == "arale" and hasattr(rt, "enqueue_api_text"):
-                    try:
-                        await rt.enqueue_api_text(
-                            f"[TICKET RECEIVED]\n{notification}\n\n"
-                            f"Ticket file: {self.global_config.project_root / 'tickets' / 'open' / (ticket['ticket_id'] + '.json')}\n"
-                            f"Please investigate and resolve per IT support protocol.",
-                            source=f"ticket:{ticket['ticket_id']}",
-                            deliver_to_telegram=True,
-                        )
-                        notified = True
-                    except Exception as e:
-                        self.logger.warning(f"Failed to notify arale via bridge: {e}")
-                    break
-
-        if not notified:
-            # Arale not on this instance — deliver via hchat (real-time cross-instance)
-            try:
-                from tools.hchat_send import send_hchat
-                hchat_text = (
-                    f"[TICKET RECEIVED]\n{notification}\n\n"
-                    f"Ticket file: {self.global_config.project_root / 'tickets' / 'open' / (ticket['ticket_id'] + '.json')}\n"
-                    f"Please investigate and resolve per IT support protocol."
-                )
-                ok = send_hchat("arale", self.name, hchat_text)
-                if ok:
-                    notified = True
-                    self.logger.info(f"Ticket {ticket['ticket_id']} notified to arale via hchat.")
-                else:
-                    self.logger.warning(f"Ticket {ticket['ticket_id']} hchat delivery to arale failed. Arale may be offline.")
-            except Exception as e:
-                self.logger.warning(f"Failed to notify arale via hchat: {e}")
-
-        if not notified:
-            self.logger.warning(f"Ticket {ticket['ticket_id']} created but could not notify arale. She will pick it up on next patrol.")
 
     async def cmd_park(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
@@ -10520,65 +10049,6 @@ class FlexibleAgentRuntime:
             update,
             ui_language.tr("park.loading", slot=slot_id, title=title),
         )
-
-    async def cmd_active(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        if not self.skill_manager:
-            await self._reply_text(
-                update, ui_language.tr("menu.active.error.manager")
-            )
-            return
-
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        if not args:
-            await self._reply_text(
-                update,
-                self._active_menu_text(),
-                parse_mode="HTML",
-                reply_markup=self._active_keyboard(),
-            )
-            return
-
-        mode = args[0]
-        if mode == "off":
-            self.skill_manager.set_active_heartbeat(self.name, enabled=False)
-            message = ui_language.tr(
-                "menu.active.notice.off",
-                minutes=self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES,
-            )
-            await self._reply_text(
-                update,
-                self._active_menu_text(notice=message),
-                parse_mode="HTML",
-                reply_markup=self._active_keyboard(),
-            )
-            return
-        if mode != "on":
-            await self._reply_text(update, ui_language.tr("menu.active.usage"))
-            return
-
-        minutes = self.skill_manager.ACTIVE_HEARTBEAT_DEFAULT_MINUTES
-        if len(args) > 1:
-            try:
-                minutes = max(1, int(args[1]))
-            except ValueError:
-                await self._reply_text(
-                    update, ui_language.tr("menu.active.error.minutes")
-                )
-                return
-
-        self.skill_manager.set_active_heartbeat(
-            self.name, enabled=True, minutes=minutes
-        )
-        message = ui_language.tr("menu.active.notice.on", minutes=minutes)
-        await self._reply_text(
-            update,
-            self._active_menu_text(notice=message),
-            parse_mode="HTML",
-            reply_markup=self._active_keyboard(),
-        )
-
 
     def _get_available_models(self) -> list[str]:
         if self.config.active_backend == HER_V2_ENGINE:
@@ -11058,27 +10528,6 @@ class FlexibleAgentRuntime:
             reply_markup=self._effort_keyboard(current_effort),
         )
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     def _filter_allowed_model_choices(
         self,
         choices: list[tuple[str, str, str, str]],
@@ -11096,36 +10545,6 @@ class FlexibleAgentRuntime:
             filtered.append((choice_id, label, backend, model))
         return filtered
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     async def callback_model(self, update: Update, context: Any):
         await runtime_model_selection.callback_model(self, update, context)
 
@@ -11134,18 +10553,6 @@ class FlexibleAgentRuntime:
 
     async def cmd_mode(self, update: Update, context: Any):
         await runtime_mode.cmd_mode(self, update, context)
-
-    async def cmd_retired_agent_mode(self, update: Update, context: Any):
-        if not self._is_authorized_user(update.effective_user.id):
-            return
-        await self._reply_text(update, ui_language.tr("mode.retired"))
-
-    async def callback_retired_agent_mode(self, update: Update, context: Any):
-        query = update.callback_query
-        if not self._is_authorized_user(query.from_user.id):
-            await query.answer()
-            return
-        await query.answer(ui_language.tr("mode.retired"), show_alert=True)
 
     async def cmd_privacy(self, update: Update, context: Any):
         await runtime_privacy.cmd_privacy(self, update, context)
@@ -11161,9 +10568,6 @@ class FlexibleAgentRuntime:
 
     async def cmd_new(self, update: Update, context: Any):
         await runtime_session.cmd_new(self, update, context)
-
-    async def cmd_fresh(self, update: Update, context: Any):
-        await runtime_session.cmd_fresh(self, update, context)
 
     async def cmd_sessions(self, update: Update, context: Any):
         await runtime_session.cmd_sessions(self, update, context)
@@ -11663,9 +11067,6 @@ class FlexibleAgentRuntime:
     async def cmd_wipe(self, update: Update, context: Any):
         await runtime_workspace.cmd_wipe(self, update, context)
 
-    async def cmd_reset(self, update: Update, context: Any):
-        await runtime_workspace.cmd_reset(self, update, context)
-
     async def cmd_clear(self, update: Update, context: Any):
         await runtime_workspace.cmd_clear(self, update, context)
 
@@ -11675,14 +11076,8 @@ class FlexibleAgentRuntime:
     async def cmd_steer(self, update: Update, context: Any):
         return await runtime_control.cmd_steer(self, update, context)
 
-    async def cmd_focus(self, update: Update, context: Any):
-        return await runtime_control.cmd_focus(self, update, context)
-
     async def cmd_recall(self, update: Update, context: Any):
         await runtime_control.cmd_recall(self, update, context)
-
-    async def cmd_retry(self, update: Update, context: Any):
-        await runtime_control.cmd_retry(self, update, context)
 
     async def cmd_resend(self, update: Update, context: Any):
         await runtime_control.cmd_resend(self, update, context)
@@ -12778,11 +12173,6 @@ class FlexibleAgentRuntime:
             await self._flush_thinking(chat_id, request_id=request_id)
             await self._flush_commentary(chat_id, request_id=request_id)
 
-
-
-
-
-
     def _append_core_transcript(
         self,
         item: QueuedRequest,
@@ -13005,12 +12395,6 @@ class FlexibleAgentRuntime:
         except Exception:
             pass
         return []
-
-
-
-
-
-
 
     async def _send_meter_cost_tail(
         self,
@@ -13291,13 +12675,6 @@ class FlexibleAgentRuntime:
         except Exception:
             self.logger.exception("meditation cost tail delivery failed")
             return False
-
-
-
-
-
-
-
 
     # ------------------------------------------------------------------
     # Stage 4: Background-mode helpers

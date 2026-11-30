@@ -814,35 +814,6 @@ def test_persisted_typing_only_defaults_override_legacy_preview_config(tmp_path)
     assert failover.effective_preview_enabled(runtime) is False
 
 
-@pytest.mark.asyncio
-async def test_cmd_preview_reports_retirement_without_mutating_preference(tmp_path):
-    replies: list[str] = []
-
-    async def _reply_text(_update, text, **_kwargs):
-        replies.append(text)
-
-    runtime = SimpleNamespace(
-        workspace_dir=tmp_path / "workspaces" / "kasumi",
-        config=SimpleNamespace(
-            extra={
-                "telegram_stream_enabled": True,
-                "answer_stream_preview": True,
-            }
-        ),
-        _reply_text=_reply_text,
-        _is_authorized_user=lambda _user_id: True,
-    )
-    runtime.workspace_dir.mkdir(parents=True, exist_ok=True)
-    update = SimpleNamespace(effective_user=SimpleNamespace(id=1))
-
-    await FlexibleAgentRuntime.cmd_preview(runtime, update, SimpleNamespace(args=["off"]))
-    assert "Live answer preview retired" in replies[-1]
-    assert failover.effective_preview_enabled(runtime) is False
-
-    await FlexibleAgentRuntime.cmd_preview(runtime, update, SimpleNamespace(args=["status"]))
-    assert "Live answer preview retired" in replies[-1]
-
-
 def test_status_summary_reports_delivery_block_and_typing(tmp_path):
     runtime = _runtime(tmp_path, "kasumi", preview_default=False)
     runtime.backend_ready = True

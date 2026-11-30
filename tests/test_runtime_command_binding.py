@@ -20,8 +20,6 @@ def test_command_binding_names_are_unique_except_declared_aliases():
     names = [binding.name for binding in runtime_command_binding.COMMAND_BINDINGS]
     assert len(names) == len(set(names))
     assert "workzone" in names
-    assert "worzone" in names
-    assert "stream" in names
     assert "paswd" not in names
     assert "oll" not in names
 
@@ -64,13 +62,11 @@ def test_parameterized_menu_commands_publish_typed_input_guidance():
         "credit",
         "say",
         "fyi",
-        "fresh",
         "current",
         "archive",
         "clear",
         "stop",
         "terminate",
-        "retry",
         "jobs",
         "wa_on",
         "wa_off",
@@ -87,21 +83,6 @@ def test_parameterized_menu_commands_publish_typed_input_guidance():
             continue
         assert spec.guide.usage.startswith(f"/{spec.name}")
         assert all(choice and " " not in choice for choice in spec.guide.choices)
-
-
-def test_retired_working_mode_commands_are_hidden_compatibility_notices():
-    retired = {
-        spec.name: spec
-        for spec in COMMAND_SPECS
-        if spec.name in {"wrapper", "audit", "brain", "core", "wrap"}
-    }
-
-    assert set(retired) == {"wrapper", "audit", "brain", "core", "wrap"}
-    assert all(
-        spec.method_name == "cmd_retired_agent_mode"
-        for spec in retired.values()
-    )
-    assert all(spec.menu_visible is False for spec in retired.values())
 
 
 def test_command_binding_method_names_exist_on_flexible_runtime():
@@ -209,17 +190,6 @@ def test_skill_callback_binding_includes_nudge_buttons():
         if binding.method_name == "callback_skill"
     ]
     assert patterns == [r"^(skill|skilljob|nudgejob):"]
-
-
-@pytest.mark.parametrize("callback_data", ["wcfg:menu", "acfg:menu", "bcfg:menu"])
-def test_retired_mode_callbacks_are_bound_to_compatibility_notice(callback_data):
-    matches = [
-        binding.method_name
-        for binding in runtime_command_binding.CALLBACK_BINDINGS
-        if re.match(binding.pattern, callback_data)
-    ]
-
-    assert matches == ["callback_retired_agent_mode"]
 
 
 @pytest.mark.parametrize(
@@ -475,3 +445,4 @@ async def test_dynamic_runtime_command_fallback_rejects_unknown_command_with_eve
     assert cmd_events[0]["status"] == "failed"
     assert cmd_events[0]["detail"]["result"]["ok"] is False
     assert cmd_events[0]["detail"]["result"]["error_code"] == "command_not_found"
+# HASHI-Fingerprint: hfp_032f6a627094448ab0090c1f9e01e583

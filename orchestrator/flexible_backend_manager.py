@@ -119,8 +119,6 @@ def _additional_access_roots_from_environment() -> tuple[Path, ...]:
     return tuple(roots)
 
 
-
-
 class FlexibleBackendManager:
     def __init__(self, config: FlexibleAgentConfig, global_config: GlobalConfig, secrets: dict):
         self.config = config
@@ -896,7 +894,9 @@ class FlexibleBackendManager:
                     f"({target.provider}/{target.model}: "
                     f"{int(item.get('current_context_tokens') or 0):,} > "
                     f"{int(item.get('usable_input_tokens') or 0):,} tokens). "
-                    "Run /compact after the active Turn settles, then retry."
+                    "Pick a model with a larger context window, or start a new "
+                    "Session with /new and switch there; the current Session "
+                    "keeps its history."
                 )
         serialized = target.to_dict()
         backend_config = next((row for row in self.config.allowed_backends
@@ -1287,7 +1287,9 @@ class FlexibleBackendManager:
                     f"({target.get('provider')}/{target.get('model')}: "
                     f"{int(target.get('current_context_tokens') or 0):,} > "
                     f"{int(target.get('usable_input_tokens') or 0):,} tokens). "
-                    "Run /compact after the active Turn settles, then retry the switch."
+                    "Pick a model with a larger context window, or start a new "
+                    "Session with /new and switch there; the current Session "
+                    "keeps its history."
                 )
 
         # Legacy route choices remain persisted compatibility data. They must

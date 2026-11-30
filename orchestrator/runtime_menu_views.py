@@ -94,44 +94,6 @@ def parked_topics_text(topics: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def ticket_list_text(
-    open_tickets: Sequence[dict[str, Any]],
-    in_progress_tickets: Sequence[dict[str, Any]],
-) -> str:
-    total = len(open_tickets) + len(in_progress_tickets)
-    lines = [
-        card_title("🎫", "Support tickets"),
-        "",
-        _fact(
-            "common.current",
-            _tr("menu.ticket.current", count=f"<code>{total}</code>"),
-        ),
-        _fact("menu.ticket.open", f"<code>{len(open_tickets)}</code>"),
-        _fact("menu.ticket.in_progress", f"<code>{len(in_progress_tickets)}</code>"),
-    ]
-    for heading, tickets in (
-        (_tr("menu.ticket.section.open"), open_tickets),
-        (_tr("menu.ticket.section.in_progress"), in_progress_tickets),
-    ):
-        if not tickets:
-            continue
-        lines.extend(["", f"<b>{heading}</b>"])
-        for ticket in tickets:
-            ticket_id = html.escape(str(ticket.get("ticket_id") or "unknown"))
-            source = html.escape(str(ticket.get("source_agent") or "unknown"))
-            summary = html.escape(str(ticket.get("summary") or "")[:90])
-            lines.append(f"<code>{ticket_id}</code> · {source} · {summary}")
-    if not total:
-        lines.extend(["", html.escape(_tr("menu.ticket.none"))])
-    lines.extend(
-        [
-            "",
-            _command_key("/ticket <description>", "menu.ticket.action.create"),
-        ]
-    )
-    return "\n".join(lines)
-
-
 def _sys_command_prefix(scope: str) -> str:
     return "/sys global" if scope == "global" else "/sys"
 
@@ -1298,17 +1260,6 @@ def hchat_help_text() -> str:
             _label("common.example"),
             "<code>/hchat arale review the latest test result</code>",
         ]
-    )
-
-
-def cos_menu_text(*, enabled: bool) -> str:
-    return setting_card(
-        "🌸",
-        "Chief of Staff routing",
-        current=f"<b>{status_label(enabled)}</b>",
-        facts=[_fact("common.route", html.escape(_tr("menu.cos.route")))],
-        consequence=(_tr("menu.cos.enabled") if enabled else _tr("menu.cos.disabled")),
-        action=_tr("menu.cos.action"),
     )
 
 

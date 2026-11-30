@@ -35,7 +35,8 @@ async def test_telegram_menu_cap_applies_only_to_telegram_registration_not_workb
     # Workbench picker preserves the full valid command catalog (never truncated by Telegram's 100-item cap).
     picker_names = [command.command for command in get_flexible_picker_commands(runtime)]
     assert len(set(picker_names)) == len(picker_names)
-    assert {'fresh', 'start', 'language', 'restart', 'help'} <= set(picker_names)
+    assert {'start', 'language', 'restart', 'help'} <= set(picker_names)
+    assert 'fresh' not in picker_names
     assert ('wol' in picker_names) == wol
 
     # Actual Telegram menu registration is bounded to <=100 commands.
@@ -117,3 +118,4 @@ async def test_windows_without_native_binary_reports_unavailable(monkeypatch):
         assert 'unavailable on Windows' in result
     finally:
         desktop._find_usecomputer.cache_clear()
+# HASHI-Fingerprint: hfp_50ce6f26e088465f8f9b58d3932da562

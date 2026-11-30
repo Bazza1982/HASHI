@@ -70,7 +70,6 @@ configuration, transition, migration, and regression contract.
 **Common (all agents):**
 - `/help` — list available commands
 - `/new` — create and select a new HASHI Conversation Session for the originating channel; session-capable fixed Engines also clear their native Engine Session so the next request starts fresh
-- `/fresh` — advance the PAO Context generation for the selected Engine; HERV3 persists the boundary across every prior Turn source while preserving logs, searchable Memory, and archives
 - `/memory [status|on|pause|saved on|saved off|plus on|plus off]` — inspect or change normal memory injection and independent Memory+ continuity
 - `/notepad [today|carryover|history|find <query>|edit <text>|replace <text>|compact|clear]` — inspect or maintain the compact Memory+ work card and archive index
 - `/clear` — clear workspace context files
@@ -89,12 +88,10 @@ configuration, transition, migration, and regression contract.
 - `/terminate` — shut down this agent
 - `/stop` — cancel current processing
 - `/steer <direction>` — interrupt the active turn, preserve progress, and enqueue an immediate redirected continuation; FUTURE delayed messages remain scheduled
-- `/focus` — re-focus the active or most recent task without expanding its scope; FUTURE delayed messages remain scheduled
 - `/delay <minutes> <message>` — persist a FUTURE message and append it to this agent's normal FIFO when due; `/delay list` and `/delay cancel <id>` inspect or cancel records
 - `/queue [list|show <id>|cancel <id>|clear|history]` — inspect or manage READY and FUTURE pending requests without interrupting the active task
 - `/recall [count]` — remove all or the newest `count` pending requests across READY and FUTURE without changing cron, heartbeat, nudge, or automation jobs
 - `/resend` — replay the previous model or Bridge output without model work
-- `/retry` — stop stale execution, reset context, restore recent handoff continuity, and rerun the last request; see [RETRY_RESEND_COMMANDS.md](RETRY_RESEND_COMMANDS.md)
 - `/model` — switch model (inline keyboard), then optionally choose or keep effort when the model supports it
 - `/mode [fixed|flex]` — switch working mode; `/mode memory+` only enables Memory+ and keeps the current mode
 - `/language [en|zh|default]` — choose the HASHI interface language for this user across all agents. The setting applies to Telegram command menus, buttons, common cards, and system notices, without translating agent replies, terminal output, transcripts, or logs.
@@ -105,9 +102,7 @@ configuration, transition, migration, and regression contract.
 - Bare `/think`, `/commentary`, and `/verbose` commands only open their menus. Choosing On or Off applies to the active turn immediately; display events produced while Off are not replayed later.
 - `/typing [on|off|status]` — control both the temporary `Agent is typing...` bubble and Telegram's native typing indicator
 - `/notify [on|quiet|off]` — `on` notifies for every message; `quiet` silences interim activity but not final results, errors, warnings, recovery, or important alerts; `off` delivers every message silently
-- `/stream` and `/preview` — retired compatibility commands that point to the display controls above; Telegram answers are delivered only when complete
 - `/skill` — browse and apply standard instruction Skills (inline keyboard)
-- `/active [on|off] [minutes]` — toggle bridge-managed proactive heartbeat (default 10 min)
 - `/nudge [list]` — show idle continuation jobs. `/nudge <minutes> <exit condition>` creates an idle-only continuation job; `/nudge max <id-fragment> <+100|-100|number|unlimited>` adjusts the optional fire limit. Telegram nudge panels also include `Max -100`, `Max +100`, and `Max ∞` buttons.
 - `/voice [status|on|off|provider|providers|voices|use <alias>]` — control native bridge-owned voice replies
 - `/reboot [min|max|number|help]` — qualify an immutable Function generation,
@@ -115,8 +110,6 @@ configuration, transition, migration, and regression contract.
   scope, and atomically switch its stable route handles; `min` and numbered
   targets are never widened, while the Core PID, process lock, Workbench/API
   ingress, scheduler, shared services, and unselected Agents remain intact
-- `/rebuild` — one-version compatibility notice for the retired native HER build workflow; performs no build, reload, or restart
-- Alias: `/usercomputer`
 
 The `/verbose` digest uses one stable, Engine-neutral vocabulary. Lifecycle
 headers are `🧭 Preparing`, `🛠️ Working`, `🔄 Adjusting`, `🧐 Checking`,
@@ -135,9 +128,6 @@ events and known command/tool shapes; no model generates or paraphrases it.
   Quick/Pro, and per-stage routing controls are retired.
 - `/model [name]` — select one real model offered by the active HERV3 Model
   Provider. HERV3 uses that model for the continuous reasoning/tool loop.
-- `/compact [status|cancel]` — maintain settled HERV3 Engine Session history.
-  Compact is outside the foreground cognitive path and does not create a
-  Planning or Replanning stage.
 - `/effort [level]` — select only a reasoning value supported by the active
   Provider/model. It never selects Direct, Strategic, Planned, or another
   HASHI workflow. Other Engines retain their own model-aware effort behavior.
