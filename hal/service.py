@@ -1571,6 +1571,63 @@ class HalService:
             info if posted else f"not delivered: {info}",
         )
 
+    async def _notify_unroutable(
+        self, owner_id: str, exec_row: Mapping[str, Any], directive
+    ) -> None:
+        """Say out loud that a matched transition cannot be routed.
+
+        A rule that matched a real transition but takes its target from a card
+        role field (implementer/reviewer/tester) which is empty used to end as
+        one failed execution: recorded, but invisible to the people who own the
+        card, so the card simply stopped with nobody told. The notice names the
+        card and the empty field, and a card comment puts it where the work is.
+
+        Recorded once per (card, revision, role): a recovery retry of the same
+        stage must not post the same complaint twice.
+        """
+        context = exec_context(exec_row) or {}
+        card_id = str(context.get("card_id") or "") or None
+        role = getattr(directive, "unbound_role", None)
+        if not card_id or not role:
+            return
+        revision = context.get("revision")
+        rule_label = (
+            str(exec_row.get("rule_name") or "")
+            or str(exec_row.get("rule_id") or "")
+            or "?"
+        )
+        detail = (
+            f"卡片 {card_id} 无法路由：{role} 字段为空，"
+            f"规则「{rule_label}」的派发被搁置"
+            f"（{context.get('from_stage') or '?'} → {context.get('to_stage') or '?'}，"
+            f"第 {context.get('round') or '?'}/{context.get('max_rounds') or '?'} 轮）"
+        )
+        notice_id = f"hal:{card_id}:rev:{revision}:unroutable:{role}"
+        created = await asyncio.to_thread(
+            self.store.add_notice,
+            owner_id=owner_id,
+            card_id=card_id,
+            kind="unroutable",
+            detail=detail,
+            notice_id=notice_id,
+        )
+        if not created:
+            return  # this exact gap was already reported
+        if self.whiteboard is None:
+            return
+        try:
+            posted, info = await self.whiteboard.post_comment(
+                card_id,
+                f"**HAL 无法路由**：{detail}。补齐 {role} 字段后重新触发该阶段即可。",
+            )
+        except Exception as exc:  # noqa: BLE001 — a failed comment never hides the gap
+            posted, info = False, f"{type(exc).__name__}: {exc}"
+        await asyncio.to_thread(
+            self.store.mark_notice_delivered,
+            notice_id,
+            info if posted else f"not delivered: {info}",
+        )
+
     async def _load_enabled_rules(self, owner_id: str) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(self.store.list_rules, owner_id)
         # Canvas isolation: only the owner's active, open canvas dispatches.
@@ -1938,6 +1995,10 @@ class HalService:
             return False
 
         if directive.unbound_reason:
+            # An empty card role is a person's gap, not a runtime fault: report
+            # it where the card lives before failing the stage.
+            if getattr(directive, "unbound_role", None):
+                await self._notify_unroutable(owner_id, exec_row, directive)
             await asyncio.to_thread(
                 self.store.upsert_receipt,
                 exec_id=exec_id,
@@ -2236,6 +2297,11 @@ class HalService:
                     )
                     continue
                 if getattr(directive, "unbound_reason", None):
+                    # Recovery of a stage whose dispatch died before it was ever
+                    # admitted: the same missing role field is still a person's
+                    # gap, so it is reported once (never twice) on this path too.
+                    if getattr(directive, "unbound_role", None):
+                        await self._notify_unroutable(owner_id, exec_row, directive)
                     await asyncio.to_thread(
                         self.store.fail_exec_if_active,
                         owner_id=owner_id,

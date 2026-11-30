@@ -218,6 +218,22 @@ if #whiteboard_stage where [to_stage="changes_requested", escalated="true"] then
 - **向后兼容**：不含 `escalated` 的脚本编译结果与运行行为完全不变（旧脚本无需任何修改）。
 - **诊断**：`/api/hal/validate` 的条件摘要里 `escalated` 显示为 `key=escalated`、`op=equals`、`value=true|false`。
 
+### 3.10 阶段闭环：已认领即开工，落不了地要出声（v3d）
+
+「已认领」（`claimed`）以前没有任何规则监听：卡片被认领后没人叫开工，就停在原地。这条规则补上闭环的第一环：
+
+```hal
+if #whiteboard_stage where [to_stage="claimed"] then @{implementer} $prompt "开工：卡片 {card_id}（{project}）已由你认领，请立刻开始；开工后把阶段切到 working，完成后推 PR 并把 pr_url/head_sha 写回卡片、阶段切到 in_review；若无法开工则切 blocked 并写明原因。第 {round}/{max_rounds} 轮，下一步：{next_step}".
+```
+
+可直接使用的文本见 `docs/hal-rules/claimed-start-work.hal`。
+
+- **目标来自卡片本身**：`@{implementer}` 由该卡的 `implementer` 字段解析，不硬编码任何人；同一条规则对所有车道都成立。
+- **字段为空时不再静默**：`implementer`/`reviewer`/`tester` 为空时，这条规则无法路由。旧行为只是把执行标成失败、悄悄结束——卡片看起来正常，自动化却完全看不见它。现在会写一条 `unroutable` 通知（`/api/hal/notices` 可读），并在**卡片上**留一条评论，写明是哪张卡、哪个字段为空、规则名和轮次。同一张卡同一版本同一字段只报一次，恢复重试不会重复刷屏。
+- **它不猜人**：字段为空时绝不改派给「看起来合适」的 Agent，也不沿用上一次的目标。人补上字段、再次触发该阶段即可继续。
+- **`to_stage="initiated"` 的诚实诊断**：白板只在卡片**移动**到某阶段时写跃迁事件；**创建卡片不是一次移动**，不会产生任何事件（实测线上 614 条跃迁，无一条由建卡产生）。因此监听 `to_stage="initiated"` 的规则只会被「把已有卡片移回该阶段」触发，新卡永远不会被它捡到。编译/校验时这类入口会得到 `creation_is_not_a_transition` 诊断，说明这一点而不是让作者写出一条看起来正常、实际永不触发的规则。要让新卡自动分派，需要白板在创建时也写事件（白板侧改动，另行安排），或用时间/扫描类触发（与 heartbeat 同批）。
+- **与既有链路互不影响**：待评审、需修改、已通过、已合并、返工熔断各条规则照旧各自评估；同一阶段上多一条规则不会让另一条重复派发，去重仍按（规则、工作流、事件）与（卡片、版本）判定。
+
 ## 4. `.` 与 `;`：最重要的执行规则
 
 ### `.` — 独立条件工作流的结束

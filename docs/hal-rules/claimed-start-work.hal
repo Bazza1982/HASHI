@@ -1,0 +1,1 @@
+if #whiteboard_stage where [to_stage="claimed"] then @{implementer} $prompt "开工：卡片 {card_id}（{project}）已由你认领，请立刻开始；开工后把阶段切到 working，完成后推 PR 并把 pr_url/head_sha 写回卡片、阶段切到 in_review；若无法开工则切 blocked 并写明原因。第 {round}/{max_rounds} 轮，下一步：{next_step}".
