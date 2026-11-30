@@ -2893,6 +2893,7 @@
     "jobs.not_found_for_agent": "目前智慧體沒有找到 {kind} 任務：{task_id}",
     "jobs.agent_offline": "智慧體 {agent} 未在執行，無法從這裡啟動它的任務。",
     "jobs.running_kind": "正在立即執行 {kind} 任務：{task_id}",
+    "jobs.run_unconfirmed": "無法在 {agent} 上啟動 {kind} 任務 {task_id}：{reason}",
     "jobs.no_prompt": "任務 {task_id} 沒有提示詞。",
     "backend.provider_not_selectable": "{provider} 是 HERV3 Provider，不是獨立後端。請使用 /backend her-v3，再透過 /provider 選擇。",
     "backend.not_allowed": "不允許使用此後端：{backend}",

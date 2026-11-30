@@ -18,6 +18,7 @@ Design rules:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable
 
@@ -750,6 +751,68 @@ def _catalog_entry(
         "actions": {"agent": agent_actions, "global": global_actions},
     }
     return payload, in_agent, in_global
+
+
+def resolve_agent_availability(runtime: Any) -> Callable[[str], bool] | None:
+    """Return "may *this* Agent run *this* command", or ``None`` when unknown.
+
+    Two independent facts decide it and both must hold:
+
+    * what the Agent's process actually supports, and
+    * the Agent's own command policy, when this process can evaluate it.
+
+    The Core hands ``WorkbenchApiServer`` a stable ``AgentRuntimeHandle`` for a
+    Worker-hosted Agent.  That handle carries no policy method, but it does
+    publish the capability set its Worker advertised -- the same list the
+    Worker uses for its own admission and menus.  Reading it keeps the panel
+    from offering a button the Worker will refuse.  A runtime running in this
+    process answers with its own policy directly.
+
+    Returning ``None`` means "nothing authoritative to say", which leaves the
+    catalog unfiltered rather than inventing a judgement.
+    """
+
+    if runtime is None:
+        return None
+
+    supported = _advertised_command_set(runtime)
+    policy = getattr(runtime, "_is_command_allowed", None)
+    policy_check = policy if callable(policy) else None
+    if supported is None and policy_check is None:
+        return None
+
+    def _allowed(name: str) -> bool:
+        key = str(name or "").lstrip("/").casefold()
+        if supported is not None and key not in supported:
+            return False
+        if policy_check is None:
+            return True
+        try:
+            return bool(policy_check(key))
+        except Exception:  # pragma: no cover - a broken policy must not lie
+            return False
+
+    return _allowed
+
+
+def _advertised_command_set(runtime: Any) -> frozenset[str] | None:
+    """The capability set a Worker-hosted Agent reported, if it reported one."""
+
+    if not getattr(runtime, "is_function_worker_proxy", False):
+        return None
+    metadata = getattr(runtime, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        reader = getattr(runtime, "get_runtime_metadata", None)
+        metadata = reader() if callable(reader) else None
+    if not isinstance(metadata, Mapping) or "supported_commands" not in metadata:
+        return None
+    raw = metadata.get("supported_commands") or ()
+    if isinstance(raw, str):
+        raw = (raw,)
+    try:
+        return frozenset(str(item).lstrip("/").casefold() for item in raw)
+    except TypeError:  # pragma: no cover - malformed report is not a policy
+        return None
 
 
 def build_command_catalog(

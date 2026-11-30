@@ -17,11 +17,17 @@ from orchestrator.command_scopes import (
     SCOPE_GLOBAL,
     build_command_catalog,
     check_panel_scope,
+    resolve_agent_availability,
     scope_spec,
     validate_scope_catalog,
 )
 from orchestrator.command_specs import COMMAND_SPECS
 from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
+from orchestrator.function_worker_host import RemoteRuntimeReference
+from orchestrator.function_worker_supervisor import (
+    AgentRuntimeHandle,
+    FunctionWorkerSupervisor,
+)
 from orchestrator.session_store import SessionStore
 from orchestrator.workbench_api import WorkbenchApiServer
 
@@ -578,6 +584,7 @@ class _JobRuntime:
     """Minimal runtime surface for the real ``_handle_job_command``."""
 
     _handle_job_command = FlexibleAgentRuntime._handle_job_command
+    _run_remote_job = FlexibleAgentRuntime._run_remote_job
 
     def __init__(self, name: str, skill_manager, kernel=None) -> None:
         self.name = name
@@ -677,5 +684,189 @@ async def test_instance_wide_run_reports_a_stopped_owner(two_agent_scheduler) ->
     assert agent1.runs == []
     assert agent2.runs == []
     assert "agent2" in agent1.replies[-1]
+
+# --- Round 3 rework: real Worker capability, cross-Worker dispatch ----------
+
+
+def _worker_handle(name: str, supported: list[str]):
+    """A real ``AgentRuntimeHandle`` carrying what its Worker reported.
+
+    The Core hands exactly this type to the catalog endpoint; a test double
+    with a policy method would miss the path that actually ships.
+    """
+
+    handle = AgentRuntimeHandle.__new__(AgentRuntimeHandle)
+    handle.name = name
+    handle.metadata = {"supported_commands": list(supported), "online": True}
+    handle.get_runtime_metadata = lambda: dict(handle.metadata)
+    return handle
+
+
+def _server_for(tmp_path, runtime) -> WorkbenchApiServer:
+    path = tmp_path / "agents.json"
+    path.write_text(
+        json.dumps(
+            {
+                "global": {"instance_id": "TEST"},
+                "agents": [{"name": runtime.name}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    global_config = SimpleNamespace(
+        bridge_home=tmp_path,
+        project_root=tmp_path,
+        instance_id="TEST",
+        authorized_id=7,
+        workbench_port=0,
+        api_gateway_port=0,
+        deployment_profile="personal",
+        persistent_session_v1=True,
+    )
+    return WorkbenchApiServer(
+        config_path=path,
+        runtimes=[runtime],
+        global_config=global_config,
+        reconcile_session_runs=False,
+    )
+
+
+def test_worker_handle_reports_its_workers_real_capability() -> None:
+    handle = _worker_handle("agent1", ["status"])
+
+    available = resolve_agent_availability(handle)
+    assert available is not None
+    assert available("status") is True
+    assert available("/steer") is False
+
+    # No report and no policy means "nothing authoritative to say".
+    silent = _worker_handle("agent2", [])
+    silent.metadata = {}
+    assert resolve_agent_availability(silent) is None
+
+
+@pytest.mark.asyncio
+async def test_catalog_endpoint_hides_commands_the_worker_cannot_run(
+    tmp_path,
+) -> None:
+    server = _server_for(tmp_path, _worker_handle("agent1", ["status"]))
+    async with TestClient(TestServer(server.app)) as client:
+        response = await client.get(
+            "/api/commands/catalog", params={"agent_id": "agent1"}
+        )
+        assert response.status == 200
+        payload = await response.json()
+
+    assert payload["agent_available"] is True
+    assert payload["agent_filter"]["applied"] is True
+    assert "steer" in payload["agent_filter"]["hidden"]
+    assert "steer" not in payload["panels"]["agent"]
+    assert "status" in payload["panels"]["agent"]
+    rows = {row["name"]: row for row in payload["commands"]}
+    assert rows["steer"]["available"]["agent"] is False
+    assert rows["status"]["available"]["agent"] is True
+    # The instance-wide panel is not narrowed by one Agent's capability.
+    assert "status" in payload["panels"]["global"]
+    assert rows["status"]["available"]["global"] is True
+
+
+class _RouterPeer:
+    """The Core connection a Worker sees, reduced to request/response."""
+
+    def __init__(self, route) -> None:
+        self._route = route
+        self.calls: list[tuple[str, dict]] = []
+
+    async def request(self, method, params, timeout=None):
+        self.calls.append((method, dict(params)))
+        return await self._route(method, dict(params))
+
+
+class _OwningRuntime:
+    """The owning Agent's runtime, as the Core reaches it."""
+
+    def __init__(self, name: str, *, ok: bool = True, detail: str = "queued"):
+        self.name = name
+        self._ok = ok
+        self._detail = detail
+        self.runs: list[tuple[str, str]] = []
+
+    async def _run_job_now(self, job, *, kind=None):
+        self.runs.append((str(kind), str(job.get("id"))))
+        return self._ok, self._detail
+
+
+def _core_router(owner: _OwningRuntime) -> FunctionWorkerSupervisor:
+    supervisor = FunctionWorkerSupervisor.__new__(FunctionWorkerSupervisor)
+    supervisor.kernel = SimpleNamespace(
+        _runtime_map=lambda: {owner.name: owner}
+    )
+    return supervisor
+
+
+@pytest.mark.asyncio
+async def test_worker_reference_starts_another_agents_job_through_the_core() -> None:
+    owner = _OwningRuntime("agent2")
+    peer = _RouterPeer(_core_router(owner)._route_worker_request)
+    reference = RemoteRuntimeReference(peer, {"name": "agent2", "online": True})
+
+    ok, message = await reference._run_job_now(
+        {"id": "cr-2", "agent": "agent2"}, kind="cron"
+    )
+
+    assert (ok, message) == (True, "queued")
+    assert owner.runs == [("cron", "cr-2")]
+    method, params = peer.calls[0]
+    assert method == "core.route.run_job"
+    assert params["agent_name"] == "agent2"
+    assert params["kind"] == "cron"
+    assert params["job"]["id"] == "cr-2"
+
+
+@pytest.mark.asyncio
+async def test_instance_wide_run_reaches_a_referenced_owner_and_reports_it(
+    two_agent_scheduler,
+) -> None:
+    agent1, _agent2, manager = two_agent_scheduler
+    owner = _OwningRuntime("agent2")
+
+    def _accept(method, params):
+        return _core_router(owner)._route_worker_request(method, params)
+
+    reference = RemoteRuntimeReference(_RouterPeer(_accept), {"name": "agent2"})
+    agent1.orchestrator = SimpleNamespace(
+        _runtime_map=lambda: {"agent1": agent1, "agent2": reference}
+    )
+
+    await agent1._handle_job_command(_job_update(), "cron", ["run", "all", "cr-2"])
+
+    # The owning Agent's runtime really ran it, not this one.
+    assert owner.runs == [("cron", "cr-2")]
+    assert agent1.runs == []
+    assert manager.get_job("cron", "cr-2")["id"] == "cr-2"
+    assert "cr-2" in agent1.replies[-1]
+
+
+@pytest.mark.asyncio
+async def test_instance_wide_run_reports_a_refused_dispatch(
+    two_agent_scheduler,
+) -> None:
+    agent1, _agent2, _manager = two_agent_scheduler
+    owner = _OwningRuntime("agent2", ok=False, detail="no prompt")
+
+    reference = RemoteRuntimeReference(
+        _RouterPeer(_core_router(owner)._route_worker_request), {"name": "agent2"}
+    )
+    agent1.orchestrator = SimpleNamespace(
+        _runtime_map=lambda: {"agent1": agent1, "agent2": reference}
+    )
+
+    await agent1._handle_job_command(_job_update(), "cron", ["run", "all", "cr-2"])
+
+    reply = agent1.replies[-1]
+    # A refused dispatch must never read as a started job.
+    assert "cr-2" in reply and "agent2" in reply
+    assert "no prompt" in reply
+
 
 # HASHI-Fingerprint: hfp_4f0740427f6c44c29d779962fb0e48e5

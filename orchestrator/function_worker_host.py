@@ -364,6 +364,29 @@ class RemoteRuntimeReference:
         values = list(result or (0.0, 0))
         return float(values[0]), int(values[1])
 
+    async def _run_job_now(
+        self,
+        job: dict[str, Any],
+        *,
+        kind: str | None = None,
+    ) -> tuple[bool, str]:
+        """Run another Agent's job in *its* Worker, routed by the Core.
+
+        A Worker holds a reference to its peers, not their runtimes, so a job
+        owned by another Agent can only be started through the Core.  Routing
+        it here keeps one path for the local and the remote case, and makes
+        the dispatch result reportable instead of an AttributeError.
+        """
+
+        result = await self.peer.request(
+            "core.route.run_job",
+            {"agent_name": self.name, "job": dict(job), "kind": kind},
+        )
+        values = list(result or (False, ""))
+        if not values:
+            return False, ""
+        return bool(values[0]), str(values[1] if len(values) > 1 else "")
+
     async def set_command_menu(self, *, chat_id: int, locale: str) -> bool:
         return bool(
             await self.peer.request(

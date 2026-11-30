@@ -8536,7 +8536,10 @@ class WorkbenchApiServer:
         if owner is None:
             return self._v1_error(ValueError("not authenticated"), status=401)
         from orchestrator.command_registry import load_runtime_commands
-        from orchestrator.command_scopes import build_command_catalog
+        from orchestrator.command_scopes import (
+            build_command_catalog,
+            resolve_agent_availability,
+        )
 
         locale = (request.query.get("locale") or "").strip() or None
         panel = (request.query.get("panel") or "").strip() or None
@@ -8549,11 +8552,12 @@ class WorkbenchApiServer:
                     {"ok": False, "error_code": "agent_not_found"}, status=404
                 )
         # The per-Agent panel must offer what *this* Agent may actually run.
-        # Reuse the runtime's own admission judgement instead of describing the
-        # policy again here, so a policy change can never leave the panel
-        # showing a button whose execution the backend refuses.
-        policy_check = getattr(agent_runtime, "_is_command_allowed", None)
-        agent_available = policy_check if callable(policy_check) else None
+        # Reuse the runtime's own judgement -- its advertised capability for a
+        # Worker-hosted Agent, its command policy for an in-process one --
+        # instead of describing either again here, so a policy or capability
+        # change can never leave the panel showing a button the backend
+        # refuses.
+        agent_available = resolve_agent_availability(agent_runtime)
         try:
             payload = build_command_catalog(
                 locale=locale,

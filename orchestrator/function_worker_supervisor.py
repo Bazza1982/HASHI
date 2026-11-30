@@ -3124,6 +3124,23 @@ class FunctionWorkerSupervisor:
                 chat_id=int(params["chat_id"]),
                 locale=str(params["locale"]),
             )
+        if method == "core.route.run_job":
+            # One Agent's control panel starts another Agent's scheduled job.
+            # The Core owns every Worker handle, so it is the only hop that can
+            # reach the owning runtime; the owning Worker then runs the job in
+            # its own scope, exactly as if it had been started locally.
+            job = params.get("job")
+            if not isinstance(job, Mapping):
+                raise FunctionWorkerProtocolError(
+                    "core.route.run_job requires a job mapping"
+                )
+            runner = getattr(target, "_run_job_now", None)
+            if not callable(runner):
+                raise FunctionWorkerError(
+                    f"Target Agent cannot start jobs: {params['agent_name']}"
+                )
+            result = await runner(dict(job), kind=params.get("kind"))
+            return list(result)
         raise FunctionWorkerProtocolError(f"Unknown Agent route method: {method}")
 
     async def _scheduler_request(
