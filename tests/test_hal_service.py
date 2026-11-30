@@ -963,16 +963,23 @@ def test_api_rule_lifecycle_and_revision_conflict(tmp_path):
             # Valid edit with matching revision bumps it.
             response = await client.post(
                 "/hal/rules",
-                json={"rule_id": rule_id, "name": "n1b", "script": script, "expected_revision": 1},
+                json={
+                    "rule_id": rule_id, "name": "n1b", "script": script,
+                    "expected_revision": 1, "save_id": "canvas-write-1",
+                },
             )
             payload = await response.json()
             assert response.status == 200
             assert payload["rule"]["revision"] == 2
+            assert payload["rule"]["save_id"] == "canvas-write-1"
 
-            # Stale edit now conflicts.
+            # A stale edit must not overwrite proof of the winning save.
             response = await client.post(
                 "/hal/rules",
-                json={"rule_id": rule_id, "name": "n1c", "script": script, "expected_revision": 1},
+                json={
+                    "rule_id": rule_id, "name": "n1c", "script": script,
+                    "expected_revision": 1, "save_id": "stale-write",
+                },
             )
             assert response.status == 409
 
@@ -980,6 +987,19 @@ def test_api_rule_lifecycle_and_revision_conflict(tmp_path):
             payload = await response.json()
             assert len(payload["rules"]) == 1
             assert payload["rules"][0]["validation"]["ok"] is True
+            assert payload["rules"][0]["save_id"] == "canvas-write-1"
+
+            # An ordinary editor writing the same content still owns the next
+            # revision. It cannot inherit the preceding Canvas save's ID.
+            response = await client.post(
+                "/hal/rules",
+                json={"rule_id": rule_id, "name": "n1b", "script": script, "expected_revision": 2},
+            )
+            assert response.status == 200
+            listed = await client.get("/hal/rules")
+            latest = (await listed.json())["rules"][0]
+            assert latest["revision"] == 3
+            assert latest["save_id"] is None
 
             response = await client.post(f"/hal/rules/{rule_id}/disable", json={})
             assert (await response.json())["rule"]["enabled"] is False

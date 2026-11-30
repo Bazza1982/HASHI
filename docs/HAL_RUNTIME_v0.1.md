@@ -26,6 +26,14 @@ HAL is an optional Layer-2 Function with zero effect when unused:
 - **`hal/service.py`** — runtime loop + Workbench API handlers, hosted by the
   existing `WorkbenchApiServer` process.
 
+## Rule save receipts
+
+A rule write may supply an opaque `save_id`. HAL stores it in the same
+transaction as the new script revision and returns it in the save response
+and rule list. A subsequent save replaces it, or clears it if the editor
+supplies no ID. A client recovering a lost response can use the revision and
+ID together to identify the write before issuing a revision-checked enable.
+
 ## Cross-instance prompt chains
 
 The instance hosting an enabled rule owns the workflow and its durable
