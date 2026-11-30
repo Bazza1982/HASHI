@@ -459,15 +459,33 @@ produce a strategy handoff, another Provider call, or a routing stage.
 ## Persona Commentary
 
 The main model may produce commentary naturally. HASHI rate-limits user-visible updates
-to roughly 2-3 minutes and only forwards substantive progress. On the first real tool
-operation HASHI may emit one initial acknowledgement. Commentary never becomes task
-instructions and never counts as task progress.
+to roughly 2-3 minutes and only forwards substantive progress. Commentary never becomes
+task instructions and never counts as task progress.
+
+HASHI itself never narrates the turn. The first Tool call no longer emits an initial
+acknowledgement, and a long-running Tool no longer emits a fixed "is still running"
+line: a Tool starting, a Tool still running and elapsed time are run status, which the
+request activity projection, the typing projection and `TurnServices.snapshot()`
+(active Tool ages) already carry, so removing them changes nothing about liveness
+reporting. No user-visible text is generated outside the model and the Persona
+packager, so no fixed English string can reach a Chinese conversation and commentary
+mode `off` is silent by construction.
 
 The 2026-10-08 HASHI3 repair removes Tool-completion-authored updates. Raw
 output differences, timestamps and errors still inform activity/AC observations,
 but cannot claim that new task evidence or successful progress was found. The
 foreground model authors findings, consequences, changed approaches, results
 and blockers; its prompt explicitly excludes generic reassurance and repetition.
+
+A message that only announces the start of work, a step or an estimated duration
+is refused before it can occupy the rate-limit window
+(`commentary.is_status_only_commentary`). A standalone action preview such as
+"Next I will check the logs" is also refused. Messages that carry a finding,
+a verified result, a decision or a blocker are kept. A time reference alone does
+not trigger filtering, so observations such as "The service is now healthy" are
+forwarded. The same gate checks the Persona-packaged text.
+This presentation filter adds no model call and does not change activity, AC or
+task progress accounting.
 
 Request-local delivery deduplicates event IDs and normalized exact wording over
 the latest 128 updates. Updates within the rate-limit window are queued and
@@ -504,9 +522,10 @@ paths return one final response through FC.
 The bounded JEV liveness experiment, its `agent_companion` configuration block, and
 its tool-boundary intervention notice are retired. A leftover `agent_companion`
 block in an existing Agent configuration is ignored and never blocks loading or a
-`/privacy 2` upgrade. Persona Commentary and the deterministic liveness keepalive
-remain: they observe a turn and inform the user, but they never intervene or
-replace execution control.
+`/privacy 2` upgrade. Persona Commentary remains: it observes a turn and informs the
+user, but it never intervenes or replaces execution control. Run status (request
+activity, typing projection, `TurnServices.snapshot()`) remains the only liveness
+channel; HASHI no longer adds its own keepalive text to the conversation.
 
 ## Habit and Meditation retention
 

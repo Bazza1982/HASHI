@@ -2651,9 +2651,6 @@ class HERv2Adapter(BaseBackend):
                 turn_id=(fixed_turn.turn_id if fixed_turn is not None else request_id),
                 downstream=commentary,
                 commentary_interval_s=runtime_config.commentary_interval_s,
-                liveness_delivery=(
-                    delivery if commentary_mode != "off" else None
-                ),
             )
             provider.bind_commentary_port(turn_services)
             provider.bind_turn_services(turn_services)
