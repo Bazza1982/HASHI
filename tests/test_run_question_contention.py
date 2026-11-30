@@ -104,7 +104,9 @@ async def test_locked_question_routes_keep_real_health_and_read_api_responsive(t
 
     try:
         baseline = await asyncio.to_thread(probe)
-        with writer_lock(server.session_store):
+        # The lock must outlast question_connection's bounded reservation retry,
+        # so a 503 still proves the caller waited only inside its own budget.
+        with writer_lock(server.session_store, seconds=2.5):
             probes = asyncio.create_task(asyncio.to_thread(probe))
             response = await request()
             assert response.status == 503, await response.text()
@@ -429,7 +431,9 @@ async def test_multiple_question_polls_bound_admission_and_do_not_duplicate_expi
     url = "/api/v1/sessions/" + session["session_id"] + "/questions"
     responses = []
     try:
-        with writer_lock(server.session_store, seconds=3.0):
+        # Outlast every queued poll's bounded reservation retry (8 admitted calls
+        # run two at a time) so each poll still observes the 503 contract.
+        with writer_lock(server.session_store, seconds=8.0):
             tasks = [asyncio.create_task(client.get(url, headers=headers)) for _ in range(12)]
             await asyncio.sleep(0.1)
             started = time.monotonic()
@@ -466,3 +470,146 @@ def test_live_pending_question_reads_do_not_reserve_a_writer(tmp_path):
         assert service.refresh_pending(agent_id="zelda")[0]["state"] == "pending"
         assert service.pending_telegram_deliveries(agent_id="zelda")[0]["question_id"] == question["question_id"]
         assert service.list(session_id=session["session_id"], owner_id="user:7")[0]["state"] == "pending"
+
+
+def _trace_reservations(store):
+    """Record every statement each question connection executes."""
+    observed = []
+    connect = store._connect
+
+    def traced():
+        connection = connect()
+        connection.set_trace_callback(observed.append)
+        return connection
+
+    store._connect = traced
+    return observed
+
+
+def test_transient_writer_lock_is_absorbed_by_the_bounded_retry(tmp_path):
+    from orchestrator.run_questions import question_connection
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    started = time.monotonic()
+    with writer_lock(store, seconds=0.4):
+        # Longer than one 200 ms busy timeout, shorter than the retry budget.
+        with question_connection(store, write=True) as connection:
+            assert connection.execute("SELECT 1").fetchone()[0] == 1
+    elapsed = time.monotonic() - started
+    assert 0.35 <= elapsed < 1.5, elapsed
+
+
+def test_persistent_writer_lock_fails_inside_the_retry_budget(tmp_path):
+    from orchestrator.frontend_database import DatabaseWorkBusy
+    from orchestrator.run_questions import (QUESTION_WRITE_RESERVATION_ATTEMPTS,
+                                           question_connection)
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    observed = _trace_reservations(store)
+    with writer_lock(store, seconds=3):
+        started = time.monotonic()
+        with pytest.raises(DatabaseWorkBusy, match="question write reservation busy"):
+            with question_connection(store, write=True, busy_timeout_ms=100):
+                pytest.fail("a held writer must never grant the reservation")
+        elapsed = time.monotonic() - started
+    assert elapsed < 1.5, elapsed
+    assert sum("BEGIN IMMEDIATE" in sql for sql in observed) == QUESTION_WRITE_RESERVATION_ATTEMPTS
+
+
+def test_question_write_surfaces_body_errors_without_retry_or_translation(tmp_path):
+    from orchestrator.run_questions import question_connection
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    observed = _trace_reservations(store)
+    with pytest.raises(RuntimeError, match="body failed"):
+        with question_connection(store, write=True) as connection:
+            connection.execute("CREATE TABLE question_retry_probe (id INTEGER)")
+            raise RuntimeError("body failed")
+    assert sum("BEGIN IMMEDIATE" in sql for sql in observed) == 1
+    with store._connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='question_retry_probe'").fetchone()[0] == 0
+
+
+def test_question_write_does_not_retry_a_non_busy_operational_error(tmp_path, monkeypatch):
+    from orchestrator import run_questions
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    observed = _trace_reservations(store)
+    monkeypatch.setattr(run_questions, "is_sqlite_busy", lambda error: False)
+    with writer_lock(store, seconds=1):
+        with pytest.raises(sqlite3.OperationalError):
+            with run_questions.question_connection(store, write=True, busy_timeout_ms=100):
+                pytest.fail("the reservation must never be granted")
+    assert sum("BEGIN IMMEDIATE" in sql for sql in observed) == 1
+
+
+def _codex_question_turn_entry(tmp_path, agent="zelda"):
+    """Bind the real Codex question entry to a real temp SessionStore."""
+    import logging
+    from adapters.codex_cli import CodexCLIAdapter
+    from orchestrator.frontend_delivery import freeze_run_delivery_route
+
+    db_path = tmp_path / "state" / "sessions.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    store = SessionStore(db_path, instance_id="TEST")
+    session = store.ensure_default_session(owner_id="user:7", agent_id=agent)
+    route = freeze_run_delivery_route(message_source_id="workbench", session_surface="workbench",
+        session_channel_key="test", chat_id="7", telegram_requested=True)
+    run = store.accept_run(session_id=session["session_id"], owner_id="user:7", agent_id=agent,
+        request_id="req-busy-entry", text="test", source="workbench",
+        idempotency_key="busy-entry", delivery_route=route)
+    store.mark_request_running(run.request_id, worker_id="test")
+    backend = object.__new__(CodexCLIAdapter)
+    backend._hashi_mcp_enabled = True
+    backend.global_config = SimpleNamespace(bridge_home=tmp_path, instance_id="TEST")
+    backend.config = SimpleNamespace(name=agent)
+    backend.logger = logging.getLogger("test.codex-question-busy")
+    return store, run, backend
+
+
+def test_codex_turn_recovers_when_the_question_write_lock_is_released(tmp_path):
+    store, run, backend = _codex_question_turn_entry(tmp_path)
+    with writer_lock(store, seconds=0.4):
+        # Longer than one 200 ms attempt, shorter than the retry budget.
+        service, busy = backend._question_service_for_turn(run.request_id, time.perf_counter())
+    assert busy is None
+    assert service is not None
+    assert service.store.get_run(run.run_id)["state"] == "running"
+
+
+def test_codex_turn_reports_retryable_storage_busy_when_the_lock_stays_held(tmp_path):
+    store, run, backend = _codex_question_turn_entry(tmp_path)
+    started = time.perf_counter()
+    with writer_lock(store, seconds=8.0):
+        service, busy = backend._question_service_for_turn(run.request_id, started)
+    elapsed = time.perf_counter() - started
+    assert service is None
+    assert busy is not None
+    assert busy.is_success is False
+    assert busy.error_code == "question_storage_busy"
+    assert busy.error_retryable is True
+    assert busy.http_status == 503
+    assert "was not sent" in busy.error
+    # Bounded: the reservation budget never becomes an open-ended wait.
+    assert elapsed < 3.0, elapsed
+    assert store.get_run(run.run_id)["state"] == "running"
+
+
+def test_codex_turn_storage_busy_is_a_retry_not_a_runtime_exception(tmp_path):
+    from orchestrator.runtime_delivery import build_public_failure
+    from orchestrator.runtime_pipeline import backend_failure_fields
+
+    store, run, backend = _codex_question_turn_entry(tmp_path)
+    with writer_lock(store, seconds=8.0):
+        _, busy = backend._question_service_for_turn(run.request_id, time.perf_counter())
+    fields = backend_failure_fields(busy)
+    assert fields["error_code"] == "question_storage_busy"
+    assert fields["error_retryable"] is True
+    assert fields.get("side_effects_possible") is not True
+    public = build_public_failure("codex", busy.error, error_context=fields)
+    assert public["retry_action"] == "retry"
+    assert "temporarily unavailable" in public["text"]
+
+
+def test_codex_turn_keeps_a_scope_failure_as_an_error(tmp_path):
+    store, run, backend = _codex_question_turn_entry(tmp_path)
+    backend.config = SimpleNamespace(name="lily")
+    with pytest.raises(ValueError, match="scope is not active"):
+        backend._question_service_for_turn(run.request_id, time.perf_counter())

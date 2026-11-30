@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import threading
 import re
 import time
@@ -20,6 +21,13 @@ logger = logging.getLogger(__name__)
 _SCHEMA_LOCK = threading.RLock()
 
 QUESTION_BUSY_TIMEOUT_MS = 200
+# A reservation that failed to acquire the write lock has executed and committed
+# nothing, so retrying it is idempotent. The budget stays short because callers
+# are interactive, and it covers BEGIN IMMEDIATE only: statements executed inside
+# a granted reservation are never retried or translated.
+QUESTION_WRITE_RESERVATION_ATTEMPTS = 3
+QUESTION_WRITE_RETRY_DELAY_SECONDS = 0.02
+QUESTION_WRITE_RETRY_MAX_DELAY_SECONDS = 0.08
 QUESTION_TTL_SECONDS = 300
 QUESTION_CONTINUE_ID = '__hashi_continue__'
 QUESTION_STOP_ID = '__hashi_stop__'
@@ -139,23 +147,43 @@ def question_schema_lock(lock):
         lock.release()
 
 
+def _reservation_retry_delay(attempt):
+    """Jittered, capped backoff so parallel Agents do not retry in step."""
+    delay = min(QUESTION_WRITE_RETRY_DELAY_SECONDS * (2 ** (attempt - 1)),
+                QUESTION_WRITE_RETRY_MAX_DELAY_SECONDS)
+    return delay * (0.5 + random.random() / 2)
+
+
 @contextmanager
 def question_connection(store, *, write=False, busy_timeout_ms=None):
-    """Question-only connection policy; SessionStore defaults stay untouched."""
+    """Question-only connection policy; SessionStore defaults stay untouched.
+
+    A busy `BEGIN IMMEDIATE` has executed and committed nothing, so it may be
+    retried a bounded number of times before the caller sees DatabaseWorkBusy.
+    """
     timeout = QUESTION_BUSY_TIMEOUT_MS if busy_timeout_ms is None else int(busy_timeout_ms)
-    with store._connection() as connection:
-        connection.execute("PRAGMA busy_timeout=" + str(timeout))
-        if write:
-            try:
-                connection.execute("BEGIN IMMEDIATE")
-            except Exception as error:
-                if is_sqlite_busy(error):
+    attempts = QUESTION_WRITE_RESERVATION_ATTEMPTS if write else 1
+    busy = None
+    for attempt in range(1, attempts + 1):
+        if attempt > 1:
+            time.sleep(_reservation_retry_delay(attempt - 1))
+        with store._connection() as connection:
+            connection.execute("PRAGMA busy_timeout=" + str(timeout))
+            if write:
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                except Exception as error:
+                    if not is_sqlite_busy(error):
+                        raise
                     # This reservation has not executed or committed a write.
-                    raise DatabaseWorkBusy("question write reservation busy") from error
-                raise
-        # Do not translate errors from yield/commit: an already committed effect
-        # with a missing receipt is unconfirmed and must use its original key.
-        yield connection
+                    busy = error
+                    continue
+            # Do not translate or retry errors from yield/commit: an already
+            # committed effect with a missing receipt is unconfirmed and must
+            # use its original key.
+            yield connection
+            return
+    raise DatabaseWorkBusy("question write reservation busy") from busy
 
 
 class RunQuestions:
