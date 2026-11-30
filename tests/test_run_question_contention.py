@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.request
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -819,3 +820,78 @@ async def test_manager_strips_question_tools_when_the_question_store_is_busy(tmp
             "ask_user", "get_user_answer"}
     backend._question_channels.clear()
     assert await manager._question_tool_exclusion(run.request_id) is None
+
+
+@pytest.mark.asyncio
+async def test_degraded_request_is_refused_at_the_production_execution_end(tmp_path):
+    """A degraded turn loses the capability where the tool actually runs.
+
+    The owner ToolRegistry adjudicates a dispatched call against the request's
+    allowlist, so hiding the tools from the client snapshot is not enough: the
+    execution end has to refuse them while unrelated tools keep working.
+    """
+    from adapters.hashi_mcp import prepare_hashi_mcp
+    from tests.test_browser_gateway_proxy import _Facade, _pao_audit
+    from tools.gateway.context import load_gateway_context
+    from tools.gateway.owner_proxy import execute_via_owner
+    from tools.registry import ToolRegistry
+
+    project_root = Path(__file__).resolve().parents[1]
+    config = SimpleNamespace(
+        instance_id="HASHI4", project_root=project_root, bridge_home=tmp_path,
+        secrets_path=tmp_path / "secrets.json",
+    )
+    audit = {
+        **_pao_audit(tmp_path, _Facade(), agent="zelda", request_id="req-degraded-end"),
+        "global_config": config,
+    }
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    note = workspace / "note.txt"
+    note.write_text("unrelated tool still runs", encoding="utf-8")
+    registry = ToolRegistry(
+        ["ask_user", "get_user_answer", "file_read"],
+        access_root=workspace, workspace_dir=workspace,
+        secrets={"workbench_admin_token": SECRET}, audit_context=audit,
+    )
+    adapter = SimpleNamespace(
+        tool_registry=registry,
+        config=SimpleNamespace(workspace_dir=workspace),
+        global_config=config,
+    )
+    excluded = {"ask_user", "get_user_answer"}
+    invocation = prepare_hashi_mcp(adapter, backend="codex-cli", excluded_tools=excluded)
+    try:
+        context = load_gateway_context(Path(invocation["context_path"]))
+        descriptor = dict(context.audit["tool_gateway_proxy"])
+        assert not excluded & set(context.allowed_tools)
+
+        # Unrelated tools keep working through the same owner proxy.
+        allowed = await execute_via_owner(
+            descriptor, "file_read", {"path": str(note)}, "read-after-degradation"
+        )
+        assert allowed.is_error is False
+        assert "unrelated tool still runs" in str(allowed.output)
+
+        # A degraded request is refused where the tool actually executes, even
+        # though the owner registry still registers the question tools.
+        assert registry.is_allowed("ask_user")
+        for tool_name in sorted(excluded):
+            refused = await execute_via_owner(
+                descriptor, tool_name, spec(), f"blocked-after-degradation-{tool_name}"
+            )
+            assert refused.is_error is True
+            assert refused.details["control_disposition"] == "denied"
+            assert "outside the current request's HASHI capability scope" in str(
+                refused.output
+            )
+
+        # Client snapshot and execution end carry one narrowed range.
+        allowlist = set(context.audit.get("request_tool_allowlist") or [])
+        assert excluded.isdisjoint(allowlist)
+        assert "file_read" in allowlist
+    finally:
+        invocation.close()
+        proxy = getattr(adapter, "_browser_gateway_proxy", None)
+        if proxy is not None:
+            await asyncio.to_thread(proxy.close)
