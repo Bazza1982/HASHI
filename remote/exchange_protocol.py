@@ -394,6 +394,7 @@ def validate_delivery_frame(value: Any) -> dict[str, Any]:
             "in_reply_to",
             "content",
         },
+        optional={"reply_policy"},
     )
     _require(frame["v"] == WIRE_VERSION and frame["type"] == "delivery")
     normalized = dict(frame)
@@ -423,6 +424,12 @@ def validate_delivery_frame(value: Any) -> dict[str, Any]:
         )
     else:
         _require(frame["in_reply_to"] is None)
+    # Optional: an Exchange authority that carries the sender's reply policy
+    # states it here.  Absent means the documented default (receipt).
+    if frame.get("reply_policy") is not None:
+        policy = frame["reply_policy"]
+        _require(policy in {"receipt", "no_reply", "act_on_reply"})
+        normalized["reply_policy"] = policy
     normalized["content"] = _content(frame["content"])
     _require(len(canonical_json(normalized)) <= MAX_FRAME_BYTES, "PAYLOAD_TOO_LARGE")
     return normalized
@@ -670,3 +677,4 @@ __all__ = [
     "validate_delivery_deadline",
     "validate_delivery_frame",
 ]
+# HASHI-Fingerprint: hfp_574afaec5d22421b8b02b8a80366e9ed

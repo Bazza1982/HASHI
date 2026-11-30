@@ -440,7 +440,12 @@ not model, transcript, generic audit, receipt, or user-facing payloads.
 
 Each logical non-public `/hchat` send now fixes one `message_id`,
 `originated_at`, idempotency key and conversation ID before route selection.
-Fallbacks preserve them. The receiving HASHI checks freshness immediately
+Fallbacks preserve them. A runtime replying to a linked cross-instance request
+sends a typed `agent_reply` with the original message and conversation IDs.
+Workbench relays preserve the initial request's explicit reply policy.
+On a fallback reply the local outbound record supplies the policy only when
+the original conversation and reversed Agent/instance pair match. An unmatched
+reply is archived without starting a turn. The receiving HASHI checks freshness immediately
 before Agent admission: up to 60 seconds is accepted normally; a later request
 or reply becomes a durable confirmation; Exchange retains its existing
 10-minute transport expiry. A reply is confirmed for display, while a request

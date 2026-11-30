@@ -1246,6 +1246,34 @@ async def build_turn_prompt(runtime, item, *, is_bridge_request: bool) -> TurnPr
     # transport issue an upsert whenever the source or authorization changes,
     # including an explicit ``unknown``/``none`` reset.
     extra_sections = [pcm_message_context_section(message_context), *phone_sections]
+    if incremental and not isolated_activity_run:
+        # Fixed incremental prompts keep the provider's own transcript, so an
+        # archived HChat receipt has no recent_exchanges projection to ride on.
+        pending_replies = runtime_session.pending_hchat_replies(runtime, item, limit=8)
+        if pending_replies:
+            lines: list[str] = []
+            for archived in pending_replies:
+                context = archived.get("message_context")
+                context = context if isinstance(context, Mapping) else {}
+                peer = str(context.get("hchat_from_agent") or "").strip()
+                peer_instance = str(context.get("hchat_from_instance") or "").strip()
+                who = (
+                    f"{peer}@{peer_instance}"
+                    if peer and peer_instance
+                    else peer or "the peer"
+                )
+                lines.append(
+                    f"HCHAT REPLY FROM {who} (archived "
+                    f"{archived.get('created_at') or 'unknown-time'}): "
+                    f"{archived.get('text') or ''}"
+                )
+            extra_sections.append(
+                (
+                    "HCHAT REPLIES ARCHIVED SINCE THE LAST TURN",
+                    "\n\n".join(lines),
+                    {"key": "pending_hchat_replies"},
+                )
+            )
     extra_sections += runtime._workzone_prompt_section()
     pre_turn_builder = runtime._build_pre_turn_context_sections
     pre_turn_kwargs = {"is_bridge_request": is_bridge_request}

@@ -4273,6 +4273,12 @@ class FlexibleAgentRuntime:
         if self._should_redirect_after_transfer() and not source.startswith(("bridge-transfer:", "bridge-fork:")):
             runtime_transfer.require_untransferred(self)
         _print_user_message(self.name, text)
+        # The send restriction belongs to the turn that actually reads the
+        # reply, so it is armed when that turn starts (see
+        # runtime_lifecycle.arm_hchat_egress_fence_for_request), not here.
+        # Arming at admission left a second, ownerless entry behind whenever a
+        # retry reused the existing Run instead of queueing a new one: the
+        # caller got a live request id back and nothing ever released it.
         return await self.enqueue_request(
             self._primary_chat_id() if chat_id is None else chat_id,
             text,
@@ -4283,6 +4289,129 @@ class FlexibleAgentRuntime:
             request_content=request_content,
             idempotency_key=idempotency_key,
         )
+
+    def arm_hchat_egress_fence_for_turn(self, metadata: dict[str, Any]) -> str:
+        """Arm this act-on-reply turn's own fence entry, or reuse a live one.
+
+        Called once the turn really starts running.  A turn resumed after a
+        parked permission re-arms, because its previous entry was already
+        released by the lifecycle ``finally`` that ran when it parked.
+        """
+
+        from orchestrator.hchat_egress_fence import (
+            FENCE_ID_METADATA_KEY,
+            fence_entry_exists,
+        )
+
+        existing = str(metadata.get(FENCE_ID_METADATA_KEY) or "").strip()
+        if existing and fence_entry_exists(self._hchat_bridge_home(), existing):
+            return existing
+        fence_id = self._arm_hchat_egress_fence(metadata) or ""
+        if fence_id:
+            metadata[FENCE_ID_METADATA_KEY] = fence_id
+        return fence_id
+
+    def _hchat_bridge_home(self) -> Any:
+        return getattr(getattr(self, "global_config", None), "bridge_home", None)
+
+    def _arm_hchat_egress_fence(self, metadata: Mapping[str, Any]) -> str | None:
+        """Forbid the turn reading this reply from answering the same peer.
+
+        Returns the id of this turn's own fence entry so that the release can
+        name exactly that entry and never another turn's.
+        """
+
+        from orchestrator.hchat_egress_fence import arm_fence
+
+        context = metadata.get("_hchat_context")
+        context = context if isinstance(context, Mapping) else {}
+        peer_agent = str(context.get("from_agent") or "").strip()
+        if not peer_agent:
+            return None
+        return arm_fence(
+            self._hchat_bridge_home(),
+            agent=self.name,
+            peer_agent=peer_agent,
+            peer_instance=str(context.get("from_instance") or ""),
+            request_id=str(context.get("message_id") or ""),
+        )
+
+    def release_hchat_egress_fence(self, metadata: Any) -> bool:
+        """Release the fence owned by one turn, named by its own metadata."""
+
+        from orchestrator.hchat_egress_fence import FENCE_ID_METADATA_KEY, release_fence
+
+        if not isinstance(metadata, Mapping):
+            return False
+        fence_id = str(metadata.get(FENCE_ID_METADATA_KEY) or "").strip()
+        if not fence_id:
+            # Without the turn's own entry id a release could only be a
+            # peer-wide sweep, which may drop a concurrent turn's fence.
+            return False
+        context = metadata.get("_hchat_context")
+        context = context if isinstance(context, Mapping) else {}
+        return release_fence(
+            self._hchat_bridge_home(),
+            agent=self.name,
+            peer_agent=str(context.get("from_agent") or ""),
+            fence_id=fence_id,
+        )
+
+    def archive_hchat_reply(
+        self,
+        *,
+        from_agent: str,
+        from_instance: str = "",
+        text: str,
+        message_id: str = "",
+    ) -> bool:
+        """Store a terminal HChat reply for the next turn without starting one.
+
+        The reply stays visible as its own bubble and becomes eligible for model
+        history, so the next turn can read it; no turn runs now.
+        """
+
+        clean = str(text or "").strip()
+        if not clean:
+            return False
+        store = getattr(self, "session_store", None)
+        if store is None:
+            return False
+        from orchestrator.runtime_session import owner_id as resolve_owner_id
+
+        try:
+            owner = resolve_owner_id(self)
+            session = store.resolve_primary_session(
+                owner_id=owner,
+                agent_id=self.name,
+                establish=True,
+            )
+        except Exception:
+            return False
+        stable = str(message_id or "") or hashlib.sha256(
+            f"{from_agent}\0{from_instance}\0{clean}".encode("utf-8")
+        ).hexdigest()
+        store.append_presentation_message(
+            session_id=session["session_id"],
+            owner_id=owner,
+            agent_id=self.name,
+            role="assistant",
+            text=clean,
+            source="hchat-reply",
+            idempotency_key=f"hchat-display:{stable}",
+            presentation_channel="hchat-reply",
+            history_eligible=True,
+            message_context={
+                "system_exchange": True,
+                "system_exchange_kind": "reply",
+                "system_exchange_terminal": True,
+                "hchat_message_id": stable,
+                "hchat_from_agent": str(from_agent or "").strip().lower(),
+                "hchat_from_instance": str(from_instance or "").strip().upper(),
+                "hchat_reply_archived": True,
+            },
+        )
+        return True
 
     async def _hchat_route_reply(self, item, response_text: str):
         """Route hchat reply back to the sender.
@@ -4304,7 +4433,36 @@ class FlexibleAgentRuntime:
                 "Automatic debug report reply suppressed after one-way diagnosis"
             )
             return
-        from orchestrator.message_context import MESSAGE_CONTEXT_METADATA_KEY
+        from orchestrator.hchat_reply_policy import (
+            REPLY_POLICY_ACT_ON_REPLY,
+            REPLY_POLICY_NO_REPLY,
+            inbound_reply_policy,
+            wire_reply_policy,
+        )
+
+        if metadata.get("hchat_act_on_reply"):
+            # The turn that reads the reply never answers the peer.  Its fence
+            # is released by the turn lifecycle, which runs for normal
+            # completion, backend failure and cancellation alike; releasing it
+            # here would drop a concurrent turn's fence for the same peer.
+            self.logger.info(
+                "Hchat reply suppressed: an act-on-reply turn never answers the peer"
+            )
+            return
+        inbound_policy = inbound_reply_policy(metadata)
+        if inbound_policy == REPLY_POLICY_NO_REPLY:
+            self.logger.info(
+                "Hchat reply suppressed by a one-way (DO NOT REPLY) request"
+            )
+            return
+        from orchestrator.message_context import (
+            HCHAT_CONTEXT_METADATA_KEY,
+            MESSAGE_CONTEXT_METADATA_KEY,
+        )
+
+        def reply_id_for(original_id: str) -> str:
+            stable = f"{original_id}\0{self.name}\0{getattr(item, 'request_id', '')}"
+            return "reply_" + hashlib.sha256(stable.encode("utf-8")).hexdigest()[:32]
 
         message_context = metadata.get(MESSAGE_CONTEXT_METADATA_KEY)
         if isinstance(message_context, Mapping):
@@ -4329,14 +4487,7 @@ class FlexibleAgentRuntime:
                     from tools.hchat_send import send_hchat
                     import functools
 
-                    stable = (
-                        f"{in_reply_to}\0{self.name}\0"
-                        f"{getattr(item, 'request_id', '')}"
-                    )
-                    reply_message_id = (
-                        "reply_"
-                        + hashlib.sha256(stable.encode("utf-8")).hexdigest()[:32]
-                    )
+                    reply_message_id = reply_id_for(in_reply_to)
                     loop = asyncio.get_running_loop()
                     ok = await loop.run_in_executor(
                         None,
@@ -4449,7 +4600,11 @@ class FlexibleAgentRuntime:
             local_instance = str(_get_instance_id(_load_config()) or "").upper()
         except Exception:
             local_instance = ""
-        reply_text = format_hchat_terminal_reply(self.name, response_text)
+        reply_text = format_hchat_terminal_reply(
+            self.name,
+            response_text,
+            reply_policy=inbound_policy,
+        )
 
         # ── 1. Try local runtime only when sender is local/unspecified ────────
         if not sender_instance or sender_instance == local_instance:
@@ -4457,46 +4612,119 @@ class FlexibleAgentRuntime:
             if orchestrator:
                 for rt in getattr(orchestrator, "runtimes", []):
                     if getattr(rt, "name", "") == sender_name and hasattr(rt, "enqueue_api_text"):
-                        try:
-                            request_id = await rt.enqueue_api_text(
-                                reply_text,
-                                source=f"hchat-reply:{self.name}",
-                                deliver_to_telegram=True,
-                                request_metadata={
-                                    "system_exchange": True,
-                                    "system_exchange_kind": "reply",
-                                    "system_exchange_terminal": True,
-                                },
-                            )
-                            if request_id:
-                                self.logger.info(f"Hchat reply routed to local runtime '{sender_name}'")
+                        # Default receipt: archive the answer on the sender's
+                        # side without starting a turn.  Only an explicit
+                        # act-on-reply buys a second turn.
+                        if inbound_policy == REPLY_POLICY_ACT_ON_REPLY:
+                            try:
+                                request_id = await rt.enqueue_api_text(
+                                    reply_text,
+                                    source=f"hchat-reply:{self.name}",
+                                    deliver_to_telegram=True,
+                                    request_metadata={
+                                        "system_exchange": True,
+                                        "system_exchange_kind": "reply",
+                                        "system_exchange_terminal": True,
+                                        "hchat_act_on_reply": True,
+                                        "_hchat_context": {
+                                            "from_agent": self.name,
+                                            "from_instance": local_instance,
+                                            "message_type": "agent_reply",
+                                            "message_id": str(
+                                                getattr(item, "request_id", "") or ""
+                                            ),
+                                            "reply_policy": REPLY_POLICY_ACT_ON_REPLY,
+                                        },
+                                    },
+                                )
+                                if request_id:
+                                    self.logger.info(
+                                        "Hchat act-on-reply turned over to local runtime '%s'",
+                                        sender_name,
+                                    )
+                                    return outcome(
+                                        False,
+                                        "local_agent_enqueued",
+                                        state="queued",
+                                    )
+                                self.logger.warning(
+                                    "Hchat reply to local runtime '%s' was not admitted",
+                                    sender_name,
+                                )
+                                return outcome(False, "local_agent_not_admitted")
+                            except Exception as e:
+                                self.logger.warning(
+                                    f"Failed to route hchat reply to '{sender_name}': {e}"
+                                )
                                 return outcome(
                                     False,
-                                    "local_agent_enqueued",
-                                    state="queued",
+                                    "local_agent_exception",
+                                    error_type=type(e).__name__,
                                 )
-                            self.logger.warning(
-                                "Hchat reply to local runtime '%s' was not admitted",
-                                sender_name,
+                        try:
+                            archived = rt.archive_hchat_reply(
+                                from_agent=self.name,
+                                from_instance=local_instance,
+                                text=response_text,
+                                message_id=str(getattr(item, "request_id", "") or ""),
                             )
-                            return outcome(False, "local_agent_not_admitted")
                         except Exception as e:
-                            self.logger.warning(f"Failed to route hchat reply to '{sender_name}': {e}")
+                            self.logger.warning(
+                                "Failed to archive hchat reply to '%s': %s",
+                                sender_name,
+                                e,
+                            )
                             return outcome(
                                 False,
                                 "local_agent_exception",
                                 error_type=type(e).__name__,
                             )
+                        if archived:
+                            self.logger.info(
+                                "Hchat reply archived for local runtime '%s' without a turn",
+                                sender_name,
+                            )
+                            return outcome(
+                                True,
+                                "local_reply_archived",
+                                state="archived",
+                            )
+                        return outcome(False, "local_agent_not_admitted")
 
         # ── 2. Explicit cross-instance reply when sender instance is known ────
         if sender_instance and sender_instance != local_instance:
+            reply_link = {}
+            context = metadata.get(HCHAT_CONTEXT_METADATA_KEY)
+            if (
+                isinstance(context, Mapping)
+                and context.get("message_type") == "agent_message"
+                and str(context.get("from_agent") or "").strip().casefold() == sender_name
+                and str(context.get("from_instance") or "").strip().upper() == sender_instance
+            ):
+                original_id = str(context.get("message_id") or "").strip()
+                conversation_id = str(context.get("conversation_id") or "").strip()
+                if original_id and conversation_id:
+                    reply_link = {
+                        "message_id": reply_id_for(original_id),
+                        "conversation_id": conversation_id,
+                        "message_type": "agent_reply",
+                        "in_reply_to": original_id,
+                    }
             try:
                 from tools.hchat_send import send_hchat
                 import functools
                 loop = asyncio.get_event_loop()
                 ok = await loop.run_in_executor(
                     None,
-                    functools.partial(send_hchat, sender_name, self.name, reply_text, target_instance=sender_instance),
+                    functools.partial(
+                        send_hchat,
+                        sender_name,
+                        self.name,
+                        reply_text,
+                        target_instance=sender_instance,
+                        reply_policy=wire_reply_policy(inbound_policy),
+                        **reply_link,
+                    ),
                 )
                 if ok:
                     self.logger.info(f"Hchat reply cross-instance enqueued for '{sender_name}@{sender_instance}'")
@@ -4507,6 +4735,10 @@ class FlexibleAgentRuntime:
                     )
             except Exception as e:
                 self.logger.warning(f"Hchat reply: cross-instance delivery to '{sender_name}@{sender_instance}' failed: {e}")
+            if reply_link:
+                # send_hchat already tries the compatible Workbench routes with
+                # this envelope. The legacy branches below cannot retain it.
+                return outcome(False, "route_unavailable")
 
         # ── 3. Fall back to contacts.json (legacy external callers) ───────────
         try:
@@ -4522,6 +4754,7 @@ class FlexibleAgentRuntime:
                     payload = {
                         "agent": sender_name,
                         "text": reply_text,
+                        "reply_policy": wire_reply_policy(inbound_policy),
                     }
                     async with aiohttp.ClientSession() as session:
                         async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as resp:
@@ -4544,7 +4777,16 @@ class FlexibleAgentRuntime:
             from tools.hchat_send import send_hchat
             import functools
             loop = asyncio.get_event_loop()
-            ok = await loop.run_in_executor(None, functools.partial(send_hchat, sender_name, self.name, reply_text))
+            ok = await loop.run_in_executor(
+                None,
+                functools.partial(
+                    send_hchat,
+                    sender_name,
+                    self.name,
+                    reply_text,
+                    reply_policy=wire_reply_policy(inbound_policy),
+                ),
+            )
             if ok:
                 self.logger.info(f"Hchat reply cross-instance enqueued for '{sender_name}'")
                 return outcome(
