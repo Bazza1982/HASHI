@@ -186,6 +186,11 @@ points. See [migration and retirements](docs/MIGRATION_AND_RETIREMENTS.md).
 
 See [CONTRIBUTING.md](https://github.com/Bazza1982/HASHI/blob/main/CONTRIBUTING.md)
 and the [roadmap](https://github.com/Bazza1982/HASHI/blob/main/docs/ROADMAP.md).
+Changes run the checks their affected area calls for: the
+[testing policy](docs/TESTING_POLICY.md) says how to pick that scope, and the
+[CI policy](.github/CI_POLICY.md) explains which suites run where. Documentation-only
+changes need static checks; a complete CI run is scheduled separately and is not
+a daily pull-request step.
 [GitHub Issues](https://github.com/Bazza1982/HASHI/issues) is the current public
 support and feedback channel. Include versions, reproduction steps, and
 redacted logs with bug reports.

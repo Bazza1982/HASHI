@@ -10,11 +10,25 @@ installed instance. For the original language design see [HAL v0.1](HAL_SPEC_v0.
 1. In Workbench Canvas add a **HAL** workflow block and open its Inspector.
 2. Choose the verified HASHI connection that will own the rule. Write a rule,
    then **Validate** it and review the available events.
-3. **Save** the rule to that instance and **Enable** it explicitly. Review
-   recent executions and per-step receipts in the same Inspector. Canvas edits
-   can be saved locally before the HASHI runtime is reachable.
+3. **Save** the rule to that instance, which binds it to that Canvas node, then
+   **Enable** it explicitly. Review recent executions and per-step receipts in
+   the same Inspector. Canvas edits can be saved locally before the HASHI
+   runtime is reachable.
 4. Use **Disable** to stop new triggers for that rule. A peer remains a
    destination for individual prompts. It does not become the rule owner.
+
+Saving and enabling are steps, not the whole condition. A rule dispatches only
+while it is enabled, still bound to a node that exists with the binding
+confirmed, and its Canvas is open **and** the active one. `hal/service.py`
+makes that decision on every dispatch, including dependent steps and retries.
+Opening or activating a Canvas submits the saved node-to-rule pairs and is what
+confirms them, so a rule whose node is gone stops with a notice instead of
+dispatching into nothing. Switching the active Canvas stops the previous one's
+rules; they stay stored, keep their enabled state visible, and dispatch again
+once that Canvas is open and active again. Closing a Canvas is the same stop
+and survives a restart. The
+[API and Canvas endpoints](#api-authenticated-workbench-api-owner-scoped-admin-only)
+records the exact calls.
 
 This example uses local Agent names; replace both with Agents in the owning
 instance. Use a peer-qualified destination only when its Remote route and
