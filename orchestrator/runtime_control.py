@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import inspect
 import re
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 from orchestrator import (
     reboot_capture,
@@ -1715,22 +1718,191 @@ async def cmd_recall(runtime: Any, update: Any, context: Any) -> None:
     )
 
 
+_RESEND_REPLAYABLE_PART_TYPES = frozenset({"attachment", "media", "audio"})
+_RESEND_TELEGRAM_MAX_BYTES = 50_000_000
+
+
+def _resend_attachment_parts(content: Any) -> list[dict[str, Any]]:
+    """Return the attachment parts one persisted reply carried, in order."""
+
+    parts: list[dict[str, Any]] = []
+    for raw in content if isinstance(content, (list, tuple)) else ():
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("type") or "").strip().casefold()
+        if kind not in _RESEND_REPLAYABLE_PART_TYPES:
+            continue
+        attachment_id = str(
+            raw.get("attachment_id") or (raw.get("asset_id") if kind == "audio" else "") or ""
+        ).strip()
+        if attachment_id:
+            parts.append({**raw, "attachment_id": attachment_id})
+    return parts
+
+
+def _persisted_resend_reply(
+    runtime: Any,
+    session_id: str | None,
+) -> dict[str, Any] | None:
+    """Return the newest persisted Agent reply of this Session, if any."""
+
+    store = getattr(runtime, "session_store", None)
+    lookup = getattr(store, "latest_visible_assistant_replies", None)
+    if not session_id or not callable(lookup):
+        return None
+    try:
+        owner_id = runtime_session.owner_id(runtime)
+        messages = lookup(session_id, owner_id=owner_id)
+    except Exception:
+        return None
+    for message in messages or ():
+        if not isinstance(message, dict):
+            continue
+        if str(message.get("source") or "") == runtime_retry.RETRY_HANDOFF_SOURCE:
+            continue
+        if str(message.get("text") or "").strip():
+            return message
+        if _resend_attachment_parts(message.get("content")):
+            return message
+    return None
+
+
+async def _replay_persisted_attachments(
+    runtime: Any,
+    update: Any,
+    *,
+    session_id: str,
+    message: dict[str, Any],
+    parts: list[dict[str, Any]],
+) -> tuple[int, int]:
+    """Re-publish the attachments of one stored reply on the same transport."""
+
+    store = runtime_session.ensure_store(runtime)
+    owner = runtime_session.owner_id(runtime)
+    message_id = str(message.get("message_id") or "")
+    surface = str(getattr(update, "_hashi_session_surface", None) or "telegram").strip().casefold()
+    if surface == "telegram":
+        limit = _RESEND_TELEGRAM_MAX_BYTES
+    else:
+        from orchestrator.session_store import MAX_SESSION_ATTACHMENT_BYTES
+
+        limit = int(MAX_SESSION_ATTACHMENT_BYTES)
+    invocation = (
+        getattr(update, "_hashi_frontend_invocation_id", None)
+        or getattr(getattr(update, "effective_message", None), "message_id", None)
+        or getattr(update, "update_id", None)
+    )
+    if invocation is None:
+        invocation = uuid4().hex
+    missing = 0
+    too_large = 0
+    for index, part in enumerate(parts, start=1):
+        try:
+            canonical = await asyncio.to_thread(
+                store.visible_message_attachment,
+                session_id,
+                owner_id=owner,
+                message_id=message_id,
+                attachment_id=str(part["attachment_id"]),
+            )
+        except Exception:
+            missing += 1
+            continue
+        local_ref = str(canonical.get("local_ref") or "").strip()
+        source_path = Path(local_ref) if local_ref else None
+        if source_path is None or not source_path.is_file():
+            missing += 1
+            continue
+        try:
+            size = source_path.stat().st_size
+        except OSError:
+            missing += 1
+            continue
+        if limit and size > limit:
+            too_large += 1
+            continue
+        try:
+            payload = await asyncio.to_thread(source_path.read_bytes)
+        except OSError:
+            missing += 1
+            continue
+        media_type = str(
+            canonical.get("mime_type") or canonical.get("media_type") or "application/octet-stream"
+        )
+        filename = str(source_path.name or canonical.get("filename") or "attachment")
+        semantic_role = str(canonical.get("semantic_role") or "").strip().casefold()
+        if not media_type.casefold().startswith("audio/"):
+            semantic_role = ""
+        elif semantic_role not in {"audio_attachment", "voice_message"}:
+            semantic_role = "audio_attachment"
+        runtime_session.publish_frontend_media_notification_for_update(
+            runtime,
+            update,
+            filename=filename,
+            media_type=media_type,
+            payload=payload,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            caption=str(canonical.get("caption") or "")[:1024] or filename,
+            publication_id=f"resend:{message_id}:{index}:{invocation}",
+            semantic_role=semantic_role,
+            presentation_role=_resend_presentation_role(media_type),
+        )
+    return missing, too_large
+
+
+def _resend_presentation_role(media_type: str) -> str:
+    normalized = str(media_type or "").strip().casefold()
+    if normalized.startswith("image/"):
+        return "image"
+    if normalized.startswith("video/"):
+        return "video"
+    if normalized.startswith("audio/"):
+        return "audio"
+    return "document"
+
+
 @session_control
 async def cmd_resend(runtime: Any, update: Any, context: Any) -> None:
+    """Resend the last reply this Agent persisted in the current Session."""
+
     if not _user_is_authorized(runtime, update):
         return
     args = [str(arg).strip() for arg in (getattr(context, "args", None) or []) if str(arg).strip()]
     if args:
-        await _reply(
-            runtime,
-            update,
-            "Usage: /resend\n"
-            "/resend replays the previous model or Bridge output exactly, without model work.",
-        )
+        await _reply(runtime, update, ui_language.tr("control.resend_usage"))
+        return
+    session_id = _command_session_id(runtime, update)
+    message = _persisted_resend_reply(runtime, session_id)
+    if message is not None:
+        text = str(message.get("text") or "")
+        if text.strip():
+            await runtime.send_long_message(
+                chat_id=update.effective_chat.id,
+                text=text,
+                request_id=str(message.get("request_id") or "") or None,
+                purpose="resend-output",
+            )
+        parts = _resend_attachment_parts(message.get("content"))
+        if parts:
+            missing, too_large = await _replay_persisted_attachments(
+                runtime,
+                update,
+                session_id=str(session_id),
+                message=message,
+                parts=parts,
+            )
+            if missing:
+                await _reply(
+                    runtime, update, ui_language.tr("control.resend_attachment_missing", count=missing)
+                )
+            if too_large:
+                await _reply(
+                    runtime, update, ui_language.tr("control.resend_attachment_too_large", count=too_large)
+                )
         return
     snapshot = runtime_retry.capture_resend_output(
         runtime,
-        session_id=_command_session_id(runtime, update),
+        session_id=session_id,
     )
     if snapshot is None:
         await _reply(runtime, update, ui_language.tr("control.resend_none"))

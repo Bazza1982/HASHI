@@ -520,13 +520,9 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "resend",
         "cmd_resend",
-        "Replay previous model or Bridge output",
+        "Resend my last reply in this Session",
         "execution",
-        guide=CommandGuide(
-            "/resend [response|prompt]",
-            ("response", "prompt"),
-            example="/resend response",
-        ),
+        guide=CommandGuide("/resend"),
     ),
     CommandSpec(
         "language",
