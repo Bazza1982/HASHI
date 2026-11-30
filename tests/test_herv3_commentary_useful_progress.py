@@ -309,6 +309,7 @@ class _FixedPackager:
         "第一步开始，约需 80 秒。",
         "第一步完成。",
         "实际执行三步。第一步：",
+        "先读文件，同时跑第一步。",
         "shell 还在跑。",
         "预计还要 3 分钟。",
         # English equivalents, including the removed runtime wording.
@@ -325,6 +326,8 @@ def test_start_of_work_and_estimated_duration_text_is_status_only(text):
     "text",
     [
         # The other live samples, which do carry a result.
+        "第一步完成，输出 STEP1。第二步：",
+        "确认 build_marker = 5523，STEP1 有回执。接着执行第二步。",
         "第一步完成，输出 STEP1，接着跑第二步。",
         "第二步返回 STEP2。第三步开始。",
         "第一步有了回执：STEP1。继续第二步。",

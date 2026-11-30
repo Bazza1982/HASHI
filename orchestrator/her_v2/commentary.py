@@ -81,6 +81,8 @@ _STATUS_ONLY_WORDS = re.compile(
     r"|现在|目前|正在|已经|准备|即将|马上|立刻|稍后|进一步"
     r"|执行中|运行中|进行中|处理中|跑起来|跑完|跑|走起|完成了|完成|做完"
     r"|执行|运行|处理|操作|进行|实际|逐步|依次|按顺序"
+    # Planning-ahead phrasing that names the next action instead of a result.
+    r"|同时|一并|顺带|先要|先|读取|读|打开|查看|检查|核查|文件|目录|脚本|命令"
     r"|了|着|中|并|且|都|也|就|要|会|将|是|在|又|再"
     # English: the same status families, longest forms first.
     r"|kicking\s+off|kick\s+off|kicked\s+off|getting\s+started|get\s+started|got\s+started"
@@ -99,7 +101,7 @@ _STATUS_ONLY_WORDS = re.compile(
 # short, awkwardly worded, or starts with "step one".
 _STATUS_ONLY_KEEP_MARKERS = re.compile(
     r"失败|错误|异常|报错|无法|不能|拒绝|阻塞|阻碍|找不到|不存在|缺失|缺少|冲突"
-    r"|发现|结果|回执|输出|数值|结论|建议"
+    r"|发现|结果|回执|输出|数值|结论|建议|确认|根因|证据|复现"
     r"|fail|error|blocked|missing|cannot|can't|unable|conflict|found|discovered"
     r"|result|issue|problem|because",
     re.IGNORECASE,
