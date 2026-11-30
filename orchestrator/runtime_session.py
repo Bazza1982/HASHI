@@ -2512,6 +2512,9 @@ _SESSION_CARD_PAGE_SIZE = 6
 _SESSION_CARD_TITLE_LIMIT = 26
 _SESSION_CARD_BUTTON_TITLE_LIMIT = 22
 _SESSION_CALLBACK_LIMIT_BYTES = 64
+# Only statuses with a catalogue entry are ever shown. An unknown internal
+# state stays off the card rather than leaking a database word into the UI.
+_SESSION_STATUS_KEYS = {"archived": "session.status.archived"}
 
 
 def _session_card_when(value: Any) -> str:
@@ -2545,6 +2548,24 @@ def _session_card_memory_line(runtime: Any, store: Any) -> str:
     return ui_language.tr("session.card.memory_manual")
 
 
+def _card_current_session(runtime: Any, update: Any) -> dict[str, Any]:
+    """The Session this card must show: the durable binding, not the card's own.
+
+    A callback card is pinned to the Session it was rendered for. This card
+    exists to change that very binding, so after one of its own buttons it has
+    to read the binding again — otherwise it keeps drawing the Session it just
+    switched away from.
+    """
+    surface, channel_key, resolved_owner, _explicit = _update_session_route(runtime, update)
+    return current_session(
+        runtime,
+        surface=surface,
+        channel_key=channel_key,
+        explicit_owner_id=resolved_owner,
+        explicit_session_id=None,
+    )
+
+
 def _session_card_state(
     runtime: Any,
     update: Any,
@@ -2553,17 +2574,11 @@ def _session_card_state(
     show_archived: bool = False,
 ) -> dict[str, Any]:
     """Read everything one card renders. No Session state is changed here."""
-    surface, channel_key, resolved_owner, explicit_session_id = _update_session_route(
+    _surface, _channel_key, resolved_owner, _explicit_session_id = _update_session_route(
         runtime, update
     )
     store = ensure_store(runtime)
-    current = current_session(
-        runtime,
-        surface=surface,
-        channel_key=channel_key,
-        explicit_owner_id=resolved_owner,
-        explicit_session_id=explicit_session_id,
-    )
+    current = _card_current_session(runtime, update)
     rows = store.list_sessions(
         owner_id=resolved_owner,
         agent_id=runtime.name,
@@ -2582,11 +2597,20 @@ def _session_card_state(
             counts = {}
     size = max(1, int(_SESSION_CARD_PAGE_SIZE))
     limit = max(0, (len(rows) - 1) // size) * size
+    # The number shown next to a Session must be the very number
+    # ``/sessions use <n>`` selects. That command only numbers the active
+    # Sessions, so an archived row is listed without a number instead of
+    # shifting every later entry by one.
+    numbers: dict[str, int] = {}
+    for row in rows:
+        if str(row.get("status") or "active") == "active":
+            numbers[str(row["session_id"])] = len(numbers) + 1
     return {
         "store": store,
         "owner_id": resolved_owner,
         "current": current,
         "rows": rows,
+        "numbers": numbers,
         "counts": counts,
         "show_archived": bool(show_archived),
         "offset": min(max(0, int(offset)), limit),
@@ -2604,7 +2628,6 @@ def _session_card_text(data: Mapping[str, Any], *, notice: str | None = None) ->
 
     current = data["current"]
     page = _session_card_page(data)
-    offset = int(data.get("offset") or 0)
     lines = [card_title("🎛️", ui_language.tr("session.card.title")), ""]
     if notice:
         lines.extend([f"✅ {html.escape(notice)}", ""])
@@ -2627,16 +2650,22 @@ def _session_card_text(data: Mapping[str, Any], *, notice: str | None = None) ->
     )
     if not page:
         lines.append(html.escape(ui_language.tr("session.card.empty")))
-    for position, row in enumerate(page, start=offset + 1):
+    numbers = data.get("numbers") or {}
+    for row in page:
         selected = str(row["session_id"]) == str(current["session_id"])
         tags = []
         if bool(row.get("is_default")):
             tags.append(ui_language.tr("session.default"))
-        if str(row.get("status") or "") != "active":
-            tags.append(str(row.get("status") or ""))
+        status = str(row.get("status") or "active")
+        if status != "active":
+            status_key = _SESSION_STATUS_KEYS.get(status)
+            if status_key:
+                tags.append(ui_language.tr(status_key))
         suffix = f" [{', '.join(tags)}]" if tags else ""
+        number = numbers.get(str(row["session_id"]))
+        prefix = f"{number}." if number else "–"
         lines.append(
-            f"{'✅' if selected else ' '} {position}. "
+            f"{'✅' if selected else ' '} {prefix} "
             f"{html.escape(_session_card_title(row.get('title')))}{html.escape(suffix)}"
         )
     lines.extend(["", html.escape(ui_language.tr("session.card.hint"))])
@@ -2650,17 +2679,23 @@ def _session_card_markup(data: Mapping[str, Any]) -> Any:
     current = data["current"]
     rows = list(data["rows"])
     offset = int(data.get("offset") or 0)
+    numbers = data.get("numbers") or {}
+    # Paging keeps the archived filter: without it the second page silently
+    # fell back to the active-only list and looked like it had vanished.
+    archived_flag = 1 if data.get("show_archived") else 0
     keyboard: list[list[Any]] = []
-    for position, row in enumerate(_session_card_page(data), start=offset + 1):
+    for row in _session_card_page(data):
         token = f"sessions:u:{row['session_id']}"
         if len(token.encode("utf-8")) > _SESSION_CALLBACK_LIMIT_BYTES:
             # A button that cannot be addressed safely is shown as text instead.
             continue
+        number = numbers.get(str(row["session_id"]))
+        label = _session_card_title(row.get("title"), limit=_SESSION_CARD_BUTTON_TITLE_LIMIT)
         keyboard.append(
             [
                 InlineKeyboardButton(
                     selected_label(
-                        f"{position}. {_session_card_title(row.get('title'), limit=_SESSION_CARD_BUTTON_TITLE_LIMIT)}",
+                        f"{number}. {label}" if number else label,
                         str(row["session_id"]) == str(current["session_id"]),
                     ),
                     callback_data=token,
@@ -2688,7 +2723,7 @@ def _session_card_markup(data: Mapping[str, Any]) -> Any:
             navigation.append(
                 InlineKeyboardButton(
                     ui_language.tr("session.button.prev"),
-                    callback_data=f"sessions:pg:{max(0, offset - size)}",
+                    callback_data=f"sessions:pg:{max(0, offset - size)}:{archived_flag}",
                 )
             )
         navigation.append(
@@ -2701,7 +2736,7 @@ def _session_card_markup(data: Mapping[str, Any]) -> Any:
             navigation.append(
                 InlineKeyboardButton(
                     ui_language.tr("session.button.next"),
-                    callback_data=f"sessions:pg:{offset + size}",
+                    callback_data=f"sessions:pg:{offset + size}:{archived_flag}",
                 )
             )
         keyboard.append(navigation)
@@ -2784,11 +2819,26 @@ def _session_memory_markup(runtime: Any, store: Any) -> Any:
     )
 
 
-def _session_archive_confirm(update: Any, runtime: Any) -> tuple[str, Any]:
+def _session_by_id(runtime: Any, update: Any, session_id: str) -> dict[str, Any] | None:
+    """Resolve one Session in this channel's owner scope, or nothing."""
+    store = ensure_store(runtime)
+    _surface, _channel_key, resolved_owner, _explicit = _update_session_route(runtime, update)
+    try:
+        return store.get_session(str(session_id), owner_id=resolved_owner)
+    except (SessionNotFound, SessionConflict):
+        return None
+
+
+def _session_archive_confirm(session: Mapping[str, Any]) -> tuple[str, Any]:
+    """Ask before archiving, carrying the Session the user is agreeing about.
+
+    The confirmation is a snapshot. The button therefore names its target, so a
+    channel that moved to another Session in the meantime cannot archive the
+    one the user never saw.
+    """
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     from orchestrator.command_ui import confirm_card
 
-    session = current_session_for_update(runtime, update)
     text = confirm_card(
         "🗄",
         ui_language.tr("session.archive.title"),
@@ -2800,7 +2850,7 @@ def _session_archive_confirm(update: Any, runtime: Any) -> tuple[str, Any]:
             [
                 InlineKeyboardButton(
                     ui_language.tr("session.archive.confirm_button"),
-                    callback_data="sessions:xc",
+                    callback_data=f"sessions:xc:{session['session_id']}",
                 ),
                 InlineKeyboardButton(
                     ui_language.tr("session.button.cancel"), callback_data="sessions:r"
@@ -2834,6 +2884,34 @@ async def _session_card_deliver(
     mark_rebindable(sent)
 
 
+class _SessionBusy(Exception):
+    """Raised by the one switch path when a request is running or queued."""
+
+
+async def _activate_selected_session(
+    runtime: Any,
+    update: Any,
+    session: Mapping[str, Any],
+    *,
+    phase: dict[str, str],
+) -> None:
+    """The only Session switch path.
+
+    Card buttons and the typed ``/sessions use`` both come through here, so a
+    tap can never reset a busy backend that a typed command would refuse.
+    ``phase`` is updated in place so a caller can report how far it got.
+    """
+    if runtime_busy(runtime):
+        raise _SessionBusy()
+    phase["value"] = "reset_backend"
+    await _reset_cli_backend(runtime, reason="cmd_use_session")
+    phase["value"] = "bind"
+    await _bind_session(runtime, update, session["session_id"])
+    phase["value"] = "activate"
+    _discard_session_transients(runtime)
+    _prepare_clean_context(runtime, disable_saved_memory=False, clear_session_primer=True)
+
+
 async def _session_card_switch(runtime: Any, update: Any, session_id: str) -> str:
     store = ensure_store(runtime)
     _surface, _channel_key, resolved_owner, _explicit = _update_session_route(runtime, update)
@@ -2843,16 +2921,13 @@ async def _session_card_switch(runtime: Any, update: Any, session_id: str) -> st
         return ui_language.tr("session.not_found")
     if str(session.get("status") or "") != "active":
         return ui_language.tr("session.not_found")
-    phase = "reset_backend"
+    phase = {"value": "read"}
     try:
-        await _reset_cli_backend(runtime, reason="cmd_use_session")
-        phase = "bind"
-        await _bind_session(runtime, update, session["session_id"])
-        phase = "activate"
-        _discard_session_transients(runtime)
-        _prepare_clean_context(runtime, disable_saved_memory=False, clear_session_primer=True)
+        await _activate_selected_session(runtime, update, session, phase=phase)
+    except _SessionBusy:
+        return ui_language.tr("session.busy")
     except Exception as exc:  # noqa: BLE001 - provider and store boundary
-        return _session_failure_text(runtime, exc, operation="use", phase=phase)
+        return _session_failure_text(runtime, exc, operation="use", phase=phase["value"])
     return ui_language.tr(
         "session.card.switched", title=_session_card_title(session.get("title"), limit=48)
     )
@@ -2887,34 +2962,49 @@ async def _session_card_create(runtime: Any, update: Any) -> str:
     return ui_language.tr("session.card.new_notice", title=session["title"])
 
 
-async def _session_card_archive(runtime: Any, update: Any) -> str:
+async def _session_card_archive(
+    runtime: Any, update: Any, session: Mapping[str, Any]
+) -> tuple[str, bool]:
+    """Archive exactly the Session the confirmation named.
+
+    The target is re-read straight before the write: if the channel moved while
+    the backend was resetting, nothing is archived and the user confirms again
+    against whichever Session is current now.
+    """
     store = ensure_store(runtime)
-    session = current_session_for_update(runtime, update)
+    if str(session.get("status") or "") != "active":
+        return ui_language.tr("session.not_found"), False
     if bool(session.get("is_default")):
-        return ui_language.tr("session.archive.default_locked")
-    phase = "reset_backend"
+        return ui_language.tr("session.archive.default_locked"), False
+    phase = {"value": "reset_backend"}
     try:
         await _reset_cli_backend(runtime, reason="cmd_archive_session")
-        phase = "archive"
+        phase["value"] = "archive"
+        confirmed = _card_current_session(runtime, update)
+        if str(confirmed.get("session_id")) != str(session["session_id"]):
+            return ui_language.tr("session.archive.changed"), False
         store.archive_session(session["session_id"])
-        phase = "default"
+        phase["value"] = "default"
         default = store.ensure_default_session(
             owner_id=_update_session_route(runtime, update)[2], agent_id=runtime.name,
         )
-        phase = "bind"
+        phase["value"] = "bind"
         await _bind_session(runtime, update, default["session_id"])
-        phase = "activate"
+        phase["value"] = "activate"
         _discard_session_transients(runtime)
         _prepare_clean_context(runtime, disable_saved_memory=False, clear_session_primer=True)
     except Exception as exc:  # noqa: BLE001 - provider and store boundary
-        return _session_failure_text(runtime, exc, operation="archive", phase=phase)
-    return ui_language.tr(
-        "session.card.archived_notice", title=_session_card_title(session.get("title"), limit=48)
+        return _session_failure_text(runtime, exc, operation="archive", phase=phase["value"]), False
+    return (
+        ui_language.tr(
+            "session.card.archived_notice", title=_session_card_title(session.get("title"), limit=48)
+        ),
+        True,
     )
 
 
 def _session_card_promote(runtime: Any, update: Any) -> str:
-    session = current_session_for_update(runtime, update)
+    session = _card_current_session(runtime, update)
     try:
         result = promote_sessions(
             runtime, session_ids=[session["session_id"]], trigger="manual"
@@ -2956,15 +3046,27 @@ async def sessions_callback(runtime: Any, update: Any, context: Any) -> None:
     offset = 0
     show_archived = False
     view = "card"
+    confirm_session: dict[str, Any] | None = None
     try:
         if action == "u":
             notice = await _session_card_switch(runtime, update, rest)
         elif action == "n":
             notice = await _session_card_create(runtime, update)
         elif action == "x":
+            confirm_session = _card_current_session(runtime, update)
             view = "archive"
         elif action == "xc":
-            notice = await _session_card_archive(runtime, update)
+            # The confirmation names its target; anything else is a card the
+            # user never agreed about and is never archived.
+            confirmed_id = str(rest).strip()
+            target = _session_by_id(runtime, update, confirmed_id) if confirmed_id else None
+            current = _card_current_session(runtime, update)
+            if target is None or str(current.get("session_id")) != str(
+                target.get("session_id")
+            ):
+                notice = ui_language.tr("session.archive.changed")
+            else:
+                notice, _archived = await _session_card_archive(runtime, update, target)
         elif action == "m":
             view = "memory"
         elif action == "mn":
@@ -2990,15 +3092,22 @@ async def sessions_callback(runtime: Any, update: Any, context: Any) -> None:
         elif action == "a":
             show_archived = str(rest).strip() == "1"
         elif action == "pg":
+            # Paging carries the filter it was rendered under, so the second
+            # page of the archived view stays the archived view.
+            parts = str(rest).split(":")
             try:
-                offset = int(str(rest).strip())
-            except ValueError:
+                offset = int(parts[0])
+            except (ValueError, IndexError):
                 offset = 0
+            if len(parts) > 1:
+                show_archived = parts[1].strip() == "1"
         elif action != "r":
             view = "card"
 
         if view == "archive":
-            text, markup = _session_archive_confirm(update, runtime)
+            text, markup = _session_archive_confirm(
+                confirm_session or _card_current_session(runtime, update)
+            )
             await _session_card_edit(query, text, markup)
             await query.answer()
             return
@@ -3149,10 +3258,7 @@ async def cmd_use(runtime: Any, update: Any, context: Any) -> None:
         # manager card so the list is visible and tappable.
         await _session_card_deliver(runtime, update)
         return
-    if runtime_busy(runtime):
-        await runtime._reply_text(update, ui_language.tr("session.busy"))
-        return
-    phase = "read"
+    phase = {"value": "read"}
     try:
         _surface, _channel_key, resolved_owner, _explicit_session_id = (
             _update_session_route(runtime, update)
@@ -3160,21 +3266,23 @@ async def cmd_use(runtime: Any, update: Any, context: Any) -> None:
         session = _select_session(
             runtime, " ".join(str(arg) for arg in args), explicit_owner_id=resolved_owner,
         )
-        phase = "reset_backend"
-        await _reset_cli_backend(runtime, reason="cmd_use_session")
-        phase = "bind"
-        await _bind_session(runtime, update, session["session_id"])
-        phase = "activate"
-        _discard_session_transients(runtime)
-        _prepare_clean_context(runtime, disable_saved_memory=False, clear_session_primer=True)
+        # Same activation path as the card buttons: one busy guard for both.
+        await _activate_selected_session(runtime, update, session, phase=phase)
+    except _SessionBusy:
+        await runtime._reply_text(update, ui_language.tr("session.busy"))
+        return
     except SessionNotFound as exc:
-        if phase == "read":
+        if phase["value"] == "read":
             await runtime._reply_text(update, ui_language.tr("session.not_found"))
         else:
-            await _reply_session_failure(runtime, update, exc, operation="use", phase=phase)
+            await _reply_session_failure(
+                runtime, update, exc, operation="use", phase=phase["value"]
+            )
         return
     except Exception as exc:  # noqa: BLE001 - provider and store boundary
-        await _reply_session_failure(runtime, update, exc, operation="use", phase=phase)
+        await _reply_session_failure(
+            runtime, update, exc, operation="use", phase=phase["value"]
+        )
         return
     await runtime._reply_text(
         update,

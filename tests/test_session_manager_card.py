@@ -226,7 +226,9 @@ async def test_pagination_appears_only_when_needed(tmp_path):
         )
     await runtime.cmd_sessions(_update(), _context())
     _text, kwargs = replies[-1]
-    assert "sessions:pg:6" in _callbacks(kwargs["reply_markup"])
+    assert any(
+        token.startswith("sessions:pg:6") for token in _callbacks(kwargs["reply_markup"])
+    )
 
 
 # ── one-tap switching ──────────────────────────────────────────────────────
@@ -291,7 +293,10 @@ async def test_archive_button_asks_before_archiving_anything(tmp_path):
 
     text, kwargs = query.last
     assert "archive this session?" in text.casefold()
-    assert {"sessions:xc", "sessions:r"} <= set(_callbacks(kwargs["reply_markup"]))
+    tokens = _callbacks(kwargs["reply_markup"])
+    # The confirmation carries the Session it is about.
+    assert f"sessions:xc:{default['session_id']}" in tokens
+    assert "sessions:r" in tokens
     # Nothing has happened yet.
     assert (
         runtime.session_store.get_session(default["session_id"])["status"] == "active"
@@ -304,7 +309,7 @@ async def test_confirming_archives_and_returns_to_the_default_session(tmp_path):
     runtime.session_store.bind_primary_session(
         owner_id=OWNER, agent_id="arale", session_id=other["session_id"]
     )
-    query = _FakeQuery("sessions:xc")
+    query = _FakeQuery(f"sessions:xc:{other['session_id']}")
 
     await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
 
@@ -320,7 +325,7 @@ async def test_confirming_archives_and_returns_to_the_default_session(tmp_path):
 @pytest.mark.asyncio
 async def test_the_permanent_default_session_cannot_be_archived(tmp_path):
     runtime, default, _other, _replies = _seeded(tmp_path)
-    query = _FakeQuery("sessions:xc")
+    query = _FakeQuery(f"sessions:xc:{default['session_id']}")
 
     await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
 
@@ -549,6 +554,132 @@ async def test_workbench_capture_turns_the_same_card_into_real_buttons(tmp_path)
         session=other["session_id"], context_generation=int(default["context_generation"]) + 1
     )
     assert store.require(menu.id, moved) is menu
+
+
+# ── the four reviewed P1s ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_archive_never_acts_on_a_session_the_user_did_not_see(tmp_path):
+    """The confirmation names its target; a moved channel re-confirms instead."""
+    runtime, default, other, _replies = _seeded(tmp_path)
+    runtime.session_store.bind_primary_session(
+        owner_id=OWNER, agent_id="arale", session_id=other["session_id"]
+    )
+
+    ask = _FakeQuery("sessions:x")
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(ask), None)
+    _text, kwargs = ask.last
+    token = next(
+        item for item in _callbacks(kwargs["reply_markup"]) if item.startswith("sessions:xc:")
+    )
+    assert token == f"sessions:xc:{other['session_id']}"
+
+    # The channel moves to another Session before the tap lands.
+    runtime.session_store.bind_primary_session(
+        owner_id=OWNER, agent_id="arale", session_id=default["session_id"]
+    )
+    confirm = _FakeQuery(token)
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(confirm), None)
+
+    assert runtime.session_store.get_session(other["session_id"])["status"] == "active"
+    assert runtime.session_store.get_session(default["session_id"])["status"] == "active"
+    text, _kwargs = confirm.last
+    assert "nothing was archived" in text
+
+
+@pytest.mark.asyncio
+async def test_the_telegram_card_redraws_the_session_it_just_switched_to(tmp_path):
+    """A callback is pinned to the card's Session; the card must not redraw it."""
+    runtime, default, other, _replies = _seeded(tmp_path)
+    query = _FakeQuery(f"sessions:u:{other['session_id']}")
+    update = _CallbackUpdate(query)
+    update._hashi_session_id = default["session_id"]
+    update._hashi_session_owner_id = OWNER
+    update._hashi_session_surface = "telegram"
+    update._hashi_session_channel_key = str(CHAT)
+
+    await runtime_session.sessions_callback(runtime, update, None)
+
+    text, _kwargs = query.last
+    header = text.split("<b>" + ui_language.tr("session.card.list") + "</b>")[0]
+    assert other["session_id"] in header
+    assert default["session_id"] not in header
+
+
+@pytest.mark.asyncio
+async def test_a_tap_cannot_reset_a_busy_backend(tmp_path, monkeypatch):
+    """One switch path: the button obeys the same busy guard as the command."""
+    runtime, default, other, replies = _seeded(tmp_path)
+    resets: list[str] = []
+
+    async def fake_reset(_runtime, *, reason):
+        resets.append(reason)
+        return reason
+
+    monkeypatch.setattr(runtime_session, "_reset_cli_backend", fake_reset)
+    runtime._backend_busy = lambda: True
+
+    await runtime.cmd_sessions(_update(), _context("use", other["session_id"]))
+    assert "blocked while a request is running" in replies[-1][0]
+
+    query = _FakeQuery(f"sessions:u:{other['session_id']}")
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(query), None)
+
+    text, _kwargs = query.last
+    assert "blocked while a request is running" in text
+    assert resets == []
+    assert (
+        runtime_session.current_session_for_update(runtime, _update())["session_id"]
+        == default["session_id"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_archived_paging_keeps_the_filter_and_numbers_match_the_command(
+    tmp_path, monkeypatch
+):
+    runtime, _default, other, _replies = _seeded(tmp_path)
+    monkeypatch.setattr(ui_language, "current_locale", lambda: "zh-CN")
+    # Archive first, then add Sessions: the archived one sorts last, so it lands
+    # on the second page and proves the filter survived the page turn.
+    runtime.session_store.archive_session(other["session_id"])
+    for index in range(7):
+        runtime.session_store.create_session(
+            owner_id=OWNER, agent_id="arale", title=f"Filler {index}"
+        )
+
+    show = _FakeQuery("sessions:a:1")
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(show), None)
+    _text, kwargs = show.last
+    token = next(
+        item for item in _callbacks(kwargs["reply_markup"]) if item.startswith("sessions:pg:")
+    )
+    # The page button carries the archived filter it was rendered under.
+    assert token.endswith(":1")
+
+    page = _FakeQuery(token)
+    await runtime_session.sessions_callback(runtime, _CallbackUpdate(page), None)
+    text, kwargs = page.last
+    # Page two is still the archived view: the archived Session is on it.
+    assert "Roadmap review" in text
+
+    active = runtime.session_store.list_sessions(owner_id=OWNER, agent_id="arale")
+    numbers = {row["title"]: index for index, row in enumerate(active, start=1)}
+    labels = _button_labels(kwargs["reply_markup"])
+    # A shown number is the number ``/sessions use <n>`` resolves to.
+    for title in ("Filler 1", "Filler 0"):
+        matches = [label for label in labels if label.endswith(title)]
+        assert matches, (title, labels)
+        prefix = matches[0].replace(title, "").strip().lstrip("✓ ").strip()
+        assert prefix == f"{numbers[title]}.", (title, prefix)
+    # The archived row carries no active number at all.
+    archived_labels = [label for label in labels if label.endswith("Roadmap review")]
+    assert archived_labels, labels
+    assert not any(ch.isdigit() for ch in archived_labels[0]), archived_labels
+    # Its state is the catalogue word, never the internal column value.
+    assert "已归档" in text
+    assert "archived" not in text.casefold()
 
 
 # ── wording ────────────────────────────────────────────────────────────────

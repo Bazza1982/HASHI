@@ -2784,6 +2784,8 @@
     "session.archive.title": "要归档这个会话吗？",
     "session.archive.consequence": "它的消息仍可查看，但当前通道会切回默认会话。",
     "session.archive.confirm_button": "确认归档",
+    "session.archive.changed": "当前通道已切到别的会话，所以没有归档任何内容。请重新点「归档」确认你现在看到的会话。",
+    "session.status.archived": "已归档",
     "session.archive.default_locked": "默认会话是永久会话，不能归档。",
     "session.memory.title": "长期记忆",
     "session.memory.now": "🧠 立即沉淀",

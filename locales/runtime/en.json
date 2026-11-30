@@ -2784,6 +2784,8 @@
     "session.archive.title": "Archive this Session?",
     "session.archive.consequence": "Its messages stay readable, but this channel moves to the default Session.",
     "session.archive.confirm_button": "Archive it",
+    "session.archive.changed": "This channel moved to another Session, so nothing was archived. Tap Archive again to confirm the Session you see now.",
+    "session.status.archived": "archived",
     "session.archive.default_locked": "The permanent default Session cannot be archived.",
     "session.memory.title": "Long-term memory",
     "session.memory.now": "🧠 Consolidate now",

@@ -2784,6 +2784,8 @@
     "session.archive.title": "要歸檔這個會話嗎？",
     "session.archive.consequence": "它的訊息仍可檢視，但目前通道會切回預設會話。",
     "session.archive.confirm_button": "確認歸檔",
+    "session.archive.changed": "目前通道已切到別的會話，所以沒有歸檔任何內容。請重新點「歸檔」確認你現在看到的會話。",
+    "session.status.archived": "已歸檔",
     "session.archive.default_locked": "預設會話是永久會話，不能歸檔。",
     "session.memory.title": "長期記憶",
     "session.memory.now": "🧠 立即沉澱",
