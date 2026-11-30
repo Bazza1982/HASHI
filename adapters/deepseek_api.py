@@ -669,8 +669,17 @@ class DeepSeekAdapter(OpenRouterAdapter):
         ]
 
     async def _call_api_once(self, payload, headers, on_stream_event) -> _APIResult:
+        request_kwargs: dict[str, Any] = {}
+        presend_timeout = self._provider_request_timeout(
+            getattr(self, "_presend_connect_timeout_s", None)
+        )
+        self._presend_connect_timeout_s = None
+        if presend_timeout is not None:
+            request_kwargs["timeout"] = presend_timeout
         _validate_deepseek_payload(payload)
-        response = await self.client.post(_DEEPSEEK_URL, json=payload, headers=headers)
+        response = await self.client.post(
+            _DEEPSEEK_URL, json=payload, headers=headers, **request_kwargs
+        )
         await _read_http_error_body(response)
         response.raise_for_status()
         try:
@@ -774,6 +783,13 @@ class DeepSeekAdapter(OpenRouterAdapter):
         )
 
     async def _stream_api_once(self, payload, headers, on_stream_event) -> _APIResult:
+        request_kwargs: dict[str, Any] = {}
+        presend_timeout = self._provider_request_timeout(
+            getattr(self, "_presend_connect_timeout_s", None)
+        )
+        self._presend_connect_timeout_s = None
+        if presend_timeout is not None:
+            request_kwargs["timeout"] = presend_timeout
         _validate_deepseek_payload(payload)
         text_chunks: list[str] = []
         reasoning_chunks: list[str] = []
@@ -814,7 +830,13 @@ class DeepSeekAdapter(OpenRouterAdapter):
         protocol_state["wire_evidence"] = wire_evidence
         inactivity_guard = self._new_her_v2_stream_inactivity_guard()
 
-        async with self.client.stream("POST", _DEEPSEEK_URL, json=payload, headers=headers) as response:
+        async with self.client.stream(
+            "POST",
+            _DEEPSEEK_URL,
+            json=payload,
+            headers=headers,
+            **request_kwargs,
+        ) as response:
             await _read_http_error_body(response)
             response.raise_for_status()
             transport_request_id = _provider_request_id(response)
