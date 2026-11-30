@@ -2096,6 +2096,7 @@ class FlexibleBackendManager:
                     "her-v2",
                     "codex-cli",
                     "claude-cli",
+                    "dsh-cli",
                 ):
                     tools_cfg = self._resolve_tools_config(backend_cfg_raw)
                     if tools_cfg:
