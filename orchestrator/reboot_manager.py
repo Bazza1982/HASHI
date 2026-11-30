@@ -61,6 +61,13 @@ REBOOT_DELAY_MIN_RECHECK_SECONDS = 0.05
 # A forced stop is confirmed by observation, never by the /stop reply alone.
 REBOOT_FORCE_STOP_CONFIRM_SECONDS = 20.0
 REBOOT_FORCE_STOP_POLL_SECONDS = 0.5
+# Core giving up on a /stop reply is not the stop having finished: the Worker
+# keeps running the command it already accepted. That stop's record is only
+# evidence once the stop itself comes to rest, so a hand-back that cannot wait
+# inline keeps reading the record for this long instead of trusting a mid-flight
+# snapshot.
+REBOOT_FORCE_SETTLE_POLL_SECONDS = 0.5
+REBOOT_FORCE_SETTLE_TIMEOUT_SECONDS = reboot_capture.CAPTURE_MAX_AGE_SECONDS
 
 
 def _read_captures(
@@ -91,6 +98,28 @@ def _read_captures(
             continue
         records[name] = payload
     return records, unfinished, missing
+
+
+def _settled_record(payload: Mapping[str, Any] | None) -> bool:
+    """A record whose stop has come to rest: it can no longer take work.
+
+    ``stopped`` is a stop that finished and ``incomplete`` one that failed and
+    said so. ``recording`` is a record that is still being written, so it may
+    grow: it says nothing final about what the stop removed.
+    """
+    if not isinstance(payload, Mapping):
+        return False
+    return str(payload.get("phase") or "") in {"stopped", "incomplete"}
+
+
+def _stop_may_still_run(exc: BaseException) -> bool:
+    """A reply we stopped waiting for, versus a stop that is gone.
+
+    A timeout only ends Core's local wait: the Worker is still executing the
+    command it accepted. Every other failure (a broken pipe, a dead Worker)
+    ends the stop itself, so its record cannot grow after this point.
+    """
+    return isinstance(exc, (TimeoutError, asyncio.TimeoutError))
 
 
 def _capture_payloads(
@@ -272,6 +301,9 @@ class RebootManager:
         self.active_operation = None
         self._delay_tasks: dict[str, asyncio.Task] = {}
         self._force_tasks: dict[str, asyncio.Task] = {}
+        # Stops that answered nothing but are still running: their hand-back
+        # stays open until the record says the stop has come to rest.
+        self._settle_tasks: dict[str, asyncio.Task] = {}
         self.delivery_task = None
         self.delivery_lock = asyncio.Lock()
         self.receipt_fault = False
@@ -730,6 +762,9 @@ class RebootManager:
                     self.active_operation = None
                 return False
             armed_targets.append(name)
+        # Targets whose /stop never answered: the Worker may still be removing
+        # work inside the record this operation armed.
+        may_still_run: dict[str, str] = {}
         for name in armed_targets:
             handle = handles.get(name)
             if handle is None:
@@ -742,10 +777,21 @@ class RebootManager:
                     # else, so a later user /stop cannot claim it.
                     session_metadata={"_hashi_reboot_operation_id": operation_id},
                 )
-            except Exception:
+            except Exception as exc:
                 # The rest of the targets are still stopped: the failure is kept
                 # as an unknown for this Agent, and the confirmation below still
                 # refuses a cutover over work that was never recorded.
+                if _stop_may_still_run(exc):
+                    # Core stopped waiting; the Worker did not stop working.
+                    # What its record says right now is a mid-flight snapshot.
+                    may_still_run[name] = type(exc).__name__
+                    bridge_logger.warning(
+                        "Reboot force: stop still running after the wait ended | "
+                        "operation=%s agent=%s",
+                        operation_id,
+                        name,
+                    )
+                    continue
                 unknown_targets[name] = _unknown_entry(
                     operation_id, name, "stop_request_failed"
                 )
@@ -762,15 +808,46 @@ class RebootManager:
         )
         recorded = _capture_payloads(records)
         # What an aborted cutover hands back: the finished records verbatim, and
-        # what the failed ones had already stored before the stop died.
+        # what the failed ones had already stored before the stop died. A stop
+        # that is still running is neither: its record can still grow, so this
+        # snapshot is not what it took. It is named as unsettled and handed back
+        # once, from the record the stop finally leaves behind.
         hand_back: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        deferred: dict[str, dict[str, Any]] = {}
         for name in armed_targets:
             if name in records:
                 hand_back[name] = _capture_payloads({name: records[name]})[name]
-            elif name in unfinished:
-                hand_back[name] = _recoverable_payload(
-                    operation_id, name, unfinished[name]
+                continue
+            payload = unfinished.get(name)
+            if name in may_still_run and not _settled_record(payload):
+                deferred[name] = dict(payload or {})
+                unknown_targets[name] = _unknown_entry(
+                    operation_id,
+                    name,
+                    "stop_unsettled",
+                    error=may_still_run[name],
+                    phase=(payload or {}).get("phase"),
+                    pending=_prompt_projection((payload or {}).get("pending") or ()),
+                    interrupted=_prompt_projection(
+                        (payload or {}).get("interrupted") or ()
+                    ),
+                    delayed=_prompt_projection(
+                        [
+                            *((payload or {}).get("delayed") or ()),
+                            *((payload or {}).get("delayed_planned") or ()),
+                        ]
+                    ),
                 )
+                hand_back[name] = {
+                    "pending": [],
+                    "delayed": [],
+                    "interrupted": [],
+                    "unconfirmed": [],
+                    "unknown": [unknown_targets[name]],
+                }
+                continue
+            if payload is not None:
+                hand_back[name] = _recoverable_payload(operation_id, name, payload)
         for name, entry in unknown_targets.items():
             hand_back.setdefault(name, {"unknown": [entry]})
         if missing:
@@ -794,6 +871,9 @@ class RebootManager:
             await self._hand_back_after_abort(
                 operation_id, hand_back, stop_targets, handles
             )
+            # A stop still running has no final record, so it always lands here:
+            # the cutover never proceeds over it, and its hand-back stays open.
+            self._watch_unsettled_stops(operation_id, deferred, handles)
             return False
         if stop_targets:
             # A target this operation never stopped cannot be confirmed stopped,
@@ -1299,6 +1379,184 @@ class RebootManager:
                 {"kind": "delayed", "entry": dict(entry), "reason": reason}
             )
         return resumed, unconfirmed
+
+    def _watch_unsettled_stops(
+        self,
+        operation_id: str,
+        deferred: Mapping[str, Mapping[str, Any]],
+        handles: Mapping[str, AgentRuntimeHandle],
+    ) -> None:
+        """Keep an unanswered stop's late work from being dropped.
+
+        The abort above could not prove what that stop took, so nothing was
+        handed back for it. The Worker is still running it: once its record
+        comes to rest, what it really removed is put back exactly once.
+        """
+        if not deferred:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        deadline = loop.time() + REBOOT_FORCE_SETTLE_TIMEOUT_SECONDS
+        for name in deferred:
+            key = f"{operation_id}|{name}"
+            task = loop.create_task(
+                self._settle_unsettled_stop(
+                    operation_id, name, handles.get(name), deadline
+                )
+            )
+            self._settle_tasks[key] = task
+            task.add_done_callback(
+                lambda _task, settle_key=key: self._settle_tasks.pop(settle_key, None)
+            )
+
+    async def _settle_unsettled_stop(
+        self,
+        operation_id: str,
+        name: str,
+        handle: AgentRuntimeHandle | None,
+        deadline: float,
+    ) -> None:
+        """Hand back what an unanswered stop took, once that stop comes to rest."""
+        bridge_home = getattr(getattr(self.kernel, "paths", None), "bridge_home", None)
+        path = reboot_capture.capture_path(bridge_home, operation_id, name)
+        loop = asyncio.get_running_loop()
+        payload: Mapping[str, Any] | None = None
+        while True:
+            payload = reboot_capture.read_capture(path) if path is not None else None
+            if _settled_record(payload):
+                break
+            if loop.time() >= deadline:
+                # Still running after every reasonable wait: what it may have
+                # taken stays unknown and its record stays on disk. A snapshot
+                # is never presented as the final answer.
+                bridge_logger.warning(
+                    "Reboot force: stop never settled, its work stays unknown | "
+                    "operation=%s agent=%s",
+                    operation_id,
+                    name,
+                )
+                self._record_late_restore(
+                    operation_id,
+                    name,
+                    {"settled": False, "reason": "stop_never_settled"},
+                )
+                return
+            await asyncio.sleep(REBOOT_FORCE_SETTLE_POLL_SECONDS)
+        if reboot_capture.is_complete(payload):
+            hand = _capture_payloads({name: payload})[name]
+        else:
+            hand = _recoverable_payload(operation_id, name, payload)
+        # What the abort recorded for every other Agent must survive this pass:
+        # only this Agent's entry is replaced by what its stop really took.
+        before = self._resume_manifest_agents(operation_id)
+        try:
+            totals = await self._resume_agents(
+                operation_id,
+                {name: hand},
+                handles={name: handle} if handle is not None else {},
+                discard_when_done=False,
+            )
+        except Exception:
+            bridge_logger.warning(
+                "Reboot force: late hand-back failed | operation=%s agent=%s",
+                operation_id,
+                name,
+            )
+            return
+        bridge_logger.info(
+            "Reboot force: work restored after the stop settled | operation=%s "
+            "agent=%s pending=%s delayed=%s turns=%s unconfirmed=%s",
+            operation_id,
+            name,
+            totals["pending"],
+            totals["delayed"],
+            totals["turns"],
+            totals["unconfirmed"],
+        )
+        self._record_late_restore(operation_id, name, dict(totals))
+        self._rewrite_manifest_agent(operation_id, name, totals, before)
+
+    def _record_late_restore(
+        self,
+        operation_id: str,
+        name: str,
+        result: Mapping[str, Any],
+    ) -> None:
+        """Name, on the receipt, what came back after the abort was reported."""
+        try:
+            current = self.receipts.get(operation_id) or {}
+        except (OSError, ValueError):
+            current = {}
+        late = dict(current.get("late_restore") or {})
+        late[name] = dict(result)
+        try:
+            self.receipts.update(operation_id, late_restore=late)
+        except (OSError, ValueError):
+            bridge_logger.warning(
+                "Reboot force: late hand-back not receipted | operation=%s agent=%s",
+                operation_id,
+                name,
+            )
+
+    def _resume_manifest_agents(self, operation_id: str) -> dict[str, Any]:
+        path = self._resume_manifest_path(operation_id)
+        if path is None or not path.exists():
+            return {}
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        agents = manifest.get("agents") if isinstance(manifest, Mapping) else None
+        return dict(agents) if isinstance(agents, Mapping) else {}
+
+    def _rewrite_manifest_agent(
+        self,
+        operation_id: str,
+        name: str,
+        totals: Mapping[str, int],
+        before: Mapping[str, Any],
+    ) -> None:
+        """Replace one Agent's manifest entry with what its stop really left."""
+        agents = dict(before)
+        agents.pop(name, None)
+        if int(totals.get("unconfirmed") or 0):
+            # Work that could not be put back stays named, exactly as it is now
+            # recorded: never dropped, never reported as restored.
+            residual = self._resume_manifest_agents(operation_id).get(name)
+            if not isinstance(residual, Mapping):
+                residual = before.get(name)
+            if isinstance(residual, Mapping):
+                agents[name] = residual
+        path = self._resume_manifest_path(operation_id)
+        if path is None:
+            return
+        try:
+            if not agents:
+                self._discard_resume_manifest(operation_id)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            staged = path.with_suffix(".tmp")
+            staged.write_text(
+                json.dumps(
+                    {
+                        "operation_id": operation_id,
+                        "phase": "stopped",
+                        "created_at": time.time(),
+                        "agents": agents,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.replace(staged, path)
+        except OSError:
+            bridge_logger.warning(
+                "Reboot force: late result not recorded in the manifest | "
+                "operation=%s agent=%s",
+                operation_id,
+                name,
+            )
 
     async def _disarm_captures(
         self,

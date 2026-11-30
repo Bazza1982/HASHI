@@ -775,6 +775,196 @@ async def test_one_unreachable_worker_does_not_abandon_the_other_targets(
     assert record["unknown_targets"] == ["mira"], "the receipt names the Agent to check"
 
 
+@pytest.mark.asyncio
+async def test_a_stop_that_was_only_not_awaited_still_gets_its_late_work_back(
+    tmp_path, monkeypatch
+):
+    """Regression: Core giving up on the /stop reply is not the stop finishing.
+
+    The manager completed the hand-back from a mid-flight record while the
+    Worker was still draining the queue, so the request that stop removed one
+    moment later reached neither the manifest nor the queue.  The record is read
+    again once the stop comes to rest, and what it really took is put back once.
+    """
+    kernel, manager, request = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REBOOT_FORCE_SETTLE_POLL_SECONDS",
+        0.01,
+        raising=False,
+    )
+    handle = kernel.runtimes[0]
+    handle.client.metadata["is_generating"] = True
+    handle.client.metadata["queue_depth"] = 1
+    release = asyncio.Event()
+    calls = _resuming(handle)
+    queued = {
+        "request_id": "req-late",
+        "chat_id": 42,
+        "prompt": "queued while stopping",
+    }
+
+    async def arm(operation_id, **_kwargs):
+        return {"armed": True, "operation_id": str(operation_id), "durable": True}
+
+    async def execute(text, *, source_channel, session_metadata=None, **_kwargs):
+        operation_id = str((session_metadata or {}).get("_hashi_reboot_operation_id"))
+        # The stop is inside its drain: armed, nothing removed yet.
+        _write_capture(tmp_path, operation_id, handle.name, {"phase": "recording"})
+
+        async def drain():
+            await release.wait()
+            _write_capture(tmp_path, operation_id, handle.name, {"pending": [queued]})
+            handle.client.metadata["is_generating"] = False
+            handle.client.metadata["queue_depth"] = 0
+
+        asyncio.ensure_future(drain())
+        raise TimeoutError("request 'runtime.slash' exceeded 1.0s")
+
+    handle.arm_reboot_capture = arm
+    handle.execute_slash_command = execute
+
+    accepted = manager.submit({**request, "force": True})
+    operation_id = accepted["record"]["id"]
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline:
+        record = manager.receipts.get(operation_id)
+        if record and record.get("status") == "rejected":
+            break
+        await asyncio.sleep(0.01)
+
+    record = manager.receipts.get(operation_id)
+    assert record["reason"] == "force_capture_unconfirmed"
+    assert calls == [], "a mid-flight record was handed back as if it were final"
+
+    release.set()
+    settle_deadline = loop.time() + 5.0
+    while loop.time() < settle_deadline:
+        current = manager.receipts.get(operation_id) or {}
+        if current.get("late_restore"):
+            break
+        await asyncio.sleep(0.02)
+
+    assert calls, (
+        "the request the stop removed after its reply timed out was never handed back"
+    )
+    assert [item["prompt"] for item in calls[-1]["pending"]] == [
+        "queued while stopping"
+    ]
+    record = manager.receipts.get(operation_id)
+    assert record["late_restore"]["zelda"]["pending"] == 1
+    assert _capture_file(tmp_path, operation_id).exists() is False
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_never_settles_leaves_its_record_instead_of_guessing(
+    tmp_path, monkeypatch
+):
+    """A stop that never comes to rest is unknown, not restored: its record stays
+    on disk and the Agent stays named instead of a snapshot being called final."""
+    kernel, manager, request = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REBOOT_FORCE_SETTLE_POLL_SECONDS",
+        0.01,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REBOOT_FORCE_SETTLE_TIMEOUT_SECONDS",
+        0.05,
+        raising=False,
+    )
+    handle = kernel.runtimes[0]
+    handle.client.metadata["is_generating"] = True
+    calls = _resuming(handle)
+    recorded = {
+        "request_id": "req-partial",
+        "chat_id": 42,
+        "prompt": "recorded but not final",
+    }
+
+    async def arm(operation_id, **_kwargs):
+        return {"armed": True, "operation_id": str(operation_id), "durable": True}
+
+    async def execute(text, *, source_channel, session_metadata=None, **_kwargs):
+        operation_id = str((session_metadata or {}).get("_hashi_reboot_operation_id"))
+        # Written by the stop before it removed anything, and still growing.
+        _write_capture(
+            tmp_path,
+            operation_id,
+            handle.name,
+            {"pending": [recorded], "phase": "recording"},
+        )
+        raise TimeoutError("request 'runtime.slash' exceeded 1.0s")
+
+    handle.arm_reboot_capture = arm
+    handle.execute_slash_command = execute
+
+    accepted = manager.submit({**request, "force": True})
+    operation_id = accepted["record"]["id"]
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline:
+        record = manager.receipts.get(operation_id)
+        if record and record.get("status") == "rejected":
+            break
+        await asyncio.sleep(0.01)
+    assert calls == [], "an unconfirmed snapshot was handed back as final"
+    watchers = list(getattr(manager, "_settle_tasks", {}).values())
+    assert watchers, "the stop that never answered was not watched"
+    await asyncio.gather(*watchers)
+
+    assert _capture_file(tmp_path, operation_id).exists()
+    record = manager.receipts.get(operation_id)
+    assert record["late_restore"]["zelda"]["reason"] == "stop_never_settled"
+    manifest = json.loads(_manifests(tmp_path)[0].read_text(encoding="utf-8"))
+    assert manifest["agents"]["zelda"]["unknown"][0]["reason"] == "stop_unsettled"
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_stop_whose_record_is_final_still_cuts_over(
+    tmp_path, monkeypatch
+):
+    """Only a record that can still grow is deferred: a stop that already finished
+    writing must not be turned into an unknown just because its reply was late."""
+    kernel, manager, request = _setup(tmp_path, monkeypatch)
+    handle = kernel.runtimes[0]
+    handle.client.metadata["is_generating"] = True
+    handle.client.metadata["queue_depth"] = 1
+    calls = _resuming(handle)
+    queued = {
+        "request_id": "req-done",
+        "chat_id": 42,
+        "prompt": "already drained",
+    }
+
+    async def arm(operation_id, **_kwargs):
+        return {"armed": True, "operation_id": str(operation_id), "durable": True}
+
+    async def execute(text, *, source_channel, session_metadata=None, **_kwargs):
+        operation_id = str((session_metadata or {}).get("_hashi_reboot_operation_id"))
+        handle.client.metadata["is_generating"] = False
+        handle.client.metadata["queue_depth"] = 0
+        _write_capture(tmp_path, operation_id, handle.name, {"pending": [queued]})
+        raise TimeoutError("request 'runtime.slash' exceeded 1.0s")
+
+    handle.arm_reboot_capture = arm
+    handle.execute_slash_command = execute
+
+    manager.submit({**request, "force": True})
+    await asyncio.sleep(0.25)
+
+    assert kernel.shutdown_event.is_set()
+    assert not getattr(manager, "_settle_tasks", {}), (
+        "a finished record was treated as in flight"
+    )
+    assert calls == [], "a stop that finished is not handed back a second time"
+    assert kernel._restart_request["resume_manifest"] == str(
+        _manifests(tmp_path)[0]
+    )
+    manifest = json.loads(_manifests(tmp_path)[0].read_text(encoding="utf-8"))
+    assert manifest["agents"]["zelda"]["pending"][0]["prompt"] == "already drained"
+
+
 def test_parser_accepts_force_alongside_delay():
     from orchestrator.runtime_reboot import parse_request
 
