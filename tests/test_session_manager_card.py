@@ -721,7 +721,7 @@ def _workbench_metadata(session, *, generation=None, owner=OWNER):
     }
 
 
-async def _workbench_open(runtime, session):
+async def _workbench_open(runtime, session, *, durable=False):
     from orchestrator.command_interaction_bridge import dispatch_command_interaction
 
     return await dispatch_command_interaction(
@@ -734,11 +734,11 @@ async def _workbench_open(runtime, session):
             "ui_locale": "en",
             "command": "/sessions",
         },
-        _workbench_metadata(session),
+        {**_workbench_metadata(session), "_durable_command_invocation": durable},
     )
 
 
-async def _workbench_act(runtime, session, menu, label):
+async def _workbench_act(runtime, session, menu, label, *, durable=False):
     from orchestrator.command_interaction_bridge import dispatch_command_interaction
 
     button = next(
@@ -757,7 +757,7 @@ async def _workbench_act(runtime, session, menu, label):
             "revision": int(menu["revision"]),
             "button_id": button["button_id"],
         },
-        _workbench_metadata(session),
+        {**_workbench_metadata(session), "_durable_command_invocation": durable},
     )
 
 
@@ -814,6 +814,12 @@ async def test_workbench_archive_acts_on_the_session_the_user_opened(tmp_path):
     assert confirmed["ok"] is True, confirmed
     assert store.get_session(other["session_id"])["status"] == "archived"
     assert store.get_session(default["session_id"])["status"] == "active"
+    stored_cards = [
+        message for message in store.messages(other["session_id"], owner_id=OWNER)
+        if (message.get("message_context") or {}).get("command_ui")
+    ]
+    assert len(stored_cards) == 1
+    assert stored_cards[0]["text"] == confirmed["messages"][-1]["text"]
 
 
 @pytest.mark.asyncio
@@ -825,19 +831,52 @@ async def test_a_workbench_switch_publishes_the_session_it_moved_to(tmp_path):
         owner_id=OWNER, agent_id="arale", session_id=default["session_id"]
     )
 
-    opened = await _workbench_open(runtime, default)
+    opened = await _workbench_open(runtime, default, durable=True)
+    original = opened["messages"][-1]
     switched = await _workbench_act(
-        runtime, default, opened["messages"][-1]["command_ui"], other["title"]
+        runtime, default, original["command_ui"], other["title"], durable=True
     )
 
     assert switched["ok"] is True, switched
-    assert store.get_session(other["session_id"])["context_generation"] >= 1
+    active = store.get_session(other["session_id"])
     assert switched["active_session"] == {
         "session_id": other["session_id"],
-        "context_generation": int(
-            store.get_session(other["session_id"])["context_generation"]
-        ),
+        "context_generation": int(active["context_generation"]),
     }
+    switched_card = switched["messages"][-1]
+    assert switched_card["message_ref"] == original["message_ref"]
+    refreshed = await _workbench_act(
+        runtime, active, switched_card["command_ui"], "Refresh", durable=True
+    )
+    assert refreshed["ok"] is True, refreshed
+    refreshed_card = refreshed["messages"][-1]
+    assert refreshed_card["message_ref"] == original["message_ref"]
+    assert other["title"] in refreshed_card["text"]
+
+    asked = await _workbench_act(
+        runtime, active, refreshed_card["command_ui"], "Archive", durable=True
+    )
+    confirmation = asked["messages"][-1]
+    assert other["title"] in confirmation["text"]
+    origin_cards = [
+        message for message in store.messages(default["session_id"], owner_id=OWNER)
+        if (message.get("message_context") or {}).get("command_ui")
+    ]
+    assert len(origin_cards) == 1, origin_cards
+    assert origin_cards[0]["text"] == confirmation["text"]
+    assert not any(
+        (message.get("message_context") or {}).get("command_ui")
+        for message in store.messages(other["session_id"], owner_id=OWNER)
+    )
+
+    accepted = await _workbench_act(
+        runtime, active, confirmation["command_ui"], "Archive it", durable=True
+    )
+    assert accepted["ok"] is True, accepted
+    assert accepted["messages"][-1]["message_ref"] == original["message_ref"]
+    assert accepted["active_session"]["session_id"] == default["session_id"]
+    assert store.get_session(other["session_id"])["status"] == "archived"
+    assert store.get_session(default["session_id"])["status"] == "active"
 
 
 @pytest.mark.asyncio

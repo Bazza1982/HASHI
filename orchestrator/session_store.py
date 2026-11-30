@@ -5550,6 +5550,7 @@ class SessionStore:
         text: str,
         message_context: Mapping[str, Any],
         content_format: str | None = None,
+        allow_archived: bool = False,
     ) -> dict[str, Any]:
         """Update one non-semantic UI row and make its revision poll-visible."""
 
@@ -5584,13 +5585,15 @@ class SessionStore:
                 """
                 SELECT * FROM sessions
                 WHERE session_id = ? AND instance_id = ? AND owner_id = ?
-                  AND agent_id = ? AND status = 'active'
+                  AND agent_id = ?
+                  AND (status = 'active' OR (? AND status = 'archived'))
                 """,
                 (
                     str(session_id),
                     self.instance_id,
                     str(owner_id),
                     str(agent_id).lower(),
+                    bool(allow_archived),
                 ),
             ).fetchone()
             if session is None:

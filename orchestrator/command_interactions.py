@@ -186,6 +186,7 @@ class Menu:
     actions: dict = field(default_factory=dict)
     closed: bool = False
     presentation_message_id: str | None = None
+    presentation_session_id: str | None = None
     # Only the Session manager sets this: its own buttons switch the Session
     # and generation a menu is otherwise pinned to, and the card must survive
     # that switch instead of expiring mid-use.
@@ -544,8 +545,11 @@ class CapturedMessage:
 
     def _hashi_bind_presentation_message(self, record: Mapping[str, Any] | None):
         message_id = str((record or {}).get("message_id") or "").strip()
-        if message_id:
+        if message_id and self.menu.presentation_message_id is None:
             self.menu.presentation_message_id = message_id
+            self.menu.presentation_session_id = str(
+                (record or {}).get("session_id") or self.capture.binding.session
+            )
 
     async def reply_text(self, text, **kwargs):
         return await self.capture.capture_send(self.chat_id, text, **kwargs)
