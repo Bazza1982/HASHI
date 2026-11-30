@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 import traceback
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from types import ModuleType
@@ -680,19 +680,30 @@ def build_source_manifest_from_entries(
     )
 
 
-def build_source_manifest(
-    module_names: list[str] | tuple[str, ...],
+def _collect_source_closure(
+    module_names: Iterable[str],
     *,
     code_root: Path,
     modules: Mapping[str, ModuleType] | None = None,
-) -> SourceManifest:
+    source_index: Mapping[str, Path] | None = None,
+    known: Iterable[str] = (),
+) -> tuple[list[SourceEntry], dict[str, set[str]], set[str]]:
+    """Parse one function closure once and keep the dependency graph it used.
+
+    The dependency graph is returned with the entries so a later frame that
+    discovers extra modules can re-order the union without re-parsing the
+    closure it already has.
+    """
+
     root = Path(code_root).resolve()
-    source_index = _function_source_index(root)
+    index = _function_source_index(root) if source_index is None else source_index
     entries: list[SourceEntry] = []
     dependencies: dict[str, set[str]] = {}
     missing: list[str] = []
     pending = sorted(set(module_names), key=function_module_order_key)
-    visited: set[str] = set()
+    # Modules an earlier parse already qualified keep their entry and their
+    # graph edges; a delta parse must not read them again.
+    visited: set[str] = set(known)
     while pending:
         name = pending.pop(0)
         if name in visited:
@@ -700,7 +711,7 @@ def build_source_manifest(
         visited.add(name)
         if not is_function_module_name(name):
             continue
-        path = _module_source_path(name, root, modules, source_index)
+        path = _module_source_path(name, root, modules, index)
         if path is None:
             missing.append(name)
             continue
@@ -724,11 +735,11 @@ def build_source_manifest(
             name,
             path,
             code_root=root,
-            source_index=source_index,
+            source_index=index,
             tree=tree,
         )
         dependencies[name] = _module_scope_dependencies(
-            entries[-1], code_root=root, available=set(source_index), tree=tree,
+            entries[-1], code_root=root, available=set(index), tree=tree,
         )
         pending.extend(
             sorted(
@@ -740,17 +751,112 @@ def build_source_manifest(
         raise FunctionGenerationError(
             f"Candidate function modules have no project source: {sorted(missing)}"
         )
+    return entries, dependencies, visited
+
+
+def _assemble_source_manifest(
+    entries: list[SourceEntry],
+    dependencies: Mapping[str, set[str]],
+    visited: set[str],
+    *,
+    code_root: Path,
+) -> SourceManifest:
+    # A legacy shared generation can only qualify an Agent Worker closure.
+    # Keep that closure compatible with its historical asset rules so the
+    # new Worker can request the one-time Core handoff. The Core-qualified
+    # whole-Function release explicitly seeds ``remote.main`` and therefore
+    # requires and fingerprints the Remote/restart launcher chain.
     return build_source_manifest_from_entries(
-        _order_source_entries(entries, root, dependencies=dependencies),
-        # A legacy shared generation can only qualify an Agent Worker closure.
-        # Keep that closure compatible with its historical asset rules so the
-        # new Worker can request the one-time Core handoff. The Core-qualified
-        # whole-Function release explicitly seeds ``remote.main`` and therefore
-        # requires and fingerprints the Remote/restart launcher chain.
+        _order_source_entries(entries, code_root, dependencies=dependencies),
         assets=_asset_entries(
-            root,
+            code_root,
             require_lifecycle_assets="remote.main" in visited,
         ),
+    )
+
+
+def build_source_manifest(
+    module_names: list[str] | tuple[str, ...],
+    *,
+    code_root: Path,
+    modules: Mapping[str, ModuleType] | None = None,
+) -> SourceManifest:
+    entries, dependencies, visited = _collect_source_closure(
+        module_names,
+        code_root=code_root,
+        modules=modules,
+    )
+    return _assemble_source_manifest(
+        entries, dependencies, visited, code_root=Path(code_root).resolve()
+    )
+
+
+def build_source_manifest_with_dependencies(
+    module_names: Iterable[str],
+    *,
+    code_root: Path,
+    modules: Mapping[str, ModuleType] | None = None,
+) -> tuple[SourceManifest, dict[str, tuple[str, ...]]]:
+    """Build one closure and hand back the dependency graph that ordered it."""
+
+    root = Path(code_root).resolve()
+    entries, dependencies, visited = _collect_source_closure(
+        module_names,
+        code_root=root,
+        modules=modules,
+    )
+    manifest = _assemble_source_manifest(entries, dependencies, visited, code_root=root)
+    return manifest, {
+        name: tuple(sorted(values)) for name, values in dependencies.items()
+    }
+
+
+def extend_source_manifest(
+    manifest: SourceManifest,
+    discovered_module_names: Iterable[str],
+    *,
+    code_root: Path,
+    dependencies: Mapping[str, Iterable[str]],
+) -> SourceManifest:
+    """Qualify a wider runtime closure by parsing only the modules it added.
+
+    ``dependencies`` is the graph the original parse used. The union is
+    re-ordered with that graph, so the result is the manifest a full parse of
+    the union would have produced, while the closure itself is parsed once.
+    """
+
+    root = Path(code_root).resolve()
+    known = set(manifest.module_names)
+    covered = set(dependencies)
+    if not known <= covered:
+        raise FunctionGenerationError(
+            "Qualified closure was handed an incomplete dependency graph"
+        )
+    added = {
+        str(name)
+        for name in discovered_module_names
+        if str(name) not in known and is_function_module_name(str(name))
+    }
+    if not added:
+        return manifest
+    extra_entries, extra_dependencies, visited_extra = _collect_source_closure(
+        tuple(sorted(added, key=function_module_order_key)),
+        code_root=root,
+        known=known,
+    )
+    merged_dependencies: dict[str, set[str]] = {
+        name: set(values) for name, values in dependencies.items()
+    }
+    merged_dependencies.update(extra_dependencies)
+    merged_entries = [
+        *manifest.entries,
+        *(entry for entry in extra_entries if entry.module not in known),
+    ]
+    return _assemble_source_manifest(
+        merged_entries,
+        merged_dependencies,
+        known | visited_extra,
+        code_root=root,
     )
 
 
@@ -959,16 +1065,26 @@ def run_candidate_probe(
     expected_runtime: RuntimeFingerprint,
     timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
     expected_manifest: SourceManifest | None = None,
+    expected_dependencies: Mapping[str, Iterable[str]] | None = None,
 ) -> CandidateProbeReceipt:
     payload = {
         "code_root": str(Path(code_root).resolve()),
         "module_names": list(module_names),
         "expected_runtime": expected_runtime.to_dict(),
         # Core already parsed this closure once.  Handing it to the isolated
-        # Worker lets the probe re-hash bytes instead of rebuilding the same
-        # AST graph, whenever the runtime import closure stays inside it.
+        # Worker, together with the dependency graph that ordered it, lets the
+        # probe re-hash the same bytes, or parse only the modules a dynamic
+        # import added, instead of rebuilding the closure a second time.
         "expected_manifest": (
             expected_manifest.to_dict() if expected_manifest is not None else None
+        ),
+        "expected_dependencies": (
+            {
+                name: list(values)
+                for name, values in expected_dependencies.items()
+            }
+            if expected_dependencies is not None
+            else None
         ),
         "probe_entrypoint": json.loads(
             (Path(code_root) / "runtime-entry.json").read_text(encoding="utf-8"))["candidate_probe"],
@@ -1067,9 +1183,9 @@ def probe_function_generation(
     # the single deterministic qualification path for both cases.
     if module_names is not None:
         requested.update(module_names)
-    initial_manifest = timed(
+    initial_manifest, initial_dependencies = timed(
         "initial_manifest",
-        build_source_manifest,
+        build_source_manifest_with_dependencies,
         tuple(sorted(requested, key=function_module_order_key)),
         code_root=code_root,
     )
@@ -1088,6 +1204,9 @@ def probe_function_generation(
         # Reuse the manifest just built here instead of parsing it again inside
         # the isolated Worker.
         expected_manifest=initial_manifest,
+        # The graph that ordered it. A wider runtime closure is re-ordered from
+        # this graph after parsing only the modules it added.
+        expected_dependencies=initial_dependencies,
     )
     if timing_callback is not None:
         for name, elapsed_ms in receipt.stage_timings_ms:
@@ -1183,10 +1302,13 @@ def probe_candidate_payload(payload: dict) -> dict:
         # instead of rebuilding an identical AST graph: the drift check stays,
         # the second full parse disappears.
         reused = None
+        delta_modules = 0
         expected_mapping = payload.get("expected_manifest")
+        dependencies_mapping = payload.get("expected_dependencies")
         if isinstance(expected_mapping, Mapping):
             adopted = SourceManifest.from_mapping(expected_mapping)
-            if set(expanded) <= set(adopted.module_names):
+            qualified = set(adopted.module_names)
+            if set(expanded) <= qualified:
                 timed(
                     "manifest_bytes",
                     verify_qualified_manifest_bytes,
@@ -1194,6 +1316,38 @@ def probe_candidate_payload(payload: dict) -> dict:
                     code_root=code_root,
                 )
                 reused = adopted
+            elif isinstance(dependencies_mapping, Mapping) and qualified <= set(
+                dependencies_mapping
+            ):
+                # A dynamic import widened the closure.  Parse only the added
+                # modules and re-order the union from Core's graph: the closure
+                # itself is parsed once.  Core re-hashes every byte of the
+                # result in ``adopt_expanded_probe_closure``.
+                delta_modules = len(set(expanded) - qualified)
+                reused = timed(
+                    "manifest_delta",
+                    extend_source_manifest,
+                    adopted,
+                    tuple(expanded),
+                    code_root=code_root,
+                    dependencies={
+                        str(name): tuple(str(value) for value in values)
+                        for name, values in dependencies_mapping.items()
+                    },
+                )
+        if reused is None and isinstance(expected_mapping, Mapping):
+            # Core's manifest could not be reused or extended.  Qualification is
+            # still correct, but this costs a second full parse, so make the
+            # cause visible instead of paying it silently on every reboot.
+            logger.warning(
+                "Function qualification could not reuse the Core source manifest "
+                "(%s modules discovered, %s qualified, dependency graph %s)",
+                len(set(expanded)),
+                len(expected_mapping.get("entries") or ()),
+                "missing"
+                if not isinstance(dependencies_mapping, Mapping)
+                else "incomplete",
+            )
         manifest = (
             reused
             if reused is not None
@@ -1215,9 +1369,13 @@ def probe_candidate_payload(payload: dict) -> dict:
             # Core re-derives this digest from the entries and re-hashes every
             # byte; shipping it only removes a redundant third AST pass.
             "manifest": manifest.to_dict(),
-            # True when the probe re-hashed Core's manifest instead of parsing
-            # the same closure a second time.
+            # True when the probe re-hashed Core's manifest, or parsed only the
+            # modules a dynamic import added, instead of parsing the closure a
+            # second time.
             "manifest_reused": reused is not None,
+            # How many modules the delta parse covered; 0 when Core's manifest
+            # already covered the runtime closure.
+            "manifest_delta_modules": delta_modules,
             "runtime": runtime.to_dict(),
             "probe_pid": os.getpid(),
             "source_commit": source_commit,

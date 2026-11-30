@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import dataclasses
 import json
@@ -394,7 +394,14 @@ def test_default_hot_probe_uses_release_roots_with_existing_agent_config(monkeyp
     )
     seen = {}
 
-    def probe_runner(*, code_root, module_names, expected_runtime, expected_manifest=None):
+    def probe_runner(
+        *,
+        code_root,
+        module_names,
+        expected_runtime,
+        expected_manifest=None,
+        expected_dependencies=None,
+    ):
         seen["module_names"] = tuple(module_names)
         manifest = build_source_manifest(module_names, code_root=code_root)
         return CandidateProbeReceipt(
@@ -717,9 +724,11 @@ def test_expanded_probe_closure_skips_the_third_ast_pass_and_verifies_bytes(
 
     def counting(*_args, **_kwargs):
         builds.append(1)
-        return initial
+        return initial, {}
 
-    monkeypatch.setattr(function_generation, "build_source_manifest", counting)
+    monkeypatch.setattr(
+        function_generation, "build_source_manifest_with_dependencies", counting
+    )
     monkeypatch.setattr(
         function_generation, "verify_manifest_source_commit", lambda *_a, **_k: "f" * 40
     )
@@ -788,16 +797,23 @@ def _stub_runtime_fingerprint() -> RuntimeFingerprint:
 
 
 def _count_full_manifest_builds(monkeypatch):
-    """Count real ``build_source_manifest`` calls made by parent and probe."""
+    """Record every closure parse, as ``(seeds, parsed module count)``.
 
-    builds = []
-    real_build = function_generation.build_source_manifest
+    The closure is parsed through ``_collect_source_closure``; counting it
+    (rather than the public wrapper) proves no module is parsed twice, whether
+    the parse happened in Core or inside the isolated probe.
+    """
+
+    builds: list[tuple[tuple[str, ...], int]] = []
+    real_collect = function_generation._collect_source_closure
 
     def counting(module_names, **kwargs):
-        builds.append(tuple(module_names))
-        return real_build(module_names, **kwargs)
+        seeds = tuple(module_names)
+        entries, dependencies, visited = real_collect(seeds, **kwargs)
+        builds.append((seeds, len(entries)))
+        return entries, dependencies, visited
 
-    monkeypatch.setattr(function_generation, "build_source_manifest", counting)
+    monkeypatch.setattr(function_generation, "_collect_source_closure", counting)
     return builds
 
 
@@ -895,7 +911,14 @@ def test_qualification_counts_one_full_manifest_on_the_parent_side(
     _stub_probe_process(monkeypatch, loaded_modules=lambda: tuple(discovered["modules"]))
     stages = []
 
-    def probe_runner(*, code_root, module_names, expected_runtime, expected_manifest=None):
+    def probe_runner(
+        *,
+        code_root,
+        module_names,
+        expected_runtime,
+        expected_manifest=None,
+        expected_dependencies=None,
+    ):
         discovered["modules"] = tuple(expected_manifest.module_names)
         result = function_generation.probe_candidate_payload(
             {
@@ -904,6 +927,11 @@ def test_qualification_counts_one_full_manifest_on_the_parent_side(
                 "expected_runtime": expected_runtime.to_dict(),
                 "expected_manifest": (
                     expected_manifest.to_dict() if expected_manifest is not None else None
+                ),
+                "expected_dependencies": (
+                    {name: list(values) for name, values in expected_dependencies.items()}
+                    if expected_dependencies is not None
+                    else None
                 ),
             }
         )
@@ -929,6 +957,7 @@ def test_qualification_counts_one_full_manifest_on_the_parent_side(
     )
 
     assert len(builds) == 1, builds
+    assert builds[0][1] == 2, builds
     assert "initial_manifest" in stages
     assert "isolated_probe.manifest_bytes" in stages
     assert "isolated_probe.manifest" not in stages
@@ -939,17 +968,99 @@ def test_qualification_counts_one_full_manifest_on_the_parent_side(
     }
 
 
-def test_expanded_probe_closure_is_the_documented_two_build_stage_boundary(
+def test_qualification_parses_the_closure_once_and_only_the_delta_again(
     tmp_path,
     monkeypatch,
 ):
-    """A wider runtime closure still costs a second build (declared stage scope)."""
+    """End-to-end: a dynamic import costs a delta parse, never a second pass."""
+
+    code_root = tmp_path / "code"
+    _write_demo_tree(code_root, names=("demo", "dep", "dynamic"))
+    runtime = _stub_runtime_fingerprint()
+    monkeypatch.setattr(
+        function_generation,
+        "FUNCTION_GENERATION_ENTRYPOINTS",
+        ("orchestrator.demo", "orchestrator.dep"),
+    )
+    monkeypatch.setattr(function_generation, "FUNCTION_MANAGER_SPECS", ())
+    monkeypatch.setattr(function_generation, "BUNDLED_OBSERVERS", {})
+    builds = _count_full_manifest_builds(monkeypatch)
+    discovered = {"modules": ()}
+    _stub_probe_process(monkeypatch, loaded_modules=lambda: tuple(discovered["modules"]))
+    stages = []
+
+    def probe_runner(
+        *,
+        code_root,
+        module_names,
+        expected_runtime,
+        expected_manifest=None,
+        expected_dependencies=None,
+    ):
+        discovered["modules"] = tuple(expected_manifest.module_names) + (
+            "orchestrator.dynamic",
+        )
+        result = function_generation.probe_candidate_payload(
+            {
+                "code_root": str(code_root),
+                "module_names": list(module_names),
+                "expected_runtime": expected_runtime.to_dict(),
+                "expected_manifest": (
+                    expected_manifest.to_dict() if expected_manifest is not None else None
+                ),
+                "expected_dependencies": (
+                    {name: list(values) for name, values in expected_dependencies.items()}
+                    if expected_dependencies is not None
+                    else None
+                ),
+            }
+        )
+        assert result["ok"], result
+        assert result["manifest_reused"] is True
+        assert result["manifest_delta_modules"] == 1
+        return CandidateProbeReceipt(
+            generation_id=result["generation_id"],
+            module_names=tuple(result["module_names"]),
+            runtime=expected_runtime,
+            probe_pid=os.getpid(),
+            source_commit=result["source_commit"],
+            manifest=SourceManifest.from_mapping(result["manifest"]),
+            stage_timings_ms=tuple(result["stage_timings_ms"].items()),
+        )
+
+    generation = probe_function_generation(
+        types.SimpleNamespace(
+            paths=types.SimpleNamespace(code_root=code_root),
+            runtime_fingerprint=runtime,
+        ),
+        probe_runner=probe_runner,
+        timing_callback=lambda name, _elapsed: stages.append(name),
+    )
+
+    # Core parsed the two-module closure; the probe parsed the one module a
+    # dynamic import added. No module was parsed twice and no closure third time.
+    assert [count for _seeds, count in builds] == [2, 1], builds
+    assert "initial_manifest" in stages
+    assert "isolated_probe.manifest_delta" in stages
+    assert "isolated_probe.manifest" not in stages
+    assert "final_manifest" not in stages
+    assert set(generation.manifest.module_names) == {
+        "orchestrator.demo",
+        "orchestrator.dep",
+        "orchestrator.dynamic",
+    }
+    assert generation.manifest == build_source_manifest(
+        ("orchestrator.demo", "orchestrator.dep", "orchestrator.dynamic"),
+        code_root=code_root,
+    )
+
+
+def test_probe_without_the_dependency_graph_still_qualifies(tmp_path, monkeypatch):
+    """An older Core hands no graph: the probe falls back to a full parse."""
 
     code_root = tmp_path / "code"
     _write_demo_tree(code_root, names=("demo", "extra"))
     manifest = build_source_manifest(("orchestrator.demo",), code_root=code_root)
-    assert "orchestrator.extra" not in manifest.module_names
-    builds = _count_full_manifest_builds(monkeypatch)
     _stub_probe_process(
         monkeypatch,
         loaded_modules=tuple(manifest.module_names) + ("orchestrator.extra",),
@@ -966,5 +1077,53 @@ def test_expanded_probe_closure_is_the_documented_two_build_stage_boundary(
 
     assert result["ok"], result
     assert result["manifest_reused"] is False
+    assert result["manifest_delta_modules"] == 0
     assert "manifest" in result["stage_timings_ms"]
-    assert len(builds) == 1  # the probe only; the parent build happened above
+    union = build_source_manifest(
+        ("orchestrator.demo", "orchestrator.extra"), code_root=code_root
+    )
+    assert SourceManifest.from_mapping(result["manifest"]) == union
+
+
+def test_expanded_probe_closure_parses_only_the_added_modules(tmp_path, monkeypatch):
+    """A wider runtime closure costs a delta parse, never a second full parse."""
+
+    code_root = tmp_path / "code"
+    _write_demo_tree(code_root, names=("demo", "extra"))
+    manifest, dependencies = function_generation.build_source_manifest_with_dependencies(
+        ("orchestrator.demo",), code_root=code_root
+    )
+    assert "orchestrator.extra" not in manifest.module_names
+    builds = _count_full_manifest_builds(monkeypatch)
+    _stub_probe_process(
+        monkeypatch,
+        loaded_modules=tuple(manifest.module_names) + ("orchestrator.extra",),
+    )
+
+    result = function_generation.probe_candidate_payload(
+        {
+            "code_root": str(code_root),
+            "module_names": list(manifest.module_names),
+            "expected_runtime": _stub_runtime_fingerprint().to_dict(),
+            "expected_manifest": manifest.to_dict(),
+            "expected_dependencies": {
+                name: list(values) for name, values in dependencies.items()
+            },
+        }
+    )
+
+    assert result["ok"], result
+    assert result["manifest_reused"] is True
+    assert result["manifest_delta_modules"] == 1
+    assert "manifest" not in result["stage_timings_ms"]
+    assert "manifest_delta" in result["stage_timings_ms"]
+    # Only the added module was parsed; the closure Core already parsed was not
+    # parsed again.
+    assert [count for _seeds, count in builds] == [1], builds
+
+    # The delta result is exactly what a full parse of the union produces, so
+    # the generation digest cannot drift from the artifact a rebuild would make.
+    union = build_source_manifest(
+        ("orchestrator.demo", "orchestrator.extra"), code_root=code_root
+    )
+    assert SourceManifest.from_mapping(result["manifest"]) == union
