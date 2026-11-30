@@ -33,6 +33,17 @@ VALID_PANELS = frozenset({PANEL_AGENT, PANEL_GLOBAL})
 
 CATALOG_CONTRACT = {"type": "hashi.command-catalog", "version": 1}
 
+#: What a catalog publisher guarantees about its own command boundary.
+#:
+#: The catalog contract itself stays at version 1: every field a client already
+#: reads keeps its meaning.  What changed is that a catalog alone no longer
+#: implies the publisher *enforces* the panel a command was declared for.  An
+#: instance publishes ``command_panel_scope`` only when its command channel
+#: actually judges the declared panel before running anything, so a client can
+#: open a panel that would be honoured instead of one it merely hopes about.
+CAPABILITY_PANEL_SCOPE = "command_panel_scope"
+CATALOG_CAPABILITIES = (CAPABILITY_PANEL_SCOPE,)
+
 # Template placeholder for "the Agent this panel is scoped to".  An action that
 # carries it is bound to the panel's own Agent: the frontend substitutes the
 # Agent id it is showing, and the backend refuses an Agent-panel invocation
@@ -674,6 +685,31 @@ def check_panel_agent_target(
     return None
 
 
+def check_panel_scope_line(
+    command_line: str,
+    panel: str,
+    agent_id: str | None = None,
+) -> str | None:
+    """Judge one slash command *line* against a panel.
+
+    The command channels that accept a client-declared ``panel_scope`` receive a
+    whole slash line, not a name plus argument list.  Re-parse it here first so
+    the judgement runs on exactly the form the executor will parse: whitespace
+    must not hide a global-only variant, and an Agent-panel target must be the
+    Session's own Agent.
+
+    Returns the error code to refuse with, or ``None`` to allow.
+    """
+
+    from orchestrator.admin_local_testing import parse_slash_command_text
+
+    name, arguments = parse_slash_command_text(str(command_line or ""))
+    violation = check_panel_scope(name or "", arguments, panel)
+    if violation is not None:
+        return violation
+    return check_panel_agent_target(name or "", arguments, panel, agent_id)
+
+
 def _default_action(name: str, description: str, guide: Any, panel: str) -> dict[str, Any]:
     usage = getattr(guide, "usage", "") or ""
     return {
@@ -961,6 +997,11 @@ def build_command_catalog(
     return {
         "ok": True,
         "contract": dict(CATALOG_CONTRACT),
+        # Declared beside the contract, not inside it: an older client ignores
+        # an unknown capability, and a newer one that needs the boundary can
+        # tell "this instance publishes scopes" from "this instance enforces
+        # them".
+        "capabilities": list(CATALOG_CAPABILITIES),
         "locale": resolved_locale,
         "panel": selected_panel,
         "categories": [
