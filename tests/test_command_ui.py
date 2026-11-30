@@ -25,7 +25,7 @@ def test_help_menu_groups_registered_commands_and_escapes_values() -> None:
     commands = [
         SimpleNamespace(command="status", description="View <status>"),
         SimpleNamespace(command="privacy", description="View or set privacy"),
-        SimpleNamespace(command="focus", description="Narrow scope and continue"),
+        SimpleNamespace(command="steer", description="Stop and continue with new direction"),
         SimpleNamespace(command="private_x", description="Private command"),
     ]
 
@@ -45,6 +45,13 @@ def test_help_menu_groups_registered_commands_and_escapes_values() -> None:
     assert "◇ <b>MORE</b>" in text
     assert "<code>/status</code>  View &lt;status&gt;" in text
     assert "<code>/terminate</code>" in text
+    # The retained execution-control sample must render inside its own group,
+    # not fall through to MORE.
+    assert (
+        text.index("🧭 <b>EXECUTION CONTROL</b>")
+        < text.index("<code>/steer</code>")
+        < text.index("◇ <b>MORE</b>")
+    )
 
 
 def test_setting_card_keeps_standard_information_order() -> None:
@@ -73,3 +80,4 @@ def test_confirm_card_names_target_and_safe_escape_instruction() -> None:
 
     assert "<b>Target</b> · <code>zelda</code>" in text
     assert "Confirm below, or keep the current state." in text
+# HASHI-Fingerprint: hfp_a6605d7a4ca8472aaefe36e8de3bc92f
