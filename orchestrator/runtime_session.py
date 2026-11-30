@@ -539,6 +539,13 @@ def _surface_and_channel(
         return "workbench", "default", False
     if normalized.startswith(("bridge:", "bridge-transfer:", "bridge-fork:")):
         return "bridge", explicit_channel or "default", True
+    if normalized.startswith(("hchat-reply:", "protocol:")):
+        # An internal HChat receipt or Exchange reply borrows the Agent's
+        # durable primary Telegram chat id only as a display handle.  It did
+        # not arrive through Telegram, so it must not claim a Telegram Session
+        # or a Telegram delivery route: it belongs to the Agent's shared
+        # Workbench Session, which is where the peer conversation is visible.
+        return "workbench", explicit_channel or "default", False
     if normalized.startswith(("api", "browser", "workbench", "session-api")):
         return "workbench", explicit_channel or "default", False
     # Telegram command-generated sources include skill:, wiki:, handoff,
