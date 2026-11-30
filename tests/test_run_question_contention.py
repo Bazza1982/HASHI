@@ -568,48 +568,146 @@ def test_codex_turn_recovers_when_the_question_write_lock_is_released(tmp_path):
     store, run, backend = _codex_question_turn_entry(tmp_path)
     with writer_lock(store, seconds=0.4):
         # Longer than one 200 ms attempt, shorter than the retry budget.
-        service, busy = backend._question_service_for_turn(run.request_id, time.perf_counter())
-    assert busy is None
+        service, degradation = backend._question_service_for_turn(run.request_id)
+    assert degradation is None
     assert service is not None
     assert service.store.get_run(run.run_id)["state"] == "running"
 
 
-def test_codex_turn_reports_retryable_storage_busy_when_the_lock_stays_held(tmp_path):
+def test_codex_turn_degrades_instead_of_dying_when_the_question_lock_stays_held(
+    tmp_path, monkeypatch
+):
+    """A schema setup that cannot win the lock degrades the turn, never kills it."""
+    from orchestrator import run_questions
+
     store, run, backend = _codex_question_turn_entry(tmp_path)
+    # Stand in for a setup budget that a persistent writer outlasts; the real
+    # budget is the Store's 30 s one, which must not be waited out here.
+    monkeypatch.setattr(run_questions, "QUESTION_SCHEMA_BUSY_TIMEOUT_MS", 100)
     started = time.perf_counter()
-    with writer_lock(store, seconds=8.0):
-        service, busy = backend._question_service_for_turn(run.request_id, started)
+    with writer_lock(store, seconds=3.0):
+        service, degradation = backend._question_service_for_turn(run.request_id)
     elapsed = time.perf_counter() - started
+    # A busy question database costs the turn its question channel, nothing else.
     assert service is None
-    assert busy is not None
-    assert busy.is_success is False
-    assert busy.error_code == "question_storage_busy"
-    assert busy.error_retryable is True
-    assert busy.http_status == 503
-    assert "was not sent" in busy.error
+    assert degradation == {
+        "reason": "question_storage_busy",
+        "detail": "question write reservation busy",
+    }
     # Bounded: the reservation budget never becomes an open-ended wait.
-    assert elapsed < 3.0, elapsed
+    assert elapsed < 2.5, elapsed
     assert store.get_run(run.run_id)["state"] == "running"
 
 
-def test_codex_turn_storage_busy_is_a_retry_not_a_runtime_exception(tmp_path):
-    from orchestrator.runtime_delivery import build_public_failure
-    from orchestrator.runtime_pipeline import backend_failure_fields
+def test_codex_question_store_is_the_runtime_bound_store(tmp_path):
+    """The turn must not rebuild a Store that loses the schema-ready marker."""
+    from orchestrator import runtime_session
 
     store, run, backend = _codex_question_turn_entry(tmp_path)
-    with writer_lock(store, seconds=8.0):
-        _, busy = backend._question_service_for_turn(run.request_id, time.perf_counter())
-    fields = backend_failure_fields(busy)
-    assert fields["error_code"] == "question_storage_busy"
-    assert fields["error_retryable"] is True
-    assert fields.get("side_effects_possible") is not True
-    public = build_public_failure("codex", busy.error, error_context=fields)
-    assert public["retry_action"] == "retry"
-    assert "temporarily unavailable" in public["text"]
+    runtime = SimpleNamespace(session_store=store, global_config=backend.global_config)
+    backend.config = SimpleNamespace(name="zelda", _hashi_runtime=runtime)
+    assert runtime_session.ensure_store(runtime) is store
+    assert backend._question_store() is store
+    # A second reservation reuses the same Store and its published marker.
+    assert backend._question_service_for_turn(run.request_id)[0] is not None
+
+
+def test_question_schema_setup_runs_once_per_database(tmp_path):
+    """Steady state must not replay the DDL transaction on every turn."""
+    db_path = tmp_path / "state" / "sessions.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    first_store = SessionStore(db_path, instance_id="TEST")
+    first_observed = _trace_reservations(first_store)
+    RunQuestions(first_store)
+    assert sum("BEGIN IMMEDIATE" in sql for sql in first_observed) == 1
+    assert any("CREATE TABLE IF NOT EXISTS run_questions" in sql for sql in first_observed)
+
+    second_store = SessionStore(db_path, instance_id="TEST")
+    second_observed = _trace_reservations(second_store)
+    RunQuestions(second_store)
+    RunQuestions(second_store)
+    assert not any("BEGIN IMMEDIATE" in sql for sql in second_observed), second_observed
+    assert not any("CREATE TABLE" in sql for sql in second_observed), second_observed
+
+
+def test_question_schema_setup_waits_on_the_store_budget_not_the_interactive_one(tmp_path):
+    """A release shortly after 200 ms must delay setup, not fail the turn."""
+    db_path = tmp_path / "state" / "sessions.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    store = SessionStore(db_path, instance_id="TEST")
+    started = time.monotonic()
+    # Longer than the interactive reservation budget (3 x 200 ms), far shorter
+    # than the Store budget, so only the schema policy can absorb it.
+    with writer_lock(store, seconds=1.2):
+        service = RunQuestions(store)
+    elapsed = time.monotonic() - started
+    assert service.store is store
+    assert 1.1 <= elapsed < 8.0, elapsed
+    with store._connection() as connection:
+        names = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"run_questions", "run_question_preferences"} <= names
+
+
+def test_codex_turn_completes_while_the_question_database_is_locked(tmp_path, monkeypatch):
+    """A real turn under a real held write lock must finish and say so."""
+    from adapters.codex_cli import CODEX_QUESTION_DEGRADED_NOTE
+    from tests.test_codex_cli import _HangingProc, _build_adapter
+
+    store, run, _ = _codex_question_turn_entry(tmp_path)
+    adapter = _build_adapter(tmp_path)
+    adapter.config._hashi_runtime = SimpleNamespace(
+        session_store=store, global_config=adapter.global_config
+    )
+    adapter._hashi_mcp_enabled = True
+    agent = adapter.config.name
+    session = store.ensure_default_session(owner_id="user:7", agent_id=agent)
+    request_id = "req-turn-under-lock"
+    store.accept_run(
+        session_id=session["session_id"], owner_id="user:7", agent_id=agent,
+        request_id=request_id, text="locked turn", source="workbench",
+        idempotency_key="locked-turn",
+    )
+    store.mark_request_running(request_id, worker_id="test")
+
+    lines = [
+        json.dumps({"type": "thread.started", "thread_id": "thread-locked"}),
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "work done"}}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 2}}),
+    ]
+
+    async def _create_subprocess_exec(*_args, **_kwargs):
+        proc = _HangingProc(lines)
+        proc.finish(0)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _create_subprocess_exec)
+
+    async def _no_external_mcp_servers():
+        return ()
+
+    monkeypatch.setattr(adapter, "_discover_mcp_servers", _no_external_mcp_servers)
+    monkeypatch.setattr(
+        "adapters.codex_cli.current_hashi_mcp_invocation",
+        lambda _adapter: {"name": "hashi_tools", "command": "owned-gateway",
+                          "args": [], "cwd": str(tmp_path)},
+    )
+    from orchestrator import run_questions
+    monkeypatch.setattr(run_questions, "QUESTION_SCHEMA_BUSY_TIMEOUT_MS", 100)
+
+    with writer_lock(store, seconds=1.0):
+        response = asyncio.run(adapter.generate_response("hello", request_id))
+
+    assert response.is_success is True
+    assert "work done" in response.text
+    assert CODEX_QUESTION_DEGRADED_NOTE in response.text
+    assert response.stream_metadata["question_service_degraded"]["reason"] == "question_storage_busy"
+    assert store.get_run(run.run_id)["state"] == "running"
+    assert store.get_run_by_request(request_id)["state"] == "running"
 
 
 def test_codex_turn_keeps_a_scope_failure_as_an_error(tmp_path):
     store, run, backend = _codex_question_turn_entry(tmp_path)
     backend.config = SimpleNamespace(name="lily")
     with pytest.raises(ValueError, match="scope is not active"):
-        backend._question_service_for_turn(run.request_id, time.perf_counter())
+        backend._question_service_for_turn(run.request_id)

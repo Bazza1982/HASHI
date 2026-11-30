@@ -19,8 +19,16 @@ from orchestrator.frontend_database import DatabaseWorkBusy, is_sqlite_busy
 
 logger = logging.getLogger(__name__)
 _SCHEMA_LOCK = threading.RLock()
+# Databases whose question tables this process has already created and
+# committed. Keyed by path so a Store rebuilt per turn (or per caller) does not
+# repeat the same DDL write, while a replaced file is re-checked.
+_SCHEMA_READY_DATABASES: set[str] = set()
 
 QUESTION_BUSY_TIMEOUT_MS = 200
+# Schema setup is a one-time write, not an interactive question. It waits with
+# the SessionStore budget so a concurrent writer releasing its lock shortly
+# after does not fail the setup; the 200 ms policy stays on question traffic.
+QUESTION_SCHEMA_BUSY_TIMEOUT_MS = 30000
 # A reservation that failed to acquire the write lock has executed and committed
 # nothing, so retrying it is idempotent. The budget stays short because callers
 # are interactive, and it covers BEGIN IMMEDIATE only: statements executed inside
@@ -186,15 +194,53 @@ def question_connection(store, *, write=False, busy_timeout_ms=None):
     raise DatabaseWorkBusy("question write reservation busy") from busy
 
 
+def _schema_key(store) -> str:
+    return str(getattr(store, 'db_path', '') or '')
+
+
+def _question_tables_present(store) -> bool:
+    """Cheap read that proves the schema exists without reserving a writer."""
+    try:
+        with store._connection() as connection:
+            names = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                    "('run_questions','run_question_preferences')"
+                )
+            }
+    except Exception:  # noqa: BLE001 - an unreadable database redoes setup
+        return False
+    return names == {'run_questions', 'run_question_preferences'}
+
+
+def schema_is_ready(store) -> bool:
+    """Report whether this process already created the schema for this file.
+
+    The answer is re-validated with a read, so a database replaced under a
+    reused path is set up again instead of being trusted.
+    """
+    key = _schema_key(store)
+    if not key or key not in _SCHEMA_READY_DATABASES:
+        return False
+    if _question_tables_present(store):
+        return True
+    _SCHEMA_READY_DATABASES.discard(key)
+    return False
+
+
 class RunQuestions:
     def __init__(self, store, *, clock=None):
         self.store, self.clock = store, time.time if clock is None else clock
-        if getattr(store, '_run_questions_schema_ready', False):
+        if getattr(store, '_run_questions_schema_ready', False) or schema_is_ready(store):
             return
         with question_schema_lock(_SCHEMA_LOCK):
-            if getattr(store, '_run_questions_schema_ready', False):
+            if getattr(store, '_run_questions_schema_ready', False) or schema_is_ready(store):
                 return
-            with question_connection(store, write=True) as c:
+            # A one-time migration waits on the Store budget, not the
+            # interactive one, so contention delays setup instead of failing it.
+            with question_connection(
+                store, write=True, busy_timeout_ms=QUESTION_SCHEMA_BUSY_TIMEOUT_MS
+            ) as c:
                 c.execute('''CREATE TABLE IF NOT EXISTS run_questions (
                     question_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL,
                     owner_id TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -210,6 +256,9 @@ class RunQuestions:
                     PRIMARY KEY(instance_id,scope_key), CHECK(enabled IN (0,1)))''')
             # Publish only after a successful commit; failed/old-store setup retries.
             store._run_questions_schema_ready = True
+            key = _schema_key(store)
+            if key:
+                _SCHEMA_READY_DATABASES.add(key)
 
     def _policy(self, c, agent_id):
         agent = str(agent_id or '').strip().lower()

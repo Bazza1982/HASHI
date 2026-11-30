@@ -73,6 +73,12 @@ _CODEX_TOOL_ITEM_TYPES = frozenset(
     }
 )
 _CODEX_SIDE_EFFECT_ITEM_TYPES = _CODEX_TOOL_ITEM_TYPES - {"web_search"}
+# Stated in the receipt when a turn ran without the interactive question channel.
+CODEX_QUESTION_DEGRADED_NOTE = (
+    "[HASHI] Interactive questions were unavailable for this turn: the question "
+    "database write lock stayed busy. The work reported above ran normally "
+    "without them."
+)
 
 
 class CodexCLIAdapter(BaseBackend):
@@ -823,6 +829,22 @@ class CodexCLIAdapter(BaseBackend):
             return response
         return str(fallback or "").strip()
 
+    def _question_store(self):
+        """Return the authoritative Store for this process, not a per-turn copy.
+
+        A Store rebuilt for every turn starts with no schema-ready marker, so the
+        same DDL transaction was replayed per turn and could fail on a writer
+        that the runtime would have waited for.  The runtime-bound Store already
+        exists (``ensure_store``); reusing it keeps one setup per process and
+        reads the same database the Run identity check needs.
+        """
+        from orchestrator.session_store import SessionStore
+        runtime = getattr(self.config, "_hashi_runtime", None)
+        if runtime is not None:
+            from orchestrator import runtime_session
+            return runtime_session.ensure_store(runtime)
+        return SessionStore.from_global_config(self.global_config)
+
     def _run_question_service(self, request_id):
         """Interactive transport is only meaningful for a canonical, active PAO Run.
 
@@ -831,9 +853,9 @@ class CodexCLIAdapter(BaseBackend):
         """
         if not self._hashi_mcp_enabled:
             return None
-        from orchestrator.session_store import SessionStore, SessionNotFound
+        from orchestrator.session_store import SessionNotFound
         from orchestrator.run_questions import RunQuestions
-        store = SessionStore.from_global_config(self.global_config)
+        store = self._question_store()
         try:
             run = store.get_run_by_request(request_id)
         except SessionNotFound:
@@ -842,38 +864,30 @@ class CodexCLIAdapter(BaseBackend):
             raise ValueError('Codex question Run scope is not active')
         return RunQuestions(store)
 
-    def _question_service_for_turn(self, request_id, started):
-        """Reserve the question service, or state a retryable storage-busy turn.
+    def _question_service_for_turn(self, request_id):
+        """Reserve the question service, or run this turn without it.
 
         Only the write-reservation phase reaches the busy branch: a granted
         reservation never raises DatabaseWorkBusy, so an executed or committed
-        effect still surfaces through its own exception unchanged. A scope
+        effect still surfaces through its own exception unchanged.  A scope
         failure (not this Agent's active Run) is a genuine error, not storage
         pressure, and keeps propagating.
+
+        A busy question database must not kill the turn: the work is unaffected
+        by the missing question channel, so the turn degrades to the ordinary
+        exec path and reports the degradation instead of dying.
         """
         from orchestrator.frontend_database import DatabaseWorkBusy
         try:
             return self._run_question_service(request_id), None
         except DatabaseWorkBusy as exc:
             self.logger.warning(
-                "Codex question storage busy for %s: %s", request_id, exc
+                "Codex interactive questions degraded for %s: %s", request_id, exc
             )
-            # The turn never started: no transport and no media routing exist
-            # yet, so the typed failure needs no stream metadata.
-            return None, BackendResponse(
-                text="",
-                duration_ms=round((time.perf_counter() - started) * 1000, 2),
-                error=(
-                    "Codex interactive questions are temporarily unavailable: the "
-                    "question database write lock stayed busy for the whole bounded "
-                    "wait, so this turn was not sent and no work was started. "
-                    "Send the request again."
-                ),
-                is_success=False,
-                error_code="question_storage_busy",
-                error_retryable=True,
-                http_status=503,
-            )
+            return None, {
+                "reason": "question_storage_busy",
+                "detail": str(exc) or "question write reservation busy",
+            }
 
     def _event_log_writer(self) -> CodexEventLogWriter:
         return CodexEventLogWriter(
@@ -1235,11 +1249,9 @@ class CodexCLIAdapter(BaseBackend):
             image_paths=native_image_paths,
             native_hook_receipt=native_hook_receipt,
         )
-        question_service, question_storage_busy = self._question_service_for_turn(
-            request_id, started
+        question_service, question_degradation = self._question_service_for_turn(
+            request_id
         )
-        if question_storage_busy is not None:
-            return question_storage_busy
         if question_service is not None:
             from adapters.codex_interactive import InteractiveTurn, app_server_command
             interactive = InteractiveTurn(self, question_service, request_id, built_prompt, native_image_paths)
@@ -1819,23 +1831,34 @@ class CodexCLIAdapter(BaseBackend):
                     )
                 )
 
+            stream_metadata = {
+                "provider_activity_observed": bool(
+                    provider_activity_observed or tool_item_ids
+                ),
+                "codex_tool_item_ids": sorted(tool_item_ids),
+                "codex_side_effect_item_ids": sorted(side_effect_item_ids),
+            }
+            answer = response
+            if question_degradation is not None:
+                # Receipts must show the controlled degradation; a turn that
+                # ran without questions is not a silent success.
+                stream_metadata["question_service_degraded"] = dict(
+                    question_degradation
+                )
+                answer = (
+                    answer + "\n\n" + CODEX_QUESTION_DEGRADED_NOTE
+                    if str(answer or "").strip()
+                    else CODEX_QUESTION_DEGRADED_NOTE
+                )
             return with_media_metadata(
                 BackendResponse(
-                    text=response,
+                    text=answer,
                     duration_ms=duration_ms,
                     is_success=True,
                     usage=self._last_usage,
                     tool_call_count=len(tool_item_ids),
                     side_effects_possible=bool(side_effect_item_ids),
-                    stream_metadata={
-                        "provider_activity_observed": bool(
-                            provider_activity_observed or tool_item_ids
-                        ),
-                        "codex_tool_item_ids": sorted(tool_item_ids),
-                        "codex_side_effect_item_ids": sorted(
-                            side_effect_item_ids
-                        ),
-                    },
+                    stream_metadata=stream_metadata,
                 )
             )
 
