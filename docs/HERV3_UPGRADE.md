@@ -1,4 +1,7 @@
-# HERV3 upgrade: JEV experiment and simplified routing
+# HERV3 upgrade: single-loop execution and continuity
+
+For everyday engine, provider and display controls, see the [user guide](USER_GUIDE.md).
+[Migration and retirements](MIGRATION_AND_RETIREMENTS.md) covers older configurations.
 
 ## 2026-11-23 bounded recovery views
 
@@ -48,8 +51,8 @@ compatible; vendor-specific reasoning fields are not forwarded to a different
 route. A target such as HASHI API that does not accept a private message list
 receives a canonical reconstruction with bounded, evidence-linked completed Tool
 results. Unsupported historical media is not sent as if the target supported it.
-DeepSeek, Ollama and xAI forward structured successor content through their own
-existing transport paths.
+DeepSeek and Ollama forward supported structured successor content through
+their respective transport paths.
 
 Older checkpoints without verified assembly ownership remain intact; their
 successors add incremental recovery facts and the new request rather than
@@ -202,9 +205,8 @@ conversation; those ordinary reasoning acts are not HASHI stages.
 This work originated on HASHI3 branch `experiment/her-v3-hashi3`, based on
 `main` at `6a36caf5`. It carries only the HERV3 engine/harness change from
 `exp-herv3`. The original transplant excluded a separate JEV style-finalisation
-branch. The current HERV3 decision instead includes only the bounded JEV Agent
-Companion experiment described below; unrelated experimental changes remain
-excluded. The 2026-09-25 approval covered that HASHI3-only transplant and its
+branch. A later JEV Agent Companion experiment was also retired. The
+2026-09-25 approval covered that HASHI3-only transplant and its
 live acceptance.
 
 On 2026-09-26 the user separately authorized promotion of this harness-only
@@ -471,11 +473,12 @@ reporting. No user-visible text is generated outside the model and the Persona
 packager, so no fixed English string can reach a Chinese conversation and commentary
 mode `off` is silent by construction.
 
-The 2026-10-08 HASHI3 repair removes Tool-completion-authored updates. Raw
-output differences, timestamps and errors still inform activity/AC observations,
-but cannot claim that new task evidence or successful progress was found. The
-foreground model authors findings, consequences, changed approaches, results
-and blockers; its prompt explicitly excludes generic reassurance and repetition.
+| Choice | Value | Effect |
+|---|---|---|
+| Off | `off` | Skip optional HERV3 commentary. |
+| Technical | `raw` | Show neutral progress without an auxiliary model call. |
+| Persona | `original` | Use the main model's own persona progress without an auxiliary model call. |
+| Polished | `packaged` | Use a separate presentation call to rewrite progress in the Agent's voice. |
 
 A message that only announces the start of work, a step or an estimated duration
 is refused before it can occupy the rate-limit window
@@ -696,6 +699,9 @@ HERV3: `her-v3`; `her-v2` is compatibility only. Telegram cards show
 the public ID. JEV defaults off.
 Backend/provider/model/effort, Fixed/Flex and Memory+ remain distinct. `/meter`
 counts physical calls/cost; cumulative Codex usage needs a persisted baseline.
+
+> Current status: The JEV Agent Companion was subsequently retired. See
+> [migration and retirements](MIGRATION_AND_RETIREMENTS.md).
 
 ### FYI v1 043 Privacy Level 2 restrictions and adoption evidence
 
