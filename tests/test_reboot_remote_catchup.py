@@ -922,4 +922,189 @@ def test_the_notice_names_a_remote_that_did_not_follow(tmp_path):
     assert projected["remote"]["status"] == "failed"
     assert projected["notice"] != settled_notice
     assert "Remote" in projected["notice"]
+
+
+def _pending_receipt(manager, tmp_path, *, key, queued_at):
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key=key,
+    )
+    manager._finish(
+        record,
+        "succeeded",
+        remote_restart={
+            "status": "pending",
+            "target_commit": ADOPTED,
+            "verified": False,
+            "queued_at": queued_at,
+        },
+    )
+    return manager.receipts.get(record["id"])
+
+
+@pytest.mark.asyncio
+async def test_the_hand_back_refreshes_a_promise_older_than_its_budget(
+    tmp_path, monkeypatch
+):
+    """A live hand-back is proof the catch-up is still coming.
+
+    The hand-back runs one bounded restore request per Agent and can outlast the
+    promise's age budget. Without refreshing it, every reader would be told
+    ``unconfirmed`` while the Core was demonstrably still working on it.
+    """
+
+    manager = _manager(tmp_path)
+    stored = _pending_receipt(
+        manager, tmp_path, key="hold-promise", queued_at=time.time() - 3600
+    )
+    assert RebootManager._operation_projection(stored)["remote"]["status"] == (
+        "unconfirmed"
+    )
+
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_PENDING_HEARTBEAT_SECONDS", 0.01
+    )
+    holder = asyncio.create_task(
+        manager._hold_remote_restart_promise(stored["id"])
+    )
+    try:
+        await asyncio.sleep(0.06)
+        refreshed = RebootManager._operation_projection(
+            manager.receipts.get(stored["id"])
+        )
+    finally:
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+
+    assert refreshed["remote"]["status"] == "pending"
+    assert refreshed["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_promise_that_already_reads_terminal_never_cuts_the_gateway(
+    tmp_path, monkeypatch
+):
+    """A reader that saw ``unconfirmed`` must not be contradicted afterwards."""
+
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED},
+        tmp_path=tmp_path,
+    )
+    stored = _pending_receipt(
+        manager, tmp_path, key="expired-promise", queued_at=time.time() - 3600
+    )
+
+    await manager._apply_remote_restart(stored)
+
+    settled = manager.receipts.get(stored["id"])
+    assert calls == []
+    assert settled["status"] == "succeeded"
+    assert settled["remote_restart"]["status"] == "unconfirmed"
+    assert settled["remote_restart"]["reason"] == "remote_restart_pending_expired"
+    # What the last reader saw and what is now stored are the same verdict.
+    projection = RebootManager._operation_projection(settled)
+    assert projection["remote"]["status"] == "unconfirmed"
+    assert projection["remote"]["reason"] == "remote_restart_pending_expired"
+
+
+@pytest.mark.asyncio
+async def test_a_slow_hand_back_stays_observable_and_still_restarts(
+    tmp_path, monkeypatch
+):
+    """One timeline: successive reads stay ``pending``, then the restart lands."""
+
+    successor, pending, calls = await _succeeded_successor(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_PENDING_HEARTBEAT_SECONDS", 0.01
+    )
+    reads = []
+
+    async def slow_hand_back(record):
+        stored = successor.receipts.get(record["id"])
+        reads.append(successor._operation_projection(stored))
+        # The hand-back outlives the promise's whole age budget.
+        successor.receipts.update(
+            record["id"],
+            remote_restart={
+                **dict(stored["remote_restart"]),
+                "queued_at": time.time() - 3600,
+            },
+        )
+        await asyncio.sleep(0.06)
+        reads.append(
+            successor._operation_projection(successor.receipts.get(record["id"]))
+        )
+        return {"pending": 0, "turns": 0, "delayed": 0, "unconfirmed": 0}
+
+    monkeypatch.setattr(successor, "resume_restored_work", slow_hand_back)
+    successor.receipts.update(
+        pending["id"], resume_manifest=str(tmp_path / "resume-manifest.json")
+    )
+
+    await successor.reconcile_shared_replacements(
+        now=pending["shared_replacement"]["requested_at"] + 1
+    )
+
+    assert [read["remote"]["status"] for read in reads] == ["pending", "pending"]
+    assert all(read["warnings"] == [] for read in reads)
+
+    await asyncio.gather(*successor._remote_restart_tasks)
+    stored = successor.receipts.get(pending["id"])
+    assert stored["remote_restart"]["status"] == "restarted"
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_hand_back_that_overruns_its_hold_does_not_restart_behind_a_reader(
+    tmp_path, monkeypatch
+):
+    """Without a live promise the reader sees the terminal state and no cut follows."""
+
+    successor, pending, calls = await _succeeded_successor(tmp_path, monkeypatch)
+    # The hold gives up immediately: this hand-back outlives what the Core is
+    # willing to vouch for.
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_HANDBACK_MAX_SECONDS", 0.0
+    )
+    reads = []
+
+    async def silent_hand_back(record):
+        stored = successor.receipts.get(record["id"])
+        successor.receipts.update(
+            record["id"],
+            remote_restart={
+                **dict(stored["remote_restart"]),
+                "queued_at": time.time() - 3600,
+            },
+        )
+        await asyncio.sleep(0.02)
+        reads.append(
+            successor._operation_projection(successor.receipts.get(record["id"]))
+        )
+        return {"pending": 0, "turns": 0, "delayed": 0, "unconfirmed": 0}
+
+    monkeypatch.setattr(successor, "resume_restored_work", silent_hand_back)
+    successor.receipts.update(
+        pending["id"], resume_manifest=str(tmp_path / "resume-manifest.json")
+    )
+
+    await successor.reconcile_shared_replacements(
+        now=pending["shared_replacement"]["requested_at"] + 1
+    )
+
+    assert reads and reads[0]["remote"]["status"] == "unconfirmed"
+    assert reads[0]["remote"]["reason"] == "remote_restart_pending_expired"
+    # The terminal answer was already readable, so nothing may cut the gateway.
+    assert successor._remote_restart_tasks == set()
+    assert calls == []
+    stored = successor.receipts.get(pending["id"])
+    assert stored["remote_restart"]["status"] == "unconfirmed"
+    assert stored["remote_restart"]["reason"] == "remote_restart_pending_expired"
 # HASHI-Fingerprint: hfp_5610e33fde284565bf7450f623e0c5a7

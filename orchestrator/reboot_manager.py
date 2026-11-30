@@ -65,6 +65,50 @@ REMOTE_RESTART_PROBLEM_STATES = frozenset({"failed", "unconfirmed"})
 REMOTE_RESTART_PENDING_MAX_AGE_SECONDS = (
     REMOTE_RESTART_AFTER_MAX_TIMEOUT_SECONDS + REMOTE_RESTART_VERIFY_SECONDS + 90.0
 )
+# Handing captured work back runs between the completion receipt and the
+# restart itself, one Agent and one bounded restore request at a time, so the
+# whole loop can outlast the promise's own age budget. While it runs the Core is
+# demonstrably alive and the catch-up is still coming, so the promise is
+# refreshed instead of silently expiring into a terminal ``unconfirmed`` that a
+# reader would stop observing — and that the backend would then contradict.
+REMOTE_RESTART_PENDING_HEARTBEAT_SECONDS = 60.0
+# A hand-back that never returns must not hold the promise open for ever: past
+# this point the marker is allowed to expire like any other abandoned promise.
+REMOTE_RESTART_HANDBACK_MAX_SECONDS = 900.0
+
+
+def _remote_restart_clock(marker: Mapping[str, Any]) -> float:
+    """The latest moment the catch-up promise was proven to be alive."""
+
+    latest = 0.0
+    for key in ("started_at", "heartbeat_at", "queued_at"):
+        try:
+            value = float(marker.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > latest:
+            latest = value
+    return latest
+
+
+def remote_restart_pending_expired(
+    marker: Any, *, now: float | None = None
+) -> bool:
+    """One verdict for both readers and the restart that would contradict them.
+
+    The projection turns an aged ``pending`` into a terminal ``unconfirmed``;
+    the catch-up admission must apply the very same rule, otherwise a client
+    that already read the terminal state stops observing and the restart cuts
+    the gateway behind its back.
+    """
+
+    if not isinstance(marker, Mapping):
+        return False
+    if str(marker.get("status") or "") != "pending":
+        return False
+    clock = _remote_restart_clock(marker)
+    reference = time.time() if now is None else float(now)
+    return clock <= 0 or reference - clock > REMOTE_RESTART_PENDING_MAX_AGE_SECONDS
 # A delayed reboot waits for a quiet instance instead of rejecting busy Agents.
 # The wait is always bounded, and it only ever observes: no route is fenced and
 # admission stays open, so an instance that never calms down keeps serving.
@@ -1853,29 +1897,21 @@ class RebootManager:
                 )
                 if remote_restart.get(key) is not None
             }
-            if remote_view.get("status") == "pending":
+            if remote_view.get("status") == "pending" and remote_restart_pending_expired(
+                remote_restart
+            ):
                 # The catch-up is queued but has not answered yet. Keep it
                 # visible so the reader keeps observing; only a marker that
                 # outlived its whole budget turns into an honest unconfirmed.
                 # Time spent handing captured work back is not the restart's
-                # own budget, so a started catch-up is aged from its start.
-                try:
-                    queued_at = float(
-                        remote_restart.get("started_at")
-                        or remote_restart.get("queued_at")
-                        or 0
-                    )
-                except (TypeError, ValueError):
-                    queued_at = 0.0
-                if (
-                    queued_at <= 0
-                    or time.time() - queued_at > REMOTE_RESTART_PENDING_MAX_AGE_SECONDS
-                ):
-                    remote_view.update(
-                        status="unconfirmed",
-                        reason="remote_restart_pending_expired",
-                        verified=False,
-                    )
+                # own budget: the hand-back refreshes the promise, a started
+                # catch-up is aged from its start, and once this verdict turns
+                # terminal the catch-up will not run at all.
+                remote_view.update(
+                    status="unconfirmed",
+                    reason="remote_restart_pending_expired",
+                    verified=False,
+                )
         warnings = list(record.get("warnings") or ())
         if remote_view and remote_view.get("status") in REMOTE_RESTART_PROBLEM_STATES:
             code = f"remote_restart_{remote_view['status']}"
@@ -2620,6 +2656,12 @@ class RebootManager:
                 operation_id,
             )
             return None
+        if remote_restart_pending_expired(marker):
+            # Every reader already sees this promise as terminal. Scheduling the
+            # restart now would disconnect the Remote after the operation looks
+            # settled and nobody is watching, so it is closed out instead.
+            self._settle_expired_remote_restart(operation_id, marker)
+            return None
         try:
             task = asyncio.create_task(self._apply_remote_restart(record))
         except RuntimeError:  # no running loop: nothing can be restarted here
@@ -2631,6 +2673,74 @@ class RebootManager:
         self._remote_restart_tasks.add(task)
         task.add_done_callback(self._remote_restart_tasks.discard)
         return task
+
+    def _settle_expired_remote_restart(
+        self, operation_id: str, marker: Mapping[str, Any]
+    ) -> None:
+        """Close an expired promise exactly as every reader already sees it."""
+
+        try:
+            self.receipts.update(
+                operation_id,
+                remote_restart={
+                    **dict(marker),
+                    "status": "unconfirmed",
+                    "reason": "remote_restart_pending_expired",
+                    "verified": False,
+                },
+            )
+        except (OSError, ValueError):
+            self.receipt_fault = True
+            bridge_logger.exception(
+                "Expired Remote catch-up could not be closed out: operation=%s",
+                operation_id,
+            )
+            return
+        bridge_logger.warning(
+            "Remote catch-up closed as unconfirmed: the promise expired before "
+            "it started | operation=%s",
+            operation_id,
+        )
+
+    async def _hold_remote_restart_promise(self, operation_id: str) -> None:
+        """Keep a queued promise provably alive while captured work is handed back.
+
+        The hand-back runs after the reboot's answer and before the restart, and
+        it can outlast the promise's own age budget. Refreshing the marker keeps
+        readers on ``pending`` — which is the truth, the Core is running and the
+        catch-up is still queued — instead of letting them read a terminal
+        ``unconfirmed`` for a catch-up that would then run anyway.
+        """
+
+        started = time.monotonic()
+        while (
+            time.monotonic() - started
+            < REMOTE_RESTART_HANDBACK_MAX_SECONDS
+        ):
+            await asyncio.sleep(REMOTE_RESTART_PENDING_HEARTBEAT_SECONDS)
+            try:
+                stored = self.receipts.get(operation_id)
+            except Exception:
+                return
+            marker = (
+                stored.get("remote_restart") if isinstance(stored, Mapping) else None
+            )
+            if not isinstance(marker, Mapping) or str(
+                marker.get("status") or ""
+            ) != "pending":
+                # Settled, cancelled or never promised: nothing left to hold.
+                return
+            try:
+                self.receipts.update(
+                    operation_id,
+                    remote_restart={**dict(marker), "heartbeat_at": time.time()},
+                )
+            except (OSError, ValueError):
+                bridge_logger.warning(
+                    "Remote catch-up promise could not be refreshed | operation=%s",
+                    operation_id,
+                )
+                return
 
     async def _apply_remote_restart(self, record: Mapping[str, Any]) -> None:
         """Record the catch-up result; a failure here never rewrites the reboot."""
@@ -2653,6 +2763,13 @@ class RebootManager:
                 operation_id,
             )
             return
+        promised = latest.get("remote_restart")
+        if remote_restart_pending_expired(promised):
+            # Last gate before the gateway is cut. If the promise already reads
+            # as terminal, a reader has stopped observing and the restart must
+            # not happen behind it: close the marker out instead of restarting.
+            self._settle_expired_remote_restart(operation_id, promised)
+            return
         try:
             # Handing captured work back can take a while. The promise made
             # with the reboot answers for the restart itself, so its clock
@@ -2660,7 +2777,7 @@ class RebootManager:
             self.receipts.update(
                 operation_id,
                 remote_restart={
-                    **dict(latest.get("remote_restart") or {}),
+                    **dict(promised or {}),
                     "started_at": time.time(),
                 },
             )
@@ -2959,12 +3076,25 @@ class RebootManager:
                         record
                     )
                 persisted = self._finish(record, "succeeded", **completion)
+                promise_holder = None
                 try:
                     if record.get("resume_manifest"):
+                        # Handing the captured work back can outlast the
+                        # promise's age budget, and a reader that saw a terminal
+                        # unconfirmed would stop observing while the catch-up was
+                        # still coming. Keep the promise demonstrably alive for
+                        # exactly as long as this hand-back runs.
+                        if persisted and catch_up_expected:
+                            promise_holder = asyncio.create_task(
+                                self._hold_remote_restart_promise(str(record["id"]))
+                            )
                         # The new generation is live; only now can the captured
                         # work be handed back without blocking the handoff.
                         await self.resume_restored_work(record)
                 finally:
+                    if promise_holder is not None:
+                        promise_holder.cancel()
+                        await asyncio.gather(promise_holder, return_exceptions=True)
                     # The receipt above is the reboot's answer. Only after it is
                     # durable does the supervised Remote catch up to the code the
                     # reboot adopted; that result is recorded on its own and never

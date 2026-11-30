@@ -3101,7 +3101,7 @@
     "reboot.warning.generation_state_publish_failed": "Follow-up warning: generation-state publication did not complete; the new Agent route remains online.",
     "reboot.warning.connectors_unavailable": "Other connection types are being established.",
     "reboot.notice.remote_scope": "The Remote follows this reboot on its own; /version shows the version it is running.",
-    "reboot.notice.remote_catch_up_failed": "The Remote did not follow this reboot and is still on its old version. Run /version, then restart the Remote.",
+    "reboot.notice.remote_catch_up_failed": "The Remote did not follow this reboot: it may be offline, or still running an older commit. Run /version to see the version it reports, then use /remote to manage it.",
     "reboot.notice.remote_catch_up_unconfirmed": "The Remote restart could not be confirmed. Check its version with /version.",
     "reboot.reason.shared_services_unready": "Local services or Workers did not pass readiness checks after the switch.",
     "reboot.warning.followup_incomplete": "Follow-up warning: a non-disruptive post-switch step did not complete.",
