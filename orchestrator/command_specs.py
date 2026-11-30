@@ -695,9 +695,18 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Control HERV3 final style check",
         "session",
         guide=CommandGuide(
-            "/style [on|off|status]",
-            ("on", "off", "status"),
-            example="/style on",
+            "/style [on|off|status|model ...|length ...|detail ...|prompt ...|reset]",
+            (
+                "on",
+                "off",
+                "status",
+                "model",
+                "length",
+                "detail",
+                "prompt",
+                "reset",
+            ),
+            example="/style model",
         ),
     ),
     CommandSpec(

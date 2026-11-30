@@ -131,6 +131,10 @@ class FinalStyleRequest:
     draft_text: str
     current_request: str
     requirements: tuple[PresentationRequirement, ...] = ()
+    # The user's own style preferences for this Agent. They are expression
+    # rules only and rank above the generic requirements for wording, never
+    # for facts, risks, blockers or delivered work.
+    style_preferences: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         event_id = str(self.event_id or "").strip()
@@ -148,11 +152,17 @@ class FinalStyleRequest:
             raise RequiredMessageValidationError(
                 "final style requirements must be typed presentation requirements"
             )
+        style_preferences = tuple(
+            str(item).strip()
+            for item in (self.style_preferences or ())
+            if str(item).strip()
+        )
         object.__setattr__(self, "event_id", event_id)
         object.__setattr__(self, "turn_id", turn_id)
         object.__setattr__(self, "draft_text", draft_text)
         object.__setattr__(self, "current_request", current_request)
         object.__setattr__(self, "requirements", requirements)
+        object.__setattr__(self, "style_preferences", style_preferences)
 
 
 @dataclass(frozen=True)
@@ -192,3 +202,4 @@ class FinalStyleRenderer(Protocol):
     """Optional presentation-only boundary before final FC delivery."""
 
     async def render(self, request: FinalStyleRequest) -> FinalStyleResult: ...
+# HASHI-Fingerprint: hfp_35354ffd08be4fda87c663941304b7fc

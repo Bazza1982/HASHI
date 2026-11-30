@@ -278,16 +278,88 @@ class HERv2Adapter(BaseBackend):
         )
         return Path(root) / "compute_services.json" if root else None
 
-    def _final_style_enabled(self) -> bool:
-        """Resolve the workspace switch at turn start for immediate on/off changes."""
+    def _final_style_settings(self) -> final_style_policy.FinalStyleSettings:
+        """Resolve the whole workspace policy at turn start.
+
+        Reading the switch, the chosen rewrite model and the style preferences
+        together keeps them consistent for the turn and makes an in-session
+        change effective without a restart.
+        """
 
         try:
-            return final_style_policy.get_enabled(self._runtime_context() or self)
+            return final_style_policy.read_settings(self._runtime_context() or self)
         except Exception as exc:  # noqa: BLE001 - keep the configured fallback
             self.logger.warning(
                 "HERV3 final style preference unavailable: %s", type(exc).__name__
             )
-            return False
+            return final_style_policy.DISABLED
+
+    def _final_style_provider_option(self, choice: Any) -> Mapping[str, Any] | None:
+        """Resolve the configured Provider entry for one saved model choice."""
+
+        try:
+            manager = self._backend_manager()
+        except Exception:  # noqa: BLE001 - no manager means no extra catalogue
+            return None
+        provider_id = str(getattr(choice, "provider_id", "") or "").strip()
+        engine = str(getattr(choice, "engine", "") or "").strip()
+        try:
+            exact = getattr(manager, "_her_v3_provider_option_by_id", None)
+            if provider_id and callable(exact):
+                return exact(provider_id)
+            lookup = getattr(manager, "_her_v3_provider_option", None)
+            if callable(lookup):
+                return lookup(provider_id or engine)
+        except Exception:  # noqa: BLE001 - configuration drift is not a turn failure
+            return None
+        return None
+
+    def _final_style_profile(
+        self,
+        runtime_config: HERv2Config,
+        settings: final_style_policy.FinalStyleSettings,
+    ) -> ProviderProfile:
+        """Resolve the configured rewrite model, else fall back to the main one.
+
+        A saved choice outlives its Provider, so an unavailable model must
+        never block the final answer: the main model performs the check and the
+        fallback is named in the log.
+        """
+
+        main_profile = runtime_config.profile_for(Stage.IMMEDIATE_RESPONSE)
+        choice = settings.model
+        if not choice.is_fixed:
+            return main_profile
+        wanted_engine = choice.engine.strip().casefold()
+        for candidate in runtime_config.all_provider_profiles():
+            if candidate.model != choice.model:
+                continue
+            if wanted_engine and candidate.engine.strip().casefold() != wanted_engine:
+                continue
+            candidate_provider = str(candidate.provider_id or "").strip()
+            if choice.provider_id and candidate_provider:
+                if candidate_provider != choice.provider_id:
+                    continue
+            return candidate
+        # The routing profiles only name the Quick and Pro slots, so a model
+        # the user picked from the full Provider catalogue is resolved here.
+        option = self._final_style_provider_option(choice)
+        if option is not None and choice.model in tuple(option.get("models") or ()):
+            provider_id = str(option.get("provider_id") or choice.provider_id or "")
+            return ProviderProfile(
+                name="final_style",
+                engine=str(option.get("engine") or choice.engine),
+                model=choice.model,
+                options={"provider_id": provider_id} if provider_id else {},
+            )
+        self.logger.warning(
+            "HERV3 final style model %s is not configured; the main model %s/%s "
+            "performs the presentation check instead",
+            choice.identity,
+            main_profile.engine,
+            main_profile.model,
+        )
+        return main_profile
 
     def _execution_owner(self) -> dict[str, Any]:
         runtime = self._runtime_context()
@@ -2472,7 +2544,8 @@ class HERv2Adapter(BaseBackend):
             )
 
         final_style = None
-        if self._final_style_enabled():
+        final_style_settings = self._final_style_settings()
+        if final_style_settings.enabled:
             final_style = getattr(
                 self.config, "_her_v2_final_style_renderer", None
             )
@@ -2483,10 +2556,15 @@ class HERv2Adapter(BaseBackend):
             ):
                 final_style = _ConfiguredFinalStyleRenderer(
                     provider=provider,
-                    profile=runtime_config.profile_for(Stage.IMMEDIATE_RESPONSE),
+                    profile=self._final_style_profile(
+                        runtime_config, final_style_settings
+                    ),
                     source=persona_source,
                     request_id=request_id,
                     logger=self.logger,
+                    preferences=final_style_policy.style_guidance(
+                        final_style_settings
+                    ),
                 )
 
         commentary = getattr(self.config, "_her_v2_commentary_port", None)
