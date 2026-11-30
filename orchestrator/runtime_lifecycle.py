@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from orchestrator import (
@@ -32,6 +33,32 @@ RUNTIME_SERVICE_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 # Telegram 502).  Keep enough headroom for that cleanup request to settle while
 # remaining inside the per-runtime teardown deadline.
 RUNTIME_TELEGRAM_UPDATER_SHUTDOWN_TIMEOUT_SECONDS = 10.0
+
+
+def release_hchat_egress_fence_for_request(runtime: Any, item: Any) -> None:
+    """Release the send fence that this turn armed, whatever its outcome was.
+
+    An act-on-reply turn may end normally, fail, or be cancelled, and none of
+    those paths necessarily reaches the automatic reply method.  The turn's own
+    lifecycle is the only point that runs for all three, so the fence it armed
+    is released here rather than from the reply route.
+    """
+
+    metadata = getattr(item, "request_metadata", None)
+    if not isinstance(metadata, Mapping) or not metadata.get("hchat_act_on_reply"):
+        return
+    release = getattr(runtime, "release_hchat_egress_fence", None)
+    if release is None:
+        return
+    try:
+        release(metadata)
+    except Exception as exc:  # pragma: no cover - defensive logging
+        runtime.error_logger.warning(
+            "HChat egress fence release failed for %s: %s: %s",
+            getattr(item, "request_id", "unknown"),
+            type(exc).__name__,
+            exc,
+        )
 
 
 async def release_capability_task(runtime: Any, request_id: str) -> None:
@@ -780,6 +807,8 @@ async def _process_single_item(runtime: Any, item: Any) -> None:
                 or not await permission_owner.park(item, exc)):
             raise
     finally:
+        if item is not None:
+            release_hchat_egress_fence_for_request(runtime, item)
         permission_owner = getattr(runtime, "permission_runs", None)
         if permission_owner is not None and item is not None:
             try:

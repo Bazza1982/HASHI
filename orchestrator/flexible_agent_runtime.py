@@ -4272,27 +4272,50 @@ class FlexibleAgentRuntime:
     ):
         if self._should_redirect_after_transfer() and not source.startswith(("bridge-transfer:", "bridge-fork:")):
             runtime_transfer.require_untransferred(self)
+        fence_id = ""
         if isinstance(request_metadata, Mapping) and request_metadata.get(
             "hchat_act_on_reply"
         ):
-            self._arm_hchat_egress_fence(request_metadata)
+            from orchestrator.hchat_egress_fence import FENCE_ID_METADATA_KEY
+
+            request_metadata = dict(request_metadata)
+            fence_id = str(request_metadata.get(FENCE_ID_METADATA_KEY) or "").strip()
+            if not fence_id:
+                fence_id = self._arm_hchat_egress_fence(request_metadata) or ""
+            if fence_id:
+                request_metadata[FENCE_ID_METADATA_KEY] = fence_id
         _print_user_message(self.name, text)
-        return await self.enqueue_request(
-            self._primary_chat_id() if chat_id is None else chat_id,
-            text,
-            source,
-            _safe_excerpt(text),
-            deliver_to_telegram=deliver_to_telegram,
-            request_metadata=request_metadata,
-            request_content=request_content,
-            idempotency_key=idempotency_key,
-        )
+        try:
+            request_id = await self.enqueue_request(
+                self._primary_chat_id() if chat_id is None else chat_id,
+                text,
+                source,
+                _safe_excerpt(text),
+                deliver_to_telegram=deliver_to_telegram,
+                request_metadata=request_metadata,
+                request_content=request_content,
+                idempotency_key=idempotency_key,
+            )
+        except BaseException:
+            if fence_id:
+                # The turn never started, so nothing else will release this.
+                self.release_hchat_egress_fence(request_metadata)
+            raise
+        if fence_id and not request_id:
+            # No turn was admitted, so nothing will ever run that could end and
+            # release this fence.
+            self.release_hchat_egress_fence(request_metadata)
+        return request_id
 
     def _hchat_bridge_home(self) -> Any:
         return getattr(getattr(self, "global_config", None), "bridge_home", None)
 
-    def _arm_hchat_egress_fence(self, metadata: Mapping[str, Any]) -> bool:
-        """Forbid this Agent from messaging the peer it is acting on."""
+    def _arm_hchat_egress_fence(self, metadata: Mapping[str, Any]) -> str | None:
+        """Forbid the turn reading this reply from answering the same peer.
+
+        Returns the id of this turn's own fence entry so that the release can
+        name exactly that entry and never another turn's.
+        """
 
         from orchestrator.hchat_egress_fence import arm_fence
 
@@ -4300,7 +4323,7 @@ class FlexibleAgentRuntime:
         context = context if isinstance(context, Mapping) else {}
         peer_agent = str(context.get("from_agent") or "").strip()
         if not peer_agent:
-            return False
+            return None
         return arm_fence(
             self._hchat_bridge_home(),
             agent=self.name,
@@ -4309,15 +4332,25 @@ class FlexibleAgentRuntime:
             request_id=str(context.get("message_id") or ""),
         )
 
-    def _release_hchat_egress_fence(self, metadata: Mapping[str, Any]) -> bool:
-        from orchestrator.hchat_egress_fence import release_fence
+    def release_hchat_egress_fence(self, metadata: Any) -> bool:
+        """Release the fence owned by one turn, named by its own metadata."""
 
+        from orchestrator.hchat_egress_fence import FENCE_ID_METADATA_KEY, release_fence
+
+        if not isinstance(metadata, Mapping):
+            return False
+        fence_id = str(metadata.get(FENCE_ID_METADATA_KEY) or "").strip()
+        if not fence_id:
+            # Without the turn's own entry id a release could only be a
+            # peer-wide sweep, which may drop a concurrent turn's fence.
+            return False
         context = metadata.get("_hchat_context")
         context = context if isinstance(context, Mapping) else {}
         return release_fence(
             self._hchat_bridge_home(),
             agent=self.name,
             peer_agent=str(context.get("from_agent") or ""),
+            fence_id=fence_id,
         )
 
     def archive_hchat_reply(
@@ -4404,9 +4437,10 @@ class FlexibleAgentRuntime:
         )
 
         if metadata.get("hchat_act_on_reply"):
-            # The turn that reads the reply is over, so the send fence it
-            # needed is over too.
-            self._release_hchat_egress_fence(metadata)
+            # The turn that reads the reply never answers the peer.  Its fence
+            # is released by the turn lifecycle, which runs for normal
+            # completion, backend failure and cancellation alike; releasing it
+            # here would drop a concurrent turn's fence for the same peer.
             self.logger.info(
                 "Hchat reply suppressed: an act-on-reply turn never answers the peer"
             )

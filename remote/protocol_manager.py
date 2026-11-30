@@ -111,6 +111,8 @@ TERMINAL_INFLIGHT_STATES = {
     "reply_sent",
     "reply_unknown",
     "reply_failed",
+    # A one-way (DO NOT REPLY) message finished without answering the sender.
+    "reply_suppressed",
     "failed",
     # Read-only compatibility for records written before reply wall-clock
     # ceilings were retired. New protocol messages never enter this state.
@@ -2004,6 +2006,14 @@ class ProtocolManager:
         prompt_text = self._render_remote_message_prompt(
             from_agent, from_instance, body
         )
+        from orchestrator.hchat_reply_policy import normalize_reply_policy
+
+        # What the sender wants to happen to our answer is decided by the
+        # sender, so the frame is the right source here.  Resolve it once and
+        # keep it on every inflight entry: the completion and restart-recovery
+        # paths dispatch the answer themselves and must not lose it.
+        declared_reply_policy = self._declared_reply_policy(payload)
+        message_reply_policy = normalize_reply_policy(declared_reply_policy)
         enqueue_kwargs = {
             "exchange_kind": "message",
             "message_id": message_id,
@@ -2032,7 +2042,7 @@ class ProtocolManager:
                 else body.get("text")
                 or ""
             ),
-            "reply_policy": self._declared_reply_policy(payload),
+            "reply_policy": declared_reply_policy,
         }
         if attachments:
             enqueue_kwargs["attachments"] = attachments
@@ -2119,6 +2129,7 @@ class ProtocolManager:
                 "owner_id": conf["owner_id"],
                 "state": protocol_state,
                 "reply_target_agent": from_agent,
+                "reply_policy": message_reply_policy,
                 "updated_at": int(time.time()),
                 "ttl": normalized_ttl,
             }
@@ -2173,6 +2184,7 @@ class ProtocolManager:
             "run_id": run_id,
             "state": "delivered_to_local_queue",
             "reply_target_agent": from_agent,
+            "reply_policy": message_reply_policy,
             "updated_at": int(time.time()),
             "ttl": normalized_ttl,
         }
@@ -2587,13 +2599,13 @@ class ProtocolManager:
         )
 
         # What the answer means was decided when *we* sent the original
-        # message, so our own durable record wins over a field on the reply.
+        # message.  Only our own durable record decides it: a policy field on
+        # the answer is the peer's claim, and a missing record means the
+        # documented default (a receipt), not permission to trust the frame.
         recorded_policy = str(
             (outbound_correlation or correlated or {}).get("reply_policy") or ""
         ).strip()
-        reply_policy = normalize_reply_policy(
-            recorded_policy or self._declared_reply_policy(payload)
-        )
+        reply_policy = normalize_reply_policy(recorded_policy)
         act_on_reply = reply_policy == REPLY_POLICY_ACT_ON_REPLY
         from orchestrator.hchat_freshness_gate import (
             check_hchat_freshness_and_register,
@@ -2631,6 +2643,11 @@ class ProtocolManager:
                 "text": str((body or {}).get("text") or "").strip(),
                 "reply_target_agent": from_agent,
                 "originated_at": originated_at,
+                "message_id": message_id,
+                "from_instance": from_instance,
+                # The decision our own record produced must survive the delay,
+                # otherwise a confirmed act-on-reply degrades into an archive.
+                "reply_policy": reply_policy,
             },
         )
         if not is_fresh and conf:
@@ -3424,6 +3441,20 @@ class ProtocolManager:
         result = await self._poll_session_result(agent_name, session_id, run_id)
         state = str(result.get("state") or "queued")
         if state == "completed":
+            from orchestrator.hchat_reply_policy import (
+                REPLY_POLICY_NO_REPLY,
+                normalize_reply_policy,
+            )
+
+            if normalize_reply_policy(item.get("reply_policy")) == REPLY_POLICY_NO_REPLY:
+                # A one-way notice: the work is done and nothing goes back to
+                # the sender.  This runs before the canonical-final-message
+                # requirement because a one-way turn may answer with nothing,
+                # and because this path is also the restart-recovery path.
+                item["state"] = "reply_suppressed"
+                item["delivery_status_pending"] = "executed"
+                item["updated_at"] = int(now)
+                return await self._flush_pending_delivery_status(item, now=now)
             reply_text = str(result.get("text") or "").strip()
             reply_attachments = [
                 dict(item)

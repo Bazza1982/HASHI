@@ -1221,18 +1221,24 @@ class ExchangeIngressService:
                 establish=True,
             )
             from orchestrator.hchat_reply_policy import (
-                ACT_ON_REPLY_INSTRUCTION,
-                REPLY_POLICY_ACT_ON_REPLY,
+                REPLY_POLICY_RECEIPT,
                 normalize_reply_policy,
                 wire_reply_policy,
             )
 
-            reply_policy = normalize_reply_policy(delivery.get("reply_policy"))
-            act_on_reply = (
-                delivery["message_type"] == "agent_reply"
-                and reply_policy == REPLY_POLICY_ACT_ON_REPLY
+            # A message's sender may say what should happen to our answer, but
+            # a *reply* answers a message we sent: only our own record decides
+            # whether it starts a turn.  Exchange v1 send frames cannot carry
+            # the field and the sender refuses the explicit modes on this
+            # route, so a reply here is always the documented default receipt.
+            # A policy claimed by the answer itself never starts a turn.
+            delivery_is_reply = delivery["message_type"] == "agent_reply"
+            reply_policy = (
+                REPLY_POLICY_RECEIPT
+                if delivery_is_reply
+                else normalize_reply_policy(delivery.get("reply_policy"))
             )
-            if delivery["message_type"] == "agent_reply" and not act_on_reply:
+            if delivery_is_reply:
                 from orchestrator.hchat_delivery_status import (
                     delivery_status_display_text,
                 )
@@ -1327,10 +1333,7 @@ class ExchangeIngressService:
                     if wire_reply_policy(reply_policy)
                     else {}
                 ),
-                **({"hchat_act_on_reply": True} if act_on_reply else {}),
             }
-            if act_on_reply:
-                prompt = f"{ACT_ON_REPLY_INSTRUCTION}\n\n{prompt}"
             request_id = await runtime.enqueue_api_text(
                 prompt,
                 source=EXCHANGE_SOURCE,

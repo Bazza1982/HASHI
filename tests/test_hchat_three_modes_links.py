@@ -521,7 +521,14 @@ def test_exchange_receipt_reply_is_archived_without_a_turn(tmp_path):
     assert rows[0]["history_eligible"] == 1
 
 
-def test_exchange_act_on_reply_starts_one_turn(tmp_path):
+def test_exchange_reply_never_starts_a_turn_from_its_own_field(tmp_path):
+    """A reply is decided by our own send record, never by the answer.
+
+    Exchange v1 send frames cannot carry a policy and the sender refuses the
+    explicit modes on that route, so our record is always the default receipt.
+    A policy claimed by the answer itself therefore must not start a turn.
+    """
+
     from tests.test_exchange_ingress import (
         _configure,
         _evidence,
@@ -534,16 +541,22 @@ def test_exchange_act_on_reply_starts_one_turn(tmp_path):
     delivery["reply_policy"] = "act_on_reply"
     _record_original_outbound(tmp_path, delivery)
     prompt, evidence = _evidence(tmp_path, delivery)
-    service, runtime, _store = _exchange_service(tmp_path)
+    service, runtime, store = _exchange_service(tmp_path)
 
     service.accept(evidence=evidence, prompt=prompt)
-    asyncio.run(service.schedule(evidence=evidence, prompt=prompt))
+    scheduled = asyncio.run(service.schedule(evidence=evidence, prompt=prompt))
 
-    assert len(runtime.calls) == 1
-    queued_prompt, kwargs = runtime.calls[0]
-    assert kwargs["request_metadata"]["hchat_act_on_reply"] is True
-    assert ACT_ON_REPLY_INSTRUCTION in queued_prompt
-    assert "Review complete." in queued_prompt
+    assert runtime.calls == []
+    assert scheduled.state == "displayed"
+    with store._connection() as connection:
+        rows = connection.execute(
+            "SELECT text, source, run_id FROM messages "
+            "WHERE source LIKE 'hchat-exchange%'"
+        ).fetchall()
+    assert [(row["text"], row["source"]) for row in rows] == [
+        ("Review complete.", "hchat-exchange-reply")
+    ]
+    assert rows[0]["run_id"] is None
 
 
 def test_exchange_no_reply_message_reaches_the_turn_as_one_way(tmp_path):
@@ -657,22 +670,34 @@ def test_expired_fence_stops_blocking(tmp_path):
     assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
 
 
-def test_act_on_reply_turn_arms_and_releases_the_fence(tmp_path):
-    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
-    bridge_home = tmp_path / "hashi"
-    bridge_home.mkdir()
-    runtime = _archive_runtime(store)
-    runtime.global_config = SimpleNamespace(
-        owner_scope_id="user:1", bridge_home=str(bridge_home)
-    )
-    metadata = {
+def _act_metadata(message_id: str = "msg-original-2") -> dict:
+    return {
         "hchat_act_on_reply": True,
         "_hchat_context": {
             "from_agent": "yuhuan",
             "from_instance": "HASHI2",
-            "message_id": "msg-original-2",
+            "message_id": message_id,
         },
     }
+
+
+def _act_runtime(tmp_path: Path, *, accepted: str | None = "req-act-1"):
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    bridge_home = tmp_path / "hashi"
+    bridge_home.mkdir(exist_ok=True)
+    runtime = _archive_runtime(store)
+    runtime.error_logger = Mock()
+    runtime.global_config = SimpleNamespace(
+        owner_scope_id="user:1", bridge_home=str(bridge_home)
+    )
+    runtime.enqueue_request = AsyncMock(return_value=accepted)
+    runtime._primary_chat_id = Mock(return_value="chat-1")
+    return runtime, bridge_home
+
+
+def test_enqueue_api_text_binds_the_fence_to_the_turns_own_entry(tmp_path):
+    runtime, bridge_home = _act_runtime(tmp_path)
+    metadata = _act_metadata()
 
     async def run_turn():
         return await runtime.enqueue_api_text(
@@ -682,14 +707,434 @@ def test_act_on_reply_turn_arms_and_releases_the_fence(tmp_path):
             request_metadata=metadata,
         )
 
-    runtime.enqueue_request = AsyncMock(return_value="req-act-1")
-    runtime._primary_chat_id = Mock(return_value="chat-1")
     result = asyncio.run(run_turn())
 
     assert result == "req-act-1"
+    armed = fence_blocking(bridge_home, agent="yun", to_agent="yuhuan")
+    assert armed is not None
+
+    # The turn carries its own entry id, and the caller's dict is left alone.
+    item_metadata = runtime.enqueue_request.await_args.kwargs["request_metadata"]
+    assert item_metadata["_hchat_fence_id"] == armed["fence_id"]
+    assert "_hchat_fence_id" not in metadata
+
+    # Suppressing the automatic reply is not the end of the turn, so it must
+    # not release anything yet.
+    asyncio.run(
+        runtime._hchat_route_reply(
+            SimpleNamespace(
+                prompt="",
+                request_id="req-act-1",
+                request_metadata=item_metadata,
+            ),
+            "x",
+        )
+    )
     assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is not None
 
-    asyncio.run(runtime._hchat_route_reply(SimpleNamespace(prompt="", request_id="req-act-1", request_metadata=metadata), "x"))
+    from orchestrator import runtime_lifecycle
+
+    runtime_lifecycle.release_hchat_egress_fence_for_request(
+        runtime,
+        SimpleNamespace(request_id="req-act-1", request_metadata=item_metadata),
+    )
 
     assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
+
+
+def test_rejected_admission_releases_the_fence_immediately(tmp_path):
+    runtime, bridge_home = _act_runtime(tmp_path, accepted=None)
+
+    async def run_turn():
+        return await runtime.enqueue_api_text(
+            "act on the reply",
+            source="hchat-reply:yuhuan",
+            deliver_to_telegram=False,
+            request_metadata=_act_metadata(),
+        )
+
+    assert asyncio.run(run_turn()) is None
+    # Nothing will ever run to release it, so admission released it.
+    assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
+
+
+def test_failed_admission_releases_the_fence_and_reraises(tmp_path):
+    runtime, bridge_home = _act_runtime(tmp_path)
+    runtime.enqueue_request = AsyncMock(side_effect=RuntimeError("admission exploded"))
+
+    async def run_turn():
+        return await runtime.enqueue_api_text(
+            "act on the reply",
+            source="hchat-reply:yuhuan",
+            deliver_to_telegram=False,
+            request_metadata=_act_metadata(),
+        )
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(run_turn())
+
+    assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
+
+
+def test_two_turns_for_the_same_peer_do_not_release_each_other(tmp_path):
+    runtime, bridge_home = _act_runtime(tmp_path)
+    first = dict(_act_metadata("msg-a"))
+    second = dict(_act_metadata("msg-b"))
+
+    async def run_turn(metadata):
+        return await runtime.enqueue_api_text(
+            "act on the reply",
+            source="hchat-reply:yuhuan",
+            deliver_to_telegram=False,
+            request_metadata=metadata,
+        )
+
+    asyncio.run(run_turn(first))
+    first_metadata = runtime.enqueue_request.await_args.kwargs["request_metadata"]
+    asyncio.run(run_turn(second))
+    second_metadata = runtime.enqueue_request.await_args.kwargs["request_metadata"]
+    assert first_metadata["_hchat_fence_id"] != second_metadata["_hchat_fence_id"]
+
+    from orchestrator import runtime_lifecycle
+
+    runtime_lifecycle.release_hchat_egress_fence_for_request(
+        runtime,
+        SimpleNamespace(request_id="req-first", request_metadata=first_metadata),
+    )
+    # The second turn is still reading the same peer, so it is still fenced.
+    assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is not None
+
+    runtime_lifecycle.release_hchat_egress_fence_for_request(
+        runtime,
+        SimpleNamespace(request_id="req-second", request_metadata=second_metadata),
+    )
+    assert fence_blocking(bridge_home, agent="yun", to_agent="yuhuan") is None
+
+
+# --------------------------------------------------------------------------
+# Round 2 P1 1: a one-way (DO NOT REPLY) message never answers at completion.
+# --------------------------------------------------------------------------
+
+
+def _lan_message(*, policy: str | None, message_id: str = "msg-oneway-1") -> dict:
+    payload = {
+        "message_type": "agent_message",
+        "message_id": message_id,
+        "idempotency_key": f"hchat:{message_id}",
+        "conversation_id": "conv-oneway",
+        "from_instance": "HASHI2",
+        "from_agent": "yuhuan",
+        "to_instance": "HASHI1",
+        "to_agent": "yun",
+        "originated_at": _now(),
+        "ttl": 120,
+        "route_trace": ["HASHI2"],
+        "body": {"text": "nightly backup finished"},
+    }
+    if policy:
+        payload["reply_policy"] = policy
+    return payload
+
+
+def _completed_lan_manager(tmp_path, monkeypatch, payload: dict):
+    manager = _lan_manager(tmp_path)
+    sent: list = []
+    statuses: list = []
+
+    monkeypatch.setattr(
+        manager, "get_local_agents_snapshot", lambda: [{"agent_name": "yun"}]
+    )
+    monkeypatch.setattr(manager, "_save_inflight", lambda: None)
+    monkeypatch.setattr(
+        manager,
+        "_frontend_session_store",
+        lambda: SessionStore(tmp_path / "state" / "sessions.sqlite3", instance_id="HASHI1"),
+    )
+    monkeypatch.setattr(
+        "orchestrator.hchat_freshness_gate.check_hchat_freshness_and_register",
+        lambda **kwargs: (True, None),
+    )
+
+    async def fake_enqueue(*args, **kwargs):
+        return {"request_id": "req-lan-9", "run_id": "run-9", "session_id": "sess-9"}
+
+    async def fake_poll(*args, **kwargs):
+        return {"state": "completed", "text": "backup result body"}
+
+    async def fake_dispatch(item, reply_text):
+        sent.append(reply_text)
+        return {"sent": True, "known_failure": False, "state": "delivered"}
+
+    async def fake_status(item, status, *, reason=None):
+        statuses.append(status)
+        return True
+
+    monkeypatch.setattr(manager, "_enqueue_local_prompt", fake_enqueue)
+    monkeypatch.setattr(manager, "_poll_session_result", fake_poll)
+    monkeypatch.setattr(manager, "_dispatch_agent_reply", fake_dispatch)
+    monkeypatch.setattr(manager, "_send_delivery_status", fake_status)
+
+    status, _body = asyncio.run(manager.handle_protocol_message(dict(payload)))
+    assert status == 202
+    item = manager._inflight[payload["message_id"]]
+    return manager, item, sent, statuses
+
+
+def test_lan_one_way_message_sends_no_reply_at_completion(tmp_path, monkeypatch):
+    manager, item, sent, statuses = _completed_lan_manager(
+        tmp_path, monkeypatch, _lan_message(policy="no_reply")
+    )
+
+    # Reload the durable record the way a restarted sidecar would, so the
+    # recovery path is the one under test.
+    recovered = json.loads(json.dumps(item))
+    assert asyncio.run(manager._advance_inflight_item(recovered, now=1_700_000_000.0))
+
+    assert sent == []
+    assert recovered["state"] == "reply_suppressed"
+    assert statuses == ["executed"]
+    assert item["reply_policy"] == "no_reply"
+
+
+def test_lan_default_message_still_answers_at_completion(tmp_path, monkeypatch):
+    manager, item, sent, _statuses = _completed_lan_manager(
+        tmp_path, monkeypatch, _lan_message(policy=None)
+    )
+
+    assert item["reply_policy"] == "receipt"
+    recovered = json.loads(json.dumps(item))
+    assert asyncio.run(manager._advance_inflight_item(recovered, now=1_700_000_000.0))
+
+    assert sent == ["backup result body"]
+    assert recovered["state"] == "reply_sent"
+
+
+# --------------------------------------------------------------------------
+# Round 2 P1 2: a delayed reply keeps the decision our own record produced.
+# --------------------------------------------------------------------------
+
+
+def test_lan_reply_cannot_start_a_turn_from_its_own_field(tmp_path, monkeypatch):
+    manager = _lan_manager(tmp_path)
+    store = SessionStore(tmp_path / "state" / "sessions.sqlite3", instance_id="HASHI1")
+    store.ensure_default_session(owner_id="user:1", agent_id="yun")
+    enqueued: list = []
+
+    monkeypatch.setattr(
+        manager, "get_local_agents_snapshot", lambda: [{"agent_name": "yun"}]
+    )
+    monkeypatch.setattr(manager, "_save_inflight", lambda: None)
+    monkeypatch.setattr(manager, "_frontend_session_store", lambda: store)
+    # Our own record is gone, so the answer is a receipt no matter what it says.
+    monkeypatch.setattr(manager, "_outbound_correlation_for", lambda _mid: {})
+
+    async def fake_enqueue(*args, **kwargs):
+        enqueued.append(kwargs)
+        return "req-should-not-run"
+
+    monkeypatch.setattr(manager, "_enqueue_local_prompt", fake_enqueue)
+
+    status, body = asyncio.run(
+        manager.handle_protocol_message(
+            {
+                "message_type": "agent_reply",
+                "message_id": "msg-lan-reply-9",
+                "idempotency_key": "hchat:msg-lan-reply-9",
+                "conversation_id": "conv-9",
+                "from_instance": "HASHI2",
+                "from_agent": "yuhuan",
+                "to_instance": "HASHI1",
+                "to_agent": "yun",
+                "in_reply_to": "msg-original-9",
+                "originated_at": _now(),
+                "ttl": 120,
+                "route_trace": ["HASHI2"],
+                "reply_policy": "act_on_reply",
+                "body": {"text": "I cannot finish this card today"},
+            }
+        )
+    )
+
+    assert status == 202
+    assert enqueued == []
+    assert body["archived"] is True
+
+
+def test_lan_delayed_act_on_reply_keeps_its_decision_through_confirmation(
+    tmp_path, monkeypatch
+):
+    """A delayed answer still starts the turn our own record asked for.
+
+    The whole chain is real: the LAN frame is received, the freshness gate
+    registers the confirmation because the answer is hours old, and releasing
+    that confirmation starts exactly one act-on-reply turn.
+    """
+
+    from orchestrator.hchat_freshness_gate import execute_confirmed_hchat
+    from orchestrator.ingress_confirmation import IngressConfirmationService
+
+    manager = _lan_manager(tmp_path)
+    store = SessionStore(tmp_path / "state" / "sessions.sqlite3", instance_id="HASHI1")
+    store.ensure_default_session(owner_id="user:1", agent_id="yun")
+
+    monkeypatch.setattr(
+        manager, "get_local_agents_snapshot", lambda: [{"agent_name": "yun"}]
+    )
+    monkeypatch.setattr(manager, "_save_inflight", lambda: None)
+    monkeypatch.setattr(manager, "_frontend_session_store", lambda: store)
+    # Our own record is what makes this answer a turn, not anything it carries.
+    monkeypatch.setattr(
+        manager,
+        "_outbound_correlation_for",
+        lambda _mid: {"reply_policy": REPLY_POLICY_ACT_ON_REPLY},
+    )
+
+    async def unexpected_enqueue(*args, **kwargs):
+        pytest.fail("a stale answer must wait for confirmation, not run now")
+
+    monkeypatch.setattr(manager, "_enqueue_local_prompt", unexpected_enqueue)
+
+    two_hours_ago = (
+        datetime.now(timezone.utc).replace(microsecond=0)
+    ).timestamp() - 7200
+    status, body = asyncio.run(
+        manager.handle_protocol_message(
+            {
+                "message_type": "agent_reply",
+                "message_id": "msg-lan-reply-11",
+                "idempotency_key": "hchat:msg-lan-reply-11",
+                "conversation_id": "conv-11",
+                "from_instance": "HASHI2",
+                "from_agent": "yuhuan",
+                "to_instance": "HASHI1",
+                "to_agent": "yun",
+                "in_reply_to": "msg-original-11",
+                "originated_at": datetime.fromtimestamp(
+                    two_hours_ago, timezone.utc
+                ).isoformat().replace("+00:00", "Z"),
+                "ttl": 120,
+                "route_trace": ["HASHI2"],
+                "body": {"text": "I cannot finish this card today"},
+            }
+        )
+    )
+
+    assert status == 202
+    assert body["confirmation_required"] is True
+    confirmation_id = body["confirmation_id"]
+
+    record = IngressConfirmationService(store).get(confirmation_id, owner_id="user:1")
+    assert record["payload"]["reply_policy"] == REPLY_POLICY_ACT_ON_REPLY
+
+    runtime = _ConfirmedReplyRuntime()
+    asyncio.run(
+        execute_confirmed_hchat(
+            record,
+            runtime_map_fn=lambda: {"yun": runtime},
+            session_store=_ConfirmedReplyStore(),
+        )
+    )
+
+    assert len(runtime.calls) == 1
+    assert ACT_ON_REPLY_INSTRUCTION in runtime.calls[0][0]
+    assert "I cannot finish this card today" in runtime.calls[0][0]
+
+
+class _ConfirmedReplyRuntime:
+    name = "yun"
+    startup_success = True
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    async def enqueue_api_text(self, text, **kwargs):
+        self.calls.append((text, kwargs))
+        return "req-confirmed-1"
+
+
+class _ConfirmedReplyStore:
+    """A release that starts a turn must never fall through to the archive."""
+
+    def get_run_by_request(self, request_id):
+        return {"run_id": "run-confirmed-1", "request_id": request_id}
+
+    def append_presentation_message(self, **_kwargs):
+        raise AssertionError(
+            "a confirmed act-on-reply reply must start a turn, not be archived"
+        )
+
+
+def _confirmed_reply_record(*, policy: str | None) -> dict:
+    payload = {
+        "is_reply": True,
+        "to_agent": "yun",
+        "text": "I cannot finish this card today",
+        "from_agent": "yuhuan",
+        "from_instance": "HASHI2",
+        "message_id": "msg-original-10",
+        "in_reply_to": "msg-original-10",
+    }
+    if policy:
+        payload["reply_policy"] = policy
+    return {
+        "confirmation_id": "conf-10",
+        "session_id": "sess-10",
+        "owner_id": "user:1",
+        "payload": payload,
+    }
+
+
+def test_confirmed_act_on_reply_starts_exactly_one_turn():
+    from orchestrator.hchat_freshness_gate import execute_confirmed_hchat
+
+    runtime = _ConfirmedReplyRuntime()
+    run_id = asyncio.run(
+        execute_confirmed_hchat(
+            _confirmed_reply_record(policy=REPLY_POLICY_ACT_ON_REPLY),
+            runtime_map_fn=lambda: {"yun": runtime},
+            session_store=_ConfirmedReplyStore(),
+        )
+    )
+
+    assert run_id == "run-confirmed-1"
+    assert len(runtime.calls) == 1
+    prompt, kwargs = runtime.calls[0]
+    assert ACT_ON_REPLY_INSTRUCTION in prompt
+    assert "I cannot finish this card today" in prompt
+    assert kwargs["request_metadata"]["hchat_act_on_reply"] is True
+    assert (
+        kwargs["request_metadata"]["_hchat_context"]["reply_policy"]
+        == REPLY_POLICY_ACT_ON_REPLY
+    )
+    # A replay of the same confirmation collapses onto the same turn.
+    assert kwargs["idempotency_key"] == "hchat-act:msg-original-10"
+
+
+def test_confirmed_receipt_reply_is_archived_without_a_turn(tmp_path):
+    from orchestrator.hchat_freshness_gate import execute_confirmed_hchat
+
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    session = store.ensure_default_session(owner_id="user:1", agent_id="yun")
+    runtime = _ConfirmedReplyRuntime()
+    record = _confirmed_reply_record(policy=None)
+    record["session_id"] = session["session_id"]
+
+    run_id = asyncio.run(
+        execute_confirmed_hchat(
+            record,
+            runtime_map_fn=lambda: {"yun": runtime},
+            session_store=store,
+        )
+    )
+
+    assert run_id is None
+    assert runtime.calls == []
+    archived = [
+        message
+        for message in store.recent_messages(session["session_id"], owner_id="user:1")
+        if message.get("source") == "hchat-reply"
+    ]
+    assert [message["text"] for message in archived] == [
+        "I cannot finish this card today"
+    ]
 # HASHI-Fingerprint: hfp_59f1fc29b3b041e8b5510fb40604dab1

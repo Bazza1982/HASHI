@@ -6,7 +6,12 @@ The fence therefore lives in the instance state directory instead of in process
 memory, and the sender checks it at the point where a message would leave the
 machine.
 
-Entries are bounded by a TTL so a crashed turn cannot wedge an Agent forever.
+Every armed turn owns one entry of its own, identified by a fence id that the
+runtime also stores on the request metadata.  Two turns that read the same peer
+therefore never overwrite or release each other, and the runtime can release
+exactly the entry its own turn created when that turn ends -- normally, after an
+error, or when it is cancelled.  ``expires_at`` stays as the only recovery for a
+process that dies before it can release anything.
 """
 
 from __future__ import annotations
@@ -14,11 +19,14 @@ from __future__ import annotations
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Mapping
 
 FENCE_FILE = "hchat_egress_fence.json"
 DEFAULT_TTL_SECONDS = 3600
+# Request-metadata key that binds one turn to the entry it armed.
+FENCE_ID_METADATA_KEY = "_hchat_fence_id"
 
 
 def fence_path(bridge_home: Any) -> Path | None:
@@ -38,11 +46,19 @@ def _read(path: Path) -> dict[str, dict[str, Any]]:
     entries = raw.get("fences") if isinstance(raw, Mapping) else None
     if not isinstance(entries, Mapping):
         return {}
-    return {
-        str(key): dict(value)
-        for key, value in entries.items()
-        if isinstance(value, Mapping)
-    }
+    # Older files keyed one entry per (agent, peer) pair.  Keep reading them so
+    # an upgrade in the middle of a turn does not silently drop a live fence.
+    normalized: dict[str, dict[str, Any]] = {}
+    for key, value in entries.items():
+        if not isinstance(value, Mapping):
+            continue
+        entry = dict(value)
+        fence_id = str(entry.get("fence_id") or key).strip()
+        if not fence_id:
+            continue
+        entry["fence_id"] = fence_id
+        normalized[fence_id] = entry
+    return normalized
 
 
 def _write(path: Path, entries: Mapping[str, Mapping[str, Any]]) -> None:
@@ -55,8 +71,12 @@ def _write(path: Path, entries: Mapping[str, Mapping[str, Any]]) -> None:
     os.replace(temporary, path)
 
 
-def _key(agent: str, peer_agent: str) -> str:
-    return f"{str(agent or '').strip().casefold()}->{str(peer_agent or '').strip().casefold()}"
+def _is_expired(entry: Mapping[str, Any], now: int) -> bool:
+    try:
+        expires_at = int(entry.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
+    return bool(expires_at) and expires_at <= now
 
 
 def arm_fence(
@@ -67,17 +87,26 @@ def arm_fence(
     peer_instance: str = "",
     request_id: str = "",
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
-) -> bool:
-    """Record that ``agent`` must not message ``peer_agent`` until released."""
+    fence_id: str = "",
+) -> str | None:
+    """Record that ``agent`` must not message ``peer_agent`` until released.
+
+    Returns the fence id that identifies this turn's entry, or ``None`` when the
+    fence could not be stored.
+    """
 
     path = fence_path(bridge_home)
     local_agent = str(agent or "").strip().casefold()
     remote_agent = str(peer_agent or "").strip().casefold()
     if path is None or not local_agent or not remote_agent:
-        return False
+        return None
     now = int(time.time())
-    entries = _read(path)
-    entries[_key(local_agent, remote_agent)] = {
+    entries = {
+        key: value for key, value in _read(path).items() if not _is_expired(value, now)
+    }
+    resolved_id = str(fence_id or "").strip() or uuid.uuid4().hex
+    entries[resolved_id] = {
+        "fence_id": resolved_id,
         "agent": local_agent,
         "peer_agent": remote_agent,
         "peer_instance": str(peer_instance or "").strip().upper(),
@@ -88,8 +117,8 @@ def arm_fence(
     try:
         _write(path, entries)
     except OSError:
-        return False
-    return True
+        return None
+    return resolved_id
 
 
 def release_fence(
@@ -98,18 +127,27 @@ def release_fence(
     agent: str,
     peer_agent: str = "",
     request_id: str = "",
+    fence_id: str = "",
 ) -> bool:
-    """Remove one fence, or every fence of ``agent`` when no peer is named."""
+    """Remove one turn's fence, or every fence matching ``agent`` and the rest.
+
+    ``fence_id`` names exactly one entry, which is how a finished turn releases
+    only what it armed.  Without it the older filters stay available for
+    callers that do not track an id.
+    """
 
     path = fence_path(bridge_home)
     local_agent = str(agent or "").strip().casefold()
     if path is None or not local_agent:
         return False
     entries = _read(path)
+    wanted_id = str(fence_id or "").strip()
     wanted_request = str(request_id or "").strip()
     changed = False
     for key, entry in list(entries.items()):
         if str(entry.get("agent") or "").strip().casefold() != local_agent:
+            continue
+        if wanted_id and key != wanted_id:
             continue
         if peer_agent and (
             str(entry.get("peer_agent") or "").strip().casefold()
@@ -136,7 +174,7 @@ def fence_blocking(
     to_agent: str,
     target_instance: str = "",
 ) -> dict[str, Any] | None:
-    """Return the fence entry that forbids this send, if any."""
+    """Return a fence entry that forbids this send, if any."""
 
     path = fence_path(bridge_home)
     local_agent = str(agent or "").strip().casefold()
@@ -144,25 +182,25 @@ def fence_blocking(
     instance = str(target_instance or "").strip().upper()
     if path is None or not local_agent or not destination:
         return None
-    entries = _read(path)
-    entry = entries.get(_key(local_agent, destination))
-    if not isinstance(entry, Mapping):
-        return None
-    try:
-        expires_at = int(entry.get("expires_at") or 0)
-    except (TypeError, ValueError):
-        expires_at = 0
-    if expires_at and expires_at <= int(time.time()):
-        return None
-    fenced_instance = str(entry.get("peer_instance") or "").strip().upper()
-    if fenced_instance and instance and fenced_instance != instance:
-        return None
-    return dict(entry)
+    now = int(time.time())
+    for entry in _read(path).values():
+        if str(entry.get("agent") or "").strip().casefold() != local_agent:
+            continue
+        if str(entry.get("peer_agent") or "").strip().casefold() != destination:
+            continue
+        if _is_expired(entry, now):
+            continue
+        fenced_instance = str(entry.get("peer_instance") or "").strip().upper()
+        if fenced_instance and instance and fenced_instance != instance:
+            continue
+        return dict(entry)
+    return None
 
 
 __all__ = [
     "DEFAULT_TTL_SECONDS",
     "FENCE_FILE",
+    "FENCE_ID_METADATA_KEY",
     "arm_fence",
     "fence_blocking",
     "fence_path",
