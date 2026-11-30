@@ -1,5 +1,6 @@
 """Frontend-owned reboot notification and status rendering."""
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from html import escape
 from math import ceil
@@ -185,8 +186,27 @@ def render_notice(
         text += "\n" + ui_language.tr(
             "reboot.observation_unconfirmed", locale=language
         )
+    remote_restart = record.get("remote_restart") or {}
+    remote_status = (
+        str(remote_restart.get("status") or "")
+        if isinstance(remote_restart, Mapping)
+        else ""
+    )
     if broad and status in {"online", "succeeded", "succeeded_with_warning"}:
-        text += "\n" + ui_language.tr("reboot.notice.remote_scope", locale=language)
+        # The Remote follows a broad reboot once the answer is out. A catch-up
+        # that did not settle gets its own line below instead of the generic
+        # "Remote is separate" scope note, which no longer describes it.
+        if remote_status not in {"failed", "unconfirmed"}:
+            text += "\n" + ui_language.tr(
+                "reboot.notice.remote_scope", locale=language
+            )
+    if not starting and remote_status in {"failed", "unconfirmed"}:
+        # The reboot itself succeeded; the Remote not following it is a real
+        # degradation of the same operation and must be readable, not buried in
+        # a warnings array the operator never opens.
+        text += "\n" + ui_language.tr(
+            "reboot.notice.remote_catch_up_" + remote_status, locale=language
+        )
     resume = record.get("resume") or {}
     if resume and not starting:
         text += "\n" + ui_language.tr(

@@ -1857,8 +1857,14 @@ class RebootManager:
                 # The catch-up is queued but has not answered yet. Keep it
                 # visible so the reader keeps observing; only a marker that
                 # outlived its whole budget turns into an honest unconfirmed.
+                # Time spent handing captured work back is not the restart's
+                # own budget, so a started catch-up is aged from its start.
                 try:
-                    queued_at = float(remote_restart.get("queued_at") or 0)
+                    queued_at = float(
+                        remote_restart.get("started_at")
+                        or remote_restart.get("queued_at")
+                        or 0
+                    )
                 except (TypeError, ValueError):
                     queued_at = 0.0
                 if (
@@ -2574,34 +2580,46 @@ class RebootManager:
             and str(receipt.get("phase") or "") == "finished"
         )
 
+    def _remote_catch_up_expected(self, record: Mapping[str, Any]) -> bool:
+        """Only a broad reboot hands its Remote a new commit to follow."""
+
+        return str(record.get("mode") or "") in BROAD_REBOOT_MODES
+
+    def _remote_restart_pending_marker(
+        self, record: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The catch-up promise, written together with the reboot's own answer."""
+
+        return {
+            "status": "pending",
+            "target_commit": self._remote_restart_target_commit(record) or None,
+            "verified": False,
+            "queued_at": time.time(),
+        }
+
     def _request_remote_restart(self, record: Mapping[str, Any]):
         """Queue the post-receipt Remote catch-up without blocking the reboot."""
 
-        if str(record.get("mode") or "") not in BROAD_REBOOT_MODES:
+        if not self._remote_catch_up_expected(record):
             return None
         operation_id = str(record.get("id") or "")
+        # The restart cuts the gateway for a moment. It may only run on a
+        # promise the operator can actually read: a catch-up nobody can see is
+        # worse than a Remote that kept running, because the reboot would look
+        # clean while the Remote stayed on the old code.
         try:
-            # The reboot's own outcome is already durable. Mark the catch-up as
-            # promised before the task can run, so the operation query reports
-            # "Remote still settling" instead of a clean, finished reboot that
-            # a reader would stop observing.
-            self.receipts.update(
-                operation_id,
-                remote_restart={
-                    "status": "pending",
-                    "target_commit": self._remote_restart_target_commit(record) or None,
-                    "verified": False,
-                    "queued_at": time.time(),
-                },
-            )
+            stored = self.receipts.get(operation_id)
         except Exception:
-            # An unreadable marker must not also stop the Remote from following
-            # the code the reboot adopted; the result write reports its own
-            # failure if the receipt stays unreadable.
-            bridge_logger.exception(
-                "Remote catch-up pending marker could not be persisted | operation=%s",
+            stored = None
+        marker = stored.get("remote_restart") if isinstance(stored, Mapping) else None
+        if not isinstance(marker, Mapping) or str(
+            marker.get("status") or ""
+        ) != "pending":
+            bridge_logger.warning(
+                "Remote catch-up skipped: no readable pending marker | operation=%s",
                 operation_id,
             )
+            return None
         try:
             task = asyncio.create_task(self._apply_remote_restart(record))
         except RuntimeError:  # no running loop: nothing can be restarted here
@@ -2635,6 +2653,22 @@ class RebootManager:
                 operation_id,
             )
             return
+        try:
+            # Handing captured work back can take a while. The promise made
+            # with the reboot answers for the restart itself, so its clock
+            # starts here instead of counting the hand-back against it.
+            self.receipts.update(
+                operation_id,
+                remote_restart={
+                    **dict(latest.get("remote_restart") or {}),
+                    "started_at": time.time(),
+                },
+            )
+        except (OSError, ValueError):
+            bridge_logger.warning(
+                "Remote catch-up start could not be recorded | operation=%s",
+                operation_id,
+            )
         try:
             outcome = await self._restart_stale_remote(
                 latest, target_commit=self._remote_restart_target_commit(latest)
@@ -2903,39 +2937,49 @@ class RebootManager:
             )
             online_count = sum(online.values())
             if shared_ready and online_count == len(record["targets"]):
-                persisted = self._finish(
-                    record,
-                    "succeeded",
-                    lifecycle_state="online",
-                    outcome="succeeded_with_warning" if connector_warnings else "succeeded",
-                    warnings=connector_warnings,
-                    observation_confidence="confirmed",
-                    committed=True,
-                    reason="",
-                    online=online,
-                    workers=evidence,
-                    generations={name: generation_id for name in record["targets"]},
-                    shared_replacement=shared_result,
-                )
-                if record.get("resume_manifest"):
-                    # The new generation is live; only now can the captured work
-                    # be handed back without blocking the handoff.
-                    await self.resume_restored_work(record)
-                # The receipt above is the reboot's answer. Only after it is
-                # durable does the supervised Remote catch up to the code the
-                # reboot adopted; that result is recorded on its own and never
-                # rewrites this outcome. A terminal write that did not land
-                # leaves nothing readable to verify against, so no restart is
-                # scheduled: the Remote keeps running rather than following a
-                # reboot whose result nobody can read back.
-                if persisted:
-                    self._request_remote_restart(record)
-                else:
-                    bridge_logger.warning(
-                        "Remote catch-up not scheduled: completion receipt is not "
-                        "durable | operation=%s",
-                        record.get("id"),
+                catch_up_expected = self._remote_catch_up_expected(record)
+                completion = {
+                    "lifecycle_state": "online",
+                    "outcome": "succeeded_with_warning" if connector_warnings else "succeeded",
+                    "warnings": connector_warnings,
+                    "observation_confidence": "confirmed",
+                    "committed": True,
+                    "reason": "",
+                    "online": online,
+                    "workers": evidence,
+                    "generations": {name: generation_id for name in record["targets"]},
+                    "shared_replacement": shared_result,
+                }
+                if catch_up_expected:
+                    # The catch-up is promised inside the reboot's own answer.
+                    # Handing work back below can take a while, and a reader that
+                    # saw a finished reboot with no Remote state would stop
+                    # observing before the Remote ever answered.
+                    completion["remote_restart"] = self._remote_restart_pending_marker(
+                        record
                     )
+                persisted = self._finish(record, "succeeded", **completion)
+                try:
+                    if record.get("resume_manifest"):
+                        # The new generation is live; only now can the captured
+                        # work be handed back without blocking the handoff.
+                        await self.resume_restored_work(record)
+                finally:
+                    # The receipt above is the reboot's answer. Only after it is
+                    # durable does the supervised Remote catch up to the code the
+                    # reboot adopted; that result is recorded on its own and never
+                    # rewrites this outcome. A terminal write that did not land
+                    # leaves nothing readable to verify against, so no restart is
+                    # scheduled: the Remote keeps running rather than following a
+                    # reboot whose result nobody can read back.
+                    if persisted and catch_up_expected:
+                        self._request_remote_restart(record)
+                    elif not persisted:
+                        bridge_logger.warning(
+                            "Remote catch-up not scheduled: completion receipt is not "
+                            "durable | operation=%s",
+                            record.get("id"),
+                        )
             else:
                 outcome = "partial" if online_count else "failed"
                 self._finish(

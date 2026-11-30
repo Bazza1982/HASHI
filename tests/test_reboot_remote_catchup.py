@@ -129,6 +129,16 @@ def _stub_health(
     return calls
 
 
+def _finish_with_catch_up(manager, record):
+    """Finish a broad reboot the way reconcile does: promise rides the answer."""
+
+    return manager._finish(
+        record,
+        "succeeded",
+        remote_restart=manager._remote_restart_pending_marker(record),
+    )
+
+
 @pytest.mark.asyncio
 async def test_stale_remote_is_restarted_once_against_the_adopted_commit(
     tmp_path, monkeypatch
@@ -441,10 +451,10 @@ async def test_catch_up_is_recorded_on_an_already_finished_receipt(
         mode="max",
         request_key="catch-up-1",
     )
-    manager._finish(record, "succeeded")
+    _finish_with_catch_up(manager, record)
     finished = manager.receipts.get(record["id"])
     assert finished["status"] == "succeeded"
-    assert "remote_restart" not in finished
+    assert finished["remote_restart"]["status"] == "pending"
 
     task = manager._request_remote_restart(finished)
     assert task is not None
@@ -798,7 +808,7 @@ async def test_catch_up_restart_lands_on_the_finished_receipt(
         },
     )
     finished = manager.receipts.get(record["id"])
-    manager._finish(finished, "succeeded")
+    _finish_with_catch_up(manager, finished)
 
     _stub_health(monkeypatch, pid=5353, commit=ADOPTED)
     task = manager._request_remote_restart(manager.receipts.get(record["id"]))
@@ -810,4 +820,106 @@ async def test_catch_up_restart_lands_on_the_finished_receipt(
     assert stored["remote_restart"]["status"] == "restarted"
     assert stored["remote_restart"]["target_commit"] == ADOPTED
     assert stored["remote_restart"]["verified"] is True
+
+
+@pytest.mark.asyncio
+async def test_captured_work_hand_back_still_shows_an_unsettled_remote(
+    tmp_path, monkeypatch
+):
+    """A forced reboot's first readable answer must already promise the catch-up.
+
+    The hand-back of captured work can take a while and interleaves with
+    operator polling. A reader in that window used to see ``completed`` with no
+    Remote state at all and stopped observing, so the catch-up's failure was
+    never read.
+    """
+
+    successor, pending, calls = await _succeeded_successor(tmp_path, monkeypatch)
+    reads = []
+
+    async def slow_hand_back(record):
+        stored = successor.receipts.get(record["id"])
+        reads.append(successor._operation_projection(stored))
+        return {"pending": 0, "turns": 0, "delayed": 0, "unconfirmed": 0}
+
+    monkeypatch.setattr(successor, "resume_restored_work", slow_hand_back)
+    successor.receipts.update(
+        pending["id"], resume_manifest=str(tmp_path / "resume-manifest.json")
+    )
+
+    await successor.reconcile_shared_replacements(
+        now=pending["shared_replacement"]["requested_at"] + 1
+    )
+
+    assert reads, "the captured work was never handed back"
+    during_hand_back = reads[0]
+    assert during_hand_back["status"] == "completed"
+    assert during_hand_back["remote"]["status"] == "pending"
+    # Nothing may cut the gateway before its promise is readable.
+    assert calls == []
+
+    await asyncio.gather(*successor._remote_restart_tasks)
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_catch_up_nobody_can_read_never_restarts(tmp_path, monkeypatch):
+    """No readable promise, no restart: an unexplained cut is not acceptable.
+
+    Runs with a live loop on purpose: without one the scheduler refuses the task
+    for an unrelated reason and the guard would look effective while it is not.
+    """
+
+    manager = _manager(tmp_path)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(monkeypatch)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="catch-up-unreadable",
+    )
+    manager._finish(record, "succeeded")
+    assert "remote_restart" not in manager.receipts.get(record["id"])
+
+    assert manager._request_remote_restart(manager.receipts.get(record["id"])) is None
+    assert manager._remote_restart_tasks == set()
+    assert calls == []
+
+
+def test_the_notice_names_a_remote_that_did_not_follow(tmp_path):
+    """The operator's own reboot answer must carry the Remote problem."""
+
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="catch-up-notice",
+    )
+    _finish_with_catch_up(manager, record)
+    settled_notice = manager._operation_projection(
+        manager.receipts.get(record["id"])
+    )["notice"]
+
+    manager.receipts.update(
+        record["id"],
+        remote_restart={
+            "status": "failed",
+            "reason": "remote_commit_mismatch",
+            "target_commit": ADOPTED,
+            "running_commit": STALE,
+            "verified": False,
+        },
+    )
+    projected = manager._operation_projection(manager.receipts.get(record["id"]))
+
+    # The reboot itself still succeeded; only the Remote fell behind.
+    assert projected["status"] == "completed"
+    assert "remote_restart_failed:remote_commit_mismatch" in projected["warnings"]
+    assert projected["remote"]["status"] == "failed"
+    assert projected["notice"] != settled_notice
+    assert "Remote" in projected["notice"]
 # HASHI-Fingerprint: hfp_5610e33fde284565bf7450f623e0c5a7
