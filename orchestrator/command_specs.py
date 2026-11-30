@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from orchestrator.command_scopes import PanelActionSpec, decorate_command_specs
+
 
 @dataclass(frozen=True)
 class CommandGuide:
@@ -26,6 +28,15 @@ class CommandSpec:
     alias_of: str | None = None
     guide: CommandGuide | None = None
     picker_visible: bool | None = None
+    # Panel contract (Stage 2B).  ``scope`` is filled from the authoritative
+    # table in ``command_scopes`` and is mandatory for every retained command;
+    # ``decorate_command_specs`` fails the import if a row is missing.
+    scope: str | None = None
+    panel_category: str | None = None
+    panel_visible: bool = True
+    danger_confirm: bool = False
+    agent_actions: tuple[PanelActionSpec, ...] = ()
+    global_actions: tuple[PanelActionSpec, ...] = ()
 
 
 COMMAND_GROUPS: tuple[tuple[str, str, str], ...] = (
@@ -751,6 +762,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("wol", "cmd_wol", "Send Wake-on-LAN magic packet [pc_name]", "tools", menu_visible=False),
 )
 
+
+COMMAND_SPECS = decorate_command_specs(COMMAND_SPECS)
 
 COMMAND_SPEC_BY_NAME = {spec.name: spec for spec in COMMAND_SPECS}
 SENSITIVE_COMMAND_NAMES = frozenset(

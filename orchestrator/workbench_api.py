@@ -862,6 +862,13 @@ class WorkbenchApiServer:
             "/api/v2/frontend/capabilities",
             self.handle_v2_frontend_capabilities,
         )
+        # Stage 2B: one read-only command catalog drives both Workbench panels.
+        self.app.router.add_get(
+            "/api/commands/catalog", self.handle_command_catalog
+        )
+        self.app.router.add_get(
+            "/api/v1/commands/catalog", self.handle_command_catalog
+        )
         self.app.router.add_get("/api/v1/agents", self.handle_v1_agents)
         self.app.router.add_get(
             "/api/v1/agents/{agent_id}/settings/privacy",
@@ -8516,6 +8523,49 @@ class WorkbenchApiServer:
         }
         return web.json_response(capabilities)
 
+    async def handle_command_catalog(self, request):
+        """Expose the authoritative command scope catalog to both panels.
+
+        Read-only metadata: it describes where a retained command belongs and
+        which panel actions it offers.  It grants no execution authority; the
+        normal admission, permission and confirmation paths still gate every
+        invocation.
+        """
+
+        owner = self._v1_owner_id(request)
+        if owner is None:
+            return self._v1_error(ValueError("not authenticated"), status=401)
+        from orchestrator.command_registry import load_runtime_commands
+        from orchestrator.command_scopes import build_command_catalog
+
+        locale = (request.query.get("locale") or "").strip() or None
+        panel = (request.query.get("panel") or "").strip() or None
+        agent_id = (request.query.get("agent_id") or "").strip() or None
+        if agent_id is not None and agent_id not in self._runtime_map():
+            return web.json_response(
+                {"ok": False, "error_code": "agent_not_found"}, status=404
+            )
+        try:
+            payload = build_command_catalog(
+                locale=locale,
+                panel=panel,
+                runtime_commands=load_runtime_commands(),
+            )
+        except ValueError as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error_code": "command_catalog_query_invalid",
+                    "error": str(exc),
+                },
+                status=400,
+            )
+        if agent_id is not None:
+            payload["agent_id"] = agent_id
+        return web.json_response(
+            payload, headers={"Cache-Control": "private, no-store"}
+        )
+
     async def handle_v1_agent_settings_privacy_get(self, request):
         if self._strict_authenticated_owner(request) is None:
             return web.json_response(
@@ -10657,6 +10707,10 @@ class WorkbenchApiServer:
                 "ui_locale",
                 "context_generation",
                 "request_metadata",
+                # Optional panel declaration: when a frontend says which panel
+                # issued the command, the backend enforces that panel's scope
+                # boundary.  Omitting it keeps every existing caller unchanged.
+                "panel_scope",
             }
             if set(payload) - allowed_fields:
                 raise ValueError("command invocation contains unsupported fields")
@@ -10706,12 +10760,37 @@ class WorkbenchApiServer:
                 ord(character) < 32 for character in ui_locale
             ):
                 raise ValueError("command locale is invalid")
+            panel_scope = payload.get("panel_scope")
+            if panel_scope is not None:
+                if not isinstance(panel_scope, str):
+                    raise ValueError("command panel scope is invalid")
+                panel_scope = panel_scope.strip().casefold()
+                if panel_scope not in {"agent", "global"}:
+                    raise ValueError("command panel scope is invalid")
             if (
                 not isinstance(context_generation, int)
                 or isinstance(context_generation, bool)
                 or context_generation < 1
             ):
                 raise ValueError("command context generation is invalid")
+
+            if panel_scope is not None:
+                # Judge the re-parsed form, so whitespace cannot hide a
+                # global-only argument from this boundary.
+                from orchestrator.command_scopes import check_panel_scope
+
+                violation = check_panel_scope(
+                    gated_command or command, gated_arguments, panel_scope
+                )
+                if violation is not None:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error_code": violation,
+                            "panel_scope": panel_scope,
+                        },
+                        status=400,
+                    )
 
             session_id = str(request.match_info.get("session_id") or "")
             session = self.session_store.get_session(

@@ -28,6 +28,13 @@ class RuntimeCommand:
     name: str
     description: str
     callback: CommandCallback
+    # Panel contract (Stage 2B).  Command modules may declare these directly;
+    # otherwise the registry fills them from the authoritative scope table so
+    # the catalog and the panels never read two different answers.
+    scope: str | None = None
+    panel_category: str | None = None
+    panel_visible: bool = True
+    danger_confirm: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,8 +217,12 @@ def _build_runtime_registry_snapshot() -> RuntimeRegistrySnapshot:
             )
             continue
         callbacks.extend(module_callbacks)
+    from orchestrator.command_scopes import annotate_runtime_command
+
     return RuntimeRegistrySnapshot(
-        commands=tuple(commands[name] for name in sorted(commands)),
+        commands=tuple(
+            annotate_runtime_command(commands[name]) for name in sorted(commands)
+        ),
         callbacks=tuple(callbacks),
         notices=tuple(notices),
     )
