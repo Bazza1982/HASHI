@@ -2194,8 +2194,13 @@ class HERv2Adapter(BaseBackend):
                 except BaseException as open_error:
                     # Park and start-wait signals keep the Turn durable so the
                     # permission continuation can resume it; any other binding
-                    # failure must not leave the Turn active.
-                    if not permission_owner.is_park(open_error):
+                    # failure must not leave the Turn this request accepted
+                    # active.  A duplicate Turn still belongs to the request
+                    # that created it, so a refused continuation must leave
+                    # that Turn and its recovery state untouched - only a Turn
+                    # whose continuation execution this request actually
+                    # obtained may enter the closeout guard.
+                    if not permission_owner.is_park(open_error) and not fixed_turn.duplicate:
                         self._close_accepted_turn_after_failure(
                             fixed_turn, "permission binding", open_error
                         )

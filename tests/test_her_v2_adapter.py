@@ -6381,3 +6381,139 @@ async def test_duplicate_request_does_not_close_the_accepted_turn(
         adapter._session_id, key
     )
     assert still_active["status"] == "active"
+
+
+class _RejectedPermissionRuns:
+    """Permission owner whose continuation claim is genuinely refused."""
+
+    def __init__(self, error):
+        self.error = error
+        self.calls = []
+
+    async def open_turn(self, adapter, accepted, request_id):
+        self.calls.append((str(request_id), bool(accepted.duplicate)))
+        raise self.error
+
+    @staticmethod
+    def is_park(exc):
+        return isinstance(exc, _ParkSignal)
+
+
+def _recovery_row(adapter, session_id, turn_id):
+    import sqlite3
+
+    connection = sqlite3.connect(
+        adapter._session_coordinator.store.path, timeout=30.0
+    )
+    try:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            """
+            SELECT status, recovery_disposition, safe_to_resume
+            FROM her_active_turn_recovery
+            WHERE session_id = ? AND turn_id = ?
+            """,
+            (session_id, turn_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
+    finally:
+        connection.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_duplicate_continuation_keeps_original_turn(tmp_path):
+    """A refused continuation must not close or fail the Turn it resumes."""
+
+    from orchestrator.permissions.authority import PermissionDenied
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    runtime.permission_runs = _PermissionRuns(_ParkExecution())
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-duplicate-rejected",
+        message="Question awaiting permission",
+    )
+    with pytest.raises(_ParkSignal):
+        await adapter.generate_response(transport, "req-duplicate-rejected")
+
+    parked = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert parked["status"] == "active"
+    recovery_before = _recovery_row(
+        adapter, adapter._session_id, parked["turn_id"]
+    )
+    assert recovery_before["status"] == "active"
+
+    denying = _RejectedPermissionRuns(
+        PermissionDenied("the managed Worker claim is unavailable")
+    )
+    runtime.permission_runs = denying
+    with pytest.raises(PermissionDenied):
+        await adapter.generate_response(transport, "req-duplicate-rejected")
+
+    # The duplicate branch must have consulted the binding for this Turn.
+    assert denying.calls == [("req-duplicate-rejected", True)]
+
+    still = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert still["status"] == "active"
+    assert still["completed_at"] in (None, "")
+    # The recovery state of the original Turn must survive untouched.
+    assert (
+        _recovery_row(adapter, adapter._session_id, parked["turn_id"])
+        == recovery_before
+    )
+
+
+@pytest.mark.asyncio
+async def test_fresh_binding_failure_still_closes_the_new_turn(tmp_path):
+    """Only a Turn this request actually acquired may be closed by the guard."""
+
+    from orchestrator.permissions.authority import PermissionDenied
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    refusing = _RejectedPermissionRuns(
+        PermissionDenied("managed HERV3 requires a canonical PAO Run")
+    )
+    runtime.permission_runs = refusing
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-binding-refused",
+        message="Question whose managed claim is refused",
+    )
+    with pytest.raises(PermissionDenied):
+        await adapter.generate_response(transport, "req-binding-refused")
+
+    assert refusing.calls == [("req-binding-refused", False)]
+    failed = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert failed["status"] == "failed"
+    assert failed["completed_at"]
+
+    runtime.permission_runs = None
+    resume, resume_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-binding-refused-next",
+        message="Next question after the refused claim",
+    )
+    response = await adapter.generate_response(resume, "req-binding-refused-next")
+
+    assert response.is_success is True
+    assert response.error is None
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, resume_key
+        )["status"]
+        == "completed"
+    )
