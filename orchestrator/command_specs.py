@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from orchestrator.command_scopes import PanelActionSpec, decorate_command_specs
+
 
 @dataclass(frozen=True)
 class CommandGuide:
@@ -26,6 +28,15 @@ class CommandSpec:
     alias_of: str | None = None
     guide: CommandGuide | None = None
     picker_visible: bool | None = None
+    # Panel contract (Stage 2B).  ``scope`` is filled from the authoritative
+    # table in ``command_scopes`` and is mandatory for every retained command;
+    # ``decorate_command_specs`` fails the import if a row is missing.
+    scope: str | None = None
+    panel_category: str | None = None
+    panel_visible: bool = True
+    danger_confirm: bool = False
+    agent_actions: tuple[PanelActionSpec, ...] = ()
+    global_actions: tuple[PanelActionSpec, ...] = ()
 
 
 COMMAND_GROUPS: tuple[tuple[str, str, str], ...] = (
@@ -424,29 +435,54 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "sessions",
         "cmd_sessions",
-        "List this Agent's Sessions",
+        "Manage Sessions: switch, archive, memory",
         "session",
-        guide=CommandGuide("/sessions [all]", ("all",), example="/sessions all"),
+        guide=CommandGuide(
+            "/sessions [use <number-or-id>|archive|promote [status|now|auto on|auto off]|all]",
+            ("use", "archive", "promote", "all"),
+            example="/sessions use 1",
+        ),
     ),
+    # Stage 2A folded /use, /current, /archive and /promote into /sessions.
+    # They stay callable so existing habits, scripts and bookmarks keep working,
+    # but none of them occupies a Telegram or Workbench menu slot any more.
     CommandSpec(
         "use",
         "cmd_use",
         "Switch the current channel to a Session",
         "session",
-        guide=CommandGuide("/use <session-number-or-id>", example="/use 1"),
+        menu_visible=False,
+        alias_of="sessions",
+        guide=CommandGuide("/sessions use <session-number-or-id>", example="/sessions use 1"),
     ),
-    CommandSpec("current", "cmd_current", "Show the current Session", "session"),
-    CommandSpec("archive", "cmd_archive", "Archive the current Session", "session"),
+    CommandSpec(
+        "current",
+        "cmd_current",
+        "Show the current Session",
+        "session",
+        menu_visible=False,
+        alias_of="sessions",
+    ),
+    CommandSpec(
+        "archive",
+        "cmd_archive",
+        "Archive the current Session",
+        "session",
+        menu_visible=False,
+        alias_of="sessions",
+    ),
     CommandSpec(
         "promote",
         "cmd_promote",
         "Promote Session history to Agent memory",
         "session",
+        menu_visible=False,
+        alias_of="sessions",
         sensitive=True,
         guide=CommandGuide(
-            "/promote [status|now|all now|auto on|auto off|time HH:MM]",
+            "/sessions promote [status|now|all now|auto on|auto off|time HH:MM]",
             ("status", "now", "all", "auto", "time"),
-            example="/promote status",
+            example="/sessions promote status",
         ),
     ),
     CommandSpec(
@@ -722,6 +758,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("wol", "cmd_wol", "Send Wake-on-LAN magic packet [pc_name]", "tools", menu_visible=False),
 )
 
+
+COMMAND_SPECS = decorate_command_specs(COMMAND_SPECS)
 
 COMMAND_SPEC_BY_NAME = {spec.name: spec for spec in COMMAND_SPECS}
 SENSITIVE_COMMAND_NAMES = frozenset(

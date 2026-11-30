@@ -271,6 +271,7 @@ def _legacy_source_id(source: str, chat_id: Any, metadata: Mapping[str, Any]) ->
         "startup",
         "system",
         "session_reset",
+        "hal",
     } or normalized.startswith(
         (
             "scheduler:",
@@ -280,10 +281,13 @@ def _legacy_source_id(source: str, chat_id: Any, metadata: Mapping[str, Any]) ->
             "bridge:",
             "bridge-transfer:",
             "bridge-fork:",
+            "hal:",
         )
     ):
         # Runtime work remains a system source even when the Connector needs a
-        # Telegram chat ID for its eventual notification.
+        # Telegram chat ID for its eventual notification.  A HAL dispatch that
+        # borrows the Agent's Telegram chat is such work: the chat id is a
+        # switchable notification target, not proof of Telegram ingress.
         return "hashi.internal"
     if normalized.startswith("wa:"):
         return "whatsapp"

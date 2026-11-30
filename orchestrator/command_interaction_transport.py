@@ -147,6 +147,24 @@ async def try_dispatch_command_interaction_transport(
                     connector_id="workbench",
                     ingress_transport="workbench-command-ui",
                 )
+                # A panel that declared itself is judged here, before dispatch,
+                # on the decoded command and this Session's own Agent.  The
+                # declaration arrives out of band (session metadata), never
+                # encoded in the client payload, so a browser cannot assert a
+                # wider panel than the channel admitted it for.
+                declared_panel = str(
+                    (session_metadata or {}).get("_hashi_panel_scope") or ""
+                ).strip().casefold()
+                if declared_panel:
+                    from orchestrator.command_scopes import check_panel_scope_line
+
+                    violation = check_panel_scope_line(
+                        str(payload.get("command") or ""),
+                        declared_panel,
+                        str(getattr(runtime, "name", "") or "").strip() or None,
+                    )
+                    if violation is not None:
+                        raise InteractionError(violation, 400)
                 # Only the Backend API may grant this owner-scoped capability.
                 # Encoded client fields cannot assert it.
                 if (is_forget_interaction(text)
