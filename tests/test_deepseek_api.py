@@ -3361,6 +3361,761 @@ async def test_dns_failure_four_consecutive_then_success_keeps_single_write_budg
     )
 
 
+_PRESEND_CONNECT_EVENTS = [
+    {'event': 'connection.connect_tcp.started', 'elapsed_ms': 2.049},
+    {'event': 'connection.connect_tcp.failed', 'elapsed_ms': 21033.843},
+]
+
+
+def _presend_connect_error(
+    *,
+    phase='connection.connect_tcp.failed',
+    events=None,
+    message='All connection attempts failed',
+):
+    """Build the exact ConnectError shape recorded in the 2026-11-30 incident.
+
+    The bounded phase trace comes from the real ``_trace_provider_request``
+    hook in production; here it is attached directly so the shape matches the
+    persisted evidence (``phase = connection.connect_tcp.failed``).
+    """
+    request = httpx.Request('POST', 'https://api.deepseek.com/v1/chat/completions')
+    if phase is not None:
+        request.extensions['hashi_network_trace'] = {
+            'phase': phase,
+            'events': _PRESEND_CONNECT_EVENTS if events is None else events,
+            'evidence_limited': False,
+        }
+    return httpx.ConnectError(message, request=request)
+
+
+def _read_then_write_tool_calls(write_path='tcp-write.txt'):
+    return [
+        {
+            'id': 'read-1',
+            'type': 'function',
+            'function': {'name': 'file_read', 'arguments': json.dumps({'path': 'canary.txt'})},
+        },
+        {
+            'id': 'write-1',
+            'type': 'function',
+            'function': {
+                'name': 'file_write',
+                'arguments': json.dumps({'path': write_path, 'content': 'exactly once'}),
+            },
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tcp_connect_phase_trace_is_the_only_proof_of_a_pre_send_failure():
+    """Only a ConnectError whose own phase trace stops at the TCP handshake
+    inherits the wider pre-send window; TLS, sending and non-ConnectError
+    failures keep the default budget."""
+    from adapters.openrouter_api import (
+        _is_presend_failure_before_send,
+        _is_tcp_connect_failure_before_send,
+        _provider_call_transport_retry_limit,
+        _trace_provider_request,
+    )
+
+    async def connect_tcp_only(request):
+        trace = request.extensions['trace']
+        await trace('connection.connect_tcp.started', {'host': 'provider.invalid'})
+        await trace('connection.connect_tcp.failed', {})
+        raise httpx.ConnectError('All connection attempts failed', request=request)
+
+    async def after_tcp(request):
+        trace = request.extensions['trace']
+        await trace('connection.connect_tcp.started', {'host': 'provider.invalid'})
+        await trace('connection.connect_tcp.complete', {})
+        await trace('connection.start_tls.started', {})
+        await trace('connection.start_tls.failed', {})
+        raise httpx.ConnectError('tls handshake failed', request=request)
+
+    adapter = SimpleNamespace(
+        TRANSIENT_PROVIDER_CALL_RETRIES=3,
+        TRANSIENT_PROVIDER_CALL_DNS_RETRIES=6,
+    )
+
+    async def capture(transport):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(transport),
+            event_hooks={'request': [_trace_provider_request]},
+        ) as client:
+            with pytest.raises(httpx.ConnectError) as raised:
+                await client.post('https://provider.invalid', json={})
+        return raised.value
+
+    genuine = await capture(connect_tcp_only)
+    assert genuine.request.extensions['hashi_network_trace']['phase'] == (
+        'connection.connect_tcp.failed'
+    )
+    assert _is_tcp_connect_failure_before_send(genuine) is True
+    assert _provider_call_transport_retry_limit(adapter, genuine) == 6
+
+    tls_failed = await capture(after_tcp)
+    assert _is_tcp_connect_failure_before_send(tls_failed) is False
+    assert _provider_call_transport_retry_limit(adapter, tls_failed) == 3
+
+    # Same phase, but retained events prove request bytes already moved.
+    stale_phase = _presend_connect_error(
+        events=[
+            {'event': 'connection.connect_tcp.started', 'elapsed_ms': 1.0},
+            {'event': 'http11.send_request_headers.started', 'elapsed_ms': 2.0},
+            {'event': 'connection.connect_tcp.failed', 'elapsed_ms': 3.0},
+        ]
+    )
+    assert _is_tcp_connect_failure_before_send(stale_phase) is False
+    assert _provider_call_transport_retry_limit(adapter, stale_phase) == 3
+
+    # No trace at all: the stage is unknown, so the default budget applies.
+    unknown_stage = _presend_connect_error(phase=None)
+    assert _is_tcp_connect_failure_before_send(unknown_stage) is False
+    assert _provider_call_transport_retry_limit(adapter, unknown_stage) == 3
+
+    # A read failure is not a pre-send failure even on the same phase trace.
+    read_error = httpx.ReadError('', request=unknown_stage.request)
+    assert _is_presend_failure_before_send(read_error) is False
+    assert _provider_call_transport_retry_limit(adapter, read_error) == 3
+
+    # A TLS-classified ConnectError never qualifies, even with the TCP phase.
+    tls_token = _presend_connect_error(message='SSL certificate verify failed')
+    assert _is_tcp_connect_failure_before_send(tls_token) is False
+
+    # DNS-before-send keeps its existing window (regression guard).
+    dns_error = httpx.ConnectError('name resolution failed')
+    dns_error.__cause__ = socket.gaierror(-2, 'Name or service not known')
+    assert _is_presend_failure_before_send(dns_error) is True
+    assert _provider_call_transport_retry_limit(adapter, dns_error) == 6
+
+
+@pytest.mark.asyncio
+async def test_tcp_connect_failure_before_send_resumes_turn_with_wide_window(
+    monkeypatch, tmp_path
+):
+    """Four consecutive pre-send TCP connect failures (the 2026-11-30 shape)
+    must survive a short broadband outage: the turn resumes, the completed read
+    and write are never replayed, and the retry count exceeds the default
+    three-attempt budget."""
+    from orchestrator.her_v2.audit import DurableAuditLog
+
+    adapter = _adapter(tmp_path)
+    adapter.TRANSIENT_PROVIDER_CALL_RETRY_DELAY_S = 0
+    registry = ToolRegistry(
+        ['file_read', 'file_write'],
+        tmp_path,
+        tmp_path,
+        {},
+        audit_context={'request_id': 'req-tcp-four'},
+    )
+    evidence = _EvidenceRecordingToolRegistry(
+        registry,
+        StageRequest(
+            turn_id='turn-tcp-four',
+            request_ref='req-tcp-four',
+            invocation_id='invocation-tcp-four',
+            stage=Stage.EXECUTION,
+            role='primary',
+            attempt=1,
+            goal='Read the canary then write exactly once.',
+            classification=None,
+            effort=Effort.HIGH,
+            allow_tools=True,
+        ),
+        audit_log=DurableAuditLog(
+            tmp_path / 'tcp-four.jsonl', tmp_path / 'tcp-four-fallback.jsonl'
+        ),
+    )
+    adapter.tool_registry = evidence
+    (tmp_path / 'canary.txt').write_text('read me', encoding='utf-8')
+
+    executions = []
+    actual_execute = registry.execute
+
+    async def execute_once(name, arguments, tool_call_id='', **kwargs):
+        executions.append((name, tool_call_id))
+        return await actual_execute(name, arguments, tool_call_id, **kwargs)
+
+    monkeypatch.setattr(registry, 'execute', execute_once)
+
+    seen = []
+
+    async def provider(payload, headers, callback, **_kwargs):
+        seen.append(json.dumps(payload['messages'], sort_keys=True))
+        if len(seen) == 1:
+            return _APIResult('', _read_then_write_tool_calls(), 'tool_calls')
+        if len(seen) in (2, 3, 4, 5):
+            raise _presend_connect_error()
+        return _APIResult('resumed', None, 'stop')
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-four',
+        on_stream_event=lambda event: asyncio.sleep(0),
+    )
+
+    assert response.is_success, response.error
+    assert response.text == 'resumed'
+    assert executions == [('file_read', 'read-1'), ('file_write', 'write-1')]
+    assert (tmp_path / 'tcp-write.txt').read_text(encoding='utf-8') == 'exactly once'
+    # Only the unfinished model request is repeated after the outage.
+    assert seen[1] == seen[2] == seen[3] == seen[4]
+    assert response.stream_metadata['provider_transport_retry_count'] == 4
+    # The default repair-limited budget is still three; the wide pre-send
+    # window is what allowed the fourth retry.
+    assert response.stream_metadata['provider_local_recovery_limit'] == 3
+    provider_calls = response.stream_metadata['meter']['provider_calls']
+    assert [call['retry_count'] for call in provider_calls] == [0, 0, 1, 2, 3, 4]
+    assert all(
+        call['effect_recovery']['tools_replayed'] is False
+        for call in provider_calls
+        if 'effect_recovery' in call and call['effect_recovery']
+    )
+
+
+async def _tcp_retry_turn(monkeypatch, tmp_path, *, request_id, delay_s=0.0):
+    """Build the HERV3 turn shape (checkpointed read+write) used by the
+    pre-send retry tests; returns (adapter, registry, executions)."""
+    from orchestrator.her_v2.audit import DurableAuditLog
+
+    adapter = _adapter(tmp_path)
+    adapter.TRANSIENT_PROVIDER_CALL_RETRY_DELAY_S = delay_s
+    registry = ToolRegistry(
+        ['file_read', 'file_write'],
+        tmp_path,
+        tmp_path,
+        {},
+        audit_context={'request_id': request_id},
+    )
+    evidence = _EvidenceRecordingToolRegistry(
+        registry,
+        StageRequest(
+            turn_id=f'turn-{request_id}',
+            request_ref=request_id,
+            invocation_id=f'invocation-{request_id}',
+            stage=Stage.EXECUTION,
+            role='primary',
+            attempt=1,
+            goal='Read the canary then write exactly once.',
+            classification=None,
+            effort=Effort.HIGH,
+            allow_tools=True,
+        ),
+        audit_log=DurableAuditLog(
+            tmp_path / f'{request_id}.jsonl', tmp_path / f'{request_id}-fallback.jsonl'
+        ),
+    )
+    adapter.tool_registry = evidence
+    (tmp_path / 'canary.txt').write_text('read me', encoding='utf-8')
+
+    executions = []
+    actual_execute = registry.execute
+
+    async def execute_once(name, arguments, tool_call_id='', **kwargs):
+        executions.append((name, tool_call_id))
+        return await actual_execute(name, arguments, tool_call_id, **kwargs)
+
+    monkeypatch.setattr(registry, 'execute', execute_once)
+    return adapter, registry, executions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'error_factory',
+    [
+        pytest.param(lambda: _presend_connect_error(phase=None), id='stage-unknown'),
+        pytest.param(
+            lambda: _presend_connect_error(phase='connection.start_tls.failed'),
+            id='after-tcp',
+        ),
+        pytest.param(
+            lambda: httpx.RemoteProtocolError('peer closed after request body'),
+            id='request-may-have-been-sent',
+        ),
+    ],
+)
+async def test_unproven_transport_failures_keep_the_default_retry_budget(
+    monkeypatch, tmp_path, error_factory
+):
+    """The same turn that survives four proven pre-send failures must stop
+    after the ordinary three-attempt budget when the stage is not proven."""
+    adapter, _registry, executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-default'
+    )
+    seen = []
+
+    async def provider(payload, headers, callback):
+        seen.append(json.dumps(payload['messages'], sort_keys=True))
+        if len(seen) == 1:
+            return _APIResult(
+                '', _read_then_write_tool_calls('tcp-default.txt'), 'tool_calls'
+            )
+        raise error_factory()
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-default',
+        on_stream_event=lambda event: asyncio.sleep(0),
+    )
+
+    assert not response.is_success
+    assert response.stream_metadata['provider_transport_retry_count'] == 3
+    assert response.stream_metadata['provider_local_recovery_limit'] == 3
+    assert executions == [('file_read', 'read-1'), ('file_write', 'write-1')]
+
+
+@pytest.mark.asyncio
+async def test_unproven_tool_effects_still_block_the_wide_presend_window(
+    monkeypatch, tmp_path
+):
+    """The wider window never overrides the existing effect-proof invariant.
+
+    A turn whose completed Tools carry no checkpoint or verified-read receipt
+    cannot be resubmitted at all, even when the TCP phase trace proves the
+    request never left the host.  This is the deliberate boundary of the
+    minimal fix: only the retry budget is widened, never the safety gate.
+    """
+    adapter = _adapter(tmp_path)  # _DummyToolRegistry: no receipts/checkpoints
+    adapter.TRANSIENT_PROVIDER_CALL_RETRY_DELAY_S = 0
+    seen = []
+
+    async def provider(payload, headers, callback):
+        seen.append(json.dumps(payload['messages'], sort_keys=True))
+        if len(seen) == 1:
+            return _APIResult('', _read_then_write_tool_calls('tcp-blocked.txt'), 'tool_calls')
+        raise _presend_connect_error()
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-blocked',
+        on_stream_event=lambda event: asyncio.sleep(0),
+    )
+
+    assert not response.is_success
+    assert response.stream_metadata['provider_transport_retry_count'] == 0
+    assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_tcp_connect_retry_backoff_stops_immediately_on_cancel(monkeypatch, tmp_path):
+    """A cancel signal during the widened pre-send backoff must stop at once,
+    without another provider submission or a full backoff sleep."""
+    adapter, _registry, _executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-cancel', delay_s=30.0
+    )
+    seen = []
+
+    async def provider(payload, headers, callback):
+        seen.append(json.dumps(payload['messages'], sort_keys=True))
+        if len(seen) == 1:
+            return _APIResult('', _read_then_write_tool_calls('tcp-cancel.txt'), 'tool_calls')
+        raise _presend_connect_error()
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    task = asyncio.create_task(
+        adapter.generate_response(
+            'Read then write once', 'req-tcp-cancel',
+            on_stream_event=lambda event: asyncio.sleep(0),
+        )
+    )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10
+    while len(seen) < 2 and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+    assert len(seen) == 2
+    await asyncio.sleep(0.05)  # let the failing attempt enter its backoff
+
+    cancelled_at = loop.time()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert loop.time() - cancelled_at < 5.0
+    assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_presend_tcp_window_bounds_connect_attempts_and_backoff(
+    monkeypatch, tmp_path
+):
+    """The widened pre-send window is wall-clock bounded.
+
+    Replaying the 2026-11-30 shape - a 21 s TCP connect per attempt - the
+    path must stop near the 90 s budget instead of stacking six retries plus
+    backoff into minutes, and every retried connect is capped to whatever the
+    window has left.  The retry *count* allowed by the card is unchanged; only
+    the attempts after the budget runs out never happen.
+    """
+    import adapters.openrouter_api as api
+
+    adapter, _registry, _executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-window', delay_s=1.0
+    )
+    adapter.TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S = 90.0
+
+    clock = {'now': 1000.0}
+    monkeypatch.setattr(api, '_presend_monotonic', lambda: clock['now'])
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        clock['now'] += float(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(api.asyncio, 'sleep', fake_sleep)
+
+    seen = []
+    connect_caps = []
+
+    async def provider(payload, headers, callback, *, presend_connect_deadline=None):
+        seen.append(len(seen) + 1)
+        if len(seen) == 1:
+            return _APIResult(
+                '', _read_then_write_tool_calls('tcp-window.txt'), 'tool_calls'
+            )
+        cap = api._presend_connect_timeout_s(
+            presend_connect_deadline, float(adapter.PROCESS_TIMEOUT_SEC)
+        )
+        connect_caps.append(cap)
+        clock['now'] += 21.0 if cap is None else min(21.0, float(cap))
+        raise _presend_connect_error()
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-window',
+        on_stream_event=lambda event: real_sleep(0),
+    )
+
+    assert not response.is_success
+    # Six retries are allowed by count; the clock stops this at four.
+    assert response.stream_metadata['provider_transport_retry_count'] == 4
+    assert len(seen) == 6
+    # First failure at t+21; the window then bounds connects plus backoff.
+    assert clock['now'] - 1000.0 <= 21.0 + 90.0 + 1.0
+    # The first failure carries no cap; every retried connect does, and each
+    # one is strictly inside the remaining budget.
+    assert connect_caps[0] is None
+    assert all(0.0 < cap <= 90.0 for cap in connect_caps[1:])
+    assert min(connect_caps[1:]) < 21.0
+
+
+@pytest.mark.asyncio
+async def test_presend_tcp_window_still_resumes_within_the_budget(
+    monkeypatch, tmp_path
+):
+    """A short outage that fits the window still resumes the same turn."""
+    import adapters.openrouter_api as api
+
+    adapter, _registry, executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-window-resume', delay_s=1.0
+    )
+    adapter.TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S = 90.0
+
+    clock = {'now': 5000.0}
+    monkeypatch.setattr(api, '_presend_monotonic', lambda: clock['now'])
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        clock['now'] += float(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(api.asyncio, 'sleep', fake_sleep)
+
+    seen = []
+
+    async def provider(payload, headers, callback, *, presend_connect_deadline=None):
+        seen.append(len(seen) + 1)
+        if len(seen) == 1:
+            return _APIResult(
+                '',
+                _read_then_write_tool_calls('tcp-window-resume.txt'),
+                'tool_calls',
+            )
+        if len(seen) <= 3:
+            cap = api._presend_connect_timeout_s(
+                presend_connect_deadline, float(adapter.PROCESS_TIMEOUT_SEC)
+            )
+            clock['now'] += 21.0 if cap is None else min(21.0, float(cap))
+            raise _presend_connect_error()
+        return _APIResult('resumed', None, 'stop')
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-window-resume',
+        on_stream_event=lambda event: real_sleep(0),
+    )
+
+    assert response.is_success, response.error
+    assert response.text == 'resumed'
+    assert executions == [('file_read', 'read-1'), ('file_write', 'write-1')]
+    assert (tmp_path / 'tcp-window-resume.txt').read_text(encoding='utf-8') == (
+        'exactly once'
+    )
+    assert response.stream_metadata['provider_transport_retry_count'] == 2
+    assert clock['now'] - 5000.0 < 90.0
+
+
+@pytest.mark.asyncio
+async def test_presend_connect_cap_reaches_the_httpx_request(tmp_path, monkeypatch):
+    """The capped connect timeout is the one httpx actually receives, and the
+    read/write phases keep the ordinary timeout."""
+    import adapters.openrouter_api as api
+
+    adapter = _adapter(tmp_path)
+    observed = {}
+
+    async def handler(request):
+        observed.update(dict(request.extensions.get('timeout') or {}))
+        return httpx.Response(
+            200,
+            json={
+                'id': 'resp-1',
+                'choices': [
+                    {
+                        'message': {'role': 'assistant', 'content': 'ok'},
+                        'finish_reason': 'stop',
+                    }
+                ],
+                'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+            },
+            request=request,
+        )
+
+    clock = {'now': 1000.0}
+    monkeypatch.setattr(api, '_presend_monotonic', lambda: clock['now'])
+
+    adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await adapter._call_api_once(
+            {}, {}, None, presend_connect_deadline=clock['now'] + 7.5
+        )
+    finally:
+        await adapter.client.aclose()
+
+    assert result.text == 'ok'
+    assert observed['connect'] == pytest.approx(7.5)
+    # A connection that succeeds keeps the ordinary response timeout.
+    assert observed['read'] == pytest.approx(float(adapter.PROCESS_TIMEOUT_SEC))
+    assert observed['write'] == pytest.approx(float(adapter.PROCESS_TIMEOUT_SEC))
+
+    # The cap also bites below the client-wide default...
+    observed.clear()
+    adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        await adapter._call_api_once(
+            {}, {}, None, presend_connect_deadline=clock['now'] + 0.5
+        )
+        observed_capped = dict(observed)
+        observed.clear()
+        # ...and a later call that carries no deadline goes back to the
+        # client-wide default: the cap is never retained on the adapter.
+        await adapter._call_api_once({}, {}, None)
+    finally:
+        await adapter.client.aclose()
+
+    assert observed_capped['connect'] == pytest.approx(0.5)
+    assert observed['connect'] == pytest.approx(5.0)
+
+
+@pytest.mark.asyncio
+async def test_presend_connect_timeout_does_not_reopen_an_unbounded_attempt(
+    monkeypatch, tmp_path
+):
+    """A capped connect attempt that times out must end the episode.
+
+    ``httpx.ConnectTimeout`` is not a ``ConnectError``; before the fix it
+    dropped the window and re-entered the ordinary budget, sending a further
+    request with the full 1800 s connect timeout.
+    """
+    import adapters.openrouter_api as api
+
+    adapter, _registry, _executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-timeout', delay_s=1.0
+    )
+    adapter.TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S = 90.0
+
+    clock = {'now': 1000.0}
+    monkeypatch.setattr(api, '_presend_monotonic', lambda: clock['now'])
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        clock['now'] += float(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(api.asyncio, 'sleep', fake_sleep)
+
+    seen = []
+    caps = []
+
+    async def provider(payload, headers, callback, *, presend_connect_deadline=None):
+        seen.append(len(seen) + 1)
+        if len(seen) == 1:
+            return _APIResult(
+                '', _read_then_write_tool_calls('tcp-timeout.txt'), 'tool_calls'
+            )
+        cap = api._presend_connect_timeout_s(
+            presend_connect_deadline, float(adapter.PROCESS_TIMEOUT_SEC)
+        )
+        caps.append(cap)
+        if cap is None:
+            # The 2026-11-30 shape: the first proven failure arrives after 21 s.
+            clock['now'] += 21.0
+            raise _presend_connect_error()
+        # The capped connect waits out its whole allowance, then times out -
+        # which lands exactly on the window deadline.
+        clock['now'] += float(cap)
+        raise httpx.ConnectTimeout(
+            'connect timed out', request=httpx.Request('POST', 'https://x/')
+        )
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-timeout',
+        on_stream_event=lambda event: real_sleep(0),
+    )
+
+    assert not response.is_success
+    # The window, not the retry count, ends the episode: the ConnectTimeout on
+    # the deadline produces no further submission, and no attempt is ever made
+    # with an uncapped connect timeout after the window opens.
+    assert len(seen) == 3
+    assert caps[0] is None
+    assert caps[1] == pytest.approx(89.0, abs=1.5)
+    assert clock['now'] - 1000.0 <= 21.0 + 90.0 + 1.5
+
+
+@pytest.mark.asyncio
+async def test_presend_window_is_rechecked_before_the_request_is_submitted(
+    monkeypatch, tmp_path
+):
+    """A backoff that wakes up past the deadline must not submit again."""
+    import adapters.openrouter_api as api
+
+    adapter, _registry, _executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-late', delay_s=1.0
+    )
+    adapter.TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S = 5.0
+
+    clock = {'now': 2000.0}
+    monkeypatch.setattr(api, '_presend_monotonic', lambda: clock['now'])
+    real_sleep = asyncio.sleep
+
+    async def slow_sleep(seconds):
+        # The event loop wakes up far later than asked.
+        clock['now'] += 30.0
+        await real_sleep(0)
+
+    monkeypatch.setattr(api.asyncio, 'sleep', slow_sleep)
+
+    seen = []
+
+    async def provider(payload, headers, callback, **_kwargs):
+        seen.append(len(seen) + 1)
+        if len(seen) == 1:
+            return _APIResult(
+                '', _read_then_write_tool_calls('tcp-late.txt'), 'tool_calls'
+            )
+        raise _presend_connect_error()
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-late',
+        on_stream_event=lambda event: real_sleep(0),
+    )
+
+    assert not response.is_success
+    # Two submissions only: the retry after the late wake-up never happens.
+    assert len(seen) == 2
+    assert response.stream_metadata['provider_transport_retry_count'] == 1
+
+
+@pytest.mark.asyncio
+async def test_presend_window_never_leaks_into_the_next_request(
+    monkeypatch, tmp_path
+):
+    """The connect cap lives only in the pending attempt.
+
+    A widened episode that ends without submitting (here: cancelled during the
+    backoff) must leave the adapter exactly as it found it, so the next, wholly
+    unrelated request still gets the ordinary client-wide connect timeout
+    instead of inheriting what was left of a dead window.
+    """
+    import adapters.openrouter_api as api
+
+    adapter, _registry, _executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-leak', delay_s=0.0
+    )
+    seen = []
+
+    async def provider(payload, headers, callback, **_kwargs):
+        seen.append(len(seen) + 1)
+        if len(seen) == 1:
+            return _APIResult(
+                '', _read_then_write_tool_calls('tcp-leak.txt'), 'tool_calls'
+            )
+        raise _presend_connect_error()
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+
+    def before_provider_call():
+        # Preparation for the retried attempt fails before it is submitted.
+        if len(seen) >= 2:
+            raise RuntimeError('request preparation failed')
+
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-leak',
+        on_stream_event=lambda event: asyncio.sleep(0),
+        before_provider_call=before_provider_call,
+    )
+    assert not response.is_success
+
+    # Nothing about the abandoned window survives on the adapter...
+    assert not hasattr(adapter, '_presend_connect_timeout_s')
+    # ...so a fresh, unrelated request gets the ordinary connect timeout.
+    observed = {}
+
+    async def handler(request):
+        observed.update(dict(request.extensions.get('timeout') or {}))
+        return httpx.Response(
+            200,
+            json={
+                'id': 'resp-after-window',
+                'choices': [
+                    {
+                        'message': {'role': 'assistant', 'content': 'ok'},
+                        'finish_reason': 'stop',
+                    }
+                ],
+                'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+            },
+            request=request,
+        )
+
+    adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await adapter._call_api_once({}, {}, None)
+    finally:
+        await adapter.client.aclose()
+
+    assert result.text == 'ok'
+    assert observed['connect'] == pytest.approx(5.0)
+    assert observed['connect'] != pytest.approx(
+        float(adapter.TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S)
+    )
+
+
+def test_presend_window_helpers_stay_inert_without_a_deadline(monkeypatch):
+    """Outside a proven TCP episode nothing is capped."""
+    import adapters.openrouter_api as api
+
+    assert api._presend_window_remaining(None) is None
+    assert api._presend_connect_timeout_s(None, 1800.0) is None
+
+    monkeypatch.setattr(api, '_presend_monotonic', lambda: 100.0)
+    # The cap never exceeds the ordinary request timeout.
+    assert api._presend_connect_timeout_s(100.0 + 5000.0, 1800.0) == 1800.0
+    assert api._presend_connect_timeout_s(100.0 + 4.0, 1800.0) == 4.0
+
+
 @pytest.mark.asyncio
 async def test_network_failure_records_actual_phase_and_sanitised_cause_chain(tmp_path):
     from adapters.openrouter_api import _trace_provider_request, _trace_provider_response

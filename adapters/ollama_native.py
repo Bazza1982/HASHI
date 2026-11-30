@@ -75,7 +75,9 @@ def _native_capacity_error(response):
     return failure
 
 
-async def call_native_chat(adapter, payload, headers, on_stream_event) -> _APIResult:
+async def call_native_chat(
+    adapter, payload, headers, on_stream_event, *, timeout=None
+) -> _APIResult:
     started = time.perf_counter()
     first_response_ms = None
     first_answer_ms = None
@@ -105,8 +107,17 @@ async def call_native_chat(adapter, payload, headers, on_stream_event) -> _APIRe
         "wire_evidence": wire_evidence,
     }
     guard = adapter._new_her_v2_stream_inactivity_guard()
+    stream_kwargs = {}
+    if timeout is not None:
+        # Widened pre-send attempt: cap the connect phase only, so a connection
+        # that succeeds keeps the ordinary response timeout.
+        stream_kwargs["timeout"] = timeout
     async with adapter.client.stream(
-        "POST", adapter._chat_completions_url(), json=payload, headers=headers
+        "POST",
+        adapter._chat_completions_url(),
+        json=payload,
+        headers=headers,
+        **stream_kwargs,
     ) as response:
         await _read_http_error_body(response)
         capacity_error = _native_capacity_error(response)

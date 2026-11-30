@@ -346,19 +346,54 @@ class OllamaAdapter(OpenRouterAdapter):
     def _ollama_headers(self) -> dict:
         return {"Content-Type": "application/json"}
 
-    async def _call_api_once(self, payload, headers, on_stream_event) -> _APIResult:
+    async def _call_api_once(
+        self,
+        payload,
+        headers,
+        on_stream_event,
+        *,
+        presend_connect_deadline: float | None = None,
+    ) -> _APIResult:
         if self._native_chat_enabled():
             from adapters.ollama_native import call_native_chat
 
-            result = await call_native_chat(self, payload, headers, on_stream_event)
+            result = await call_native_chat(
+                self,
+                payload,
+                headers,
+                on_stream_event,
+                timeout=self._presend_attempt_timeout(presend_connect_deadline),
+            )
             self._ollama_last_output_tokens = result.completion_tokens
             return result
-        return await super()._call_api_once(payload, headers, on_stream_event)
+        return await super()._call_api_once(
+            payload,
+            headers,
+            on_stream_event,
+            presend_connect_deadline=presend_connect_deadline,
+        )
 
-    async def _stream_api_once(self, payload, headers, on_stream_event) -> _APIResult:
+    async def _stream_api_once(
+        self,
+        payload,
+        headers,
+        on_stream_event,
+        *,
+        presend_connect_deadline: float | None = None,
+    ) -> _APIResult:
         if self._native_chat_enabled():
-            return await self._call_api_once(payload, headers, on_stream_event)
-        return await super()._stream_api_once(payload, headers, on_stream_event)
+            return await self._call_api_once(
+                payload,
+                headers,
+                on_stream_event,
+                presend_connect_deadline=presend_connect_deadline,
+            )
+        return await super()._stream_api_once(
+            payload,
+            headers,
+            on_stream_event,
+            presend_connect_deadline=presend_connect_deadline,
+        )
 
     async def generate_response(
         self,
