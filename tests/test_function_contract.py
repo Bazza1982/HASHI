@@ -102,3 +102,103 @@ def test_hal_package_belongs_to_the_function_contract():
     assert "hal" in {
         prefix.removesuffix(".") for prefix in function_contract.FUNCTION_MODULE_PREFIXES
     }
+
+
+def test_shared_startup_imports_entrypoints_instead_of_every_manifest_module(
+    monkeypatch,
+):
+    """Functions startup must stay bounded: no manifest-wide import sweep."""
+
+    from orchestrator import runtime_app_host
+    from orchestrator.function_generation import FUNCTION_GENERATION_ENTRYPOINTS
+
+    imported = []
+    validated = []
+
+    monkeypatch.setattr(
+        runtime_app_host.importlib,
+        "import_module",
+        lambda name: imported.append(name) or types.SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        runtime_app_host,
+        "validate_function_contract",
+        lambda: validated.append(True),
+    )
+
+    runtime_app_host.import_function_contract_modules()
+
+    assert imported == list(FUNCTION_GENERATION_ENTRYPOINTS)
+    assert validated == [True]
+    assert len(imported) < 30
+
+
+def test_shared_prepare_keeps_startup_imports_bounded(monkeypatch, tmp_path):
+    """Guard the real ``RuntimeAppHost.prepare`` entry, not just the helper.
+
+    A manifest-wide ``importlib.import_module`` sweep added back inside
+    ``prepare`` would re-import 700+ modules on every /reboot and /restart.
+    """
+
+    import asyncio
+
+    from orchestrator import runtime_app_host
+    from orchestrator.function_generation import FUNCTION_GENERATION_ENTRYPOINTS
+
+    imported = []
+    # Patch the name this module bound, never the stdlib ``importlib`` itself:
+    # patching the global attribute would also answer everyone else's imports.
+    monkeypatch.setattr(
+        runtime_app_host,
+        "importlib",
+        types.SimpleNamespace(
+            import_module=lambda name: imported.append(name) or types.SimpleNamespace()
+        ),
+    )
+    monkeypatch.setattr(runtime_app_host, "validate_function_contract", lambda: None)
+    monkeypatch.setattr(
+        runtime_app_host, "validate_artifact_identity", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        "orchestrator.onboarding_gate.needs_onboarding", lambda _paths: True
+    )
+    monkeypatch.setattr(
+        "orchestrator.pathing.build_bridge_paths",
+        lambda *_args, **_kwargs: types.SimpleNamespace(bridge_home=tmp_path),
+    )
+    monkeypatch.setattr(
+        "orchestrator.bootstrap_logging.configure_terminal_console",
+        lambda _home: None,
+    )
+
+    manifest = {
+        "generation_id": "sha256:" + "a" * 64,
+        "entries": [
+            {
+                "module": f"orchestrator.synthetic_{index}",
+                "relative_path": f"orchestrator/synthetic_{index}.py",
+                "sha256": "b" * 64,
+            }
+            for index in range(120)
+        ],
+        "assets": [],
+    }
+    host = runtime_app_host.RuntimeAppHost(
+        peer=None,
+        bootstrap={
+            "core_runtime": None,
+            "manifest": manifest,
+            "generation_root": str(tmp_path / "generation"),
+            "code_root": str(tmp_path / "code"),
+            "bridge_home": str(tmp_path / "home"),
+            "initial": True,
+            "arguments": {},
+        },
+    )
+
+    prepared = asyncio.run(host.prepare())
+
+    assert prepared["generation_id"] == manifest["generation_id"]
+    assert imported == list(FUNCTION_GENERATION_ENTRYPOINTS)
+    assert not [name for name in imported if name.startswith("orchestrator.synthetic_")]
+# HASHI-Fingerprint: hfp_94f46bc1497b48bd8b71d4f6ab53af45
