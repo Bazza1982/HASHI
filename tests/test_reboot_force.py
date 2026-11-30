@@ -15,14 +15,14 @@ from orchestrator.reboot_ui import render_notice
 from tests.test_reboot_manager import _Kernel
 
 
-def _setup(tmp_path, monkeypatch, *, confirm=0.2, poll=0.01):
+def _setup(tmp_path, monkeypatch, *, confirm=0.2, poll=0.01, names=("zelda",)):
     monkeypatch.setattr(
         "orchestrator.reboot_manager.REBOOT_FORCE_STOP_CONFIRM_SECONDS", confirm
     )
     monkeypatch.setattr(
         "orchestrator.reboot_manager.REBOOT_FORCE_STOP_POLL_SECONDS", poll
     )
-    kernel = _Kernel(names=("zelda",))
+    kernel = _Kernel(names=names)
     kernel.paths = SimpleNamespace(bridge_home=tmp_path)
     kernel.shutdown_event = asyncio.Event()
     kernel._restart_request = None
@@ -963,6 +963,119 @@ async def test_a_timed_out_stop_whose_record_is_final_still_cuts_over(
     )
     manifest = json.loads(_manifests(tmp_path)[0].read_text(encoding="utf-8"))
     assert manifest["agents"]["zelda"]["pending"][0]["prompt"] == "already drained"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", ["zelda", "sunny"])
+async def test_two_stops_settling_together_keep_each_others_work(
+    tmp_path, monkeypatch, failing
+):
+    """Regression: the stop that settled last erased the other Agent's work.
+
+    Both stops were still running when the cutover was abandoned, and both wrote
+    their final record afterwards.  The Agent that finished last rewrote the
+    manifest from the copy it had read before awaiting its Worker: the request
+    the other Agent could not get back disappeared from the manifest, while the
+    receipt still counted it and the summary claimed nothing was left.
+    """
+    kernel, manager, request = _setup(tmp_path, monkeypatch, names=("zelda", "sunny"))
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REBOOT_FORCE_SETTLE_POLL_SECONDS",
+        0.01,
+        raising=False,
+    )
+    succeeding = "sunny" if failing == "zelda" else "zelda"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+    queued = {
+        name: {
+            "request_id": f"req-{name}",
+            "chat_id": 42,
+            "prompt": f"{name} queued",
+        }
+        for name in ("zelda", "sunny")
+    }
+
+    def install(handle):
+        name = handle.name
+        handle.client.metadata["is_generating"] = True
+        handle.client.metadata["queue_depth"] = 1
+
+        async def arm(operation_id, **_kwargs):
+            return {"armed": True, "operation_id": str(operation_id), "durable": True}
+
+        async def execute(text, *, source_channel, session_metadata=None, **_kwargs):
+            operation_id = str(
+                (session_metadata or {}).get("_hashi_reboot_operation_id")
+            )
+            # The stop is inside its drain: armed, nothing removed yet.
+            _write_capture(tmp_path, operation_id, name, {"phase": "recording"})
+            raise TimeoutError("request 'runtime.slash' exceeded 1.0s")
+
+        async def resume(pending=(), *, interrupted=(), operation_id="", **_kw):
+            calls.append(name)
+            if name == failing:
+                # Wait until the other Agent is inside its own hand-back, so the
+                # Agent that finishes last is the one whose merge must not
+                # overwrite what is already recorded.
+                await entered.wait()
+                raise RuntimeError(f"{name} could not restore its work")
+            entered.set()
+            await release.wait()
+            return {"pending_resumed": len(pending), "turns_resumed": 0}
+
+        handle.arm_reboot_capture = arm
+        handle.execute_slash_command = execute
+        handle.resume_after_reboot = resume
+
+    for handle in kernel.runtimes:
+        install(handle)
+
+    accepted = manager.submit({**request, "mode": "max", "force": True})
+    operation_id = accepted["record"]["id"]
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 2.0
+    while loop.time() < deadline:
+        record = manager.receipts.get(operation_id)
+        if record and record.get("status") == "rejected":
+            break
+        await asyncio.sleep(0.01)
+    record = manager.receipts.get(operation_id)
+    assert record["reason"] == "force_capture_unconfirmed"
+    assert calls == [], "a mid-flight record was handed back as if it were final"
+
+    for name, entry in queued.items():
+        _write_capture(tmp_path, operation_id, name, {"pending": [entry]})
+
+    deadline = loop.time() + 5.0
+    while loop.time() < deadline:
+        record = manager.receipts.get(operation_id) or {}
+        if failing in (record.get("late_restore") or {}):
+            break
+        await asyncio.sleep(0.02)
+    assert failing in (record.get("late_restore") or {}), (
+        "the stop that settled first was never handed back"
+    )
+    release.set()
+    deadline = loop.time() + 5.0
+    while loop.time() < deadline:
+        record = manager.receipts.get(operation_id) or {}
+        if succeeding in (record.get("late_restore") or {}):
+            break
+        await asyncio.sleep(0.02)
+
+    late = record.get("late_restore") or {}
+    assert late[failing]["unconfirmed"] == 1
+    assert late[succeeding]["pending"] == 1
+    manifest = json.loads(_manifests(tmp_path)[0].read_text(encoding="utf-8"))
+    assert [item["request_id"] for item in manifest["agents"][failing]["pending"]] == [
+        f"req-{failing}"
+    ], "work another Agent had already reported missing was erased"
+    assert succeeding not in manifest["agents"]
+    assert record["resume"]["unconfirmed"] == 1, (
+        "the operation reported nothing left while work was still recorded"
+    )
 
 
 def test_parser_accepts_force_alongside_delay():

@@ -112,6 +112,16 @@ def _settled_record(payload: Mapping[str, Any] | None) -> bool:
     return str(payload.get("phase") or "") in {"stopped", "incomplete"}
 
 
+def _manifest_unconfirmed(agents: Mapping[str, Mapping[str, Any]]) -> int:
+    """How many items the manifest still records as not restored."""
+    return sum(
+        len([item for item in entries if isinstance(item, Mapping)])
+        for payload in agents.values()
+        for entries in payload.values()
+        if isinstance(entries, (list, tuple))
+    )
+
+
 def _stop_may_still_run(exc: BaseException) -> bool:
     """A reply we stopped waiting for, versus a stop that is gone.
 
@@ -304,6 +314,9 @@ class RebootManager:
         # Stops that answered nothing but are still running: their hand-back
         # stays open until the record says the stop has come to rest.
         self._settle_tasks: dict[str, asyncio.Task] = {}
+        # One per operation: the manifest is the whole operation's, so late
+        # hand-backs merge into it one at a time.
+        self._settle_locks: dict[str, asyncio.Lock] = {}
         self.delivery_task = None
         self.delivery_lock = asyncio.Lock()
         self.receipt_fault = False
@@ -1085,8 +1098,19 @@ class RebootManager:
         *,
         handles: Mapping[str, AgentRuntimeHandle] | None = None,
         discard_when_done: bool = True,
+        persist_manifest: bool = True,
+        record_resume: bool = True,
+        residual_out: dict[str, dict[str, list[dict[str, Any]]]] | None = None,
     ) -> dict[str, int]:
-        """Hand recorded work back, counting only confirmed admissions."""
+        """Hand recorded work back, counting only confirmed admissions.
+
+        ``persist_manifest=False`` keeps this call from writing the operation's
+        manifest, and ``record_resume=False`` from overwriting its summary: a
+        single Agent's late hand-back instead fills ``residual_out`` with what it
+        could not put back, so the caller can merge that one entry into the
+        manifest as it is by then.  Writing a one-Agent view over the whole
+        manifest is how a later Agent used to erase another Agent's work.
+        """
         totals = {"pending": 0, "turns": 0, "delayed": 0, "unconfirmed": 0}
         if not agents:
             if discard_when_done:
@@ -1247,20 +1271,26 @@ class RebootManager:
                     for name, payload in remaining.items()
                 },
             )
-        if remaining:
-            # Work that is not confirmed stays recorded: never deleted, never
-            # reported as restored.
-            try:
-                self._write_resume_manifest(operation_id, remaining, phase="stopped")
-            except OSError:
-                bridge_logger.warning(
-                    "Reboot force: unconfirmed work could not be re-recorded | "
-                    "operation=%s",
-                    operation_id,
-                )
-        elif discard_when_done:
-            self._discard_resume_manifest(operation_id)
-        if operation_id:
+        if residual_out is not None:
+            residual_out.clear()
+            residual_out.update(remaining)
+        if persist_manifest:
+            if remaining:
+                # Work that is not confirmed stays recorded: never deleted, never
+                # reported as restored.
+                try:
+                    self._write_resume_manifest(
+                        operation_id, remaining, phase="stopped"
+                    )
+                except OSError:
+                    bridge_logger.warning(
+                        "Reboot force: unconfirmed work could not be re-recorded | "
+                        "operation=%s",
+                        operation_id,
+                    )
+            elif discard_when_done:
+                self._discard_resume_manifest(operation_id)
+        if operation_id and record_resume:
             try:
                 self.receipts.update(operation_id, resume=dict(totals))
             except (OSError, ValueError):
@@ -1408,7 +1438,9 @@ class RebootManager:
             )
             self._settle_tasks[key] = task
             task.add_done_callback(
-                lambda _task, settle_key=key: self._settle_tasks.pop(settle_key, None)
+                lambda _task, settle_key=key, settle_op=operation_id: (
+                    self._settle_task_done(settle_key, settle_op)
+                )
             )
 
     async def _settle_unsettled_stop(
@@ -1437,26 +1469,34 @@ class RebootManager:
                     operation_id,
                     name,
                 )
-                self._record_late_restore(
-                    operation_id,
-                    name,
-                    {"settled": False, "reason": "stop_never_settled"},
-                )
+                async with self._settle_lock(operation_id):
+                    self._record_late_restore(
+                        operation_id,
+                        name,
+                        {"settled": False, "reason": "stop_never_settled"},
+                    )
                 return
             await asyncio.sleep(REBOOT_FORCE_SETTLE_POLL_SECONDS)
         if reboot_capture.is_complete(payload):
             hand = _capture_payloads({name: payload})[name]
         else:
             hand = _recoverable_payload(operation_id, name, payload)
-        # What the abort recorded for every other Agent must survive this pass:
-        # only this Agent's entry is replaced by what its stop really took.
-        before = self._resume_manifest_agents(operation_id)
+        # Hand back outside the manifest lock: this is where the Worker is
+        # awaited, and an Agent still working must never hold another Agent's
+        # merge (or its own record watch) hostage.
+        residual: dict[str, dict[str, list[dict[str, Any]]]] = {}
         try:
             totals = await self._resume_agents(
                 operation_id,
                 {name: hand},
                 handles={name: handle} if handle is not None else {},
                 discard_when_done=False,
+                # The manifest covers every Agent of this operation, so this
+                # single-Agent pass reports what it left behind instead of
+                # writing a one-Agent copy over everyone else's outcome.
+                persist_manifest=False,
+                record_resume=False,
+                residual_out=residual,
             )
         except Exception:
             bridge_logger.warning(
@@ -1475,8 +1515,14 @@ class RebootManager:
             totals["turns"],
             totals["unconfirmed"],
         )
-        self._record_late_restore(operation_id, name, dict(totals))
-        self._rewrite_manifest_agent(operation_id, name, totals, before)
+        # One Agent's outcome at a time, merged into the manifest as it is now:
+        # two stops settling together must not overwrite each other's work.
+        async with self._settle_lock(operation_id):
+            merged = self._merge_manifest_agent(
+                operation_id, name, residual.get(name)
+            )
+            self._update_resume_summary(operation_id, name, totals, merged)
+            self._record_late_restore(operation_id, name, dict(totals))
 
     def _record_late_restore(
         self,
@@ -1511,45 +1557,39 @@ class RebootManager:
         agents = manifest.get("agents") if isinstance(manifest, Mapping) else None
         return dict(agents) if isinstance(agents, Mapping) else {}
 
-    def _rewrite_manifest_agent(
+    def _merge_manifest_agent(
         self,
         operation_id: str,
         name: str,
-        totals: Mapping[str, int],
-        before: Mapping[str, Any],
-    ) -> None:
-        """Replace one Agent's manifest entry with what its stop really left."""
-        agents = dict(before)
+        residual: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Write one Agent's late outcome into the manifest as it is now.
+
+        Only this Agent's entry is touched.  A late hand-back used to rewrite
+        the manifest from a copy read before it awaited its Worker, so an Agent
+        that settled last put every other Agent's entry back to the state it had
+        before — and the request another Agent could not get back disappeared.
+        """
+        agents = self._resume_manifest_agents(operation_id)
         agents.pop(name, None)
-        if int(totals.get("unconfirmed") or 0):
+        leftover = {
+            kind: [dict(item) for item in entries if isinstance(item, Mapping)]
+            for kind, entries in (residual or {}).items()
+            if isinstance(entries, (list, tuple))
+        }
+        if any(leftover.values()):
             # Work that could not be put back stays named, exactly as it is now
             # recorded: never dropped, never reported as restored.
-            residual = self._resume_manifest_agents(operation_id).get(name)
-            if not isinstance(residual, Mapping):
-                residual = before.get(name)
-            if isinstance(residual, Mapping):
-                agents[name] = residual
+            agents[name] = leftover
         path = self._resume_manifest_path(operation_id)
         if path is None:
-            return
+            return agents
         try:
-            if not agents:
+            if agents:
+                self._write_resume_manifest(operation_id, agents, phase="stopped")
+            else:
+                # Every Agent of this operation is back in the queue.
                 self._discard_resume_manifest(operation_id)
-                return
-            path.parent.mkdir(parents=True, exist_ok=True)
-            staged = path.with_suffix(".tmp")
-            staged.write_text(
-                json.dumps(
-                    {
-                        "operation_id": operation_id,
-                        "phase": "stopped",
-                        "created_at": time.time(),
-                        "agents": agents,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            os.replace(staged, path)
         except OSError:
             bridge_logger.warning(
                 "Reboot force: late result not recorded in the manifest | "
@@ -1557,6 +1597,59 @@ class RebootManager:
                 operation_id,
                 name,
             )
+        return agents
+
+    def _update_resume_summary(
+        self,
+        operation_id: str,
+        name: str,
+        totals: Mapping[str, int],
+        agents: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        """Keep the operation's resume summary equal to the manifest on disk.
+
+        Confirmed restores add up across late hand-backs, and "unconfirmed" is
+        counted from what is recorded now: an Agent that cannot get its work
+        back must not be reported as if the operation had nothing left.
+        """
+        if not operation_id:
+            return
+        try:
+            current = self.receipts.get(operation_id) or {}
+        except (OSError, ValueError):
+            current = {}
+        previous = dict(current.get("resume") or {})
+        summary = {
+            "pending": int(previous.get("pending") or 0)
+            + int(totals.get("pending") or 0),
+            "delayed": int(previous.get("delayed") or 0)
+            + int(totals.get("delayed") or 0),
+            "turns": int(previous.get("turns") or 0) + int(totals.get("turns") or 0),
+            "unconfirmed": _manifest_unconfirmed(agents),
+        }
+        try:
+            self.receipts.update(operation_id, resume=summary)
+        except (OSError, ValueError):
+            bridge_logger.warning(
+                "Reboot force: resume summary not updated | operation=%s agent=%s",
+                operation_id,
+                name,
+            )
+
+    def _settle_lock(self, operation_id: str) -> asyncio.Lock:
+        """One lock per operation: its late hand-backs merge one at a time."""
+        lock = self._settle_locks.get(operation_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._settle_locks[operation_id] = lock
+        return lock
+
+    def _settle_task_done(self, key: str, operation_id: str) -> None:
+        self._settle_tasks.pop(key, None)
+        prefix = f"{operation_id}|"
+        if not any(name.startswith(prefix) for name in self._settle_tasks):
+            # Every stop of this operation has settled: nothing else will merge.
+            self._settle_locks.pop(operation_id, None)
 
     async def _disarm_captures(
         self,
