@@ -2795,351 +2795,391 @@ class HERv2Adapter(BaseBackend):
             self._wip_active_journals.pop(request_ref, None)
             self._canonical_active_turns.pop(request_ref, None)
         ledger_status = str(result.ledger.get("status") or "").upper()
-        if wip_journal is not None:
-            final_wip_summary = wip_journal.activity_summary()
-            if fixed_turn is not None and self._session_coordinator is not None:
-                snapshot = wip_journal.snapshot()
-                wip_parity = self._session_coordinator.store.compare_wip_shadow(
-                    session_id=fixed_turn.session_id,
-                    turn_id=fixed_turn.turn_id,
-                    wip_event_ids=[
-                        str(record.get("event_id") or "")
-                        for record in snapshot.records
-                        if record.get("kind") == "her_v2_audit"
-                        and str(record.get("request_ref") or "") == request_ref
+        turn_closed = False
+        try:
+            if wip_journal is not None:
+                final_wip_summary = wip_journal.activity_summary()
+                if fixed_turn is not None and self._session_coordinator is not None:
+                    # Shadow parity is a diagnostic: it must never be able to
+                    # discard the real turn result (for example the original
+                    # AUDIT_PERSISTENCE_FAILURE) or block turn closeout.
+                    try:
+                        snapshot = wip_journal.snapshot()
+                        wip_parity = (
+                            self._session_coordinator.store.compare_wip_shadow(
+                                session_id=fixed_turn.session_id,
+                                turn_id=fixed_turn.turn_id,
+                                wip_event_ids=[
+                                    str(record.get("event_id") or "")
+                                    for record in snapshot.records
+                                    if record.get("kind") == "her_v2_audit"
+                                    and str(record.get("request_ref") or "")
+                                    == request_ref
+                                ],
+                            )
+                        )
+                    except Exception as shadow_error:
+                        self.logger.warning(
+                            "HERV3 WIP shadow parity comparison skipped: "
+                            "%s: %s",
+                            type(shadow_error).__name__,
+                            shadow_error,
+                        )
+                if ledger_status == "COMPLETED":
+                    wip_journal.clear_completed()
+                    self._record_wip_lifecycle(
+                        "wip_journal_cleared",
+                        request_id=request_id,
+                        turn_id=result.turn_id,
+                        payload={
+                            **final_wip_summary,
+                            "ledger_status": ledger_status,
+                            "reason": "completed_ledger_durable",
+                        },
+                    )
+                else:
+                    self._record_wip_lifecycle(
+                        "wip_journal_preserved",
+                        request_id=request_id,
+                        turn_id=result.turn_id,
+                        payload={
+                            **final_wip_summary,
+                            "ledger_status": ledger_status,
+                            "reason": "ledger_not_completed",
+                        },
+                    )
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            metadata = {
+                "her_v2": {
+                    "version": HER_V2_VERSION,
+                    "turn_id": result.turn_id,
+                    "classification": (
+                        result.classification.value if result.classification else None
+                    ),
+                    # Direct/zero turns intentionally bypass Triage.  Preserve
+                    # that authoritative execution route so presentation never
+                    # has to turn a missing classification into UNKNOWN.
+                    "execution_route": (
+                        "DIRECT" if effort_resolution.effective is Effort.ZERO else None
+                    ),
+                    "terminal_state": result.terminal_state.value,
+                    "plan_id": result.ledger.get("plan_id"),
+                    "review_count": result.review_count,
+                    "replan_count": result.replan_count,
+                    "checkpoint_count": result.checkpoint_count,
+                    "final_was_immediate": result.final_was_immediate,
+                    "final_already_delivered": result.final_already_delivered,
+                    "delivery": {
+                        "delivery_id": result.delivery_id,
+                        "kind": result.delivery_kind,
+                        "event_id": result.delivery_event_id,
+                    },
+                    "evidence_refs": list(result.evidence_refs),
+                    "limitations": list(result.limitations),
+                    "task_state": dict(result.task_state) if result.task_state else None,
+                    "stage_timings_s": {
+                        str(stage): float(elapsed_s)
+                        for stage, elapsed_s in dict(
+                            getattr(result, "stage_timings_s", {}) or {}
+                        ).items()
+                    },
+                    "strategy_cards": [
+                        str(card.get("id") or card.get("title") or "")
+                        for card in (
+                            (
+                                result.strategy_handoff.get("selected_strategy_cards")
+                                if isinstance(getattr(result, "strategy_handoff", None), Mapping)
+                                else []
+                            )
+                            or []
+                        )
+                        if isinstance(card, Mapping)
                     ],
+                    "strategy_card_details": [
+                        {
+                            "id": str(card.get("id") or ""),
+                            "title": str(card.get("title") or ""),
+                        }
+                        for card in (
+                            (
+                                result.strategy_handoff.get("selected_strategy_cards")
+                                if isinstance(getattr(result, "strategy_handoff", None), Mapping)
+                                else []
+                            )
+                            or []
+                        )
+                        if isinstance(card, Mapping)
+                    ],
+                    "strategy_brief": (
+                        dict(result.strategy_handoff.get("execution_brief"))
+                        if isinstance(getattr(result, "strategy_handoff", None), Mapping)
+                        and isinstance(result.strategy_handoff.get("execution_brief"), Mapping)
+                        else {}
+                    ),
+                    "slot_models": (
+                        dict(self._v2_config.slot_models)
+                        if hasattr(self, "_v2_config") and hasattr(self._v2_config, "slot_models")
+                        else {}
+                    ),
+                    "route_model_slots": (
+                        {
+                            (r.value if hasattr(r, "value") else str(r)): str(s)
+                            for r, s in self._v2_config.route_model_slots.items()
+                        }
+                        if hasattr(self, "_v2_config") and hasattr(self._v2_config, "route_model_slots")
+                        else {}
+                    ),
+                    "shadow_mode": self._v2_config.shadow_mode,
+                    "effort": effort_resolution.metadata(),
+                }
+            }
+            fallback_accounting = getattr(provider, "fallback_accounting", None)
+            if callable(fallback_accounting):
+                metadata["her_v2"]["fallback_accounting"] = dict(
+                    fallback_accounting(request_ref)
                 )
-            if ledger_status == "COMPLETED":
-                wip_journal.clear_completed()
-                self._record_wip_lifecycle(
-                    "wip_journal_cleared",
-                    request_id=request_id,
-                    turn_id=result.turn_id,
-                    payload={
-                        **final_wip_summary,
-                        "ledger_status": ledger_status,
-                        "reason": "completed_ledger_durable",
-                    },
-                )
-            else:
-                self._record_wip_lifecycle(
-                    "wip_journal_preserved",
-                    request_id=request_id,
-                    turn_id=result.turn_id,
-                    payload={
-                        **final_wip_summary,
-                        "ledger_status": ledger_status,
-                        "reason": "ledger_not_completed",
-                    },
-                )
-        duration_ms = round((time.perf_counter() - started) * 1000, 2)
-        metadata = {
-            "her_v2": {
-                "version": HER_V2_VERSION,
-                "turn_id": result.turn_id,
-                "classification": (
-                    result.classification.value if result.classification else None
-                ),
-                # Direct/zero turns intentionally bypass Triage.  Preserve
-                # that authoritative execution route so presentation never
-                # has to turn a missing classification into UNKNOWN.
-                "execution_route": (
-                    "DIRECT" if effort_resolution.effective is Effort.ZERO else None
-                ),
-                "terminal_state": result.terminal_state.value,
-                "plan_id": result.ledger.get("plan_id"),
-                "review_count": result.review_count,
-                "replan_count": result.replan_count,
-                "checkpoint_count": result.checkpoint_count,
-                "final_was_immediate": result.final_was_immediate,
-                "final_already_delivered": result.final_already_delivered,
-                "delivery": {
-                    "delivery_id": result.delivery_id,
+            if result.foreground_cleanup:
+                metadata["her_v2"]["foreground_cleanup"] = dict(result.foreground_cleanup)
+            if result.primary_failure:
+                metadata["her_v2"]["failure_chain"] = {
+                    "primary_failure": dict(result.primary_failure),
+                    "recovery_decision": (
+                        dict(result.recovery_decision) if result.recovery_decision else None
+                    ),
+                    "foreground_cleanup": (
+                        dict(result.foreground_cleanup)
+                        if result.foreground_cleanup
+                        else None
+                    ),
+                    "turn_id": result.turn_id,
+                }
+            if result.delivery_id:
+                self._pending_delivery_receipts[result.delivery_id] = {
+                    "request_id": str(request_id),
+                    "turn_id": result.turn_id,
+                    "request_ref": str(result.ledger.get("request_ref") or ""),
                     "kind": result.delivery_kind,
                     "event_id": result.delivery_event_id,
-                },
-                "evidence_refs": list(result.evidence_refs),
-                "limitations": list(result.limitations),
-                "task_state": dict(result.task_state) if result.task_state else None,
-                "stage_timings_s": {
-                    str(stage): float(elapsed_s)
-                    for stage, elapsed_s in dict(
-                        getattr(result, "stage_timings_s", {}) or {}
-                    ).items()
-                },
-                "strategy_cards": [
-                    str(card.get("id") or card.get("title") or "")
-                    for card in (
-                        (
-                            result.strategy_handoff.get("selected_strategy_cards")
-                            if isinstance(getattr(result, "strategy_handoff", None), Mapping)
-                            else []
-                        )
-                        or []
-                    )
-                    if isinstance(card, Mapping)
-                ],
-                "strategy_card_details": [
-                    {
-                        "id": str(card.get("id") or ""),
-                        "title": str(card.get("title") or ""),
-                    }
-                    for card in (
-                        (
-                            result.strategy_handoff.get("selected_strategy_cards")
-                            if isinstance(getattr(result, "strategy_handoff", None), Mapping)
-                            else []
-                        )
-                        or []
-                    )
-                    if isinstance(card, Mapping)
-                ],
-                "strategy_brief": (
-                    dict(result.strategy_handoff.get("execution_brief"))
-                    if isinstance(getattr(result, "strategy_handoff", None), Mapping)
-                    and isinstance(result.strategy_handoff.get("execution_brief"), Mapping)
-                    else {}
-                ),
-                "slot_models": (
-                    dict(self._v2_config.slot_models)
-                    if hasattr(self, "_v2_config") and hasattr(self._v2_config, "slot_models")
-                    else {}
-                ),
-                "route_model_slots": (
-                    {
-                        (r.value if hasattr(r, "value") else str(r)): str(s)
-                        for r, s in self._v2_config.route_model_slots.items()
-                    }
-                    if hasattr(self, "_v2_config") and hasattr(self._v2_config, "route_model_slots")
-                    else {}
-                ),
-                "shadow_mode": self._v2_config.shadow_mode,
-                "effort": effort_resolution.metadata(),
-            }
-        }
-        fallback_accounting = getattr(provider, "fallback_accounting", None)
-        if callable(fallback_accounting):
-            metadata["her_v2"]["fallback_accounting"] = dict(
-                fallback_accounting(request_ref)
-            )
-        if result.foreground_cleanup:
-            metadata["her_v2"]["foreground_cleanup"] = dict(result.foreground_cleanup)
-        if result.primary_failure:
-            metadata["her_v2"]["failure_chain"] = {
-                "primary_failure": dict(result.primary_failure),
-                "recovery_decision": (
-                    dict(result.recovery_decision) if result.recovery_decision else None
-                ),
-                "foreground_cleanup": (
-                    dict(result.foreground_cleanup)
-                    if result.foreground_cleanup
-                    else None
-                ),
-                "turn_id": result.turn_id,
-            }
-        if result.delivery_id:
-            self._pending_delivery_receipts[result.delivery_id] = {
-                "request_id": str(request_id),
-                "turn_id": result.turn_id,
-                "request_ref": str(result.ledger.get("request_ref") or ""),
-                "kind": result.delivery_kind,
-                "event_id": result.delivery_event_id,
-                "text_sha256": "sha256:"
-                + hashlib.sha256(result.text.encode("utf-8")).hexdigest(),
-            }
-        technical_error = result.terminal_state is TerminalState.ERROR
-        stopped = result.terminal_state is TerminalState.STOPPED
-        error = result.error
-        terminal_error_code = str(result.primary_failure.get("code") or "")
-        if error.startswith("[") and "]" in error:
-            terminal_error_code = (
-                terminal_error_code or error[1 : error.index("]")].strip()
-            )
-        if terminal_error_code:
-            metadata["her_v2"]["error"] = {
-                "code": terminal_error_code,
-                "description": str(
-                    result.primary_failure.get("description")
-                    or (
-                        error[error.index("]") + 1 :].strip() if "]" in error else error
-                    )
-                ),
-            }
-        if stopped and not error:
-            error = "HERV3 turn was stopped by an authorised control path."
-        if fixed_turn is not None and self._session_coordinator is not None:
-            closed_turn: dict[str, Any] = {}
-            try:
-                self._persist_fixed_provider_usage(
-                    accepted=fixed_turn,
-                    provider=provider,
-                    turn_config=turn_config,
-                )
-            except Exception as usage_error:
-                technical_error = True
-                terminal_error_code = (
-                    ProviderFailureCode.AUDIT_PERSISTENCE_FAILURE.value
-                )
-                error = (
-                    "[AUDIT_PERSISTENCE_FAILURE] Provider usage could not be "
-                    "durably reconciled: "
-                    f"{type(usage_error).__name__}"
-                )
-                metadata["her_v2"]["provider_usage_persistence_error"] = {
-                    "error_type": type(usage_error).__name__,
-                    "replay_blocked": True,
+                    "text_sha256": "sha256:"
+                    + hashlib.sha256(result.text.encode("utf-8")).hexdigest(),
                 }
+            technical_error = result.terminal_state is TerminalState.ERROR
+            stopped = result.terminal_state is TerminalState.STOPPED
+            error = result.error
+            terminal_error_code = str(result.primary_failure.get("code") or "")
+            if error.startswith("[") and "]" in error:
+                terminal_error_code = (
+                    terminal_error_code or error[1 : error.index("]")].strip()
+                )
+            if terminal_error_code:
                 metadata["her_v2"]["error"] = {
                     "code": terminal_error_code,
-                    "description": (
-                        "Provider usage could not be durably reconciled; "
-                        "automatic replay was blocked."
+                    "description": str(
+                        result.primary_failure.get("description")
+                        or (
+                            error[error.index("]") + 1 :].strip() if "]" in error else error
+                        )
                     ),
                 }
-            if stopped:
-                closed_turn = self._close_interrupted_fixed_turn(
-                    fixed_turn,
-                    request_id=request_id,
-                    fallback_reason=error,
-                )
-            else:
-                closed_turn = self._session_coordinator.complete(
-                    fixed_turn,
-                    assistant_text=result.text,
-                    error_text=error if technical_error else "",
-                )
-            recovery_state = self._session_coordinator.store.active_turn_recovery(
-                fixed_turn.session_id,
-                fixed_turn.turn_id,
-            ) or {}
-            recovery_disposition = str(
-                recovery_state.get("recovery_disposition") or ""
-            )
-            unresolved_side_effects = (
-                self._session_coordinator.store.unresolved_side_effects_for_turn(
+            if stopped and not error:
+                error = "HERV3 turn was stopped by an authorised control path."
+            if fixed_turn is not None and self._session_coordinator is not None:
+                closed_turn: dict[str, Any] = {}
+                try:
+                    self._persist_fixed_provider_usage(
+                        accepted=fixed_turn,
+                        provider=provider,
+                        turn_config=turn_config,
+                    )
+                except Exception as usage_error:
+                    technical_error = True
+                    terminal_error_code = (
+                        ProviderFailureCode.AUDIT_PERSISTENCE_FAILURE.value
+                    )
+                    error = (
+                        "[AUDIT_PERSISTENCE_FAILURE] Provider usage could not be "
+                        "durably reconciled: "
+                        f"{type(usage_error).__name__}"
+                    )
+                    metadata["her_v2"]["provider_usage_persistence_error"] = {
+                        "error_type": type(usage_error).__name__,
+                        "replay_blocked": True,
+                    }
+                    metadata["her_v2"]["error"] = {
+                        "code": terminal_error_code,
+                        "description": (
+                            "Provider usage could not be durably reconciled; "
+                            "automatic replay was blocked."
+                        ),
+                    }
+                if stopped:
+                    closed_turn = self._close_interrupted_fixed_turn(
+                        fixed_turn,
+                        request_id=request_id,
+                        fallback_reason=error,
+                    )
+                else:
+                    closed_turn = self._session_coordinator.complete(
+                        fixed_turn,
+                        assistant_text=result.text,
+                        error_text=error if technical_error else "",
+                    )
+                turn_closed = True
+                recovery_state = self._session_coordinator.store.active_turn_recovery(
                     fixed_turn.session_id,
                     fixed_turn.turn_id,
+                ) or {}
+                recovery_disposition = str(
+                    recovery_state.get("recovery_disposition") or ""
                 )
-            )
-            if unresolved_side_effects:
-                technical_error = True
-                terminal_error_code = "UNKNOWN_SIDE_EFFECT"
-                error = (
-                    "[UNKNOWN_SIDE_EFFECT] A non-read-only tool operation did "
-                    "not receive an unambiguous successful receipt. Investigate "
-                    "the durable recovery evidence before retrying."
+                unresolved_side_effects = (
+                    self._session_coordinator.store.unresolved_side_effects_for_turn(
+                        fixed_turn.session_id,
+                        fixed_turn.turn_id,
+                    )
                 )
-                metadata["her_v2"]["error"] = {
-                    "code": terminal_error_code,
-                    "description": error[error.index("]") + 1 :].strip(),
+                if unresolved_side_effects:
+                    technical_error = True
+                    terminal_error_code = "UNKNOWN_SIDE_EFFECT"
+                    error = (
+                        "[UNKNOWN_SIDE_EFFECT] A non-read-only tool operation did "
+                        "not receive an unambiguous successful receipt. Investigate "
+                        "the durable recovery evidence before retrying."
+                    )
+                    metadata["her_v2"]["error"] = {
+                        "code": terminal_error_code,
+                        "description": error[error.index("]") + 1 :].strip(),
+                    }
+                    recovery_disposition = "UNKNOWN_SIDE_EFFECT"
+                durable = self._session_coordinator.store.session(
+                    fixed_turn.session_id
+                ) or {}
+                transport_audit = self._fixed_transport_audit.pop(
+                    str(request_id), {}
+                )
+                metadata["her_v2"]["fixed_backend"] = {
+                    "protocol": "hashi.her-fixed-backend.v1",
+                    "session_id": fixed_turn.session_id,
+                    "session_epoch": fixed_turn.epoch,
+                    "turn_id": fixed_turn.turn_id,
+                    "message_id": fixed_turn.message_id,
+                    "state_version": int(
+                        durable.get("state_version") or fixed_turn.state_version
+                    ),
+                    "pcm_revision": int(
+                        durable.get("pcm_revision") or fixed_turn.pcm_revision
+                    ),
+                    "resource_revision": int(
+                        durable.get("resource_revision")
+                        or fixed_turn.resource_revision
+                    ),
+                    "canonical_sequence": int(
+                        durable.get("canonical_sequence")
+                        or fixed_turn.canonical_sequence
+                    ),
+                    "transport": transport_audit,
+                    "routing": {
+                        key: value
+                        for key, value in frozen_route.items()
+                        if key != "checkpoint"
+                    },
+                    "turn_status": str(closed_turn.get("status") or ""),
+                    "recovery_disposition": recovery_disposition or None,
+                    "wip_shadow": wip_parity,
+                    "reasoning_required": False,
                 }
-                recovery_disposition = "UNKNOWN_SIDE_EFFECT"
-            durable = self._session_coordinator.store.session(
-                fixed_turn.session_id
-            ) or {}
-            transport_audit = self._fixed_transport_audit.pop(
-                str(request_id), {}
+            # Expose per-stage cost line items for the /meter tail.  ``metadata``
+            # is already a plain dict carried on ``stream_metadata``.
+            line_items = getattr(provider, "usage_line_items", None) or []
+            if line_items:
+                serialized_line_items = []
+                for item in line_items:
+                    payload = item.to_dict()
+                    # Preserve new observability fields even when /reboot min
+                    # retained an older tools.meter_cost module in memory.
+                    payload["prompt_cache_hit_tokens"] = getattr(
+                        item, "prompt_cache_hit_tokens", None
+                    )
+                    payload["prompt_cache_miss_tokens"] = getattr(
+                        item, "prompt_cache_miss_tokens", None
+                    )
+                    payload["provider_call_latency_ms"] = getattr(
+                        item, "provider_call_latency_ms", None
+                    )
+                    serialized_line_items.append(payload)
+                metadata.setdefault("meter", {})["line_items"] = serialized_line_items
+            primary_failure = (
+                dict(result.primary_failure)
+                if isinstance(result.primary_failure, Mapping)
+                else {}
             )
-            metadata["her_v2"]["fixed_backend"] = {
-                "protocol": "hashi.her-fixed-backend.v1",
-                "session_id": fixed_turn.session_id,
-                "session_epoch": fixed_turn.epoch,
-                "turn_id": fixed_turn.turn_id,
-                "message_id": fixed_turn.message_id,
-                "state_version": int(
-                    durable.get("state_version") or fixed_turn.state_version
+            failure_details = (
+                dict(primary_failure.get("details") or {})
+                if isinstance(primary_failure.get("details"), Mapping)
+                else {}
+            )
+            tool_call_count = max(
+                int(getattr(provider, "tool_call_count", 0) or 0),
+                int(failure_details.get("tool_call_count") or 0),
+            )
+            tool_loop_count = max(
+                int(getattr(provider, "tool_loop_count", 0) or 0),
+                int(failure_details.get("tool_loop_count") or 0),
+            )
+            raw_http_status = primary_failure.get("http_status")
+            http_status = (
+                int(raw_http_status) if raw_http_status is not None else None
+            )
+            raw_retry_after = primary_failure.get("retry_after_s")
+            retry_after_s = (
+                float(raw_retry_after) if raw_retry_after is not None else None
+            )
+            return BackendResponse(
+                text=result.text,
+                duration_ms=duration_ms,
+                error=error or None,
+                is_success=not (technical_error or stopped),
+                stop_reason=result.terminal_state.value.lower(),
+                usage=getattr(provider, "usage", None),
+                cost_usd=(float(getattr(provider, "cost_usd", 0.0) or 0.0) or None),
+                tool_call_count=tool_call_count,
+                tool_loop_count=tool_loop_count,
+                stream_metadata=metadata,
+                error_code=terminal_error_code or None,
+                error_retryable=False if technical_error else None,
+                http_status=http_status,
+                provider_request_id=(
+                    str(primary_failure.get("provider_request_id") or "") or None
                 ),
-                "pcm_revision": int(
-                    durable.get("pcm_revision") or fixed_turn.pcm_revision
+                retry_after_s=retry_after_s,
+                side_effects_possible=bool(
+                    primary_failure.get("side_effects_possible")
                 ),
-                "resource_revision": int(
-                    durable.get("resource_revision")
-                    or fixed_turn.resource_revision
-                ),
-                "canonical_sequence": int(
-                    durable.get("canonical_sequence")
-                    or fixed_turn.canonical_sequence
-                ),
-                "transport": transport_audit,
-                "routing": {
-                    key: value
-                    for key, value in frozen_route.items()
-                    if key != "checkpoint"
-                },
-                "turn_status": str(closed_turn.get("status") or ""),
-                "recovery_disposition": recovery_disposition or None,
-                "wip_shadow": wip_parity,
-                "reasoning_required": False,
-            }
-        # Expose per-stage cost line items for the /meter tail.  ``metadata``
-        # is already a plain dict carried on ``stream_metadata``.
-        line_items = getattr(provider, "usage_line_items", None) or []
-        if line_items:
-            serialized_line_items = []
-            for item in line_items:
-                payload = item.to_dict()
-                # Preserve new observability fields even when /reboot min
-                # retained an older tools.meter_cost module in memory.
-                payload["prompt_cache_hit_tokens"] = getattr(
-                    item, "prompt_cache_hit_tokens", None
-                )
-                payload["prompt_cache_miss_tokens"] = getattr(
-                    item, "prompt_cache_miss_tokens", None
-                )
-                payload["provider_call_latency_ms"] = getattr(
-                    item, "provider_call_latency_ms", None
-                )
-                serialized_line_items.append(payload)
-            metadata.setdefault("meter", {})["line_items"] = serialized_line_items
-        primary_failure = (
-            dict(result.primary_failure)
-            if isinstance(result.primary_failure, Mapping)
-            else {}
-        )
-        failure_details = (
-            dict(primary_failure.get("details") or {})
-            if isinstance(primary_failure.get("details"), Mapping)
-            else {}
-        )
-        tool_call_count = max(
-            int(getattr(provider, "tool_call_count", 0) or 0),
-            int(failure_details.get("tool_call_count") or 0),
-        )
-        tool_loop_count = max(
-            int(getattr(provider, "tool_loop_count", 0) or 0),
-            int(failure_details.get("tool_loop_count") or 0),
-        )
-        raw_http_status = primary_failure.get("http_status")
-        http_status = (
-            int(raw_http_status) if raw_http_status is not None else None
-        )
-        raw_retry_after = primary_failure.get("retry_after_s")
-        retry_after_s = (
-            float(raw_retry_after) if raw_retry_after is not None else None
-        )
-        return BackendResponse(
-            text=result.text,
-            duration_ms=duration_ms,
-            error=error or None,
-            is_success=not (technical_error or stopped),
-            stop_reason=result.terminal_state.value.lower(),
-            usage=getattr(provider, "usage", None),
-            cost_usd=(float(getattr(provider, "cost_usd", 0.0) or 0.0) or None),
-            tool_call_count=tool_call_count,
-            tool_loop_count=tool_loop_count,
-            stream_metadata=metadata,
-            error_code=terminal_error_code or None,
-            error_retryable=False if technical_error else None,
-            http_status=http_status,
-            provider_request_id=(
-                str(primary_failure.get("provider_request_id") or "") or None
-            ),
-            retry_after_s=retry_after_s,
-            side_effects_possible=bool(
-                primary_failure.get("side_effects_possible")
-            ),
-            content=tuple(result.content),
-        )
+                content=tuple(result.content),
+            )
+        finally:
+            # Safety net: whatever the post-run bookkeeping does, an accepted
+            # fixed Turn must never stay durably active.  Parked turns raise
+            # inside the run_turn block above, so they never reach here.
+            if (
+                fixed_turn is not None
+                and self._session_coordinator is not None
+                and not turn_closed
+            ):
+                try:
+                    self._session_coordinator.complete(
+                        fixed_turn,
+                        assistant_text="",
+                        error_text=(
+                            "Post-turn finalisation failed; the fixed "
+                            "turn was closed by the safety guard."
+                        ),
+                    )
+                except Exception as close_error:
+                    self.logger.error(
+                        "HERV3 fixed-turn safety close failed: %s",
+                        type(close_error).__name__,
+                    )
 
     def record_transport_delivery_receipt(
         self,

@@ -3281,26 +3281,35 @@ class HerSessionStore:
         wip_event_ids: list[str],
     ) -> dict[str, Any]:
         with self._transaction() as connection:
+            # The turn filter belongs in SQL: a long-lived Session can hold
+            # tens of megabytes of unrelated runtime payloads, and loading
+            # them only to discard them by turn_id has already exhausted
+            # memory during a live turn.  Stream the three small projections
+            # of the requested turn instead of materialising the history.
+            canonical_ids = set()
             rows = connection.execute(
                 """
-                SELECT payload_json FROM her_session_events
-                WHERE session_id = ? AND kind LIKE 'runtime_%'
+                SELECT
+                    json_extract(payload_json, '$.external_event_id')
+                        AS external_event_id,
+                    json_extract(payload_json, '$.event') AS event,
+                    json_extract(payload_json, '$.stage') AS stage
+                FROM her_session_events
+                WHERE session_id = ?
+                  AND kind LIKE 'runtime_%'
+                  AND json_extract(payload_json, '$.turn_id') = ?
                 """,
-                (session_id,),
-            ).fetchall()
-            canonical_ids = set()
+                (session_id, turn_id),
+            )
             for row in rows:
-                payload = _object(row["payload_json"])
-                if str(payload.get("turn_id") or "") != turn_id:
-                    continue
                 # WIP deliberately omits request_received to prevent recursive
                 # prompt growth, so parity compares only its declared shadow
                 # projection surface.
-                if str(payload.get("event") or "") == "request_received":
+                if str(row["event"] or "") == "request_received":
                     continue
-                if str(payload.get("stage") or "") == "wip_journal":
+                if str(row["stage"] or "") == "wip_journal":
                     continue
-                canonical_ids.add(str(payload.get("external_event_id") or ""))
+                canonical_ids.add(str(row["external_event_id"] or ""))
             canonical_ids.discard("")
             shadow_ids = {str(value) for value in wip_event_ids if str(value)}
             missing = sorted(canonical_ids - shadow_ids)

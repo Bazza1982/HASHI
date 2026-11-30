@@ -5946,3 +5946,242 @@ async def test_stage_provider_crash_recovery_reuses_ready_provider_request_witho
     assert backend.continuation_messages == private_messages
     assert response is not None
     assert json.loads(response.text)["disposition"] == "COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_post_run_shadow_failure_keeps_result_and_closes_turn(
+    tmp_path, monkeypatch
+):
+    """A shadow-parity OOM must not eat the real result or lock the session."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+
+    def explode(**_kwargs):
+        raise MemoryError("simulated shadow comparison OOM")
+
+    monkeypatch.setattr(
+        adapter._session_coordinator.store, "compare_wip_shadow", explode
+    )
+
+    first_transport, first_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-shadow-oom",
+        message="First question",
+    )
+    response = await adapter.generate_response(first_transport, "req-shadow-oom")
+
+    assert response.is_success is True
+    assert response.error is None
+    first_turn = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, first_key
+    )
+    assert first_turn["status"] == "completed"
+
+    second_transport, second_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-shadow-oom-next",
+        message="Second question",
+    )
+    second = await adapter.generate_response(
+        second_transport, "req-shadow-oom-next"
+    )
+
+    assert second.is_success is True
+    assert second.error is None
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, second_key
+        )["status"]
+        == "completed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_run_bookkeeping_failure_still_closes_turn(
+    tmp_path, monkeypatch
+):
+    """Any post-run failure must not leave a durably active fixed Turn."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    original_record = adapter._record_wip_lifecycle
+
+    def explode(event, **kwargs):
+        if str(event).startswith(
+            ("wip_journal_cleared", "wip_journal_preserved")
+        ):
+            raise RuntimeError("simulated post-run bookkeeping failure")
+        return original_record(event, **kwargs)
+
+    monkeypatch.setattr(adapter, "_record_wip_lifecycle", explode)
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-closeout-boom",
+        message="Question that will fail in post-run bookkeeping",
+    )
+    with pytest.raises(RuntimeError):
+        await adapter.generate_response(transport, "req-closeout-boom")
+
+    closed = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert closed["status"] != "active"
+
+    recovery = adapter._session_coordinator.store.active_turn_recovery(
+        adapter._session_id, closed["turn_id"]
+    )
+    assert not recovery or str(recovery.get("status") or "") != "active"
+
+    monkeypatch.setattr(adapter, "_record_wip_lifecycle", original_record)
+
+    follow_up, follow_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-closeout-next",
+        message="Next question after the guard fired",
+    )
+    response = await adapter.generate_response(follow_up, "req-closeout-next")
+
+    assert response.is_success is True
+    assert response.error is None
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, follow_key
+        )["status"]
+        == "completed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_parked_permission_failure_stays_parked_after_guard(
+    tmp_path, monkeypatch
+):
+    """Park semantics must survive the closeout safety net."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    execution = _ParkExecution()
+    runtime.permission_runs = _PermissionRuns(execution)
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-park",
+        message="Question awaiting permission",
+    )
+    with pytest.raises(_ParkSignal):
+        await adapter.generate_response(transport, "req-park")
+
+    parked = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert parked["status"] == "active"
+    assert execution.owner.captured == ["req-park"]
+
+
+class _ParkSignal(Exception):
+    """Stand-in for the permission interruption that parks a fixed Turn."""
+
+
+class _ParkOwner:
+    def __init__(self):
+        self.captured = []
+
+    def is_park(self, exc):
+        return isinstance(exc, _ParkSignal)
+
+    def capture(self, request_id, exc, coordinator, accepted):
+        self.captured.append(str(request_id))
+
+
+class _ParkExecution:
+    recovery = None
+    resumed_unstarted = False
+
+    def __init__(self):
+        self.owner = _ParkOwner()
+
+    def bind_provider(self, provider):
+        self.provider = provider
+
+    async def run(self, *_args, **_kwargs):
+        raise _ParkSignal("permission required")
+
+
+class _PermissionRuns:
+    def __init__(self, execution):
+        self.execution = execution
+
+    async def open_turn(self, adapter, accepted, request_id):
+        return self.execution
+
+
+def _fixed_closeout_sections():
+    return [
+        {
+            "key": "permanent_system",
+            "title": "PERMANENT SYSTEM INSTRUCTIONS",
+            "text": "Follow policy.",
+            "authority": "permanent_system",
+            "rank": 0,
+            "protected": True,
+            "metadata": {},
+            "order": 0,
+        },
+        {
+            "key": "current_user_request",
+            "title": "CURRENT USER REQUEST",
+            "text": "placeholder",
+            "authority": "current_user",
+            "rank": 3,
+            "protected": True,
+            "metadata": {},
+            "order": 1,
+        },
+    ]
+
+
+async def _fixed_closeout_adapter(tmp_path):
+    config = _agent_config(tmp_path)
+    setattr(config, "_her_v2_stage_provider", _DirectProvider())
+    runtime = SimpleNamespace(
+        backend_manager=SimpleNamespace(agent_mode="fixed"),
+        _request_meta_by_id={},
+        current_request_meta={},
+    )
+    setattr(config, "_hashi_runtime", runtime)
+    adapter = HERv2Adapter(config, _global_config(tmp_path))
+    assert await adapter.initialize() is True
+    return adapter, runtime, _fixed_closeout_sections()
+
+
+def _fixed_closeout_transport(
+    adapter, runtime, sections, *, request_id, message
+):
+    request_meta = {
+        "request_id": request_id,
+        "hashi_session_id": "hashi-session-closeout",
+        "hashi_message_id": f"message-{request_id}",
+        "context_generation": 1,
+        "session_workspace": str(
+            Path(adapter.config.workspace_dir) / "sessions" / "closeout"
+        ),
+    }
+    runtime._request_meta_by_id[request_id] = request_meta
+    runtime.current_request_meta = request_meta
+    transport, _audit = adapter.prepare_fixed_turn_input(
+        prompt_payload={"transport_snapshot": {"version": 1, "sections": sections}},
+        user_message=message,
+        request_id=request_id,
+        request_meta=request_meta,
+    )
+    payload = json.loads(transport.split("\n", 1)[1])
+    turn = payload.get("initial_turn") or payload.get("turn") or {}
+    return transport, turn["idempotency_key"]
