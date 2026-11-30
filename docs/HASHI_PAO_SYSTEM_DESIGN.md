@@ -305,6 +305,13 @@ PAO is the sole owner of:
 An Engine may own its internal Engine Session but must not become a second
 owner of the enclosing Conversation Session.
 
+After an Agent workspace wipe, PAO rebuilds the selected Engine adapter and its
+durable Engine Session services from the empty workspace before reporting that
+the Agent is ready. The user then selects a new HASHI Conversation Session with
+/new. A failed adapter rebuild reports that the wipe completed but the Agent
+is unavailable; it must not report a ready workspace or keep using stores in the
+deleted directory.
+
 Conversation commands preserve the failing stage, a safe cause and a per-operation
 diagnostic reference. A backend-reset rejection can retain the known previous
 Conversation selection; a failed storage/binding acknowledgement cannot prove

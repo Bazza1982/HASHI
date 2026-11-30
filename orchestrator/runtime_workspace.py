@@ -372,15 +372,27 @@ async def cmd_wipe(runtime: Any, update: Any, context: Any) -> None:
         )
         return
 
+    manager = runtime.backend_manager
+    had_backend = manager.current_backend is not None
     keep_names = {"agent.md", "post_turn_observers.json"} | runtime._observer_workspace_keep_names()
     removed_files, removed_dirs = await _wipe_workspace(runtime, keep_names)
     _reinitialize_workspace_runtime(runtime)
     _reset_pending_context(runtime)
 
-    if runtime.backend_manager.current_backend and getattr(runtime.backend_manager.current_backend.capabilities, "supports_sessions", False):
-        with suppress(Exception):
-            await runtime.backend_manager.current_backend.handle_new_session()
-
+    if had_backend:
+        # The old adapter still holds stores beneath the deleted backend_state
+        # directory. Rebuild its owner services before accepting another Run.
+        manager.current_backend = None
+        try:
+            restored = await manager.initialize_active_backend()
+        except Exception:
+            runtime.logger.exception("Backend restoration after workspace wipe failed")
+            restored = False
+        if not restored:
+            await runtime._reply_text(
+                update, ui_language.tr("workspace.wipe.backend_restore_failed")
+            )
+            return
     await runtime._reply_text(
         update,
         ui_language.tr(
