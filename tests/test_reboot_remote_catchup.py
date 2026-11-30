@@ -64,7 +64,7 @@ def _claim(tmp_path, *, pid: int, commit: str) -> Path:
 def _stub_lifecycle(monkeypatch, *, enabled: bool = True, disabled=None):
     monkeypatch.setattr(
         "orchestrator.remote_lifecycle.load_settings",
-        lambda root: SimpleNamespace(enabled=enabled),
+        lambda root: SimpleNamespace(enabled=enabled, port=8775, use_tls=False),
     )
     monkeypatch.setattr(
         "orchestrator.remote_lifecycle.read_disabled_state",
@@ -93,6 +93,35 @@ def _stub_control(monkeypatch, *, result=None, claim_after=None, tmp_path=None):
     return calls
 
 
+def _stub_health(
+    monkeypatch, *, pid=None, commit=None, status="ready", present=True
+):
+    """A Remote ``/health`` answer for the process a restart is verifying."""
+
+    calls = []
+
+    async def fake_fetch(host, port, *, use_tls=False):
+        calls.append({"host": host, "port": port, "use_tls": use_tls})
+        if not present:
+            return None
+        return {
+            "ok": True,
+            "status": status,
+            "instance": {
+                "instance_id": "HASHI8",
+                "runtime_claim": {
+                    "pid": pid,
+                    "provenance": {"commit": commit},
+                },
+            },
+        }
+
+    monkeypatch.setattr(
+        "orchestrator.remote_lifecycle.fetch_remote_health", fake_fetch
+    )
+    return calls
+
+
 @pytest.mark.asyncio
 async def test_stale_remote_is_restarted_once_against_the_adopted_commit(
     tmp_path, monkeypatch
@@ -105,6 +134,7 @@ async def test_stale_remote_is_restarted_once_against_the_adopted_commit(
         claim_after={"pid": 5353, "commit": ADOPTED},
         tmp_path=tmp_path,
     )
+    _stub_health(monkeypatch, pid=5353, commit=ADOPTED)
 
     outcome = await manager._restart_stale_remote({"id": "op-1"}, target_commit=ADOPTED)
 
@@ -117,6 +147,90 @@ async def test_stale_remote_is_restarted_once_against_the_adopted_commit(
     assert calls[0]["action"] == "restart"
     assert Path(calls[0]["root"]) == tmp_path
     assert Path(calls[0]["code_root"]) == tmp_path / "code"
+
+
+def _fast_verify(monkeypatch):
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_VERIFY_SECONDS", 0.05
+    )
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_VERIFY_POLL_SECONDS", 0.01
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_live_process_on_the_adopted_commit_needs_a_ready_health_answer(
+    tmp_path, monkeypatch
+):
+    """A claim file is written before the HTTP service serves."""
+
+    _fast_verify(monkeypatch)
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED},
+        tmp_path=tmp_path,
+    )
+    health_calls = _stub_health(monkeypatch, present=False)
+
+    outcome = await manager._restart_stale_remote(
+        {"id": "op-h1"}, target_commit=ADOPTED
+    )
+
+    assert outcome["status"] == "unconfirmed"
+    assert outcome["reason"] == "remote_health_unconfirmed"
+    assert outcome["verified"] is False
+    assert outcome["new_pid"] == 5353
+    assert outcome["health"]["reason"] == "health_unreachable"
+    assert health_calls
+
+
+@pytest.mark.asyncio
+async def test_health_answered_by_another_process_never_verifies(
+    tmp_path, monkeypatch
+):
+    _fast_verify(monkeypatch)
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED},
+        tmp_path=tmp_path,
+    )
+    _stub_health(monkeypatch, pid=9999, commit=ADOPTED)
+
+    outcome = await manager._restart_stale_remote(
+        {"id": "op-h2"}, target_commit=ADOPTED
+    )
+
+    assert outcome["status"] == "unconfirmed"
+    assert outcome["verified"] is False
+    assert outcome["health"]["reason"] == "health_pid_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_a_degraded_remote_health_is_not_verified(tmp_path, monkeypatch):
+    _fast_verify(monkeypatch)
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED},
+        tmp_path=tmp_path,
+    )
+    _stub_health(monkeypatch, pid=5353, commit=ADOPTED, status="degraded")
+
+    outcome = await manager._restart_stale_remote(
+        {"id": "op-h3"}, target_commit=ADOPTED
+    )
+
+    assert outcome["status"] == "unconfirmed"
+    assert outcome["verified"] is False
+    assert outcome["health"]["reason"] == "health_not_ready"
 
 
 @pytest.mark.asyncio
@@ -304,11 +418,8 @@ def _write_generation(tmp_path, generation_id: str, commit: str) -> None:
     )
 
 
-@pytest.mark.asyncio
-async def test_succeeded_max_reboot_queues_the_catch_up_after_the_receipt(
-    tmp_path, monkeypatch
-):
-    """The hook must fire only once the max reboot has answered ``succeeded``."""
+async def _succeeded_successor(tmp_path, monkeypatch):
+    """A successor process that finishes a max reboot with a stale Remote."""
 
     from orchestrator.function_worker_supervisor import AgentRuntimeHandle
 
@@ -370,9 +481,20 @@ async def test_succeeded_max_reboot_queues_the_catch_up_after_the_receipt(
         claim_after={"pid": 5353, "commit": ADOPTED},
         tmp_path=tmp_path,
     )
+    _stub_health(monkeypatch, pid=5353, commit=ADOPTED)
 
     successor = RebootManager(new_kernel, None)
     successor.receipts.recover()
+    return successor, pending, calls
+
+
+@pytest.mark.asyncio
+async def test_succeeded_max_reboot_queues_the_catch_up_after_the_receipt(
+    tmp_path, monkeypatch
+):
+    """The hook must fire only once the max reboot has answered ``succeeded``."""
+
+    successor, pending, calls = await _succeeded_successor(tmp_path, monkeypatch)
     await successor.reconcile_shared_replacements(
         now=pending["shared_replacement"]["requested_at"] + 1
     )
@@ -396,6 +518,114 @@ async def test_succeeded_max_reboot_queues_the_catch_up_after_the_receipt(
 
 
 @pytest.mark.asyncio
+async def test_a_lost_terminal_write_never_schedules_the_catch_up(
+    tmp_path, monkeypatch
+):
+    """A reboot whose result cannot be read back must not restart the Remote."""
+
+    successor, pending, calls = await _succeeded_successor(tmp_path, monkeypatch)
+    real_update = successor.receipts.update
+
+    def failing_update(operation_id, **changes):
+        if changes.get("status") == "succeeded":
+            raise OSError("disk full")
+        return real_update(operation_id, **changes)
+
+    monkeypatch.setattr(successor.receipts, "update", failing_update)
+
+    await successor.reconcile_shared_replacements(
+        now=pending["shared_replacement"]["requested_at"] + 1
+    )
+
+    assert successor.receipts.get(pending["id"])["status"] != "succeeded"
+    assert successor._remote_restart_tasks == set()
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_catch_up_refuses_a_receipt_that_never_reached_success(
+    tmp_path, monkeypatch
+):
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED},
+        tmp_path=tmp_path,
+    )
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="catch-up-guard",
+    )
+
+    await manager._apply_remote_restart(record)
+
+    assert calls == []
+    assert "remote_restart" not in manager.receipts.get(record["id"])
+
+
+def test_operation_projection_surfaces_a_failed_remote_catch_up(tmp_path):
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="projection-failed",
+    )
+    manager._finish(record, "succeeded")
+    manager.receipts.update(
+        record["id"],
+        remote_restart={
+            "status": "failed",
+            "reason": "remote_commit_mismatch",
+            "target_commit": ADOPTED,
+            "running_commit": "3" * 40,
+            "verified": False,
+        },
+    )
+
+    projection = RebootManager._operation_projection(
+        manager.receipts.get(record["id"])
+    )
+
+    # The reboot itself still succeeded; the Remote is reported beside it.
+    assert projection["status"] == "completed"
+    assert projection["remote"]["status"] == "failed"
+    assert projection["remote"]["reason"] == "remote_commit_mismatch"
+    assert "remote_restart_failed:remote_commit_mismatch" in projection["warnings"]
+
+
+def test_operation_projection_keeps_a_clean_catch_up_warning_free(tmp_path):
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="projection-ok",
+    )
+    manager._finish(record, "succeeded")
+    manager.receipts.update(
+        record["id"],
+        remote_restart={
+            "status": "restarted",
+            "target_commit": ADOPTED,
+            "verified": True,
+        },
+    )
+
+    projection = RebootManager._operation_projection(
+        manager.receipts.get(record["id"])
+    )
+
+    assert projection["warnings"] == []
+    assert projection["remote"]["status"] == "restarted"
+
 async def test_catch_up_restart_lands_on_the_finished_receipt(
     tmp_path, monkeypatch
 ):
@@ -441,6 +671,7 @@ async def test_catch_up_restart_lands_on_the_finished_receipt(
     finished = manager.receipts.get(record["id"])
     manager._finish(finished, "succeeded")
 
+    _stub_health(monkeypatch, pid=5353, commit=ADOPTED)
     task = manager._request_remote_restart(manager.receipts.get(record["id"]))
     assert task is not None
     await asyncio.gather(task)

@@ -985,6 +985,17 @@ async def _fetch_remote_health(
     return None
 
 
+async def fetch_remote_health(
+    host: str,
+    port: int,
+    *,
+    use_tls: bool = False,
+) -> dict[str, Any] | None:
+    """Public Remote ``/health`` probe shared with reboot catch-up verification."""
+
+    return await _fetch_remote_health(host, port, use_tls=use_tls)
+
+
 def _fetch_json(
     url: str,
     *,
