@@ -1867,6 +1867,38 @@ def _is_presend_failure_before_send(error: Exception) -> bool:
     )
 
 
+def _accepts_presend_connect_deadline(adapter: Any) -> bool:
+    """True when both request entry points accept the per-attempt deadline.
+
+    The widened TCP window can only bound an attempt when the concrete adapter
+    carries the request-level connect cap.  An adapter that overrides
+    ``_call_api_once`` / ``_stream_api_once`` without that keyword (the
+    HashiApiAdapter does) keeps its pre-existing pre-send retry behaviour
+    instead of being handed an argument it cannot accept, which would break
+    the retry itself right after a transient outage.
+    """
+
+    for name in ("_call_api_once", "_stream_api_once"):
+        method = getattr(adapter, name, None)
+        if method is None:
+            # Nothing to inspect (lightweight adapter doubles): keep the
+            # pre-existing behaviour instead of silently narrowing it.
+            continue
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            return False
+        if "presend_connect_deadline" in parameters:
+            continue
+        if any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        ):
+            continue
+        return False
+    return True
+
+
 # One widened pre-send TCP window bounds the whole outage episode: every
 # connect attempt *and* every backoff sleep inside it.  A retry count alone is
 # not a bound - the 2026-11-30 shape (21 s per connect, 6 retries plus backoff)
@@ -1927,7 +1959,13 @@ def _provider_call_transport_retry_limit(adapter, error: Exception) -> int:
     outage tolerance) because re-submission cannot double-deliver; all other
     transient errors keep the default, repair-limited budget.
     """
-    if _is_presend_failure_before_send(error):
+    # DNS widening predates the TCP window and stays unconditional; the TCP
+    # widening only applies where the request-level connect cap can actually be
+    # carried, otherwise one capped attempt could still overrun the window.
+    if _is_dns_resolution_before_send(error) or (
+        _is_tcp_connect_failure_before_send(error)
+        and _accepts_presend_connect_deadline(adapter)
+    ):
         retries = getattr(
             adapter,
             "TRANSIENT_PROVIDER_CALL_DNS_RETRIES",
@@ -3493,6 +3531,19 @@ class OpenRouterAdapter(BaseBackend):
             read=timeout_s,
             write=timeout_s,
             pool=timeout_s,
+        )
+
+    def _presend_attempt_timeout(self, presend_connect_deadline: float | None):
+        """Request timeout for one attempt inside the widened pre-send window.
+
+        Reads the deadline only; nothing is stored on the adapter, so an
+        override that forwards this to its own transport stays per-call.
+        """
+
+        return self._provider_request_timeout(
+            _presend_connect_timeout_s(
+                presend_connect_deadline, float(self.PROCESS_TIMEOUT_SEC)
+            )
         )
 
     def _ensure_client(self):
@@ -5903,7 +5954,9 @@ class OpenRouterAdapter(BaseBackend):
                             exc, httpx.ConnectTimeout
                         )
                         if presend_tcp_deadline is None:
-                            if _is_tcp_connect_failure_before_send(exc):
+                            if _is_tcp_connect_failure_before_send(
+                                exc
+                            ) and _accepts_presend_connect_deadline(self):
                                 presend_tcp_deadline = _presend_monotonic() + float(
                                     getattr(
                                         self,
