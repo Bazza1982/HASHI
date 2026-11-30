@@ -437,18 +437,34 @@ def test_default_hot_probe_uses_release_roots_with_existing_agent_config(monkeyp
 
 
 def test_new_generation_reuses_probe_receipt_without_core_side_rehash(
+    tmp_path,
     monkeypatch,
 ):
+    """An unchanged probe closure must cost Core exactly one parse and no rehash.
+
+    The fixture answers the production entry point that builds the initial
+    manifest (``build_source_manifest_with_dependencies``), so the probe receipt
+    matches what Core actually built. A Core-side re-parse of the same closure
+    would show up in ``legacy_manifest`` and push the build count past one.
+    """
+
+    code_root = tmp_path / "code"
+    (code_root / "orchestrator").mkdir(parents=True)
+    (code_root / "orchestrator" / "demo.py").write_text("VALUE = 1\n", encoding="utf-8")
+    manifest_builder = function_generation.build_source_manifest_with_dependencies
+    manifest, dependencies = manifest_builder(("orchestrator.demo",), code_root=code_root)
+    assert manifest.module_names == ("orchestrator.demo",)
     runtime = enforce_runtime_contract(ROOT)
-    manifest = SourceManifest(
-        generation_id="sha256:" + "a" * 64,
-        entries=(),
-    )
-    counts = {"manifest": 0, "commit": 0, "bytes": 0, "verify": 0}
+    counts = {"manifest": 0, "legacy_manifest": 0, "commit": 0, "bytes": 0, "verify": 0}
     stages = []
+    handoff: dict[str, object] = {}
 
     def build(*_args, **_kwargs):
         counts["manifest"] += 1
+        return manifest, dependencies
+
+    def legacy_build(*_args, **_kwargs):
+        counts["legacy_manifest"] += 1
         return manifest
 
     def commit(*_args, **_kwargs):
@@ -461,7 +477,10 @@ def test_new_generation_reuses_probe_receipt_without_core_side_rehash(
     def repeated_verify(self, _expected_runtime):
         counts["verify"] += 1
 
-    monkeypatch.setattr(function_generation, "build_source_manifest", build)
+    monkeypatch.setattr(
+        function_generation, "build_source_manifest_with_dependencies", build
+    )
+    monkeypatch.setattr(function_generation, "build_source_manifest", legacy_build)
     monkeypatch.setattr(function_generation, "verify_manifest_source_commit", commit)
     monkeypatch.setattr(
         function_generation,
@@ -482,19 +501,35 @@ def test_new_generation_reuses_probe_receipt_without_core_side_rehash(
         source_commit="f" * 40,
     )
     kernel = types.SimpleNamespace(
-        paths=types.SimpleNamespace(code_root=ROOT),
+        paths=types.SimpleNamespace(code_root=code_root),
         runtime_fingerprint=runtime,
     )
 
+    def probe_runner(**kwargs):
+        handoff.update(kwargs)
+        return receipt
+
     generation = probe_function_generation(
         kernel,
-        probe_runner=lambda **_kwargs: receipt,
+        probe_runner=probe_runner,
         timing_callback=lambda name, _elapsed_ms: stages.append(name),
     )
 
     assert generation.manifest is manifest
-    assert counts == {"manifest": 1, "commit": 2, "bytes": 0, "verify": 0}
+    assert counts == {
+        "manifest": 1,
+        "legacy_manifest": 0,
+        "commit": 2,
+        "bytes": 0,
+        "verify": 0,
+    }
+    # The probe is handed the manifest and the graph that ordered it, so it can
+    # re-verify bytes instead of parsing the closure again.
+    assert handoff["expected_manifest"] is manifest
+    assert handoff["expected_dependencies"] == dependencies
+    assert set(handoff["module_names"]) == set(manifest.module_names)
     assert "final_manifest" not in stages
+    assert "final_manifest_bytes" not in stages
     assert "generation_verify" not in stages
 
 
