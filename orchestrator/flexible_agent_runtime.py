@@ -8963,30 +8963,228 @@ class FlexibleAgentRuntime:
         )
 
     def _style_enabled(self) -> bool:
-        return final_style_policy.get_enabled(self)
+        return self._style_settings().enabled
+
+    def _style_settings(self) -> final_style_policy.FinalStyleSettings:
+        """Read the whole presentation policy; a broken file reads as off."""
+
+        try:
+            return final_style_policy.read_settings(self)
+        except Exception:  # noqa: BLE001 - a menu must never crash on bad state
+            return final_style_policy.DISABLED
+
+    def _style_model_options(self) -> list[dict[str, str]]:
+        """Every Provider/model this Agent's HERV3 configuration can select.
+
+        The list is derived from the running configuration on every render, so
+        it follows providers being added, removed or losing their key. No model
+        name is ever hardcoded here.
+        """
+
+        try:
+            options = self.backend_manager.get_her_v3_provider_options()
+        except Exception:  # noqa: BLE001 - configuration drift must not break the menu
+            return []
+        entries: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for option in options:
+            if not option.get("available"):
+                continue
+            provider_id = str(option.get("provider_id") or "").strip()
+            engine = str(option.get("engine") or "").strip()
+            # The adapter label is shared by every Provider that runs on that
+            # adapter: the real catalogue labels both vllm_lan and relay_cloud
+            # "OpenAI-compatible", so a button built from it cannot say which
+            # endpoint it selects.  The configured Provider name is the
+            # identity a user recognises; an adapter-only entry (legacy
+            # engine selection) has no separate Provider and keeps the label.
+            provider_label = str(option.get("name") or "").strip() or str(
+                option.get("label") or option.get("provider_id") or engine
+            ).strip()
+            for raw_model in option.get("models") or []:
+                model = str(raw_model or "").strip()
+                if not model:
+                    continue
+                # Two Providers may offer the same model through the same
+                # adapter. They stay separate choices: the identity is the
+                # Provider, and only a legacy entry without an id falls back
+                # to the adapter name.
+                key = (provider_id.casefold() or engine.casefold(), model)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entry = {
+                    "provider_id": provider_id,
+                    "engine": engine,
+                    "model": model,
+                    "label": f"{provider_label} · {model}",
+                }
+                entry["token"] = self._style_choice_token(entry)
+                entries.append(entry)
+        return entries
+
+    @staticmethod
+    def _style_choice_token(entry: Mapping[str, str]) -> str:
+        """A stable, short identity for one catalogue choice.
+
+        Buttons carry this instead of their position: a list that changed
+        between rendering and tapping must not turn "Provider A + model" into
+        "Provider B + model".  An unknown token means the choice is stale.
+        """
+
+        identity = "\u0000".join(
+            (
+                str(entry.get("provider_id") or "").casefold(),
+                str(entry.get("engine") or "").casefold(),
+                str(entry.get("model") or ""),
+            )
+        )
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _style_option_matches(
+        option: Mapping[str, str],
+        choice: final_style_policy.FinalStyleModel,
+    ) -> bool:
+        if not choice.is_fixed:
+            return False
+        if option.get("model") != choice.model:
+            return False
+        engine = str(option.get("engine") or "").strip().casefold()
+        if choice.engine and engine != choice.engine.strip().casefold():
+            return False
+        provider_id = str(option.get("provider_id") or "").strip()
+        if choice.provider_id and provider_id and provider_id != choice.provider_id:
+            return False
+        return True
+
+    def _style_find_entry(
+        self, model: final_style_policy.FinalStyleModel
+    ) -> dict[str, str] | None:
+        """The catalogue entry a saved choice names, when it is still there.
+
+        An identified choice is matched by Provider id only: a different
+        Provider that happens to run the same model on the same adapter is not
+        the saved endpoint and must not be displayed as if it were.
+        """
+
+        if not model.is_fixed:
+            return None
+        entries = self._style_model_options()
+        provider_id = str(model.provider_id or "").strip().casefold()
+        if provider_id:
+            for entry in entries:
+                if (
+                    entry["model"] == model.model
+                    and str(entry.get("provider_id") or "").strip().casefold()
+                    == provider_id
+                ):
+                    return entry
+            return None
+        for entry in entries:
+            if self._style_option_matches(entry, model):
+                return entry
+        return None
+
+    def _style_model_label(
+        self, settings: final_style_policy.FinalStyleSettings
+    ) -> str:
+        if not settings.model.is_fixed:
+            return ui_language.tr("menu.style.model.follow")
+        # Show the same wording the models menu shows, so the current state and
+        # the saved receipt name the Provider the user actually picked instead
+        # of the adapter the model happens to run on.
+        entry = self._style_find_entry(settings.model)
+        if entry is not None:
+            return entry["label"]
+        return settings.model.identity
+
+    @staticmethod
+    def _style_preset_label(value: str, kind: str) -> str:
+        if not value:
+            return ui_language.tr("common.default")
+        return ui_language.tr(f"menu.style.{kind}.{value}")
+
+    def _style_prompt_summary(self, prompt: str) -> str:
+        text = str(prompt or "").strip()
+        if not text:
+            return ui_language.tr("menu.style.prompt.empty")
+        compact = " ".join(text.split())
+        if len(compact) > 80:
+            compact = compact[:80].rstrip() + "…"
+        return compact
 
     def _style_keyboard(self) -> InlineKeyboardMarkup:
-        enabled = self._style_enabled()
-        return InlineKeyboardMarkup([[
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.toggle.on"), enabled),
-                callback_data="tgl:style:on",
-            ),
-            InlineKeyboardButton(
-                selected_label(ui_language.tr("menu.toggle.off"), not enabled),
-                callback_data="tgl:style:off",
-            ),
-        ]])
+        settings = self._style_settings()
+        enabled = settings.enabled
+        follow = not settings.model.is_fixed
+
+        def preset_row(kind: str, values: tuple[str, ...]) -> list[InlineKeyboardButton]:
+            return [
+                InlineKeyboardButton(
+                    selected_label(ui_language.tr(f"menu.style.{kind}.{value}"), getattr(settings, kind) == value),
+                    callback_data=f"style:{kind}:{value}",
+                )
+                for value in values
+            ]
+
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    selected_label(ui_language.tr("menu.toggle.on"), enabled),
+                    callback_data="style:toggle:on",
+                ),
+                InlineKeyboardButton(
+                    selected_label(ui_language.tr("menu.toggle.off"), not enabled),
+                    callback_data="style:toggle:off",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    selected_label(
+                        ui_language.tr("menu.style.model.follow"), follow
+                    ),
+                    callback_data="style:model:follow",
+                ),
+                InlineKeyboardButton(
+                    ui_language.tr("menu.style.model.choose"),
+                    callback_data="style:models:list",
+                ),
+            ],
+            preset_row("length", final_style_policy.STYLE_LENGTHS),
+            preset_row("detail", final_style_policy.STYLE_DETAIL_MODES),
+            [
+                InlineKeyboardButton(
+                    ui_language.tr("menu.style.prompt.view"),
+                    callback_data="style:prompt:view",
+                ),
+                InlineKeyboardButton(
+                    ui_language.tr("menu.style.prompt.clear"),
+                    callback_data="style:prompt:clear",
+                ),
+                InlineKeyboardButton(
+                    ui_language.tr("menu.style.reset"),
+                    callback_data="style:reset:all",
+                ),
+            ],
+        ])
 
     def _style_menu_text(self) -> str:
-        enabled = self._style_enabled()
+        settings = self._style_settings()
+        enabled = settings.enabled
         return setting_card(
             "✨",
             "Final answer style",
             current=f"<b>{status_label(enabled)}</b>",
             facts=[
-                f"<b>{html.escape(ui_language.tr('common.default'))}</b> · "
-                f"<code>{html.escape(ui_language.tr('common.off'))}</code>",
+                f"<b>{html.escape(ui_language.tr('menu.style.model'))}</b> · "
+                f"{html.escape(self._style_model_label(settings))}",
+                f"<b>{html.escape(ui_language.tr('menu.style.length'))}</b> · "
+                f"{html.escape(self._style_preset_label(settings.length, 'length'))}",
+                f"<b>{html.escape(ui_language.tr('menu.style.detail'))}</b> · "
+                f"{html.escape(self._style_preset_label(settings.detail, 'detail'))}",
+                f"<b>{html.escape(ui_language.tr('menu.style.prompt'))}</b> · "
+                f"{html.escape(self._style_prompt_summary(settings.custom_prompt))}",
                 f"<b>{html.escape(ui_language.tr('common.scope'))}</b> · "
                 f"{html.escape(ui_language.tr('menu.style.scope'))}",
                 f"<b>{html.escape(ui_language.tr('common.saved'))}</b> · "
@@ -8997,6 +9195,57 @@ class FlexibleAgentRuntime:
             ),
             action=ui_language.tr("menu.setting.immediate_persistent_reboot"),
         )
+
+    def _style_models_text(self) -> str:
+        settings = self._style_settings()
+        entries = self._style_model_options()
+        lines = [
+            card_title("🤖", "Final style model"),
+            "",
+            f"<b>{html.escape(ui_language.tr('menu.style.models.current'))}</b> · "
+            f"{html.escape(self._style_model_label(settings))}",
+        ]
+        if not entries:
+            lines.extend(["", ui_language.tr("menu.style.models.empty")])
+            return "\n".join(lines)
+        lines.append("")
+        for index, entry in enumerate(entries, start=1):
+            marker = " ✓" if self._style_option_matches(entry, settings.model) else ""
+            lines.append(f"{index}. {html.escape(entry['label'])}{marker}")
+        return "\n".join(lines)
+
+    def _style_models_keyboard(self) -> InlineKeyboardMarkup:
+        settings = self._style_settings()
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton(
+                    selected_label(
+                        ui_language.tr("menu.style.model.follow"),
+                        not settings.model.is_fixed,
+                    ),
+                    callback_data="style:model:follow",
+                )
+            ]
+        ]
+        for entry in self._style_model_options():
+            rows.append([
+                InlineKeyboardButton(
+                    selected_label(
+                        entry["label"],
+                        self._style_option_matches(entry, settings.model),
+                    ),
+                    # The token names this exact Provider and model. A tap
+                    # after the list changed refreshes the menu instead of
+                    # silently saving whatever now sits in that slot.
+                    callback_data=f"style:pick:{entry['token']}",
+                )
+            ])
+        rows.append([
+            InlineKeyboardButton(
+                back_label(), callback_data="style:menu:main"
+            )
+        ])
+        return InlineKeyboardMarkup(rows)
 
     def _herv2_enabled(self) -> bool:
         return bool(
@@ -9125,21 +9374,292 @@ class FlexibleAgentRuntime:
             reply_markup=self._meter_keyboard(),
         )
 
+    async def _reply_style_menu(self, update: Update) -> None:
+        await self._reply_text(
+            update,
+            self._style_menu_text(),
+            parse_mode="HTML",
+            reply_markup=self._style_keyboard(),
+        )
+
+    async def _reply_style_models(self, update: Update) -> None:
+        await self._reply_text(
+            update,
+            self._style_models_text(),
+            parse_mode="HTML",
+            reply_markup=self._style_models_keyboard(),
+        )
+
+    async def _style_select_model(
+        self, selector: str, *, allow_index: bool = True
+    ) -> str:
+        """Select a configured rewrite model by token, list number or name.
+
+        Returns ``saved``, ``unknown`` or ``ambiguous``.  The name form needs
+        ``provider:model`` (or ``adapter:model``) whenever two Providers offer
+        the same model; a bare model name is accepted only when it names one
+        choice, so an ambiguous name is reported instead of guessed.
+
+        ``allow_index`` is for the typed command: ``/style model 3`` means the
+        third row of the list it just showed.  A button never uses it: its
+        payload is a stable identity token, which may consist of digits only
+        and must not be re-read as a position.
+        """
+
+        entries = self._style_model_options()
+        choice: final_style_policy.FinalStyleModel | None = None
+        matches: list[dict[str, str]] = []
+        value = selector.strip()
+        if allow_index and value.isdigit():
+            index = int(value)
+            if 1 <= index <= len(entries):
+                entry = entries[index - 1]
+                choice = final_style_policy.FinalStyleModel(
+                    mode=final_style_policy.STYLE_MODEL_FIXED,
+                    engine=entry["engine"],
+                    model=entry["model"],
+                    provider_id=entry["provider_id"],
+                )
+        else:
+            wanted = value.casefold()
+            matches = [
+                entry
+                for entry in entries
+                if wanted in {
+                    str(entry.get("token") or "").casefold(),
+                    f"{entry['engine']}:{entry['model']}".casefold(),
+                    f"{entry['provider_id']}:{entry['model']}".casefold(),
+                    entry["model"].casefold(),
+                    entry["label"].casefold(),
+                }
+            ]
+            if len(matches) == 1:
+                entry = matches[0]
+                choice = final_style_policy.FinalStyleModel(
+                    mode=final_style_policy.STYLE_MODEL_FIXED,
+                    engine=entry["engine"],
+                    model=entry["model"],
+                    provider_id=entry["provider_id"],
+                )
+        if choice is None:
+            return "ambiguous" if len(matches) > 1 else "unknown"
+        final_style_policy.set_model(self, choice)
+        return "saved"
+
     async def cmd_style(self, update: Update, context: Any):
         if not self._is_authorized_user(update.effective_user.id):
             return
-        args = [a.strip().lower() for a in (context.args or []) if a.strip()]
-        if len(args) > 1 or (args and args[0] not in {"on", "off", "status"}):
+        raw = [str(item) for item in (context.args or [])]
+        words = [item.strip() for item in raw if item.strip()]
+        head = words[0].casefold() if words else ""
+        try:
+            if head == "prompt":
+                remainder = " ".join(raw).split(None, 1)
+                text = remainder[1].strip() if len(remainder) > 1 else ""
+                if text.casefold() == "clear":
+                    final_style_policy.set_custom_prompt(self, None)
+                    await self._reply_text(
+                        update,
+                        ui_language.tr("menu.style.prompt.cleared"),
+                        parse_mode="HTML",
+                    )
+                    return
+                if text:
+                    final_style_policy.set_custom_prompt(self, text)
+                    await self._reply_text(
+                        update,
+                        ui_language.tr("menu.style.prompt.saved"),
+                        parse_mode="HTML",
+                    )
+                    return
+                settings = self._style_settings()
+                await self._reply_text(
+                    update,
+                    ui_language.tr(
+                        "menu.style.prompt.current",
+                        prompt=html.escape(
+                            settings.custom_prompt
+                            or ui_language.tr("menu.style.prompt.empty")
+                        ),
+                    ),
+                    parse_mode="HTML",
+                )
+                return
+            if head == "model":
+                selectors = words[1:]
+                if not selectors:
+                    await self._reply_style_models(update)
+                    return
+                selector = selectors[0].casefold()
+                if len(selectors) == 1 and selector in {
+                    "follow",
+                    "follow_main",
+                    "main",
+                    "default",
+                }:
+                    final_style_policy.set_model(self, None)
+                    await self._reply_style_menu(update)
+                    return
+                status = await self._style_select_model(" ".join(selectors))
+                if status != "saved":
+                    await self._reply_text(
+                        update,
+                        ui_language.tr(
+                            "menu.style.model.ambiguous"
+                            if status == "ambiguous"
+                            else "menu.style.model.unknown"
+                        ),
+                        parse_mode="HTML",
+                    )
+                    await self._reply_style_models(update)
+                    return
+                await self._reply_style_menu(update)
+                return
+            if head in {"length", "detail"}:
+                values = words[1:]
+                if not values:
+                    await self._reply_text(
+                        update,
+                        ui_language.tr("menu.style.usage"),
+                        parse_mode="HTML",
+                    )
+                    return
+                value = values[0].casefold()
+                cleared = value in {"default", "none", "off", "clear"}
+                if head == "length":
+                    final_style_policy.set_length(self, None if cleared else value)
+                else:
+                    final_style_policy.set_detail(self, None if cleared else value)
+                await self._reply_style_menu(update)
+                return
+            if head == "reset":
+                final_style_policy.reset_preferences(self)
+                await self._reply_text(
+                    update,
+                    ui_language.tr("menu.style.reset.done"),
+                    parse_mode="HTML",
+                )
+                await self._reply_style_menu(update)
+                return
+            if words and head not in {"on", "off", "status"}:
+                await self._reply_text(
+                    update,
+                    ui_language.tr("menu.style.usage"),
+                    parse_mode="HTML",
+                )
+                return
+            if head in {"on", "off"}:
+                final_style_policy.set_enabled(self, head == "on")
+            await self._reply_style_menu(update)
+        except final_style_policy.FinalStyleConflictError:
+            await self._reply_text(
+                update,
+                ui_language.tr("menu.style.conflict"),
+                parse_mode="HTML",
+            )
+        except final_style_policy.FinalStylePreferenceError:
             await self._reply_text(
                 update,
                 ui_language.tr("menu.style.usage"),
                 parse_mode="HTML",
             )
+
+    async def callback_style(self, update: Update, context: Any):
+        query = update.callback_query
+        if not self._is_authorized_user(query.from_user.id):
+            await query.answer()
             return
-        if args and args[0] in {"on", "off"}:
-            final_style_policy.set_enabled(self, args[0] == "on")
-        await self._reply_text(
-            update,
+        parts = (query.data or "").split(":")
+        if len(parts) < 3:
+            await query.answer()
+            return
+        action = parts[1]
+        value = ":".join(parts[2:])
+        try:
+            if action == "toggle":
+                enabled = value == "on"
+                final_style_policy.set_enabled(self, enabled)
+                await query.answer(
+                    ui_language.tr(
+                        "menu.style.changed", state=status_label(enabled)
+                    )
+                )
+            elif action == "model" and value == "follow":
+                final_style_policy.set_model(self, None)
+                await query.answer(
+                    ui_language.tr(
+                        "menu.style.model.saved",
+                        model=ui_language.tr("menu.style.model.follow"),
+                    )
+                )
+            elif action == "models" and value == "list":
+                await query.answer()
+                await query.edit_message_text(
+                    self._style_models_text(),
+                    parse_mode="HTML",
+                    reply_markup=self._style_models_keyboard(),
+                )
+                return
+            elif action == "pick":
+                # A button payload is a token, never a position.
+                picked = await self._style_select_model(value, allow_index=False)
+                if picked != "saved":
+                    await query.answer(
+                        ui_language.tr("menu.style.models.stale"), show_alert=True
+                    )
+                    await query.edit_message_text(
+                        self._style_models_text(),
+                        parse_mode="HTML",
+                        reply_markup=self._style_models_keyboard(),
+                    )
+                    return
+                settings = self._style_settings()
+                await query.answer(
+                    ui_language.tr(
+                        "menu.style.model.saved",
+                        model=self._style_model_label(settings),
+                    )
+                )
+            elif action in {"length", "detail"}:
+                if action == "length":
+                    final_style_policy.set_length(self, value)
+                else:
+                    final_style_policy.set_detail(self, value)
+                await query.answer(
+                    ui_language.tr(
+                        "menu.style.preset.saved",
+                        value=self._style_preset_label(value, action),
+                    )
+                )
+            elif action == "prompt" and value == "view":
+                settings = self._style_settings()
+                await query.answer(
+                    self._style_prompt_summary(settings.custom_prompt),
+                    show_alert=True,
+                )
+                return
+            elif action == "prompt" and value == "clear":
+                final_style_policy.set_custom_prompt(self, None)
+                await query.answer(ui_language.tr("menu.style.prompt.cleared"))
+            elif action == "reset":
+                final_style_policy.reset_preferences(self)
+                await query.answer(ui_language.tr("menu.style.reset.done"))
+            elif action == "menu":
+                await query.answer()
+            else:
+                await query.answer()
+                return
+        except final_style_policy.FinalStyleConflictError:
+            await query.answer(
+                ui_language.tr("menu.style.conflict"), show_alert=True
+            )
+            return
+        except final_style_policy.FinalStylePreferenceError:
+            await query.answer(
+                ui_language.tr("menu.style.usage"), show_alert=True
+            )
+            return
+        await query.edit_message_text(
             self._style_menu_text(),
             parse_mode="HTML",
             reply_markup=self._style_keyboard(),

@@ -7194,9 +7194,12 @@ class HashiStageProvider(StageProvider):
         """Check and optionally rewrite one final answer without task authority."""
 
         payload = {
-            "version": 1,
+            "version": 2,
             "main_model_draft": request.draft_text,
             "current_user_request": request.current_request,
+            # The user's own standard for this Agent's final answers. It ranks
+            # above the generic requirements for wording only.
+            "user_style_preferences": list(request.style_preferences),
             "presentation_requirements": [
                 {
                     "key": item.key,
@@ -7570,12 +7573,17 @@ class _ConfiguredFinalStyleRenderer(FinalStyleRenderer):
         source: her_persona.HERPersonaPackagingSource,
         request_id: str,
         logger: logging.Logger,
+        preferences: tuple[str, ...] = (),
     ) -> None:
         self.provider = provider
         self.profile = profile
         self.source = source
         self.request_id = request_id
         self.logger = logger
+        # The user's own style preferences, already rendered as rules. They are
+        # added to every request this renderer serves so a preference change
+        # takes effect on the next turn without a restart.
+        self.preferences = tuple(str(item).strip() for item in preferences if str(item).strip())
         self.render_index = 0
 
     async def render(self, request: FinalStyleRequest) -> FinalStyleResult:
@@ -7600,6 +7608,14 @@ class _ConfiguredFinalStyleRenderer(FinalStyleRenderer):
                         authority="persona",
                         text=self.source.guidance,
                     ),
+                ),
+            )
+        if self.preferences:
+            effective = replace(
+                effective,
+                style_preferences=(
+                    *effective.style_preferences,
+                    *self.preferences,
                 ),
             )
         self.render_index += 1

@@ -106,6 +106,7 @@ CALLBACK_BINDINGS: tuple[CallbackBinding, ...] = (
     CallbackBinding(r"^agents:", "callback_agents"),
     CallbackBinding(r"^(skill|skilljob|nudgejob):", "callback_skill"),
     CallbackBinding(r"^tgl:", "callback_toggle"),
+    CallbackBinding(r"^style:", "callback_style"),
     CallbackBinding(r"^group:", "callback_group"),
     CallbackBinding(r"^move:", "callback_move"),
     CallbackBinding(r"^clone:", "callback_clone"),
@@ -347,3 +348,4 @@ async def sync_user_command_menus(
                 exc,
             )
     return CommandMenuSyncResult(attempted, succeeded, tuple(failures))
+# HASHI-Fingerprint: hfp_b4f99d39107a40cfbb522b6508344c28
