@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.request
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -568,48 +569,329 @@ def test_codex_turn_recovers_when_the_question_write_lock_is_released(tmp_path):
     store, run, backend = _codex_question_turn_entry(tmp_path)
     with writer_lock(store, seconds=0.4):
         # Longer than one 200 ms attempt, shorter than the retry budget.
-        service, busy = backend._question_service_for_turn(run.request_id, time.perf_counter())
-    assert busy is None
+        service, degradation = backend._question_service_for_turn(run.request_id)
+    assert degradation is None
     assert service is not None
     assert service.store.get_run(run.run_id)["state"] == "running"
 
 
-def test_codex_turn_reports_retryable_storage_busy_when_the_lock_stays_held(tmp_path):
+def test_codex_turn_degrades_instead_of_dying_when_the_question_lock_stays_held(
+    tmp_path, monkeypatch
+):
+    """A schema setup that cannot win the lock degrades the turn, never kills it."""
+    from orchestrator import run_questions
+
     store, run, backend = _codex_question_turn_entry(tmp_path)
+    # Stand in for a request-path budget that a persistent writer outlasts; the
+    # real one is short by construction, never the Store's 30 s policy.
+    monkeypatch.setattr(run_questions, "QUESTION_SCHEMA_REQUEST_BUDGET_MS", 100)
     started = time.perf_counter()
-    with writer_lock(store, seconds=8.0):
-        service, busy = backend._question_service_for_turn(run.request_id, started)
+    with writer_lock(store, seconds=3.0):
+        service, degradation = backend._question_service_for_turn(run.request_id)
     elapsed = time.perf_counter() - started
+    # A busy question database costs the turn its question channel, nothing else.
     assert service is None
-    assert busy is not None
-    assert busy.is_success is False
-    assert busy.error_code == "question_storage_busy"
-    assert busy.error_retryable is True
-    assert busy.http_status == 503
-    assert "was not sent" in busy.error
+    assert degradation == {
+        "reason": "question_storage_busy",
+        "detail": "question schema initialization busy",
+    }
     # Bounded: the reservation budget never becomes an open-ended wait.
-    assert elapsed < 3.0, elapsed
+    assert elapsed < 2.5, elapsed
     assert store.get_run(run.run_id)["state"] == "running"
 
 
-def test_codex_turn_storage_busy_is_a_retry_not_a_runtime_exception(tmp_path):
-    from orchestrator.runtime_delivery import build_public_failure
-    from orchestrator.runtime_pipeline import backend_failure_fields
+def test_codex_question_store_is_the_runtime_bound_store(tmp_path):
+    """The turn must not rebuild a Store that loses the schema-ready marker."""
+    from orchestrator import runtime_session
 
     store, run, backend = _codex_question_turn_entry(tmp_path)
-    with writer_lock(store, seconds=8.0):
-        _, busy = backend._question_service_for_turn(run.request_id, time.perf_counter())
-    fields = backend_failure_fields(busy)
-    assert fields["error_code"] == "question_storage_busy"
-    assert fields["error_retryable"] is True
-    assert fields.get("side_effects_possible") is not True
-    public = build_public_failure("codex", busy.error, error_context=fields)
-    assert public["retry_action"] == "retry"
-    assert "temporarily unavailable" in public["text"]
+    runtime = SimpleNamespace(session_store=store, global_config=backend.global_config)
+    backend.config = SimpleNamespace(name="zelda", _hashi_runtime=runtime)
+    assert runtime_session.ensure_store(runtime) is store
+    assert backend._question_store() is store
+    # A second reservation reuses the same Store and its published marker.
+    assert backend._question_service_for_turn(run.request_id)[0] is not None
+
+
+def test_question_schema_setup_runs_once_per_database(tmp_path):
+    """Steady state must not replay the DDL transaction on every turn."""
+    db_path = tmp_path / "state" / "sessions.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    first_store = SessionStore(db_path, instance_id="TEST")
+    first_observed = _trace_reservations(first_store)
+    RunQuestions(first_store)
+    assert sum("BEGIN IMMEDIATE" in sql for sql in first_observed) == 1
+    assert any("CREATE TABLE IF NOT EXISTS run_questions" in sql for sql in first_observed)
+
+    second_store = SessionStore(db_path, instance_id="TEST")
+    second_observed = _trace_reservations(second_store)
+    RunQuestions(second_store)
+    RunQuestions(second_store)
+    assert not any("BEGIN IMMEDIATE" in sql for sql in second_observed), second_observed
+    assert not any("CREATE TABLE" in sql for sql in second_observed), second_observed
+
+
+def test_question_schema_setup_never_holds_a_request_for_the_store_budget(tmp_path):
+    """Contention costs a caller its question channel, never a 30 s stall.
+
+    The long budget still exists, but only for the off-path migration; a request
+    path (turn or interactive route) pays one short, bounded wait.
+    """
+    from orchestrator.frontend_database import DatabaseWorkBusy
+    from orchestrator.run_questions import ensure_schema
+
+    db_path = tmp_path / "state" / "sessions.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    store = SessionStore(db_path, instance_id="TEST")
+    started = time.monotonic()
+    with writer_lock(store, seconds=3.0):
+        with pytest.raises(DatabaseWorkBusy):
+            RunQuestions(store)
+    elapsed = time.monotonic() - started
+    # Far below the 3 s writer and nowhere near the Store's 30 s policy.
+    assert elapsed < 2.5, elapsed
+    with store._connection() as connection:
+        names = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert not {"run_questions", "run_question_preferences"} & names
+
+    # The one-time migration waits the writer out, off the request path.
+    completed = []
+
+    def migrate():
+        try:
+            ensure_schema(store, budget_seconds=10.0)
+            completed.append("created")
+        except Exception as error:  # noqa: BLE001 - surfaced by the assertion
+            completed.append(error)
+
+    with writer_lock(store, seconds=1.5):
+        migration = threading.Thread(target=migrate)
+        migration.start()
+        time.sleep(0.3)
+        assert migration.is_alive(), "the migration must wait, not fail"
+    migration.join(15)
+    assert completed == ["created"], completed
+    with store._connection() as connection:
+        names = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {"run_questions", "run_question_preferences"} <= names
+
+
+def test_codex_turn_completes_while_the_question_database_is_locked(tmp_path, monkeypatch):
+    """A real turn under a real held write lock must finish and say so."""
+    from adapters.codex_cli import CODEX_QUESTION_DEGRADED_NOTE
+    from tests.test_codex_cli import _HangingProc, _build_adapter
+
+    store, run, _ = _codex_question_turn_entry(tmp_path)
+    adapter = _build_adapter(tmp_path)
+    adapter.config._hashi_runtime = SimpleNamespace(
+        session_store=store, global_config=adapter.global_config
+    )
+    adapter._hashi_mcp_enabled = True
+    agent = adapter.config.name
+    session = store.ensure_default_session(owner_id="user:7", agent_id=agent)
+    request_id = "req-turn-under-lock"
+    store.accept_run(
+        session_id=session["session_id"], owner_id="user:7", agent_id=agent,
+        request_id=request_id, text="locked turn", source="workbench",
+        idempotency_key="locked-turn",
+    )
+    store.mark_request_running(request_id, worker_id="test")
+
+    lines = [
+        json.dumps({"type": "thread.started", "thread_id": "thread-locked"}),
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "work done"}}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 5, "output_tokens": 2}}),
+    ]
+
+    async def _no_external_mcp_servers():
+        return ()
+
+    monkeypatch.setattr(adapter, "_discover_mcp_servers", _no_external_mcp_servers)
+    monkeypatch.setattr(
+        "adapters.codex_cli.current_hashi_mcp_invocation",
+        lambda _adapter: {"name": "hashi_tools", "command": "owned-gateway",
+                          "args": [], "cwd": str(tmp_path)},
+    )
+    from orchestrator import run_questions
+    # Long enough that a wait on the event loop would be visible to the probe.
+    monkeypatch.setattr(run_questions, "QUESTION_SCHEMA_REQUEST_BUDGET_MS", 400)
+    launched = []
+
+    async def _counting_subprocess_exec(*args, **kwargs):
+        launched.append(args)
+        proc = _HangingProc(lines)
+        proc.finish(0)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _counting_subprocess_exec)
+
+    async def turn():
+        loop = asyncio.get_running_loop()
+        started_at = time.monotonic()
+        delays = []
+        loop.call_later(0.04, lambda: delays.append(
+            round(time.monotonic() - started_at - 0.04, 3)))
+        response = await adapter.generate_response("hello", request_id)
+        return response, delays
+
+    with writer_lock(store, seconds=1.2):
+        response, delays = asyncio.run(turn())
+
+    assert delays, "the event loop never got to run while the probe waited"
+    # The question probe waits in a worker thread, never on the turn's loop.
+    assert max(delays) < 0.25, delays
+    assert response.is_success is True
+    assert "work done" in response.text
+    assert CODEX_QUESTION_DEGRADED_NOTE in response.text
+    assert response.stream_metadata["question_service_degraded"]["reason"] == "question_storage_busy"
+    # One turn, one provider launch: a busy question store never re-runs work.
+    assert len(launched) == 1, launched
+    assert store.get_run(run.run_id)["state"] == "running"
+    assert store.get_run_by_request(request_id)["state"] == "running"
 
 
 def test_codex_turn_keeps_a_scope_failure_as_an_error(tmp_path):
     store, run, backend = _codex_question_turn_entry(tmp_path)
     backend.config = SimpleNamespace(name="lily")
     with pytest.raises(ValueError, match="scope is not active"):
-        backend._question_service_for_turn(run.request_id, time.perf_counter())
+        backend._question_service_for_turn(run.request_id)
+
+
+@pytest.mark.asyncio
+async def test_degraded_turn_is_never_offered_the_question_tools(tmp_path):
+    """A turn that lost its question channel cannot ask once the lock frees."""
+    from tools.gateway.context import GatewayContext
+    from tools.registry import ToolRegistry
+
+    store, run, backend = _codex_question_turn_entry(tmp_path)
+    with writer_lock(store, seconds=2.0):
+        decision = backend.reserve_question_channel(run.request_id)
+    assert decision["degradation"]["reason"] == "question_storage_busy"
+
+    cfg = SimpleNamespace(bridge_home=tmp_path, project_root=tmp_path, instance_id="TEST")
+    audit = {"agent_name": "zelda", "request_id": run.request_id,
+             "instance_id": "TEST", "global_config": cfg}
+    registry = ToolRegistry(
+        allowed_tools=["ask_user", "get_user_answer", "file_list"],
+        workspace_dir=tmp_path, access_root=tmp_path,
+        secrets={"workbench_admin_token": SECRET}, audit_context=audit,
+    )
+    excluded = {"ask_user", "get_user_answer"}
+    # Positive control: this exact registry does hand out the question tools.
+    full = GatewayContext.from_registry(registry, backend="codex-cli")
+    assert excluded <= set(full.allowed_tools)
+    assert "run_question_token" in full.secrets
+
+    gateway = GatewayContext.from_registry(
+        registry, backend="codex-cli", excluded_tools=excluded
+    )
+    # Tool list and authority both disappear for this request only.
+    assert not excluded & set(gateway.allowed_tools)
+    assert "file_list" in gateway.allowed_tools
+    assert "run_question_token" not in gateway.secrets
+    assert "workbench_admin_token" not in gateway.secrets
+    child = gateway.build_registry()
+    assert not child.is_allowed("ask_user")
+    assert not child.is_allowed("get_user_answer")
+    refused = await child.execute("ask_user", spec(), "call-degraded")
+    assert refused.is_error
+    # The call entry refuses by itself; nothing reaches the question API.
+    assert "not in your allowed tools list" in str(refused.output)
+    with store._connection() as connection:
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "run_questions" in tables:
+            assert connection.execute("SELECT COUNT(*) FROM run_questions").fetchone()[0] == 0
+    await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_manager_strips_question_tools_when_the_question_store_is_busy(tmp_path):
+    """The exclusion is decided on a real held lock, before the Gateway exists."""
+    from orchestrator.flexible_backend_manager import FlexibleBackendManager
+
+    store, run, backend = _codex_question_turn_entry(tmp_path)
+    manager = FlexibleBackendManager.__new__(FlexibleBackendManager)
+    manager.current_backend = backend
+    with writer_lock(store, seconds=2.0):
+        assert await manager._question_tool_exclusion(run.request_id) == {
+            "ask_user", "get_user_answer"}
+    backend._question_channels.clear()
+    assert await manager._question_tool_exclusion(run.request_id) is None
+
+
+@pytest.mark.asyncio
+async def test_degraded_request_is_refused_at_the_production_execution_end(tmp_path):
+    """A degraded turn loses the capability where the tool actually runs.
+
+    The owner ToolRegistry adjudicates a dispatched call against the request's
+    allowlist, so hiding the tools from the client snapshot is not enough: the
+    execution end has to refuse them while unrelated tools keep working.
+    """
+    from adapters.hashi_mcp import prepare_hashi_mcp
+    from tests.test_browser_gateway_proxy import _Facade, _pao_audit
+    from tools.gateway.context import load_gateway_context
+    from tools.gateway.owner_proxy import execute_via_owner
+    from tools.registry import ToolRegistry
+
+    project_root = Path(__file__).resolve().parents[1]
+    config = SimpleNamespace(
+        instance_id="HASHI4", project_root=project_root, bridge_home=tmp_path,
+        secrets_path=tmp_path / "secrets.json",
+    )
+    audit = {
+        **_pao_audit(tmp_path, _Facade(), agent="zelda", request_id="req-degraded-end"),
+        "global_config": config,
+    }
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    note = workspace / "note.txt"
+    note.write_text("unrelated tool still runs", encoding="utf-8")
+    registry = ToolRegistry(
+        ["ask_user", "get_user_answer", "file_read"],
+        access_root=workspace, workspace_dir=workspace,
+        secrets={"workbench_admin_token": SECRET}, audit_context=audit,
+    )
+    adapter = SimpleNamespace(
+        tool_registry=registry,
+        config=SimpleNamespace(workspace_dir=workspace),
+        global_config=config,
+    )
+    excluded = {"ask_user", "get_user_answer"}
+    invocation = prepare_hashi_mcp(adapter, backend="codex-cli", excluded_tools=excluded)
+    try:
+        context = load_gateway_context(Path(invocation["context_path"]))
+        descriptor = dict(context.audit["tool_gateway_proxy"])
+        assert not excluded & set(context.allowed_tools)
+
+        # Unrelated tools keep working through the same owner proxy.
+        allowed = await execute_via_owner(
+            descriptor, "file_read", {"path": str(note)}, "read-after-degradation"
+        )
+        assert allowed.is_error is False
+        assert "unrelated tool still runs" in str(allowed.output)
+
+        # A degraded request is refused where the tool actually executes, even
+        # though the owner registry still registers the question tools.
+        assert registry.is_allowed("ask_user")
+        for tool_name in sorted(excluded):
+            refused = await execute_via_owner(
+                descriptor, tool_name, spec(), f"blocked-after-degradation-{tool_name}"
+            )
+            assert refused.is_error is True
+            assert refused.details["control_disposition"] == "denied"
+            assert "outside the current request's HASHI capability scope" in str(
+                refused.output
+            )
+
+        # Client snapshot and execution end carry one narrowed range.
+        allowlist = set(context.audit.get("request_tool_allowlist") or [])
+        assert excluded.isdisjoint(allowlist)
+        assert "file_read" in allowlist
+    finally:
+        invocation.close()
+        proxy = getattr(adapter, "_browser_gateway_proxy", None)
+        if proxy is not None:
+            await asyncio.to_thread(proxy.close)

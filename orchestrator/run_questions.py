@@ -19,8 +19,19 @@ from orchestrator.frontend_database import DatabaseWorkBusy, is_sqlite_busy
 
 logger = logging.getLogger(__name__)
 _SCHEMA_LOCK = threading.RLock()
+# Databases whose question tables this process has already created and
+# committed. Keyed by path so a Store rebuilt per turn (or per caller) does not
+# repeat the same DDL write, while a replaced file is re-checked.
+_SCHEMA_READY_DATABASES: set[str] = set()
 
 QUESTION_BUSY_TIMEOUT_MS = 200
+# Schema setup is a one-time write, never interactive traffic. A request path
+# gets this single bounded budget, so contention fails the question channel
+# fast instead of holding a turn (or its event loop) for the Store's 30 s one.
+QUESTION_SCHEMA_REQUEST_BUDGET_MS = 700
+# The one-time migration may still wait for a writer, but only off the request
+# path and only inside one total budget: attempts never multiply it.
+QUESTION_SCHEMA_TOTAL_BUDGET_MS = 30000
 # A reservation that failed to acquire the write lock has executed and committed
 # nothing, so retrying it is idempotent. The budget stays short because callers
 # are interactive, and it covers BEGIN IMMEDIATE only: statements executed inside
@@ -155,14 +166,15 @@ def _reservation_retry_delay(attempt):
 
 
 @contextmanager
-def question_connection(store, *, write=False, busy_timeout_ms=None):
+def question_connection(store, *, write=False, busy_timeout_ms=None, reservation_attempts=None):
     """Question-only connection policy; SessionStore defaults stay untouched.
 
     A busy `BEGIN IMMEDIATE` has executed and committed nothing, so it may be
     retried a bounded number of times before the caller sees DatabaseWorkBusy.
     """
     timeout = QUESTION_BUSY_TIMEOUT_MS if busy_timeout_ms is None else int(busy_timeout_ms)
-    attempts = QUESTION_WRITE_RESERVATION_ATTEMPTS if write else 1
+    attempts = (QUESTION_WRITE_RESERVATION_ATTEMPTS if write else 1) if reservation_attempts is None \
+        else max(1, int(reservation_attempts))
     busy = None
     for attempt in range(1, attempts + 1):
         if attempt > 1:
@@ -186,30 +198,158 @@ def question_connection(store, *, write=False, busy_timeout_ms=None):
     raise DatabaseWorkBusy("question write reservation busy") from busy
 
 
-class RunQuestions:
-    def __init__(self, store, *, clock=None):
-        self.store, self.clock = store, time.time if clock is None else clock
-        if getattr(store, '_run_questions_schema_ready', False):
+def _schema_key(store) -> str:
+    return str(getattr(store, 'db_path', '') or '')
+
+
+def _question_tables_present(store) -> bool:
+    """Cheap read that proves the schema exists without reserving a writer."""
+    try:
+        with store._connection() as connection:
+            names = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                    "('run_questions','run_question_preferences')"
+                )
+            }
+    except Exception:  # noqa: BLE001 - an unreadable database redoes setup
+        return False
+    return names == {'run_questions', 'run_question_preferences'}
+
+
+def schema_is_ready(store) -> bool:
+    """Report whether this process already created the schema for this file.
+
+    The answer is re-validated with a read, so a database replaced under a
+    reused path is set up again instead of being trusted.
+    """
+    key = _schema_key(store)
+    if not key or key not in _SCHEMA_READY_DATABASES:
+        return False
+    if _question_tables_present(store):
+        return True
+    _SCHEMA_READY_DATABASES.discard(key)
+    return False
+
+
+def _mark_schema_ready(store) -> None:
+    """Publish readiness only after a committed setup."""
+    store._run_questions_schema_ready = True
+    key = _schema_key(store)
+    if key:
+        _SCHEMA_READY_DATABASES.add(key)
+
+
+_SCHEMA_STATEMENTS = (
+    '''CREATE TABLE IF NOT EXISTS run_questions (
+        question_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL,
+        owner_id TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        run_id TEXT NOT NULL, request_id TEXT NOT NULL, context_generation INTEGER NOT NULL,
+        create_key TEXT NOT NULL, create_digest TEXT NOT NULL, question_json TEXT NOT NULL,
+        state TEXT NOT NULL, answer_json TEXT, answer_key TEXT,
+        created_at TEXT NOT NULL, expires_epoch REAL NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(run_id,create_key), FOREIGN KEY(run_id) REFERENCES runs(run_id))''',
+    'CREATE INDEX IF NOT EXISTS run_questions_session ON run_questions'
+    '(session_id,context_generation,created_at)',
+    "CREATE INDEX IF NOT EXISTS run_questions_active_by_agent ON run_questions"
+    "(instance_id,agent_id,created_at) WHERE state IN ('pending','answered')",
+    '''CREATE TABLE IF NOT EXISTS run_question_preferences (
+        instance_id TEXT NOT NULL, scope_key TEXT NOT NULL, enabled INTEGER NOT NULL,
+        PRIMARY KEY(instance_id,scope_key), CHECK(enabled IN (0,1)))''',
+)
+
+
+def ensure_schema(store, *, budget_seconds=None) -> None:
+    """Create the question schema once, inside one total budget.
+
+    Setup is a single committed write per database. Request paths pass the
+    short budget so a writer holding the lock costs the question channel its
+    turn quickly instead of stalling it. The off-path initializer passes the
+    long total budget, so contention delays setup rather than failing it.
+
+    Only a busy reservation is retried: a granted reservation that fails keeps
+    its own error, because a partially executed effect is not idempotent.
+    """
+    if schema_is_ready(store):
+        return
+    budget = (QUESTION_SCHEMA_TOTAL_BUDGET_MS / 1000.0
+              if budget_seconds is None else max(0.0, float(budget_seconds)))
+    deadline = time.monotonic() + budget
+    if not _SCHEMA_LOCK.acquire(timeout=max(0.0, deadline - time.monotonic())):
+        raise DatabaseWorkBusy("question schema initialization busy")
+    try:
+        if schema_is_ready(store):
             return
-        with question_schema_lock(_SCHEMA_LOCK):
-            if getattr(store, '_run_questions_schema_ready', False):
-                return
-            with question_connection(store, write=True) as c:
-                c.execute('''CREATE TABLE IF NOT EXISTS run_questions (
-                    question_id TEXT PRIMARY KEY, instance_id TEXT NOT NULL,
-                    owner_id TEXT NOT NULL, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
-                    run_id TEXT NOT NULL, request_id TEXT NOT NULL, context_generation INTEGER NOT NULL,
-                    create_key TEXT NOT NULL, create_digest TEXT NOT NULL, question_json TEXT NOT NULL,
-                    state TEXT NOT NULL, answer_json TEXT, answer_key TEXT,
-                    created_at TEXT NOT NULL, expires_epoch REAL NOT NULL, updated_at TEXT NOT NULL,
-                    UNIQUE(run_id,create_key), FOREIGN KEY(run_id) REFERENCES runs(run_id))''')
-                c.execute('CREATE INDEX IF NOT EXISTS run_questions_session ON run_questions(session_id,context_generation,created_at)')
-                c.execute("CREATE INDEX IF NOT EXISTS run_questions_active_by_agent ON run_questions(instance_id,agent_id,created_at) WHERE state IN ('pending','answered')")
-                c.execute('''CREATE TABLE IF NOT EXISTS run_question_preferences (
-                    instance_id TEXT NOT NULL, scope_key TEXT NOT NULL, enabled INTEGER NOT NULL,
-                    PRIMARY KEY(instance_id,scope_key), CHECK(enabled IN (0,1)))''')
-            # Publish only after a successful commit; failed/old-store setup retries.
-            store._run_questions_schema_ready = True
+        busy = None
+        attempt = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            attempt += 1
+            try:
+                with question_connection(
+                    store, write=True, reservation_attempts=1,
+                    busy_timeout_ms=max(1, int(remaining * 1000)),
+                ) as c:
+                    for statement in _SCHEMA_STATEMENTS:
+                        c.execute(statement)
+            except DatabaseWorkBusy as error:
+                busy = error
+                pause = min(_reservation_retry_delay(attempt),
+                            max(0.0, deadline - time.monotonic()))
+                if pause > 0:
+                    time.sleep(pause)
+                continue
+            _mark_schema_ready(store)
+            return
+        raise DatabaseWorkBusy("question schema initialization busy") from busy
+    finally:
+        _SCHEMA_LOCK.release()
+
+
+_SCHEMA_PREPARE_LOCK = threading.Lock()
+_SCHEMA_PREPARE_INFLIGHT: set[str] = set()
+
+
+def prepare_schema_in_background(store, *, log=None) -> bool:
+    """Run the one-time migration with the total budget, off the request path.
+
+    A turn that lost the question channel to contention schedules this so the
+    next turn can ask again; the request that noticed never waits for it.
+    """
+    if schema_is_ready(store):
+        return False
+    key = _schema_key(store)
+    if not key:
+        return False
+    with _SCHEMA_PREPARE_LOCK:
+        if key in _SCHEMA_PREPARE_INFLIGHT:
+            return False
+        _SCHEMA_PREPARE_INFLIGHT.add(key)
+
+    def run():  # pragma: no cover - observed through its storage effect
+        try:
+            ensure_schema(store, budget_seconds=QUESTION_SCHEMA_TOTAL_BUDGET_MS / 1000.0)
+        except Exception as error:  # noqa: BLE001 - next turn retries the setup
+            (log or logger).warning(
+                "Question schema setup deferred: %s: %s", type(error).__name__, error)
+        finally:
+            with _SCHEMA_PREPARE_LOCK:
+                _SCHEMA_PREPARE_INFLIGHT.discard(key)
+
+    threading.Thread(target=run, name="question-schema-setup", daemon=True).start()
+    return True
+
+
+class RunQuestions:
+    def __init__(self, store, *, clock=None, setup_budget_ms=None):
+        self.store, self.clock = store, time.time if clock is None else clock
+        # The one-time migration keeps its Store budget only off the request
+        # path; a caller here pays a bounded, interactive-sized wait.
+        budget_ms = (QUESTION_SCHEMA_REQUEST_BUDGET_MS
+                     if setup_budget_ms is None else int(setup_budget_ms))
+        ensure_schema(store, budget_seconds=budget_ms / 1000.0)
 
     def _policy(self, c, agent_id):
         agent = str(agent_id or '').strip().lower()

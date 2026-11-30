@@ -103,11 +103,39 @@ def _qualified_mcp_parent(adapter, registry, audit_context):
     return admitted
 
 
+def _narrow_request_scope(
+    registry: Any,
+    request_audit: dict[str, Any],
+    excluded_tools: set[str] | None,
+) -> None:
+    """Fold a lost capability into the request-scoped allowlist itself.
+
+    The exclusion has to reach the execution end, not only the advertised tool
+    list: the owner ToolRegistry adjudicates a dispatched call against
+    ``request_tool_allowlist``. Narrowing that scope here, before any request
+    capability is issued, keeps the client snapshot and the execution end on
+    one range and mints nothing for a tool the request no longer has.
+    """
+
+    excluded = {str(name) for name in (excluded_tools or set()) if str(name)}
+    if not excluded:
+        return
+    declared_scope = request_audit.get("request_tool_allowlist")
+    if isinstance(declared_scope, (list, tuple, set, frozenset)):
+        scoped_names = [str(name) for name in declared_scope]
+    else:
+        scoped_names = list(registry.allowed_tool_names())
+    request_audit["request_tool_allowlist"] = [
+        name for name in scoped_names if name not in excluded
+    ]
+
+
 def prepare_hashi_mcp(
     adapter: Any,
     *,
     backend: str,
     audit_context: Mapping[str, Any] | None = None,
+    excluded_tools: set[str] | None = None,
 ) -> HashiMcpInvocation | None:
     registry = getattr(adapter, "tool_registry", None)
     if registry is None or not registry.allowed_tool_names():
@@ -128,6 +156,7 @@ def prepare_hashi_mcp(
     )
     request_audit.pop("browser_gateway_proxy", None)
     request_audit.pop("tool_gateway_proxy", None)
+    _narrow_request_scope(registry, request_audit, excluded_tools)
     runtime = request_audit.get("_runtime")
     facade = getattr(runtime, "orchestrator", None)
     from orchestrator.runtime_contract import current_process_runtime
@@ -163,6 +192,7 @@ def prepare_hashi_mcp(
             workbench_api_base_url=workbench_url,
             backend=backend,
             audit_context=request_audit,
+            excluded_tools=excluded_tools,
         )
         project_root = Path(adapter.global_config.project_root).resolve()
         server_script = project_root / "tools" / "gateway" / "mcp_stdio.py"
@@ -193,6 +223,7 @@ def prepare_hashi_mcp(
                 "context_path": str(context_path),
                 "exposed_tools": [
                     exposed_tool_name(name) for name in registry.allowed_tool_names()
+                    if name not in (excluded_tools or set())
                 ],
             },
             owner=adapter,
