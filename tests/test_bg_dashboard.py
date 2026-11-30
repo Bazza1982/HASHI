@@ -17,11 +17,20 @@ from orchestrator.slash_command_audit import SlashCommandAuditSession
 from orchestrator import admin_local_testing
 
 
-def _record(job_id: str, state: str, *, minutes_ago: int = 5, duration: int = 90, code=None):
+def _record(
+    job_id: str,
+    state: str,
+    *,
+    minutes_ago: int = 5,
+    duration: int = 90,
+    code=None,
+    agent: str = "may",
+):
     created = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
     return SimpleNamespace(
         job_id=job_id,
         state=state,
+        agent=agent,
         command={"display": f"pytest run {job_id}"},
         created_at=created.isoformat(),
         updated_at=(created + timedelta(seconds=duration)).isoformat(),
@@ -31,12 +40,18 @@ def _record(job_id: str, state: str, *, minutes_ago: int = 5, duration: int = 90
 
 
 class _Manager:
+    """Mirrors the real store: one shared table, filtered by Agent on request."""
+
     def __init__(self, records):
         self.records = list(records)
         self.cancelled: list[str] = []
+        self.tailed: list[str] = []
+        self.list_calls: list[dict] = []
 
-    async def list(self, limit=20):
-        return self.records[:limit]
+    async def list(self, agent=None, states=None, limit=50):
+        self.list_calls.append({"agent": agent, "limit": limit})
+        records = [record for record in self.records if agent is None or record.agent == agent]
+        return records[:limit]
 
     async def get(self, job_id):
         return next((record for record in self.records if record.job_id == job_id), None)
@@ -44,6 +59,7 @@ class _Manager:
     async def tail(self, job_id, lines=80):
         if not any(record.job_id == job_id for record in self.records):
             raise KeyError(job_id)
+        self.tailed.append(job_id)
         return "line one\nline two"
 
     async def cancel(self, job_id):
@@ -177,6 +193,99 @@ async def test_board_buttons_tail_refresh_and_cancel():
     update.callback_query = _query("bg:cancelled:job-1")
     await bg_command_module.bg_callback(runtime, update, SimpleNamespace())
     assert manager.cancelled == ["job-1"]
+
+
+def _callback_update(data: str, edited: list[str]):
+    def _query():
+        async def answer():
+            return None
+
+        async def edit_message_text(text, **kwargs):
+            edited.append(text)
+
+        return SimpleNamespace(data=data, answer=answer, edit_message_text=edit_message_text)
+
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=1),
+        effective_chat=SimpleNamespace(id=42),
+        callback_query=_query(),
+    )
+
+
+def _button_job_ids(markup) -> set[str]:
+    ids = set()
+    for row in markup.inline_keyboard:
+        for button in row:
+            _action, _kind, job_id = str(button.callback_data).split(":", 2)
+            ids.add(job_id)
+    return ids
+
+
+@pytest.mark.asyncio
+async def test_board_reads_only_the_current_agents_jobs():
+    """One instance hosts several Agents; their jobs share one store."""
+
+    manager = _Manager(
+        [_record("job-mine", "running", agent="may"), _record("job-theirs", "running", agent="zoe")]
+    )
+    runtime, replies = _runtime(manager)
+
+    await bg_command_module.bg_command(runtime, _update(), SimpleNamespace(args=[]))
+
+    text, kwargs = replies[0]
+    assert "job-mine" in text
+    assert "job-theirs" not in text
+    assert "job-theirs" not in _button_job_ids(kwargs["reply_markup"])
+    assert manager.list_calls == [{"agent": "may", "limit": 20}], "the board must ask for one Agent"
+
+
+@pytest.mark.asyncio
+async def test_board_actions_refuse_another_agents_job():
+    manager = _Manager([_record("job-theirs", "running", agent="zoe")])
+    runtime, _replies = _runtime(manager)
+    edited: list[str] = []
+
+    await bg_command_module.bg_callback(runtime, _callback_update("bg:tail:job-theirs", edited), SimpleNamespace())
+    assert "not found" in edited[-1].casefold()
+    assert manager.tailed == [], "another Agent's log must not be readable"
+
+    await bg_command_module.bg_callback(runtime, _callback_update("bg:job:job-theirs", edited), SimpleNamespace())
+    assert "not found" in edited[-1].casefold()
+
+    await bg_command_module.bg_callback(
+        runtime, _callback_update("bg:cancelled:job-theirs", edited), SimpleNamespace()
+    )
+    assert "not found" in edited[-1].casefold()
+    assert manager.cancelled == [], "another Agent's job must not be cancelled"
+
+
+@pytest.mark.asyncio
+async def test_board_buttons_cover_exactly_the_jobs_the_board_shows():
+    """An older running job must keep its buttons, not lose them to finished ones."""
+
+    records = [
+        _record(f"job-done-{index}", "succeeded", minutes_ago=index + 1, code=0) for index in range(8)
+    ]
+    records.append(_record("job-old-running", "running", minutes_ago=120))
+    manager = _Manager(records)
+    runtime, replies = _runtime(manager)
+
+    await bg_command_module.bg_command(runtime, _update(), SimpleNamespace(args=[]))
+
+    text, kwargs = replies[0]
+    button_ids = _button_job_ids(kwargs["reply_markup"])
+    assert "job-old-running" in text
+    assert "job-old-running" in button_ids, "a running job must keep its actions"
+    assert "bg:cancel:job-old-running" in {
+        str(button.callback_data) for row in kwargs["reply_markup"].inline_keyboard for button in row
+    }
+    # Every button belongs to a job the board actually prints, and vice versa.
+    shown = {job_id for job_id in button_ids if job_id in text}
+    assert shown == button_ids
+    for job_id in button_ids:
+        assert job_id in text
+    assert "job-done-7" not in button_ids, "a finished job beyond the shown five has no buttons"
+    assert "job-done-7" not in text
 
 
 def test_audit_path_is_none_for_a_runtime_without_workspace_or_identity():

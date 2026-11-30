@@ -101,6 +101,40 @@ async def _resolve(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+def _agent_name(runtime: Any) -> str:
+    """This Agent's own identity, as the job store records it."""
+
+    name = getattr(runtime, "name", None)
+    if not name:
+        name = getattr(getattr(runtime, "config", None), "name", None)
+    return str(name or "").strip()
+
+
+def _list_kwargs(runtime: Any, *, limit: int) -> dict[str, Any]:
+    """Scope a listing to this Agent, but only when its identity is known."""
+
+    agent = _agent_name(runtime)
+    if agent:
+        return {"agent": agent, "limit": limit}
+    return {"limit": limit}
+
+
+def _owned_by(runtime: Any, record: Any) -> bool:
+    """Whether this Agent may act on the record.
+
+    One instance can host several Agents and their jobs share one store.  The
+    board only shows this Agent's jobs, so an action naming somebody else's job
+    id must not work either: it is reported exactly like an unknown job, which
+    keeps other Agents' job ids out of reach.
+    """
+
+    agent = _agent_name(runtime)
+    owner = str(getattr(record, "agent", "") or "").strip()
+    if not agent or not owner:
+        return True
+    return owner.casefold() == agent.casefold()
+
+
 def _job_line(record: Any) -> str:
     command = html.escape(_short((getattr(record, "command", {}) or {}).get("display", "")))
     state = html.escape(str(getattr(record, "state", "?")))
@@ -177,6 +211,11 @@ def _dashboard(runtime: Any, records: list[Any]) -> tuple[str, InlineKeyboardMar
     )
     running = [record for record in records if str(getattr(record, "state", "")) not in TERMINAL_STATES]
     finished = [record for record in records if str(getattr(record, "state", "")) in TERMINAL_STATES]
+    visible_finished = finished[:5]
+    # One visible list feeds both the text and the buttons: a running job that
+    # happens to be older than the finished ones keeps its actions, and a job the
+    # board never shows does not offer buttons.
+    button_records = running + visible_finished[: max(0, 8 - len(running))]
     lines = [
         card_title("🧵", ui_language.tr("bg.card.title")),
         "",
@@ -190,8 +229,8 @@ def _dashboard(runtime: Any, records: list[Any]) -> tuple[str, InlineKeyboardMar
     else:
         lines.append(html.escape(ui_language.tr("bg.running_none")))
     lines.extend(["", "<b>" + html.escape(ui_language.tr("bg.section.recent")) + "</b>"])
-    if finished:
-        lines.extend(_job_row(record) for record in finished[:5])
+    if visible_finished:
+        lines.extend(_job_row(record) for record in visible_finished)
     else:
         lines.append(html.escape(ui_language.tr("bg.recent_none")))
     lines.extend(
@@ -201,8 +240,7 @@ def _dashboard(runtime: Any, records: list[Any]) -> tuple[str, InlineKeyboardMar
             "<code>/bg status | tail | cancel</code> · " + html.escape(ui_language.tr("bg.help.typed")),
         ]
     )
-    rows = [_job_buttons(record) for record in records[:8] if _job_buttons(record)]
-    rows = [row for row in rows if row]
+    rows = [row for row in (_job_buttons(record) for record in button_records) if row]
     body = "\n".join(lines)
     if not rows:
         return body, None
@@ -237,7 +275,7 @@ async def _dashboard_for(runtime: Any, update: Any, *, query=None) -> None:
     if manager is None:
         await _send(runtime, update, ui_language.tr("bg.manager_missing"))
         return
-    records = list(await _resolve(manager.list(limit=20)) or [])
+    records = list(await _resolve(manager.list(**_list_kwargs(runtime, limit=20))) or [])
     body, markup = _dashboard(runtime, records)
     if query is None:
         await _send(runtime, update, body, reply_markup=markup)
@@ -322,7 +360,7 @@ async def _list_jobs(runtime: Any, update: Any, _arg: str) -> None:
     if manager is None:
         await _send(runtime, update, ui_language.tr("bg.manager_missing"))
         return
-    records = await _resolve(manager.list(limit=20))
+    records = await _resolve(manager.list(**_list_kwargs(runtime, limit=20)))
     if not records:
         await _send(
             runtime,
@@ -362,7 +400,7 @@ async def _status(runtime: Any, update: Any, arg: str) -> None:
         return
     job_id = arg.strip()
     if not job_id:
-        records = await _resolve(manager.list(limit=10))
+        records = await _resolve(manager.list(**_list_kwargs(runtime, limit=10)))
         running = [record for record in records if getattr(record, "state", "") not in TERMINAL_STATES]
         failed = [record for record in records if getattr(record, "state", "") in {"failed", "timeout", "start_failed"}]
         lines = [
@@ -379,7 +417,7 @@ async def _status(runtime: Any, update: Any, arg: str) -> None:
         await _send(runtime, update, "\n".join(lines))
         return
     record = await _resolve(manager.get(job_id))
-    if record is None:
+    if record is None or not _owned_by(runtime, record):
         await _send(
             runtime,
             update,
@@ -424,6 +462,10 @@ async def _tail(runtime: Any, update: Any, arg: str) -> None:
         await _send(runtime, update, ui_language.tr("bg.tail_usage"))
         return
     job_id = parts[0]
+    record = await _resolve(manager.get(job_id))
+    if record is None or not _owned_by(runtime, record):
+        await _send(runtime, update, ui_language.tr("bg.not_found", job_id=html.escape(job_id)))
+        return
     try:
         text = await _resolve(manager.tail(job_id, lines=80))
     except KeyError:
@@ -440,6 +482,10 @@ async def _cancel(runtime: Any, update: Any, arg: str) -> None:
     job_id = arg.strip().split()[0] if arg.strip() else ""
     if not job_id:
         await _send(runtime, update, ui_language.tr("bg.cancel_usage"))
+        return
+    existing = await _resolve(manager.get(job_id))
+    if existing is None or not _owned_by(runtime, existing):
+        await _send(runtime, update, ui_language.tr("bg.not_found", job_id=html.escape(job_id)))
         return
     try:
         record = await manager.cancel(job_id)
@@ -498,6 +544,10 @@ async def bg_callback(runtime: Any, update: Any, _context: Any) -> None:
         return
     if len(parts) == 3 and parts[1] == "tail":
         job_id = parts[2]
+        record = await _resolve(manager.get(job_id))
+        if record is None or not _owned_by(runtime, record):
+            await _edit(ui_language.tr("bg.not_found", job_id=html.escape(job_id)), _back_markup())
+            return
         try:
             text = await _resolve(manager.tail(job_id, lines=80))
         except KeyError:
@@ -508,7 +558,7 @@ async def bg_callback(runtime: Any, update: Any, _context: Any) -> None:
     if len(parts) == 3 and parts[1] == "job":
         job_id = parts[2]
         record = await _resolve(manager.get(job_id))
-        if record is None:
+        if record is None or not _owned_by(runtime, record):
             await _edit(ui_language.tr("bg.not_found", job_id=html.escape(job_id)), _back_markup())
             return
         text = "\n".join(
@@ -526,7 +576,7 @@ async def bg_callback(runtime: Any, update: Any, _context: Any) -> None:
     if len(parts) == 3 and parts[1] == "cancel":
         job_id = parts[2]
         record = await _resolve(manager.get(job_id))
-        if record is None:
+        if record is None or not _owned_by(runtime, record):
             await _edit(ui_language.tr("bg.not_found", job_id=html.escape(job_id)), _back_markup())
             return
         text = "\n".join(
@@ -554,6 +604,10 @@ async def bg_callback(runtime: Any, update: Any, _context: Any) -> None:
         return
     if len(parts) == 3 and parts[1] == "cancelled":
         job_id = parts[2]
+        existing = await _resolve(manager.get(job_id))
+        if existing is None or not _owned_by(runtime, existing):
+            await _edit(ui_language.tr("bg.not_found", job_id=html.escape(job_id)), _back_markup())
+            return
         try:
             record = await manager.cancel(job_id)
         except KeyError:
