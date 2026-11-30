@@ -1156,4 +1156,115 @@ async def test_a_late_poll_from_another_instance_cannot_erase_the_result(tmp_pat
     assert final.batch_id == "batch-1"
     assert [item["custom_id"] for item in final.results] == ["item-1"]
     assert final.result_counts == {"total": 1, "ok": 1, "failed": 0}
+
+
+def _completed_snapshot(store: BatchJobStore, custom_id: str = "item-1") -> BatchJob:
+    finished = store.get(_seed_job(store, [custom_id]).job_id)
+    finished.state = JOB_STATE_COMPLETED
+    finished.completed_at = datetime.now(timezone.utc).isoformat()
+    finished.error = None
+    finished.last_http_status = 200
+    finished.results = [{"custom_id": custom_id, "ok": True, "text": "done"}]
+    finished.result_counts = {"total": 1, "ok": 1, "failed": 0}
+    return store.save(finished)
+
+
+def test_a_late_terminal_failure_cannot_overwrite_a_settled_success(tmp_path):
+    store = BatchJobStore(tmp_path)
+    settled = _completed_snapshot(store)
+    stale = store.get(settled.job_id)  # read before the newer answer landed
+
+    stale.state = JOB_STATE_FAILED
+    stale.last_http_status = 429
+    stale.error = "result fetch rejected: rate limited"
+    stale.completed_at = datetime.now(timezone.utc).isoformat()
+    stale.results = []
+    saved = store.save(stale)
+
+    assert saved.state == JOB_STATE_COMPLETED
+    assert saved.error is None
+    assert saved.last_http_status == 200
+    assert saved.completed_at == settled.completed_at
+    assert [item["custom_id"] for item in saved.results] == ["item-1"]
+    assert store.get(settled.job_id).result_counts == {"total": 1, "ok": 1, "failed": 0}
+
+
+@pytest.mark.asyncio
+async def test_a_429_on_the_result_read_is_not_a_terminal_failure(tmp_path):
+    reads = {"n": 0}
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        if "/results" in str(request.url):
+            reads["n"] += 1
+            if reads["n"] == 1:
+                return httpx.Response(429, json={"error": "rate limited"}, request=request)
+            return _ok(request, {"data": [_result_item("item-1", "done")]})
+        return _ok(request, {"id": "batch-1", "status": "completed"})
+
+    service = _service(tmp_path, responder)
+    job = _seed_job(BatchJobStore(tmp_path), ["item-1"])
+
+    deferred = await service.refresh(job.job_id)
+    assert deferred.state == JOB_STATE_PROCESSING
+    assert "deferred" in (deferred.error or "")
+    assert deferred.last_http_status == 429
+    assert deferred.results == []
+
+    finished = await service.refresh(job.job_id)
+    assert finished.state == JOB_STATE_COMPLETED
+    assert [item["custom_id"] for item in finished.results] == ["item-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_late_throttled_result_read_cannot_relabel_a_completed_job(tmp_path):
+    """The reviewer's race: the newer read finishes, the older one is throttled."""
+
+    store = BatchJobStore(tmp_path)
+    job = _seed_job(store, ["item-1"])
+
+    read_happened = asyncio.Event()
+    newer_saved = asyncio.Event()
+
+    def newer(request: httpx.Request) -> httpx.Response:
+        if "/results" in str(request.url):
+            return _ok(request, {"data": [_result_item("item-1", "done")]})
+        return _ok(request, {"id": "batch-1", "status": "completed"})
+
+    async def throttled(request: httpx.Request) -> httpx.Response:
+        if "/results" in str(request.url):
+            return httpx.Response(429, json={"error": "rate limited"}, request=request)
+        read_happened.set()
+        await newer_saved.wait()
+        return _ok(request, {"id": "batch-1", "status": "completed"})
+
+    slower_service = OpenRouterBatchService(
+        OpenRouterBatchClient(
+            api_key="k",
+            chat_completions_url=CHAT_URL,
+            transport=httpx.MockTransport(throttled),
+        ),
+        BatchJobStore(tmp_path),
+    )
+    faster_service = OpenRouterBatchService(
+        OpenRouterBatchClient(
+            api_key="k",
+            chat_completions_url=CHAT_URL,
+            transport=httpx.MockTransport(newer),
+        ),
+        BatchJobStore(tmp_path),
+    )
+
+    slow_poll = asyncio.create_task(slower_service.refresh(job.job_id))
+    await read_happened.wait()
+    finished = await faster_service.refresh(job.job_id)
+    assert finished.state == JOB_STATE_COMPLETED
+    newer_saved.set()
+    await slow_poll
+
+    final = store.get(job.job_id)
+    assert final.state == JOB_STATE_COMPLETED
+    assert final.error is None
+    assert final.batch_id == "batch-1"
+    assert [item["custom_id"] for item in final.results] == ["item-1"]
+    assert final.result_counts == {"total": 1, "ok": 1, "failed": 0}
 # HASHI-Fingerprint: hfp_b877177f014c4a9095344765c3b5d6a2

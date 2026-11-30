@@ -340,6 +340,15 @@ TERMINAL_STATES = frozenset(
 
 _TRANSIENT_STATES = frozenset({JOB_STATE_ACCEPTED, JOB_STATE_PROCESSING})
 
+# A job reaches a success state only after every submitted custom_id has a
+# result for a confirmed batch, so it describes a fact that cannot un-happen.
+_SUCCESS_STATES = frozenset({JOB_STATE_COMPLETED, JOB_STATE_COMPLETED_WITH_ERRORS})
+_FAILURE_STATES = frozenset({JOB_STATE_FAILED, JOB_STATE_EXPIRED, JOB_STATE_CANCELLED})
+
+# Result-page statuses that mean "ask again later", not "this job failed":
+# 429 is the provider throttling the read, 408 is its own read timeout.
+_RESULT_READ_RETRYABLE_STATUSES = frozenset({408, 429})
+
 # How far one job has travelled.  Writes may move it forward; a late answer
 # that raced a newer one may never move it back past this order.
 _STATE_ORDER = {
@@ -456,7 +465,19 @@ def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
         merged.batch_id = current.batch_id
     current_rank = _STATE_ORDER.get(current.state, 0)
     incoming_rank = _STATE_ORDER.get(merged.state, 0)
-    if incoming_rank < current_rank:
+    settled_success = current.state in _SUCCESS_STATES
+    # A stored success is final: the whole result set was read for a confirmed
+    # batch, and a finished batch does not un-finish.  A read that lost a race
+    # (a 429 or a timeout on the result page) or a status snapshot from an
+    # earlier moment may therefore not relabel it as failed, and may not
+    # replace a fuller result set with a shorter one.
+    late_failure = settled_success and merged.state in _FAILURE_STATES
+    thinner_success = (
+        settled_success
+        and merged.state in _SUCCESS_STATES
+        and len(merged.results) < len(current.results)
+    )
+    if incoming_rank < current_rank or late_failure or thinner_success:
         # Late answer describing an earlier moment: keep the committed state
         # and everything that belongs to it.
         merged.state = current.state
@@ -464,6 +485,7 @@ def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
         merged.raw_status = current.raw_status
         merged.error = current.error
         merged.completed_at = current.completed_at
+        merged.last_http_status = current.last_http_status
     if len(merged.results) < len(current.results):
         merged.results = current.results
         merged.result_counts = current.result_counts
@@ -1325,9 +1347,18 @@ class OpenRouterBatchService:
             job.error = "results not ready; polling again"
             return self.store.save(job)
         except BatchRequestRejected as error:
+            job.last_http_status = error.status_code
+            if error.status_code in _RESULT_READ_RETRYABLE_STATUSES:
+                # A throttle or a provider-side timeout on the result page says
+                # nothing about the batch: the results are not absent, the read
+                # was pushed back.  Keep polling the same job.
+                job.state = JOB_STATE_PROCESSING
+                job.error = (
+                    f"result read deferred (HTTP {error.status_code}); polling again"
+                )
+                return self.store.save(job)
             job.state = JOB_STATE_FAILED
             job.error = f"result fetch rejected: {_canonical(error.body)[:800]}"
-            job.last_http_status = error.status_code
             return self.store.save(job)
         except BatchOutcomeUnknown as error:
             # Status is final but the result fetch failed: keep the job open so
