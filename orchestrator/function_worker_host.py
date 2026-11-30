@@ -2461,9 +2461,18 @@ class FunctionWorkerHost:
 
 
 async def run_function_worker(connection: Any, bootstrap: Mapping[str, Any]) -> None:
+    # The spawned interpreter runs isolated (-I), so the UTF-8 environment Core
+    # exports is ignored here and the inherited redirected stdio would encode
+    # against the ANSI code page.  Adopt Core's standard-stream policy before
+    # any Worker output or product import can write to it.
+    from orchestrator.bootstrap_logging import (
+        configure_standard_stream_encoding,
+        setup_worker_logging,
+    )
+    configure_standard_stream_encoding()
+
     host = FunctionWorkerHost(connection, bootstrap)
     host.peer.start()
-    from orchestrator.bootstrap_logging import setup_worker_logging
     from orchestrator.function_worker_features import worker_log_relay_enabled
 
     log_relay = setup_worker_logging(
