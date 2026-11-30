@@ -2369,3 +2369,56 @@ def test_dispatch_follows_the_branch_edited_on_the_canvas(tmp_path):
     assert [call["target_agent"] for call in adapter.prompt_calls] == ["alice", "bob"]
     assert "second path" in adapter.prompt_calls[-1]["text"]
     assert adapter.prompt_calls[-1]["target_agent"] != "alice"
+
+
+# HASHI-Fingerprint: hfp_5f7c3d1a9be24d18a6c70e2b4d9f8a13
+
+
+def test_a_canvas_route_rewrite_keeps_the_binding_and_moves_dispatch(tmp_path):
+    """The Canvas edge save is the HAL route, end to end.
+
+    Workbench rewrites only the target token of a single prompt route (its
+    ``retargetHalScript``) and saves it with the revision it read, keeping the
+    canvas/node binding, then re-enables. This test uses exactly that rewritten
+    script, so the two repositories are pinned to the same contract: the
+    binding survives the save, and the next isolated event goes to the new
+    Agent and never back to the old one.
+    """
+    feed = FakeSessionStore()
+    service, adapter = make_service(tmp_path, feed)
+    rule = make_rule(
+        service, "user:7",
+        'if @lily #turn_finish then @alice $prompt "first path".',
+    )
+    service.set_enabled(owner_id="user:7", rule_id=rule["rule_id"], enabled=True)
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["alice"]
+
+    current = service.store.get_rule("user:7", rule["rule_id"])
+    # Byte-for-byte the Canvas rewrite of the script above.
+    rewritten = 'if @lily #turn_finish then @bob $prompt "first path".'
+    saved, created = service.upsert_rule(
+        owner_id="user:7",
+        name=current["name"],
+        script=rewritten,
+        rule_id=rule["rule_id"],
+        expected_revision=current["revision"],
+        canvas_id=TEST_CANVAS_ID,
+        node_id=current["node_id"],
+    )
+    assert created is False
+    assert saved["script"] == rewritten
+    # Saving returns the rule to draft; the binding it was saved with is still
+    # confirmed, so the Canvas re-enable can actually start it again.
+    assert saved["enabled"] == 0
+    assert int(saved["node_verified"]) == 1
+    assert saved["canvas_id"] == TEST_CANVAS_ID
+    assert saved["node_id"] == current["node_id"]
+
+    service.set_enabled(owner_id="user:7", rule_id=rule["rule_id"], enabled=True)
+    feed.add_event(agent_id="lily")
+    run(service._process_owner("user:7"))
+
+    assert [call["target_agent"] for call in adapter.prompt_calls] == ["alice", "bob"]
+    assert adapter.prompt_calls[-1]["text"] == "first path"
