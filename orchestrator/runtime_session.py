@@ -2549,20 +2549,33 @@ def _session_card_memory_line(runtime: Any, store: Any) -> str:
 
 
 def _card_current_session(runtime: Any, update: Any) -> dict[str, Any]:
-    """The Session this card must show: the durable binding, not the card's own.
+    """The Session this card is about — one rule per frontend.
 
-    A callback card is pinned to the Session it was rendered for. This card
-    exists to change that very binding, so after one of its own buttons it has
-    to read the binding again — otherwise it keeps drawing the Session it just
+    Workbench names the Session the user is looking at, and the command bridge
+    has already validated that choice against the owner and the Agent. It is the
+    card's subject, so it is used as given: the shared primary conversation may
+    well be a different Session, and a card opened on one Session must never
+    quietly answer for another.
+
+    A Telegram callback card is pinned to the message's original Session
+    instead, and this card exists to change that very binding. It therefore reads
+    the durable binding again, otherwise it keeps drawing the Session it just
     switched away from.
     """
-    surface, channel_key, resolved_owner, _explicit = _update_session_route(runtime, update)
+    surface, channel_key, resolved_owner, explicit_session_id = _update_session_route(
+        runtime, update
+    )
+    validated_explicit = (
+        explicit_session_id
+        if str(surface or "").strip().casefold() == "workbench"
+        else None
+    )
     return current_session(
         runtime,
         surface=surface,
         channel_key=channel_key,
         explicit_owner_id=resolved_owner,
-        explicit_session_id=None,
+        explicit_session_id=validated_explicit,
     )
 
 

@@ -100,6 +100,8 @@ def _runtime(tmp_path, *, supports_sessions=True):
             handle_new_session=reset_backend,
         )
     )
+    runtime._disabled_commands = set()
+    runtime._command_policy_mode = "allow_all"
     runtime._authorized_telegram_ids = {ACTOR}
     runtime._backend_busy = lambda: False
     runtime._workzone_dir = None
@@ -700,4 +702,118 @@ async def test_card_wording_comes_from_the_catalogue(tmp_path, monkeypatch):
     assert any("新建" in label for label in labels)
     assert any("归档" in label for label in labels)
     assert not any("Archive" in label for label in labels)
+# ── the Session the Workbench card was opened on ─────────────────────────────
+
+
+def _workbench_metadata(session, *, generation=None, owner=OWNER):
+    """What the Workbench command bridge hands a native handler."""
+    return {
+        "actor_id": ACTOR,
+        "instance_id": "HASHI8",
+        "session_surface": "workbench",
+        "session_channel_key": "default",
+        "connection_binding": "bindingabcdefghijk",
+        "session_id": session["session_id"],
+        "context_generation": int(
+            session["context_generation"] if generation is None else generation
+        ),
+        "owner_id": owner,
+    }
+
+
+async def _workbench_open(runtime, session):
+    from orchestrator.command_interaction_bridge import dispatch_command_interaction
+
+    return await dispatch_command_interaction(
+        runtime,
+        {
+            "version": 1,
+            "op": "open",
+            "client_id": "clientabcdefghijk",
+            "request_id": "requestabcdefghijkl",
+            "ui_locale": "en",
+            "command": "/sessions",
+        },
+        _workbench_metadata(session),
+    )
+
+
+async def _workbench_act(runtime, session, menu, label):
+    from orchestrator.command_interaction_bridge import dispatch_command_interaction
+
+    button = next(
+        item for row in menu["rows"] for item in row if label in item["text"]
+    )
+    return await dispatch_command_interaction(
+        runtime,
+        {
+            "version": 1,
+            "op": "act",
+            "client_id": "clientabcdefghijk",
+            # One tap is one request: reusing an id would replay the first answer.
+            "request_id": f"request-{menu['menu_id'][:12]}-{int(menu['revision'])}",
+            "ui_locale": "en",
+            "menu_id": menu["menu_id"],
+            "revision": int(menu["revision"]),
+            "button_id": button["button_id"],
+        },
+        _workbench_metadata(session),
+    )
+
+
+def _workbench_seeded(tmp_path):
+    """Seeded runtime whose replies flow through the bridge's local capture."""
+    runtime, default, other, _replies = _seeded(tmp_path)
+    runtime._reply_text = FlexibleAgentRuntime._reply_text.__get__(runtime)
+    return runtime, default, other
+
+
+@pytest.mark.asyncio
+async def test_the_workbench_card_answers_for_the_session_it_was_opened_on(tmp_path):
+    """Viewing a Session is not the same as the shared primary conversation."""
+    runtime, default, other = _workbench_seeded(tmp_path)
+    runtime.session_store.bind_primary_session(
+        owner_id=OWNER, agent_id="arale", session_id=default["session_id"]
+    )
+
+    result = await _workbench_open(runtime, other)
+
+    assert result["ok"] is True, result
+    message = result["messages"][-1]
+    text = message["text"]
+    assert other["session_id"] in text
+    assert default["session_id"] not in text
+    assert f"<b>{other['title']}</b>" in text
+    labels = [button["text"] for row in message["command_ui"]["rows"] for button in row]
+    selected = [label for label in labels if label.startswith("✓")]
+    assert len(selected) == 1, labels
+    assert selected[0].endswith(other["title"])
+
+
+@pytest.mark.asyncio
+async def test_workbench_archive_acts_on_the_session_the_user_opened(tmp_path):
+    """The confirmation names the viewed Session, and archives exactly that one."""
+    runtime, default, other = _workbench_seeded(tmp_path)
+    store = runtime.session_store
+    store.bind_primary_session(
+        owner_id=OWNER, agent_id="arale", session_id=default["session_id"]
+    )
+
+    opened = await _workbench_open(runtime, other)
+    asked = await _workbench_act(
+        runtime, other, opened["messages"][-1]["command_ui"], "Archive"
+    )
+
+    confirmation = asked["messages"][-1]
+    assert other["title"] in confirmation["text"]
+    assert default["title"] not in confirmation["text"]
+
+    confirmed = await _workbench_act(
+        runtime, other, confirmation["command_ui"], "Archive it"
+    )
+    assert confirmed["ok"] is True, confirmed
+    assert store.get_session(other["session_id"])["status"] == "archived"
+    assert store.get_session(default["session_id"])["status"] == "active"
+
+
 # HASHI-Fingerprint: hfp_99d260c88c484fc7babf06ee1964f1b7
