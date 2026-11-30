@@ -481,10 +481,11 @@ A message that only announces the start of work, the current step or an estimate
 duration is refused before it can occupy the rate-limit window
 (`commentary.is_status_only_commentary`): sending one would deliver nothing useful
 and would defer the first real finding behind it. Messages that carry a finding,
-a verified result, a decision or a blocker are always kept, and the same gate is
-applied again to the Persona-packaged text, so styling cannot turn a message into
-a start note. The filter is a presentation-side guard; it adds no model call and
-does not change activity, AC or task progress accounting.
+a verified result, a decision or a blocker are kept. A time reference alone does
+not indicate that work is starting or ongoing, so observations such as “The service
+is now healthy” are forwarded. The same gate checks the Persona-packaged text.
+This presentation filter adds no model call and does not change activity, AC or
+task progress accounting.
 
 Request-local delivery deduplicates event IDs and normalized exact wording over
 the latest 128 updates. Updates within the rate-limit window are queued and

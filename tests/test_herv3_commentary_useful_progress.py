@@ -317,9 +317,11 @@ class _FixedPackager:
         # interval the following real result needs.
         "现在开始运行测试。",
         "已经在运行测试。",
+        "目前正在核对服务。",
         # English equivalents, including the removed runtime wording.
         "Work has started.",
         "shell is still running.",
+        "Currently working on the service check.",
         "Starting step 2, about 40 seconds.",
     ],
 )
@@ -416,27 +418,29 @@ async def test_a_refused_announcement_does_not_defer_the_following_result():
 
 
 @pytest.mark.asyncio
-async def test_a_confirmed_service_start_reaches_the_user_immediately():
-    """The other half of round 4: a completed external result is never filtered."""
-
+@pytest.mark.parametrize(
+    "finding",
+    ["修复后的服务已启动。", "目前服务正常。", "The service is now healthy."],
+)
+@pytest.mark.parametrize("stage_authored", [True, False])
+async def test_a_service_finding_reaches_the_user_immediately(finding, stage_authored):
     delivery = RecordingDelivery()
+    authored_stages = frozenset({Stage.DIRECT}) if stage_authored else frozenset()
     services = TurnServices(
-        turn_id="turn-service-started",
-        downstream=PersonaCommentaryPipeline(packager=_Packager(), delivery=delivery),
+        turn_id="turn-service-finding",
+        downstream=PersonaCommentaryPipeline(
+            packager=_Packager(),
+            delivery=delivery,
+            stage_authored_persona_stages=authored_stages,
+        ),
         clock=_Clock(),
     )
 
-    assert (
-        await services.publish(
-            _commentary("turn:service:1", "修复后的服务已启动。")
-        )
-        is True
-    )
+    assert await services.publish(_commentary("turn:service:1", finding)) is True
     await services.close()
 
-    assert [record.text for record in delivery.records] == [
-        "polished: 修复后的服务已启动。"
-    ]
+    expected = finding if stage_authored else f"polished: {finding}"
+    assert [record.text for record in delivery.records] == [expected]
     assert services.snapshot()["refused_status_only_commentary"] == 0
 
 
@@ -458,8 +462,12 @@ async def test_persona_polish_cannot_leak_a_start_or_duration_note():
 
 
 @pytest.mark.asyncio
-async def test_persona_polish_still_delivers_a_real_finding():
-    packager = _FixedPackager("polished: 找到重复的 handler 了。")
+@pytest.mark.parametrize(
+    "polished_text",
+    ["polished: 找到重复的 handler 了。", "目前服务正常。", "The service is now healthy."],
+)
+async def test_persona_polish_still_delivers_a_real_finding(polished_text):
+    packager = _FixedPackager(polished_text)
     delivery = RecordingDelivery()
     pipeline = PersonaCommentaryPipeline(
         packager=packager,
@@ -473,9 +481,7 @@ async def test_persona_polish_still_delivers_a_real_finding():
         )
         is True
     )
-    assert [record.text for record in delivery.records] == [
-        "polished: 找到重复的 handler 了。"
-    ]
+    assert [record.text for record in delivery.records] == [polished_text]
 
 
 @pytest.mark.asyncio

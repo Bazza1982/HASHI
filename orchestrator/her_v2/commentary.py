@@ -74,15 +74,14 @@ _STATUS_ONLY_DURATIONS = re.compile(
     r"|hours?|hrs?|s|m|h)\b",
     re.IGNORECASE,
 )
-# Explicit announcement of action that has not produced anything yet.
+# Explicit announcement of work. Timing adverbs alone can describe a finding.
 _STATUS_ONLY_ANNOUNCE_ZH = re.compile(
-    r"现在|目前|当前|即将|马上|立刻|立即|稍后|准备|打算|开始|着手|继续|接着|接下来"
-    r"|随后|下一步|同时|一并|顺手|正在|已经在|已在|将要|还在|仍在|依然|仍然"
+    r"准备|打算|开始|着手|继续|下一步|正在|已经在|已在|将要|还在|仍在"
 )
 # "...中。" is the same in-flight announcement in progressive form.
 _STATUS_ONLY_PROGRESSIVE_ZH = re.compile(r"中(?=$|[。！？!.，,；;\s])")
 _STATUS_ONLY_ANNOUNCE_EN = re.compile(
-    r"\b(?:now|currently|next|then|about\s+to|starting|started|beginning|begins"
+    r"\b(?:about\s+to|starting|started|beginning|begins"
     r"|continuing|continues|proceeding|in\s+progress|under\s*way|kicked\s+off"
     r"|getting\s+started|still\s+running|working\s+on|working\s+through)\b",
     re.IGNORECASE,
