@@ -30,6 +30,7 @@ from adapters.openrouter_api import (
     _assistant_content_text,
     _iter_provider_stream_lines,
     _message_structured_data,
+    _presend_connect_timeout_s,
     _provider_request_id,
     _read_http_error_body,
     _request_wire_evidence,
@@ -668,12 +669,20 @@ class DeepSeekAdapter(OpenRouterAdapter):
             }
         ]
 
-    async def _call_api_once(self, payload, headers, on_stream_event) -> _APIResult:
+    async def _call_api_once(
+        self,
+        payload,
+        headers,
+        on_stream_event,
+        *,
+        presend_connect_deadline=None,
+    ) -> _APIResult:
         request_kwargs: dict[str, Any] = {}
         presend_timeout = self._provider_request_timeout(
-            getattr(self, "_presend_connect_timeout_s", None)
+            _presend_connect_timeout_s(
+                presend_connect_deadline, float(self.PROCESS_TIMEOUT_SEC)
+            )
         )
-        self._presend_connect_timeout_s = None
         if presend_timeout is not None:
             request_kwargs["timeout"] = presend_timeout
         _validate_deepseek_payload(payload)
@@ -782,12 +791,20 @@ class DeepSeekAdapter(OpenRouterAdapter):
             system_fingerprint=str(data.get("system_fingerprint") or ""),
         )
 
-    async def _stream_api_once(self, payload, headers, on_stream_event) -> _APIResult:
+    async def _stream_api_once(
+        self,
+        payload,
+        headers,
+        on_stream_event,
+        *,
+        presend_connect_deadline=None,
+    ) -> _APIResult:
         request_kwargs: dict[str, Any] = {}
         presend_timeout = self._provider_request_timeout(
-            getattr(self, "_presend_connect_timeout_s", None)
+            _presend_connect_timeout_s(
+                presend_connect_deadline, float(self.PROCESS_TIMEOUT_SEC)
+            )
         )
-        self._presend_connect_timeout_s = None
         if presend_timeout is not None:
             request_kwargs["timeout"] = presend_timeout
         _validate_deepseek_payload(payload)

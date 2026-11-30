@@ -3541,7 +3541,7 @@ async def test_tcp_connect_failure_before_send_resumes_turn_with_wide_window(
 
     seen = []
 
-    async def provider(payload, headers, callback):
+    async def provider(payload, headers, callback, **_kwargs):
         seen.append(json.dumps(payload['messages'], sort_keys=True))
         if len(seen) == 1:
             return _APIResult('', _read_then_write_tool_calls(), 'tool_calls')
@@ -3766,13 +3766,15 @@ async def test_presend_tcp_window_bounds_connect_attempts_and_backoff(
     seen = []
     connect_caps = []
 
-    async def provider(payload, headers, callback):
+    async def provider(payload, headers, callback, *, presend_connect_deadline=None):
         seen.append(len(seen) + 1)
         if len(seen) == 1:
             return _APIResult(
                 '', _read_then_write_tool_calls('tcp-window.txt'), 'tool_calls'
             )
-        cap = getattr(adapter, '_presend_connect_timeout_s', None)
+        cap = api._presend_connect_timeout_s(
+            presend_connect_deadline, float(adapter.PROCESS_TIMEOUT_SEC)
+        )
         connect_caps.append(cap)
         clock['now'] += 21.0 if cap is None else min(21.0, float(cap))
         raise _presend_connect_error()
@@ -3820,7 +3822,7 @@ async def test_presend_tcp_window_still_resumes_within_the_budget(
 
     seen = []
 
-    async def provider(payload, headers, callback):
+    async def provider(payload, headers, callback, *, presend_connect_deadline=None):
         seen.append(len(seen) + 1)
         if len(seen) == 1:
             return _APIResult(
@@ -3829,7 +3831,9 @@ async def test_presend_tcp_window_still_resumes_within_the_budget(
                 'tool_calls',
             )
         if len(seen) <= 3:
-            cap = getattr(adapter, '_presend_connect_timeout_s', None)
+            cap = api._presend_connect_timeout_s(
+                presend_connect_deadline, float(adapter.PROCESS_TIMEOUT_SEC)
+            )
             clock['now'] += 21.0 if cap is None else min(21.0, float(cap))
             raise _presend_connect_error()
         return _APIResult('resumed', None, 'stop')
@@ -3851,9 +3855,11 @@ async def test_presend_tcp_window_still_resumes_within_the_budget(
 
 
 @pytest.mark.asyncio
-async def test_presend_connect_cap_reaches_the_httpx_request(tmp_path):
+async def test_presend_connect_cap_reaches_the_httpx_request(tmp_path, monkeypatch):
     """The capped connect timeout is the one httpx actually receives, and the
-    read/write phases keep the ordinary timeout; the cap is consumed once."""
+    read/write phases keep the ordinary timeout."""
+    import adapters.openrouter_api as api
+
     adapter = _adapter(tmp_path)
     observed = {}
 
@@ -3874,10 +3880,14 @@ async def test_presend_connect_cap_reaches_the_httpx_request(tmp_path):
             request=request,
         )
 
+    clock = {'now': 1000.0}
+    monkeypatch.setattr(api, '_presend_monotonic', lambda: clock['now'])
+
     adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        adapter._presend_connect_timeout_s = 7.5
-        result = await adapter._call_api_once({}, {}, None)
+        result = await adapter._call_api_once(
+            {}, {}, None, presend_connect_deadline=clock['now'] + 7.5
+        )
     finally:
         await adapter.client.aclose()
 
@@ -3886,23 +3896,211 @@ async def test_presend_connect_cap_reaches_the_httpx_request(tmp_path):
     # A connection that succeeds keeps the ordinary response timeout.
     assert observed['read'] == pytest.approx(float(adapter.PROCESS_TIMEOUT_SEC))
     assert observed['write'] == pytest.approx(float(adapter.PROCESS_TIMEOUT_SEC))
-    assert adapter._presend_connect_timeout_s is None
 
-    # The cap also bites below the client-wide default, and is consumed once.
+    # The cap also bites below the client-wide default...
     observed.clear()
     adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     try:
-        adapter._presend_connect_timeout_s = 0.5
-        await adapter._call_api_once({}, {}, None)
+        await adapter._call_api_once(
+            {}, {}, None, presend_connect_deadline=clock['now'] + 0.5
+        )
         observed_capped = dict(observed)
         observed.clear()
+        # ...and a later call that carries no deadline goes back to the
+        # client-wide default: the cap is never retained on the adapter.
         await adapter._call_api_once({}, {}, None)
     finally:
         await adapter.client.aclose()
 
     assert observed_capped['connect'] == pytest.approx(0.5)
-    # The next, uncapped call goes back to the client-wide default.
     assert observed['connect'] == pytest.approx(5.0)
+
+
+@pytest.mark.asyncio
+async def test_presend_connect_timeout_does_not_reopen_an_unbounded_attempt(
+    monkeypatch, tmp_path
+):
+    """A capped connect attempt that times out must end the episode.
+
+    ``httpx.ConnectTimeout`` is not a ``ConnectError``; before the fix it
+    dropped the window and re-entered the ordinary budget, sending a further
+    request with the full 1800 s connect timeout.
+    """
+    import adapters.openrouter_api as api
+
+    adapter, _registry, _executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-timeout', delay_s=1.0
+    )
+    adapter.TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S = 90.0
+
+    clock = {'now': 1000.0}
+    monkeypatch.setattr(api, '_presend_monotonic', lambda: clock['now'])
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        clock['now'] += float(seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr(api.asyncio, 'sleep', fake_sleep)
+
+    seen = []
+    caps = []
+
+    async def provider(payload, headers, callback, *, presend_connect_deadline=None):
+        seen.append(len(seen) + 1)
+        if len(seen) == 1:
+            return _APIResult(
+                '', _read_then_write_tool_calls('tcp-timeout.txt'), 'tool_calls'
+            )
+        cap = api._presend_connect_timeout_s(
+            presend_connect_deadline, float(adapter.PROCESS_TIMEOUT_SEC)
+        )
+        caps.append(cap)
+        if cap is None:
+            # The 2026-11-30 shape: the first proven failure arrives after 21 s.
+            clock['now'] += 21.0
+            raise _presend_connect_error()
+        # The capped connect waits out its whole allowance, then times out -
+        # which lands exactly on the window deadline.
+        clock['now'] += float(cap)
+        raise httpx.ConnectTimeout(
+            'connect timed out', request=httpx.Request('POST', 'https://x/')
+        )
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-timeout',
+        on_stream_event=lambda event: real_sleep(0),
+    )
+
+    assert not response.is_success
+    # The window, not the retry count, ends the episode: the ConnectTimeout on
+    # the deadline produces no further submission, and no attempt is ever made
+    # with an uncapped connect timeout after the window opens.
+    assert len(seen) == 3
+    assert caps[0] is None
+    assert caps[1] == pytest.approx(89.0, abs=1.5)
+    assert clock['now'] - 1000.0 <= 21.0 + 90.0 + 1.5
+
+
+@pytest.mark.asyncio
+async def test_presend_window_is_rechecked_before_the_request_is_submitted(
+    monkeypatch, tmp_path
+):
+    """A backoff that wakes up past the deadline must not submit again."""
+    import adapters.openrouter_api as api
+
+    adapter, _registry, _executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-late', delay_s=1.0
+    )
+    adapter.TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S = 5.0
+
+    clock = {'now': 2000.0}
+    monkeypatch.setattr(api, '_presend_monotonic', lambda: clock['now'])
+    real_sleep = asyncio.sleep
+
+    async def slow_sleep(seconds):
+        # The event loop wakes up far later than asked.
+        clock['now'] += 30.0
+        await real_sleep(0)
+
+    monkeypatch.setattr(api.asyncio, 'sleep', slow_sleep)
+
+    seen = []
+
+    async def provider(payload, headers, callback, **_kwargs):
+        seen.append(len(seen) + 1)
+        if len(seen) == 1:
+            return _APIResult(
+                '', _read_then_write_tool_calls('tcp-late.txt'), 'tool_calls'
+            )
+        raise _presend_connect_error()
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-late',
+        on_stream_event=lambda event: real_sleep(0),
+    )
+
+    assert not response.is_success
+    # Two submissions only: the retry after the late wake-up never happens.
+    assert len(seen) == 2
+    assert response.stream_metadata['provider_transport_retry_count'] == 1
+
+
+@pytest.mark.asyncio
+async def test_presend_window_never_leaks_into_the_next_request(
+    monkeypatch, tmp_path
+):
+    """The connect cap lives only in the pending attempt.
+
+    A widened episode that ends without submitting (here: cancelled during the
+    backoff) must leave the adapter exactly as it found it, so the next, wholly
+    unrelated request still gets the ordinary client-wide connect timeout
+    instead of inheriting what was left of a dead window.
+    """
+    import adapters.openrouter_api as api
+
+    adapter, _registry, _executions = await _tcp_retry_turn(
+        monkeypatch, tmp_path, request_id='req-tcp-leak', delay_s=0.0
+    )
+    seen = []
+
+    async def provider(payload, headers, callback, **_kwargs):
+        seen.append(len(seen) + 1)
+        if len(seen) == 1:
+            return _APIResult(
+                '', _read_then_write_tool_calls('tcp-leak.txt'), 'tool_calls'
+            )
+        raise _presend_connect_error()
+
+    monkeypatch.setattr(adapter, '_stream_api_once', provider)
+
+    def before_provider_call():
+        # Preparation for the retried attempt fails before it is submitted.
+        if len(seen) >= 2:
+            raise RuntimeError('request preparation failed')
+
+    response = await adapter.generate_response(
+        'Read then write once', 'req-tcp-leak',
+        on_stream_event=lambda event: asyncio.sleep(0),
+        before_provider_call=before_provider_call,
+    )
+    assert not response.is_success
+
+    # Nothing about the abandoned window survives on the adapter...
+    assert not hasattr(adapter, '_presend_connect_timeout_s')
+    # ...so a fresh, unrelated request gets the ordinary connect timeout.
+    observed = {}
+
+    async def handler(request):
+        observed.update(dict(request.extensions.get('timeout') or {}))
+        return httpx.Response(
+            200,
+            json={
+                'id': 'resp-after-window',
+                'choices': [
+                    {
+                        'message': {'role': 'assistant', 'content': 'ok'},
+                        'finish_reason': 'stop',
+                    }
+                ],
+                'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+            },
+            request=request,
+        )
+
+    adapter.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        result = await adapter._call_api_once({}, {}, None)
+    finally:
+        await adapter.client.aclose()
+
+    assert result.text == 'ok'
+    assert observed['connect'] == pytest.approx(5.0)
+    assert observed['connect'] != pytest.approx(
+        float(adapter.TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S)
+    )
 
 
 def test_presend_window_helpers_stay_inert_without_a_deadline(monkeypatch):

@@ -1905,6 +1905,20 @@ def _presend_connect_timeout_s(
     return max(0.001, min(float(default_s), float(remaining)))
 
 
+def _presend_window_expired(deadline: float | None) -> bool:
+    """True when an open widened window has no usable attempt budget left.
+
+    The window is re-read at the moment a request would actually be submitted,
+    so a late backoff wake-up or slow async preparation cannot reopen an
+    unbounded attempt past the deadline.
+    """
+
+    remaining = _presend_window_remaining(deadline)
+    if remaining is None:
+        return False
+    return remaining < PRESEND_TCP_MIN_ATTEMPT_S
+
+
 def _provider_call_transport_retry_limit(adapter, error: Exception) -> int:
     """Effective bounded in-place retry count for one failed provider call.
 
@@ -2770,9 +2784,10 @@ class OpenRouterAdapter(BaseBackend):
         # after the remaining tools complete so completed reads are not
         # silently stripped of their media/advice.
         self._deferred_tool_followups: list[dict[str, Any]] = []
-        # Connect cap for the next widened pre-send attempt; consumed once by
-        # _call_api_once/_stream_api_once so it never leaks into later calls.
-        self._presend_connect_timeout_s: float | None = None
+        # The widened pre-send window is threaded through the retry loop as an
+        # explicit argument to _call_api_once/_stream_api_once.  Nothing about
+        # it lives on the adapter, so a cancelled, failed or refused attempt
+        # can never leave a cap behind for a later turn.
 
     async def _protect_outbound_payload(
         self,
@@ -4917,12 +4932,15 @@ class OpenRouterAdapter(BaseBackend):
         payload: dict,
         headers: dict,
         on_stream_event: StreamCallback,
+        *,
+        presend_connect_deadline: float | None = None,
     ) -> _APIResult:
         request_kwargs: dict[str, Any] = {}
         presend_timeout = self._provider_request_timeout(
-            getattr(self, "_presend_connect_timeout_s", None)
+            _presend_connect_timeout_s(
+                presend_connect_deadline, float(self.PROCESS_TIMEOUT_SEC)
+            )
         )
-        self._presend_connect_timeout_s = None
         if presend_timeout is not None:
             request_kwargs["timeout"] = presend_timeout
         response = await self.client.post(
@@ -5061,6 +5079,8 @@ class OpenRouterAdapter(BaseBackend):
         payload: dict,
         headers: dict,
         on_stream_event: StreamCallback,
+        *,
+        presend_connect_deadline: float | None = None,
     ) -> _APIResult:
         text_chunks: list[str] = []
         # tool_calls_acc: dict[int, dict] indexed by tool call index
@@ -5104,9 +5124,10 @@ class OpenRouterAdapter(BaseBackend):
 
         request_kwargs: dict[str, Any] = {}
         presend_timeout = self._provider_request_timeout(
-            getattr(self, "_presend_connect_timeout_s", None)
+            _presend_connect_timeout_s(
+                presend_connect_deadline, float(self.PROCESS_TIMEOUT_SEC)
+            )
         )
-        self._presend_connect_timeout_s = None
         if presend_timeout is not None:
             request_kwargs["timeout"] = presend_timeout
         async with self.client.stream(
@@ -5494,6 +5515,9 @@ class OpenRouterAdapter(BaseBackend):
         # Widened pre-send TCP window: one monotonic deadline per episode,
         # covering both the connect attempts and the backoff sleeps.
         presend_tcp_deadline: float | None = None
+        # Latest failure that belongs to the open pre-send episode; re-raised
+        # verbatim if the window runs out before the next request is submitted.
+        presend_last_error: Exception | None = None
         empty_response_recovery_attempts = 0
         active_forensic_path: Path | None = None
         last_forensic_path: Path | None = None
@@ -5731,17 +5755,34 @@ class OpenRouterAdapter(BaseBackend):
                         )
                     ]
                     try:
+                        # Re-read the window at the last moment: a late backoff
+                        # wake-up or slow async preparation must end the episode
+                        # instead of opening an attempt past the deadline.  The
+                        # previous failure is re-raised verbatim so the report
+                        # keeps the real transport cause.
+                        if _presend_window_expired(presend_tcp_deadline):
+                            raise presend_last_error or httpx.ConnectTimeout(
+                                "pre-send connect window exhausted before submission"
+                            )
+                        submit_kwargs: dict[str, Any] = {}
+                        if presend_tcp_deadline is not None:
+                            # Threaded per attempt, never stored on the adapter.
+                            submit_kwargs["presend_connect_deadline"] = (
+                                presend_tcp_deadline
+                            )
                         if use_streaming:
                             result = await self._stream_api_once(
                                 payload,
                                 headers,
                                 call_stream_callback,
+                                **submit_kwargs,
                             )
                         else:
                             result = await self._call_api_once(
                                 payload,
                                 headers,
                                 call_stream_callback,
+                                **submit_kwargs,
                             )
                     except asyncio.CancelledError as exc:
                         provider_wire_refs.append(
@@ -5853,19 +5894,35 @@ class OpenRouterAdapter(BaseBackend):
                         ):
                             can_media_fallback = False
                         presend_before_send = _is_presend_failure_before_send(exc)
-                        # Only the proven TCP pre-send path is windowed; any
-                        # other failure closes the episode so a later one
-                        # starts from a fresh budget.
-                        if not _is_tcp_connect_failure_before_send(exc):
-                            presend_tcp_deadline = None
-                        elif presend_tcp_deadline is None:
-                            presend_tcp_deadline = _presend_monotonic() + float(
-                                getattr(
-                                    self,
-                                    "TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S",
-                                    PRESEND_TCP_WINDOW_S,
+                        # A connect-phase timeout never completes the handshake,
+                        # so it is still pre-send and must not drop the window
+                        # that produced it - otherwise the very attempt we
+                        # capped would fall back to the ordinary budget and
+                        # keep retrying past the deadline.
+                        connect_phase_failure = presend_before_send or isinstance(
+                            exc, httpx.ConnectTimeout
+                        )
+                        if presend_tcp_deadline is None:
+                            if _is_tcp_connect_failure_before_send(exc):
+                                presend_tcp_deadline = _presend_monotonic() + float(
+                                    getattr(
+                                        self,
+                                        "TRANSIENT_PROVIDER_CALL_PRESEND_TCP_WINDOW_S",
+                                        PRESEND_TCP_WINDOW_S,
+                                    )
                                 )
-                            )
+                                presend_last_error = exc
+                        elif connect_phase_failure:
+                            # The episode is still bound by the original
+                            # deadline; only the latest failure is remembered
+                            # for the pre-submission re-check.
+                            presend_last_error = exc
+                        else:
+                            # Not a connect-phase failure any more: the episode
+                            # is over and a later one starts from a fresh
+                            # budget.
+                            presend_tcp_deadline = None
+                            presend_last_error = None
                         presend_remaining_s = _presend_window_remaining(
                             presend_tcp_deadline
                         )
@@ -6059,14 +6116,6 @@ class OpenRouterAdapter(BaseBackend):
                                     ),
                                 )
                             await asyncio.sleep(retry_delay_s)
-                            # Cap the next attempt's connect wait to whatever is
-                            # left of the window; None outside the wide window.
-                            self._presend_connect_timeout_s = (
-                                _presend_connect_timeout_s(
-                                    presend_tcp_deadline,
-                                    float(self.PROCESS_TIMEOUT_SEC),
-                                )
-                            )
                             continue
                         fallback_response = await self._attempt_provider_fallback(
                             exc,
@@ -6090,7 +6139,7 @@ class OpenRouterAdapter(BaseBackend):
                         raise
                     # A completed call ends any open pre-send window.
                     presend_tcp_deadline = None
-                    self._presend_connect_timeout_s = None
+                    presend_last_error = None
                     provider_call_latency_ms = round(
                         (time.perf_counter() - provider_call_started) * 1000,
                         3,
