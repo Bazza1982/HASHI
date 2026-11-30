@@ -1,8 +1,10 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -6148,9 +6150,9 @@ def _fixed_closeout_sections():
     ]
 
 
-async def _fixed_closeout_adapter(tmp_path):
+async def _fixed_closeout_adapter(tmp_path, provider=None):
     config = _agent_config(tmp_path)
-    setattr(config, "_her_v2_stage_provider", _DirectProvider())
+    setattr(config, "_her_v2_stage_provider", provider or _DirectProvider())
     runtime = SimpleNamespace(
         backend_manager=SimpleNamespace(agent_mode="fixed"),
         _request_meta_by_id={},
@@ -6185,3 +6187,197 @@ def _fixed_closeout_transport(
     payload = json.loads(transport.split("\n", 1)[1])
     turn = payload.get("initial_turn") or payload.get("turn") or {}
     return transport, turn["idempotency_key"]
+
+
+@pytest.mark.asyncio
+async def test_wip_preparation_permission_error_closes_turn(tmp_path):
+    """A real WIP append failure must not leave her_turns active."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    journal_dir = (
+        Path(adapter.config.workspace_dir)
+        / "sessions"
+        / "closeout"
+        / "backend_state"
+        / "her_v2"
+    )
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    journal = journal_dir / "wip_journal.jsonl"
+    journal.write_text("", encoding="utf-8")
+    # A read-only journal is a genuine OSError source: appending raises
+    # PermissionError from the operating system, not from a test double.
+    os.chmod(journal, stat.S_IREAD)
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-wip-denied",
+        message="Question whose WIP journal cannot be written",
+    )
+    try:
+        with pytest.raises(PermissionError):
+            await adapter.generate_response(transport, "req-wip-denied")
+    finally:
+        os.chmod(journal, stat.S_IREAD | stat.S_IWRITE)
+
+    failed = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert failed["status"] != "active"
+    assert failed["completed_at"]
+
+    resume, resume_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-wip-denied-next",
+        message="Next question after the preparation failure",
+    )
+    response = await adapter.generate_response(resume, "req-wip-denied-next")
+
+    assert response.is_success is True
+    assert response.error is None
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, resume_key
+        )["status"]
+        == "completed"
+    )
+
+
+class _BlockingCleanupCommentary:
+    """Commentary stand-in whose close() is a cancellable await point."""
+
+    def __init__(self):
+        self.close_started = asyncio.Event()
+
+    async def close(self):
+        self.close_started.set()
+        await asyncio.Event().wait()
+
+
+class _CleanupProvider(_DirectProvider):
+    """Minimal HashiStageProvider surface so TurnServices is created."""
+
+    def __init__(self):
+        super().__init__()
+        self.bound_commentary = None
+        self.bound_services = None
+
+    def bind_commentary_port(self, port):
+        self.bound_commentary = port
+
+    def bind_turn_services(self, services):
+        self.bound_services = services
+
+    def bind_provider_context(self, **_kwargs):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_cleanup_still_closes_turn(tmp_path, monkeypatch):
+    """Cancellation while the run asks TurnServices to close must be guarded."""
+
+    import adapters.her_v2 as her_v2_module
+    from orchestrator.her_v2 import runtime_support as runtime_support_module
+
+    monkeypatch.setattr(
+        her_v2_module,
+        "HashiStageProvider",
+        (her_v2_module.HashiStageProvider, _DirectProvider),
+    )
+
+    async def _leave_commentary_open(self):
+        # Isolate the request-local close so the only TurnServices.close()
+        # that runs is the adapter's own cleanup after run_turn returns.
+        return None
+
+    monkeypatch.setattr(
+        runtime_support_module.RuntimeSupportMixin,
+        "_close_commentary_before_terminal_delivery",
+        _leave_commentary_open,
+        raising=False,
+    )
+    adapter, runtime, sections = await _fixed_closeout_adapter(
+        tmp_path, provider=_CleanupProvider()
+    )
+    commentary = _BlockingCleanupCommentary()
+    adapter.config._her_v2_commentary_port = commentary
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-cleanup-cancel",
+        message="Question cancelled during request-local cleanup",
+    )
+    task = asyncio.create_task(
+        adapter.generate_response(transport, "req-cleanup-cancel")
+    )
+    await asyncio.wait_for(commentary.close_started.wait(), timeout=10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    closed = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert closed["status"] != "active"
+    assert closed["completed_at"]
+    # Request-local bookkeeping must not leak when the await itself is cancelled.
+    assert "req-cleanup-cancel" not in adapter._active_runtimes
+
+    follow_up, follow_key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-cleanup-cancel-next",
+        message="Next question after the cancelled cleanup",
+    )
+    adapter.config._her_v2_commentary_port = None
+    response = await adapter.generate_response(
+        follow_up, "req-cleanup-cancel-next"
+    )
+
+    assert response.is_success is True
+    assert (
+        adapter._session_coordinator.store.turn_by_idempotency(
+            adapter._session_id, follow_key
+        )["status"]
+        == "completed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_duplicate_request_does_not_close_the_accepted_turn(
+    tmp_path,
+):
+    """A replayed envelope must never close the execution it duplicates."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    execution = _ParkExecution()
+    runtime.permission_runs = _PermissionRuns(execution)
+
+    transport, key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-duplicate-guard",
+        message="Question awaiting permission",
+    )
+    with pytest.raises(_ParkSignal):
+        await adapter.generate_response(transport, "req-duplicate-guard")
+
+    parked = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert parked["status"] == "active"
+
+    replay = await adapter.generate_response(transport, "req-duplicate-guard")
+    assert replay.is_success is False
+    assert replay.error_code == "turn_already_active"
+    still_active = adapter._session_coordinator.store.turn_by_idempotency(
+        adapter._session_id, key
+    )
+    assert still_active["status"] == "active"

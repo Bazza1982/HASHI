@@ -553,6 +553,43 @@ class HERv2Adapter(BaseBackend):
 
         return observe
 
+    def _close_accepted_turn_after_failure(
+        self,
+        accepted: AcceptedHerTurn | None,
+        operation: str,
+        error: BaseException | None = None,
+    ) -> None:
+        """Durably close an accepted Turn that failed before its own closeout.
+
+        ``complete_turn`` is idempotent for an already settled Turn, so this is
+        safe on every abnormal exit of an accepted request.  Nothing here may
+        escape: closing the Turn is the last chance to keep the Session usable.
+        """
+
+        if accepted is None or self._session_coordinator is None:
+            return
+        error_text = (
+            f"Canonical {operation} failed before Provider execution: "
+            f"{type(error).__name__}"
+            if error is not None
+            else (
+                "Post-turn finalisation failed before the fixed Turn was "
+                "closed; the safety guard settled it."
+            )
+        )
+        try:
+            self._session_coordinator.complete(
+                accepted,
+                assistant_text="",
+                error_text=error_text,
+            )
+        except Exception as close_error:
+            self.logger.error(
+                "HERV3 fixed-turn safety close failed operation=%s error=%s",
+                operation,
+                type(close_error).__name__,
+            )
+
     def _fixed_control_failure_response(
         self,
         *,
@@ -568,21 +605,7 @@ class HERv2Adapter(BaseBackend):
             operation,
             type(error).__name__,
         )
-        if self._session_coordinator is not None:
-            try:
-                self._session_coordinator.complete(
-                    accepted,
-                    assistant_text="",
-                    error_text=(
-                        f"Canonical {operation} failed before Provider execution: "
-                        f"{type(error).__name__}"
-                    ),
-                )
-            except Exception as completion_error:
-                self.logger.error(
-                    "HERV3 fixed setup failure could not close Turn: %s",
-                    type(completion_error).__name__,
-                )
+        self._close_accepted_turn_after_failure(accepted, operation, error)
         return BackendResponse(
             text="",
             duration_ms=round((time.perf_counter() - started) * 1000, 2),
@@ -2164,7 +2187,19 @@ class HERv2Adapter(BaseBackend):
             self._session_id = fixed_turn.session_id
             permission_owner = getattr(self._runtime_context(), "permission_runs", None)
             if permission_owner is not None and not fixed_turn.duplicate_text:
-                permission_execution = await permission_owner.open_turn(self, fixed_turn, request_id)
+                try:
+                    permission_execution = await permission_owner.open_turn(
+                        self, fixed_turn, request_id
+                    )
+                except BaseException as open_error:
+                    # Park and start-wait signals keep the Turn durable so the
+                    # permission continuation can resume it; any other binding
+                    # failure must not leave the Turn active.
+                    if not permission_owner.is_park(open_error):
+                        self._close_accepted_turn_after_failure(
+                            fixed_turn, "permission binding", open_error
+                        )
+                    raise
                 if permission_execution.recovery is not None or permission_execution.resumed_unstarted:
                     permission_exact_continuation = permission_execution.recovery is not None
                     private_provider_context = permission_execution.recovery
@@ -2255,548 +2290,567 @@ class HERv2Adapter(BaseBackend):
                         separators=(",", ":"),
                     )
                 )
-        request_ref = f"hashi-request:{request_id}"
-        wip_journal = self._wip_journal_for_request(request_meta)
-        prior_wip_summary = (
-            wip_journal.activity_summary()
-            if wip_journal is not None
-            else {"record_count": 0, "size_bytes": 0}
-        )
-        prior_wip = (
-            wip_journal.begin_turn(
-                request_id=request_id,
-                prompt=prompt,
-                request_summary=(
-                    str(fixed_turn.pcm_input.get("current_request") or "")
-                    if fixed_turn is not None
-                    else str(request_meta.get("summary") or "")
-                ),
-                session_id=str(request_meta.get("hashi_session_id") or ""),
-                context_generation=int(
-                    request_meta.get("context_generation") or 0
+        # This request now owns the accepted Turn.  Every exit below -
+        # preparation, Provider execution, post-run bookkeeping and async
+        # cleanup - must leave her_turns durably closed, unless the Turn is
+        # parked for permission recovery.
+        turn_closed = False
+        turn_parked = False
+        try:
+            request_ref = f"hashi-request:{request_id}"
+            wip_journal = self._wip_journal_for_request(request_meta)
+            prior_wip_summary = (
+                wip_journal.activity_summary()
+                if wip_journal is not None
+                else {"record_count": 0, "size_bytes": 0}
+            )
+            prior_wip = (
+                wip_journal.begin_turn(
+                    request_id=request_id,
+                    prompt=prompt,
+                    request_summary=(
+                        str(fixed_turn.pcm_input.get("current_request") or "")
+                        if fixed_turn is not None
+                        else str(request_meta.get("summary") or "")
+                    ),
+                    session_id=str(request_meta.get("hashi_session_id") or ""),
+                    context_generation=int(
+                        request_meta.get("context_generation") or 0
+                    )
+                    or None,
                 )
-                or None,
-            )
-            if wip_journal is not None
-            else ""
-        )
-        self._record_wip_lifecycle(
-            "wip_journal_turn_started",
-            request_id=request_id,
-            payload={
-                **prior_wip_summary,
-                "context_injected": bool(prior_wip),
-            },
-        )
-        if prior_wip and canonical_recovery_context is None:
-            pcm_runtime_context["prior_wip"] = prior_wip
-            prompt = f"{prompt}\n\n{prior_wip}"
-            self._record_wip_lifecycle(
-                "wip_journal_context_injected",
-                request_id=request_id,
-                payload=prior_wip_summary,
-            )
-        elif prior_wip and canonical_recovery_context is not None:
-            self._record_wip_lifecycle(
-                "wip_journal_shadow_context_suppressed",
-                request_id=request_id,
-                payload=prior_wip_summary,
-            )
-        habit_config = self._habit_meditation_config()
-        habit_request_eligible = self._habit_request_eligible(request_id)
-        if habit_config.enabled and not habit_request_eligible:
-            self.logger.info(
-                "HERV3 Habit pipeline skipped by request eligibility: request=%s",
-                request_id,
-            )
-        runtime_context = self._runtime_context()
-        voice_manager = getattr(runtime_context, "voice_manager", None)
-        native_enabled = getattr(voice_manager, "native_audio_enabled", None)
-        request_metadata = request_meta.get("request_metadata")
-        terminal = str(
-            request_meta.get("session_surface")
-            or (
-                request_metadata.get("session_surface")
-                if isinstance(request_metadata, Mapping)
+                if wip_journal is not None
                 else ""
             )
-            or ""
-        ).strip().casefold()
-        policy_resolver = getattr(
-            voice_manager, "native_policy_for_terminal", None
-        )
-        native_policy = (
-            policy_resolver(terminal)
-            if callable(policy_resolver)
-            else getattr(voice_manager, "native_policy", None)
-        )
-        voice_enabled = False
-        if callable(native_enabled):
-            try:
-                voice_enabled = bool(native_enabled(terminal))
-            except TypeError:
-                voice_enabled = bool(native_enabled())
-        # Preserve the effective text main route before a voice-only override.
-        # Voice transport changes do not themselves replace the main model.
-        main_route_profile = None
-        if fixed_turn is not None and self._session_coordinator is not None:
-            try:
-                main_route_profile = turn_config.profile_for_route(Route.DIRECT)
-            except Exception as exc:
-                return self._fixed_control_failure_response(
-                    accepted=fixed_turn, started=started,
-                    operation="main route resolution", error=exc,
-                )
-        if (
-            request_content_is_voice_origin(request_content)
-            and voice_enabled
-        ):
-            try:
-                turn_config = turn_config.activate_voice_origin(
-                    native_policy if isinstance(native_policy, Mapping) else None
-                )
-            except HERv2ConfigurationError as exc:
-                if fixed_turn is not None and self._session_coordinator is not None:
-                    self._session_coordinator.complete(
-                        fixed_turn,
-                        assistant_text="",
-                        error_text=f"Invalid native voice route: {exc}",
-                    )
-                return BackendResponse(
-                    text="",
-                    duration_ms=round((time.perf_counter() - started) * 1000, 2),
-                    error=f"Invalid native voice route: {exc}",
-                    is_success=False,
-                    error_code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR.value,
-                    error_retryable=False,
-                )
-        if fixed_turn is not None and self._session_coordinator is not None:
-            try:
-                route_snapshot = {
-                    "routing_mode": turn_config.routing_mode,
-                    "effort": effort_resolution.effective.value,
-                    "main_route": {
-                        "provider": main_route_profile.engine,
-                        "model": main_route_profile.model,
-                    },
-                    "profiles": [
-                        {
-                            "name": profile.name,
-                            "provider": profile.engine,
-                            "model": profile.model,
-                            "reasoning": profile.reasoning,
-                        }
-                        for profile in turn_config.all_provider_profiles()
-                    ],
-                    "routes": {
-                        route.value: {
-                            "provider": profile.engine,
-                            "model": profile.model,
-                            "reasoning": profile.reasoning,
-                        }
-                        for route in Route
-                        for profile in (turn_config.profile_for_route(route),)
-                    },
-                    "voice_origin_active": bool(turn_config.voice_origin_active),
-                }
-                frozen_route = self._session_coordinator.store.freeze_turn_routing(
-                    session_id=fixed_turn.session_id,
-                    turn_id=fixed_turn.turn_id,
-                    routing_revision=turn_config.routing_revision,
-                    capability_revision=turn_config.capability_revision,
-                    pricing_revision=turn_config.pricing_revision,
-                    route_snapshot=route_snapshot,
-                )
-            except Exception as exc:
-                return self._fixed_control_failure_response(
-                    accepted=fixed_turn,
-                    started=started,
-                    operation="route freeze",
-                    error=exc,
-                )
-            if frozen_route.get("rebuild_from_checkpoint"):
-                checkpoint = dict(frozen_route.get("checkpoint") or {})
-                checkpoint.pop("recent_settled_exchanges", None)
-                checkpoint_view = bounded_prompt_projection(checkpoint)
-                pcm_runtime_context["settled_checkpoint"] = checkpoint_view
-                prompt += (
-                    "\n\n--- HER PROVIDER CONTEXT REBUILD — SETTLED CHECKPOINT ---\n\n"
-                    "The provider/model route changed for this Turn. Continue the same "
-                    "HER Session from this settled checkpoint; the recent settled "
-                    "exchanges are already materialised above. This checkpoint is "
-                    "context, not a new user request.\n\n"
-                    + json.dumps(
-                        checkpoint_view,
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                )
-        try:
-            provider = self._new_stage_provider(
-                on_stream_event=on_stream_event,
-                silent=silent,
-                usage_observer=(
-                    self._fixed_provider_usage_observer(
-                        accepted=fixed_turn,
-                        turn_config=turn_config,
-                    )
-                    if fixed_turn is not None
-                    else None
-                ),
-                default_recovery_kind=(
-                    "active_turn_recovery:"
-                    + str(
-                        canonical_recovery_context.get("recovery_disposition")
-                        or "unknown"
-                    ).casefold()
-                    if canonical_recovery_context is not None
-                    else "none"
-                ),
+            self._record_wip_lifecycle(
+                "wip_journal_turn_started",
+                request_id=request_id,
+                payload={
+                    **prior_wip_summary,
+                    "context_injected": bool(prior_wip),
+                },
             )
-        except Exception as exc:
-            if fixed_turn is not None:
-                return self._fixed_control_failure_response(
-                    accepted=fixed_turn,
-                    started=started,
-                    operation="Provider construction",
-                    error=exc,
+            if prior_wip and canonical_recovery_context is None:
+                pcm_runtime_context["prior_wip"] = prior_wip
+                prompt = f"{prompt}\n\n{prior_wip}"
+                self._record_wip_lifecycle(
+                    "wip_journal_context_injected",
+                    request_id=request_id,
+                    payload=prior_wip_summary,
                 )
-            raise
-        if (
-            isinstance(provider, HashiStageProvider)
-            and fixed_turn is not None
-            and self._session_coordinator is not None
-        ):
-            producer_run_claim = self._canonical_pao_run_claim(
-                self._runtime_request_meta(str(request_id or ""))
-            )
-            if producer_run_claim is None:
-                self.logger.warning(
-                    "HERV3 provider checkpoint producer authority is unavailable "
-                    "request=%s; continuation evidence will remain unavailable",
-                    str(request_id or ""),
+            elif prior_wip and canonical_recovery_context is not None:
+                self._record_wip_lifecycle(
+                    "wip_journal_shadow_context_suppressed",
+                    request_id=request_id,
+                    payload=prior_wip_summary,
                 )
-            steer_adopted = (
-                str(request_id or "") in self._steer_continuation_tracking()
+            habit_config = self._habit_meditation_config()
+            habit_request_eligible = self._habit_request_eligible(request_id)
+            if habit_config.enabled and not habit_request_eligible:
+                self.logger.info(
+                    "HERV3 Habit pipeline skipped by request eligibility: request=%s",
+                    request_id,
+                )
+            runtime_context = self._runtime_context()
+            voice_manager = getattr(runtime_context, "voice_manager", None)
+            native_enabled = getattr(voice_manager, "native_audio_enabled", None)
+            request_metadata = request_meta.get("request_metadata")
+            terminal = str(
+                request_meta.get("session_surface")
+                or (
+                    request_metadata.get("session_surface")
+                    if isinstance(request_metadata, Mapping)
+                    else ""
+                )
+                or ""
+            ).strip().casefold()
+            policy_resolver = getattr(
+                voice_manager, "native_policy_for_terminal", None
             )
-            self._steer_continuation_tracking().discard(str(request_id or ""))
-            successor_turn = canonical_recovery_context is not None and not permission_exact_continuation
-            provider.bind_provider_context(
-                observer=lambda checkpoint: (
-                    self._session_coordinator.record_provider_context_checkpoint(
-                        fixed_turn,
-                        {
-                            **dict(checkpoint),
-                            "effort": effort_resolution.effective.value,
-                            "producer_run_claim": producer_run_claim,
-                        },
+            native_policy = (
+                policy_resolver(terminal)
+                if callable(policy_resolver)
+                else getattr(voice_manager, "native_policy", None)
+            )
+            voice_enabled = False
+            if callable(native_enabled):
+                try:
+                    voice_enabled = bool(native_enabled(terminal))
+                except TypeError:
+                    voice_enabled = bool(native_enabled())
+            # Preserve the effective text main route before a voice-only override.
+            # Voice transport changes do not themselves replace the main model.
+            main_route_profile = None
+            if fixed_turn is not None and self._session_coordinator is not None:
+                try:
+                    main_route_profile = turn_config.profile_for_route(Route.DIRECT)
+                except Exception as exc:
+                    turn_closed = True
+                    return self._fixed_control_failure_response(
+                        accepted=fixed_turn, started=started,
+                        operation="main route resolution", error=exc,
                     )
-                ),
-                recovery=private_provider_context,
-                resume_pending_tools=not steer_adopted and not successor_turn,
-                successor_turn=successor_turn,
-                pcm_delta=recovery_pcm_delta,
-            )
-            successor_binder = getattr(permission_execution, "bind_successor_provider_context", None)
             if (
-                canonical_recovery_context is not None
-                and not permission_exact_continuation
-                and private_provider_context is not None
-                and callable(successor_binder)
+                request_content_is_voice_origin(request_content)
+                and voice_enabled
             ):
-                successor_binder(
-                    private_provider_context,
+                try:
+                    turn_config = turn_config.activate_voice_origin(
+                        native_policy if isinstance(native_policy, Mapping) else None
+                    )
+                except HERv2ConfigurationError as exc:
+                    if fixed_turn is not None and self._session_coordinator is not None:
+                        self._session_coordinator.complete(
+                            fixed_turn,
+                            assistant_text="",
+                            error_text=f"Invalid native voice route: {exc}",
+                        )
+                        turn_closed = True
+                    return BackendResponse(
+                        text="",
+                        duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                        error=f"Invalid native voice route: {exc}",
+                        is_success=False,
+                        error_code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR.value,
+                        error_retryable=False,
+                    )
+            if fixed_turn is not None and self._session_coordinator is not None:
+                try:
+                    route_snapshot = {
+                        "routing_mode": turn_config.routing_mode,
+                        "effort": effort_resolution.effective.value,
+                        "main_route": {
+                            "provider": main_route_profile.engine,
+                            "model": main_route_profile.model,
+                        },
+                        "profiles": [
+                            {
+                                "name": profile.name,
+                                "provider": profile.engine,
+                                "model": profile.model,
+                                "reasoning": profile.reasoning,
+                            }
+                            for profile in turn_config.all_provider_profiles()
+                        ],
+                        "routes": {
+                            route.value: {
+                                "provider": profile.engine,
+                                "model": profile.model,
+                                "reasoning": profile.reasoning,
+                            }
+                            for route in Route
+                            for profile in (turn_config.profile_for_route(route),)
+                        },
+                        "voice_origin_active": bool(turn_config.voice_origin_active),
+                    }
+                    frozen_route = self._session_coordinator.store.freeze_turn_routing(
+                        session_id=fixed_turn.session_id,
+                        turn_id=fixed_turn.turn_id,
+                        routing_revision=turn_config.routing_revision,
+                        capability_revision=turn_config.capability_revision,
+                        pricing_revision=turn_config.pricing_revision,
+                        route_snapshot=route_snapshot,
+                    )
+                except Exception as exc:
+                    turn_closed = True
+                    return self._fixed_control_failure_response(
+                        accepted=fixed_turn,
+                        started=started,
+                        operation="route freeze",
+                        error=exc,
+                    )
+                if frozen_route.get("rebuild_from_checkpoint"):
+                    checkpoint = dict(frozen_route.get("checkpoint") or {})
+                    checkpoint.pop("recent_settled_exchanges", None)
+                    checkpoint_view = bounded_prompt_projection(checkpoint)
+                    pcm_runtime_context["settled_checkpoint"] = checkpoint_view
+                    prompt += (
+                        "\n\n--- HER PROVIDER CONTEXT REBUILD — SETTLED CHECKPOINT ---\n\n"
+                        "The provider/model route changed for this Turn. Continue the same "
+                        "HER Session from this settled checkpoint; the recent settled "
+                        "exchanges are already materialised above. This checkpoint is "
+                        "context, not a new user request.\n\n"
+                        + json.dumps(
+                            checkpoint_view,
+                            ensure_ascii=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        )
+                    )
+            try:
+                provider = self._new_stage_provider(
+                    on_stream_event=on_stream_event,
+                    silent=silent,
+                    usage_observer=(
+                        self._fixed_provider_usage_observer(
+                            accepted=fixed_turn,
+                            turn_config=turn_config,
+                        )
+                        if fixed_turn is not None
+                        else None
+                    ),
+                    default_recovery_kind=(
+                        "active_turn_recovery:"
+                        + str(
+                            canonical_recovery_context.get("recovery_disposition")
+                            or "unknown"
+                        ).casefold()
+                        if canonical_recovery_context is not None
+                        else "none"
+                    ),
+                )
+            except Exception as exc:
+                if fixed_turn is not None:
+                    turn_closed = True
+                    return self._fixed_control_failure_response(
+                        accepted=fixed_turn,
+                        started=started,
+                        operation="Provider construction",
+                        error=exc,
+                    )
+                raise
+            if (
+                isinstance(provider, HashiStageProvider)
+                and fixed_turn is not None
+                and self._session_coordinator is not None
+            ):
+                producer_run_claim = self._canonical_pao_run_claim(
+                    self._runtime_request_meta(str(request_id or ""))
+                )
+                if producer_run_claim is None:
+                    self.logger.warning(
+                        "HERV3 provider checkpoint producer authority is unavailable "
+                        "request=%s; continuation evidence will remain unavailable",
+                        str(request_id or ""),
+                    )
+                steer_adopted = (
+                    str(request_id or "") in self._steer_continuation_tracking()
+                )
+                self._steer_continuation_tracking().discard(str(request_id or ""))
+                successor_turn = canonical_recovery_context is not None and not permission_exact_continuation
+                provider.bind_provider_context(
+                    observer=lambda checkpoint: (
+                        self._session_coordinator.record_provider_context_checkpoint(
+                            fixed_turn,
+                            {
+                                **dict(checkpoint),
+                                "effort": effort_resolution.effective.value,
+                                "producer_run_claim": producer_run_claim,
+                            },
+                        )
+                    ),
+                    recovery=private_provider_context,
                     resume_pending_tools=not steer_adopted and not successor_turn,
+                    successor_turn=successor_turn,
                     pcm_delta=recovery_pcm_delta,
                 )
-        if permission_execution is not None:
-            permission_execution.bind_provider(provider)
-        runtime_config = replace(
-            turn_config,
-            # The shared /timeout command is idle-only.  Bind its live value
-            # into the actual HERV3 runtime instead of leaving an unrelated
-            # outer adapter setting that cannot affect execution.
-            user_idle_timeout_s=float(self.IDLE_TIMEOUT_SEC),
-            meditation_enabled=(
-                habit_config.enabled
-                and habit_request_eligible
-                and not self._v2_config.shadow_mode
-            ),
-        )
-        meditation_routing_target: dict[str, str | None] = {}
-        if runtime_config.meditation_enabled:
-            meditation_profile = runtime_config.profile_for(Stage.MEDITATION)
-            meditation_routing_target = {
-                "provider": meditation_profile.engine,
-                "model": meditation_profile.model,
-                "reasoning": meditation_profile.reasoning,
-            }
-        turn_learning = (
-            self._learning.bind_turn(
-                learning_eligible=habit_request_eligible,
-                notification_context=self._habit_notification_context(
-                    request_id, silent=silent
-                ),
-                routing_target=meditation_routing_target or None,
-            )
-            if self._learning is not None
-            else None
-        )
-        delivery = _AdapterDelivery(
-            on_stream_event,
-            allow_immediate_response=(
-                not silent
-                # HERV3 owns presentation in both of its supported foreground
-                # modes. Wrapper/audit/dual-brain modes retain their separate
-                # final-presentation owners.
-                and str(getattr(self._backend_manager(), "agent_mode", "flex"))
-                .strip()
-                .lower()
-                in {"flex", "fixed"}
-                # A callback must explicitly prove it can promote, replace, or
-                # discard the provisional message after authoritative Triage.
-                # Ordinary Telegram callbacks therefore stay on the single
-                # final-response path and cannot duplicate a direct answer.
-                and bool(
-                    getattr(
-                        on_stream_event,
-                        "supports_initial_resolution",
-                        False,
+                successor_binder = getattr(permission_execution, "bind_successor_provider_context", None)
+                if (
+                    canonical_recovery_context is not None
+                    and not permission_exact_continuation
+                    and private_provider_context is not None
+                    and callable(successor_binder)
+                ):
+                    successor_binder(
+                        private_provider_context,
+                        resume_pending_tools=not steer_adopted and not successor_turn,
+                        pcm_delta=recovery_pcm_delta,
                     )
-                )
-            ),
-        )
-        configured_packager = None
-        persona_source = None
-        if isinstance(provider, HashiStageProvider):
-            persona_source = her_persona.load_persona_packaging_source(
-                self.config.system_md,
-                display_name=(self._extra.get("display_name") or self.config.name),
+            if permission_execution is not None:
+                permission_execution.bind_provider(provider)
+            runtime_config = replace(
+                turn_config,
+                # The shared /timeout command is idle-only.  Bind its live value
+                # into the actual HERV3 runtime instead of leaving an unrelated
+                # outer adapter setting that cannot affect execution.
+                user_idle_timeout_s=float(self.IDLE_TIMEOUT_SEC),
+                meditation_enabled=(
+                    habit_config.enabled
+                    and habit_request_eligible
+                    and not self._v2_config.shadow_mode
+                ),
             )
-            configured_packager = _ConfiguredPersonaPackager(
-                provider=provider,
-                profile=runtime_config.profile_for(Stage.IMMEDIATE_RESPONSE),
-                source=persona_source,
-                request_id=request_id,
-                logger=self.logger,
-            )
-
-        final_style = None
-        final_style_settings = self._final_style_settings()
-        if final_style_settings.enabled:
-            final_style = getattr(
-                self.config, "_her_v2_final_style_renderer", None
-            )
-            if (
-                final_style is None
-                and isinstance(provider, HashiStageProvider)
-                and persona_source is not None
-            ):
-                final_style = _ConfiguredFinalStyleRenderer(
-                    provider=provider,
-                    profile=self._final_style_profile(
-                        runtime_config, final_style_settings
+            meditation_routing_target: dict[str, str | None] = {}
+            if runtime_config.meditation_enabled:
+                meditation_profile = runtime_config.profile_for(Stage.MEDITATION)
+                meditation_routing_target = {
+                    "provider": meditation_profile.engine,
+                    "model": meditation_profile.model,
+                    "reasoning": meditation_profile.reasoning,
+                }
+            turn_learning = (
+                self._learning.bind_turn(
+                    learning_eligible=habit_request_eligible,
+                    notification_context=self._habit_notification_context(
+                        request_id, silent=silent
                     ),
+                    routing_target=meditation_routing_target or None,
+                )
+                if self._learning is not None
+                else None
+            )
+            delivery = _AdapterDelivery(
+                on_stream_event,
+                allow_immediate_response=(
+                    not silent
+                    # HERV3 owns presentation in both of its supported foreground
+                    # modes. Wrapper/audit/dual-brain modes retain their separate
+                    # final-presentation owners.
+                    and str(getattr(self._backend_manager(), "agent_mode", "flex"))
+                    .strip()
+                    .lower()
+                    in {"flex", "fixed"}
+                    # A callback must explicitly prove it can promote, replace, or
+                    # discard the provisional message after authoritative Triage.
+                    # Ordinary Telegram callbacks therefore stay on the single
+                    # final-response path and cannot duplicate a direct answer.
+                    and bool(
+                        getattr(
+                            on_stream_event,
+                            "supports_initial_resolution",
+                            False,
+                        )
+                    )
+                ),
+            )
+            configured_packager = None
+            persona_source = None
+            if isinstance(provider, HashiStageProvider):
+                persona_source = her_persona.load_persona_packaging_source(
+                    self.config.system_md,
+                    display_name=(self._extra.get("display_name") or self.config.name),
+                )
+                configured_packager = _ConfiguredPersonaPackager(
+                    provider=provider,
+                    profile=runtime_config.profile_for(Stage.IMMEDIATE_RESPONSE),
                     source=persona_source,
                     request_id=request_id,
                     logger=self.logger,
-                    preferences=final_style_policy.style_guidance(
-                        final_style_settings
-                    ),
                 )
 
-        commentary = getattr(self.config, "_her_v2_commentary_port", None)
-        commentary_packager = getattr(self.config, "_her_v2_persona_packager", None)
-        if commentary_packager is None:
-            commentary_packager = configured_packager
-        from orchestrator import telegram_stream_policy
-
-        commentary_mode = telegram_stream_policy.get_commentary_mode(self.config)
-        # Local-inference providers present only the PCM prompt; the Persona
-        # modes degrade to objective raw for the actual Provider Profile.
-        from adapters.her_v2_provider import effective_commentary_mode
-
-        try:
-            primary_profile = runtime_config.profile_for(Stage.IMMEDIATE_RESPONSE)
-        except Exception:
-            primary_profile = None
-        commentary_mode = effective_commentary_mode(commentary_mode, primary_profile)
-        if isinstance(provider, HashiStageProvider):
-            provider._commentary_mode = commentary_mode
-        if commentary is None and commentary_packager is not None:
-            if commentary_mode == "off":
-                # Truly end-to-end off: no pipeline, so no Persona packager call
-                # and no provider-authored commentary delivery.
-                commentary = NullCommentaryPort()
-            elif commentary_mode in {"raw", "original"}:
-                # The main model already authored its own progress text (raw =
-                # objective, original = Persona-styled); never re-package it.
-                commentary = PersonaCommentaryPipeline(
-                    packager=commentary_packager,
-                    delivery=delivery,
-                    stage_authored_persona_stages=frozenset(COMMENTARY_STAGES),
+            final_style = None
+            final_style_settings = self._final_style_settings()
+            if final_style_settings.enabled:
+                final_style = getattr(
+                    self.config, "_her_v2_final_style_renderer", None
                 )
-            else:  # packaged
-                commentary = PersonaCommentaryPipeline(
-                    packager=commentary_packager,
-                    delivery=delivery,
-                    stage_authored_persona_stages=frozenset(),
-                )
-        turn_services = None
-        if isinstance(provider, HashiStageProvider):
-            from orchestrator.her_v2.turn_services import TurnServices
-
-            turn_services = TurnServices(
-                turn_id=(fixed_turn.turn_id if fixed_turn is not None else request_id),
-                downstream=commentary,
-                commentary_interval_s=runtime_config.commentary_interval_s,
-            )
-            provider.bind_commentary_port(turn_services)
-            provider.bind_turn_services(turn_services)
-
-        required_persona = getattr(
-            self.config, "_her_v2_required_persona_renderer", None
-        )
-        if required_persona is None and callable(
-            getattr(commentary_packager, "render", None)
-        ):
-            required_persona = commentary_packager
-        if required_persona is None:
-            required_persona = configured_packager
-        execution_provider = _ExecutionStageCompactionProvider(
-            provider,
-            lambda: self._schedule_execution_stage_compaction(request_id),
-        )
-        if str(request_meta.get("source") or "").strip().casefold() == "bridge:hchat-draft":
-            execution_provider = _HChatDraftToolProvider(execution_provider)
-        habit_advisor = (
-            turn_learning
-            if not habit_request_eligible
-            else (getattr(self.config, "_her_v2_habit_advisor", None) or turn_learning)
-        )
-        from orchestrator.fresh_context import habit_context_suppressed
-
-        if habit_context_suppressed(self._runtime_context()):
-            habit_advisor = None
-        runtime = HERv2Runtime(
-            config=runtime_config,
-            provider=execution_provider,
-            ledger_store=self._ledger_store,
-            audit_log=self._audit_log,
-            delivery=delivery,
-            commentary=(turn_services or commentary),
-            required_persona=required_persona,
-            final_style=final_style,
-            habits=habit_advisor,
-            meditation=(
-                turn_learning
-                if not habit_request_eligible
-                else (
-                    getattr(self.config, "_her_v2_meditation_runner", None)
-                    or turn_learning
-                )
-            ),
-            dream=getattr(self.config, "_her_v2_dream_maintainer", None),
-            logger=self.logger,
-            retry_policy=self._provider_retry_policy(),
-            workzone_ref=str(self.effective_workdir.resolve()),
-            skills_catalogue=self._direct_skill_catalogue(),
-            capability_cache_path=self._model_capability_cache_path(),
-            pcm_input={
-                **(
-                    dict(fixed_turn.pcm_input)
-                    if fixed_turn is not None
-                    else {
-                        "sections": [],
-                        "history": [],
-                        "current_request": original_request,
-                    }
-                ),
-                "runtime_context": pcm_runtime_context,
-            },
-            turn_services=turn_services,
-        )
-        if wip_journal is not None:
-            self._wip_active_journals[request_ref] = wip_journal
-        if fixed_turn is not None:
-            self._canonical_active_turns[request_ref] = fixed_turn
-        self._active_runtimes[request_id] = runtime
-        try:
-            if permission_execution is not None:
-                result = await permission_execution.run(
-                    runtime, prompt, request_id, effort=effort_resolution.effective,
-                    request_content=request_content,
-                    request_mode=str(request_meta.get("request_mode") or "text"),
-                )
-            else:
-                result = await runtime.run_turn(
-                    prompt,
-                    request_id,
-                    effort=effort_resolution.effective,
-                    request_content=request_content,
-                    request_mode=str(request_meta.get("request_mode") or "text"),
-                )
-        except asyncio.CancelledError:
-            try:
-                self._persist_fixed_provider_usage(
-                    accepted=fixed_turn,
-                    provider=provider,
-                    turn_config=turn_config,
-                )
-            except Exception as usage_error:
-                self.logger.error(
-                    "HERV3 cancellation usage persistence failed: %s",
-                    type(usage_error).__name__,
-                )
-            finally:
-                if fixed_turn is not None and self._session_coordinator is not None:
-                    self._close_interrupted_fixed_turn(
-                        fixed_turn,
+                if (
+                    final_style is None
+                    and isinstance(provider, HashiStageProvider)
+                    and persona_source is not None
+                ):
+                    final_style = _ConfiguredFinalStyleRenderer(
+                        provider=provider,
+                        profile=self._final_style_profile(
+                            runtime_config, final_style_settings
+                        ),
+                        source=persona_source,
                         request_id=request_id,
-                        fallback_reason="HASHI cancelled the active HER turn.",
-                    )
-            raise
-        except BaseException as exc:
-            if permission_execution is not None and permission_execution.owner.is_park(exc):
-                self._persist_fixed_provider_usage(
-                    accepted=fixed_turn, provider=provider, turn_config=turn_config,
-                )
-                permission_execution.owner.capture(
-                    request_id, exc, self._session_coordinator, fixed_turn,
-                )
-                raise
-            usage_error_text = ""
-            try:
-                self._persist_fixed_provider_usage(
-                    accepted=fixed_turn,
-                    provider=provider,
-                    turn_config=turn_config,
-                )
-            except Exception as usage_error:
-                usage_error_text = (
-                    f"; provider usage persistence failed: "
-                    f"{type(usage_error).__name__}"
-                )
-            finally:
-                if fixed_turn is not None and self._session_coordinator is not None:
-                    self._session_coordinator.complete(
-                        fixed_turn,
-                        assistant_text="",
-                        error_text=(
-                            f"{type(exc).__name__}: {exc}{usage_error_text}"
+                        logger=self.logger,
+                        preferences=final_style_policy.style_guidance(
+                            final_style_settings
                         ),
                     )
-            raise
-        finally:
-            if turn_services is not None:
-                await turn_services.close()
-            self._active_runtimes.pop(request_id, None)
-            self._wip_active_journals.pop(request_ref, None)
-            self._canonical_active_turns.pop(request_ref, None)
-        ledger_status = str(result.ledger.get("status") or "").upper()
-        turn_closed = False
-        try:
+
+            commentary = getattr(self.config, "_her_v2_commentary_port", None)
+            commentary_packager = getattr(self.config, "_her_v2_persona_packager", None)
+            if commentary_packager is None:
+                commentary_packager = configured_packager
+            from orchestrator import telegram_stream_policy
+
+            commentary_mode = telegram_stream_policy.get_commentary_mode(self.config)
+            # Local-inference providers present only the PCM prompt; the Persona
+            # modes degrade to objective raw for the actual Provider Profile.
+            from adapters.her_v2_provider import effective_commentary_mode
+
+            try:
+                primary_profile = runtime_config.profile_for(Stage.IMMEDIATE_RESPONSE)
+            except Exception:
+                primary_profile = None
+            commentary_mode = effective_commentary_mode(commentary_mode, primary_profile)
+            if isinstance(provider, HashiStageProvider):
+                provider._commentary_mode = commentary_mode
+            if commentary is None and commentary_packager is not None:
+                if commentary_mode == "off":
+                    # Truly end-to-end off: no pipeline, so no Persona packager call
+                    # and no provider-authored commentary delivery.
+                    commentary = NullCommentaryPort()
+                elif commentary_mode in {"raw", "original"}:
+                    # The main model already authored its own progress text (raw =
+                    # objective, original = Persona-styled); never re-package it.
+                    commentary = PersonaCommentaryPipeline(
+                        packager=commentary_packager,
+                        delivery=delivery,
+                        stage_authored_persona_stages=frozenset(COMMENTARY_STAGES),
+                    )
+                else:  # packaged
+                    commentary = PersonaCommentaryPipeline(
+                        packager=commentary_packager,
+                        delivery=delivery,
+                        stage_authored_persona_stages=frozenset(),
+                    )
+            turn_services = None
+            if isinstance(provider, HashiStageProvider):
+                from orchestrator.her_v2.turn_services import TurnServices
+
+                turn_services = TurnServices(
+                    turn_id=(fixed_turn.turn_id if fixed_turn is not None else request_id),
+                    downstream=commentary,
+                    commentary_interval_s=runtime_config.commentary_interval_s,
+                )
+                provider.bind_commentary_port(turn_services)
+                provider.bind_turn_services(turn_services)
+
+            required_persona = getattr(
+                self.config, "_her_v2_required_persona_renderer", None
+            )
+            if required_persona is None and callable(
+                getattr(commentary_packager, "render", None)
+            ):
+                required_persona = commentary_packager
+            if required_persona is None:
+                required_persona = configured_packager
+            execution_provider = _ExecutionStageCompactionProvider(
+                provider,
+                lambda: self._schedule_execution_stage_compaction(request_id),
+            )
+            if str(request_meta.get("source") or "").strip().casefold() == "bridge:hchat-draft":
+                execution_provider = _HChatDraftToolProvider(execution_provider)
+            habit_advisor = (
+                turn_learning
+                if not habit_request_eligible
+                else (getattr(self.config, "_her_v2_habit_advisor", None) or turn_learning)
+            )
+            from orchestrator.fresh_context import habit_context_suppressed
+
+            if habit_context_suppressed(self._runtime_context()):
+                habit_advisor = None
+            runtime = HERv2Runtime(
+                config=runtime_config,
+                provider=execution_provider,
+                ledger_store=self._ledger_store,
+                audit_log=self._audit_log,
+                delivery=delivery,
+                commentary=(turn_services or commentary),
+                required_persona=required_persona,
+                final_style=final_style,
+                habits=habit_advisor,
+                meditation=(
+                    turn_learning
+                    if not habit_request_eligible
+                    else (
+                        getattr(self.config, "_her_v2_meditation_runner", None)
+                        or turn_learning
+                    )
+                ),
+                dream=getattr(self.config, "_her_v2_dream_maintainer", None),
+                logger=self.logger,
+                retry_policy=self._provider_retry_policy(),
+                workzone_ref=str(self.effective_workdir.resolve()),
+                skills_catalogue=self._direct_skill_catalogue(),
+                capability_cache_path=self._model_capability_cache_path(),
+                pcm_input={
+                    **(
+                        dict(fixed_turn.pcm_input)
+                        if fixed_turn is not None
+                        else {
+                            "sections": [],
+                            "history": [],
+                            "current_request": original_request,
+                        }
+                    ),
+                    "runtime_context": pcm_runtime_context,
+                },
+                turn_services=turn_services,
+            )
+            if wip_journal is not None:
+                self._wip_active_journals[request_ref] = wip_journal
+            if fixed_turn is not None:
+                self._canonical_active_turns[request_ref] = fixed_turn
+            self._active_runtimes[request_id] = runtime
+            try:
+                if permission_execution is not None:
+                    result = await permission_execution.run(
+                        runtime, prompt, request_id, effort=effort_resolution.effective,
+                        request_content=request_content,
+                        request_mode=str(request_meta.get("request_mode") or "text"),
+                    )
+                else:
+                    result = await runtime.run_turn(
+                        prompt,
+                        request_id,
+                        effort=effort_resolution.effective,
+                        request_content=request_content,
+                        request_mode=str(request_meta.get("request_mode") or "text"),
+                    )
+            except asyncio.CancelledError:
+                try:
+                    self._persist_fixed_provider_usage(
+                        accepted=fixed_turn,
+                        provider=provider,
+                        turn_config=turn_config,
+                    )
+                except Exception as usage_error:
+                    self.logger.error(
+                        "HERV3 cancellation usage persistence failed: %s",
+                        type(usage_error).__name__,
+                    )
+                finally:
+                    if fixed_turn is not None and self._session_coordinator is not None:
+                        self._close_interrupted_fixed_turn(
+                            fixed_turn,
+                            request_id=request_id,
+                            fallback_reason="HASHI cancelled the active HER turn.",
+                        )
+                        turn_closed = True
+                raise
+            except BaseException as exc:
+                if permission_execution is not None and permission_execution.owner.is_park(exc):
+                    self._persist_fixed_provider_usage(
+                        accepted=fixed_turn, provider=provider, turn_config=turn_config,
+                    )
+                    permission_execution.owner.capture(
+                        request_id, exc, self._session_coordinator, fixed_turn,
+                    )
+                    # A parked Turn keeps its durable row on purpose so the
+                    # permission continuation can resume it.
+                    turn_parked = True
+                    raise
+                usage_error_text = ""
+                try:
+                    self._persist_fixed_provider_usage(
+                        accepted=fixed_turn,
+                        provider=provider,
+                        turn_config=turn_config,
+                    )
+                except Exception as usage_error:
+                    usage_error_text = (
+                        f"; provider usage persistence failed: "
+                        f"{type(usage_error).__name__}"
+                    )
+                finally:
+                    if fixed_turn is not None and self._session_coordinator is not None:
+                        self._session_coordinator.complete(
+                            fixed_turn,
+                            assistant_text="",
+                            error_text=(
+                                f"{type(exc).__name__}: {exc}{usage_error_text}"
+                            ),
+                        )
+                        turn_closed = True
+                raise
+            finally:
+                # Async cleanup may itself be cancelled or fail; the request
+                # bookkeeping below must still run, and the accepted Turn is
+                # settled by the guard that wraps this whole request.
+                try:
+                    if turn_services is not None:
+                        await turn_services.close()
+                finally:
+                    self._active_runtimes.pop(request_id, None)
+                    self._wip_active_journals.pop(request_ref, None)
+                    self._canonical_active_turns.pop(request_ref, None)
+            ledger_status = str(result.ledger.get("status") or "").upper()
             if wip_journal is not None:
                 final_wip_summary = wip_journal.activity_summary()
                 if fixed_turn is not None and self._session_coordinator is not None:
@@ -3158,28 +3212,14 @@ class HERv2Adapter(BaseBackend):
                 content=tuple(result.content),
             )
         finally:
-            # Safety net: whatever the post-run bookkeeping does, an accepted
-            # fixed Turn must never stay durably active.  Parked turns raise
-            # inside the run_turn block above, so they never reach here.
-            if (
-                fixed_turn is not None
-                and self._session_coordinator is not None
-                and not turn_closed
-            ):
-                try:
-                    self._session_coordinator.complete(
-                        fixed_turn,
-                        assistant_text="",
-                        error_text=(
-                            "Post-turn finalisation failed; the fixed "
-                            "turn was closed by the safety guard."
-                        ),
-                    )
-                except Exception as close_error:
-                    self.logger.error(
-                        "HERV3 fixed-turn safety close failed: %s",
-                        type(close_error).__name__,
-                    )
+            # Safety net: whatever failed above, an accepted Turn must never
+            # stay durably active.  Parked Turns keep their durable row on
+            # purpose, and duplicated requests never reach this guard.
+            if not turn_closed and not turn_parked:
+                self._close_accepted_turn_after_failure(
+                    fixed_turn,
+                    "post-turn finalisation",
+                )
 
     def record_transport_delivery_receipt(
         self,
