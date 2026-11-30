@@ -14,11 +14,17 @@ Design notes:
 * One invocation produces at most one scheduled action.  While a countdown is
   live, a repeated or retried invocation never reaches the OS again, so a
   network timeout or a frontend retry cannot produce a second restart.
-* The live countdown is a property of the host, not of one Agent: the record
-  lives outside any single Agent runtime, so a cancel issued from another
-  Agent of the same instance still refers to the same countdown.  Windows'
-  ``/a`` aborts whatever shut down the machine last, so HASHI only sends it
-  when its own record proves the countdown it is cancelling is HASHI's.
+* The live countdown is a property of the host, not of one Agent.  Each Agent
+  runs in its own Function Worker process, so the record cannot live in this
+  module's memory: it is one file in the instance state directory, and every
+  schedule, cancel and status check takes a cross-process lock on it before it
+  decides anything.  A cancel issued from another Agent of the same instance
+  therefore refers to the same countdown, and two Workers cannot each schedule
+  one.  Windows' ``/a`` aborts whatever shut down the machine last, so HASHI
+  only sends it when its own record proves the countdown is HASHI's.
+* The recorded deadline starts when Windows *accepted* the countdown, not when
+  the command arrived: a Worker that queued before the OS call must not make
+  HASHI believe the window closed while Windows is still counting down.
 * The whole argument list is validated before anything is scheduled: zero
   arguments (default buffer) or exactly one recognised argument, never a
   valid first argument followed by leftovers.
@@ -31,18 +37,31 @@ Design notes:
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import subprocess
 import sys
 import time
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from uuid import uuid4
 
 from orchestrator import ui_language
 from orchestrator.command_registry import RuntimeCommand
+from orchestrator.kernel_process import canonical_instance_home, instance_runtime_dir
+
+try:  # Windows native runtime
+    import msvcrt
+except ModuleNotFoundError:  # pragma: no cover - POSIX runtimes have no msvcrt
+    msvcrt = None
+
+try:  # POSIX runtimes
+    import fcntl
+except ModuleNotFoundError:  # pragma: no cover - Windows native runtime has no fcntl
+    fcntl = None
 
 DEFAULT_BUFFER_SECONDS = 10
 MIN_BUFFER_SECONDS = 5
@@ -61,10 +80,20 @@ ERROR_INVALID_PARAMETER = 87
 ERROR_SHUTDOWN_IN_PROGRESS = 1116
 ERROR_SHUTDOWN_IS_SCHEDULED = 1190
 
-# One host, one countdown: every Agent of this instance shares this record, so a
-# cancel from any of them refers to the same scheduled action.
-_HOST_STATE: dict[str, Any] = {}
+# One host, one countdown.  The record lives in the instance state directory, so
+# every Function Worker of this instance sees the same one and a cancel from any
+# Agent refers to the same scheduled action.
+STATE_VERSION = 1
+STATE_FILENAME = "host_power_countdown.json"
+LOCK_FILENAME = "host_power_countdown.lock"
+LOCK_WAIT_SECONDS = 20.0
+LOCK_POLL_SECONDS = 0.02
+
 _HOST_LOCK: asyncio.Lock | None = None
+
+
+class _HostStateBusy(RuntimeError):
+    """Another process kept the host power state lock past the wait budget."""
 
 
 def _platform() -> str:
@@ -73,8 +102,14 @@ def _platform() -> str:
     return sys.platform
 
 
-def _monotonic() -> float:
-    return time.monotonic()
+def _wall_clock() -> float:
+    """The host-wide clock the shared countdown record is measured against.
+
+    Wall-clock (not per-process monotonic) keeps the deadline meaningful for a
+    record written by one Worker and read by another.
+    """
+
+    return time.time()
 
 
 def _shutdown_exe() -> str:
@@ -121,24 +156,115 @@ def _lock() -> asyncio.Lock:
     return _HOST_LOCK
 
 
+def _state_dir() -> Path:
+    """The instance-wide state directory every Function Worker shares."""
+
+    code_root = Path(__file__).resolve().parents[2]
+    return instance_runtime_dir(canonical_instance_home(code_root))
+
+
+def _state_path() -> Path:
+    return _state_dir() / STATE_FILENAME
+
+
+def _lock_path() -> Path:
+    return _state_dir() / LOCK_FILENAME
+
+
+@contextmanager
+def _host_state_lock() -> Iterator[None]:
+    """Serialise schedule/cancel decisions across every Worker of the instance.
+
+    The lock is a file lock, so it is held against other processes, not just
+    other tasks of this one.  Waiting is bounded: a caller that cannot get in
+    must not guess what the host is doing, and never reaches the OS.
+    """
+
+    if fcntl is None and msvcrt is None:  # pragma: no cover - no known runtime
+        raise _HostStateBusy("host power state locking is unavailable")
+
+    path = _lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    try:
+        if path.stat().st_size == 0:
+            handle.write(b"\0")
+            handle.flush()
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                handle.seek(0)
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise _HostStateBusy(
+                        f"host power state lock not acquired within {LOCK_WAIT_SECONDS:.0f}s"
+                    ) from exc
+                time.sleep(LOCK_POLL_SECONDS)
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                handle.seek(0)
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                else:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        handle.close()
+
+
+def _read_record() -> dict[str, Any] | None:
+    """Read the shared record; a missing or unusable file means "no countdown"."""
+
+    try:
+        raw = _state_path().read_text(encoding="utf-8")
+    except OSError:  # missing, unreadable or locked: no countdown is proven
+        return None
+    try:
+        record = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("version") != STATE_VERSION:
+        return None
+    if not isinstance(record.get("deadline"), (int, float)):
+        return None
+    if not isinstance(record.get("action"), str):
+        return None
+    return record
+
+
+def _write_record(record: dict[str, Any]) -> None:
+    path = _state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
+    try:
+        temporary.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _remove_record() -> None:
+    with suppress(OSError):
+        _state_path().unlink()
+
+
 def _pending() -> dict[str, Any] | None:
-    pending = _HOST_STATE.get("pending")
-    return pending if isinstance(pending, dict) else None
+    """The shared record as it stands; callers that act on it hold the lock."""
 
-
-def _set_pending(record: dict[str, Any]) -> None:
-    _HOST_STATE["pending"] = record
-
-
-def _clear_pending() -> None:
-    _HOST_STATE.pop("pending", None)
+    return _read_record()
 
 
 def _reset_host_state() -> None:
     """Drop the host record; tests use it so one case cannot leak into another."""
 
     global _HOST_LOCK
-    _HOST_STATE.clear()
+    _remove_record()
     if _HOST_LOCK is not None and not _HOST_LOCK.locked():
         # A lock is bound to the loop that first made it wait; tests run one
         # loop per case, so an idle lock is released with the record.
@@ -146,12 +272,15 @@ def _reset_host_state() -> None:
 
 
 def _live_pending(now: float) -> dict[str, Any] | None:
-    pending = _pending()
-    if pending and float(pending.get("deadline", 0.0)) > now:
-        return pending
-    if pending:
-        # The countdown we recorded has already elapsed; it is not ours any more.
-        _clear_pending()
+    """The countdown still running at ``now``; the caller holds the host lock."""
+
+    record = _read_record()
+    if record is None:
+        return None
+    if float(record["deadline"]) > now:
+        return record
+    # The countdown we recorded has already elapsed; it is not ours any more.
+    _remove_record()
     return None
 
 
@@ -261,45 +390,53 @@ def _nothing_in_progress_hint(detail: str) -> bool:
     )
 
 
-async def _schedule_on_host(
+def _schedule_on_host(
     action: str,
     seconds: int,
     command: str,
-    now: float,
     delivery_id: str,
-) -> tuple[str, dict[str, Any]]:
-    """Schedule the OS countdown; the caller already holds the host lock."""
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    """Schedule the OS countdown; the caller already holds the host lock.
 
-    when = (datetime.now().astimezone() + timedelta(seconds=seconds)).strftime("%H:%M:%S")
+    Returns the receipt, the result, and the record to persist when the host
+    really accepted the request (``None`` when nothing was scheduled).
+    """
+
     argv = _build_argv(action, seconds)
     try:
-        code, detail = await asyncio.to_thread(_invoke_shutdown, argv)
+        code, detail = _invoke_shutdown(argv)
     except FileNotFoundError:
         text = _tr("pcpower.error.exe_missing", path=argv[0])
-        return text, _rejected("pc_power_shutdown_exe_missing", text)
+        return text, _rejected("pc_power_shutdown_exe_missing", text), None
     except subprocess.TimeoutExpired:
         text = _tr(
             "pcpower.error.timeout",
             seconds=int(INVOKE_TIMEOUT_SECONDS),
             command=command,
         )
-        return text, _rejected("pc_power_outcome_unknown", text)
+        return text, _rejected("pc_power_outcome_unknown", text), None
     except OSError as exc:
         text = _tr("pcpower.error.invoke_failed", command=command, code="n/a", detail=str(exc))
-        return text, _rejected("pc_power_invoke_failed", text)
+        return text, _rejected("pc_power_invoke_failed", text), None
 
     if code == 0:
-        _set_pending(
-            {
-                "action": action,
-                "seconds": int(seconds),
-                "deadline": now + float(seconds),
-                "effective_at": when,
-                "request_id": delivery_id,
-            }
-        )
+        # The window Windows is counting down starts when it accepted the
+        # request.  Reading the clock *before* the call would start HASHI's
+        # record early and let a cancel be refused while Windows still counts.
+        accepted_at = _wall_clock()
+        when = (datetime.now().astimezone() + timedelta(seconds=seconds)).strftime("%H:%M:%S")
         ack_key = "pcpower.reboot.ack" if action == ACTION_REBOOT else "pcpower.shutdown.ack"
         text = _tr(ack_key, seconds=int(seconds), when=when, command=command)
+        record = {
+            "version": STATE_VERSION,
+            "action": action,
+            "seconds": int(seconds),
+            "scheduled_at": accepted_at,
+            "deadline": accepted_at + float(seconds),
+            "effective_at": when,
+            "request_id": delivery_id,
+            "worker_pid": os.getpid(),
+        }
         return text, {
             "ok": True,
             "action": action,
@@ -308,18 +445,64 @@ async def _schedule_on_host(
             "effective_at": when,
             "cancel_command": f"/{command} cancel",
             "message": text,
-        }
+        }, record
 
     if code == ERROR_SHUTDOWN_IS_SCHEDULED or _already_scheduled_hint(detail):
         text = _tr("pcpower.error.external_scheduled", detail=detail or str(code))
-        return text, _rejected("pc_power_already_scheduled_externally", text)
+        return text, _rejected("pc_power_already_scheduled_externally", text), None
 
     if code == ERROR_ACCESS_DENIED or _permission_hint(detail):
         text = _tr("pcpower.error.permission", command=command, detail=detail or str(code))
-        return text, _rejected("pc_power_permission_required", text)
+        return text, _rejected("pc_power_permission_required", text), None
 
     text = _tr("pcpower.error.invoke_failed", command=command, code=code, detail=detail or "")
-    return text, _rejected("pc_power_failed", text)
+    return text, _rejected("pc_power_failed", text), None
+
+
+def _schedule_with_host_lock(
+    action: str,
+    seconds: int,
+    command: str,
+    delivery_id: str,
+) -> tuple[str, dict[str, Any]]:
+    """Decide and schedule as one cross-process atomic step (runs in a thread)."""
+
+    try:
+        with _host_state_lock():
+            now = _wall_clock()
+            live = _live_pending(now)
+            if live is not None:
+                remaining = max(1, math.ceil(float(live["deadline"]) - now))
+                text = _tr(
+                    "pcpower.already_pending",
+                    action=_action_label(str(live["action"])),
+                    remaining=remaining,
+                    when=str(live.get("effective_at") or ""),
+                    command=_command_for(str(live["action"])),
+                )
+                return text, {
+                    **_rejected("pc_power_already_scheduled", text),
+                    "remaining_seconds": remaining,
+                }
+
+            text, result, record = _schedule_on_host(action, seconds, command, delivery_id)
+            if record is not None:
+                try:
+                    _write_record(record)
+                except OSError as exc:
+                    # Windows took the request; only our record failed.  Saying
+                    # "failed" would hide a live countdown, so say exactly that.
+                    text = _tr(
+                        "pcpower.error.state_unrecorded",
+                        command=command,
+                        detail=str(exc),
+                    )
+                    return text, _rejected("pc_power_state_unrecorded", text)
+            return text, result
+    except _HostStateBusy:
+        # Lock not ours: nothing was attempted, so nothing changed on the host.
+        text = _tr("pcpower.error.host_busy", command=command)
+        return text, _rejected("pc_power_host_busy", text)
 
 
 async def _schedule(
@@ -331,30 +514,16 @@ async def _schedule(
 ) -> dict[str, Any]:
     command = _command_for(action)
     async with _lock():
-        now = _monotonic()
-        live = _live_pending(now)
-        if live is not None:
-            remaining = max(1, math.ceil(float(live["deadline"]) - now))
-            text = _tr(
-                "pcpower.already_pending",
-                action=_action_label(str(live["action"])),
-                remaining=remaining,
-                when=str(live.get("effective_at") or ""),
-                command=_command_for(str(live["action"])),
-            )
-            result = {
-                **_rejected("pc_power_already_scheduled", text),
-                "remaining_seconds": remaining,
-            }
-        else:
-            text, result = await _schedule_on_host(action, seconds, command, now, delivery_id)
+        text, result = await asyncio.to_thread(
+            _schedule_with_host_lock, action, seconds, command, delivery_id
+        )
     # The lock is released before delivery: a slow Telegram send must never
     # hold a cancel out of its countdown window.
     await _reply(runtime, update, text, delivery_id)
     return result
 
 
-async def _cancel_on_host(
+def _cancel_on_host(
     pending: dict[str, Any],
     command: str,
 ) -> tuple[str, dict[str, Any]]:
@@ -362,7 +531,7 @@ async def _cancel_on_host(
 
     pending_action = str(pending.get("action") or "")
     try:
-        code, detail = await asyncio.to_thread(_invoke_shutdown, _build_cancel_argv())
+        code, detail = _invoke_shutdown(_build_cancel_argv())
     except FileNotFoundError:
         text = _tr("pcpower.error.exe_missing", path=_shutdown_exe())
         return text, _rejected("pc_power_shutdown_exe_missing", text)
@@ -378,7 +547,7 @@ async def _cancel_on_host(
         return text, _rejected("pc_power_invoke_failed", text)
 
     if code == 0:
-        _clear_pending()
+        _remove_record()
         text = _tr("pcpower.cancel.ok", action=_action_label(pending_action))
         return text, {
             "ok": True,
@@ -389,7 +558,7 @@ async def _cancel_on_host(
 
     if code == ERROR_SHUTDOWN_IN_PROGRESS or _nothing_in_progress_hint(detail):
         # Windows no longer has it either; forget the stale record and say so.
-        _clear_pending()
+        _remove_record()
         text = _tr("pcpower.cancel.none")
         return text, {
             "ok": True,
@@ -406,6 +575,30 @@ async def _cancel_on_host(
     return text, _rejected("pc_power_cancel_failed", text)
 
 
+def _cancel_with_host_lock(action: str, command: str) -> tuple[str, dict[str, Any]]:
+    """Cancel as one cross-process atomic step (runs in a thread)."""
+
+    try:
+        with _host_state_lock():
+            live = _live_pending(_wall_clock())
+            if live is None:
+                # Windows' ``/a`` aborts whatever countdown exists on the
+                # machine, including one HASHI refused to schedule or never
+                # created.  Without our own live record there is nothing we can
+                # prove is ours, so we do not touch the system at all.
+                text = _tr("pcpower.cancel.none")
+                return text, {
+                    "ok": True,
+                    "action": action,
+                    "cancelled": False,
+                    "message": text,
+                }
+            return _cancel_on_host(live, command)
+    except _HostStateBusy:
+        text = _tr("pcpower.error.host_busy", command=command)
+        return text, _rejected("pc_power_host_busy", text)
+
+
 async def _cancel(
     runtime: Any,
     update: Any,
@@ -414,23 +607,41 @@ async def _cancel(
 ) -> dict[str, Any]:
     command = _command_for(action)
     async with _lock():
-        live = _live_pending(_monotonic())
-        if live is None:
-            # Windows' ``/a`` aborts whatever countdown exists on the machine,
-            # including one HASHI refused to schedule or never created.  Without
-            # our own live record there is nothing we can prove is ours, so we
-            # do not touch the system at all.
-            text = _tr("pcpower.cancel.none")
-            result = {
-                "ok": True,
-                "action": action,
-                "cancelled": False,
-                "message": text,
-            }
-        else:
-            text, result = await _cancel_on_host(live, command)
+        text, result = await asyncio.to_thread(_cancel_with_host_lock, action, command)
     await _reply(runtime, update, text, delivery_id)
     return result
+
+
+def _status_with_host_lock(action: str) -> tuple[str, dict[str, Any]]:
+    """Read the shared countdown (runs in a thread, under the host lock)."""
+
+    command = _command_for(action)
+    try:
+        with _host_state_lock():
+            now = _wall_clock()
+            pending = _live_pending(now)
+    except _HostStateBusy:
+        text = _tr("pcpower.error.host_busy", command=command)
+        return text, _rejected("pc_power_host_busy", text)
+
+    if pending is None:
+        text = _tr("pcpower.status.idle")
+        return text, {"ok": True, "pending": False, "message": text}
+    remaining = max(1, math.ceil(float(pending["deadline"]) - now))
+    text = _tr(
+        "pcpower.status.pending",
+        action=_action_label(str(pending["action"])),
+        remaining=remaining,
+        when=str(pending.get("effective_at") or ""),
+        command=_command_for(str(pending["action"])),
+    )
+    return text, {
+        "ok": True,
+        "pending": True,
+        "action": str(pending["action"]),
+        "remaining_seconds": remaining,
+        "message": text,
+    }
 
 
 async def _status(
@@ -439,28 +650,8 @@ async def _status(
     action: str,
     delivery_id: str,
 ) -> dict[str, Any]:
-    now = _monotonic()
     async with _lock():
-        pending = _live_pending(now)
-        if pending is None:
-            text = _tr("pcpower.status.idle")
-            result: dict[str, Any] = {"ok": True, "pending": False, "message": text}
-        else:
-            remaining = max(1, math.ceil(float(pending["deadline"]) - now))
-            text = _tr(
-                "pcpower.status.pending",
-                action=_action_label(str(pending["action"])),
-                remaining=remaining,
-                when=str(pending.get("effective_at") or ""),
-                command=_command_for(str(pending["action"])),
-            )
-            result = {
-                "ok": True,
-                "pending": True,
-                "action": str(pending["action"]),
-                "remaining_seconds": remaining,
-                "message": text,
-            }
+        text, result = await asyncio.to_thread(_status_with_host_lock, action)
     await _reply(runtime, update, text, delivery_id)
     return result
 

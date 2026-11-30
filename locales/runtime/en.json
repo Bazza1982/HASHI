@@ -3326,6 +3326,8 @@
     "pcpower.error.exe_missing": "❌ Windows shutdown.exe was not found at {path}, so nothing was scheduled.",
     "pcpower.error.invoke_failed": "❌ /{command} failed (exit code {code}): {detail}",
     "pcpower.error.timeout": "❌ Windows did not answer within {seconds}s, so the result of this request is unknown. Check the PC state before retrying /{command}.",
+    "pcpower.error.host_busy": "⏳ Another host power command from this instance is still being recorded, so this request was not executed and nothing changed on this PC. Try /{command} again shortly.",
+    "pcpower.error.state_unrecorded": "⚠️ Windows accepted /{command} and its countdown is running, but HASHI could not record it, so it cannot be cancelled from here. Cancel it now with `shutdown /a` on this PC, then check write access to the instance state directory. Windows reported: {detail}",
     "panel.action.pcreboot.global_invoke": "Restart this PC",
     "panel.action.pcreboot.global_cancel": "Cancel pending PC restart",
     "panel.action.pcshutdown.global_invoke": "Shut down this PC",

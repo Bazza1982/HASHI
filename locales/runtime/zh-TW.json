@@ -3326,6 +3326,8 @@
     "pcpower.error.exe_missing": "❌ 在 {path} 找不到 Windows 的 shutdown.exe，未下達任何操作。",
     "pcpower.error.invoke_failed": "❌ /{command} 執行失敗（退出碼 {code}）：{detail}",
     "pcpower.error.timeout": "❌ Windows 在 {seconds} 秒內沒有回應，本次結果未知。請先確認電腦狀態，再決定是否重試 /{command}。",
+    "pcpower.error.host_busy": "⏳ 本實例的另一條主機電源指令正在處理中，本次請求沒有執行，這台電腦沒有被做任何變更。請稍後重試 /{command}。",
+    "pcpower.error.state_unrecorded": "⚠️ Windows 已經接受了 /{command}，系統倒數正在進行，但 HASHI 無法把這筆記錄寫進實例狀態，因此無法從這裡取消。請立刻在這台電腦上執行 `shutdown /a` 取消，並檢查實例狀態目錄的寫入權限。Windows 回傳：{detail}",
     "panel.action.pcreboot.global_invoke": "重新啟動這台電腦",
     "panel.action.pcreboot.global_cancel": "取消待執行的重新啟動",
     "panel.action.pcshutdown.global_invoke": "關閉這台電腦",

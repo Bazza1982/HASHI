@@ -9,8 +9,13 @@ exercised against the real registry, so those assertions are not simulations.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import subprocess
+import sys
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -60,9 +65,15 @@ class _FrozenDateTime(datetime):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_host_state():
-    """The live countdown belongs to the host, so each case starts without one."""
+def _fresh_host_state(tmp_path, monkeypatch):
+    """The countdown belongs to the instance, so each case gets its own state dir.
 
+    ``BRIDGE_HOME`` is what every Function Worker of an instance inherits, and it
+    is where the shared record lives; pointing it at ``tmp_path`` keeps a test
+    off the real instance directory.
+    """
+
+    monkeypatch.setenv("BRIDGE_HOME", str(tmp_path / "home"))
     pc_power._reset_host_state()
     yield
     pc_power._reset_host_state()
@@ -169,8 +180,8 @@ async def test_a_retried_invocation_never_reaches_the_os_twice(windows):
 @pytest.mark.asyncio
 async def test_an_expired_countdown_does_not_block_a_fresh_request(windows, monkeypatch):
     runtime, _ = await _run("reboot")
-    later = pc_power._monotonic() + 11
-    monkeypatch.setattr(pc_power, "_monotonic", lambda: later)
+    later = pc_power._wall_clock() + 11
+    monkeypatch.setattr(pc_power, "_wall_clock", lambda: later)
 
     _, second = await _run("reboot", runtime=runtime)
 
@@ -191,7 +202,7 @@ async def test_the_command_does_not_block_while_the_countdown_runs(windows):
     assert result["ok"] is True
     assert elapsed < 1.0, "the handler must not wait out the buffer"
     # The countdown is still ahead of us: it has not fired inside the handler.
-    assert pc_power._pending()["deadline"] > pc_power._monotonic()
+    assert pc_power._pending()["deadline"] > pc_power._wall_clock()
     assert result["effective_at"] == "12:39:46"
 
 
@@ -236,7 +247,7 @@ async def test_cancel_aborts_the_pending_countdown_and_clears_it(windows, monkey
     assert windows[-1] == [pc_power._shutdown_exe(), "/a"]
     assert result["ok"] is True and result["cancelled"] is True
     assert pc_power._pending() is None
-    assert "Cancelled" in runtime.sent[-1] or "已中止" in runtime.sent[-1]
+    assert "Cancelled" in runtime.sent[-1] or "å·²ä¸­æ­¢" in runtime.sent[-1]
 
     # After a cancel the next request really does schedule again.
     monkeypatch.setattr(pc_power, "_invoke_shutdown", lambda argv: windows.append(argv) or (0, ""))
@@ -269,8 +280,8 @@ async def test_status_reports_the_live_countdown_and_idle_state(windows, monkeyp
     assert other_agent["pending"] is True
     assert other_agent["action"] == "reboot"
 
-    later = pc_power._monotonic() + 11
-    monkeypatch.setattr(pc_power, "_monotonic", lambda: later)
+    later = pc_power._wall_clock() + 11
+    monkeypatch.setattr(pc_power, "_wall_clock", lambda: later)
     _, idle = await _run("reboot", "status")
     assert idle["pending"] is False
 
@@ -371,8 +382,8 @@ async def test_leftover_arguments_are_refused_before_anything_runs(windows, args
 @pytest.mark.asyncio
 async def test_an_expired_record_is_not_cancelled_on_the_host(windows, monkeypatch):
     await _run("reboot")
-    later = pc_power._monotonic() + 11
-    monkeypatch.setattr(pc_power, "_monotonic", lambda: later)
+    later = pc_power._wall_clock() + 11
+    monkeypatch.setattr(pc_power, "_wall_clock", lambda: later)
 
     _, result = await _run("reboot", "cancel")
 
@@ -395,7 +406,7 @@ async def test_another_agent_cancels_the_record_itself(windows):
     assert result["ok"] is True and result["cancelled"] is True
     assert result["action"] == "reboot", "the receipt names what was really cancelled"
     assert pc_power._pending() is None
-    assert "restart" in other_agent.sent[-1].lower() or "重启" in other_agent.sent[-1]
+    assert "restart" in other_agent.sent[-1].lower() or "é‡å¯" in other_agent.sent[-1]
 
 
 @pytest.mark.asyncio
@@ -477,6 +488,167 @@ async def test_receipts_carry_the_invocation_identity_as_request_and_publication
     assert all(request_ids), "every receipt needs a delivery identity"
     assert len(set(request_ids)) == len(request_ids)
     assert [call.get("publication_key") for call in runtime.calls] == request_ids
+
+
+# --- one countdown shared by every Function Worker of the instance ----------
+
+CODE_ROOT = Path(pc_power.__file__).resolve().parents[2]
+
+# A stand-in for "the same command arriving at a different Agent's Worker": a
+# separate process with its own module state and its own interpreter, sharing
+# only the instance state directory.  Its OS call is a stub, so nothing here can
+# restart or power off the machine.
+_WORKER_DRIVER = r'''
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from orchestrator.commands import pc_power
+
+calls = []
+
+
+def _fake(argv):
+    calls.append(list(argv))
+    return 0, ""
+
+
+pc_power._invoke_shutdown = _fake
+
+mode = sys.argv[2]
+if mode == "schedule":
+    _text, result = pc_power._schedule_with_host_lock("reboot", 30, "pcreboot", "child")
+elif mode == "cancel":
+    _text, result = pc_power._cancel_with_host_lock("reboot", "pcreboot")
+else:
+    raise SystemExit(2)
+
+print(json.dumps({"result": result, "calls": calls, "pending": pc_power._pending()}, ensure_ascii=False))
+'''
+
+
+def _driver_path(tmp_path: Path) -> Path:
+    path = tmp_path / "worker_driver.py"
+    if not path.exists():
+        path.write_text(_WORKER_DRIVER, encoding="utf-8")
+    return path
+
+
+def _worker_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["BRIDGE_HOME"] = str(Path(os.environ["BRIDGE_HOME"]))
+    return env
+
+
+def _run_worker(tmp_path: Path, mode: str) -> dict:
+    completed = subprocess.run(
+        [sys.executable, "-B", str(_driver_path(tmp_path)), str(CODE_ROOT), mode],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        env=_worker_env(),
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout.strip().splitlines()[-1])
+
+
+def test_an_independent_worker_cancels_the_countdown_another_worker_scheduled(tmp_path):
+    """The record cannot live in one Worker's memory: Agents are separate processes."""
+
+    scheduled = _run_worker(tmp_path, "schedule")
+    assert scheduled["result"]["ok"] is True
+    assert scheduled["result"]["seconds"] == 30
+
+    cancelled = _run_worker(tmp_path, "cancel")
+
+    assert cancelled["result"]["cancelled"] is True, "a second Worker must see the same countdown"
+    assert cancelled["calls"] == [[pc_power._shutdown_exe(), "/a"]]
+    assert cancelled["pending"] is None, "the shared record is cleared for everyone"
+
+
+def test_two_independent_workers_never_schedule_twice(tmp_path):
+    """Concurrent Workers must not each send their own restart to Windows."""
+
+    driver = str(_driver_path(tmp_path))
+    env = _worker_env()
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-B", driver, str(CODE_ROOT), "schedule"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        for _ in range(2)
+    ]
+    outputs = []
+    for process in processes:
+        stdout, stderr = process.communicate(timeout=180)
+        assert process.returncode == 0, stderr
+        outputs.append(json.loads(stdout.strip().splitlines()[-1]))
+
+    scheduled = [item for item in outputs if item["result"].get("ok") is True]
+    already = [
+        item
+        for item in outputs
+        if item["result"].get("error_code") == "pc_power_already_scheduled"
+    ]
+    assert len(scheduled) == 1, f"exactly one Worker may schedule: {outputs}"
+    assert len(already) == 1, f"the other must be told it is already pending: {outputs}"
+    assert sum(len(item["calls"]) for item in outputs) == 1, "Windows saw exactly one schedule"
+
+
+# --- the recorded window starts when Windows accepted it --------------------
+
+
+@pytest.mark.asyncio
+async def test_a_slow_dispatch_does_not_expire_the_cancel_window(windows, monkeypatch):
+    """A busy thread must not make HASHI believe the window closed early."""
+
+    clock = {"now": 1_700_000_000.0}
+    monkeypatch.setattr(pc_power, "_wall_clock", lambda: clock["now"])
+
+    def _slow_schedule(argv):
+        windows.append(list(argv))
+        if "/t" in argv:
+            # The call sat in the worker queue for 6s before Windows accepted a
+            # 5s countdown: HASHI's own clock must not start before that point.
+            clock["now"] += 6.0
+        return 0, ""
+
+    monkeypatch.setattr(pc_power, "_invoke_shutdown", _slow_schedule)
+
+    _, result = await _run("reboot", "5")
+
+    assert result["ok"] is True
+    pending = pc_power._pending()
+    assert pending["deadline"] == pytest.approx(clock["now"] + 5.0), (
+        "the deadline must be measured from the moment Windows accepted the countdown"
+    )
+
+    _, cancel = await _run("reboot", "cancel")
+
+    assert cancel["cancelled"] is True, "Windows is still counting down, so a cancel must reach it"
+    assert windows[-1] == [pc_power._shutdown_exe(), "/a"]
+
+
+@pytest.mark.asyncio
+async def test_an_unavailable_host_lock_never_touches_the_system(windows, monkeypatch):
+    """No lock means no proof about the host state, so nothing is attempted."""
+
+    @contextmanager
+    def _busy():
+        raise pc_power._HostStateBusy("held by another Worker")
+        yield  # pragma: no cover - unreachable
+
+    monkeypatch.setattr(pc_power, "_host_state_lock", _busy)
+
+    runtime, result = await _run("reboot")
+
+    assert windows == [], "without the shared lock the OS must not be called"
+    assert result["error_code"] == "pc_power_host_busy"
+    assert pc_power._pending() is None
+    assert "again" in runtime.sent[-1].lower() or "稍后" in runtime.sent[-1]
 
 
 # --- discovery: catalogue, panel boundary, menu -----------------------------
