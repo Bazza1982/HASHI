@@ -312,6 +312,11 @@ class _FixedPackager:
         "先读文件，同时跑第一步。",
         "shell 还在跑。",
         "预计还要 3 分钟。",
+        # Round 4 review, negative example: the object of the announced action
+        # ("测试") is not news, so this fixes nothing and only occupies the
+        # interval the following real result needs.
+        "现在开始运行测试。",
+        "已经在运行测试。",
         # English equivalents, including the removed runtime wording.
         "Work has started.",
         "shell is still running.",
@@ -331,7 +336,11 @@ def test_start_of_work_and_estimated_duration_text_is_status_only(text):
         "第一步完成，输出 STEP1，接着跑第二步。",
         "第二步返回 STEP2。第三步开始。",
         "第一步有了回执：STEP1。继续第二步。",
-        "现在开始运行测试。",
+        # Round 4 review, positive example: a completed, verifiable external
+        # result.  The perfective 已 makes this news, not a start note, even
+        # though the verb is the same one a start note uses.
+        "修复后的服务已启动。",
+        "服务已恢复，端口 8080 正常。",
         "无法读取 missing-config.yaml：文件不存在。",
         "测试全部通过。",
         "Found the cause of the failure.",
@@ -370,6 +379,65 @@ async def test_status_chatter_never_consumes_the_interval_reserved_for_real_news
         "polished: 第一步完成，输出 STEP1，接着跑第二步。"
     ]
     assert packager.calls == ["第一步完成，输出 STEP1，接着跑第二步。"]
+
+
+def test_the_round_4_review_pair_is_separated_by_aspect_not_by_subject():
+    """正反例: 启动 announces work, but the perfective 已启动 reports a result."""
+
+    assert is_status_only_commentary("现在开始运行测试。") is True
+    assert is_status_only_commentary("修复后的服务已启动。") is False
+
+
+@pytest.mark.asyncio
+async def test_a_refused_announcement_does_not_defer_the_following_result():
+    """Round 4 scenario: announcement first, the verified result 80s later."""
+
+    packager = _Packager()
+    delivery = RecordingDelivery()
+    clock = _Clock()
+    services = TurnServices(
+        turn_id="turn-announce-then-result",
+        downstream=PersonaCommentaryPipeline(packager=packager, delivery=delivery),
+        clock=clock,
+    )
+
+    assert (
+        await services.publish(_commentary("turn:announce:1", "现在开始运行测试。"))
+        is False
+    )
+    clock.now += 80.0
+    assert await services.publish(_commentary("turn:result:1", "测试全部通过。")) is True
+    await services.close()
+
+    # The result arrives at the next opportunity instead of waiting out an
+    # interval that the refused announcement never earned.
+    assert [record.text for record in delivery.records] == ["polished: 测试全部通过。"]
+    assert services.snapshot()["refused_status_only_commentary"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_service_start_reaches_the_user_immediately():
+    """The other half of round 4: a completed external result is never filtered."""
+
+    delivery = RecordingDelivery()
+    services = TurnServices(
+        turn_id="turn-service-started",
+        downstream=PersonaCommentaryPipeline(packager=_Packager(), delivery=delivery),
+        clock=_Clock(),
+    )
+
+    assert (
+        await services.publish(
+            _commentary("turn:service:1", "修复后的服务已启动。")
+        )
+        is True
+    )
+    await services.close()
+
+    assert [record.text for record in delivery.records] == [
+        "polished: 修复后的服务已启动。"
+    ]
+    assert services.snapshot()["refused_status_only_commentary"] == 0
 
 
 @pytest.mark.asyncio
