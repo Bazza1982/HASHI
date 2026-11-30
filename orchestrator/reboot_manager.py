@@ -48,6 +48,14 @@ WORKBENCH_CONTROL_RELEASE_TIMEOUT_SECONDS = 2.0
 
 TARGETED_REBOOT_MODES = frozenset({"min", "same", "number"})
 BROAD_REBOOT_MODES = frozenset({"max"})
+# /reboot max replaces Core and the shared Function Worker, but the independent
+# Remote supervisor keeps its own process and would otherwise stay on the code
+# it started with. The follow-up restart below is bounded: it runs after the
+# completion receipt is durable, it never changes the reboot outcome, and a
+# Remote that is stopped or already current is left alone.
+REMOTE_RESTART_AFTER_MAX_TIMEOUT_SECONDS = 180.0
+REMOTE_RESTART_VERIFY_SECONDS = 30.0
+REMOTE_RESTART_VERIFY_POLL_SECONDS = 0.5
 # A delayed reboot waits for a quiet instance instead of rejecting busy Agents.
 # The wait is always bounded, and it only ever observes: no route is fenced and
 # admission stays open, so an instance that never calms down keeps serving.
@@ -322,6 +330,10 @@ class RebootManager:
         self.receipt_fault = False
         self._delivery_wake = asyncio.Event()
         self._operation_metrics: dict[str, dict[str, dict[str, float | int]]] = {}
+        # /reboot max leaves the supervised Remote on whatever code it started
+        # with. These are the post-receipt catch-up tasks; the reboot has
+        # already finished when they run, so they never gate its outcome.
+        self._remote_restart_tasks: set[asyncio.Task] = set()
 
     def _metrics_for(self, record: Mapping[str, Any]) -> dict[str, dict[str, float | int]]:
         operation_id = str(record["id"])
@@ -2247,6 +2259,213 @@ class RebootManager:
             evidence["state"] = "unavailable"
         return evidence
 
+    def _remote_restart_target_commit(self, record: Mapping[str, Any]) -> str:
+        """The commit the committed generation was actually built from."""
+
+        from orchestrator.version_info import generation_provenance
+
+        shared = record.get("shared_replacement") or {}
+        provenance = generation_provenance(
+            getattr(getattr(self.kernel, "paths", None), "bridge_home", None),
+            str(shared.get("generation_id") or "") or None,
+        ) or {}
+        candidates = [provenance.get("commit")]
+        candidates.extend(
+            (worker or {}).get("source_commit")
+            for worker in (record.get("workers") or {}).values()
+            if isinstance(worker, Mapping)
+        )
+        for value in candidates:
+            commit = str(value or "").strip().casefold()
+            if commit:
+                return commit
+        return ""
+
+    async def _restart_stale_remote(
+        self, record: Mapping[str, Any], *, target_commit: str
+    ) -> dict[str, Any]:
+        """Restart the supervised Remote only when it is running stale code."""
+
+        from orchestrator import remote_lifecycle
+        from remote.runtime_identity import pid_is_alive, read_runtime_claim
+
+        root = Path(str(getattr(getattr(self.kernel, "paths", None), "bridge_home", "") or ""))
+        code_root = Path(
+            str(getattr(getattr(self.kernel, "paths", None), "code_root", "") or root)
+        )
+        outcome: dict[str, Any] = {
+            "status": "skipped",
+            "reason": "",
+            "target_commit": target_commit or None,
+            "running_commit": None,
+            "old_pid": None,
+            "new_pid": None,
+            "verified": False,
+        }
+        try:
+            settings = remote_lifecycle.load_settings(root)
+        except Exception as exc:
+            outcome.update(
+                reason="remote_settings_unavailable", error=type(exc).__name__
+            )
+            return outcome
+        if not settings.enabled:
+            outcome["reason"] = "remote_disabled_by_configuration"
+            return outcome
+        try:
+            disabled = remote_lifecycle.read_disabled_state(root)
+        except Exception as exc:
+            outcome.update(
+                reason="remote_disabled_state_unreadable", error=type(exc).__name__
+            )
+            return outcome
+        if disabled is not None:
+            outcome["reason"] = "remote_disabled_by_operator"
+            return outcome
+
+        claim = read_runtime_claim(root)
+        if not isinstance(claim, Mapping):
+            outcome["reason"] = "remote_not_running"
+            return outcome
+        try:
+            old_pid = int(claim.get("pid") or 0)
+        except (TypeError, ValueError):
+            old_pid = 0
+        if not old_pid or not pid_is_alive(old_pid):
+            outcome.update(reason="remote_not_running", old_pid=old_pid or None)
+            return outcome
+        provenance = claim.get("provenance")
+        running_commit = str(
+            (provenance or {}).get("commit") if isinstance(provenance, Mapping) else ""
+        ).strip().casefold()
+        outcome.update(old_pid=old_pid, running_commit=running_commit or None)
+        if not target_commit:
+            # Without the adopted commit there is nothing to compare against;
+            # restarting on a guess would interrupt a Remote that may be fine.
+            outcome["reason"] = "target_commit_unknown"
+            return outcome
+        if running_commit and running_commit == target_commit:
+            outcome["reason"] = "remote_current"
+            return outcome
+
+        try:
+            control = await asyncio.wait_for(
+                remote_lifecycle.control_remote_supervisor(
+                    root, action="restart", code_root=code_root
+                ),
+                timeout=REMOTE_RESTART_AFTER_MAX_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            outcome.update(status="unconfirmed", reason="remote_restart_timeout")
+            return outcome
+        control = control if isinstance(control, Mapping) else {}
+        outcome["control"] = {
+            key: control.get(key)
+            for key in ("ok", "action", "reason", "exit_code", "service_name")
+            if control.get(key) is not None
+        }
+
+        deadline = time.monotonic() + REMOTE_RESTART_VERIFY_SECONDS
+        while True:
+            refreshed = read_runtime_claim(root)
+            refreshed = refreshed if isinstance(refreshed, Mapping) else {}
+            try:
+                new_pid = int(refreshed.get("pid") or 0)
+            except (TypeError, ValueError):
+                new_pid = 0
+            new_provenance = refreshed.get("provenance")
+            new_commit = str(
+                (new_provenance or {}).get("commit")
+                if isinstance(new_provenance, Mapping)
+                else ""
+            ).strip().casefold()
+            if new_pid and new_pid != old_pid and pid_is_alive(new_pid):
+                outcome.update(new_pid=new_pid, running_commit=new_commit or None)
+                if new_commit == target_commit:
+                    outcome.update(status="restarted", reason="", verified=True)
+                    return outcome
+                if new_commit:
+                    outcome.update(status="failed", reason="remote_commit_mismatch")
+                    return outcome
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(REMOTE_RESTART_VERIFY_POLL_SECONDS)
+        outcome.update(
+            status="failed" if not control.get("ok") else "unconfirmed",
+            reason=(
+                "remote_restart_failed"
+                if not control.get("ok")
+                else "remote_restart_unverified"
+            ),
+        )
+        return outcome
+
+    def _request_remote_restart(self, record: Mapping[str, Any]):
+        """Queue the post-receipt Remote catch-up without blocking the reboot."""
+
+        if str(record.get("mode") or "") not in BROAD_REBOOT_MODES:
+            return None
+        try:
+            task = asyncio.create_task(self._apply_remote_restart(record))
+        except RuntimeError:  # no running loop: nothing can be restarted here
+            bridge_logger.warning(
+                "Remote catch-up skipped: no event loop | operation=%s",
+                record.get("id"),
+            )
+            return None
+        self._remote_restart_tasks.add(task)
+        task.add_done_callback(self._remote_restart_tasks.discard)
+        return task
+
+    async def _apply_remote_restart(self, record: Mapping[str, Any]) -> None:
+        """Record the catch-up result; a failure here never rewrites the reboot."""
+
+        operation_id = str(record.get("id") or "")
+        try:
+            # Read the durable receipt: the in-memory record handed to the
+            # scheduler still carries the pre-commit shared replacement.
+            latest = self.receipts.get(operation_id)
+            latest = latest if isinstance(latest, Mapping) else record
+        except Exception:
+            latest = record
+        try:
+            outcome = await self._restart_stale_remote(
+                latest, target_commit=self._remote_restart_target_commit(latest)
+            )
+        except asyncio.CancelledError:
+            outcome = {"status": "unconfirmed", "reason": "remote_restart_cancelled"}
+        except Exception as exc:
+            bridge_logger.exception(
+                "Remote catch-up restart failed: operation=%s", operation_id
+            )
+            outcome = {
+                "status": "failed",
+                "reason": "remote_restart_error",
+                "error": type(exc).__name__,
+            }
+        if outcome.get("status") == "restarted":
+            main_logger.info(
+                "Remote restarted after /reboot max: operation=%s pid=%s commit=%s",
+                operation_id,
+                outcome.get("new_pid"),
+                str(outcome.get("target_commit") or "")[:12],
+            )
+        elif outcome.get("status") != "skipped":
+            main_logger.warning(
+                "Remote catch-up did not complete: operation=%s status=%s reason=%s",
+                operation_id,
+                outcome.get("status"),
+                outcome.get("reason"),
+            )
+        try:
+            self.receipts.update(operation_id, remote_restart=outcome)
+        except (OSError, ValueError):
+            self.receipt_fault = True
+            bridge_logger.exception(
+                "Remote catch-up result could not be persisted: operation=%s",
+                operation_id,
+            )
+
     async def reconcile_shared_replacements(self, *, now: float | None = None) -> None:
         """Complete broad reboot receipts from the successor shared process."""
 
@@ -2495,6 +2714,11 @@ class RebootManager:
                     # The new generation is live; only now can the captured work
                     # be handed back without blocking the handoff.
                     await self.resume_restored_work(record)
+                # The receipt above is the reboot's answer. Only after it is
+                # durable does the supervised Remote catch up to the code the
+                # reboot adopted; that result is recorded on its own and never
+                # rewrites this outcome.
+                self._request_remote_restart(record)
             else:
                 outcome = "partial" if online_count else "failed"
                 self._finish(

@@ -1,0 +1,453 @@
+"""After /reboot max the supervised Remote must catch up to the adopted code.
+
+The catch-up runs *after* the reboot's completion receipt is durable, so every
+assertion here is about a receipt that has already finished plus a Remote that
+is either left strictly alone or restarted exactly once.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from orchestrator.reboot_manager import RebootManager
+
+from tests.test_reboot_manager import _Kernel
+
+STALE = "1" * 40
+ADOPTED = "2" * 40
+
+
+def _manager(tmp_path):
+    kernel = _Kernel(names=("zelda",))
+    kernel.paths = SimpleNamespace(
+        bridge_home=tmp_path, code_root=tmp_path / "code"
+    )
+    kernel.startup_status = {"ready": True, "services_ready": True}
+    kernel.shared_generation_id = ""
+    return RebootManager(kernel, None)
+
+
+def _claim(tmp_path, *, pid: int, commit: str) -> Path:
+    path = tmp_path / "state" / "remote_runtime_claim.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "instance_id": "HASHI8",
+                "root": str(tmp_path),
+                "code_root": str(tmp_path / "code"),
+                "pid": pid,
+                "port": 8775,
+                "bind_host": "0.0.0.0",
+                "supervised": True,
+                "started_at": 1.0,
+                "updated_at": 1.0,
+                "provenance": {
+                    "schema_version": 1,
+                    "artifact_kind": "hashi-remote",
+                    "commit": commit,
+                    "build_id": "sha256:" + "0" * 64,
+                    "verifiable": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _stub_lifecycle(monkeypatch, *, enabled: bool = True, disabled=None):
+    monkeypatch.setattr(
+        "orchestrator.remote_lifecycle.load_settings",
+        lambda root: SimpleNamespace(enabled=enabled),
+    )
+    monkeypatch.setattr(
+        "orchestrator.remote_lifecycle.read_disabled_state",
+        lambda root: disabled,
+    )
+    monkeypatch.setattr(
+        "remote.runtime_identity.pid_is_alive", lambda pid: True
+    )
+
+
+def _stub_control(monkeypatch, *, result=None, claim_after=None, tmp_path=None):
+    calls = []
+
+    async def fake_control(root, *, action, code_root=None):
+        calls.append({"root": str(root), "action": action, "code_root": str(code_root)})
+        if claim_after is not None:
+            _claim(tmp_path, **claim_after)
+        return result if result is not None else {
+            "ok": True,
+            "action": "supervisor_restarted",
+        }
+
+    monkeypatch.setattr(
+        "orchestrator.remote_lifecycle.control_remote_supervisor", fake_control
+    )
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_stale_remote_is_restarted_once_against_the_adopted_commit(
+    tmp_path, monkeypatch
+):
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED},
+        tmp_path=tmp_path,
+    )
+
+    outcome = await manager._restart_stale_remote({"id": "op-1"}, target_commit=ADOPTED)
+
+    assert outcome["status"] == "restarted"
+    assert outcome["verified"] is True
+    assert outcome["old_pid"] == 4242
+    assert outcome["new_pid"] == 5353
+    assert outcome["running_commit"] == ADOPTED
+    assert len(calls) == 1
+    assert calls[0]["action"] == "restart"
+    assert Path(calls[0]["root"]) == tmp_path
+    assert Path(calls[0]["code_root"]) == tmp_path / "code"
+
+
+@pytest.mark.asyncio
+async def test_remote_already_on_the_adopted_commit_is_left_alone(
+    tmp_path, monkeypatch
+):
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=ADOPTED)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(monkeypatch)
+
+    outcome = await manager._restart_stale_remote({"id": "op-2"}, target_commit=ADOPTED)
+
+    assert outcome["status"] == "skipped"
+    assert outcome["reason"] == "remote_current"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_stopped_remote_is_never_started_by_a_reboot(tmp_path, monkeypatch):
+    manager = _manager(tmp_path)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(monkeypatch)
+
+    outcome = await manager._restart_stale_remote({"id": "op-3"}, target_commit=ADOPTED)
+
+    assert outcome["status"] == "skipped"
+    assert outcome["reason"] == "remote_not_running"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_operator_disabled_remote_is_not_restarted(tmp_path, monkeypatch):
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch, disabled={"disabled": True, "disabled_by": "barry"})
+    calls = _stub_control(monkeypatch)
+
+    outcome = await manager._restart_stale_remote({"id": "op-4"}, target_commit=ADOPTED)
+
+    assert outcome["status"] == "skipped"
+    assert outcome["reason"] == "remote_disabled_by_operator"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_target_commit_does_not_restart_on_a_guess(
+    tmp_path, monkeypatch
+):
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(monkeypatch)
+
+    outcome = await manager._restart_stale_remote({"id": "op-5"}, target_commit="")
+
+    assert outcome["status"] == "skipped"
+    assert outcome["reason"] == "target_commit_unknown"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_remote_that_comes_back_on_other_code_is_reported_as_failed(
+    tmp_path, monkeypatch
+):
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": "3" * 40},
+        tmp_path=tmp_path,
+    )
+
+    outcome = await manager._restart_stale_remote({"id": "op-6"}, target_commit=ADOPTED)
+
+    assert outcome["status"] == "failed"
+    assert outcome["reason"] == "remote_commit_mismatch"
+    assert outcome["verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_restart_that_never_changes_the_claim_is_unconfirmed(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_VERIFY_SECONDS", 0.05
+    )
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_VERIFY_POLL_SECONDS", 0.01
+    )
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    _stub_control(monkeypatch)
+
+    outcome = await manager._restart_stale_remote({"id": "op-7"}, target_commit=ADOPTED)
+
+    assert outcome["status"] == "unconfirmed"
+    assert outcome["reason"] == "remote_restart_unverified"
+    assert outcome["new_pid"] is None
+
+
+@pytest.mark.asyncio
+async def test_failed_supervisor_control_is_reported_not_hidden(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_VERIFY_SECONDS", 0.05
+    )
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.REMOTE_RESTART_VERIFY_POLL_SECONDS", 0.01
+    )
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    _stub_control(monkeypatch, result={"ok": False, "reason": "task missing"})
+
+    outcome = await manager._restart_stale_remote({"id": "op-8"}, target_commit=ADOPTED)
+
+    assert outcome["status"] == "failed"
+    assert outcome["reason"] == "remote_restart_failed"
+    assert outcome["control"]["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_only_max_queues_a_remote_catch_up(tmp_path):
+    manager = _manager(tmp_path)
+
+    assert manager._request_remote_restart({"id": "op-9", "mode": "min"}) is None
+    assert manager._request_remote_restart({"id": "op-10", "mode": "same"}) is None
+    assert manager._remote_restart_tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_catch_up_is_recorded_on_an_already_finished_receipt(
+    tmp_path, monkeypatch
+):
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=ADOPTED)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(monkeypatch)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="catch-up-1",
+    )
+    manager._finish(record, "succeeded")
+    finished = manager.receipts.get(record["id"])
+    assert finished["status"] == "succeeded"
+    assert "remote_restart" not in finished
+
+    task = manager._request_remote_restart(finished)
+    assert task is not None
+    await asyncio.gather(task)
+
+    stored = manager.receipts.get(record["id"])
+    assert stored["status"] == "succeeded"
+    assert stored["outcome"] == finished["outcome"]
+    # No generation provenance in this fixture: the adopted commit is unknown,
+    # so the Remote keeps running rather than being restarted on a guess.
+    assert stored["remote_restart"]["status"] == "skipped"
+    assert stored["remote_restart"]["reason"] == "target_commit_unknown"
+    assert calls == []
+
+
+def _write_generation(tmp_path, generation_id: str, commit: str) -> None:
+    digest = generation_id.removeprefix("sha256:")
+    target = tmp_path / "state" / "function_generations" / digest
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "function-generation.json").write_text(
+        json.dumps(
+            {
+                "generation_id": generation_id,
+                "provenance": {
+                    "schema_version": 1,
+                    "generation_id": generation_id,
+                    "commit": commit,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.asyncio
+async def test_succeeded_max_reboot_queues_the_catch_up_after_the_receipt(
+    tmp_path, monkeypatch
+):
+    """The hook must fire only once the max reboot has answered ``succeeded``."""
+
+    from orchestrator.function_worker_supervisor import AgentRuntimeHandle
+
+    from tests.test_reboot_manager import _Client, _Generation, _metadata
+
+    old_kernel = _Kernel()
+    old_kernel.paths = SimpleNamespace(
+        bridge_home=tmp_path, code_root=tmp_path / "code"
+    )
+    old_manager = RebootManager(old_kernel, None)
+    assert await old_manager.hot_restart({"mode": "max"})
+    pending = old_manager.receipts.records()[-1]
+
+    generation = _Generation("a")
+    new_kernel = _Kernel()
+    new_kernel.paths = SimpleNamespace(
+        bridge_home=tmp_path, code_root=tmp_path / "code"
+    )
+    new_kernel._shared_replacement_continuity = True
+    new_kernel.shared_generation_id = generation.manifest.generation_id
+    new_kernel.startup_status = {
+        "services_ready": True,
+        "failed_agents": 0,
+        "ready": True,
+        "degraded": False,
+    }
+    new_kernel.function_release_adoption = {
+        "status": "fallback",
+        "reason_code": "source_uncommitted",
+    }
+    new_kernel.runtimes = []
+    for index, name in enumerate(("zelda", "sunny"), start=1):
+        client = _Client(name, 200 + index, generation, new_kernel.events)
+        new_kernel.runtimes.append(
+            AgentRuntimeHandle(
+                new_kernel,
+                client,
+                _metadata(name, client.pid, generation, telegram=True),
+            )
+        )
+
+    state_dir = tmp_path / "state" / "instance"
+    (state_dir / "kernel-requests" / f"{pending['id']}.json").unlink()
+    (state_dir / f"replacement-{pending['id']}.json").write_text(
+        json.dumps(
+            {"ok": True, "generation_id": generation.manifest.generation_id}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "orchestrator.reboot_manager.os.getpid",
+        lambda: int(pending["shared_replacement"]["old_shared_pid"]) + 1,
+    )
+    _write_generation(tmp_path, generation.manifest.generation_id, ADOPTED)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    calls = _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED},
+        tmp_path=tmp_path,
+    )
+
+    successor = RebootManager(new_kernel, None)
+    successor.receipts.recover()
+    await successor.reconcile_shared_replacements(
+        now=pending["shared_replacement"]["requested_at"] + 1
+    )
+
+    finished = successor.receipts.get(pending["id"])
+    assert finished["status"] == "succeeded"
+    # The completion receipt is the answer: the catch-up is queued behind it,
+    # never folded into it.
+    assert "remote_restart" not in finished
+    assert successor._remote_restart_tasks
+
+    await asyncio.gather(*successor._remote_restart_tasks)
+
+    stored = successor.receipts.get(pending["id"])
+    assert stored["status"] == "succeeded"
+    assert stored["outcome"] == finished["outcome"]
+    assert stored["remote_restart"]["status"] == "restarted"
+    assert stored["remote_restart"]["verified"] is True
+    assert stored["remote_restart"]["old_pid"] == 4242
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_catch_up_restart_lands_on_the_finished_receipt(
+    tmp_path, monkeypatch
+):
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)
+    _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED},
+        tmp_path=tmp_path,
+    )
+    generation = tmp_path / "state" / "function_generations" / ("a" * 64)
+    generation.mkdir(parents=True)
+    generation_id = "sha256:" + "a" * 64
+    (generation / "function-generation.json").write_text(
+        json.dumps(
+            {
+                "generation_id": generation_id,
+                "provenance": {
+                    "schema_version": 1,
+                    "generation_id": generation_id,
+                    "commit": ADOPTED,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="catch-up-2",
+    )
+    manager.receipts.update(
+        record["id"],
+        shared_replacement={
+            "status": "committed",
+            "request_id": "b" * 32,
+            "generation_id": generation_id,
+        },
+    )
+    finished = manager.receipts.get(record["id"])
+    manager._finish(finished, "succeeded")
+
+    task = manager._request_remote_restart(manager.receipts.get(record["id"]))
+    assert task is not None
+    await asyncio.gather(task)
+
+    stored = manager.receipts.get(record["id"])
+    assert stored["status"] == "succeeded"
+    assert stored["remote_restart"]["status"] == "restarted"
+    assert stored["remote_restart"]["target_commit"] == ADOPTED
+    assert stored["remote_restart"]["verified"] is True
+# HASHI-Fingerprint: hfp_5610e33fde284565bf7450f623e0c5a7
