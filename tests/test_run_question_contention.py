@@ -104,7 +104,9 @@ async def test_locked_question_routes_keep_real_health_and_read_api_responsive(t
 
     try:
         baseline = await asyncio.to_thread(probe)
-        with writer_lock(server.session_store):
+        # The lock must outlast question_connection's bounded reservation retry,
+        # so a 503 still proves the caller waited only inside its own budget.
+        with writer_lock(server.session_store, seconds=2.5):
             probes = asyncio.create_task(asyncio.to_thread(probe))
             response = await request()
             assert response.status == 503, await response.text()
@@ -429,7 +431,9 @@ async def test_multiple_question_polls_bound_admission_and_do_not_duplicate_expi
     url = "/api/v1/sessions/" + session["session_id"] + "/questions"
     responses = []
     try:
-        with writer_lock(server.session_store, seconds=3.0):
+        # Outlast every queued poll's bounded reservation retry (8 admitted calls
+        # run two at a time) so each poll still observes the 503 contract.
+        with writer_lock(server.session_store, seconds=8.0):
             tasks = [asyncio.create_task(client.get(url, headers=headers)) for _ in range(12)]
             await asyncio.sleep(0.1)
             started = time.monotonic()
@@ -466,3 +470,71 @@ def test_live_pending_question_reads_do_not_reserve_a_writer(tmp_path):
         assert service.refresh_pending(agent_id="zelda")[0]["state"] == "pending"
         assert service.pending_telegram_deliveries(agent_id="zelda")[0]["question_id"] == question["question_id"]
         assert service.list(session_id=session["session_id"], owner_id="user:7")[0]["state"] == "pending"
+
+
+def _trace_reservations(store):
+    """Record every statement each question connection executes."""
+    observed = []
+    connect = store._connect
+
+    def traced():
+        connection = connect()
+        connection.set_trace_callback(observed.append)
+        return connection
+
+    store._connect = traced
+    return observed
+
+
+def test_transient_writer_lock_is_absorbed_by_the_bounded_retry(tmp_path):
+    from orchestrator.run_questions import question_connection
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    started = time.monotonic()
+    with writer_lock(store, seconds=0.4):
+        # Longer than one 200 ms busy timeout, shorter than the retry budget.
+        with question_connection(store, write=True) as connection:
+            assert connection.execute("SELECT 1").fetchone()[0] == 1
+    elapsed = time.monotonic() - started
+    assert 0.35 <= elapsed < 1.5, elapsed
+
+
+def test_persistent_writer_lock_fails_inside_the_retry_budget(tmp_path):
+    from orchestrator.frontend_database import DatabaseWorkBusy
+    from orchestrator.run_questions import (QUESTION_WRITE_RESERVATION_ATTEMPTS,
+                                           question_connection)
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    observed = _trace_reservations(store)
+    with writer_lock(store, seconds=3):
+        started = time.monotonic()
+        with pytest.raises(DatabaseWorkBusy, match="question write reservation busy"):
+            with question_connection(store, write=True, busy_timeout_ms=100):
+                pytest.fail("a held writer must never grant the reservation")
+        elapsed = time.monotonic() - started
+    assert elapsed < 1.5, elapsed
+    assert sum("BEGIN IMMEDIATE" in sql for sql in observed) == QUESTION_WRITE_RESERVATION_ATTEMPTS
+
+
+def test_question_write_surfaces_body_errors_without_retry_or_translation(tmp_path):
+    from orchestrator.run_questions import question_connection
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    observed = _trace_reservations(store)
+    with pytest.raises(RuntimeError, match="body failed"):
+        with question_connection(store, write=True) as connection:
+            connection.execute("CREATE TABLE question_retry_probe (id INTEGER)")
+            raise RuntimeError("body failed")
+    assert sum("BEGIN IMMEDIATE" in sql for sql in observed) == 1
+    with store._connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='question_retry_probe'").fetchone()[0] == 0
+
+
+def test_question_write_does_not_retry_a_non_busy_operational_error(tmp_path, monkeypatch):
+    from orchestrator import run_questions
+    store = SessionStore(tmp_path / "sessions.sqlite3", instance_id="HASHI1")
+    observed = _trace_reservations(store)
+    monkeypatch.setattr(run_questions, "is_sqlite_busy", lambda error: False)
+    with writer_lock(store, seconds=1):
+        with pytest.raises(sqlite3.OperationalError):
+            with run_questions.question_connection(store, write=True, busy_timeout_ms=100):
+                pytest.fail("the reservation must never be granted")
+    assert sum("BEGIN IMMEDIATE" in sql for sql in observed) == 1
