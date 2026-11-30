@@ -359,6 +359,60 @@ async def test_a_long_history_of_finished_jobs_cannot_hide_a_running_one():
     assert any(call["states"] is not None for call in manager.list_calls)
 
 
+class _RacingManager(_Manager):
+    """The job store answering the two board reads: running, then finished.
+
+    The board asks for running and for finished jobs separately, so a job that
+    completes in between is seen twice -- running in the first snapshot and
+    succeeded in the second.
+    """
+
+    async def list(self, agent=None, states=None, limit=50):
+        self.list_calls.append({"agent": agent, "states": states, "limit": limit})
+        if states is not None and "running" in states:
+            return [_record("job-racing", "running", minutes_ago=3)]
+        if states is not None and "succeeded" in states:
+            return [_record("job-racing", "succeeded", minutes_ago=3, code=0)]
+        return []
+
+
+@pytest.mark.asyncio
+async def test_a_job_finishing_between_the_two_reads_is_listed_once():
+    """The job completed mid-board; it must not fill both sections.
+
+    Reading running and finished jobs separately means a job can move between
+    the two snapshots.  Rendering both snapshots as-is printed the same task
+    twice, with two Tail buttons and a Cancel button on a job that was already
+    done.
+    """
+
+    manager = _RacingManager([])
+    runtime, replies = _runtime(manager)
+
+    await bg_command_module.bg_command(runtime, _update(), SimpleNamespace(args=[]))
+
+    text, kwargs = replies[0]
+    assert text.count("<code>job-racing</code>") == 1, "one job, one row"
+    running_section = text.split("RECENTLY FINISHED")[0]
+    assert "job-racing" not in running_section, "the later snapshot says it finished"
+    assert "Nothing is running" in running_section
+    markup = kwargs["reply_markup"]
+    tail_ids = [
+        str(button.callback_data).split(":", 2)[2]
+        for row in markup.inline_keyboard
+        for button in row
+        if str(button.callback_data).startswith("bg:tail:")
+    ]
+    assert tail_ids == ["job-racing"], "exactly one Tail button for the job"
+    cancel_ids = [
+        str(button.callback_data).split(":", 2)[2]
+        for row in markup.inline_keyboard
+        for button in row
+        if str(button.callback_data).startswith("bg:cancel:")
+    ]
+    assert cancel_ids == [], "a finished job must not offer Cancel"
+
+
 def test_audit_path_is_none_for_a_runtime_without_workspace_or_identity():
     bare = SimpleNamespace(global_config=SimpleNamespace(bridge_home="C:/bridge"))
     assert admin_local_testing._runtime_audit_path(bare) is None

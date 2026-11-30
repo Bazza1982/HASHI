@@ -308,7 +308,27 @@ async def _board_records(runtime: Any, manager: Any) -> list[Any]:
         )
         or []
     )
-    return running + finished
+    # The two reads are not a transaction: a job can finish in between.  It is
+    # then running in the first snapshot and finished in the second, and the
+    # board would list the same task twice -- once with a Cancel button on a job
+    # that already ended.  Keep one record per job, and keep the finished one
+    # because it is the later read.
+    finished_ids = {str(getattr(record, "job_id", "")) for record in finished}
+    merged: list[Any] = []
+    seen: set[str] = set()
+    for record in running:
+        job_id = str(getattr(record, "job_id", ""))
+        if job_id in finished_ids or job_id in seen:
+            continue
+        seen.add(job_id)
+        merged.append(record)
+    for record in finished:
+        job_id = str(getattr(record, "job_id", ""))
+        if job_id in seen:
+            continue
+        seen.add(job_id)
+        merged.append(record)
+    return merged
 
 
 async def _dashboard_for(runtime: Any, update: Any, *, query=None) -> None:
