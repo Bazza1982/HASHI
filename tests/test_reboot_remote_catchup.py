@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,7 +33,7 @@ def _manager(tmp_path):
     return RebootManager(kernel, None)
 
 
-def _claim(tmp_path, *, pid: int, commit: str) -> Path:
+def _claim(tmp_path, *, pid: int, commit: str, port: int = 8775) -> Path:
     path = tmp_path / "state" / "remote_runtime_claim.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -42,7 +43,7 @@ def _claim(tmp_path, *, pid: int, commit: str) -> Path:
                 "root": str(tmp_path),
                 "code_root": str(tmp_path / "code"),
                 "pid": pid,
-                "port": 8775,
+                "port": port,
                 "bind_host": "0.0.0.0",
                 "supervised": True,
                 "started_at": 1.0,
@@ -94,7 +95,13 @@ def _stub_control(monkeypatch, *, result=None, claim_after=None, tmp_path=None):
 
 
 def _stub_health(
-    monkeypatch, *, pid=None, commit=None, status="ready", present=True
+    monkeypatch,
+    *,
+    pid=None,
+    commit=None,
+    status="ready",
+    present=True,
+    only_port=None,
 ):
     """A Remote ``/health`` answer for the process a restart is verifying."""
 
@@ -102,7 +109,7 @@ def _stub_health(
 
     async def fake_fetch(host, port, *, use_tls=False):
         calls.append({"host": host, "port": port, "use_tls": use_tls})
-        if not present:
+        if not present or (only_port is not None and port != only_port):
             return None
         return {
             "ok": True,
@@ -231,6 +238,60 @@ async def test_a_degraded_remote_health_is_not_verified(tmp_path, monkeypatch):
     assert outcome["status"] == "unconfirmed"
     assert outcome["verified"] is False
     assert outcome["health"]["reason"] == "health_not_ready"
+
+
+@pytest.mark.asyncio
+async def test_health_is_probed_on_the_port_the_new_process_claims(
+    tmp_path, monkeypatch
+):
+    """A taken configured port moves the Remote to a stable fallback port."""
+
+    _fast_verify(monkeypatch)
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE)
+    _stub_lifecycle(monkeypatch)  # configured port stays 8775
+    _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED, "port": 8776},
+        tmp_path=tmp_path,
+    )
+    health_calls = _stub_health(monkeypatch, pid=5353, commit=ADOPTED, only_port=8776)
+
+    outcome = await manager._restart_stale_remote(
+        {"id": "op-port-1"}, target_commit=ADOPTED
+    )
+
+    assert outcome["status"] == "restarted"
+    assert outcome["verified"] is True
+    assert outcome["health"]["port"] == 8776
+    assert health_calls[0]["port"] == 8776
+
+
+@pytest.mark.asyncio
+async def test_health_falls_back_to_the_configured_port_without_a_claim_port(
+    tmp_path, monkeypatch
+):
+    """Older claims carry no port; the configured port stays the fallback."""
+
+    _fast_verify(monkeypatch)
+    manager = _manager(tmp_path)
+    _claim(tmp_path, pid=4242, commit=STALE, port=0)
+    _stub_lifecycle(monkeypatch)
+    _stub_control(
+        monkeypatch,
+        claim_after={"pid": 5353, "commit": ADOPTED, "port": 0},
+        tmp_path=tmp_path,
+    )
+    health_calls = _stub_health(monkeypatch, pid=5353, commit=ADOPTED, only_port=8775)
+
+    outcome = await manager._restart_stale_remote(
+        {"id": "op-port-2"}, target_commit=ADOPTED
+    )
+
+    assert outcome["status"] == "restarted"
+    assert outcome["verified"] is True
+    assert outcome["health"]["port"] == 8775
+    assert {call["port"] for call in health_calls} == {8775}
 
 
 @pytest.mark.asyncio
@@ -501,9 +562,9 @@ async def test_succeeded_max_reboot_queues_the_catch_up_after_the_receipt(
 
     finished = successor.receipts.get(pending["id"])
     assert finished["status"] == "succeeded"
-    # The completion receipt is the answer: the catch-up is queued behind it,
-    # never folded into it.
-    assert "remote_restart" not in finished
+    # The completion receipt is the answer: the catch-up runs behind it and is
+    # projected as pending while it does, never folded into that outcome.
+    assert finished["remote_restart"]["status"] == "pending"
     assert successor._remote_restart_tasks
 
     await asyncio.gather(*successor._remote_restart_tasks)
@@ -625,6 +686,74 @@ def test_operation_projection_keeps_a_clean_catch_up_warning_free(tmp_path):
 
     assert projection["warnings"] == []
     assert projection["remote"]["status"] == "restarted"
+
+
+def test_operation_projection_keeps_a_queued_catch_up_observable(tmp_path):
+    """A finished reboot under a queued catch-up is not a finished answer."""
+
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="projection-pending",
+    )
+    manager._finish(record, "succeeded")
+    manager.receipts.update(
+        record["id"],
+        remote_restart={
+            "status": "pending",
+            "target_commit": ADOPTED,
+            "verified": False,
+            "queued_at": time.time(),
+        },
+    )
+
+    projection = RebootManager._operation_projection(
+        manager.receipts.get(record["id"])
+    )
+
+    # The shared result stays successful; the Remote is still settling.
+    assert projection["status"] == "completed"
+    assert projection["terminal"] is True
+    assert projection["remote"]["status"] == "pending"
+    assert projection["warnings"] == []
+
+
+def test_operation_projection_bounds_a_catch_up_that_never_answers(tmp_path):
+    """A marker left by a Core that died mid-catch-up must not stay pending."""
+
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="projection-pending-expired",
+    )
+    manager._finish(record, "succeeded")
+    manager.receipts.update(
+        record["id"],
+        remote_restart={
+            "status": "pending",
+            "target_commit": ADOPTED,
+            "verified": False,
+            "queued_at": time.time() - 3600,
+        },
+    )
+
+    projection = RebootManager._operation_projection(
+        manager.receipts.get(record["id"])
+    )
+
+    assert projection["status"] == "completed"
+    assert projection["remote"]["status"] == "unconfirmed"
+    assert projection["remote"]["reason"] == "remote_restart_pending_expired"
+    assert (
+        "remote_restart_unconfirmed:remote_restart_pending_expired"
+        in projection["warnings"]
+    )
 
 async def test_catch_up_restart_lands_on_the_finished_receipt(
     tmp_path, monkeypatch

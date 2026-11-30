@@ -90,13 +90,23 @@ outcome; it must not turn the submitted command row into a chat send failure.
 6. A broad reboot's Remote catch-up is recorded on the same receipt as
    `remote_restart` (status, reason, target and running commit, old and new
    process identity, `verified`) and never rewrites the reboot conclusion.
+   A queued catch-up is written as `status: "pending"` with its `queued_at`
+   before the task can run, so a finished reboot that still has a Remote to
+   settle is not presented as a completed answer and a reader keeps observing.
    `verified` requires the new process identity, the adopted commit and a ready
    `/health` answered by that same process inside the verification budget; a
-   claim file alone is not readiness. A terminal write that could not be read
-   back schedules no catch-up at all. The operation projection exposes the safe
+   claim file alone is not readiness. The probe uses the port the new process
+   records in its runtime claim first, because a taken configured port moves
+   the Remote to a stable fallback port, and falls back to the configured port
+   for claims that carry none. A terminal write that could not be read back
+   schedules no catch-up at all. The operation projection exposes the safe
    sub-result as `remote` and, while the catch-up is `failed` or `unconfirmed`,
    adds a `remote_restart_<status>[:<reason>]` warning beside the unchanged
-   `status`.
+   `status`. A `pending` marker that outlives its whole budget (restart window,
+   verification window and slack) is projected as `unconfirmed` with
+   `remote_restart_pending_expired` instead of promising a result for ever.
+   A client that stops following a terminal operation must keep reading while
+   `remote.status` is `pending`: the reboot is answered, the Remote is not.
 
 | Lifecycle state | Required evidence | User meaning |
 |---|---|---|

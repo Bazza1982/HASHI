@@ -59,6 +59,12 @@ REMOTE_RESTART_VERIFY_POLL_SECONDS = 0.5
 # Catch-up results that must reach the operator instead of staying in a
 # receipt nobody reads: they become a warning on the operation projection.
 REMOTE_RESTART_PROBLEM_STATES = frozenset({"failed", "unconfirmed"})
+# A queued catch-up is projected as ``pending`` so a reader keeps observing
+# until the task records its outcome. The promise is bounded: a marker left
+# behind by a Core that died mid-catch-up must not look pending for ever.
+REMOTE_RESTART_PENDING_MAX_AGE_SECONDS = (
+    REMOTE_RESTART_AFTER_MAX_TIMEOUT_SECONDS + REMOTE_RESTART_VERIFY_SECONDS + 90.0
+)
 # A delayed reboot waits for a quiet instance instead of rejecting busy Agents.
 # The wait is always bounded, and it only ever observes: no route is fenced and
 # admission stays open, so an instance that never calms down keeps serving.
@@ -1847,6 +1853,23 @@ class RebootManager:
                 )
                 if remote_restart.get(key) is not None
             }
+            if remote_view.get("status") == "pending":
+                # The catch-up is queued but has not answered yet. Keep it
+                # visible so the reader keeps observing; only a marker that
+                # outlived its whole budget turns into an honest unconfirmed.
+                try:
+                    queued_at = float(remote_restart.get("queued_at") or 0)
+                except (TypeError, ValueError):
+                    queued_at = 0.0
+                if (
+                    queued_at <= 0
+                    or time.time() - queued_at > REMOTE_RESTART_PENDING_MAX_AGE_SECONDS
+                ):
+                    remote_view.update(
+                        status="unconfirmed",
+                        reason="remote_restart_pending_expired",
+                        verified=False,
+                    )
         warnings = list(record.get("warnings") or ())
         if remote_view and remote_view.get("status") in REMOTE_RESTART_PROBLEM_STATES:
             code = f"remote_restart_{remote_view['status']}"
@@ -2410,6 +2433,10 @@ class RebootManager:
                 if isinstance(new_provenance, Mapping)
                 else ""
             ).strip().casefold()
+            try:
+                claim_port = int(refreshed.get("port") or 0)
+            except (TypeError, ValueError):
+                claim_port = 0
             if new_pid and new_pid != old_pid and pid_is_alive(new_pid):
                 outcome.update(new_pid=new_pid, running_commit=new_commit or None)
                 if new_commit and new_commit != target_commit:
@@ -2423,7 +2450,10 @@ class RebootManager:
                     # very process is what makes the restart verified.
                     claiming_target = True
                     ready, health = await self._remote_health_ready(
-                        settings, pid=new_pid, commit=target_commit
+                        settings,
+                        pid=new_pid,
+                        commit=target_commit,
+                        port=claim_port,
                     )
                     if health:
                         outcome["health"] = health
@@ -2449,23 +2479,44 @@ class RebootManager:
         return outcome
 
     async def _remote_health_ready(
-        self, settings, *, pid: int, commit: str
+        self, settings, *, pid: int, commit: str, port: int = 0
     ) -> tuple[bool, dict[str, Any]]:
-        """Confirm the new process, the adopted commit and a ready ``/health``."""
+        """Confirm the new process, the adopted commit and a ready ``/health``.
+
+        A Remote whose configured port is taken serves on a stable fallback
+        port and records the real one in its runtime claim, so the claim port
+        is probed first; the configured port stays as a compatibility
+        fallback.
+        """
 
         from orchestrator import remote_lifecycle
         from remote.local_http import local_http_hosts
 
         detail: dict[str, Any] = {"ready": False, "reason": "health_unreachable"}
+        candidates: list[int] = []
         try:
-            port = int(getattr(settings, "port", 0) or 0)
+            claim_port = int(port or 0)
         except (TypeError, ValueError):
-            port = 0
-        if port <= 0:
+            claim_port = 0
+        if claim_port > 0:
+            candidates.append(claim_port)
+        try:
+            configured_port = int(getattr(settings, "port", 0) or 0)
+        except (TypeError, ValueError):
+            configured_port = 0
+        if configured_port > 0 and configured_port not in candidates:
+            candidates.append(configured_port)
+        if not candidates:
             detail["reason"] = "health_port_unknown"
             return False, detail
+        detail["ports"] = candidates
+        targets = [
+            (candidate, host)
+            for candidate in candidates
+            for host in local_http_hosts()
+        ]
         use_tls = bool(getattr(settings, "use_tls", False))
-        for host in local_http_hosts():
+        for port, host in targets:
             try:
                 health = await remote_lifecycle.fetch_remote_health(
                     host, port, use_tls=use_tls
@@ -2528,6 +2579,29 @@ class RebootManager:
 
         if str(record.get("mode") or "") not in BROAD_REBOOT_MODES:
             return None
+        operation_id = str(record.get("id") or "")
+        try:
+            # The reboot's own outcome is already durable. Mark the catch-up as
+            # promised before the task can run, so the operation query reports
+            # "Remote still settling" instead of a clean, finished reboot that
+            # a reader would stop observing.
+            self.receipts.update(
+                operation_id,
+                remote_restart={
+                    "status": "pending",
+                    "target_commit": self._remote_restart_target_commit(record) or None,
+                    "verified": False,
+                    "queued_at": time.time(),
+                },
+            )
+        except Exception:
+            # An unreadable marker must not also stop the Remote from following
+            # the code the reboot adopted; the result write reports its own
+            # failure if the receipt stays unreadable.
+            bridge_logger.exception(
+                "Remote catch-up pending marker could not be persisted | operation=%s",
+                operation_id,
+            )
         try:
             task = asyncio.create_task(self._apply_remote_restart(record))
         except RuntimeError:  # no running loop: nothing can be restarted here
