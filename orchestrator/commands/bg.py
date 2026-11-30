@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import html
 import inspect
+from datetime import datetime, timezone
 from typing import Any
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest
 
 from orchestrator.background_jobs import TERMINAL_STATES
 from orchestrator.background_job_policy import USER_BACKGROUND_JOB_REQUEST_SOURCE
 from orchestrator.command_ui import card_title
-from orchestrator.command_registry import RuntimeCommand
+from orchestrator.command_registry import RuntimeCallback, RuntimeCommand
 from orchestrator import runtime_session, ui_language
 
 
@@ -32,13 +36,13 @@ def _is_authorized(runtime: Any, update: Any) -> bool:
     return authorized_id is None or user_id == authorized_id
 
 
-async def _send(runtime: Any, update: Any, text: str) -> None:
+async def _send(runtime: Any, update: Any, text: str, **kwargs) -> None:
     if hasattr(runtime, "_reply_text"):
-        await runtime._reply_text(update, text, parse_mode="HTML")
+        await runtime._reply_text(update, text, parse_mode="HTML", **kwargs)
         return
     message = getattr(update, "message", None)
     if message is not None and hasattr(message, "reply_text"):
-        await message.reply_text(text, parse_mode="HTML")
+        await message.reply_text(text, parse_mode="HTML", **kwargs)
         return
     chat = getattr(update, "effective_chat", None)
     chat_id = getattr(chat, "id", None)
@@ -57,14 +61,16 @@ def _raw_after_bg(update: Any, args: list[str]) -> str:
         head, sep, tail = text.partition(" ")
         command = head.split("@", 1)[0].lower()
         if command == "/bg":
-            return tail.strip() if sep else ""
+            # Typed text wins when it carries the task; a programmatic caller
+            # (frontend button, test) may only have supplied parsed args.
+            return (tail.strip() if sep else "") or " ".join(args).strip()
     return " ".join(args).strip()
 
 
 def _split_action(update: Any, args: list[str]) -> tuple[str, str]:
     raw = _raw_after_bg(update, args)
     if not raw:
-        return "help", ""
+        return "dashboard", ""
     first, sep, rest = raw.partition(" ")
     sub = first.strip().lower()
     if sub in RESERVED_SUBCOMMANDS:
@@ -104,7 +110,106 @@ def _job_line(record: Any) -> str:
     return f"<code>{job_id}</code> · <b>{state.upper()}</b>{html.escape(suffix)} · {command}"
 
 
-def _help_text(runtime: Any) -> str:
+def _parse_time(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp
+
+
+def job_duration(record: Any, *, now: datetime | None = None) -> str:
+    """Render how long one job has run, or how long it took when finished."""
+
+    created = _parse_time(getattr(record, "created_at", None))
+    if created is None:
+        return ""
+    terminal = str(getattr(record, "state", "")) in TERMINAL_STATES
+    end = _parse_time(getattr(record, "updated_at", None)) if terminal else None
+    end = end or (now or datetime.now(timezone.utc))
+    seconds = max(0, int((end - created).total_seconds()))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {seconds:02d}s" if seconds else f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+def _job_row(record: Any, *, now: datetime | None = None) -> str:
+    state = str(getattr(record, "state", "?"))
+    title = html.escape(_short((getattr(record, "command", {}) or {}).get("display", ""), 70))
+    job_id = html.escape(str(getattr(record, "job_id", "")))
+    duration = job_duration(record, now=now)
+    parts = [f"<b>{html.escape(state.upper())}</b>"]
+    if duration:
+        parts.append(html.escape(duration))
+    code = getattr(record, "returncode", None)
+    if code is not None:
+        parts.append(html.escape(f"exit={code}"))
+    return f"<code>{job_id}</code> · {' · '.join(parts)} · {title}"
+
+
+def _job_buttons(record: Any) -> list[InlineKeyboardButton]:
+    job_id = str(getattr(record, "job_id", ""))
+    buttons = [
+        InlineKeyboardButton(ui_language.tr("bg.button.tail"), callback_data=f"bg:tail:{job_id}"),
+        InlineKeyboardButton(ui_language.tr("bg.button.refresh"), callback_data=f"bg:job:{job_id}"),
+    ]
+    if str(getattr(record, "state", "")) not in TERMINAL_STATES:
+        buttons.append(
+            InlineKeyboardButton(ui_language.tr("bg.button.cancel"), callback_data=f"bg:cancel:{job_id}")
+        )
+    return buttons
+
+
+def _dashboard(runtime: Any, records: list[Any]) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Render the background-job board: what is running, what just finished."""
+
+    manager_state = ui_language.tr(
+        "bg.manager.ready" if _manager(runtime) is not None else "bg.manager.unavailable"
+    )
+    running = [record for record in records if str(getattr(record, "state", "")) not in TERMINAL_STATES]
+    finished = [record for record in records if str(getattr(record, "state", "")) in TERMINAL_STATES]
+    lines = [
+        card_title("🧵", ui_language.tr("bg.card.title")),
+        "",
+        f"<b>{html.escape(ui_language.tr('common.current'))}</b> · {html.escape(manager_state)}",
+        f"<b>{html.escape(ui_language.tr('common.scope'))}</b> · {html.escape(ui_language.tr('bg.scope.processes'))}",
+        "",
+        "<b>" + html.escape(ui_language.tr("bg.section.running")) + "</b>",
+    ]
+    if running:
+        lines.extend(_job_row(record) for record in running)
+    else:
+        lines.append(html.escape(ui_language.tr("bg.running_none")))
+    lines.extend(["", "<b>" + html.escape(ui_language.tr("bg.section.recent")) + "</b>"])
+    if finished:
+        lines.extend(_job_row(record) for record in finished[:5])
+    else:
+        lines.append(html.escape(ui_language.tr("bg.recent_none")))
+    lines.extend(
+        [
+            "",
+            "<code>/bg &lt;task&gt;</code> · " + html.escape(ui_language.tr("bg.help.run")),
+            "<code>/bg status | tail | cancel</code> · " + html.escape(ui_language.tr("bg.help.typed")),
+        ]
+    )
+    rows = [_job_buttons(record) for record in records[:8] if _job_buttons(record)]
+    rows = [row for row in rows if row]
+    body = "\n".join(lines)
+    if not rows:
+        return body, None
+    return body, InlineKeyboardMarkup(rows)
+
+
+async def _help_text(runtime: Any) -> str:
     manager_state = ui_language.tr(
         "bg.manager.ready" if _manager(runtime) is not None else "bg.manager.unavailable"
     )
@@ -125,6 +230,23 @@ def _help_text(runtime: Any) -> str:
             f"<code>/bg list</code> · {html.escape(ui_language.tr('bg.help.list'))}",
         ]
     )
+
+
+async def _dashboard_for(runtime: Any, update: Any, *, query=None) -> None:
+    manager = _manager(runtime)
+    if manager is None:
+        await _send(runtime, update, ui_language.tr("bg.manager_missing"))
+        return
+    records = list(await _resolve(manager.list(limit=20)) or [])
+    body, markup = _dashboard(runtime, records)
+    if query is None:
+        await _send(runtime, update, body, reply_markup=markup)
+        return
+    try:
+        await query.edit_message_text(body, parse_mode="HTML", reply_markup=markup)
+    except BadRequest as exc:
+        if "message is not modified" not in str(exc).casefold():
+            raise
 
 
 async def _run_task(runtime: Any, update: Any, context: Any, task_text: str) -> None:
@@ -282,6 +404,16 @@ async def _status(runtime: Any, update: Any, arg: str) -> None:
     await _send(runtime, update, "\n".join(lines))
 
 
+def _tail_text(job_id: str, text: str | None) -> str:
+    body = html.escape((text or "")[-3500:] if text else ui_language.tr("bg.no_stdout"))
+    return (
+        f"{card_title('🧵', 'Background job output')}\n\n"
+        f"<b>{html.escape(ui_language.tr('common.current'))}</b> · <code>{html.escape(job_id)}</code>\n"
+        f"<b>{html.escape(ui_language.tr('common.view'))}</b> · {html.escape(ui_language.tr('bg.last_lines'))}\n\n"
+        f"<pre>{body}</pre>"
+    )
+
+
 async def _tail(runtime: Any, update: Any, arg: str) -> None:
     manager = _manager(runtime)
     if manager is None:
@@ -297,15 +429,7 @@ async def _tail(runtime: Any, update: Any, arg: str) -> None:
     except KeyError:
         await _send(runtime, update, ui_language.tr("bg.not_found", job_id=html.escape(job_id)))
         return
-    body = html.escape(text[-3500:] if text else ui_language.tr("bg.no_stdout"))
-    await _send(
-        runtime,
-        update,
-        f"{card_title('🧵', 'Background job output')}\n\n"
-        f"<b>{html.escape(ui_language.tr('common.current'))}</b> · <code>{html.escape(job_id)}</code>\n"
-        f"<b>{html.escape(ui_language.tr('common.view'))}</b> · {html.escape(ui_language.tr('bg.last_lines'))}\n\n"
-        f"<pre>{body}</pre>",
-    )
+    await _send(runtime, update, _tail_text(job_id, text))
 
 
 async def _cancel(runtime: Any, update: Any, arg: str) -> None:
@@ -333,13 +457,130 @@ async def _cancel(runtime: Any, update: Any, arg: str) -> None:
     )
 
 
+def _back_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(ui_language.tr("bg.button.back"), callback_data="bg:refresh")]]
+    )
+
+
+async def bg_callback(runtime: Any, update: Any, _context: Any) -> None:
+    """Handle the board's own buttons on Telegram and the Workbench command UI."""
+
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    data = str(getattr(query, "data", "") or "")
+    parts = data.split(":")
+    answer = getattr(query, "answer", None)
+    if callable(answer):
+        try:
+            await answer()
+        except Exception:
+            pass
+    manager = _manager(runtime)
+    if manager is None:
+        await _send(runtime, update, ui_language.tr("bg.manager_missing"))
+        return
+
+    async def _edit(text: str, markup=None) -> None:
+        edit = getattr(query, "edit_message_text", None)
+        if not callable(edit):
+            await _send(runtime, update, text, reply_markup=markup)
+            return
+        try:
+            await edit(text, parse_mode="HTML", reply_markup=markup)
+        except BadRequest as exc:
+            if "message is not modified" not in str(exc).casefold():
+                raise
+
+    if parts[:2] == ["bg", "refresh"]:
+        await _dashboard_for(runtime, update, query=query)
+        return
+    if len(parts) == 3 and parts[1] == "tail":
+        job_id = parts[2]
+        try:
+            text = await _resolve(manager.tail(job_id, lines=80))
+        except KeyError:
+            await _edit(ui_language.tr("bg.not_found", job_id=html.escape(job_id)), _back_markup())
+            return
+        await _edit(_tail_text(job_id, text), _back_markup())
+        return
+    if len(parts) == 3 and parts[1] == "job":
+        job_id = parts[2]
+        record = await _resolve(manager.get(job_id))
+        if record is None:
+            await _edit(ui_language.tr("bg.not_found", job_id=html.escape(job_id)), _back_markup())
+            return
+        text = "\n".join(
+            [
+                card_title("🧵", "Background job"),
+                "",
+                _job_row(record),
+                "",
+                f"<b>{html.escape(ui_language.tr('common.command'))}</b> · "
+                f"<code>{html.escape(_short((record.command or {}).get('display', ''), 200))}</code>",
+            ]
+        )
+        await _edit(text, _back_markup())
+        return
+    if len(parts) == 3 and parts[1] == "cancel":
+        job_id = parts[2]
+        record = await _resolve(manager.get(job_id))
+        if record is None:
+            await _edit(ui_language.tr("bg.not_found", job_id=html.escape(job_id)), _back_markup())
+            return
+        text = "\n".join(
+            [
+                card_title("🧵", ui_language.tr("bg.button.cancel")),
+                "",
+                _job_row(record),
+                "",
+                html.escape(ui_language.tr("bg.cancel_confirm")),
+            ]
+        )
+        markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        ui_language.tr("bg.button.cancel_yes"), callback_data=f"bg:cancelled:{job_id}"
+                    ),
+                    InlineKeyboardButton(
+                        ui_language.tr("bg.button.back"), callback_data="bg:refresh"
+                    ),
+                ]
+            ]
+        )
+        await _edit(text, markup)
+        return
+    if len(parts) == 3 and parts[1] == "cancelled":
+        job_id = parts[2]
+        try:
+            record = await manager.cancel(job_id)
+        except KeyError:
+            await _edit(ui_language.tr("bg.not_found", job_id=html.escape(job_id)), _back_markup())
+            return
+        await _edit(
+            ui_language.tr(
+                "bg.cancelled",
+                job_id=html.escape(record.job_id),
+                state=html.escape(str(record.state)),
+            ),
+            _back_markup(),
+        )
+        return
+    await _dashboard_for(runtime, update, query=query)
+
+
 async def bg_command(runtime: Any, update: Any, context: Any) -> None:
     if not _is_authorized(runtime, update):
         return
     args = [str(arg) for arg in (getattr(context, "args", None) or [])]
     action, rest = _split_action(update, args)
+    if action == "dashboard":
+        await _dashboard_for(runtime, update)
+        return
     if action == "help":
-        await _send(runtime, update, _help_text(runtime))
+        await _send(runtime, update, await _help_text(runtime))
         return
     if action == "run":
         await _run_task(runtime, update, context, rest)
@@ -366,4 +607,8 @@ COMMANDS = [
         callback=bg_command,
     )
 ]
+
+
+def get_callbacks():
+    return [RuntimeCallback(r"^bg:", bg_callback)]
 # HASHI-Fingerprint: hfp_4a7d33e8741a48399191e27867a46e9c

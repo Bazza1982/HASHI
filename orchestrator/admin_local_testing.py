@@ -368,16 +368,26 @@ def supported_commands(runtime) -> list[str]:
     return sorted(set(supported))
 
 
-def _runtime_audit_path(runtime) -> Path:
+def _runtime_audit_path(runtime) -> Path | None:
+    """Resolve the one truthful audit location for this runtime.
+
+    A runtime with a real workspace audits there.  Otherwise the Agent's own
+    workspace under ``bridge_home`` is used, but only when both a bridge home
+    and a real Agent identity exist: a partial test double must not create
+    ``workspaces/unknown/slash_command_audit.jsonl`` next to the checkout.
+    """
+
     workspace_dir = getattr(runtime, "workspace_dir", None)
     if workspace_dir is None:
         config = getattr(runtime, "config", None)
         workspace_dir = getattr(config, "workspace_dir", None)
-    if workspace_dir is None:
-        bridge_home = getattr(getattr(runtime, "global_config", None), "bridge_home", None)
-        agent_name = getattr(runtime, "name", "unknown")
-        return Path(bridge_home or ".") / "workspaces" / str(agent_name) / "slash_command_audit.jsonl"
-    return default_audit_path(Path(workspace_dir))
+    if workspace_dir is not None:
+        return default_audit_path(Path(workspace_dir))
+    bridge_home = getattr(getattr(runtime, "global_config", None), "bridge_home", None)
+    agent_name = str(getattr(runtime, "name", "") or "").strip()
+    if not bridge_home or not agent_name or agent_name.casefold() == "unknown":
+        return None
+    return Path(bridge_home) / "workspaces" / agent_name / "slash_command_audit.jsonl"
 
 
 def _runtime_agent_name(runtime) -> str:

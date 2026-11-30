@@ -192,6 +192,11 @@ class SlashCommandAuditSession:
         if self._finished:
             return
         self._finished = True
+        if self.audit_path is None:
+            # A runtime without a workspace and without a resolvable Agent
+            # identity has nowhere truthful to audit: never invent
+            # ``workspaces/unknown`` inside a checkout or a test process.
+            return
         record_command_audit(
             audit_path=self.audit_path,
             agent=self.agent,
@@ -296,3 +301,4 @@ def is_supported_slash_command(runtime: Any, command_name: str) -> bool:
         return command_name in supported_commands(runtime)
     except Exception:
         return False
+# HASHI-Fingerprint: hfp_e7d19a1ccaaa44aeb1fb390756ec0b5c
