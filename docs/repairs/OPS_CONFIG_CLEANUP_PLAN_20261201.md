@@ -13,6 +13,14 @@
   4. Exchange：维持现状，只记录探活结论与下次复测时机。
 - 通用纪律：每一项执行前先备份；执行后回读确认；任何一步失败立即按该项回滚步骤恢复，不继续下一项。
 
+### 修订记录
+
+- v1（2026-12-01T10:05+11:00）：初版清单，四项各给证据、影响面、执行与回滚。
+- v2（2026-12-01T10:35+11:00）：按第 1/5 轮复审整改三项 P1——
+  1. 第 2 项 BGE 去掉「合并后重启 Core」：该文件不在 `CORE_SOURCE_PATHS`，改按 Layer 2 热更新（定向 `/reboot` 或 `/reboot max`），并把「进程已加载目标版本」列入验收。
+  2. 第 3 项 Workbench 验收改为「变更前游标 + 变更后只数新增」，两份实例分别回读，不再用尾部窗口；并写明日志无连接身份字段的归因边界。
+  3. 第 4 项 Exchange 拆成「Origin 监听与公网就绪 / HASHI4 客户端 ready / 已授权路由」三段正向取证，明确禁用态下「无 CONNECTION_FAILED」不构成证据。
+
 ---
 
 ## 第 1 项｜rika 工作区旧 anatta 配置：归档
@@ -80,25 +88,54 @@ Test-Path "C:\Users\thene\projects\HASHI4\workspaces\rika\_retired\anatta_config
 - 仅影响日志条数，不影响检索结果：缺依赖时仍然回退 local-hash，行为与当前完全一致。
 - 若后续真正启用 BGE（另立卡：为 Functions 运行时安装 vector extra），需要重新评估该窗口，避免真正的首次错误被过度抑制。
 
+### 生效方式（不得冷重启 Core）
+
+`orchestrator/bridge_memory.py` **不在** `orchestrator/runtime_contract.py:50-61` 的 `CORE_SOURCE_PATHS` 之内，属 Layer 2 Functions 行为，不是 Core 代码。按 `AGENTS.md:31-33`（“Normal Function changes adopt through hot `/reboot`, never a Core cold restart”）与 `docs/HASHI_LAYERED_RUNTIME_BOUNDARIES.md:193-195`（Agent 行为用定向 Worker `/reboot`，共享服务用 `/reboot max`），本项的生效与回滚一律走热更新。
+
+层级判定证据（供 BGE 代码卡确认，不在本 PR 下结论）：
+
+- 告警实际落在各 Agent 的 `logs\worker-*.log`，按工作区分别计数；
+- `orchestrator/bridge_memory.py` 由 `orchestrator/flexible_agent_runtime.py:117` 与 `adapters/ollama_context.py:71` 导入，即 Agent 运行时链路。
+
+因此 BGE 代码卡**必须先用运行态证据确认受影响的是 Agent Worker 还是共享 Functions**：
+
+- 若为 Agent Worker → 对该 Agent 执行定向 `/reboot`；
+- 若为共享 Functions → 执行 `/reboot max`。
+
+无论哪一种，都**不得**冷重启 Core。
+
 ### 执行步骤（代码卡落地后）
 
-1. 新卡专项改动 → PR → 代码审核 → 合并。
-2. 合并后重启 HASHI4 Core 生效。
-3. 观察 24h：`Semantic vector memory encoder unavailable` 条数应从千级降到「每进程数次」。
+1. 代码卡专项改动 → PR → 代码审核 → 合并。
+2. 按上一节判定的层级执行对应热更新（定向 `/reboot` 或 `/reboot max`）。
+3. 确认目标进程**确实已加载目标版本**（见验收第 1、2 条），这一步不通过就视为未生效。
+4. 观察 24h：`Semantic vector memory encoder unavailable` 条数应从千级降到「每进程数次」。
 
 ### 回滚步骤
 
-- 回退该 PR 的合并提交，重启 Core。日志恢复为现状（60 秒窗口）。
-- 本条不涉及配置或数据，无状态残留。
+1. 回退该 PR 的合并提交。
+2. 用**同一层级**的热更新把进程切回回退版本（定向 `/reboot` 或 `/reboot max`，与生效时一致）。
+3. 再次用验收第 1、2 条确认进程已加载回退版本。
 
-### 验收命令
+不得以“重启 Core”作为回滚手段。本条不涉及配置或数据，无状态残留。
+
+### 验收（三条必须同时成立）
+
+**第 1 条｜目标进程已加载目标版本**：取受影响进程自身的版本回执（`orchestrator/version_info.py` 输出的 `commit`／`build_time`／`generation_id`／`build_id`），与本 PR 合并后的目标提交逐项比对一致。
+
+**第 2 条｜该进程的启动时刻晚于热更新时刻**：从热更新回执拿到完成时间，再确认受影响进程的启动时间晚于它；若进程没换过，说明热更新没真正落到它身上，判未生效。
+
+**第 3 条｜告警条数下降**：按进程统计，不要按全局扫。
 
 ```powershell
+# 第 3 条：按工作区统计近 24h 条数（降噪前后对比用同一条命令）
 Get-ChildItem "C:\Users\thene\projects\HASHI4\logs" -Recurse -Include *.log,*.jsonl |
   Where-Object { $_.LastWriteTime -gt (Get-Date).AddHours(-24) } |
   Select-String "Semantic vector memory encoder unavailable" -SimpleMatch |
   Measure-Object | Select-Object -ExpandProperty Count
 ```
+
+第 3 条单独成立**不算**验收通过：条数下降也可能只是因为该进程这段时间没被调用。必须第 1、2 条同时成立。
 
 ---
 
@@ -169,7 +206,50 @@ Copy-Item "C:\ProgramData\HASHIWorkbenchNP\state\connections.json.bak-<时间戳
   ForEach-Object { "{0,-8} enabled={1}" -f $_.id, $_.enabled }
 ```
 
-观察 30 分钟：`workbench-server-observability.jsonl` 新增 `ECONNREFUSED` 应为 0（`Get-Content ... -Tail 2000 | Select-String ECONNREFUSED`）。
+`ECONNREFUSED` 的验收**不能**用日志尾部窗口：旧错误会一直留在文件里，即使变更完全生效也会被判失败并触发回滚、把噪声重新打开。必须用「变更前记录游标 + 变更后只数游标之后的新增」，并且**生产 V2 与 NP 两份分别回读**。
+
+变更前（先执行，把游标落盘）：
+
+```powershell
+$instances = @{
+  V2 = "C:\ProgramData\HASHIWorkbenchV2\state\logs\workbench-server-observability.jsonl"
+  NP = "C:\ProgramData\HASHIWorkbenchNP\state\logs\workbench-server-observability.jsonl"
+}
+$cursor = @{}
+foreach ($k in $instances.Keys) { $cursor[$k] = (Get-Item $instances[$k]).Length }
+@{ t0 = (Get-Date).ToUniversalTime().ToString("o"); cursor = $cursor } |
+  ConvertTo-Json -Depth 4 | Set-Content "C:\ProgramData\_ops-cleanup-probe-cursor.json" -Encoding utf8
+```
+
+变更后观察 30 分钟，再执行（只统计游标之后、且 `at` 不早于 `t0` 的记录）：
+
+```powershell
+$instances = @{
+  V2 = "C:\ProgramData\HASHIWorkbenchV2\state\logs\workbench-server-observability.jsonl"
+  NP = "C:\ProgramData\HASHIWorkbenchNP\state\logs\workbench-server-observability.jsonl"
+}
+$probe = Get-Content "C:\ProgramData\_ops-cleanup-probe-cursor.json" -Raw | ConvertFrom-Json
+$t0 = [datetime]::Parse($probe.t0).ToUniversalTime()
+foreach ($k in $instances.Keys) {
+  $f = $instances[$k]
+  $start = [long]$probe.cursor.PSObject.Properties[$k].Value
+  if ((Get-Item $f).Length -lt $start) { $start = 0 }   # 文件轮转过则从头读，仍按时间过滤
+  $fs = [IO.File]::Open($f, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+  try {
+    [void]$fs.Seek($start, [IO.SeekOrigin]::Begin)
+    $sr = New-Object IO.StreamReader($fs)
+    try { $text = $sr.ReadToEnd() } finally { $sr.Dispose() }
+  } finally { $fs.Dispose() }
+  $hits = @($text -split "`r?`n" | Where-Object { $_ -match 'ECONNREFUSED' } | ForEach-Object {
+      try { $_ | ConvertFrom-Json } catch { $null }
+    } | Where-Object { $_ -and ([datetime]$_.at).ToUniversalTime() -ge $t0 })
+  "{0}: 游标之后新增 ECONNREFUSED = {1}" -f $k, $hits.Count
+}
+```
+
+期望：V2 与 NP 都为 0。任一份不为 0 判失败，按回滚步骤恢复。
+
+**归因说明**：日志记录里没有连接身份字段（`details` 只有 `method`／`target`／`cause_code` 等，`target` 是上游路径而非 `connection_id`），所以无法按连接名过滤。本项之所以成立，前提是**三条死连接一次性全部禁用**：此后同窗口内任何新增 `ECONNREFUSED`，都只能来自仍在启用的六条连接，属真问题而非历史噪声，按失败处理。
 
 ---
 
@@ -196,22 +276,44 @@ Copy-Item "C:\ProgramData\HASHIWorkbenchNP\state\connections.json.bak-<时间戳
 - 触发条件：`77837630` 完成凭据轮换后立即复测。
 - 兜底时间：**2026-12-02T10:00+11:00** 做一次例行复测，即使轮换未完成也记录一次现状。
 
-### 复测步骤与判据
+### 复测步骤与判据（三段各自独立取证，缺一段即未恢复）
+
+**铁律**：`enabled=false` 时 `remote/exchange_transport.py:253-258` 的 `_current_config_and_token()` 会**提前抛 `EXCHANGE_DISABLED`**，根本不发起连接。所以「supervisor 日志里没有 `CONNECTION_FAILED`」不能作为恢复证据——origin 就绪、HASHI4 仍禁用、日志干净，这三者同时成立恰恰是「没连上」而不是「连上了」。同理，`/healthz` 只取状态码、丢弃响应正文，也证明不了 origin 的业务就绪。
+
+#### 第 ① 段｜Origin 已监听且公网就绪
 
 ```powershell
-# 1) origin 是否监听
-(Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue | Measure-Object).Count
-
-# 2) 公网健康
-curl.exe -s -o NUL -w "%{http_code}`n" https://remote.barryli.phd/healthz
-
-# 3) HASHI4 侧传输状态
-Get-Content "C:\Users\thene\projects\HASHI4\logs\hashi-remote-supervisor.log" -Tail 50 |
-  Select-String "Exchange connection ended"
+# 监听
+(Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue | Measure-Object).Count   # 期望 1
+# 公网健康：必须打印正文，不能只看状态码
+curl.exe -s -i https://remote.barryli.phd/healthz
 ```
 
-判据：8787 有 LISTEN、`/healthz` 返回 200 且 `public_ready: true`、supervisor 最近 10 分钟无 `CONNECTION_FAILED` → 视为恢复。
-三项缺一即未恢复，按原样记录，不做任何配置变更。
+判据：8787 出现 LISTEN，且 `/healthz` 返回 HTTP 200、**响应正文里 `public_ready` 为 true**。正文原样留档；拿不到正文记「证据未取得」。
+
+#### 第 ② 段｜HASHI4 客户端实际 ready
+
+`GET /exchange/status` 在本机 Remote 上（HASHI4：`127.0.0.1:8771`），但它要求回环来源**且**共享令牌证明（`remote/api/server.py:4689-4708`）：
+
+```powershell
+curl.exe -s http://127.0.0.1:8771/exchange/status
+```
+
+- 取消用配置（`enabled=false`）时该接口返回 **503** 且 `{"state":"disabled"}` —— 这是「未恢复」，必须原样记录。
+- 朴素 curl 不带共享令牌证明会得到 **401 `Shared token required`** —— 这是「证据未取得」，同样不算恢复。
+- 取得证据的前提：按 `remote/security/auth.py` 的共享令牌证明机制构造请求（或用已持有该令牌的本机客户端发起），记录返回正文。
+
+判据：返回正文里 `ready` 为 `true`、`routes_stale` 为 `false`。禁用状态或 401 一律判未恢复。
+
+#### 第 ③ 段｜已授权消息路由
+
+从第 ② 段的 `authorized_routes` 里确认存在 HASHI4 参与的收发双向授权（记录 route id 与两端 instance）；若条件允许，再记录一次真实投递的 route id 与两端回执。查不到 HASHI4 参与的授权，判「连上但用不了」，不得算恢复。
+
+#### 汇总口径
+
+- ①②③ 三段各自给出正向证据，任一缺失即判未恢复。
+- 禁用状态本身只作为「现状」记录，不作为任何一段的证据。
+- 不做任何配置变更；恢复动作由卡 `77837630` 的凭据轮换流程负责。
 
 ### 回滚
 
