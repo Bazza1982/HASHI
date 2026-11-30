@@ -840,7 +840,9 @@ async def test_canonical_telegram_delivery_sends_ordered_media_once(
     assert runtime.app.bot.media == [
         {
             "type": "document",
-            "filename": Path(staged["attachment_id"]).name + ".txt",
+            # Telegram names a download after the handle unless the canonical
+            # name is carried through; the user saw report.txt, not att_<id>.
+            "filename": "report.txt",
             "payload": payload,
             "chat_id": 7,
             "caption": "the report",

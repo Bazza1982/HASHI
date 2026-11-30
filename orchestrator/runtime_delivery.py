@@ -531,6 +531,14 @@ async def _send_standard_event_media_to_telegram(
         else:
             method = runtime.app.bot.send_document
             field = "document"
+        if field == "document":
+            # Telegram names a download after the uploaded handle, which is the
+            # opaque storage name (att_<id>.pdf). Send the name the user saw.
+            logical_name = str(
+                attachment.get("filename") or media_ref.get("filename") or ""
+            ).strip()
+            if logical_name:
+                kwargs["filename"] = Path(logical_name).name or logical_name
         if suppressed(runtime):
             # The attachment lookup and any audio conversion above are
             # asynchronous, so the cut may be armed after the batch entry

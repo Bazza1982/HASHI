@@ -56,6 +56,7 @@ class _Bot:
             if handle is None:
                 continue
             record["field"] = field
+            record["handle_name"] = getattr(handle, "name", None)
             try:
                 handle.seek(0)
                 record["payload"] = handle.read()
@@ -380,6 +381,13 @@ async def test_resend_replays_persisted_attachment_bytes(tmp_path, bound_store, 
     assert documents[0]["chat_id"] == 42
     assert documents[0]["caption"] == "report.pdf"
     assert documents[0]["payload"] == payload
+    # Telegram names the download after the uploaded handle, so the SDK must
+    # receive the name the user saw rather than the opaque storage name.
+    assert documents[0].get("filename") == "report.pdf", (
+        "the SDK received the opaque storage name, so Telegram would download "
+        "the file as att_<id>.pdf instead of the name the user saw"
+    )
+    assert Path(documents[0]["handle_name"]).name.startswith("att_")
     resent = [
         row
         for row in store.recent_visible_messages(session_id)
