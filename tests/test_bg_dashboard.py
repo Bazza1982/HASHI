@@ -49,8 +49,15 @@ class _Manager:
         self.list_calls: list[dict] = []
 
     async def list(self, agent=None, states=None, limit=50):
-        self.list_calls.append({"agent": agent, "limit": limit})
-        records = [record for record in self.records if agent is None or record.agent == agent]
+        self.list_calls.append({"agent": agent, "states": states, "limit": limit})
+        records = [
+            record
+            for record in self.records
+            if (agent is None or record.agent == agent)
+            and (states is None or record.state in states)
+        ]
+        # The real store orders by created_at DESC before it truncates.
+        records.sort(key=lambda record: str(record.created_at), reverse=True)
         return records[:limit]
 
     async def get(self, job_id):
@@ -236,7 +243,9 @@ async def test_board_reads_only_the_current_agents_jobs():
     assert "job-mine" in text
     assert "job-theirs" not in text
     assert "job-theirs" not in _button_job_ids(kwargs["reply_markup"])
-    assert manager.list_calls == [{"agent": "may", "limit": 20}], "the board must ask for one Agent"
+    assert [call["agent"] for call in manager.list_calls] == ["may", "may"], (
+        "the board must ask for one Agent, once per group"
+    )
 
 
 @pytest.mark.asyncio
@@ -286,6 +295,68 @@ async def test_board_buttons_cover_exactly_the_jobs_the_board_shows():
         assert job_id in text
     assert "job-done-7" not in button_ids, "a finished job beyond the shown five has no buttons"
     assert "job-done-7" not in text
+
+
+@pytest.mark.asyncio
+async def test_every_printed_job_keeps_its_actions_past_the_old_eight_slot_cut():
+    """4 running + 5 finished used to print 9 jobs but button only 8.
+
+    The buttons were sliced from a different range than the text, so the last
+    task on the board -- often a just-finished or still-running one -- had no
+    Tail and no Refresh at all.
+    """
+
+    records = [_record(f"job-run-{index}", "running", minutes_ago=index + 30) for index in range(4)]
+    records += [
+        _record(f"job-done-{index}", "succeeded", minutes_ago=index + 1, code=0) for index in range(5)
+    ]
+    manager = _Manager(records)
+    runtime, replies = _runtime(manager)
+
+    await bg_command_module.bg_command(runtime, _update(), SimpleNamespace(args=[]))
+
+    text, kwargs = replies[0]
+    markup = kwargs["reply_markup"]
+    assert markup is not None
+    printed = {record.job_id for record in records}
+    assert all(job_id in text for job_id in printed), "the whole visible list must be printed"
+    tail_ids = {
+        str(button.callback_data).split(":", 2)[2]
+        for row in markup.inline_keyboard
+        for button in row
+        if str(button.callback_data).startswith("bg:tail:")
+    }
+    refresh_ids = {
+        str(button.callback_data).split(":", 2)[2]
+        for row in markup.inline_keyboard
+        for button in row
+        if str(button.callback_data).startswith("bg:job:")
+    }
+    assert tail_ids == printed, "every printed job needs a Tail button"
+    assert refresh_ids == printed, "every printed job needs a Refresh button"
+
+
+@pytest.mark.asyncio
+async def test_a_long_history_of_finished_jobs_cannot_hide_a_running_one():
+    """Twenty newer finished rows used to saturate the single 20-row window."""
+
+    records = [
+        _record(f"job-done-{index}", "succeeded", minutes_ago=index + 1, code=0) for index in range(24)
+    ]
+    records.append(_record("job-still-running", "running", minutes_ago=900))
+    manager = _Manager(records)
+    runtime, replies = _runtime(manager)
+
+    await bg_command_module.bg_command(runtime, _update(), SimpleNamespace(args=[]))
+
+    text, kwargs = replies[0]
+    running_section = text.split("RECENTLY FINISHED")[0]
+    assert "job-still-running" in running_section, "an old running job must still be listed as running"
+    assert "Nothing is running" not in text
+    button_ids = _button_job_ids(kwargs["reply_markup"])
+    assert "job-still-running" in button_ids
+    # The running group asks the store directly instead of sharing one window.
+    assert any(call["states"] is not None for call in manager.list_calls)
 
 
 def test_audit_path_is_none_for_a_runtime_without_workspace_or_identity():

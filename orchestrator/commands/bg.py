@@ -8,7 +8,7 @@ from typing import Any
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
-from orchestrator.background_jobs import TERMINAL_STATES
+from orchestrator.background_jobs import NONTERMINAL_STATES, TERMINAL_STATES
 from orchestrator.background_job_policy import USER_BACKGROUND_JOB_REQUEST_SOURCE
 from orchestrator.command_ui import card_title
 from orchestrator.command_registry import RuntimeCallback, RuntimeCommand
@@ -16,6 +16,11 @@ from orchestrator import runtime_session, ui_language
 
 
 RESERVED_SUBCOMMANDS = {"run", "status", "tail", "cancel", "list", "ls", "help", "-h", "--help"}
+
+# The board is a dashboard, not an archive: show what is running now (bounded so
+# a runaway loop of jobs cannot flood one message) and the few that just ended.
+VISIBLE_RUNNING_LIMIT = 20
+VISIBLE_FINISHED_LIMIT = 5
 
 def _usage() -> str:
     return ui_language.tr("bg.usage")
@@ -110,13 +115,21 @@ def _agent_name(runtime: Any) -> str:
     return str(name or "").strip()
 
 
-def _list_kwargs(runtime: Any, *, limit: int) -> dict[str, Any]:
+def _list_kwargs(
+    runtime: Any,
+    *,
+    limit: int,
+    states: set[str] | None = None,
+) -> dict[str, Any]:
     """Scope a listing to this Agent, but only when its identity is known."""
 
     agent = _agent_name(runtime)
+    kwargs: dict[str, Any] = {"limit": limit}
     if agent:
-        return {"agent": agent, "limit": limit}
-    return {"limit": limit}
+        kwargs["agent"] = agent
+    if states is not None:
+        kwargs["states"] = set(states)
+    return kwargs
 
 
 def _owned_by(runtime: Any, record: Any) -> bool:
@@ -211,11 +224,10 @@ def _dashboard(runtime: Any, records: list[Any]) -> tuple[str, InlineKeyboardMar
     )
     running = [record for record in records if str(getattr(record, "state", "")) not in TERMINAL_STATES]
     finished = [record for record in records if str(getattr(record, "state", "")) in TERMINAL_STATES]
-    visible_finished = finished[:5]
-    # One visible list feeds both the text and the buttons: a running job that
-    # happens to be older than the finished ones keeps its actions, and a job the
-    # board never shows does not offer buttons.
-    button_records = running + visible_finished[: max(0, 8 - len(running))]
+    # The caller hands over one bounded visible list, already split from the
+    # store.  Text and buttons both read it, so every printed job keeps its
+    # actions and no job that is never printed offers any.
+    button_records = running + finished
     lines = [
         card_title("🧵", ui_language.tr("bg.card.title")),
         "",
@@ -229,8 +241,8 @@ def _dashboard(runtime: Any, records: list[Any]) -> tuple[str, InlineKeyboardMar
     else:
         lines.append(html.escape(ui_language.tr("bg.running_none")))
     lines.extend(["", "<b>" + html.escape(ui_language.tr("bg.section.recent")) + "</b>"])
-    if visible_finished:
-        lines.extend(_job_row(record) for record in visible_finished)
+    if finished:
+        lines.extend(_job_row(record) for record in finished)
     else:
         lines.append(html.escape(ui_language.tr("bg.recent_none")))
     lines.extend(
@@ -270,12 +282,41 @@ async def _help_text(runtime: Any) -> str:
     )
 
 
+async def _board_records(runtime: Any, manager: Any) -> list[Any]:
+    """One bounded visible list: what runs now, then what just finished.
+
+    Asking the store for the newest 20 rows and splitting them afterwards let a
+    busy history push an older *running* job out of the window -- and because the
+    buttons were taken from a different slice than the text, the last printed job
+    could end up with no actions.  Both groups are queried on their own, so a
+    running job is never crowded out by finished ones.
+    """
+
+    running = list(
+        await _resolve(
+            manager.list(
+                **_list_kwargs(runtime, limit=VISIBLE_RUNNING_LIMIT, states=NONTERMINAL_STATES)
+            )
+        )
+        or []
+    )
+    finished = list(
+        await _resolve(
+            manager.list(
+                **_list_kwargs(runtime, limit=VISIBLE_FINISHED_LIMIT, states=TERMINAL_STATES)
+            )
+        )
+        or []
+    )
+    return running + finished
+
+
 async def _dashboard_for(runtime: Any, update: Any, *, query=None) -> None:
     manager = _manager(runtime)
     if manager is None:
         await _send(runtime, update, ui_language.tr("bg.manager_missing"))
         return
-    records = list(await _resolve(manager.list(**_list_kwargs(runtime, limit=20))) or [])
+    records = await _board_records(runtime, manager)
     body, markup = _dashboard(runtime, records)
     if query is None:
         await _send(runtime, update, body, reply_markup=markup)
