@@ -113,6 +113,89 @@ def test_ranker_is_bounded_and_keeps_the_menu_index_stable():
     assert ranked[0]["relative_path"] == "file20.md"
 
 
+def _tamper_one_row(index: RecentFileIndex, *, to_path: str) -> None:
+    """Rewrite a stored row the way an older build would have written it.
+
+    Older builds filtered only on ingest; the row below is exactly what such a
+    build left behind: a perfect row for plumbing, already inside the index.
+    """
+
+    import sqlite3
+
+    with sqlite3.connect(index.path) as db:
+        (key,) = db.execute("SELECT path_key FROM recent LIMIT 1").fetchone()
+        (record_json,) = db.execute(
+            "SELECT record FROM recent WHERE path_key=?", (key,)
+        ).fetchone()
+        record = json.loads(record_json)
+        record["relative_path"] = to_path
+        db.execute(
+            "UPDATE recent SET record=? WHERE path_key=?", (json.dumps(record), key)
+        )
+
+
+def test_a_row_stored_by_an_older_build_is_filtered_when_it_is_read(tmp_path):
+    index = _index(tmp_path)
+    index.ingest([_event("report.xlsx", at="2026-11-30T00:00:00+00:00", event_id="ev-1")])
+    _tamper_one_row(index, to_path="state/old.sqlite3")
+
+    recent = index.recent(owner_id=OWNER, limit=10)
+
+    assert [row["relative_path"] for row in recent] == [], (
+        "reading is where an old row must be caught, not only ingesting"
+    )
+    import sqlite3
+
+    with sqlite3.connect(index.path) as db:
+        remaining = db.execute("SELECT COUNT(*) FROM recent").fetchone()[0]
+    assert remaining == 1, "the row is still stored; the read side is what dropped it"
+
+
+def test_a_rules_version_change_purges_the_derived_rows_once(tmp_path):
+    index = _index(tmp_path)
+    index.ingest([_event("report.xlsx", at="2026-11-30T00:00:00+00:00", event_id="ev-1")])
+    _tamper_one_row(index, to_path="state/old.sqlite3")
+    import sqlite3
+
+    with sqlite3.connect(index.path) as db:
+        db.execute("DELETE FROM meta WHERE key='rules_version'")
+    assert index.recent(owner_id=OWNER, limit=10) == []
+
+    # The purge recorded the current version and actually emptied the derived rows,
+    # so the next read does not purge again.
+    from orchestrator.getfile_index import _INDEX_RULES_VERSION
+
+    with sqlite3.connect(index.path) as db:
+        value = db.execute("SELECT value FROM meta WHERE key='rules_version'").fetchone()[0]
+        remaining = db.execute("SELECT COUNT(*) FROM recent").fetchone()[0]
+    assert value == _INDEX_RULES_VERSION
+    assert remaining == 0, "a versioned rebuild must clear rows it no longer trusts"
+
+
+def test_mixed_availability_keeps_downloadable_files_in_the_menu():
+    dead = [
+        {
+            "relative_path": f"report{number}.pdf",
+            "observed_at": f"2026-11-30T0{number}:00:00+00:00",
+            "error": "missing",
+        }
+        for number in range(9)
+    ]
+    alive = [
+        {"relative_path": "photo.png", "observed_at": "2026-11-01T00:00:00+00:00"},
+        {"relative_path": "chart.png", "observed_at": "2026-11-02T00:00:00+00:00"},
+    ]
+
+    ranked = getfile_service.rank_menu_items(dead + alive, limit=10)
+
+    shown = [item["relative_path"] for item in ranked]
+    assert "photo.png" in shown and "chart.png" in shown, "a live image must not be squeezed out"
+    assert shown[:2] == ["chart.png", "photo.png"], "transferable files lead"
+    assert len([item for item in ranked if not item.get("error")]) == 2
+    # Dead entries still fill the tail so the menu never looks empty.
+    assert len(ranked) == 10 and all(item.get("error") for item in ranked[2:])
+
+
 def test_literal_path_fallback_still_accepts_a_hidden_state_file():
     """The filter hides plumbing from the list; a literal path must still work."""
 

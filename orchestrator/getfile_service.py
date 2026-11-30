@@ -62,7 +62,9 @@ def rank_menu_items(items, *, limit: int = MENU_LIMIT) -> list[dict]:
     """Order one menu by deliverable value, then by recency, and bound it.
 
     Value first so a finished report is not buried under fresh plumbing, but the
-    newest of each tier first so the list still reads as "recent".
+    newest of each tier first so the list still reads as "recent".  A path that
+    cannot be handed over right now never takes a slot from one that can: dead
+    entries only fill the tail when there is nothing better left.
     """
 
     ordered = sorted(
@@ -73,7 +75,12 @@ def rank_menu_items(items, *, limit: int = MENU_LIMIT) -> list[dict]:
         ),
         reverse=True,
     )
-    return ordered[: max(1, int(limit))]
+    bound = max(1, int(limit))
+    usable = [item for item in ordered if not item.get("error")]
+    unavailable = [item for item in ordered if item.get("error")]
+    if len(usable) >= bound:
+        return usable[:bound]
+    return usable + unavailable[: bound - len(usable)]
 
 
 class GetFileError(ValueError):

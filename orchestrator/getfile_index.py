@@ -38,6 +38,9 @@ _EXCLUDED_SUFFIXES = (
 )
 _KEEP = 200
 _RECOVERED = set()
+# Bumped whenever the noise rules change, so rows derived under older rules are
+# purged once instead of quietly surviving in the index.
+_INDEX_RULES_VERSION = "2"
 
 
 def utc_now():
@@ -65,6 +68,25 @@ def run_scope(runtime, item):
             "owner_id": str(getattr(item, "owner_id", "") or metadata.get("owner_id") or "")}
 
 
+def is_noise_relative(relative: str) -> bool:
+    """Whether one root-relative path is runtime plumbing rather than output.
+
+    The same rule runs when a row is ingested *and* when the index is read, so a
+    row written by an older build cannot slip back into the menu.
+    """
+
+    parts = str(relative or "").split("/")
+    folded = [p.casefold() for p in parts]
+    if any(p in _EXCLUDED_DIRS for p in folded[:-1]):
+        return True
+    name = folded[-1]
+    if name in _EXCLUDED_DIRS or name.endswith(_EXCLUDED_SUFFIXES):
+        return True
+    if "canonical_audit" in folded[:-1] or str(relative).startswith("state/getfile/"):
+        return True
+    return False
+
+
 def _candidate(raw_path, scope):
     if not isinstance(raw_path, str) or not raw_path or len(raw_path) > 4096:
         return None
@@ -90,14 +112,7 @@ def _candidate(raw_path, scope):
                 relative = candidate.relative_to(root).as_posix()
             except ValueError:
                 continue
-            parts = relative.split("/")
-            folded = [p.casefold() for p in parts]
-            if any(p in _EXCLUDED_DIRS for p in folded[:-1]):
-                return None
-            name = folded[-1].casefold()
-            if name in _EXCLUDED_DIRS or name.endswith(_EXCLUDED_SUFFIXES):
-                return None
-            if "canonical_audit" in folded[:-1] or relative.startswith("state/getfile/"):
+            if is_noise_relative(relative):
                 return None
             root_id = hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()[:32]
             return root, root_id, relative
@@ -199,6 +214,13 @@ class RecentFileIndex:
         if not observations:
             return
         with closing(self._connect()) as db, db:
+            row = db.execute("SELECT value FROM meta WHERE key='rules_version'").fetchone()
+            if (str(row[0]) if row else "") != _INDEX_RULES_VERSION:
+                # Everything already stored predates the current rules: drop it
+                # before writing anything this build considers a deliverable.
+                db.execute("DELETE FROM recent")
+                db.execute("INSERT OR REPLACE INTO meta VALUES('rules_version',?)",
+                           (_INDEX_RULES_VERSION,))
             db.executemany("""INSERT INTO recent VALUES(?,?,?,?)
                 ON CONFLICT(owner,path_key) DO UPDATE SET observed_at=excluded.observed_at,record=excluded.record
                 WHERE excluded.observed_at>=recent.observed_at""", observations)
@@ -218,17 +240,50 @@ class RecentFileIndex:
         # Remember an empty rebuild, so an empty menu doesn't rescan the audit.
         with closing(self._connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO meta VALUES('rebuilt_at',?)", (utc_now(),))
+            db.execute("INSERT OR REPLACE INTO meta VALUES('rules_version',?)",
+                       (_INDEX_RULES_VERSION,))
         self.dirty.unlink(missing_ok=True)
+
+    def _stored_rules_version(self) -> str:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT value FROM meta WHERE key='rules_version'").fetchone()
+        return str(row[0]) if row else ""
+
+    def _purge_stale_rows(self) -> None:
+        """Drop rows written before the noise rules tightened, then re-ingest.
+
+        Filtering only on the way in left older rows in place: rebuilding replayed
+        events on top of them instead of replacing them, so a retired `state/*.sqlite3`
+        observation could still reach the menu.
+        """
+
+        with closing(self._connect()) as db, db:
+            db.execute("DELETE FROM recent")
+            db.execute("INSERT OR REPLACE INTO meta VALUES('rules_version',?)",
+                       (_INDEX_RULES_VERSION,))
 
     def recent(self, *, owner_id, limit=10):
         recovery_key = (os.getpid(), str(self.path))
-        if recovery_key not in _RECOVERED or not self.path.exists() or self.dirty.exists():
+        first_use = (
+            recovery_key not in _RECOVERED or not self.path.exists() or self.dirty.exists()
+        )
+        stale_rules = self._stored_rules_version() != _INDEX_RULES_VERSION
+        if first_use or stale_rules:
+            # A rebuild alone replays events on top of whatever is already stored,
+            # so rows derived under older rules survive it.  Purge them first.
+            if stale_rules:
+                self._purge_stale_rows()
             self.rebuild()
             _RECOVERED.add(recovery_key)
         with closing(self._connect()) as db:
             records = [json.loads(r[0]) for r in db.execute(
                 "SELECT record FROM recent WHERE owner=? ORDER BY observed_at DESC,rowid DESC LIMIT ?",
                 (owner_id, _KEEP))]
+        # Belt and braces: whatever is stored, only current deliverables are read.
+        records = [
+            record for record in records
+            if not is_noise_relative(str(record.get("relative_path") or ""))
+        ]
         by_key = {(r["root_id"], r["relative_path"]): r for r in records}
         return [by_key[(r["root_id"], r["relative_path"])] for r in select_recent_agent_files(
             records, limit=limit, case_sensitive=os.name != "nt")]
