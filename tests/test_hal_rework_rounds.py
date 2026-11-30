@@ -233,7 +233,10 @@ class FakeBoard:
     async def stages(self, project: str = ""):
         return self._stages
 
-    async def post_comment(self, card_id: str, body: str, *, actor: str = "HAL"):
+    async def post_comment(
+        self, card_id: str, body: str, *, actor: str = "HAL",
+        idempotency_key: str | None = None,
+    ):
         self.comments.append((card_id, body))
         return True, "comment posted"
 

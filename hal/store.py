@@ -188,6 +188,22 @@ CREATE TABLE IF NOT EXISTS hal_card_escalation (
     created_at TEXT NOT NULL,
     PRIMARY KEY (owner_id, card_id)
 );
+
+-- Which ENTRY of a stage the card currently stands on, per (card, stage).
+-- The board emits one transition document per move, and its revision is the
+-- identity of that entry. A page can carry "claimed -> working -> claimed" for
+-- one card, so the newest entry is recorded BEFORE any of them dispatches: the
+-- older claim is then superseded and never orders a second start-work. A plain
+-- field edit raises the card revision without a transition, so it never moves
+-- this row and the entry it belongs to stays dispatchable.
+CREATE TABLE IF NOT EXISTS hal_stage_entries (
+    owner_id   TEXT NOT NULL,
+    card_id    TEXT NOT NULL,
+    stage      TEXT NOT NULL,
+    revision   INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (owner_id, card_id, stage)
+);
 """
 
 
@@ -1504,6 +1520,53 @@ class HalStore:
             cursor = self._conn.execute(query, tuple(params))
             self._conn.commit()
             return int(cursor.rowcount or 0)
+
+    def record_stage_entry(
+        self, owner_id: str, card_id: str, stage: str, revision: int
+    ) -> int:
+        """Record ONE entry into a stage; return the newest revision known.
+
+        Only a strictly newer transition replaces the row. A replayed OLDER
+        event must never drag the ledger back, because the revision is the
+        identity of the entry that actually owns the stage now.
+        """
+        card_id = str(card_id or "").strip()
+        stage = str(stage or "").strip()
+        if not card_id or not stage:
+            return int(revision)
+        with _LOCK:
+            self._conn.execute(
+                "INSERT INTO hal_stage_entries "
+                "(owner_id, card_id, stage, revision, updated_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(owner_id, card_id, stage) DO UPDATE SET "
+                "revision = MAX(hal_stage_entries.revision, excluded.revision), "
+                "updated_at = CASE WHEN excluded.revision > hal_stage_entries.revision "
+                "THEN excluded.updated_at ELSE hal_stage_entries.updated_at END",
+                (owner_id, card_id, stage, int(revision), _now()),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT revision FROM hal_stage_entries "
+                "WHERE owner_id=? AND card_id=? AND stage=?",
+                (owner_id, card_id, stage),
+            ).fetchone()
+        return int(row["revision"]) if row is not None else int(revision)
+
+    def get_stage_entry(
+        self, owner_id: str, card_id: str, stage: str
+    ) -> int | None:
+        """The revision of the entry this card currently stands on, if known."""
+        card_id = str(card_id or "").strip()
+        stage = str(stage or "").strip()
+        if not card_id or not stage:
+            return None
+        with _LOCK:
+            row = self._conn.execute(
+                "SELECT revision FROM hal_stage_entries "
+                "WHERE owner_id=? AND card_id=? AND stage=?",
+                (owner_id, card_id, stage),
+            ).fetchone()
+        return int(row["revision"]) if row is not None else None
 
     def get_card_rework(self, owner_id: str, card_id: str) -> dict[str, Any] | None:
         """This card's rework batch (baseline round + escalation flag) or None."""

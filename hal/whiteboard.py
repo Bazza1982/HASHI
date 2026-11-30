@@ -189,18 +189,32 @@ class WhiteboardClient:
 
     # ------------------------------------------------------------ write side
 
-    async def post_comment(self, card_id: str, body: str, *, actor: str = "HAL") -> tuple[bool, str]:
-        """Post the stop reason where the humans already look. Never raises."""
+    async def post_comment(
+        self,
+        card_id: str,
+        body: str,
+        *,
+        actor: str = "HAL",
+        idempotency_key: str | None = None,
+    ) -> tuple[bool, str]:
+        """Post the stop reason where the humans already look. Never raises.
+
+        ``idempotency_key`` is the caller's proof of WHICH notice this comment
+        is. A retry must pass the same key as the attempt whose answer was lost;
+        a fresh key per call would post the same paragraph twice whenever the
+        board wrote it but the response never arrived.
+        """
         try:
             # The board accepts exactly {"body": ...}; the comment's author is
             # the authenticated identity, never a client-supplied field. The
             # mutation endpoint also requires an idempotency key, so a retried
             # stop notice cannot double-post.
+            key = idempotency_key or f"hal-notice-{uuid.uuid4()}"
             await self._request(
                 "POST",
                 f"/api/cards/{quote(card_id, safe='')}/comments",
                 json={"body": body},
-                headers={**self._headers(), "Idempotency-Key": f"hal-notice-{uuid.uuid4()}"},
+                headers={**self._headers(), "Idempotency-Key": key},
             )
         except WhiteboardUnavailable as exc:
             return False, str(exc)
