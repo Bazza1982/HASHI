@@ -233,6 +233,135 @@ def test_a_disabled_provider_falls_back_instead_of_using_the_routing_slot(caplog
     assert "no key" in caplog.text
 
 
+def _compat_slot_config() -> HERv2Config:
+    """A config whose routing slots still name the removed Provider's model.
+
+    ``compat`` stands for the slot the instance keeps for a Provider that was
+    deleted: same adapter, same model, no Provider id.
+    """
+
+    from orchestrator.her_v2.config import DEFAULT_STAGE_ROLES, ProviderProfile
+
+    profiles = {
+        name: ProviderProfile(
+            name=name, engine="openai-compatible-api", model="main-draft-model"
+        )
+        for name in ("lightweight", "triage", "premium", "reviewer")
+    }
+    profiles["compat"] = ProviderProfile(
+        name="compat", engine="openai-compatible-api", model="qwen3-32b"
+    )
+    return HERv2Config(profiles=profiles, stage_roles=dict(DEFAULT_STAGE_ROLES))
+
+
+def _catalogue_manager(*provider_names: str):
+    """A manager whose catalogue is built by the real configuration code."""
+
+    from orchestrator.flexible_backend_manager import FlexibleBackendManager
+    from orchestrator.her_v2.v3_config import (
+        HERv3ModelTarget,
+        build_v3_provider_options,
+    )
+
+    profiles = {
+        name: {"engine": "openai-compatible-api", "models": ["qwen3-32b"]}
+        for name in provider_names
+    }
+    options = build_v3_provider_options(
+        [], profiles, HERv3ModelTarget(provider_names[0], "qwen3-32b")
+    )
+    manager = SimpleNamespace(get_her_v3_provider_options=lambda: options)
+    for method in ("_her_v3_provider_option_by_id", "_her_v3_provider_option"):
+        setattr(
+            manager,
+            method,
+            getattr(FlexibleBackendManager, method).__get__(manager),
+        )
+    return manager
+
+
+def _real_adapter_stub(manager):
+    stub = SimpleNamespace(
+        logger=logging.getLogger("test-final-style"),
+        _backend_manager=lambda: manager,
+    )
+    stub._final_style_provider_option = (
+        HERv2Adapter._final_style_provider_option.__get__(stub)
+    )
+    return stub
+
+
+def test_a_removed_provider_never_borrows_another_providers_routing_slot(caplog):
+    """relay_cloud is gone; vllm_lan runs the same model on the same adapter.
+
+    The main model performs the check.  Falling through to the anonymous
+    ``compat`` slot would send the rewrite, and its bill, to vllm_lan.
+    """
+
+    config = _compat_slot_config()
+    choice = final_style_policy.FinalStyleModel(
+        mode="fixed",
+        engine="openai-compatible-api",
+        model="qwen3-32b",
+        provider_id="relay_cloud",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        resolved = HERv2Adapter._final_style_profile(
+            _real_adapter_stub(_catalogue_manager("vllm_lan")),
+            config,
+            _settings(model=choice),
+        )
+
+    assert resolved.model == "main-draft-model"
+    assert resolved.provider_id is None
+    assert "no longer configured" in caplog.text
+
+
+def test_an_identified_choice_still_resolves_exactly_when_the_provider_is_there():
+    config = _compat_slot_config()
+    choice = final_style_policy.FinalStyleModel(
+        mode="fixed",
+        engine="openai-compatible-api",
+        model="qwen3-32b",
+        provider_id="relay_cloud",
+    )
+
+    resolved = HERv2Adapter._final_style_profile(
+        _real_adapter_stub(_catalogue_manager("vllm_lan", "relay_cloud")),
+        config,
+        _settings(model=choice),
+    )
+
+    assert resolved.model == "qwen3-32b"
+    assert resolved.provider_id == "relay_cloud"
+
+
+def test_a_legacy_engine_only_choice_keeps_the_routing_slot_fallback():
+    """No Provider catalogue at all: an engine-only selection still works."""
+
+    from orchestrator.flexible_backend_manager import FlexibleBackendManager
+
+    config = _compat_slot_config()
+    choice = final_style_policy.FinalStyleModel(
+        mode="fixed", engine="openai-compatible-api", model="qwen3-32b"
+    )
+    manager = SimpleNamespace(get_her_v3_provider_options=lambda: [])
+    for method in ("_her_v3_provider_option_by_id", "_her_v3_provider_option"):
+        setattr(
+            manager,
+            method,
+            getattr(FlexibleBackendManager, method).__get__(manager),
+        )
+
+    resolved = HERv2Adapter._final_style_profile(
+        _real_adapter_stub(manager), config, _settings(model=choice)
+    )
+
+    assert resolved.name == "compat"
+    assert resolved.model == "qwen3-32b"
+
+
 def test_a_model_outside_the_routing_slots_resolves_from_the_provider_catalogue():
     config = _config()
     choice = final_style_policy.FinalStyleModel(

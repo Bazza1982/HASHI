@@ -305,11 +305,22 @@ class HERv2Adapter(BaseBackend):
         engine = str(getattr(choice, "engine", "") or "").strip()
         try:
             exact = getattr(manager, "_her_v3_provider_option_by_id", None)
-            if provider_id and callable(exact):
-                return exact(provider_id)
+            if provider_id:
+                # An identified choice resolves by its Provider id or not at
+                # all: a same-named adapter entry is a different endpoint.
+                if callable(exact):
+                    return exact(provider_id)
+                lookup = getattr(manager, "_her_v3_provider_option", None)
+                if not callable(lookup):
+                    return None
+                option = lookup(provider_id)
+                resolved_id = str((option or {}).get("provider_id") or "").strip()
+                if resolved_id and resolved_id.casefold() == provider_id.casefold():
+                    return option
+                return None
             lookup = getattr(manager, "_her_v3_provider_option", None)
             if callable(lookup):
-                return lookup(provider_id or engine)
+                return lookup(engine)
         except Exception:  # noqa: BLE001 - configuration drift is not a turn failure
             return None
         return None
@@ -358,6 +369,19 @@ class HERv2Adapter(BaseBackend):
                 main_profile.model,
             )
             return main_profile
+        if choice.provider_id:
+            # The saved Provider is gone.  A routing slot may still carry the
+            # same model without naming a Provider, and the backend would then
+            # bind it to whichever Provider runs that adapter: a different
+            # endpoint, and a different bill, from the one the user selected.
+            self.logger.warning(
+                "HERV3 final style model %s is no longer configured; the main "
+                "model %s/%s performs the presentation check instead",
+                choice.identity,
+                main_profile.engine,
+                main_profile.model,
+            )
+            return main_profile
         # A legacy engine-only choice keeps the routing-slot lookup: such a
         # selection never named a Provider, so the slots are all it can mean.
         wanted_engine = choice.engine.strip().casefold()
@@ -366,10 +390,6 @@ class HERv2Adapter(BaseBackend):
                 continue
             if wanted_engine and candidate.engine.strip().casefold() != wanted_engine:
                 continue
-            candidate_provider = str(candidate.provider_id or "").strip()
-            if choice.provider_id and candidate_provider:
-                if candidate_provider != choice.provider_id:
-                    continue
             return candidate
         self.logger.warning(
             "HERV3 final style model %s is not configured; the main model %s/%s "

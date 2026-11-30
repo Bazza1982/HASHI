@@ -62,6 +62,7 @@ class _StyleHost:
     _style_model_options = FlexibleAgentRuntime._style_model_options
     _style_choice_token = staticmethod(FlexibleAgentRuntime._style_choice_token)
     _style_option_matches = staticmethod(FlexibleAgentRuntime._style_option_matches)
+    _style_find_entry = FlexibleAgentRuntime._style_find_entry
     _style_model_label = FlexibleAgentRuntime._style_model_label
     _style_preset_label = staticmethod(FlexibleAgentRuntime._style_preset_label)
     _style_prompt_summary = FlexibleAgentRuntime._style_prompt_summary
@@ -152,7 +153,9 @@ async def test_picking_a_model_by_index_persists_exactly_that_model(tmp_path):
     assert settings.model.engine == "deepseek-api"
     assert settings.model.model == "deepseek-reasoner"
     assert settings.model.provider_id == "primary"
-    assert "deepseek-api:deepseek-reasoner" in host.replies[-1]["text"]
+    # The card names the Provider the user picked, in the same words as the
+    # list they picked it from, not the adapter the model runs on.
+    assert "DeepSeek · deepseek-reasoner" in host.replies[-1]["text"]
 
 
 @pytest.mark.asyncio
@@ -382,6 +385,114 @@ async def test_button_callbacks_apply_the_same_changes_as_the_command(tmp_path):
     view = _Query("style:models:list")
     await host.callback_style(SimpleNamespace(callback_query=view), None)
     assert "DeepSeek · deepseek-chat" in view.edits[-1]["text"]
+
+
+def _real_catalogue(*provider_names: str, model: str = "qwen3-32b") -> list[dict]:
+    """Options exactly as the running configuration builds them.
+
+    Both Providers share one adapter, so every entry carries the adapter's
+    generic label.  Only the Provider name tells them apart.
+    """
+
+    from orchestrator.her_v2.v3_config import (
+        HERv3ModelTarget,
+        build_v3_provider_options,
+    )
+
+    profiles = {
+        name: {"engine": "openai-compatible-api", "models": [model]}
+        for name in provider_names
+    }
+    return build_v3_provider_options(
+        [], profiles, HERv3ModelTarget(provider_names[0], model)
+    )
+
+
+def test_the_real_catalogue_names_the_provider_on_each_row(tmp_path):
+    host = _StyleHost(tmp_path)
+    _set_catalogue(host, _real_catalogue("vllm_lan", "relay_cloud"))
+
+    entries = host._style_model_options()
+    text = host._style_models_text()
+
+    # Both Providers run the same model on the same adapter, so they arrive
+    # with the same catalogue label.
+    assert entries[0]["label"] != entries[1]["label"]
+    assert entries[0]["label"] == "vllm_lan · qwen3-32b"
+    assert entries[1]["label"] == "relay_cloud · qwen3-32b"
+    assert "vllm_lan · qwen3-32b" in text
+    assert "relay_cloud · qwen3-32b" in text
+
+
+@pytest.mark.asyncio
+async def test_the_saved_choice_names_its_provider_not_only_the_adapter(tmp_path):
+    host = _StyleHost(tmp_path)
+    _set_catalogue(host, _real_catalogue("vllm_lan", "relay_cloud"))
+
+    await _run(host, "model", "relay_cloud:qwen3-32b")
+    card = host.replies[-1]["text"]
+
+    assert "relay_cloud · qwen3-32b" in card
+    assert "openai-compatible-api:qwen3-32b" not in card
+
+
+@pytest.mark.asyncio
+async def test_a_digits_only_button_token_still_names_its_own_choice(tmp_path):
+    """A token is an identity, never a list position.
+
+    Sixteen hex characters are digits often enough that a real choice can
+    carry one; such a button must keep selecting its own Provider instead of
+    being answered with "the list changed".
+    """
+
+    host = _StyleHost(tmp_path)
+    engine, model = "openai-compatible-api", "qwen3-32b"
+    provider_id = next(
+        name
+        for name in (f"digits-{index}" for index in range(200_000))
+        if host._style_choice_token(
+            {"provider_id": name, "engine": engine, "model": model}
+        ).isdigit()
+    )
+    _set_catalogue(
+        host,
+        [
+            {
+                "provider_id": provider_id,
+                "engine": engine,
+                "label": "OpenAI-compatible",
+                "models": [model],
+                "available": True,
+            },
+            {
+                "provider_id": "other",
+                "engine": engine,
+                "label": "OpenAI-compatible",
+                "models": [model],
+                "available": True,
+            },
+        ],
+    )
+    token = host._style_model_options()[0]["token"]
+    assert token.isdigit()
+
+    query = _Query(f"style:pick:{token}")
+    await host.callback_style(SimpleNamespace(callback_query=query), None)
+
+    settings = final_style_policy.read_settings(host)
+    assert settings.model.provider_id == provider_id
+    assert settings.model.model == model
+
+
+@pytest.mark.asyncio
+async def test_a_numeric_button_payload_is_not_read_as_a_list_position(tmp_path):
+    host = _StyleHost(tmp_path)
+
+    query = _Query("style:pick:1")
+    await host.callback_style(SimpleNamespace(callback_query=query), None)
+
+    assert final_style_policy.read_settings(host).model.mode == "follow_main"
+    assert query.answers[0]["text"] == ui_language.tr("menu.style.models.stale")
 
 
 @pytest.mark.asyncio

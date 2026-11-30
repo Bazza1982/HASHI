@@ -8750,8 +8750,14 @@ class FlexibleAgentRuntime:
                 continue
             provider_id = str(option.get("provider_id") or "").strip()
             engine = str(option.get("engine") or "").strip()
-            provider_label = str(
-                option.get("label") or option.get("name") or engine
+            # The adapter label is shared by every Provider that runs on that
+            # adapter: the real catalogue labels both vllm_lan and relay_cloud
+            # "OpenAI-compatible", so a button built from it cannot say which
+            # endpoint it selects.  The configured Provider name is the
+            # identity a user recognises; an adapter-only entry (legacy
+            # engine selection) has no separate Provider and keeps the label.
+            provider_label = str(option.get("name") or "").strip() or str(
+                option.get("label") or option.get("provider_id") or engine
             ).strip()
             for raw_model in option.get("models") or []:
                 model = str(raw_model or "").strip()
@@ -8810,11 +8816,45 @@ class FlexibleAgentRuntime:
             return False
         return True
 
+    def _style_find_entry(
+        self, model: final_style_policy.FinalStyleModel
+    ) -> dict[str, str] | None:
+        """The catalogue entry a saved choice names, when it is still there.
+
+        An identified choice is matched by Provider id only: a different
+        Provider that happens to run the same model on the same adapter is not
+        the saved endpoint and must not be displayed as if it were.
+        """
+
+        if not model.is_fixed:
+            return None
+        entries = self._style_model_options()
+        provider_id = str(model.provider_id or "").strip().casefold()
+        if provider_id:
+            for entry in entries:
+                if (
+                    entry["model"] == model.model
+                    and str(entry.get("provider_id") or "").strip().casefold()
+                    == provider_id
+                ):
+                    return entry
+            return None
+        for entry in entries:
+            if self._style_option_matches(entry, model):
+                return entry
+        return None
+
     def _style_model_label(
         self, settings: final_style_policy.FinalStyleSettings
     ) -> str:
         if not settings.model.is_fixed:
             return ui_language.tr("menu.style.model.follow")
+        # Show the same wording the models menu shows, so the current state and
+        # the saved receipt name the Provider the user actually picked instead
+        # of the adapter the model happens to run on.
+        entry = self._style_find_entry(settings.model)
+        if entry is not None:
+            return entry["label"]
         return settings.model.identity
 
     @staticmethod
@@ -9108,20 +9148,27 @@ class FlexibleAgentRuntime:
             reply_markup=self._style_models_keyboard(),
         )
 
-    async def _style_select_model(self, selector: str) -> str:
+    async def _style_select_model(
+        self, selector: str, *, allow_index: bool = True
+    ) -> str:
         """Select a configured rewrite model by token, list number or name.
 
         Returns ``saved``, ``unknown`` or ``ambiguous``.  The name form needs
         ``provider:model`` (or ``adapter:model``) whenever two Providers offer
         the same model; a bare model name is accepted only when it names one
         choice, so an ambiguous name is reported instead of guessed.
+
+        ``allow_index`` is for the typed command: ``/style model 3`` means the
+        third row of the list it just showed.  A button never uses it: its
+        payload is a stable identity token, which may consist of digits only
+        and must not be re-read as a position.
         """
 
         entries = self._style_model_options()
         choice: final_style_policy.FinalStyleModel | None = None
         matches: list[dict[str, str]] = []
         value = selector.strip()
-        if value.isdigit():
+        if allow_index and value.isdigit():
             index = int(value)
             if 1 <= index <= len(entries):
                 entry = entries[index - 1]
@@ -9312,7 +9359,9 @@ class FlexibleAgentRuntime:
                 )
                 return
             elif action == "pick":
-                if await self._style_select_model(value) != "saved":
+                # A button payload is a token, never a position.
+                picked = await self._style_select_model(value, allow_index=False)
+                if picked != "saved":
                     await query.answer(
                         ui_language.tr("menu.style.models.stale"), show_alert=True
                     )
