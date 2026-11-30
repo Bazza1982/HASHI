@@ -133,30 +133,55 @@ def test_retired_handlers_are_gone_from_the_runtime():
         assert not hasattr(FlexibleAgentRuntime, method), f"{method} should be deleted"
 
 
-def test_telegram_menu_now_fits_under_the_hard_limit(monkeypatch, tmp_path):
+@pytest.mark.parametrize("locale", ("en", "zh-CN", "zh-TW"))
+@pytest.mark.parametrize("wol_available", (False, True), ids=("no-wol", "wol"))
+def test_telegram_menu_fits_the_100_limit_and_keeps_start(
+    monkeypatch, tmp_path, locale, wol_available
+):
+    """Every supported configuration must fit Telegram's limit and keep /start."""
     from types import SimpleNamespace
 
     from orchestrator import runtime_command_binding
 
     monkeypatch.setattr(
-        runtime_command_binding, "private_wol_available", lambda *_: True
+        runtime_command_binding, "private_wol_available", lambda *_: wol_available
     )
     runtime = SimpleNamespace(
         name="menu-probe",
         global_config=SimpleNamespace(project_root=tmp_path, instance_id="HASHI7"),
     )
 
-    commands = get_flexible_bot_commands(runtime, locale="en")
+    commands = get_flexible_bot_commands(runtime, locale=locale)
     fitted = fit_telegram_bot_commands(commands)
     names = [command.command for command in fitted]
 
     assert TELEGRAM_BOT_COMMAND_MENU_LIMIT == 100
-    assert len(commands) < TELEGRAM_BOT_COMMAND_MENU_LIMIT
-    assert len(fitted) == len(commands)
-    assert len(set(names)) == len(names)
-    # The overflow path used to drop the least important command silently.
+    # Card acceptance: at most 100 entries in every supported configuration.
+    assert len(commands) <= TELEGRAM_BOT_COMMAND_MENU_LIMIT
+    assert len(fitted) == len(commands), "no silent truncation while under the limit"
+    assert len(set(names)) == len(names), "menu entries must stay unique"
+    # Card acceptance: /start stays advertised whatever the configuration is.
     assert "start" in names
+    assert ("wol" in names) is wol_available
     assert "fresh" not in names
+
+
+def test_menu_overflow_trims_the_tail_and_never_drops_start():
+    """A future overflow must cost the least important entry, never /start."""
+    from telegram import BotCommand
+
+    commands = [
+        BotCommand("alpha", "a"),
+        BotCommand("beta", "b"),
+        BotCommand("start", "s"),
+    ]
+
+    # One slot is reserved for /start; the tail entry is the one that goes.
+    assert [c.command for c in fit_telegram_bot_commands(commands, limit=2)] == [
+        "alpha",
+        "start",
+    ]
+    assert [c.command for c in fit_telegram_bot_commands(commands, limit=1)] == ["start"]
 
 
 def test_herv3_automatic_compaction_engine_is_untouched():

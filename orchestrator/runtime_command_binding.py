@@ -201,13 +201,25 @@ def fit_telegram_bot_commands(
     *,
     limit: int = TELEGRAM_BOT_COMMAND_MENU_LIMIT,
 ) -> list[BotCommand]:
-    """Bound only the Telegram setMyCommands payload to Telegram's 100-item limit."""
+    """Bound the Telegram setMyCommands payload without ever dropping ``/start``.
+
+    ``/start`` is the entry point Telegram guarantees in every supported
+    configuration, so overflow trims the tail of the menu while reserving a
+    slot for it instead of removing it.
+    """
     fitted = list(commands)
-    if len(fitted) > limit:
-        fitted = [command for command in fitted if command.command != "start"]
-    if len(fitted) > limit:
-        fitted = fitted[:limit]
-    return fitted
+    if len(fitted) <= limit:
+        return fitted
+    protected = [command for command in fitted if command.command == "start"]
+    room = max(limit - len(protected), 0)
+    kept: list[BotCommand] = []
+    for command in fitted:
+        if command.command == "start":
+            kept.append(command)
+        elif room > 0:
+            kept.append(command)
+            room -= 1
+    return kept
 
 
 def get_flexible_bot_commands(runtime, *, locale: str | None = None) -> list[BotCommand]:
