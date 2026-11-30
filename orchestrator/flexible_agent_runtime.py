@@ -569,6 +569,10 @@ class FlexibleAgentRuntime:
                     "stop",
                     "terminate",
                     "reboot",
+                    # Host power stays out of limited conversational Agents:
+                    # these switch the whole machine off, not just HASHI.
+                    "pcreboot",
+                    "pcshutdown",
                     "wa_on",
                     "wa_off",
                     "wa_send",

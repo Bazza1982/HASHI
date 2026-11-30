@@ -3307,7 +3307,29 @@
     "safety.human_execution_note": "審批決定已記錄，不代表操作已執行完成。實際結果請檢視原聊天。",
     "safety.human_once": "批准本次",
     "safety.human_more": "更多授權方式",
-    "safety.human_scope_note": "以下選項會延長授權範圍或時間，請核對後再選擇。"
+    "safety.human_scope_note": "以下選項會延長授權範圍或時間，請核對後再選擇。",
+    "pcpower.action.reboot": "重新啟動",
+    "pcpower.action.shutdown": "關機",
+    "pcpower.reboot.ack": "🔄 已下達重新啟動：這台電腦將在 {seconds} 秒後重新啟動（約 {when}）。窗口期內傳送 /pcreboot cancel 可中止。",
+    "pcpower.shutdown.ack": "⏻ 已下達關機：這台電腦將在 {seconds} 秒後關機（約 {when}）。窗口期內傳送 /pcshutdown cancel 可中止。",
+    "pcpower.already_pending": "⚠️ 已經有一次{action}在倒數（還剩 {remaining} 秒，約 {when}），本次沒有再次下達。傳送 /{command} cancel 可中止。",
+    "pcpower.cancel.ok": "✅ 已中止待執行的{action}：這台電腦現在不會再重新啟動或關機。",
+    "pcpower.cancel.none": "ℹ️ 目前沒有 HASHI 下達的重新啟動或關機在倒數，因此沒有可中止的操作。",
+    "pcpower.cancel.failed": "❌ Windows 拒絕中止：{detail}",
+    "pcpower.status.pending": "⏳ 有一次{action}已排定，還剩 {remaining} 秒（約 {when}）。傳送 /{command} cancel 可中止。",
+    "pcpower.status.idle": "ℹ️ HASHI 在這台電腦上沒有正在倒數的重新啟動或關機。",
+    "pcpower.error.windows_only": "❌ /{command} 僅支援 Windows；目前主機回報 {platform}，未執行任何操作。",
+    "pcpower.error.unauthorized": "❌ 無權重新啟動或關閉這台電腦，未執行任何操作。",
+    "pcpower.error.bad_arguments": "❌ 用法：/{command} [cancel|status|<秒數 {min}-{max}>]，未執行任何操作。",
+    "pcpower.error.external_scheduled": "⚠️ Windows 已有一個重新啟動或關機在排隊，本次沒有下達：{detail}",
+    "pcpower.error.permission": "❌ Windows 拒絕了這次請求：/{command} 需要管理員權限。下一步：用管理員帳號執行 HASHI，或給 HASHI 的帳戶授予關機權限後重試。Windows 回應：{detail}",
+    "pcpower.error.exe_missing": "❌ 在 {path} 找不到 Windows 的 shutdown.exe，未下達任何操作。",
+    "pcpower.error.invoke_failed": "❌ /{command} 執行失敗（退出碼 {code}）：{detail}",
+    "pcpower.error.timeout": "❌ Windows 在 {seconds} 秒內沒有回應，本次結果未知。請先確認電腦狀態，再決定是否重試 /{command}。",
+    "panel.action.pcreboot.global_invoke": "重新啟動這台電腦",
+    "panel.action.pcreboot.global_cancel": "取消待執行的重新啟動",
+    "panel.action.pcshutdown.global_invoke": "關閉這台電腦",
+    "panel.action.pcshutdown.global_cancel": "取消待執行的關機"
   },
   "commands": {
     "config": "設定 HERV3 服務商與模型",
@@ -3427,7 +3449,9 @@
     "bg": "執行或管理可後臺執行的智慧體任務",
     "oll": "控制 OLL 瀏覽器閘道器",
     "pswd": "私有本地查詢",
-    "hcc": "管理上下文快取注入"
+    "hcc": "管理上下文快取注入",
+    "pcreboot": "重新啟動這台電腦（不是重啟 HASHI 服務）",
+    "pcshutdown": "關閉這台電腦（不是重啟 HASHI 服務）"
   },
   "titles": {
     "Standby": "環境待命",
