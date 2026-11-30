@@ -585,4 +585,66 @@ def test_recovered_real_telegram_inbound_keeps_its_reply(tmp_path):
         )
         is True
     )
+def test_explicit_internal_source_outranks_an_inferred_telegram_snapshot():
+    """A snapshot's Telegram label never overrules the Run's own source."""
+
+    legacy_hal = {
+        "message_context_snapshot": {
+            "message_source": {"id": "telegram"},
+            "legacy_source": "hal",
+        }
+    }
+    assert run_origin_is_telegram_ingress({"source": "hal"}, legacy_hal) is False
+
+    real_inbound = {
+        "message_context_snapshot": {
+            "message_source": {"id": "telegram"},
+            "legacy_source": "text",
+        }
+    }
+    assert run_origin_is_telegram_ingress({"source": "text"}, real_inbound) is True
+
+    # An unrecognised source stays with the snapshot: no guess in either
+    # direction, which keeps historical behaviour for anything not classified.
+    unknown = {"message_context_snapshot": {"message_source": {"id": "telegram"}}}
+    assert run_origin_is_telegram_ingress({"source": "manual"}, unknown) is True
+
+
+def test_recovered_legacy_hal_primary_obeys_the_switch_after_a_restart(tmp_path):
+    """An older build saved a borrowed chat id as ``message_source`` telegram.
+
+    The Run's own source still reads ``hal``, so the recovered task must obey
+    the instance switch rather than answer as a real Telegram conversation.
+    """
+
+    config_path = _write_instance(tmp_path)
+    store = _persisted_primary_run(
+        tmp_path,
+        request_id="req-recovered-legacy-hal",
+        source="hal",
+        snapshot={
+            "message_source": {"id": "telegram"},
+            "legacy_source": "hal",
+        },
+    )
+    runtime = _runtime(tmp_path, config_path)
+    runtime.session_store = store
+
+    _switch(tmp_path, False)
+    assert (
+        telegram_mirror_allowed_for_run(
+            runtime, "req-recovered-legacy-hal", owner_id="user:7430217666"
+        )
+        is False
+    )
+
+    _switch(tmp_path, True)
+    assert (
+        telegram_mirror_allowed_for_run(
+            runtime, "req-recovered-legacy-hal", owner_id="user:7430217666"
+        )
+        is True
+    )
+
+
 # HASHI-Fingerprint: hfp_fc3c34cf52e2479aa5b415dff34d810c

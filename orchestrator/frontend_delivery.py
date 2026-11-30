@@ -778,6 +778,14 @@ def run_origin_is_telegram_ingress(
     """Return whether this Run's message really came in through Telegram."""
 
     metadata_map = metadata if isinstance(metadata, Mapping) else {}
+    run_map = run if isinstance(run, Mapping) else {}
+    # The Run's own source is the explicit ingress record written at admission.
+    # A snapshot can only ever infer a Telegram label from the chat id, so an
+    # explicit internal source outranks an inferred one.  This is what stops a
+    # HAL dispatch queued by an older build (source=hal, snapshot id=telegram
+    # because it borrowed the chat id) from answering as a Telegram
+    # conversation after a restart.
+    run_source = source_is_telegram_ingress(run_map.get("source"))
     try:
         from orchestrator.message_context import MESSAGE_CONTEXT_METADATA_KEY
     except Exception:  # pragma: no cover - import cycle guard
@@ -788,12 +796,15 @@ def run_origin_is_telegram_ingress(
         if isinstance(message_source, Mapping):
             source_id = str(message_source.get("id") or "").strip().casefold()
             if source_id:
-                return source_id == "telegram"
+                if source_id != "telegram":
+                    return False
+                return run_source is not False
         legacy = source_is_telegram_ingress(snapshot.get("legacy_source"))
-        if legacy is not None:
-            return legacy
-    run_map = run if isinstance(run, Mapping) else {}
-    return source_is_telegram_ingress(run_map.get("source"))
+        if legacy is False:
+            return False
+        if legacy is True:
+            return run_source is not False
+    return run_source
 
 
 def persisted_run_record(
