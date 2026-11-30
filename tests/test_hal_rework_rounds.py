@@ -1478,4 +1478,59 @@ def test_the_rescuer_batch_can_still_be_exhausted_and_then_stops(tmp_path):
     notices = service.store.list_notices(OWNER)
     assert len(notices) == 2
     assert any("already used" in notice["detail"] for notice in notices)
+
+
+def test_a_batch_repaired_inside_the_event_routes_that_event_to_the_rescuer(tmp_path):
+    """The budget guard may SETTLE a takeover mid-event; matching must see it.
+
+    An older HAL wrote the dispatched receipt and died before committing the
+    batch, so the ledger still answers "not taken over" when the card's next
+    return arrives. The budget guard repairs that takeover (``escalated`` true,
+    baseline 3) before it answers the budget — and the rules used to be matched
+    against the state frozen BEFORE that repair. The very return that completed
+    the takeover was therefore handed back to the Lane that had just lost the
+    card, and the rescuer never received the card it had accepted.
+    """
+    board = FakeBoard(stages=BUDGET_STAGES)
+    adapter = TimingOutTakeoverAdapter("mimi")
+    feed = RealFeed(tmp_path / "sessions.db")
+    service, _adapter = make_service(
+        tmp_path, board=board, feed=feed.store, adapter=adapter
+    )
+    enable(service, make_rule(service, ESCALATED_LANE_RULE, name="lane"))
+    enable(service, make_rule(service, TAKEOVER_RULE, name="takeover"))
+    enable(service, make_rule(service, ESCALATED_RESCUE_ROUTE_RULE, name="rescue-route"))
+
+    exec_id, key = _queue_a_timed_out_takeover(board, service)
+    assert displaced(adapter) == ["lily", "mimi"]
+
+    # The pre-round receipt settled its Run, but the batch was never committed.
+    pending = service.store.get_receipt(exec_id, 0)
+    service.store.upsert_receipt(
+        exec_id=exec_id,
+        stage=0,
+        idempotency_key=key,
+        kind="prompt",
+        target=pending["target"],
+        payload=pending["payload"],
+        state="dispatched",
+        detail="old endpoint accepted the Run",
+    )
+    service.store.advance_exec_if_active(
+        owner_id=OWNER, exec_id=exec_id, stage=1, state="completed",
+    )
+    assert service.store.get_card_rework(OWNER, CARD) is None
+
+    # No feed event replays the receipt: THIS return is what repairs the batch.
+    board.append(card_id=CARD, revision=4, to_stage="changes_requested", round=4, max_rounds=1)
+    run(service._process_owner(OWNER))
+
+    record = service.store.get_card_rework(OWNER, CARD)
+    assert record is not None and record["escalated"] is True and record["baseline"] == 3
+    assert service.store.get_card_escalation(OWNER, CARD) is None
+    # The repair was made for this event, so this event must route with it.
+    assert displaced(adapter) == ["lily", "mimi", "mimi"]
+    assert "under automatic takeover" in adapter.prompt_calls[-1]["text"]
+
+
 # HASHI-Fingerprint: hfp_2be0a5252be64ab7926f74d559236846

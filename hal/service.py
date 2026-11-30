@@ -812,6 +812,14 @@ class HalService:
         guard_kind, guard_reason, guard_exceptional = await self._board_guard(
             owner_id, context
         )
+        # That guard may SETTLE a takeover before it answers: ``_card_rework_reason``
+        # commits a receipt an older HAL left uncommitted, which moves the ledger.
+        # The fact injected above is then stale, and a rule matched against it
+        # would hand a card HAL has just taken over back to the Lane that lost
+        # it — the takeover's own return would never reach the rescuer. Re-read
+        # after the guard so the budget verdict and the rules describe the same
+        # ledger, in the same event.
+        context = await self._card_escalation_state(owner_id, context)
         if guard_kind == "gate":
             context["human_gate"] = True
         trigger = dataclasses.replace(trigger, context=context)
@@ -994,6 +1002,11 @@ class HalService:
         where it is instead of guessing that no takeover ever happened.
         """
         merged = dict(context)
+        # Always answer from the ledger: a value already on the event is a
+        # previous read of the same event, never an input. Dropping it first is
+        # what makes an unreadable ledger mean "unknown" (absent) instead of
+        # silently keeping the answer that has just gone stale.
+        merged.pop("escalated", None)
         card_id = str(context.get("card_id") or "")
         if not card_id:
             return merged
