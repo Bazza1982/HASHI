@@ -805,6 +805,10 @@ class HalService:
         # guard is judged, so the human's own push is never the move that trips
         # the fuse. It rewrites only HAL's baseline, never the board's round.
         await self._maybe_board_intervention(owner_id, context)
+        # HAL's own takeover fact is read AFTER the intervention above (a human
+        # push may just have spent the one-shot back) and BEFORE any rule is
+        # judged, so ``escalated`` and the budget guard describe one moment.
+        context = await self._card_escalation_state(owner_id, context)
         # The guard verdict is read from the board's own stage table. Its reason
         # is kept verbatim: "the table could not be read", "this stage is
         # human-gated" and "this rework is over budget" are different facts and
@@ -812,6 +816,14 @@ class HalService:
         guard_kind, guard_reason, guard_exceptional = await self._board_guard(
             owner_id, context
         )
+        # That guard may SETTLE a takeover before it answers: ``_card_rework_reason``
+        # commits a receipt an older HAL left uncommitted, which moves the ledger.
+        # The fact injected above is then stale, and a rule matched against it
+        # would hand a card HAL has just taken over back to the Lane that lost
+        # it — the takeover's own return would never reach the rescuer. Re-read
+        # after the guard so the budget verdict and the rules describe the same
+        # ledger, in the same event.
+        context = await self._card_escalation_state(owner_id, context)
         if guard_kind == "gate":
             context["human_gate"] = True
         trigger = dataclasses.replace(trigger, context=context)
@@ -976,6 +988,43 @@ class HalService:
             for row in execs
             if row.get("program") is not None
         }
+
+    async def _card_escalation_state(
+        self, owner_id: str, context: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Inject HAL's own takeover fact for this card into the event context.
+
+        The value comes from HAL's rework ledger, never from a board field and
+        never from an Agent's claim: a rule can route on "this card is already
+        under automatic takeover" without depending on the rescuer remembering
+        to rewrite the card's implementer. That convention is exactly the
+        silent failure this key removes — a missed edit used to hand the card
+        back to the original Lane with no error at all.
+
+        A ledger that cannot be read leaves the key ABSENT rather than False:
+        an ``escalated`` condition then fails to match, which holds the card
+        where it is instead of guessing that no takeover ever happened.
+        """
+        merged = dict(context)
+        # Always answer from the ledger: a value already on the event is a
+        # previous read of the same event, never an input. Dropping it first is
+        # what makes an unreadable ledger mean "unknown" (absent) instead of
+        # silently keeping the answer that has just gone stale.
+        merged.pop("escalated", None)
+        card_id = str(context.get("card_id") or "")
+        if not card_id:
+            return merged
+        try:
+            record = await asyncio.to_thread(
+                self.store.get_card_rework, owner_id, card_id
+            )
+        except Exception as exc:  # noqa: BLE001 — an unreadable ledger is "unknown"
+            self.logger.warning(
+                "HAL could not read its rework ledger for card %s: %s", card_id, exc
+            )
+            return merged
+        merged["escalated"] = bool((record or {}).get("escalated"))
+        return merged
 
     async def _board_guard(
         self, owner_id: str, context: Mapping[str, Any]
