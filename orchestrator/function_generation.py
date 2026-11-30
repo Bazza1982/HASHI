@@ -958,11 +958,18 @@ def run_candidate_probe(
     module_names: tuple[str, ...],
     expected_runtime: RuntimeFingerprint,
     timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS,
+    expected_manifest: SourceManifest | None = None,
 ) -> CandidateProbeReceipt:
     payload = {
         "code_root": str(Path(code_root).resolve()),
         "module_names": list(module_names),
         "expected_runtime": expected_runtime.to_dict(),
+        # Core already parsed this closure once.  Handing it to the isolated
+        # Worker lets the probe re-hash bytes instead of rebuilding the same
+        # AST graph, whenever the runtime import closure stays inside it.
+        "expected_manifest": (
+            expected_manifest.to_dict() if expected_manifest is not None else None
+        ),
         "probe_entrypoint": json.loads(
             (Path(code_root) / "runtime-entry.json").read_text(encoding="utf-8"))["candidate_probe"],
     }
@@ -1078,6 +1085,9 @@ def probe_function_generation(
         code_root=code_root,
         module_names=initial_manifest.module_names,
         expected_runtime=expected_runtime,
+        # Reuse the manifest just built here instead of parsing it again inside
+        # the isolated Worker.
+        expected_manifest=initial_manifest,
     )
     if timing_callback is not None:
         for name, elapsed_ms in receipt.stage_timings_ms:
@@ -1168,9 +1178,30 @@ def probe_candidate_payload(payload: dict) -> dict:
             discover_loaded_function_modules,
             code_root=code_root,
         )
-        manifest = timed(
-            "manifest", build_source_manifest, tuple(expanded), code_root=code_root
+        # The parent parsed this closure before staging.  When every module the
+        # probe actually imported is inside that manifest, re-hash the bytes
+        # instead of rebuilding an identical AST graph: the drift check stays,
+        # the second full parse disappears.
+        reused = None
+        expected_mapping = payload.get("expected_manifest")
+        if isinstance(expected_mapping, Mapping):
+            adopted = SourceManifest.from_mapping(expected_mapping)
+            if set(expanded) <= set(adopted.module_names):
+                timed(
+                    "manifest_bytes",
+                    verify_qualified_manifest_bytes,
+                    adopted,
+                    code_root=code_root,
+                )
+                reused = adopted
+        manifest = (
+            reused
+            if reused is not None
+            else timed(
+                "manifest", build_source_manifest, tuple(expanded), code_root=code_root
+            )
         )
+
         source_commit = timed(
             "commit_check",
             verify_manifest_source_commit,
@@ -1184,6 +1215,9 @@ def probe_candidate_payload(payload: dict) -> dict:
             # Core re-derives this digest from the entries and re-hashes every
             # byte; shipping it only removes a redundant third AST pass.
             "manifest": manifest.to_dict(),
+            # True when the probe re-hashed Core's manifest instead of parsing
+            # the same closure a second time.
+            "manifest_reused": reused is not None,
             "runtime": runtime.to_dict(),
             "probe_pid": os.getpid(),
             "source_commit": source_commit,

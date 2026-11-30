@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import orchestrator.function_generation as function_generation
-from orchestrator.runtime_contract import enforce_runtime_contract
+from orchestrator.runtime_contract import RuntimeFingerprint, enforce_runtime_contract
 from orchestrator.function_generation import (
     CandidateProbeReceipt,
     FUNCTION_GENERATION_ENTRYPOINTS,
@@ -394,7 +394,7 @@ def test_default_hot_probe_uses_release_roots_with_existing_agent_config(monkeyp
     )
     seen = {}
 
-    def probe_runner(*, code_root, module_names, expected_runtime):
+    def probe_runner(*, code_root, module_names, expected_runtime, expected_manifest=None):
         seen["module_names"] = tuple(module_names)
         manifest = build_source_manifest(module_names, code_root=code_root)
         return CandidateProbeReceipt(
@@ -760,3 +760,211 @@ def test_expanded_probe_closure_still_rejects_drifted_source_bytes(tmp_path):
         function_generation.adopt_expanded_probe_closure(
             manifest, code_root=code_root
         )
+
+
+def _stub_runtime_fingerprint() -> RuntimeFingerprint:
+    """Build a fingerprint without validating the installed dependency set."""
+
+    return RuntimeFingerprint(
+        implementation="cpython",
+        python="3.12.0",
+        python_minor="3.12",
+        cache_tag="cpython-312",
+        platform_abi="cp312",
+        platform="test",
+        machine="AMD64",
+        pointer_bits=64,
+        executable="python.exe",
+        environment_prefix="environment",
+        runtime_policy_digest="sha256:" + "1" * 64,
+        dependency_digest="sha256:" + "2" * 64,
+        core_source_digest="sha256:" + "3" * 64,
+        core_api=1,
+        function_api=1,
+        worker_model="test-worker",
+        worker_protocol=1,
+        generation_schema=FUNCTION_GENERATION_SCHEMA_VERSION,
+    )
+
+
+def _count_full_manifest_builds(monkeypatch):
+    """Count real ``build_source_manifest`` calls made by parent and probe."""
+
+    builds = []
+    real_build = function_generation.build_source_manifest
+
+    def counting(module_names, **kwargs):
+        builds.append(tuple(module_names))
+        return real_build(module_names, **kwargs)
+
+    monkeypatch.setattr(function_generation, "build_source_manifest", counting)
+    return builds
+
+
+def _stub_probe_process(monkeypatch, *, loaded_modules):
+    """Keep the real manifest decision path and stub only process plumbing."""
+
+    discover = (
+        loaded_modules
+        if callable(loaded_modules)
+        else (lambda _modules=tuple(loaded_modules): tuple(_modules))
+    )
+    monkeypatch.setattr(function_generation, "load_runtime_policy", lambda _root: object())
+    monkeypatch.setattr(
+        function_generation,
+        "current_runtime_fingerprint",
+        lambda *_args, **_kwargs: _stub_runtime_fingerprint(),
+    )
+    monkeypatch.setattr(
+        function_generation, "compare_function_candidate_runtime", lambda *_a, **_k: None
+    )
+    monkeypatch.setattr(function_generation, "validate_function_contract", lambda: None)
+    monkeypatch.setattr(
+        function_generation,
+        "importlib",
+        types.SimpleNamespace(import_module=lambda _name: types.SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        function_generation, "discover_loaded_function_modules", lambda **_kwargs: discover()
+    )
+    monkeypatch.setattr(
+        function_generation, "verify_manifest_source_commit", lambda *_a, **_k: "a" * 40
+    )
+
+
+def _write_demo_tree(code_root: Path, names: tuple[str, ...] = ("demo",)) -> None:
+    (code_root / "orchestrator").mkdir(parents=True)
+    (code_root / "orchestrator" / "demo.py").write_text("VALUE = 1\n", encoding="utf-8")
+    for name in names:
+        if name == "demo":
+            continue
+        (code_root / "orchestrator" / f"{name}.py").write_text(
+            f"from orchestrator.demo import VALUE\nEXTRA = {name!r}\n", encoding="utf-8"
+        )
+
+
+def test_isolated_probe_rehashes_the_parent_manifest_instead_of_reparsing(
+    tmp_path,
+    monkeypatch,
+):
+    """The probe must not rebuild a closure the parent already parsed."""
+
+    code_root = tmp_path / "code"
+    _write_demo_tree(code_root)
+    manifest = build_source_manifest(("orchestrator.demo",), code_root=code_root)
+    builds = _count_full_manifest_builds(monkeypatch)
+    _stub_probe_process(monkeypatch, loaded_modules=manifest.module_names)
+
+    result = function_generation.probe_candidate_payload(
+        {
+            "code_root": str(code_root),
+            "module_names": list(manifest.module_names),
+            "expected_runtime": _stub_runtime_fingerprint().to_dict(),
+            "expected_manifest": manifest.to_dict(),
+        }
+    )
+
+    assert result["ok"], result
+    assert result["manifest_reused"] is True
+    assert builds == [], "the probe rebuilt a manifest the parent had already parsed"
+    assert "manifest_bytes" in result["stage_timings_ms"]
+    assert "manifest" not in result["stage_timings_ms"]
+    assert result["generation_id"] == manifest.generation_id
+    assert result["module_names"] == list(manifest.module_names)
+
+
+def test_qualification_counts_one_full_manifest_on_the_parent_side(
+    tmp_path,
+    monkeypatch,
+):
+    """End-to-end: one full parse, the probe side only re-hashes bytes."""
+
+    code_root = tmp_path / "code"
+    _write_demo_tree(code_root, names=("demo", "dep"))
+    runtime = _stub_runtime_fingerprint()
+    # Keep the production entry but drive it with a two-module candidate.
+    monkeypatch.setattr(
+        function_generation,
+        "FUNCTION_GENERATION_ENTRYPOINTS",
+        ("orchestrator.demo", "orchestrator.dep"),
+    )
+    monkeypatch.setattr(function_generation, "FUNCTION_MANAGER_SPECS", ())
+    monkeypatch.setattr(function_generation, "BUNDLED_OBSERVERS", {})
+    builds = _count_full_manifest_builds(monkeypatch)
+    discovered = {"modules": ()}
+    _stub_probe_process(monkeypatch, loaded_modules=lambda: tuple(discovered["modules"]))
+    stages = []
+
+    def probe_runner(*, code_root, module_names, expected_runtime, expected_manifest=None):
+        discovered["modules"] = tuple(expected_manifest.module_names)
+        result = function_generation.probe_candidate_payload(
+            {
+                "code_root": str(code_root),
+                "module_names": list(module_names),
+                "expected_runtime": expected_runtime.to_dict(),
+                "expected_manifest": (
+                    expected_manifest.to_dict() if expected_manifest is not None else None
+                ),
+            }
+        )
+        assert result["ok"], result
+        assert result["manifest_reused"] is True
+        return CandidateProbeReceipt(
+            generation_id=result["generation_id"],
+            module_names=tuple(result["module_names"]),
+            runtime=expected_runtime,
+            probe_pid=os.getpid(),
+            source_commit=result["source_commit"],
+            manifest=SourceManifest.from_mapping(result["manifest"]),
+            stage_timings_ms=tuple(result["stage_timings_ms"].items()),
+        )
+
+    generation = probe_function_generation(
+        types.SimpleNamespace(
+            paths=types.SimpleNamespace(code_root=code_root),
+            runtime_fingerprint=runtime,
+        ),
+        probe_runner=probe_runner,
+        timing_callback=lambda name, _elapsed: stages.append(name),
+    )
+
+    assert len(builds) == 1, builds
+    assert "initial_manifest" in stages
+    assert "isolated_probe.manifest_bytes" in stages
+    assert "isolated_probe.manifest" not in stages
+    assert "final_manifest" not in stages
+    assert set(generation.manifest.module_names) == {
+        "orchestrator.demo",
+        "orchestrator.dep",
+    }
+
+
+def test_expanded_probe_closure_is_the_documented_two_build_stage_boundary(
+    tmp_path,
+    monkeypatch,
+):
+    """A wider runtime closure still costs a second build (declared stage scope)."""
+
+    code_root = tmp_path / "code"
+    _write_demo_tree(code_root, names=("demo", "extra"))
+    manifest = build_source_manifest(("orchestrator.demo",), code_root=code_root)
+    assert "orchestrator.extra" not in manifest.module_names
+    builds = _count_full_manifest_builds(monkeypatch)
+    _stub_probe_process(
+        monkeypatch,
+        loaded_modules=tuple(manifest.module_names) + ("orchestrator.extra",),
+    )
+
+    result = function_generation.probe_candidate_payload(
+        {
+            "code_root": str(code_root),
+            "module_names": list(manifest.module_names),
+            "expected_runtime": _stub_runtime_fingerprint().to_dict(),
+            "expected_manifest": manifest.to_dict(),
+        }
+    )
+
+    assert result["ok"], result
+    assert result["manifest_reused"] is False
+    assert "manifest" in result["stage_timings_ms"]
+    assert len(builds) == 1  # the probe only; the parent build happened above
