@@ -39,8 +39,9 @@ _COMMENTARY_USEFULNESS_RULES = (
     "a 1-3 sentence update in the language the user is writing in, only for a "
     "concrete new finding, verified result, key decision or real blocker, and "
     "what it means for the user's request; never report that work started, that "
-    "a Tool is running or how long something took, and never include logs, file "
-    "paths, tool arguments or command text"
+    "a Tool is running, how long something took or how long it will take (no "
+    "estimated durations), and never include logs, file paths, tool arguments or "
+    "command text"
 )
 
 _COMMENTARY_MODE_DESCRIPTIONS = {

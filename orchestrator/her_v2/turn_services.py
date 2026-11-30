@@ -21,6 +21,7 @@ from .commentary import (
     CommentaryPort,
     DraftResponseCommentary,
     NeutralCommentary,
+    is_status_only_commentary,
 )
 
 def _digest(value: Any) -> str:
@@ -192,6 +193,13 @@ class TurnServices(CommentaryPort):
     async def publish(self, commentary: NeutralCommentary) -> bool:
         text = str(commentary.text or "").strip()
         if self._closed or not text:
+            return False
+        if is_status_only_commentary(text):
+            # Announcing the start of work, the current step or how long it will
+            # take is run status, not commentary.  Refuse it *before* reserving
+            # the interval, otherwise this message would be delivered and the
+            # first real finding would be queued behind it and discarded when
+            # the turn ends.
             return False
         return await self._forward(commentary, queue_if_limited=True)
 

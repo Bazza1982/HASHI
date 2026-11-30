@@ -12,6 +12,8 @@ or Telegram. Presentation handling and transport are composed outside
 from __future__ import annotations
 
 import asyncio
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -29,6 +31,106 @@ COMMENTARY_STAGES = frozenset({Stage.DIRECT, Stage.EXECUTION})
 
 class CommentaryValidationError(ValueError):
     """A commentary field or event is not safe to publish."""
+
+
+# Interim commentary exists to carry news, so a message that only announces the
+# start, the continuation, or the expected duration of work must not reach the
+# user at all.  Sending one is worse than silence: it consumes the commentary
+# interval, so the first real finding is deferred and then discarded when the
+# turn ends.  The filter below strips step scaffolding, start/continuation
+# wording and time estimates; a message survives as soon as any factual
+# remainder (a result, a finding, a blocker) is left over.
+_STATUS_ONLY_ORDINALS = re.compile(
+    r"第\s*[0-9０-９〇零一二三四五六七八九十百两]+\s*"
+    r"(?:步|阶段|轮|项|部分|环节|个阶段|个任务)?"
+    r"|\b(?:step|stage|round|phase)\s*(?:[0-9]+|one|two|three|four|five|six)\b",
+    re.IGNORECASE,
+)
+_STATUS_ONLY_DURATIONS = re.compile(
+    r"(?:approximately|approx|roughly|around|about|eta"
+    r"|大约|大概|约需|预计还要|预计还需|预计|估计还要|估计还需|估计"
+    r"|需要|耗时|用时|还需|还要|约)?\s*"
+    r"[0-9０-９]+(?:\.[0-9]+)?\s*"
+    r"(?:毫秒|秒钟|秒|分钟|分|小时|milliseconds?|ms|seconds?|secs?|minutes?|mins?"
+    r"|hours?|hrs?|s|m|h)\b",
+    re.IGNORECASE,
+)
+# A whole sentence shaped like "<tool> is still running" or "work has started"
+# is status chatter even when the leading word is an identifier the lexicon
+# cannot know.  The template is anchored, so any real finding after it keeps
+# the message.
+_STATUS_ONLY_TEMPLATES = re.compile(
+    r"^(?:the\s+)?[\w\u4e00-\u9fff][\w\u4e00-\u9fff .:\\/_-]{0,40}?\s*"
+    r"(?:is\s+still\s+running|has\s+started|have\s+started|is\s+(?:now\s+)?(?:running"
+    r"|in\s+progress|under\s*way)|(?:has\s+)?just\s+(?:started|begun)|kicked\s+off)"
+    r"[\s.!。！~]*$",
+    re.IGNORECASE,
+)
+_STATUS_ONLY_ZH_TEMPLATES = re.compile(
+    r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff .:\\/_-]{0,40}?"
+    r"(?:还在|仍在|正在|刚刚开始|已经开始)?(?:跑|运行|执行|处理|启动|开始)(?:中|了|着)?"
+    r"[\s.!。！~]*$"
+)
+_STATUS_ONLY_WORDS = re.compile(
+    # Chinese: start, continuation, in-flight and bare progress markers.
+    r"已经开始|启动|开始|开工|开跑|开干|着手|动工|动手|进入|继续|接着|随后|然后|接下来"
+    r"|现在|目前|正在|已经|准备|即将|马上|立刻|稍后|进一步"
+    r"|执行中|运行中|进行中|处理中|跑起来|跑完|跑|走起|完成了|完成|做完"
+    r"|了|着|中|并|且|都|也|就|要|会|将|是|在|又|再"
+    # English: the same status families, longest forms first.
+    r"|kicking\s+off|kick\s+off|kicked\s+off|getting\s+started|get\s+started|got\s+started"
+    r"|still\s+running|in\s+progress|under\s+way|underway|working\s+on|working\s+through"
+    r"|starting|started|starts|start|beginning|begins|began|begin"
+    r"|continuing|continues|continued|continue|proceeding|proceeds|proceeded|proceed"
+    r"|currently|already|now|next|then|running|runs|run"
+    r"|executing|executes|execute|processing|processes|process"
+    r"|is|are|was|were|has|have|had|will|would|be|been|being|it|its"
+    r"|the|a|an|of|to|for|with|and"
+    r"|almost\s+done|nearly\s+(?:done|finished|complete)"
+    r"|finishing|finished|finishes|finish|completed|completes|complete|done",
+    re.IGNORECASE,
+)
+# Anything here is news by definition, so the message is kept even when it is
+# short, awkwardly worded, or starts with "step one".
+_STATUS_ONLY_KEEP_MARKERS = re.compile(
+    r"失败|错误|异常|报错|无法|不能|拒绝|阻塞|阻碍|找不到|不存在|缺失|缺少|冲突"
+    r"|发现|结果|回执|输出|数值|结论|建议"
+    r"|fail|error|blocked|missing|cannot|can't|unable|conflict|found|discovered"
+    r"|result|issue|problem|because",
+    re.IGNORECASE,
+)
+
+
+def is_status_only_commentary(text: str) -> bool:
+    """True when a message only announces work starting, continuing or fitting time.
+
+    Model-authored commentary reaches the user through one typed lane; this is
+    the runtime-side gate that keeps start-of-work and estimated-duration
+    chatter from occupying the interval reserved for real news.  A message with
+    any factual remainder (a value, a finding, a decision, a blocker) is never
+    classified as status-only.
+    """
+
+    normalized = " ".join(str(text or "").split())
+    if not normalized:
+        return True
+    if _STATUS_ONLY_KEEP_MARKERS.search(normalized):
+        return False
+    if _STATUS_ONLY_TEMPLATES.match(normalized) or _STATUS_ONLY_ZH_TEMPLATES.match(
+        normalized
+    ):
+        return True
+    remainder = _STATUS_ONLY_ORDINALS.sub(" ", normalized)
+    remainder = _STATUS_ONLY_DURATIONS.sub(" ", remainder)
+    remainder = _STATUS_ONLY_WORDS.sub(" ", remainder)
+    leftover = [
+        char
+        for char in remainder
+        if not char.isspace()
+        and not char.isdigit()
+        and not unicodedata.category(char).startswith(("P", "S", "Z", "C"))
+    ]
+    return not leftover
 
 
 @dataclass(frozen=True)
@@ -287,6 +389,11 @@ class PersonaCommentaryPipeline:
                     raise CommentaryValidationError(
                         "packager changed the source commentary identity"
                     )
+                if is_status_only_commentary(packaged.text):
+                    # Persona styling must never turn a message into (or leave it
+                    # as) a bare start-of-work or estimated-duration note.  Drop
+                    # it here as well so nothing can leak past the neutral gate.
+                    return False
                 if self._closed:
                     return False
                 return bool(

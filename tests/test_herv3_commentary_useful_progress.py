@@ -25,6 +25,7 @@ from orchestrator.her_v2.commentary import (
     NullCommentaryPort,
     PackagedCommentary,
     PersonaCommentaryPipeline,
+    is_status_only_commentary,
 )
 from orchestrator.her_v2.config import HERv2Config
 from orchestrator.her_v2.interfaces import RecordingDelivery
@@ -280,3 +281,125 @@ def test_a_local_only_profile_discloses_its_downgrade_without_losing_the_choice(
     assert effective_commentary_mode("packaged", profile) == "raw"
     assert effective_commentary_mode("original", profile) == "raw"
     assert effective_commentary_mode("raw", profile) == "raw"
+
+
+class _FixedPackager:
+    """Returns a caller-chosen packaged text, as a Persona pass would."""
+
+    def __init__(self, packaged_text: str) -> None:
+        self.packaged_text = packaged_text
+        self.calls: list[str] = []
+
+    async def package(self, commentary: NeutralCommentary) -> PackagedCommentary:
+        self.calls.append(commentary.text)
+        return PackagedCommentary(
+            source_event_id=commentary.event_id,
+            stage=commentary.stage,
+            text=self.packaged_text,
+            provenance="test_packager",
+        )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # The two live samples the reviewer reproduced on the test Agents.
+        "第一步启动。",
+        "第一步开始，约需 80 秒。",
+        "第一步完成。",
+        "shell 还在跑。",
+        "预计还要 3 分钟。",
+        # English equivalents, including the removed runtime wording.
+        "Work has started.",
+        "shell is still running.",
+        "Starting step 2, about 40 seconds.",
+    ],
+)
+def test_start_of_work_and_estimated_duration_text_is_status_only(text):
+    assert is_status_only_commentary(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # The other live samples, which do carry a result.
+        "第一步完成，输出 STEP1，接着跑第二步。",
+        "第二步返回 STEP2。第三步开始。",
+        "第一步有了回执：STEP1。继续第二步。",
+        "现在开始运行测试。",
+        "无法读取 missing-config.yaml：文件不存在。",
+        "测试全部通过。",
+        "Found the cause of the failure.",
+        "The build is complete but 3 tests fail.",
+    ],
+)
+def test_a_message_with_a_result_or_blocker_is_never_treated_as_status(text):
+    assert is_status_only_commentary(text) is False
+
+
+@pytest.mark.asyncio
+async def test_status_chatter_never_consumes_the_interval_reserved_for_real_news():
+    """The reviewer's scenario: start note first, verified result 80s later."""
+
+    packager = _Packager()
+    delivery = RecordingDelivery()
+    clock = _Clock()
+    services = TurnServices(
+        turn_id="turn-status-then-news",
+        downstream=PersonaCommentaryPipeline(packager=packager, delivery=delivery),
+        clock=clock,
+    )
+
+    assert await services.publish(_commentary("turn:start:1", "第一步启动。")) is False
+    clock.now += 80.0
+    assert (
+        await services.publish(
+            _commentary("turn:news:1", "第一步完成，输出 STEP1，接着跑第二步。")
+        )
+        is True
+    )
+    await services.close()
+
+    # The finding arrives immediately: nothing was queued behind a start note.
+    assert [record.text for record in delivery.records] == [
+        "polished: 第一步完成，输出 STEP1，接着跑第二步。"
+    ]
+    assert packager.calls == ["第一步完成，输出 STEP1，接着跑第二步。"]
+
+
+@pytest.mark.asyncio
+async def test_persona_polish_cannot_leak_a_start_or_duration_note():
+    """A polished message that only announces work must not reach the user."""
+
+    packager = _FixedPackager("第一步开始，约需 80 秒。")
+    delivery = RecordingDelivery()
+    pipeline = PersonaCommentaryPipeline(
+        packager=packager,
+        delivery=delivery,
+        stage_authored_persona_stages=frozenset(),
+    )
+
+    assert await pipeline.publish(_commentary("turn:polish-start:1", "读取配置中。")) is False
+    assert packager.calls == ["读取配置中。"]
+    assert delivery.records == []
+
+
+@pytest.mark.asyncio
+async def test_persona_polish_still_delivers_a_real_finding():
+    packager = _FixedPackager("polished: 找到重复的 handler 了。")
+    delivery = RecordingDelivery()
+    pipeline = PersonaCommentaryPipeline(
+        packager=packager,
+        delivery=delivery,
+        stage_authored_persona_stages=frozenset(),
+    )
+
+    assert (
+        await pipeline.publish(
+            _commentary("turn:polish-news:1", "找到重复的 handler 了。")
+        )
+        is True
+    )
+    assert [record.text for record in delivery.records] == [
+        "polished: 找到重复的 handler 了。"
+    ]

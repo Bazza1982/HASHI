@@ -477,6 +477,15 @@ but cannot claim that new task evidence or successful progress was found. The
 foreground model authors findings, consequences, changed approaches, results
 and blockers; its prompt explicitly excludes generic reassurance and repetition.
 
+A message that only announces the start of work, the current step or an estimated
+duration is refused before it can occupy the rate-limit window
+(`commentary.is_status_only_commentary`): sending one would deliver nothing useful
+and would defer the first real finding behind it. Messages that carry a finding,
+a verified result, a decision or a blocker are always kept, and the same gate is
+applied again to the Persona-packaged text, so styling cannot turn a message into
+a start note. The filter is a presentation-side guard; it adds no model call and
+does not change activity, AC or task progress accounting.
+
 Request-local delivery deduplicates event IDs and normalized exact wording over
 the latest 128 updates. Updates within the rate-limit window are queued and
 combined at the next available window, rather than discarded. The queue retains
