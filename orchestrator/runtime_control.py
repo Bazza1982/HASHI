@@ -1929,6 +1929,10 @@ async def _dispatch_resend_attachment(
                 frontend_owner_id=str(publication.get("owner_id") or owner),
                 request_id=job_key,
                 purpose="explicit-media-notification",
+                # The reply's words were already resent as their own message.
+                # This claim carries only the attachment, so the event's
+                # presentation text must not be posted a second time.
+                include_text=False,
             )
     except Exception as exc:  # delivery failure must not mask the replay itself
         target_logger = getattr(runtime, "logger", None)

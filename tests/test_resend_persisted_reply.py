@@ -3,6 +3,13 @@
 The command must not depend on volatile memory or on a state file that a Worker
 restart discards: the canonical Session record is the source of truth, and the
 attachments the reply carried come back with it.
+
+Every case below runs the *real* ``FlexibleAgentRuntime.send_long_message``
+entry and the real publication/outbox layer; only the Telegram transport at the
+bottom (``runtime_delivery._send_long_message_transport`` and the media
+dispatch) is doubled.  A double placed at the entry would hide the very break
+this file exists to catch: a Runtime method that does not accept the command's
+delivery identity.
 """
 
 from __future__ import annotations
@@ -15,7 +22,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from orchestrator import runtime_control, runtime_session
+from orchestrator import runtime_control, runtime_delivery, runtime_session
+from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
 from orchestrator.session_store import SessionStore
 
 OWNER = "user:1"
@@ -31,16 +39,73 @@ class _Logger:
         return None
 
 
+class _Bot:
+    """Telegram bot double: records what would reach the chat."""
+
+    def __init__(self) -> None:
+        self.messages: list[dict] = []
+        self.documents: list[dict] = []
+        self.photos: list[dict] = []
+        self._next_message_id = 900
+
+    def _capture(self, kwargs: dict) -> dict:
+        record = {key: value for key, value in kwargs.items()
+                  if key not in {"document", "photo", "video", "audio", "voice"}}
+        for field in ("document", "photo", "video", "audio", "voice"):
+            handle = kwargs.get(field)
+            if handle is None:
+                continue
+            record["field"] = field
+            try:
+                handle.seek(0)
+                record["payload"] = handle.read()
+            except (AttributeError, OSError):
+                record["payload"] = None
+        self._next_message_id += 1
+        record["message_id"] = self._next_message_id
+        return record
+
+    async def send_message(self, **kwargs):
+        self.messages.append(kwargs)
+        return SimpleNamespace(message_id=self._next_message_id)
+
+    async def send_document(self, **kwargs):
+        self.documents.append(self._capture(kwargs))
+        return SimpleNamespace(message_id=self._next_message_id)
+
+    async def send_photo(self, **kwargs):
+        self.photos.append(self._capture(kwargs))
+        return SimpleNamespace(message_id=self._next_message_id)
+
+
 def _store(root: Path) -> SessionStore:
     return SessionStore(root / "state" / "sessions.sqlite3", instance_id=INSTANCE)
 
 
-def _runtime(root: Path, store: SessionStore):
+def _runtime(
+    root: Path,
+    store: SessionStore,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    telegram_connected: bool = True,
+):
+    """Return a runtime whose send path is the real Runtime method.
+
+    Only the Telegram transport below the publication layer is doubled, so a
+    changed signature on the real entry fails here instead of being swallowed
+    by a permissive ``**kwargs`` stand-in.
+    """
+
     sent: list[dict] = []
     replies: list[str] = []
 
-    async def send_long_message(**kwargs):
+    async def transport(_runtime_obj, **kwargs):
         sent.append(kwargs)
+        return 0.1, 1
+
+    monkeypatch.setattr(
+        runtime_delivery, "_send_long_message_transport", transport, raising=True
+    )
 
     async def _reply_text(_update, text, **_kwargs):
         replies.append(text)
@@ -50,10 +115,12 @@ def _runtime(root: Path, store: SessionStore):
         workspace_dir=root,
         session_store=store,
         global_config=SimpleNamespace(
-            bridge_home=root, project_root=root, owner_scope_id=OWNER
+            bridge_home=root, project_root=root, owner_scope_id=OWNER, authorized_id=1
         ),
         config=SimpleNamespace(workspace_dir=root, bridge_home=root, project_root=root),
-        send_long_message=send_long_message,
+        telegram_connected=telegram_connected,
+        app=SimpleNamespace(bot=_Bot()),
+        _request_meta_by_id={},
         _reply_text=_reply_text,
         current_request_meta=None,
         is_generating=False,
@@ -61,7 +128,18 @@ def _runtime(root: Path, store: SessionStore):
         _session_executions={},
         logger=_Logger(),
     )
+    runtime.send_long_message = FlexibleAgentRuntime.send_long_message.__get__(
+        runtime, FlexibleAgentRuntime
+    )
     return runtime, sent, replies
+
+
+def _run_metadata(session_id: str, request_id: str) -> dict:
+    return {
+        "request_id": request_id,
+        "owner_id": OWNER,
+        "hashi_session_id": session_id,
+    }
 
 
 def _update(chat_id: int = 42, *, update_id: int = 901, **extra):
@@ -129,12 +207,14 @@ def bound_store(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_resend_replays_persisted_reply_after_worker_restart(tmp_path, bound_store):
+async def test_resend_replays_persisted_reply_after_worker_restart(
+    tmp_path, bound_store, monkeypatch
+):
     store, session_id = bound_store
     _turn(store, session_id, request_id="req-1", text="Deploy finished cleanly.")
 
     # A restart keeps the Session record and loses every in-process cache.
-    runtime, sent, replies = _runtime(tmp_path, store)
+    runtime, sent, replies = _runtime(tmp_path, store, monkeypatch)
     assert getattr(runtime, "last_response", None) is None
     assert not (tmp_path / "state" / "retry_state.json").exists()
 
@@ -145,13 +225,14 @@ async def test_resend_replays_persisted_reply_after_worker_restart(tmp_path, bou
     assert sent[0]["purpose"] == "resend-output"
     assert sent[0]["chat_id"] == 42
     # The replay keeps the source Run's identity for the text, but the delivery
-    # itself is bound to this command invocation.
+    # itself is bound to this command invocation, not to the finished Run.
     assert sent[0]["request_id"] == "req-1"
-    assert str(sent[0]["publication_key"]).startswith("resend:901:")
 
 
 @pytest.mark.asyncio
-async def test_resend_uses_the_newest_reply_of_the_current_context(tmp_path, bound_store):
+async def test_resend_uses_the_newest_reply_of_the_current_context(
+    tmp_path, bound_store, monkeypatch
+):
     store, session_id = bound_store
     _turn(store, session_id, request_id="req-1", text="First answer.")
     _turn(
@@ -165,7 +246,7 @@ async def test_resend_uses_the_newest_reply_of_the_current_context(tmp_path, bou
         ],
     )
 
-    runtime, sent, _replies = _runtime(tmp_path, store)
+    runtime, sent, _replies = _runtime(tmp_path, store, monkeypatch)
     await runtime_control.cmd_resend(runtime, _update(), SimpleNamespace(args=[]))
     assert [item["text"] for item in sent] == ["Para one.\n\nPara two."]
 
@@ -173,7 +254,7 @@ async def test_resend_uses_the_newest_reply_of_the_current_context(tmp_path, bou
     # even when the pre-existing volatile caches still hold it.
     from orchestrator import runtime_retry
 
-    legacy, _legacy_sent, _legacy_replies = _runtime(tmp_path, store)
+    legacy, _legacy_sent, _legacy_replies = _runtime(tmp_path, store, monkeypatch)
     runtime_retry.remember_output(
         legacy,
         SimpleNamespace(
@@ -184,41 +265,49 @@ async def test_resend_uses_the_newest_reply_of_the_current_context(tmp_path, bou
     assert (tmp_path / "state" / "retry_state.json").exists()
 
     store.start_fresh_generation(session_id, reason="fresh")
-    runtime2, sent2, replies2 = _runtime(tmp_path, store)
+    runtime2, sent2, replies2 = _runtime(tmp_path, store, monkeypatch)
     await runtime_control.cmd_resend(runtime2, _update(), SimpleNamespace(args=[]))
     assert sent2 == []
     assert len(replies2) == 1
 
 
 @pytest.mark.asyncio
-async def test_two_deliberate_resends_are_two_deliveries(tmp_path, bound_store):
+async def test_two_deliberate_resends_are_two_deliveries(tmp_path, bound_store, monkeypatch):
+    """Two independent commands deliver twice; one redelivered update does not."""
+
     store, session_id = bound_store
     _turn(store, session_id, request_id="req-1", text="Same answer.")
+    meta = _run_metadata(session_id, "req-1")
 
-    first, sent_first, _ = _runtime(tmp_path, store)
+    first, sent_first, _ = _runtime(tmp_path, store, monkeypatch)
+    first._request_meta_by_id = dict(meta)
     await runtime_control.cmd_resend(
         first, _update(update_id=1001), SimpleNamespace(args=[])
     )
-    second, sent_second, _ = _runtime(tmp_path, store)
+
+    second, sent_second, _ = _runtime(tmp_path, store, monkeypatch)
+    second._request_meta_by_id = dict(meta)
     await runtime_control.cmd_resend(
         second, _update(update_id=1002), SimpleNamespace(args=[])
     )
 
+    assert [item["text"] for item in sent_first] == ["Same answer."]
+    assert [item["text"] for item in sent_second] == ["Same answer."]
     assert len(sent_first) == 1 and len(sent_second) == 1
-    assert sent_first[0]["publication_key"] != sent_second[0]["publication_key"]
 
-    # The same update redelivered keeps one identity.
-    again, sent_again, _ = _runtime(tmp_path, store)
+    # The same update redelivered is the same delivery, so nothing is sent twice.
+    again, sent_again, _ = _runtime(tmp_path, store, monkeypatch)
+    again._request_meta_by_id = dict(meta)
     await runtime_control.cmd_resend(
         again, _update(update_id=1002), SimpleNamespace(args=[])
     )
-    assert sent_again[0]["publication_key"] == sent_second[0]["publication_key"]
+    assert sent_again == []
 
 
 @pytest.mark.asyncio
-async def test_resend_reports_empty_history_without_sending(tmp_path, bound_store):
+async def test_resend_reports_empty_history_without_sending(tmp_path, bound_store, monkeypatch):
     store, _session_id = bound_store
-    runtime, sent, replies = _runtime(tmp_path, store)
+    runtime, sent, replies = _runtime(tmp_path, store, monkeypatch)
 
     await runtime_control.cmd_resend(runtime, _update(), SimpleNamespace(args=[]))
 
@@ -272,11 +361,11 @@ def _seed_attachment_turn(store: SessionStore, session_id: str) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_resend_replays_persisted_attachment_bytes(tmp_path, bound_store):
+async def test_resend_replays_persisted_attachment_bytes(tmp_path, bound_store, monkeypatch):
     store, session_id = bound_store
     payload = _seed_attachment_turn(store, session_id)
 
-    runtime, sent, replies = _runtime(tmp_path, store)
+    runtime, sent, replies = _runtime(tmp_path, store, monkeypatch)
     await runtime_control.cmd_resend(
         runtime,
         _update(_hashi_session_id=session_id, _hashi_session_context_generation=1),
@@ -285,6 +374,12 @@ async def test_resend_replays_persisted_attachment_bytes(tmp_path, bound_store):
 
     assert [item["text"] for item in sent] == ["Report attached."]
     assert replies == []
+    # The attachment reaches the chat as a document, not as a text stand-in.
+    documents = runtime.app.bot.documents
+    assert len(documents) == 1, "the stored attachment was not sent to the chat"
+    assert documents[0]["chat_id"] == 42
+    assert documents[0]["caption"] == "report.pdf"
+    assert documents[0]["payload"] == payload
     resent = [
         row
         for row in store.recent_visible_messages(session_id)
@@ -308,22 +403,10 @@ async def test_resend_attachment_is_dispatched_to_the_origin_chat(
 ):
     """A published attachment is not delivered until the origin claim is sent."""
 
-    import orchestrator.runtime_delivery as runtime_delivery
-
     store, session_id = bound_store
     _seed_attachment_turn(store, session_id)
 
-    dispatched = []
-
-    async def fake_dispatch(runtime, **kwargs):
-        dispatched.append(kwargs)
-
-    monkeypatch.setattr(
-        runtime_delivery, "dispatch_claimed_telegram_event", fake_dispatch, raising=True
-    )
-
-    runtime, sent, _replies = _runtime(tmp_path, store)
-    runtime.telegram_connected = True
+    runtime, sent, _replies = _runtime(tmp_path, store, monkeypatch)
     await runtime_control.cmd_resend(
         runtime,
         _update(_hashi_session_id=session_id, _hashi_session_context_generation=1),
@@ -331,20 +414,23 @@ async def test_resend_attachment_is_dispatched_to_the_origin_chat(
     )
 
     assert [item["text"] for item in sent] == ["Report attached."]
-    assert len(dispatched) == 1, "the re-published attachment was not dispatched"
-    assert dispatched[0]["chat_id"] == 42
-    assert dispatched[0]["purpose"] == "explicit-media-notification"
+    documents = runtime.app.bot.documents
+    assert len(documents) == 1, "the re-published attachment was not dispatched"
+    assert documents[0]["chat_id"] == 42
+    # Only the attachment is posted here; the reply's words were sent above.
+    assert runtime.app.bot.messages == []
 
     # Without a live connector nothing is claimed, so nothing is pretended.
-    dispatched.clear()
-    offline, _sent, _replies = _runtime(tmp_path, store)
-    offline.telegram_connected = False
+    offline, sent_offline, _replies = _runtime(
+        tmp_path, store, monkeypatch, telegram_connected=False
+    )
     await runtime_control.cmd_resend(
         offline,
         _update(update_id=902, _hashi_session_id=session_id, _hashi_session_context_generation=1),
         SimpleNamespace(args=[]),
     )
-    assert dispatched == []
+    assert offline.app.bot.documents == []
+    assert sent_offline == []
 
 
 @pytest.mark.asyncio
@@ -352,7 +438,7 @@ async def test_resend_through_the_workbench_command_entry_replays_the_persisted_
     tmp_path,
 ):
     from orchestrator import runtime_session as rs
-    from orchestrator.admin_local_testing import capture_local_command_output, execute_local_command
+    from orchestrator.admin_local_testing import execute_local_command
 
     store = _store(tmp_path)
     session = store.create_session(owner_id=OWNER, agent_id=AGENT, is_default=True)
@@ -376,6 +462,9 @@ async def test_resend_through_the_workbench_command_entry_replays_the_persisted_
         config = SimpleNamespace(
             workspace_dir=tmp_path, bridge_home=tmp_path, project_root=tmp_path
         )
+        telegram_connected = True
+        app = SimpleNamespace(bot=SimpleNamespace())
+        _request_meta_by_id = {}
         current_request_meta = None
         is_generating = False
         backend_manager = SimpleNamespace(current_proc=None)
@@ -385,15 +474,14 @@ async def test_resend_through_the_workbench_command_entry_replays_the_persisted_
         def _is_authorized_user(self, user_id):
             return user_id == 1
 
-        async def send_long_message(self, chat_id, text, **kwargs):
-            if await capture_local_command_output(self, chat_id, text, **kwargs):
-                return None
-            raise AssertionError("local command capture did not accept the replay")
-
         async def cmd_resend(self, update, context):
             await runtime_control.cmd_resend(self, update, context)
 
     runtime = _Runtime()
+    # The real entry, so a signature mismatch cannot hide behind a stand-in.
+    runtime.send_long_message = FlexibleAgentRuntime.send_long_message.__get__(
+        runtime, FlexibleAgentRuntime
+    )
     if hasattr(rs, "initialize_runtime_sessions"):
         rs.initialize_runtime_sessions(runtime)
 
@@ -410,7 +498,9 @@ async def test_resend_through_the_workbench_command_entry_replays_the_persisted_
 
 
 @pytest.mark.asyncio
-async def test_resend_ignores_presentation_cards_and_honours_no_arguments(tmp_path, bound_store):
+async def test_resend_ignores_presentation_cards_and_honours_no_arguments(
+    tmp_path, bound_store, monkeypatch
+):
     store, session_id = bound_store
     _turn(store, session_id, request_id="req-1", text="Real answer.")
     store.append_presentation_message(
@@ -423,13 +513,43 @@ async def test_resend_ignores_presentation_cards_and_honours_no_arguments(tmp_pa
         idempotency_key="card-1",
     )
 
-    runtime, sent, replies = _runtime(tmp_path, store)
+    runtime, sent, replies = _runtime(tmp_path, store, monkeypatch)
     await runtime_control.cmd_resend(runtime, _update(), SimpleNamespace(args=[]))
     assert [item["text"] for item in sent] == ["Real answer."]
 
-    runtime2, sent2, replies2 = _runtime(tmp_path, store)
+    runtime2, sent2, replies2 = _runtime(tmp_path, store, monkeypatch)
     await runtime_control.cmd_resend(runtime2, _update(), SimpleNamespace(args=["response"]))
     assert sent2 == []
     assert len(replies2) == 1
     assert "/resend" in replies2[0]
+
+
+@pytest.mark.asyncio
+async def test_function_worker_send_route_carries_the_delivery_identity():
+    """The Function layer must forward the identity, not only accept it."""
+
+    from orchestrator.function_worker_host import RemoteRuntimeReference
+
+    calls: list[tuple[str, dict]] = []
+
+    class _Peer:
+        async def request(self, method, params):
+            calls.append((method, params))
+            return [0.0, 1]
+
+    reference = RemoteRuntimeReference(_Peer(), {"name": AGENT})
+
+    await reference.send_long_message(
+        42,
+        "Same answer.",
+        request_id="req-1",
+        purpose="resend-output",
+        publication_key="resend:1001:msg-1",
+    )
+    assert calls[0][0] == "core.route.send_long_message"
+    assert calls[0][1]["publication_key"] == "resend:1001:msg-1"
+
+    # An ordinary send keeps the untouched payload.
+    await reference.send_long_message(42, "Same answer.", request_id="req-1")
+    assert "publication_key" not in calls[1][1]
 # HASHI-Fingerprint: hfp_97c69964deb645a0904dfb381e704612
