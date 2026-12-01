@@ -225,6 +225,38 @@ async def _await_process_exit(proc, poll_interval: float = 0.05) -> None:
         await asyncio.sleep(poll_interval)
 
 
+def _close_pipe_reader(reader) -> None:
+    """Close one local pipe read transport, never raising into the caller."""
+
+    transport = getattr(reader, '_transport', None)
+    if transport is None:
+        return
+    try:
+        transport.close()
+    except Exception:  # noqa: BLE001 - cleanup must not mask the real outcome
+        logging.getLogger(__name__).debug('pipe reader transport close failed',
+                                         exc_info=True)
+
+
+async def _reclaim_pipe_readers(drain_tasks, proc) -> None:
+    """Cancel leftover drain tasks and close the local read transports.
+
+    A read task that is merely cancelled leaves its transport attached, so the
+    pipe handle outlives the call. Closing the readers here makes the teardown
+    complete whether the wait ended normally, ran out of drain grace, or was
+    cancelled by the caller mid-grace.
+    """
+
+    for task in drain_tasks:
+        if not task.done():
+            task.cancel()
+    try:
+        await asyncio.gather(*drain_tasks, return_exceptions=True)
+    finally:
+        _close_pipe_reader(getattr(proc, 'stdout', None))
+        _close_pipe_reader(getattr(proc, 'stderr', None))
+
+
 async def bounded_communicate(proc, *, activity: ToolActivity | None = None,
                               limit: int = 65536,
                               partial: dict | None = None,
@@ -279,32 +311,35 @@ async def bounded_communicate(proc, *, activity: ToolActivity | None = None,
     ]
     try:
         await _await_process_exit(proc)
-    except asyncio.CancelledError:
-        for task in drain_tasks:
-            task.cancel()
-        await asyncio.gather(*drain_tasks, return_exceptions=True)
-        raise
-    grace = max(0.0, float(drain_grace_seconds))
-    if grace > 0:
-        _done, pending = await asyncio.wait(drain_tasks, timeout=grace)
-    else:
-        pending = {task for task in drain_tasks if not task.done()}
-    if pending:
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*drain_tasks, return_exceptions=True)
-        if diagnostics is not None:
-            diagnostics['pipe_drain_timed_out'] = True
-            diagnostics['pipe_drain_grace_s'] = grace
+        grace = max(0.0, float(drain_grace_seconds))
+        if grace > 0:
+            _done, pending = await asyncio.wait(drain_tasks, timeout=grace)
+        else:
+            pending = {task for task in drain_tasks if not task.done()}
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*drain_tasks, return_exceptions=True)
+            if diagnostics is not None:
+                diagnostics['pipe_drain_timed_out'] = True
+                diagnostics['pipe_drain_grace_s'] = grace
 
-    # Let asyncio settle the transport when the pipes really reached EOF. When a
-    # grandchild still holds them the transport cannot settle; skipping the call
-    # keeps this path bounded instead of waiting on a pipe nobody will close.
-    if proc.returncode is not None and not (diagnostics or {}).get('pipe_drain_timed_out'):
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=0.5)
-        except (asyncio.TimeoutError, TimeoutError):
-            pass
+        # Let asyncio settle the transport when the pipes really reached EOF.
+        # When a grandchild still holds them the transport cannot settle;
+        # skipping the call keeps this path bounded instead of waiting on a
+        # pipe nobody will close.
+        if proc.returncode is not None and not (diagnostics or {}).get('pipe_drain_timed_out'):
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.5)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+    finally:
+        # Every way out of the wait - normal exit, drain grace exhausted, or the
+        # caller cancelling mid-grace - must reclaim the local read tasks and
+        # their pipe transports. Cancelling only the tasks left the transports
+        # attached to the loop, which kept a finished call's pipes alive; output
+        # already read stays in *partial*.
+        await _reclaim_pipe_readers(drain_tasks, proc)
 
     def assembled(key: str) -> bytes:
         snapshot = state.get(key) or {}

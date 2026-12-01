@@ -565,6 +565,15 @@ async def execute_shell(
                 "group_alive": False,
                 "errors": [],
             }
+        # A normal exit can still end with an incomplete drain, e.g. when a
+        # grandchild kept the handles open. Without these fields the caller and
+        # the audit trail treat the truncated output as the complete output.
+        drain_incomplete = bool(drain_diagnostics.get("pipe_drain_timed_out"))
+        partial_output = (
+            _bounded_partial_tail(stdout, stderr, invocation.encoding)
+            if drain_incomplete
+            else ""
+        )
         return BuiltinExecutionResult(
             result or "(no output)",
             {
@@ -576,6 +585,14 @@ async def execute_shell(
                 "cwd": str(Path(workspace_dir).resolve()),
                 "encoding": invocation.encoding,
                 "exit_code": proc.returncode,
+                **_execution_receipt(
+                    started_at=started_at,
+                    stop_reason="completed",
+                    counters=output_counters,
+                    partial=partial_state,
+                    diagnostics=drain_diagnostics,
+                ),
+                "partial_output": partial_output or None,
                 "foreground_cleanup": completion_cleanup,
             },
         )

@@ -700,12 +700,11 @@ def _bash_outcome(
         if matched:
             exit_code = int(matched.group(1))
 
-    cleanup = details.get("foreground_cleanup")
-    forced_timeout = isinstance(cleanup, Mapping) and cleanup.get("forced") is True
     first_line_lower = text.lstrip().splitlines()[0].casefold() if text.strip() else ""
-    # A cancelled call tears the process tree down too, so the cleanup record also
-    # says "forced". The executor records the real source; that record wins, and a
-    # cancelled call is never reported as a retryable timeout.
+    # How the process tree was cleaned up never decides the classification: a
+    # cancelled call and even a normal exit that swept a leftover child both
+    # record "forced". Only the executor's own stop reason, or the trusted
+    # historical timeout line, can say a deadline expired.
     stop_reason = str(details.get("stop_reason") or "").casefold()
     cancelled = stop_reason == "cancelled" or first_line_lower.startswith(
         "error: tool 'shell' cancelled"
@@ -716,7 +715,7 @@ def _bash_outcome(
             effect="unknown",
             error=SmartToolError("cancelled", _legacy_error_message(text), False),
         )
-    if forced_timeout or stop_reason == "timeout" or first_line_lower.startswith(
+    if stop_reason == "timeout" or first_line_lower.startswith(
         "error: command timed out"
     ):
         return SmartToolOutcome(

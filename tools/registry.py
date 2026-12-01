@@ -2151,11 +2151,11 @@ class ToolRegistry:
                 if "timeout_max" in effective_opts
                 else None
             )
-            configured_timeout_default = (
-                self.smart_tools.shell_default_timeout_seconds
-                if self.smart_tools.enabled
-                else None
-            )
+            # The foreground safety fuse belongs to the executor, not to the
+            # smart-policy switch. Tying it to ``enabled`` left an instance that
+            # turned the policy off with no deadline at all, so a model call that
+            # omitted ``timeout`` could block a Run forever.
+            configured_timeout_default = self.smart_tools.shell_default_timeout_seconds
             executor = execute_bash if tool_name == "bash" else execute_shell
             return await executor(
                 arguments,

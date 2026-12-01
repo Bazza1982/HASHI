@@ -176,4 +176,175 @@ async def test_heartbeat_reports_seconds_since_last_output():
     assert metadata["seconds_since_last_output"] >= 0.0
     assert activity.snapshot["seconds_since_last_output"] >= 0.0
     json.dumps(metadata)  # the heartbeat payload stays JSON-serialisable
+
+
+def _grandchild_pipe_script(seconds: float = 5.0) -> str:
+    """Child exits at once; a grandchild keeps the inherited pipe handles."""
+
+    return (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', 'import time; time.sleep({seconds})'],"
+        " close_fds=False)\n"
+        "print('parent-exited', flush=True)\n"
+    )
+
+
+def _reader_transport(reader):
+    return getattr(reader, "_transport", None)
+
+
+def _assert_pipe_readers_reclaimed(proc) -> None:
+    transports = [_reader_transport(proc.stdout), _reader_transport(proc.stderr)]
+    exposed = [transport for transport in transports if transport is not None]
+    assert exposed, "asyncio did not expose the pipe read transports"
+    assert all(transport.is_closing() for transport in exposed)
+
+
+@pytest.mark.asyncio
+async def test_disabled_smart_policy_keeps_the_foreground_fuse(tmp_path, monkeypatch):
+    """The shell deadline must not depend on the smart-policy switch.
+
+    Turning ``smart_registry.enabled`` off used to hand the executor a ``None``
+    default, so a call that omitted ``timeout`` waited forever.
+    """
+
+    seen: dict = {}
+
+    async def fake_shell(arguments, *, workspace_dir, timeout_max,
+                         timeout_default, blocked_patterns):
+        seen["timeout_default"] = timeout_default
+        seen["arguments"] = dict(arguments)
+        return "ok"
+
+    monkeypatch.setattr("tools.builtins.execute_shell", fake_shell)
+
+    from tools.registry import ToolRegistry
+
+    registry = ToolRegistry(
+        allowed_tools=["shell"],
+        access_root=tmp_path,
+        workspace_dir=tmp_path,
+        secrets={},
+        tool_options={
+            "smart_registry": {"enabled": False, "foreground_timeout_seconds": 45}
+        },
+    )
+
+    await registry._dispatch("shell", {"command": "echo hi"})
+    assert seen["timeout_default"] == 45.0
+
+    # An explicit argument still travels untouched; the fuse only fills a gap.
+    await registry._dispatch("shell", {"command": "echo hi", "timeout": 7})
+    assert seen["arguments"]["timeout"] == 7
+
+
+@pytest.mark.asyncio
+async def test_exhausted_drain_grace_closes_the_local_pipe_transports():
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _grandchild_pipe_script(),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    diagnostics: dict = {}
+    await bounded_communicate(
+        proc, drain_grace_seconds=0.3, diagnostics=diagnostics, counters={}
+    )
+
+    assert diagnostics.get("pipe_drain_timed_out") is True
+    _assert_pipe_readers_reclaimed(proc)
+
+    await asyncio.sleep(5.2)  # let the orphan release its inherited handles
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2)
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_cancelling_during_the_drain_grace_reclaims_the_readers():
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _grandchild_pipe_script(),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    task = asyncio.create_task(
+        bounded_communicate(proc, drain_grace_seconds=10.0, counters={})
+    )
+    deadline = time.monotonic() + 5
+    while proc.returncode is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.3)  # we are now inside the drain grace
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    _assert_pipe_readers_reclaimed(proc)
+    lingering = [
+        pending
+        for pending in asyncio.all_tasks()
+        if pending is not asyncio.current_task()
+        and getattr(getattr(pending, "get_coro", lambda: None)(), "cr_code", None)
+        is not None
+        and pending.get_coro().cr_code.co_name == "drain"
+    ]
+    assert lingering == []
+
+    await asyncio.sleep(5.2)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2)
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_normal_exit_with_a_stuck_pipe_reports_the_incomplete_drain(tmp_path):
+    """A completed call must not pass truncated output off as complete."""
+
+    script_path = tmp_path / "grandchild_pipe.py"
+    script_path.write_text(_grandchild_pipe_script(), encoding="utf-8")
+
+    result = await execute_shell(
+        {"command": f"{sys.executable} {script_path}"},
+        workspace_dir=tmp_path,
+    )
+    details = result.details
+
+    assert details["exit_code"] == 0
+    assert details["stop_reason"] == "completed"
+    assert details["pipe_drain_timed_out"] is True
+    assert details["pipe_drain_grace_s"] >= 1.0
+    assert "parent-exited" in (details.get("partial_output") or "")
+
+    await asyncio.sleep(5.2)  # let the orphan release its inherited handles
+
+
+def test_forced_cleanup_alone_is_not_a_retryable_timeout():
+    """How the tree was cleaned up cannot decide the classification.
+
+    A normal exit that sweeps a leftover child records ``forced`` too, so the
+    old rule reported successful runs as retryable timeouts.
+    """
+
+    forced_only = {
+        "exit_code": 0,
+        "foreground_cleanup": {"forced": True, "status": "force_killed"},
+    }
+    _spec, outcome = adapt_legacy_result(
+        "shell", output="done", raw_is_error=False, details=forced_only
+    )
+    assert outcome.error is None
+
+    _spec, outcome = adapt_legacy_result(
+        "shell",
+        output="Error: command timed out after 1s",
+        raw_is_error=True,
+        details={**forced_only, "stop_reason": "timeout"},
+    )
+    assert outcome.error is not None
+    assert outcome.error.code == "timeout"
+    assert outcome.error.retryable is True
 # HASHI-Fingerprint: hfp_7954c6a0189549e08c644e4e3ce9f694
