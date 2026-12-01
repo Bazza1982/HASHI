@@ -238,6 +238,29 @@ def _close_pipe_reader(reader) -> None:
                                          exc_info=True)
 
 
+_DRAIN_STREAM_KEYS = ('stdout_bytes', 'stderr_bytes')
+
+
+def _drain_read_errors(drain_tasks) -> list[dict[str, str]]:
+    """Report read tasks that ended without reaching EOF.
+
+    A finished task is not proof of a finished stream.  ``return_exceptions``
+    below exists so teardown cannot crash, but using it as the only evidence
+    let a broken read pass for a completed drain, so every task is inspected
+    here instead.
+    """
+
+    errors: list[dict[str, str]] = []
+    for key, task in zip(_DRAIN_STREAM_KEYS, drain_tasks):
+        if task.cancelled():
+            errors.append({'stream': key, 'error': 'cancelled'})
+            continue
+        error = task.exception()
+        if error is not None:
+            errors.append({'stream': key, 'error': f'{type(error).__name__}: {error}'})
+    return errors
+
+
 async def _reclaim_pipe_readers(drain_tasks, proc) -> None:
     """Cancel leftover drain tasks and close the local read transports.
 
@@ -316,18 +339,29 @@ async def bounded_communicate(proc, *, activity: ToolActivity | None = None,
             _done, pending = await asyncio.wait(drain_tasks, timeout=grace)
         else:
             pending = {task for task in drain_tasks if not task.done()}
-        if pending:
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*drain_tasks, return_exceptions=True)
-            if diagnostics is not None:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*drain_tasks, return_exceptions=True)
+
+        # An empty pending set only means every read task ended.  Only a task
+        # that finished without raising reads the stream to EOF; a read error,
+        # or a task cancelled because the grace ran out, leaves the output
+        # incomplete.  Reporting those as a finished drain is what let a
+        # truncated capture pass for a complete one.
+        read_errors = _drain_read_errors(drain_tasks)
+        if diagnostics is not None:
+            if pending:
                 diagnostics['pipe_drain_timed_out'] = True
                 diagnostics['pipe_drain_grace_s'] = grace
-        elif diagnostics is not None:
-            # Positive evidence that both pipes really reached EOF: a caller
-            # whose own deadline expired can then tell a finished drain from a
-            # truncated one instead of guessing.
-            diagnostics['drains_complete'] = True
+            if read_errors:
+                diagnostics['pipe_read_errors'] = read_errors
+            if pending or read_errors:
+                diagnostics['pipe_drain_incomplete'] = True
+            else:
+                # Positive evidence that both pipes really reached EOF: a
+                # caller whose own deadline expired can then tell a finished
+                # drain from a truncated one instead of guessing.
+                diagnostics['drains_complete'] = True
 
         # Let asyncio settle the transport when the pipes really reached EOF.
         # When a grandchild still holds them the transport cannot settle;

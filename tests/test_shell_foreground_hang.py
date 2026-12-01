@@ -430,4 +430,129 @@ async def test_deadline_that_only_cuts_the_drain_keeps_the_real_exit(tmp_path):
     assert outcome.status != "failed"
 
     await asyncio.sleep(0.2)  # the deadline path swept the orphan with the tree
+
+
+async def test_deadline_stops_reading_instead_of_waiting_for_late_bytes(tmp_path):
+    """Output written after the deadline must not reach the receipt.
+
+    Handing the still-reading task to the cleanup made the cleanup wait for the
+    drain, so bytes a surviving grandchild printed later were collected and the
+    capture looked complete - and on time - although the deadline had passed.
+    """
+
+    late_path = tmp_path / "late_writer.py"
+    late_path.write_text(
+        "import time\n"
+        "time.sleep(1.6)\n"
+        "print('late-output', flush=True)\n",
+        encoding="utf-8",
+    )
+    parent_path = tmp_path / "parent_writer.py"
+    parent_path.write_text(
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, {str(late_path)!r}], close_fds=False)\n"
+        "print('early-output', flush=True)\n",
+        encoding="utf-8",
+    )
+
+    started = time.monotonic()
+    result = await execute_shell(
+        {"command": f"{sys.executable} {parent_path}"},
+        workspace_dir=tmp_path,
+        timeout_default=1.0,
+    )
+    elapsed_ms = (time.monotonic() - started) * 1000
+    details = result.details
+
+    assert details["exit_code"] == 0
+    assert details["stop_reason"] == "completed"
+    assert details["deadline_expired_after_exit"] is True
+    assert details["pipe_drain_timed_out"] is True
+    assert "early-output" in (details.get("partial_output") or "")
+    # The late byte never made it in, and the call did not wait for it.
+    assert "late-output" not in (details.get("partial_output") or "")
+    assert "late-output" not in result.output
+    assert elapsed_ms < 2500
+
+
+async def test_pipe_read_error_is_not_reported_as_a_clean_drain():
+    """A read that raised ended the task, not the stream.
+
+    ``return_exceptions`` keeps teardown from crashing; using it as the only
+    evidence of a finished drain reported a broken read as a complete capture.
+    """
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "print('hello', flush=True)",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    original_read = proc.stdout.read
+    calls = {"n": 0}
+
+    async def failing_read(n=-1):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return await original_read(n)
+        raise OSError("simulated read failure")
+
+    proc.stdout.read = failing_read
+
+    diagnostics: dict = {}
+    counters: dict = {}
+    stdout, _stderr = await bounded_communicate(
+        proc, drain_grace_seconds=5.0, diagnostics=diagnostics, counters=counters
+    )
+
+    assert diagnostics.get("drains_complete") is None
+    assert diagnostics.get("pipe_drain_incomplete") is True
+    errors = diagnostics.get("pipe_read_errors") or []
+    assert [item["stream"] for item in errors] == ["stdout_bytes"]
+    assert "simulated read failure" in errors[0]["error"]
+    assert b"hello" in stdout  # the fragment that was read survives
+
+    _assert_pipe_readers_reclaimed(proc)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+
+
+async def test_completed_shell_reports_a_pipe_read_error_as_incomplete(tmp_path, monkeypatch):
+    """The receipt must say a fragment is a fragment, not the whole output."""
+
+    import tools.tool_activity as tool_activity
+
+    real_communicate = tool_activity.bounded_communicate
+
+    async def broken_stdout(proc, **kwargs):
+        original_read = proc.stdout.read
+        seen = {"reads": 0}
+
+        async def failing_read(n=-1):
+            seen["reads"] += 1
+            if seen["reads"] == 1:
+                return await original_read(n)
+            raise OSError("simulated read failure")
+
+        proc.stdout.read = failing_read
+        return await real_communicate(proc, **kwargs)
+
+    monkeypatch.setattr(tool_activity, "bounded_communicate", broken_stdout)
+
+    result = await execute_shell(
+        {"command": f'{sys.executable} -c "print(\'hello\')"'},
+        workspace_dir=tmp_path,
+        timeout_default=20.0,
+    )
+    details = result.details
+
+    assert details["exit_code"] == 0
+    assert details["stop_reason"] == "completed"
+    assert details["pipe_drain_incomplete"] is True
+    errors = details.get("pipe_read_errors") or []
+    assert [item["stream"] for item in errors] == ["stdout_bytes"]
+    assert "hello" in (details.get("partial_output") or "")
 # HASHI-Fingerprint: hfp_7954c6a0189549e08c644e4e3ce9f694
