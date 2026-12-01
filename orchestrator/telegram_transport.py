@@ -2,7 +2,30 @@
 from __future__ import annotations
 
 import ipaddress
+from typing import Any
 from urllib.parse import urlsplit
+
+# A LOCAL MODE Agent (Workbench + WhatsApp only) carries this sentinel instead
+# of a Bot API token. It is a marker, never a credential.
+LOCAL_MODE_TOKEN = "WORKBENCH_ONLY_NO_TOKEN"
+
+
+def telegram_configured(runtime: Any) -> bool:
+    """True only when this Agent was given a real Telegram Bot API token.
+
+    LOCAL MODE Agents have no Telegram bot at all, so every Telegram call they
+    make is a guaranteed ``InvalidToken``. Callers use this to stay silent
+    instead of reporting a disconnected Telegram on every turn. A real token
+    whose ingress merely dropped is still configured and keeps reporting.
+    """
+
+    token = getattr(runtime, "token", None)
+    if token is None:
+        # A partial runtime that exposes no credential at all keeps the
+        # established behaviour: silence is reserved for a real missing bot.
+        return True
+    value = str(token).strip()
+    return bool(value) and value != LOCAL_MODE_TOKEN
 
 
 def bot_api_root(config) -> str | None:

@@ -33,6 +33,7 @@ from orchestrator.canonical_audit import CanonicalAuditConfigurationError
 from orchestrator.flexible_backend_registry import canonical_backend_engine
 from orchestrator.frontend_delivery import telegram_mirror_allowed_for_run
 from orchestrator.her_v2.v3_config import resolve_provider_option
+from orchestrator.telegram_transport import telegram_configured
 from orchestrator.memory_plus_mode import (
     extract_memory_plus_update_details,
     is_memory_plus_enabled,
@@ -2468,6 +2469,11 @@ def wrap_her_persona_stream(
     )
     activity_presented_event_ids: set[str] = set()
     presentation_requested = bool(delivery_requested or workbench_activity_delivery)
+    if not telegram_configured(runtime):
+        # A LOCAL MODE Agent has no Telegram bot. Progress narration must not
+        # be presented as deliverable, or every commentary event would end in
+        # an InvalidToken warning. Workbench activity keeps its own path.
+        presentation_requested = False
     presentation_blocked = bool(delivery_blocked and not workbench_activity_delivery)
     bot = getattr(getattr(runtime, "app", None), "bot", None)
     initial_resolution_capable = bool(
@@ -2476,6 +2482,10 @@ def wrap_her_persona_stream(
     )
 
     async def _send_event(event, *, purpose: str, commentary: bool = False):
+        if not telegram_configured(runtime):
+            # Never hand a LOCAL MODE Agent's event to a Telegram client: the
+            # sentinel token only produces InvalidToken.
+            return False
         await runtime_delivery_order.wait_for_turn(runtime, item.request_id)
         if not telegram_mirror_allowed_for_run(runtime, item.request_id):
             return False

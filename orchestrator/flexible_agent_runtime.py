@@ -3796,7 +3796,13 @@ class FlexibleAgentRuntime:
             )
 
         from orchestrator.frontend_delivery import telegram_mirror_allowed_for_run
+        from orchestrator.telegram_transport import telegram_configured
 
+        if not telegram_configured(self):
+            # LOCAL MODE Agents have no Telegram bot at all. Their voice
+            # rendition is unavailable by configuration, not disconnected, so
+            # keep the outcome silent instead of failing every single answer.
+            return VoiceReplyResult(False, "configuration", "voice_replies_disabled")
         if not telegram_mirror_allowed_for_run(self, request_id):
             return VoiceReplyResult(False, "delivery", "telegram_mirror_disabled")
         if not self.telegram_connected:
