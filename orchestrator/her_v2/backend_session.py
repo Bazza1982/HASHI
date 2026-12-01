@@ -147,6 +147,29 @@ class HerBackendSessionCoordinator:
             execution_owner_id=self.execution_owner["owner_id"],
         )
 
+    def record_provider_context_sent(
+        self,
+        accepted: AcceptedHerTurn,
+        sent: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist the exact prompt one physical Provider call sends.
+
+        Kept apart from the recovery checkpoint on purpose: this describes a
+        prompt in flight, while recovery must keep describing the last completed
+        boundary.
+        """
+
+        return self.store.record_provider_context_sent(
+            session_id=accepted.session_id,
+            turn_id=accepted.turn_id,
+            provider=str(sent.get("provider") or ""),
+            model=str(sent.get("model") or ""),
+            stage=str(sent.get("stage") or ""),
+            provider_request_id=str(sent.get("provider_request_id") or ""),
+            invocation_id=str(sent.get("invocation_id") or ""),
+            messages=tuple(sent.get("messages") or ()),
+        )
+
     @staticmethod
     def encode(payload: Mapping[str, Any]) -> str:
         return HER_FIXED_ENVELOPE_PREFIX + _canonical(dict(payload))

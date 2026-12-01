@@ -25,6 +25,11 @@ from orchestrator.her_v2.recovery_projection import bounded_goal
 
 _PROVIDER_CONTEXT_STORAGE = "segmented-json-items-v1"
 
+#: Page size for recomputing the derived statistics projection from canonical
+#: facts.  The first-touch backfill of an upgraded database reads one page at a
+#: time so a Session with a long Provider history never materialises at once.
+_STATS_REBUILD_PAGE_SIZE = 500
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -395,6 +400,88 @@ class HerSessionStore:
                     ON her_provider_requests(session_id, turn_id, created_at);
                 CREATE INDEX IF NOT EXISTS idx_her_provider_request_valuations_revision
                     ON her_provider_request_valuations(pricing_revision, created_at);
+
+                -- Derived statistics projection.  Every row below is
+                -- recomputable from the canonical tables above and is folded
+                -- inside the transaction that writes those facts.  It is read
+                -- by status surfaces only; Compact policy never consults it.
+                CREATE TABLE IF NOT EXISTS her_session_stats (
+                    session_id TEXT PRIMARY KEY,
+                    projection_version INTEGER NOT NULL DEFAULT 1,
+                    provider_requests INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                    prompt_cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+                    prompt_cache_miss_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_observed_requests INTEGER NOT NULL DEFAULT 0,
+                    cache_unknown_requests INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL,
+                    cost_known_requests INTEGER NOT NULL DEFAULT 0,
+                    cost_unknown_requests INTEGER NOT NULL DEFAULT 0,
+                    compact_requests INTEGER NOT NULL DEFAULT 0,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    pricing_revisions_json TEXT NOT NULL DEFAULT '[]',
+                    active_provider TEXT NOT NULL DEFAULT '',
+                    active_model TEXT NOT NULL DEFAULT '',
+                    active_pricing_revision TEXT NOT NULL DEFAULT '',
+                    context_tokens INTEGER NOT NULL DEFAULT 0,
+                    context_token_source TEXT NOT NULL DEFAULT 'unknown',
+                    context_turn_id TEXT NOT NULL DEFAULT '',
+                    context_provider TEXT NOT NULL DEFAULT '',
+                    context_model TEXT NOT NULL DEFAULT '',
+                    context_observed_at TEXT NOT NULL DEFAULT '',
+                    context_boundary_seq INTEGER NOT NULL DEFAULT 0,
+                    backfilled_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES her_sessions(session_id)
+                        ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS her_session_provider_stats (
+                    session_id TEXT NOT NULL,
+                    provider TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    provider_requests INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                    prompt_cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+                    prompt_cache_miss_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_observed_requests INTEGER NOT NULL DEFAULT 0,
+                    cache_unknown_requests INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL,
+                    cost_known_requests INTEGER NOT NULL DEFAULT 0,
+                    cost_unknown_requests INTEGER NOT NULL DEFAULT 0,
+                    compact_requests INTEGER NOT NULL DEFAULT 0,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    pricing_revisions_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(session_id, provider, model),
+                    FOREIGN KEY(session_id) REFERENCES her_sessions(session_id)
+                        ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS her_context_observations (
+                    session_id TEXT NOT NULL,
+                    provider_request_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL DEFAULT '',
+                    invocation_id TEXT NOT NULL DEFAULT '',
+                    format TEXT NOT NULL DEFAULT '',
+                    provider TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    stage TEXT NOT NULL DEFAULT '',
+                    boundary TEXT NOT NULL DEFAULT '',
+                    message_count INTEGER NOT NULL DEFAULT 0,
+                    system_tokens INTEGER NOT NULL DEFAULT 0,
+                    messages_tokens INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'estimate',
+                    boundary_seq INTEGER NOT NULL DEFAULT 0,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY(session_id, provider_request_id),
+                    FOREIGN KEY(session_id) REFERENCES her_sessions(session_id)
+                        ON DELETE CASCADE
+                );
                 """
             )
             migrations = {
@@ -427,6 +514,18 @@ class HerSessionStore:
                     "state_version": "INTEGER NOT NULL DEFAULT 0",
                     "payload_digest": "TEXT NOT NULL DEFAULT ''",
                 },
+                # Derived statistics projection columns added after the first
+                # release.  A database upgraded here has canonical Provider
+                # facts but no folded rows yet; backfilled_at records when the
+                # bounded first-time backfill produced them.
+                "her_session_stats": {
+                    "context_boundary_seq": "INTEGER NOT NULL DEFAULT 0",
+                    "context_provider_request_id": "TEXT NOT NULL DEFAULT ''",
+                    "backfilled_at": "TEXT NOT NULL DEFAULT ''",
+                },
+                "her_context_observations": {
+                    "boundary_seq": "INTEGER NOT NULL DEFAULT 0",
+                },
                 "her_active_turn_recovery": {
                     "recovery_source_turn_id": "TEXT NOT NULL DEFAULT ''",
                     "provider_context_json": "TEXT NOT NULL DEFAULT '{}'",
@@ -451,6 +550,50 @@ class HerSessionStore:
                         connection.execute(
                             f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
                         )
+
+            # The context-composition observation used to hold one estimate per
+            # Turn, overwritten by every new boundary.  That shape cannot say
+            # which request a measured prompt belonged to, so a later boundary
+            # could be spliced onto an older measurement.  It now describes the
+            # exact prompt one Provider request sent, keyed by that request.
+            # Every row here is recomputable, so the old shape is replaced
+            # atomically and the folded rows are dropped: the next touch
+            # rebuilds them from the canonical record instead of migrating a
+            # value the old shape could not have attributed correctly.
+            observation_columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(her_context_observations)"
+                ).fetchall()
+            }
+            if "provider_request_id" not in observation_columns:
+                connection.execute("DROP TABLE IF EXISTS her_context_observations")
+                connection.execute(
+                    """
+                    CREATE TABLE her_context_observations (
+                        session_id TEXT NOT NULL,
+                        provider_request_id TEXT NOT NULL,
+                        turn_id TEXT NOT NULL DEFAULT '',
+                        invocation_id TEXT NOT NULL DEFAULT '',
+                        format TEXT NOT NULL DEFAULT '',
+                        provider TEXT NOT NULL DEFAULT '',
+                        model TEXT NOT NULL DEFAULT '',
+                        stage TEXT NOT NULL DEFAULT '',
+                        boundary TEXT NOT NULL DEFAULT '',
+                        message_count INTEGER NOT NULL DEFAULT 0,
+                        system_tokens INTEGER NOT NULL DEFAULT 0,
+                        messages_tokens INTEGER NOT NULL DEFAULT 0,
+                        source TEXT NOT NULL DEFAULT 'estimate',
+                        boundary_seq INTEGER NOT NULL DEFAULT 0,
+                        observed_at TEXT NOT NULL,
+                        PRIMARY KEY(session_id, provider_request_id),
+                        FOREIGN KEY(session_id) REFERENCES her_sessions(session_id)
+                            ON DELETE CASCADE
+                    )
+                    """
+                )
+                connection.execute("DELETE FROM her_session_stats")
+                connection.execute("DELETE FROM her_session_provider_stats")
 
             # Lift databases created before deferred tool follow-ups were
             # durably segmented.  her_provider_context_items has no inbound
@@ -1582,6 +1725,13 @@ class HerSessionStore:
                     turn_id,
                 ),
             )
+            # Context composition is recorded per sent prompt instead
+            # (``record_provider_context_sent``), because only the request that
+            # actually sent a prompt can say what that prompt contained.  A
+            # checkpoint describes a boundary that may already have been
+            # replaced by the time the next measurement arrives, so it is not a
+            # source for pairing.  Recovery reads the checkpoint itself and
+            # never this projection.
             if execution_owner_id:
                 connection.execute(
                     """
@@ -1592,6 +1742,148 @@ class HerSessionStore:
                     (now, session_id, turn_id, execution_owner_id),
                 )
         return self._provider_context_metadata(context_metadata, digest=digest)
+
+    def record_provider_context_sent(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        provider: str,
+        model: str,
+        stage: str,
+        provider_request_id: str,
+        invocation_id: str = "",
+        messages: Sequence[Mapping[str, Any]] = (),
+        boundary: str = "ready_provider_request",
+    ) -> dict[str, Any]:
+        """Record the exact prompt one Provider request is about to send.
+
+        The composition is derived, but its *identity* is canonical: it is
+        written as an immutable ``provider_context_sent`` event keyed by the
+        deterministic Provider request id of the physical call that sends this
+        prompt.  A measured ``input_tokens`` value can therefore be paired with
+        this composition only when both name the same request.  Nothing here
+        compares timestamps, uses the newest boundary of a Turn, or assumes the
+        latest estimate belongs to the latest measurement.
+
+        This is deliberately separate from ``record_provider_context_checkpoint``:
+        it never advances ``her_active_turn_recovery``, so crash recovery keeps
+        describing the last completed boundary rather than a prompt in flight.
+        """
+
+        clean_request_id = str(provider_request_id or "").strip()
+        if not clean_request_id:
+            raise HerSessionStoreError(
+                "invalid_provider_request_id",
+                "A sent-context observation must name the Provider request it describes.",
+            )
+        from orchestrator.her_v2 import session_stats as _session_stats
+
+        clean_messages = [
+            dict(item) for item in messages if isinstance(item, Mapping)
+        ]
+        encoded = [_json(item) for item in clean_messages]
+        estimate = _session_stats.estimate_message_tokens(encoded)
+        now = _utc_now()
+        payload = {
+            "turn_id": str(turn_id or ""),
+            "provider_request_id": clean_request_id,
+            "invocation_id": str(invocation_id or ""),
+            "provider": str(provider or ""),
+            "model": str(model or ""),
+            "stage": str(stage or ""),
+            "boundary": str(boundary or ""),
+            "format": _session_stats.CONTEXT_OCCUPANCY_FORMAT,
+            "source": _session_stats.COMPONENT_SOURCE,
+            "message_count": len(clean_messages),
+            "system_tokens": int(estimate["system_tokens"]),
+            "messages_tokens": int(estimate["messages_tokens"]),
+        }
+        with self._transaction() as connection:
+            if connection.execute(
+                "SELECT 1 FROM her_sessions WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone() is None:
+                raise HerSessionStoreError(
+                    "unknown_session", "HER session is unknown."
+                )
+            existing = connection.execute(
+                """
+                SELECT canonical_sequence, payload_json FROM her_session_events
+                WHERE event_id = ? AND kind = 'provider_context_sent'
+                """,
+                (f"{turn_id}:provider-context-sent:{clean_request_id}",),
+            ).fetchone()
+            if existing is not None:
+                # A retried physical call re-uses its serial, so it re-uses this
+                # identity.  The first send of an identity defines what that
+                # request carried; a later retry must not relabel it.
+                stored = _object(existing["payload_json"])
+                if stored:
+                    payload = stored
+                sequence = int(existing["canonical_sequence"] or 0)
+            else:
+                sequence = self._next_event(
+                    connection,
+                    session_id=str(session_id),
+                    event_id=f"{turn_id}:provider-context-sent:{clean_request_id}",
+                    kind="provider_context_sent",
+                    payload=payload,
+                )
+            connection.execute(
+                """
+                INSERT INTO her_context_observations(
+                    session_id, provider_request_id, turn_id, invocation_id,
+                    format, provider, model, stage, boundary, message_count,
+                    system_tokens, messages_tokens, source, boundary_seq,
+                    observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, provider_request_id) DO UPDATE SET
+                    turn_id = excluded.turn_id,
+                    invocation_id = excluded.invocation_id,
+                    format = excluded.format,
+                    provider = excluded.provider,
+                    model = excluded.model,
+                    stage = excluded.stage,
+                    boundary = excluded.boundary,
+                    message_count = excluded.message_count,
+                    system_tokens = excluded.system_tokens,
+                    messages_tokens = excluded.messages_tokens,
+                    source = excluded.source,
+                    boundary_seq = excluded.boundary_seq,
+                    observed_at = excluded.observed_at
+                """,
+                (
+                    str(session_id),
+                    clean_request_id,
+                    str(payload.get("turn_id") or ""),
+                    str(payload.get("invocation_id") or ""),
+                    str(payload.get("format") or ""),
+                    str(payload.get("provider") or ""),
+                    str(payload.get("model") or ""),
+                    str(payload.get("stage") or ""),
+                    str(payload.get("boundary") or ""),
+                    int(payload.get("message_count") or 0),
+                    int(payload.get("system_tokens") or 0),
+                    int(payload.get("messages_tokens") or 0),
+                    str(payload.get("source") or ""),
+                    int(sequence),
+                    now,
+                ),
+            )
+            # A receipt can be folded before its own send observation exists.
+            # Attaching the boundary now keeps the split available without
+            # waiting for another request, and without re-deriving identity from
+            # time: only the request named here may be updated.
+            connection.execute(
+                """
+                UPDATE her_session_stats
+                SET context_boundary_seq = ?
+                WHERE session_id = ? AND context_provider_request_id = ?
+                """,
+                (int(sequence), str(session_id), clean_request_id),
+            )
+        return dict(payload)
 
     def mark_permission_waiting(self, *, session_id: str, turn_id: str,
                                 execution_owner_id: str, expected_digest: str):
@@ -3031,6 +3323,7 @@ class HerSessionStore:
         """Persist immutable facts for each real provider request."""
 
         inserted = 0
+        inserted_rows: list[dict[str, Any]] = []
         with self._transaction() as connection:
             if connection.execute(
                 "SELECT 1 FROM her_sessions WHERE session_id = ?", (session_id,)
@@ -3089,6 +3382,7 @@ class HerSessionStore:
                     ),
                     "status": str(item.get("status") or "completed"),
                 }
+                created_at = _utc_now()
                 cursor = connection.execute(
                     """
                     INSERT OR IGNORE INTO her_provider_requests(
@@ -3126,7 +3420,7 @@ class HerSessionStore:
                         facts["capability_revision"],
                         facts["pricing_revision"],
                         facts["status"],
-                        _utc_now(),
+                        created_at,
                     ),
                 )
                 if not cursor.rowcount:
@@ -3203,6 +3497,33 @@ class HerSessionStore:
                             "pricing_revision": facts["pricing_revision"],
                         },
                     )
+                    # Only a row this call actually inserted may move the
+                    # derived projection, so a repeated receipt cannot be
+                    # counted twice.
+                    inserted_rows.append(
+                        {
+                            "provider_request_id": provider_request_id,
+                            "provider": facts["provider"],
+                            "model": facts["model"],
+                            "turn_id": facts["turn_id"],
+                            "input_tokens": facts["input_tokens"],
+                            "output_tokens": facts["output_tokens"],
+                            "thinking_tokens": facts["thinking_tokens"],
+                            "cache_hit": facts["prompt_cache_hit_tokens"],
+                            "cache_miss": facts["prompt_cache_miss_tokens"],
+                            "cost_usd": cost_usd,
+                            "pricing_revision": facts["pricing_revision"],
+                            "compact": facts["compact"],
+                            "retry_count": facts["retry_count"],
+                            "token_source": facts["token_source"],
+                            "created_at": created_at,
+                        }
+                    )
+            self._fold_session_stats(
+                connection,
+                session_id=str(session_id),
+                rows=inserted_rows,
+            )
         return inserted
 
     def usage_summary(
@@ -3271,6 +3592,891 @@ class HerSessionStore:
                 {"turn_id": key, **aggregate(values)}
                 for key, values in sorted(by_turn.items())
             ],
+        }
+
+    @staticmethod
+    def _merge_pricing_revisions(existing_json: str | None, revisions: set[str]) -> str:
+        merged = {value for value in _array(existing_json) if str(value)} if existing_json else set()
+        merged |= {value for value in revisions if value}
+        return _json(sorted(str(value) for value in merged))
+
+    @staticmethod
+    def _fold_session_stats(
+        connection: sqlite3.Connection,
+        *,
+        session_id: str,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Fold canonical Provider-request facts into the derived projection.
+
+        Callers pass only rows the canonical insert actually created, inside the
+        writing transaction, so the projection cannot drift from a replay,
+        rollback, or duplicate receipt.
+
+        Incremental folding is only correct once the projection is known to be
+        complete.  A database upgraded from a release that predates the
+        projection holds canonical Provider facts but no folded row; folding the
+        new receipt alone there would present a partial history as a Session
+        total.  The first touch therefore backfills the whole Session from the
+        canonical tables (in bounded pages) instead of folding.
+        """
+
+        if not rows:
+            return
+        if connection.execute(
+            "SELECT 1 FROM her_session_stats WHERE session_id = ?",
+            (str(session_id),),
+        ).fetchone() is None:
+            HerSessionStore._rebuild_session_stats_connection(
+                connection, session_id=str(session_id)
+            )
+            return
+        HerSessionStore._apply_fold_rows(
+            connection, session_id=str(session_id), rows=rows
+        )
+
+    @staticmethod
+    def _apply_fold_rows(
+        connection: sqlite3.Connection,
+        *,
+        session_id: str,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Add already-canonical rows to a projection known to be complete."""
+
+        from orchestrator.her_v2 import session_stats as _session_stats
+
+        now = _utc_now()
+        connection.execute(
+            """
+            INSERT INTO her_session_stats(
+                session_id, projection_version, updated_at
+            ) VALUES (?, ?, ?)
+            ON CONFLICT(session_id) DO NOTHING
+            """,
+            (str(session_id), int(_session_stats.PROJECTION_VERSION), now),
+        )
+        revisions: set[str] = {
+            str(row.get("pricing_revision") or "") for row in rows
+        }
+        totals_row = connection.execute(
+            "SELECT pricing_revisions_json FROM her_session_stats WHERE session_id = ?",
+            (str(session_id),),
+        ).fetchone()
+        connection.execute(
+            """
+            UPDATE her_session_stats
+            SET pricing_revisions_json = ?
+            WHERE session_id = ?
+            """,
+            (
+                HerSessionStore._merge_pricing_revisions(
+                    str(totals_row["pricing_revisions_json"] or "") if totals_row else "",
+                    revisions,
+                ),
+                str(session_id),
+            ),
+        )
+        for row in rows:
+            cache_hit = row.get("cache_hit")
+            cache_miss = row.get("cache_miss")
+            cache_observed = 0 if cache_hit is None or cache_miss is None else 1
+            cost = row.get("cost_usd")
+            cost_known = 0 if cost is None else 1
+            # Accumulate the exact valuation and round only when the total is
+            # read.  Rounding each receipt first would turn a sum of sub-micro
+            # charges into a known zero while canonical money still reports the
+            # rounded total, so the projection would disagree with its source.
+            cost_value = 0.0 if cost is None else float(cost)
+            connection.execute(
+                """
+                UPDATE her_session_stats SET
+                    provider_requests = provider_requests + 1,
+                    input_tokens = input_tokens + ?,
+                    output_tokens = output_tokens + ?,
+                    thinking_tokens = thinking_tokens + ?,
+                    prompt_cache_hit_tokens = prompt_cache_hit_tokens + ?,
+                    prompt_cache_miss_tokens = prompt_cache_miss_tokens + ?,
+                    cache_observed_requests = cache_observed_requests + ?,
+                    cache_unknown_requests = cache_unknown_requests + ?,
+                    cost_usd = CASE
+                        WHEN ? = 0 OR cost_unknown_requests > 0 THEN NULL
+                        ELSE COALESCE(cost_usd, 0.0) + ? END,
+                    cost_known_requests = cost_known_requests + ?,
+                    cost_unknown_requests = cost_unknown_requests + ?,
+                    compact_requests = compact_requests + ?,
+                    retry_count = retry_count + ?,
+                    active_provider = ?,
+                    active_model = ?,
+                    active_pricing_revision = ?,
+                    updated_at = ?
+                WHERE session_id = ?
+                """,
+                (
+                    int(row.get("input_tokens") or 0),
+                    int(row.get("output_tokens") or 0),
+                    int(row.get("thinking_tokens") or 0),
+                    int(cache_hit or 0),
+                    int(cache_miss or 0),
+                    cache_observed,
+                    0 if cache_observed else 1,
+                    cost_known,
+                    cost_value,
+                    cost_known,
+                    0 if cost_known else 1,
+                    int(row.get("compact") or 0),
+                    int(row.get("retry_count") or 0),
+                    str(row.get("provider") or ""),
+                    str(row.get("model") or ""),
+                    str(row.get("pricing_revision") or ""),
+                    now,
+                    str(session_id),
+                ),
+            )
+            HerSessionStore._link_context_measurement(
+                connection, session_id=str(session_id), row=row
+            )
+            provider = str(row.get("provider") or "")
+            model = str(row.get("model") or "")
+            pricing_revision = str(row.get("pricing_revision") or "")
+            current = connection.execute(
+                """
+                SELECT pricing_revisions_json FROM her_session_provider_stats
+                WHERE session_id = ? AND provider = ? AND model = ?
+                """,
+                (str(session_id), provider, model),
+            ).fetchone()
+            connection.execute(
+                """
+                INSERT INTO her_session_provider_stats(
+                    session_id, provider, model, provider_requests, input_tokens,
+                    output_tokens, thinking_tokens, prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens, cache_observed_requests,
+                    cache_unknown_requests, cost_usd, cost_known_requests,
+                    cost_unknown_requests, compact_requests, retry_count,
+                    pricing_revisions_json, updated_at
+                ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, provider, model) DO UPDATE SET
+                    provider_requests = her_session_provider_stats.provider_requests + 1,
+                    input_tokens = her_session_provider_stats.input_tokens
+                        + excluded.input_tokens,
+                    output_tokens = her_session_provider_stats.output_tokens
+                        + excluded.output_tokens,
+                    thinking_tokens = her_session_provider_stats.thinking_tokens
+                        + excluded.thinking_tokens,
+                    prompt_cache_hit_tokens = her_session_provider_stats.prompt_cache_hit_tokens
+                        + excluded.prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens = her_session_provider_stats.prompt_cache_miss_tokens
+                        + excluded.prompt_cache_miss_tokens,
+                    cache_observed_requests =
+                        her_session_provider_stats.cache_observed_requests
+                        + excluded.cache_observed_requests,
+                    cache_unknown_requests =
+                        her_session_provider_stats.cache_unknown_requests
+                        + excluded.cache_unknown_requests,
+                    cost_usd = CASE
+                        WHEN excluded.cost_known_requests = 0
+                             OR her_session_provider_stats.cost_unknown_requests > 0
+                        THEN NULL
+                        ELSE COALESCE(
+                            her_session_provider_stats.cost_usd, 0.0
+                        ) + excluded.cost_usd END,
+                    cost_known_requests =
+                        her_session_provider_stats.cost_known_requests
+                        + excluded.cost_known_requests,
+                    cost_unknown_requests =
+                        her_session_provider_stats.cost_unknown_requests
+                        + excluded.cost_unknown_requests,
+                    compact_requests = her_session_provider_stats.compact_requests
+                        + excluded.compact_requests,
+                    retry_count = her_session_provider_stats.retry_count
+                        + excluded.retry_count,
+                    pricing_revisions_json = excluded.pricing_revisions_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(session_id),
+                    provider,
+                    model,
+                    int(row.get("input_tokens") or 0),
+                    int(row.get("output_tokens") or 0),
+                    int(row.get("thinking_tokens") or 0),
+                    int(cache_hit or 0),
+                    int(cache_miss or 0),
+                    cache_observed,
+                    0 if cache_observed else 1,
+                    cost_value if cost_known else None,
+                    cost_known,
+                    0 if cost_known else 1,
+                    int(row.get("compact") or 0),
+                    int(row.get("retry_count") or 0),
+                    HerSessionStore._merge_pricing_revisions(
+                        str(current["pricing_revisions_json"] or "") if current else "",
+                        {pricing_revision},
+                    ),
+                    now,
+                ),
+            )
+
+    @staticmethod
+    def _link_context_measurement(
+        connection: sqlite3.Connection,
+        *,
+        session_id: str,
+        row: Mapping[str, Any],
+    ) -> None:
+        """Bind one measured prompt to the composition of that same request.
+
+        The measurement (``input_tokens``) and the system/messages split come
+        from two different writers: the usage receipt and the send-time
+        observation.  They describe the same prompt only when both name the same
+        Provider request, so the link stores that request id and every reader
+        joins on it.  Comparing the Turn's newest estimate by timestamp is what
+        previously allowed the next request's boundary to be spliced onto the
+        previous request's measured total; identity, not recency, is what makes
+        the pairing provable.
+        """
+
+        observed_at = str(row.get("created_at") or "")
+        measured = int(row.get("input_tokens") or 0)
+        provider_request_id = str(row.get("provider_request_id") or "")
+        turn_id = str(row.get("turn_id") or "")
+        if measured <= 0 or not observed_at or not provider_request_id:
+            return
+        observation = connection.execute(
+            """
+            SELECT boundary_seq FROM her_context_observations
+            WHERE session_id = ? AND provider_request_id = ? AND turn_id = ?
+            """,
+            (str(session_id), provider_request_id, turn_id),
+        ).fetchone()
+        boundary_seq = (
+            int(observation["boundary_seq"] or 0) if observation is not None else 0
+        )
+        connection.execute(
+            """
+            UPDATE her_session_stats SET
+                context_tokens = ?,
+                context_token_source = ?,
+                context_turn_id = ?,
+                context_provider = ?,
+                context_model = ?,
+                context_observed_at = ?,
+                context_boundary_seq = ?,
+                context_provider_request_id = ?
+            WHERE session_id = ?
+              AND (context_observed_at = '' OR context_observed_at <= ?)
+            """,
+            (
+                measured,
+                str(row.get("token_source") or "unknown"),
+                turn_id,
+                str(row.get("provider") or ""),
+                str(row.get("model") or ""),
+                observed_at,
+                boundary_seq,
+                provider_request_id,
+                str(session_id),
+                observed_at,
+            ),
+        )
+
+    @staticmethod
+    def _rebuild_context_observations(
+        connection: sqlite3.Connection,
+        *,
+        session_id: str,
+    ) -> None:
+        """Recompute every sent-prompt observation from its canonical event.
+
+        The immutable ``provider_context_sent`` event carries the numbers, so a
+        rebuild reproduces exactly what the send path recorded.  No mutable row
+        is consulted and no estimate is re-derived from a boundary that a later
+        request has since replaced, which is what made the previous turn-keyed
+        rebuild replay the wrong pairing.
+        """
+
+        from orchestrator.her_v2 import session_stats as _session_stats
+
+        events = connection.execute(
+            """
+            SELECT canonical_sequence, created_at, payload_json
+            FROM her_session_events
+            WHERE session_id = ? AND kind = 'provider_context_sent'
+            ORDER BY canonical_sequence
+            """,
+            (str(session_id),),
+        ).fetchall()
+        for event in events:
+            payload = _object(event["payload_json"])
+            provider_request_id = str(payload.get("provider_request_id") or "")
+            if not provider_request_id:
+                continue
+            connection.execute(
+                """
+                INSERT INTO her_context_observations(
+                    session_id, provider_request_id, turn_id, invocation_id,
+                    format, provider, model, stage, boundary, message_count,
+                    system_tokens, messages_tokens, source, boundary_seq,
+                    observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, provider_request_id) DO UPDATE SET
+                    turn_id = excluded.turn_id,
+                    invocation_id = excluded.invocation_id,
+                    format = excluded.format,
+                    provider = excluded.provider,
+                    model = excluded.model,
+                    stage = excluded.stage,
+                    boundary = excluded.boundary,
+                    message_count = excluded.message_count,
+                    system_tokens = excluded.system_tokens,
+                    messages_tokens = excluded.messages_tokens,
+                    source = excluded.source,
+                    boundary_seq = excluded.boundary_seq,
+                    observed_at = excluded.observed_at
+                """,
+                (
+                    str(session_id),
+                    provider_request_id,
+                    str(payload.get("turn_id") or ""),
+                    str(payload.get("invocation_id") or ""),
+                    str(payload.get("format") or ""),
+                    str(payload.get("provider") or ""),
+                    str(payload.get("model") or ""),
+                    str(payload.get("stage") or ""),
+                    str(payload.get("boundary") or ""),
+                    int(payload.get("message_count") or 0),
+                    int(payload.get("system_tokens") or 0),
+                    int(payload.get("messages_tokens") or 0),
+                    str(payload.get("source") or _session_stats.COMPONENT_SOURCE),
+                    int(event["canonical_sequence"] or 0),
+                    str(event["created_at"] or ""),
+                ),
+            )
+
+    def session_stats(
+        self,
+        session_id: str,
+        *,
+        context_window_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Read the derived Session statistics projection.
+
+        The read is bounded: one Session row, one aggregate row, the
+        per-Provider aggregate rows, and at most one boundary observation.  It
+        never scans Provider-request detail, which is what keeps status reads
+        cheap on a long Session.  ``context_window_tokens`` is supplied by the
+        caller that knows the target model capacity; this store never invents
+        one.
+        """
+
+        from orchestrator.her_v2 import session_stats as _session_stats
+
+        with self._lock, self._connect() as connection:
+            session = connection.execute(
+                "SELECT * FROM her_sessions WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone()
+            if session is None:
+                raise HerSessionStoreError(
+                    "unknown_session", "HER session is unknown."
+                )
+            totals_row = connection.execute(
+                "SELECT * FROM her_session_stats WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone()
+            provider_rows = connection.execute(
+                """
+                SELECT * FROM her_session_provider_stats
+                WHERE session_id = ?
+                ORDER BY provider, model
+                """,
+                (str(session_id),),
+            ).fetchall()
+            linked_request_id = (
+                str(totals_row["context_provider_request_id"] or "")
+                if totals_row is not None
+                else ""
+            )
+            observation = None
+            if linked_request_id:
+                # Only the request that produced the measurement may supply its
+                # split.  A newer boundary belongs to another request and can
+                # never be spliced onto this measured total.
+                observation = connection.execute(
+                    """
+                    SELECT * FROM her_context_observations
+                    WHERE session_id = ? AND provider_request_id = ?
+                    """,
+                    (str(session_id), linked_request_id),
+                ).fetchone()
+            # A Session carried over from a database without the projection has
+            # canonical facts but no folded row yet.  Reporting the zeroed
+            # placeholder as a total would invent a history, so the state is
+            # reported explicitly instead.  The probe is a bounded index seek.
+            has_canonical = (
+                connection.execute(
+                    "SELECT 1 FROM her_provider_requests "
+                    "WHERE session_id = ? LIMIT 1",
+                    (str(session_id),),
+                ).fetchone()
+                is not None
+            )
+
+        totals = _session_stats.totals_from_row(totals_row)
+        providers = [
+            {
+                "provider": str(row["provider"] or ""),
+                "model": str(row["model"] or ""),
+                **_session_stats.totals_from_row(row),
+            }
+            for row in provider_rows
+        ]
+        context_tokens = int(totals_row["context_tokens"] or 0) if totals_row is not None else 0
+        estimate = None
+        components_reason: str | None = None
+        if observation is not None:
+            if str(observation["turn_id"] or "") != str(
+                totals_row["context_turn_id"] or ""
+            ):
+                # The observation names another Turn than the measurement, so
+                # the two do not describe one prompt.
+                components_reason = "observation_turn_mismatch"
+            else:
+                estimate = {
+                    "system_tokens": int(observation["system_tokens"] or 0),
+                    "messages_tokens": int(observation["messages_tokens"] or 0),
+                }
+        elif context_tokens > 0:
+            # The measurement exists but the prompt it sent was never recorded,
+            # so no split may be attributed to it.  This is the honest answer
+            # for a Provider path that cannot prove what it sent; it is never
+            # replaced by another boundary's estimate.
+            components_reason = "no_sent_context_observation"
+        return {
+            "session_id": str(session_id),
+            "projection": {
+                "version": int(_session_stats.PROJECTION_VERSION),
+                "derived": True,
+                "rebuildable": True,
+                "status": (
+                    "ready"
+                    if totals_row is not None
+                    else ("not_ready" if has_canonical else "empty")
+                ),
+                "complete": totals_row is not None,
+                "backfilled_at": (
+                    str(totals_row["backfilled_at"] or "")
+                    if totals_row is not None
+                    else ""
+                ),
+                "authoritative_tables": [
+                    "her_provider_requests",
+                    "her_provider_request_valuations",
+                    "her_provider_context_items",
+                ],
+                "updated_at": (
+                    str(totals_row["updated_at"] or "") if totals_row is not None else ""
+                ),
+            },
+            "totals": totals,
+            "providers": providers,
+            "context": _session_stats.context_view(
+                tokens=context_tokens,
+                token_source=(
+                    str(totals_row["context_token_source"] or "unknown")
+                    if totals_row is not None
+                    else "unknown"
+                ),
+                observed_at=(
+                    str(totals_row["context_observed_at"] or "")
+                    if totals_row is not None
+                    else ""
+                ),
+                turn_id=(
+                    str(totals_row["context_turn_id"] or "")
+                    if totals_row is not None
+                    else ""
+                ),
+                provider=(
+                    str(totals_row["context_provider"] or "")
+                    if totals_row is not None
+                    else ""
+                ),
+                model=(
+                    str(totals_row["context_model"] or "") if totals_row is not None else ""
+                ),
+                estimate=estimate,
+                component_unavailable_reason=components_reason,
+                window_tokens=context_window_tokens,
+            ),
+            "route": _session_stats.route_view(
+                route=_object(session["last_route_json"]),
+                active_provider=(
+                    str(totals_row["active_provider"] or "") if totals_row is not None else ""
+                ),
+                active_model=(
+                    str(totals_row["active_model"] or "") if totals_row is not None else ""
+                ),
+                active_pricing_revision=(
+                    str(totals_row["active_pricing_revision"] or "")
+                    if totals_row is not None
+                    else ""
+                ),
+                routing_revision=int(session["last_routing_revision"] or 0),
+                provider_context_generation=int(
+                    session["provider_context_generation"] or 0
+                ),
+            ),
+            "session": {
+                "status": str(session["status"] or ""),
+                "agent_id": str(session["agent_id"] or ""),
+                "instance_id": str(session["instance_id"] or ""),
+                "provider_context_generation": int(
+                    session["provider_context_generation"] or 0
+                ),
+                "updated_at": str(session["updated_at"] or ""),
+            },
+        }
+
+    def rebuild_session_stats(self, session_id: str) -> dict[str, Any]:
+        """Recompute the derived projection from canonical facts only."""
+
+        with self._transaction() as connection:
+            if connection.execute(
+                "SELECT 1 FROM her_sessions WHERE session_id = ?", (str(session_id),)
+            ).fetchone() is None:
+                raise HerSessionStoreError(
+                    "unknown_session", "HER session is unknown."
+                )
+            self._rebuild_session_stats_connection(
+                connection, session_id=str(session_id)
+            )
+        return self.session_stats(session_id)
+
+    @staticmethod
+    def _rebuild_session_stats_connection(
+        connection: sqlite3.Connection,
+        *,
+        session_id: str,
+    ) -> None:
+        """Recompute the whole projection from canonical facts, in pages.
+
+        Requests are read one page at a time, so first-touch backfill of an
+        upgraded database stays bounded no matter how long the Session history
+        is.  The boundary observations are rebuilt first because the fold links
+        each measurement to the boundary that produced it.
+        """
+
+        connection.execute(
+            "DELETE FROM her_session_stats WHERE session_id = ?", (str(session_id),)
+        )
+        connection.execute(
+            "DELETE FROM her_session_provider_stats WHERE session_id = ?",
+            (str(session_id),),
+        )
+        connection.execute(
+            "DELETE FROM her_context_observations WHERE session_id = ?",
+            (str(session_id),),
+        )
+        HerSessionStore._rebuild_context_observations(
+            connection, session_id=str(session_id)
+        )
+        last_created_at = ""
+        last_request_id = ""
+        while True:
+            page = connection.execute(
+                """
+                SELECT requests.provider_request_id, requests.provider,
+                       requests.model, requests.turn_id, requests.input_tokens,
+                       requests.output_tokens, requests.thinking_tokens,
+                       requests.prompt_cache_hit_tokens,
+                       requests.prompt_cache_miss_tokens, requests.token_source,
+                       requests.pricing_revision, requests.compact,
+                       requests.retry_count, requests.created_at,
+                       valuations.cost_usd AS valuation_cost_usd
+                FROM her_provider_requests AS requests
+                LEFT JOIN her_provider_request_valuations AS valuations
+                  ON valuations.provider_request_id = requests.provider_request_id
+                 AND valuations.pricing_revision = requests.pricing_revision
+                WHERE requests.session_id = ?
+                  AND (requests.created_at, requests.provider_request_id) > (?, ?)
+                ORDER BY requests.created_at, requests.provider_request_id
+                LIMIT ?
+                """,
+                (
+                    str(session_id),
+                    last_created_at,
+                    last_request_id,
+                    int(_STATS_REBUILD_PAGE_SIZE),
+                ),
+            ).fetchall()
+            if not page:
+                break
+            HerSessionStore._apply_fold_rows(
+                connection,
+                session_id=str(session_id),
+                rows=[
+                    {
+                        "provider_request_id": str(
+                            row["provider_request_id"] or ""
+                        ),
+                        "provider": str(row["provider"] or ""),
+                        "model": str(row["model"] or ""),
+                        "turn_id": str(row["turn_id"] or ""),
+                        "input_tokens": int(row["input_tokens"] or 0),
+                        "output_tokens": int(row["output_tokens"] or 0),
+                        "thinking_tokens": int(row["thinking_tokens"] or 0),
+                        "cache_hit": row["prompt_cache_hit_tokens"],
+                        "cache_miss": row["prompt_cache_miss_tokens"],
+                        "cost_usd": row["valuation_cost_usd"],
+                        "pricing_revision": str(row["pricing_revision"] or ""),
+                        "compact": int(row["compact"] or 0),
+                        "retry_count": int(row["retry_count"] or 0),
+                        "token_source": str(row["token_source"] or "unknown"),
+                        "created_at": str(row["created_at"] or ""),
+                    }
+                    for row in page
+                ],
+            )
+            last_created_at = str(page[-1]["created_at"] or "")
+            last_request_id = str(page[-1]["provider_request_id"] or "")
+        # The completion marker is written even for a Session that has no
+        # Provider calls yet, so later receipts fold incrementally instead of
+        # rescanning an empty history.
+        from orchestrator.her_v2 import session_stats as _session_stats
+
+        now = _utc_now()
+        connection.execute(
+            """
+            INSERT INTO her_session_stats(
+                session_id, projection_version, backfilled_at, updated_at
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                backfilled_at = excluded.backfilled_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                str(session_id),
+                int(_session_stats.PROJECTION_VERSION),
+                now,
+                now,
+            ),
+        )
+
+    def verify_session_stats(self, session_id: str) -> dict[str, Any]:
+        """Compare the derived projection with its canonical source.
+
+        The fold is transactional, so a mismatch means an out-of-band write or a
+        bug; either way ``rebuild_session_stats`` restores the projection.  The
+        comparison covers every counter the projection publishes, the money it
+        publishes, the per-Provider rows, the pricing revisions and the context
+        measurement, so a drifted field is named instead of being averaged away.
+        """
+
+        from orchestrator.her_v2 import session_stats as _session_stats
+
+        counters = _session_stats.COUNTER_FIELDS
+        aggregate_sql = """
+            SELECT requests.provider AS provider,
+                   requests.model AS model,
+                   COUNT(*) AS provider_requests,
+                   COALESCE(SUM(requests.input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(requests.output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(requests.thinking_tokens), 0) AS thinking_tokens,
+                   COALESCE(SUM(requests.prompt_cache_hit_tokens), 0)
+                       AS prompt_cache_hit_tokens,
+                   COALESCE(SUM(requests.prompt_cache_miss_tokens), 0)
+                       AS prompt_cache_miss_tokens,
+                   COALESCE(SUM(CASE
+                       WHEN requests.prompt_cache_hit_tokens IS NULL
+                         OR requests.prompt_cache_miss_tokens IS NULL
+                       THEN 1 ELSE 0 END), 0) AS cache_unknown_requests,
+                   COALESCE(SUM(CASE
+                       WHEN requests.prompt_cache_hit_tokens IS NULL
+                         OR requests.prompt_cache_miss_tokens IS NULL
+                       THEN 0 ELSE 1 END), 0) AS cache_observed_requests,
+                   COALESCE(SUM(CASE WHEN valuations.cost_usd IS NULL
+                       THEN 1 ELSE 0 END), 0) AS cost_unknown_requests,
+                   COALESCE(SUM(CASE WHEN valuations.cost_usd IS NULL
+                       THEN 0 ELSE 1 END), 0) AS cost_known_requests,
+                   SUM(valuations.cost_usd) AS cost_sum,
+                   COALESCE(SUM(requests.compact), 0) AS compact_requests,
+                   COALESCE(SUM(requests.retry_count), 0) AS retry_count
+            FROM her_provider_requests AS requests
+            LEFT JOIN her_provider_request_valuations AS valuations
+              ON valuations.provider_request_id = requests.provider_request_id
+             AND valuations.pricing_revision = requests.pricing_revision
+            WHERE requests.session_id = ?
+            """
+
+        def canonical_values(row: Mapping[str, Any] | None) -> dict[str, Any]:
+            if row is None:
+                return {name: 0 for name in counters} | {"cost_usd": None}
+            values = {name: int(row[name] or 0) for name in counters if name in row.keys()}
+            requests = int(row["provider_requests"] or 0)
+            unknown = int(row["cost_unknown_requests"] or 0)
+            cost_sum = row["cost_sum"]
+            values["cost_usd"] = (
+                None
+                if not requests or unknown or cost_sum is None
+                else round(float(cost_sum), 6)
+            )
+            return values
+
+        def compare(left: Mapping[str, Any], right: Mapping[str, Any]) -> list[str]:
+            names = [
+                name
+                for name in counters
+                if int(left.get(name) or 0) != int(right.get(name) or 0)
+            ]
+            left_cost = left.get("cost_usd")
+            right_cost = right.get("cost_usd")
+            if left_cost is None or right_cost is None:
+                if (left_cost is None) != (right_cost is None):
+                    names.append("cost_usd")
+            elif round(float(left_cost), 6) != round(float(right_cost), 6):
+                names.append("cost_usd")
+            return names
+
+        with self._lock, self._connect() as connection:
+            canonical_row = connection.execute(
+                aggregate_sql, (str(session_id),)
+            ).fetchone()
+            canonical_provider_rows = connection.execute(
+                aggregate_sql + " GROUP BY requests.provider, requests.model",
+                (str(session_id),),
+            ).fetchall()
+            revision_rows = connection.execute(
+                """
+                SELECT DISTINCT NULLIF(requests.pricing_revision, '')
+                    AS pricing_revision
+                FROM her_provider_requests AS requests
+                WHERE requests.session_id = ?
+                """,
+                (str(session_id),),
+            ).fetchall()
+            latest_measurement = connection.execute(
+                """
+                SELECT turn_id, provider_request_id, input_tokens
+                FROM her_provider_requests
+                WHERE session_id = ? AND input_tokens > 0
+                ORDER BY created_at DESC, provider_request_id DESC
+                LIMIT 1
+                """,
+                (str(session_id),),
+            ).fetchone()
+            projected_row = connection.execute(
+                "SELECT * FROM her_session_stats WHERE session_id = ?",
+                (str(session_id),),
+            ).fetchone()
+            projected_provider_rows = connection.execute(
+                """
+                SELECT * FROM her_session_provider_stats
+                WHERE session_id = ? ORDER BY provider, model
+                """,
+                (str(session_id),),
+            ).fetchall()
+            projected_context_request_id = (
+                str(projected_row["context_provider_request_id"] or "")
+                if projected_row is not None
+                else ""
+            )
+            observation_row = None
+            if projected_context_request_id:
+                observation_row = connection.execute(
+                    """
+                    SELECT provider_request_id, turn_id, boundary_seq
+                    FROM her_context_observations
+                    WHERE session_id = ? AND provider_request_id = ?
+                    """,
+                    (str(session_id), projected_context_request_id),
+                ).fetchone()
+
+        canonical = canonical_values(canonical_row)
+        projected = _session_stats.totals_from_row(projected_row)
+        mismatched = compare(canonical, projected)
+
+        canonical_by_key = {
+            (str(row["provider"] or ""), str(row["model"] or "")): canonical_values(row)
+            for row in canonical_provider_rows
+        }
+        projected_by_key = {
+            (str(row["provider"] or ""), str(row["model"] or "")): (
+                _session_stats.totals_from_row(row)
+            )
+            for row in projected_provider_rows
+        }
+        mismatched_providers: list[str] = []
+        provider_details: dict[str, list[str]] = {}
+        for key in sorted(set(canonical_by_key) | set(projected_by_key)):
+            fields = compare(
+                canonical_by_key.get(key, {name: 0 for name in counters} | {"cost_usd": None}),
+                projected_by_key.get(key, {}),
+            )
+            if fields:
+                label = f"{key[0]}/{key[1]}"
+                mismatched_providers.append(label)
+                provider_details[label] = fields
+
+        canonical_revisions = sorted(
+            str(row["pricing_revision"]) for row in revision_rows if row["pricing_revision"]
+        )
+        projected_revisions = list(projected.get("pricing_revisions") or [])
+        revisions_match = canonical_revisions == projected_revisions
+
+        expected_tokens = int(latest_measurement["input_tokens"] or 0) if latest_measurement else 0
+        expected_turn = str(latest_measurement["turn_id"] or "") if latest_measurement else ""
+        projected_tokens = int(projected_row["context_tokens"] or 0) if projected_row is not None else 0
+        projected_turn = (
+            str(projected_row["context_turn_id"] or "") if projected_row is not None else ""
+        )
+        context_match = expected_tokens == projected_tokens and expected_turn == projected_turn
+        if not context_match:
+            mismatched.append("context_tokens" if expected_tokens != projected_tokens else "context_turn_id")
+        expected_request_id = (
+            str(latest_measurement["provider_request_id"] or "")
+            if latest_measurement is not None
+            else ""
+        )
+        # The split may only come from the request that produced the measured
+        # total.  A link naming another request, or naming an observation this
+        # store does not hold for the projected Turn, is drift and is named here
+        # instead of being averaged away by a later rebuild.
+        link_match = (
+            not expected_request_id and not projected_context_request_id
+        ) or (expected_request_id == projected_context_request_id)
+        if not link_match:
+            mismatched.append("context_provider_request_id")
+        observation_matches_link = observation_row is None or (
+            str(observation_row["provider_request_id"] or "")
+            == projected_context_request_id
+            and str(observation_row["turn_id"] or "") == projected_turn
+        )
+        if not observation_matches_link:
+            mismatched.append("context_observation")
+        components_linked = bool(observation_row is not None and observation_matches_link)
+
+        return {
+            "session_id": str(session_id),
+            "consistent": not mismatched and not mismatched_providers and revisions_match,
+            "mismatched_fields": mismatched,
+            "mismatched_providers": mismatched_providers,
+            "mismatched_provider_fields": provider_details,
+            "pricing_revisions_match": revisions_match,
+            "canonical": canonical,
+            "projected": projected,
+            "context": {
+                "consistent": context_match and link_match and observation_matches_link,
+                "canonical_tokens": expected_tokens,
+                "canonical_turn_id": expected_turn,
+                "canonical_provider_request_id": expected_request_id,
+                "projected_tokens": projected_tokens,
+                "projected_turn_id": projected_turn,
+                "projected_provider_request_id": projected_context_request_id,
+                "observation_present": observation_row is not None,
+                "components_linked": components_linked,
+            },
         }
 
     def compare_wip_shadow(

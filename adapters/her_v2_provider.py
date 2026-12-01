@@ -3131,6 +3131,9 @@ class HashiStageProvider(StageProvider):
         self._provider_context_observer: (
             Callable[[Mapping[str, Any]], Any] | None
         ) = None
+        self._provider_context_sent_observer: (
+            Callable[[Mapping[str, Any]], Any] | None
+        ) = None
         self._provider_context_recovery: dict[str, Any] = {}
         self._provider_context_recovery_consumed = False
         self._provider_context_reconstruction: dict[str, Any] | None = None
@@ -3281,6 +3284,7 @@ class HashiStageProvider(StageProvider):
         resume_pending_tools: bool = True,
         successor_turn: bool = False,
         pcm_delta: Sequence[Mapping[str, Any]] = (),
+        sent_observer: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> None:
         """Bind private complete-boundary persistence and one-shot replay.
 
@@ -3291,6 +3295,7 @@ class HashiStageProvider(StageProvider):
         """
 
         self._provider_context_observer = observer
+        self._provider_context_sent_observer = sent_observer
         self._provider_context_recovery = dict(recovery or {})
         self._provider_context_recovery_consumed = False
         self._provider_context_resume_pending = bool(resume_pending_tools)
@@ -4797,6 +4802,28 @@ class HashiStageProvider(StageProvider):
                     "plan_id": str(plan_id or ""),
                 }
             )
+        sent_setter = getattr(backend, "set_provider_context_sent_observer", None)
+        sent_observer = getattr(self, "_provider_context_sent_observer", None)
+        if callable(sent_setter) and sent_observer is not None:
+            # The identity of the prompt that is sent is the physical call's, so
+            # this observer is bound wherever physical calls are observed.
+            sent_turn_id = str(turn_id or "").strip() or str(
+                request_ref or request_id or ""
+            ).removeprefix("hashi-request:")
+
+            def persist_sent_context(context: Mapping[str, Any]) -> None:
+                sent_observer(
+                    {
+                        **dict(context),
+                        "turn_id": sent_turn_id,
+                        "provider": str(engine or ""),
+                        "model": str(model or ""),
+                        "stage": str(phase or "provider"),
+                        "invocation_id": str(invocation_id or ""),
+                    }
+                )
+
+            sent_setter(persist_sent_context)
         if not callable(setter):
             return
 

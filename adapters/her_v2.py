@@ -2548,6 +2548,12 @@ class HERv2Adapter(BaseBackend):
                     resume_pending_tools=not steer_adopted and not successor_turn,
                     successor_turn=successor_turn,
                     pcm_delta=recovery_pcm_delta,
+                    sent_observer=lambda sent: (
+                        self._session_coordinator.record_provider_context_sent(
+                            fixed_turn,
+                            dict(sent),
+                        )
+                    ),
                 )
                 successor_binder = getattr(permission_execution, "bind_successor_provider_context", None)
                 if (

@@ -3,6 +3,22 @@
 For everyday engine, provider and display controls, see the [user guide](USER_GUIDE.md).
 [Migration and retirements](MIGRATION_AND_RETIREMENTS.md) covers older configurations.
 
+## 2026-12-01 Session statistics projection
+
+Low-cost status reads use a derived projection over the canonical HER tables:
+`her_session_stats`, `her_session_provider_stats` and
+`her_context_observations` are folded inside the same transaction as the
+Provider-request facts they summarise, keep `unknown` distinct from `0`, and are
+rebuilt from the canonical rows on demand. The latest context occupancy is the
+measured prompt of the last Provider request, with system/messages estimated
+from the exact prompt that request sent and the remainder reported as tools
+rather than a guess. Because that composition is recorded per physical call
+under the call's own identity, a later request's boundary can never be spliced
+onto an earlier measurement; when no composition names the measured request the
+split is reported unavailable. The projection is display-only: `usage_summary()` remains the authority
+and automatic Compact still decides from the real target model and the next real
+context. See [Session statistics projection](HERV3_SESSION_STATS_PROJECTION.md).
+
 ## 2026-11-23 bounded recovery views
 
 HERV3 keeps canonical Session, Tool receipt, side-effect, WIP and audit

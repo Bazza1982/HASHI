@@ -655,6 +655,30 @@ def _stop_parameter_summary(value: Any) -> dict[str, Any]:
     return {"configured": True, "count": len(values), "values": summaries}
 
 
+def _sent_messages_from_payload(
+    payload: Mapping[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    """Return the messages a final Provider payload actually carries.
+
+    Send-time composition telemetry must describe the request that is
+    physically submitted, which is the payload *after* outbound privacy
+    processing and any capacity rebuild - not the caller's pre-processing
+    message list.  A payload shape that carries no message list yields
+    ``None`` so the caller can report the measurement without a split
+    instead of splitting it against messages that were never sent.
+    """
+
+    if not isinstance(payload, Mapping):
+        return None
+    raw = payload.get("messages")
+    if not isinstance(raw, (list, tuple)):
+        return None
+    messages = [dict(item) for item in raw if isinstance(item, Mapping)]
+    # An empty list cannot explain a measured prompt either, so it is treated
+    # the same way as an absent one.
+    return messages or None
+
+
 def _effective_protocol_parameters(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Return only non-secret parameters that influence wire semantics."""
 
@@ -2816,6 +2840,9 @@ class OpenRouterAdapter(BaseBackend):
         self._audio_asset_store: AudioAssetStore | None = None
         self._provider_call_observer: ProviderCallObserver | None = None
         self._provider_context_observer: ProviderContextObserver | None = None
+        self._provider_context_sent_observer: (
+            Callable[[Mapping[str, Any]], Any] | None
+        ) = None
         self._provider_invocation_context: dict[str, Any] = {}
         self._active_provider_wire_context: dict[str, Any] = {}
         self._her_v2_stream_inactivity_timeout_s: float | None = None
@@ -3050,6 +3077,14 @@ class OpenRouterAdapter(BaseBackend):
 
         self._provider_context_observer = observer
 
+    def set_provider_context_sent_observer(
+        self,
+        observer: Callable[[Mapping[str, Any]], Any] | None,
+    ) -> None:
+        """Install the observer for the exact prompt a physical call sends."""
+
+        self._provider_context_sent_observer = observer
+
     async def _wait_before_terminal_response(self) -> Mapping[str, Any] | None:
         registry = self.tool_registry
         waiter = getattr(registry, "wait_before_terminal_response", None)
@@ -3162,6 +3197,63 @@ class OpenRouterAdapter(BaseBackend):
             raise ProviderContextObserverError(
                 "complete provider context could not be durably checkpointed"
             ) from exc
+
+    def _provider_request_identity(self, *, request_id: str, serial: int) -> str:
+        """Return the deterministic identity of one physical Provider call.
+
+        The identity is derived before the call so the prompt that is about to
+        be sent can be recorded under the same name the settled usage receipt
+        will carry.  That shared identity, and nothing about ordering or
+        recency, is what later pairs a measured prompt with its composition.
+        """
+
+        return "hashi-provider:" + hashlib.sha256(
+            "|".join(
+                (
+                    type(self).__name__,
+                    str(getattr(self.config, "model", "") or ""),
+                    str(request_id or ""),
+                    str(max(1, int(serial))),
+                )
+            ).encode("utf-8")
+        ).hexdigest()
+
+    def _observe_sent_provider_context(
+        self,
+        *,
+        messages: Sequence[Mapping[str, Any]],
+        request_id: str,
+        provider_request_id: str,
+    ) -> None:
+        """Record the exact prompt this physical call is about to send.
+
+        This is display telemetry, not continuation state: it never touches the
+        recovery boundary.  A failure leaves the composition reported as
+        unavailable for this request instead of aborting the call or letting a
+        later boundary stand in for this one.
+        """
+
+        observer = getattr(self, "_provider_context_sent_observer", None)
+        if observer is None:
+            return
+        try:
+            observer(
+                {
+                    "format": "hashi-provider-context-sent-v1",
+                    "request_id": str(request_id or ""),
+                    "provider_request_id": str(provider_request_id or ""),
+                    "messages": [
+                        copy.deepcopy(dict(item)) for item in messages
+                    ],
+                }
+            )
+        except Exception as exc:  # telemetry must never break a Provider call
+            logger = getattr(self, "logger", None)
+            if logger is not None:
+                logger.warning(
+                    "sent provider context could not be recorded: %s",
+                    type(exc).__name__,
+                )
 
     def set_provider_invocation_context(self, context: Mapping[str, Any]) -> None:
         """Bind HER/PAO identifiers to private protocol-forensic records."""
@@ -3357,17 +3449,7 @@ class OpenRouterAdapter(BaseBackend):
         )
         record.setdefault(
             "provider_request_id",
-            "hashi-provider:"
-            + hashlib.sha256(
-                "|".join(
-                    (
-                        type(self).__name__,
-                        str(getattr(self.config, "model", "") or ""),
-                        str(request_id or ""),
-                        str(max(1, int(serial))),
-                    )
-                ).encode("utf-8")
-            ).hexdigest(),
+            self._provider_request_identity(request_id=request_id, serial=serial),
         )
         observer = getattr(self, "_provider_call_observer", None)
         if observer is not None:
@@ -5802,6 +5884,24 @@ class OpenRouterAdapter(BaseBackend):
                     provider_call_started_at = _utc_timestamp()
                     provider_attempt = provider_call_retry_count + 1
                     provider_recovery_kind = next_provider_recovery_kind
+                    # Record the exact prompt this call is about to send, under
+                    # the identity its own usage receipt will carry.  The
+                    # composition is read back from the submitted payload, so a
+                    # privacy rewrite or a capacity rebuild is what the
+                    # measurement is split against.  When the payload shape
+                    # cannot be decomposed the observation is skipped: the
+                    # measurement then stands alone instead of being split
+                    # against messages this request never sent.
+                    submitted_messages = _sent_messages_from_payload(payload)
+                    if submitted_messages is not None:
+                        self._observe_sent_provider_context(
+                            messages=submitted_messages,
+                            request_id=str(request_id or ""),
+                            provider_request_id=self._provider_request_identity(
+                                request_id=str(request_id or ""),
+                                serial=provider_attempt_serial,
+                            ),
+                        )
                     self._active_provider_wire_context = {
                         "request_id": str(request_id or ""),
                         "call_serial": provider_attempt_serial,
