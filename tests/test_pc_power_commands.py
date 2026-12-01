@@ -333,6 +333,8 @@ async def test_a_missing_shutdown_exe_is_reported_as_such(windows, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_timeout_is_reported_as_unknown_not_as_done(windows, monkeypatch):
+    """A timeout is not a refusal: Windows may have accepted just before."""
+
     def _slow(argv):
         raise subprocess.TimeoutExpired(argv, 15.0)
 
@@ -340,8 +342,23 @@ async def test_a_timeout_is_reported_as_unknown_not_as_done(windows, monkeypatch
     runtime, result = await _run("reboot")
 
     assert result["error_code"] == "pc_power_outcome_unknown"
+    assert result["request_outcome"] == "unknown", "a timeout must not be labelled rejected"
     assert "unknown" in runtime.sent[-1].lower()
-    assert pc_power._pending() is None
+    assert pc_power._pending()["state"] == pc_power.STATE_CLAIM, (
+        "the attempt must stay on record, or the host looks clean while it may be"
+        " counting down"
+    )
+
+    probe = _FakeRuntime()
+    _, status = await _run("reboot", "status", runtime=probe)
+    assert status["pending"] is False
+    assert status["confirmed"] is False, "an unanswered request is not a countdown"
+    assert "cannot confirm" in probe.sent[-1].lower()
+
+    calls_before = len(windows)
+    _, second = await _run("reboot", runtime=probe)
+    assert second["error_code"] == "pc_power_schedule_unconfirmed"
+    assert len(windows) == calls_before, "a possibly live countdown must not be doubled"
 
 
 @pytest.mark.asyncio
@@ -764,6 +781,7 @@ async def test_an_unproven_attempt_does_not_get_a_second_schedule(windows):
         {
             "version": pc_power.STATE_VERSION,
             "state": pc_power.STATE_CLAIM,
+            "boot_id": pc_power._boot_identity(),
             "action": "reboot",
             "seconds": 30,
             "claimed_mono": now - 1.0,
@@ -809,6 +827,7 @@ async def test_a_record_from_a_previous_boot_is_not_a_live_countdown(windows):
         {
             "version": pc_power.STATE_VERSION,
             "state": pc_power.STATE_ACCEPTED,
+            "boot_id": pc_power._boot_identity(),
             "action": "reboot",
             "seconds": 300,
             "scheduled_mono": now + 5_000.0,  # written on an earlier boot
@@ -828,6 +847,145 @@ async def test_a_record_from_a_previous_boot_is_not_a_live_countdown(windows):
     _, cancel = await _run("reboot", "cancel", runtime=runtime)
     assert cancel["cancelled"] is False
     assert windows == [], "a previous boot's record says nothing about this one"
+
+
+# --- an unproven attempt covers its whole window ----------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_attempt_keeps_the_host_busy_for_its_whole_window(
+    windows, monkeypatch
+):
+    """A 300s request that never answered cannot be forgotten after 25s."""
+
+    clock = _clock(monkeypatch)
+
+    def _slow(argv):
+        raise subprocess.TimeoutExpired(argv, 15.0)
+
+    monkeypatch.setattr(pc_power, "_invoke_shutdown", _slow)
+    await _run("reboot", "300")
+
+    clock["mono"] += 60.0  # well past any short claim TTL
+    probe = _FakeRuntime()
+    _, status = await _run("reboot", "status", runtime=probe)
+    assert status["confirmed"] is False, "the outcome is still unknown at 60s"
+
+    calls_before = len(windows)
+    _, blocked = await _run("reboot", runtime=probe)
+    assert blocked["error_code"] == "pc_power_schedule_unconfirmed"
+    assert len(windows) == calls_before, "a countdown may still be running"
+
+    # Past the bounded OS call plus the whole window it could have started.
+    clock["mono"] += 300.0 + pc_power.INVOKE_TIMEOUT_SECONDS + 5.0
+    _, settled = await _run("reboot", "status", runtime=probe)
+    assert settled["pending"] is False
+    assert pc_power._pending() is None, "the attempt can no longer be running"
+
+    monkeypatch.setattr(pc_power, "_invoke_shutdown", lambda argv: windows.append(list(argv)) or (0, ""))
+    _, fresh = await _run("reboot")
+    assert fresh["ok"] is True, "once the window is over a new command is allowed"
+    assert windows, "and it reaches the OS"
+
+
+@pytest.mark.asyncio
+async def test_a_record_from_another_boot_is_never_cancelled(windows, monkeypatch):
+    """Boot uptimes overlap, so monotonic age alone proves nothing."""
+
+    clock = _clock(monkeypatch)
+    # Previous boot: 60s of uptime, a 300s countdown recorded.  This boot is at
+    # 90s, so the record looks 30s old if only the monotonic clock is consulted.
+    pc_power._write_record(
+        {
+            "version": pc_power.STATE_VERSION,
+            "state": pc_power.STATE_ACCEPTED,
+            "boot_id": "win-boot:previous-boot",
+            "action": "reboot",
+            "seconds": 300,
+            "scheduled_mono": clock["mono"] - 30.0,
+            "deadline_mono": clock["mono"] + 270.0,
+            "scheduled_wall": clock["wall"] - 30.0,
+            "deadline_wall": clock["wall"] + 270.0,
+            "effective_at": "00:00:00",
+            "request_id": "previous-boot",
+            "worker_pid": 1,
+        }
+    )
+
+    runtime = _FakeRuntime()
+    _, status = await _run("reboot", "status", runtime=runtime)
+    assert status["pending"] is False, "another boot's countdown is not live here"
+
+    _, cancel = await _run("reboot", "cancel", runtime=runtime)
+    assert cancel["cancelled"] is False
+    assert windows == [], "an unrelated record must never make HASHI send /a"
+
+
+@pytest.mark.asyncio
+async def test_a_record_without_a_boot_identity_is_unproven_not_live(windows, monkeypatch):
+    """A record from an older build cannot prove which boot it belongs to."""
+
+    clock = _clock(monkeypatch)
+    now = pc_power._mono_clock()
+    pc_power._write_record(
+        {
+            "version": pc_power.STATE_MONOTONIC_VERSION,
+            "state": pc_power.STATE_ACCEPTED,
+            "action": "reboot",
+            "seconds": 300,
+            "scheduled_mono": now - 30.0,
+            "deadline_mono": now + 270.0,
+            "scheduled_wall": clock["wall"] - 30.0,
+            "deadline_wall": clock["wall"] + 270.0,
+            "effective_at": "00:00:00",
+            "request_id": "older-build",
+            "worker_pid": 1,
+        }
+    )
+
+    runtime = _FakeRuntime()
+    _, status = await _run("reboot", "status", runtime=runtime)
+    assert status["pending"] is False, "an unprovable record is not a countdown"
+    assert status["confirmed"] is False
+    assert windows == []
+
+    _, blocked = await _run("reboot", runtime=runtime)
+    assert blocked["error_code"] == "pc_power_schedule_unconfirmed"
+    assert windows == [], "it may still be counting down, so nothing is sent"
+
+    _, cancel = await _run("reboot", "cancel", runtime=runtime)
+    assert cancel["cancelled"] is False
+    assert windows == [], "and it is never aborted blind"
+
+    clock["mono"] += 300.0 + pc_power.INVOKE_TIMEOUT_SECONDS + 5.0
+    _, settled = await _run("reboot", "status", runtime=runtime)
+    assert settled["pending"] is False
+    assert pc_power._pending() is None, "once its whole window is over it is dropped"
+
+
+@pytest.mark.asyncio
+async def test_a_claim_from_another_boot_does_not_block_a_new_schedule(windows):
+    """A claim is an in-flight attempt; a reboot proves it is not in flight."""
+
+    now = pc_power._mono_clock()
+    pc_power._write_record(
+        {
+            "version": pc_power.STATE_VERSION,
+            "state": pc_power.STATE_CLAIM,
+            "boot_id": "win-boot:previous-boot",
+            "action": "reboot",
+            "seconds": 300,
+            "claimed_mono": now - 1.0,
+            "claimed_wall": pc_power._wall_clock(),
+            "request_id": "previous-boot",
+            "worker_pid": 1,
+        }
+    )
+
+    _, result = await _run("reboot")
+
+    assert result["ok"] is True
+    assert len(windows) == 1, "the stale claim must not block this boot's request"
 
 
 # --- discovery: catalogue, panel boundary, menu -----------------------------
