@@ -36,67 +36,76 @@ RUNTIME_TELEGRAM_UPDATER_SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
 # A claim that never executed a write leaves the durable Run ``queued``, so the
 # same request can still be served later.  Rather than commit a failure the user
-# cannot retry, the queue puts the item back after a short pause and tries again
-# inside the same window the previous writer wait allowed.
-BUSY_CLAIM_DEFER_LIMIT = 60
-BUSY_CLAIM_DEFER_BUDGET_SECONDS = 30.0
-BUSY_CLAIM_DEFER_DELAY_SECONDS = 0.5
+# cannot retry, the item waits out the busy writer in place, bounded by the same
+# window the previous single wait allowed.  Waiting in place -- instead of
+# parking the item in a timer and re-queueing it -- keeps the turn slot it was
+# dequeued with, so the Session order, the frozen admission snapshot and every
+# existing stop path stay exactly as they were.
+BUSY_CLAIM_RETRY_LIMIT = 60
+BUSY_CLAIM_RETRY_BUDGET_SECONDS = 30.0
+BUSY_CLAIM_RETRY_DELAY_SECONDS = 0.5
 
 
-def _busy_claim_deferrals(runtime: Any) -> dict[str, dict[str, float]]:
-    records = getattr(runtime, "_busy_claim_deferrals", None)
-    if not isinstance(records, dict):
-        records = {}
-        runtime._busy_claim_deferrals = records
-    return records
+async def _claim_queue_item_waiting_for_writer(runtime: Any, item: Any) -> Any:
+    """Claim this queued Run, retrying while the writer is briefly busy.
 
-
-def _defer_busy_claim(runtime: Any, item: Any) -> bool:
-    """Keep an unclaimed request instead of failing it terminally.
-
-    ``mark_request_running`` spends a short bounded writer budget and then gives
-    up; nothing was written and the durable Run is still ``queued``.  Re-queue
-    the same item so the runtime's own consumer retries it, bounded by the
-    budget the single long wait used to provide.
+    ``mark_request_running`` spends a short bounded writer budget and raises
+    ``WriteReservationBusy`` only when nothing was executed or committed, so the
+    durable Run is still ``queued`` and the request is still serviceable.  The
+    wait holds the Session this item already owns: a later request of the same
+    Session cannot overtake it, other Sessions keep running, and a stop that
+    lands during the wait still wins.  Returns ``None`` when the item must not
+    start a turn at all.
     """
 
-    request_id = str(getattr(item, "request_id", "") or "")
-    queue = getattr(runtime, "queue", None)
-    if not request_id or queue is None:
-        return False
-    records = _busy_claim_deferrals(runtime)
-    now = time.monotonic()
-    record = records.get(request_id)
-    if record is None:
-        record = {"started": now, "count": 0.0}
-        records[request_id] = record
-    record["count"] = float(record.get("count", 0.0)) + 1
-    if (
-        record["count"] > BUSY_CLAIM_DEFER_LIMIT
-        or now - float(record.get("started", now)) > BUSY_CLAIM_DEFER_BUDGET_SECONDS
-    ):
-        records.pop(request_id, None)
-        return False
-    delay = BUSY_CLAIM_DEFER_DELAY_SECONDS
-    runtime.error_logger.warning(
-        "Writer busy before claim for %s: deferring the queued request "
-        "(attempt %d, delay %.2fs)",
-        request_id,
-        int(record["count"]),
-        delay,
-    )
+    from orchestrator import runtime_cancel
+    from orchestrator.session_store import WriteReservationBusy
 
-    def requeue() -> None:
-        # The deferral released the turn slot when this item unwound, so the
-        # retry re-enters its chat's delivery order at the back of the queue.
+    deadline = time.monotonic() + BUSY_CLAIM_RETRY_BUDGET_SECONDS
+    attempt = 0
+    try:
+        while True:
+            try:
+                async with runtime_cancel.transition_lock(runtime):
+                    if (item.request_id in runtime_cancel.requested_ids(runtime)
+                            or runtime_cancel.queued_run_is_terminal(runtime, item)):
+                        runtime_cancel.requested_ids(runtime).discard(item.request_id)
+                        await runtime_cancel.finish_queued_request(runtime, item)
+                        return None
+                    if not item.prompt or not item.prompt.strip():
+                        runtime.logger.debug(f"Skipping empty prompt in queue (source={item.source}, id={item.request_id})")
+                        return None
+                    return runtime_pipeline.begin_queue_item(runtime, item)
+            except WriteReservationBusy:
+                attempt += 1
+                if attempt > BUSY_CLAIM_RETRY_LIMIT or time.monotonic() >= deadline:
+                    raise
+                runtime.error_logger.warning(
+                    "Writer busy before claim for %s: retrying in place (attempt %d, delay %.2fs)",
+                    getattr(item, "request_id", "unknown"),
+                    attempt,
+                    BUSY_CLAIM_RETRY_DELAY_SECONDS,
+                )
+            await asyncio.sleep(BUSY_CLAIM_RETRY_DELAY_SECONDS)
+    except asyncio.CancelledError:
+        # A stop still wins while the claim waits: nothing was claimed, so settle
+        # the queued Run through the normal terminal path instead of leaving it
+        # behind in the queue.
         try:
-            runtime_delivery_order.register_turn(runtime, item)
-        except Exception:  # pragma: no cover - ordering is best effort here
+            if not runtime_cancel.queued_run_is_terminal(runtime, item):
+                await runtime_cancel.finish_queued_request(
+                    runtime,
+                    item,
+                    error="Cancelled while waiting for the writer",
+                )
+        except Exception as terminal_exc:
+            runtime.error_logger.exception(
+                "Queued-claim stop terminal persistence failed: "
+                f"{type(terminal_exc).__name__}: {terminal_exc}"
+            )
+        except asyncio.CancelledError:
             pass
-        queue.put_nowait(item)
-
-    asyncio.get_running_loop().call_later(delay, requeue)
-    return True
+        raise
 
 
 def arm_hchat_egress_fence_for_request(runtime: Any, item: Any) -> None:
@@ -519,32 +528,13 @@ async def process_queue(runtime: Any) -> None:
 
 async def _process_single_item(runtime: Any, item: Any) -> None:
     from orchestrator import runtime_cancel
-    from orchestrator.session_store import WriteReservationBusy
 
     feedback = None
     feedback_cleaned = False
     try:
-        async with runtime_cancel.transition_lock(runtime):
-            if (item.request_id in runtime_cancel.requested_ids(runtime)
-                    or runtime_cancel.queued_run_is_terminal(runtime, item)):
-                runtime_cancel.requested_ids(runtime).discard(item.request_id)
-                await runtime_cancel.finish_queued_request(runtime, item)
-                return
-            if not item.prompt or not item.prompt.strip():
-                runtime.logger.debug(f"Skipping empty prompt in queue (source={item.source}, id={item.request_id})")
-                return
-            try:
-                queue_start = runtime_pipeline.begin_queue_item(runtime, item)
-            except WriteReservationBusy:
-                # Nothing was executed or claimed, so this request is still
-                # serviceable: a stop wins, otherwise the queue retries it.
-                if item.request_id in runtime_cancel.requested_ids(runtime):
-                    runtime_cancel.requested_ids(runtime).discard(item.request_id)
-                    await runtime_cancel.finish_queued_request(runtime, item)
-                    return
-                if _defer_busy_claim(runtime, item):
-                    return
-                raise
+        queue_start = await _claim_queue_item_waiting_for_writer(runtime, item)
+        if queue_start is None:
+            return
         await _publish_worker_metadata(
             runtime,
             transition="request start",

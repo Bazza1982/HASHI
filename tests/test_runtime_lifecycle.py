@@ -632,8 +632,9 @@ async def test_control_only_success_finishes_durable_run_and_activity(
     assert restored.get_run(accepted.run_id)["state"] == "failed"
 
 
+
 def _busy_claim_runtime(tmp_path, name="busy-claim"):
-    """Real store, real queue and the real consumer entry for one request."""
+    """Real store and the real consumer entry for one queued request."""
 
     import asyncio
     from types import MethodType
@@ -682,8 +683,34 @@ def _busy_claim_runtime(tmp_path, name="busy-claim"):
     )
     runtime._remote_backend_block_reason = lambda _source: None
     runtime._notify_right_brain_interrupted = lambda *args, **kwargs: None
+    runtime._is_authorized_user = lambda _user_id: True
     runtime.error_logger.exception = lambda *args, **kwargs: None
     return runtime, database, session, accepted, item
+
+
+def _second_same_session_request(runtime, session):
+    from tests.test_runtime_pipeline import _item
+
+    accepted = runtime.session_store.accept_run(
+        session_id=session["session_id"],
+        owner_id="owner",
+        agent_id=runtime.name,
+        request_id="req-busy-claim-second",
+        text="Second request of the same Session",
+        source="session-api",
+        idempotency_key="busy-claim-second",
+    )
+    item = _item(
+        request_id=accepted.request_id,
+        session_id=session["session_id"],
+        run_id=accepted.run_id,
+        context_generation=1,
+        owner_id="owner",
+        source="session-api",
+        session_surface="workbench",
+        session_channel_key="default",
+    )
+    return accepted, item
 
 
 def _hold_writer(database):
@@ -706,6 +733,36 @@ def _hold_writer(database):
     thread.start()
     assert ready.wait(10)
     return release, thread
+
+
+async def _wait_until(predicate, timeout=10.0):
+    import time as _time
+
+    deadline = _time.monotonic() + timeout
+    while not predicate():
+        if _time.monotonic() > deadline:
+            raise AssertionError("condition was not reached in time")
+        await asyncio.sleep(0.02)
+
+
+def _count_busy_claims(monkeypatch, runtime, *, busy=None, fail=None):
+    """Count writer reservations, optionally refusing every one of them."""
+
+    from orchestrator.session_store import WriteReservationBusy
+
+    original = runtime.session_store.mark_request_running
+    attempts = []
+
+    def claim(*args, **kwargs):
+        attempts.append(1)
+        if busy is not None:
+            busy.set()
+        if fail:
+            raise WriteReservationBusy("database is locked")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runtime.session_store, "mark_request_running", claim)
+    return attempts
 
 
 def _patch_busy_claim_turn(monkeypatch, *, entered):
@@ -741,98 +798,152 @@ def _patch_busy_claim_turn(monkeypatch, *, entered):
 
 
 @pytest.mark.asyncio
-async def test_queue_entry_defers_a_busy_claim_instead_of_failing_the_request(
+async def test_busy_claim_waits_in_place_keeping_session_order_and_admission(
     tmp_path, monkeypatch
 ):
-    """A writer still busy after the short budget must not cost the request.
+    """A busy writer must not reorder a Session or lose its admission snapshot.
 
-    The reservation wrote nothing, so the Run stays queued: the real queue entry
-    puts the item back and the retry turns it into a normal running turn exactly
-    once.
+    The real SessionQueue and the real consumer take two requests of one
+    Session while another connection holds the writer.  The first request keeps
+    its place -- a later request of the same Session cannot overtake it -- and
+    both start with the execution choices frozen when they were admitted.
     """
 
     import asyncio
-    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
-    runtime, database, _session, accepted, item = _busy_claim_runtime(tmp_path)
-    entered = asyncio.Event()
-    _patch_busy_claim_turn(monkeypatch, entered=entered)
-    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_DEFER_DELAY_SECONDS", 0.02)
+    from orchestrator import runtime_execution
+    from orchestrator.runtime_execution import Execution, SessionQueue
+
+    runtime, database, session, first, item = _busy_claim_runtime(
+        tmp_path, name="busy-order"
+    )
+    second, second_item = _second_same_session_request(runtime, session)
+    runtime.queue = SessionQueue()
+    runtime._execution_admissions = {
+        first.request_id: _frozen_admission("admission-first"),
+        second.request_id: _frozen_admission("admission-second"),
+    }
+    attempts = _count_busy_claims(monkeypatch, runtime)
+
+    created = []
+
+    async def shutdown():
+        return None
+
+    async def fake_create_execution(owner, queued_item, frozen):
+        created.append((queued_item.request_id, frozen["config"].extra["admission"]))
+        return Execution(
+            owner=owner,
+            session_id=queued_item.session_id,
+            signature=str(frozen["config"].extra["admission"]),
+            values={
+                "config": frozen["config"],
+                "backend_manager": SimpleNamespace(shutdown=shutdown),
+            },
+        )
+
+    monkeypatch.setattr(runtime_execution, "create_execution", fake_create_execution)
+
+    class _TurnReached(Exception):
+        pass
+
+    started = []
+
+    async def stop_after_the_claim(_runtime, queued_item, **_kwargs):
+        started.append(queued_item.request_id)
+        raise _TurnReached("isolated turn boundary")
+
+    monkeypatch.setattr(
+        runtime_lifecycle.runtime_workzone, "activate_backend_state", AsyncMock()
+    )
+    monkeypatch.setattr(
+        runtime_lifecycle.runtime_pipeline, "build_turn_prompt", stop_after_the_claim
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_media.finish_native_voice_transcript_path", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "orchestrator.frontend_whatsapp_mirror.deliver_whatsapp_mirror", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_debug_reporting.schedule_terminal_diagnostic",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_debug_reporting.schedule_failure_report",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_DELAY_SECONDS", 0.02)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_BUDGET_SECONDS", 20.0)
 
     release, holder = _hold_writer(database)
-    task = None
+    task = asyncio.create_task(
+        runtime_execution.process_sessions(runtime, runtime_lifecycle._process_single_item)
+    )
     try:
         await runtime.queue.put(item)
-        await runtime_lifecycle._process_single_item(runtime, await runtime.queue.get())
+        await runtime.queue.put(second_item)
+        await asyncio.wait_for(_wait_until(lambda: len(attempts) >= 1), timeout=20)
+        await asyncio.sleep(0.2)
+        # The first request holds its Session while it waits, so the second one
+        # cannot overtake it and neither turn has started.
+        assert started == []
+        assert runtime.session_store.get_run(first.run_id)["state"] == "queued"
+        assert runtime.session_store.get_run(second.run_id)["state"] == "queued"
+        assert [request_id for request_id, _marker in created] == [first.request_id]
 
-        # Nothing was claimed and nothing terminal was projected.
-        assert runtime.session_store.get_run(accepted.run_id)["state"] == "queued"
-        assert runtime.listener_payloads == []
-        assert runtime._pending_request_results == {}
-
-        # The same item comes back through the runtime's own queue.
-        started = time.monotonic()
-        retried = await asyncio.wait_for(runtime.queue.get(), timeout=10)
-        assert time.monotonic() - started < 10
-        assert retried is item
         release.set()
         holder.join(10)
-        assert not holder.is_alive()
-
-        task = asyncio.create_task(
-            runtime_lifecycle._process_single_item(runtime, retried)
-        )
-        runtime._session_execution_tasks[item.request_id] = task
-        await asyncio.wait_for(entered.wait(), timeout=20)
-        run = runtime.session_store.get_run(accepted.run_id)
-        assert run["state"] == "running"
-        assert int(run["attempt"]) == 1
-        assert int(run["fencing_token"]) == 1
+        await asyncio.wait_for(_wait_until(lambda: len(started) == 2), timeout=20)
     finally:
         release.set()
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert started == [first.request_id, second.request_id]
+    assert [marker for _request_id, marker in created] == [
+        "admission-first",
+        "admission-second",
+    ]
+
+
+def _frozen_admission(marker):
+    from types import SimpleNamespace
+
+    return {
+        "config": SimpleNamespace(active_backend="codex-cli", extra={"admission": marker}),
+        "state": {},
+        "settings": {"agent_mode": marker},
+    }
 
 
 @pytest.mark.asyncio
-async def test_queue_entry_still_fails_after_the_deferral_budget(tmp_path, monkeypatch):
-    """Deferral is bounded: once spent, the previous terminal outcome returns.
-
-    The store-level tests already prove a real busy writer produces the
-    deferrable error, so this case injects that exact error and only measures
-    the queue's own bound.
-    """
-
-    import asyncio
+async def test_busy_claim_wait_still_fails_after_the_retry_budget(tmp_path, monkeypatch):
+    """The in-place wait is bounded: once spent, the previous outcome returns."""
 
     from orchestrator.session_store import WriteReservationBusy
 
     runtime, _database, _session, accepted, item = _busy_claim_runtime(
-        tmp_path, name="busy-claim-bounded"
+        tmp_path, name="busy-bounded"
     )
     entered = asyncio.Event()
     _patch_busy_claim_turn(monkeypatch, entered=entered)
-    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_DEFER_DELAY_SECONDS", 0.01)
-    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_DEFER_LIMIT", 1)
-    claims = []
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_DELAY_SECONDS", 0.01)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_LIMIT", 1)
 
     def always_busy(*args, **kwargs):
         claims.append(1)
         raise WriteReservationBusy("database is locked")
 
+    claims = []
     monkeypatch.setattr(runtime.session_store, "mark_request_running", always_busy)
 
     await runtime.queue.put(item)
     await runtime_lifecycle._process_single_item(runtime, await runtime.queue.get())
-    assert runtime.session_store.get_run(accepted.run_id)["state"] == "queued"
-    assert runtime._pending_request_results == {}
 
-    retried = await asyncio.wait_for(runtime.queue.get(), timeout=10)
-    assert retried is item
-    await runtime_lifecycle._process_single_item(runtime, retried)
-
-    # The deferral budget is gone: the pre-existing terminal path applies.
+    # One attempt plus the single retry the limit allows.
     assert len(claims) == 2
     run = runtime.session_store.get_run(accepted.run_id)
     assert run["state"] == "failed"
@@ -840,4 +951,51 @@ async def test_queue_entry_still_fails_after_the_deferral_budget(tmp_path, monke
     assert terminal["error_code"] == "RUNTIME_EXCEPTION"
     assert terminal["error_retryable"] is False
     assert not entered.is_set()
-    assert runtime.queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_the_busy_claim_wait_never_runs_the_request(
+    tmp_path, monkeypatch
+):
+    """A stop inside the wait must settle the queued Run instead of reviving it."""
+
+    from unittest.mock import AsyncMock
+
+    from orchestrator import runtime_control
+
+    runtime, _database, _session, accepted, item = _busy_claim_runtime(
+        tmp_path, name="busy-stop"
+    )
+    entered = asyncio.Event()
+    _patch_busy_claim_turn(monkeypatch, entered=entered)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_BUDGET_SECONDS", 20.0)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_LIMIT", 1000)
+    runtime._reply_text = AsyncMock()
+    claims = _count_busy_claims(monkeypatch, runtime, fail=True)
+
+    await runtime.queue.put(item)
+    dequeued = await runtime.queue.get()
+    task = asyncio.create_task(runtime_lifecycle._process_single_item(runtime, dequeued))
+    runtime._session_execution_tasks[item.request_id] = task
+    await asyncio.wait_for(_wait_until(lambda: len(claims) >= 1), timeout=20)
+    assert runtime.session_store.get_run(accepted.run_id)["state"] == "queued"
+
+    message = SimpleNamespace(text="/stop", chat=SimpleNamespace(id=123))
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=123),
+        effective_chat=SimpleNamespace(id=123),
+        effective_message=message,
+        message=message,
+    )
+    await runtime_control.cmd_stop(runtime, update, SimpleNamespace(args=[]))
+
+    assert task.done()
+    assert not entered.is_set()
+    assert runtime.session_store.get_run(accepted.run_id)["state"] == "stopped"
+    attempts_at_stop = len(claims)
+    await asyncio.sleep(0.3)
+    # The stopped request is not revived by the wait it was in.
+    assert len(claims) == attempts_at_stop
+    assert not entered.is_set()
+# HASHI-Fingerprint: hfp_dbc66bb2e69144a9bd32b34545f77fd1
