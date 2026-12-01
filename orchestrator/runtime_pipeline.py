@@ -2468,12 +2468,16 @@ def wrap_her_persona_stream(
         == "workbench"
     )
     activity_presented_event_ids: set[str] = set()
-    presentation_requested = bool(delivery_requested or workbench_activity_delivery)
-    if not telegram_configured(runtime):
-        # A LOCAL MODE Agent has no Telegram bot. Progress narration must not
-        # be presented as deliverable, or every commentary event would end in
-        # an InvalidToken warning. Workbench activity keeps its own path.
-        presentation_requested = False
+    # A LOCAL MODE Agent has no Telegram bot, so it must not request Telegram
+    # delivery: every send would answer InvalidToken. Workbench activity is a
+    # separate receipt and keeps its own path, including the required notices
+    # HERV3 waits on before choosing a fallback.
+    telegram_delivery_requested = bool(
+        delivery_requested and telegram_configured(runtime)
+    )
+    presentation_requested = bool(
+        telegram_delivery_requested or workbench_activity_delivery
+    )
     presentation_blocked = bool(delivery_blocked and not workbench_activity_delivery)
     bot = getattr(getattr(runtime, "app", None), "bot", None)
     initial_resolution_capable = bool(

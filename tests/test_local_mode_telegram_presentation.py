@@ -147,6 +147,140 @@ async def test_configured_agent_keeps_herv3_progress_delivery(tmp_path):
     assert bot.texts == []
 
 
+class _ActivityStore:
+    """Minimal request-activity sink: records the projection, accepts it."""
+
+    def __init__(self) -> None:
+        self.events: list[StreamEvent] = []
+
+    def publish_stream(self, request_id, event):
+        self.events.append(event)
+        return True
+
+
+def _workbench_item(*, deliver_to_telegram: bool):
+    item = _item()
+    item.session_surface = "workbench"
+    item.deliver_to_telegram = deliver_to_telegram
+    return item
+
+
+@pytest.mark.asyncio
+async def test_local_mode_workbench_required_notice_keeps_its_receipt(tmp_path):
+    """The Workbench receipt is what HERV3 waits on before it may fall back."""
+
+    runtime, sent, bot = _runtime(tmp_path, LOCAL_MODE_TOKEN)
+    store = _ActivityStore()
+    callback = wrap_her_persona_stream(
+        runtime,
+        _workbench_item(deliver_to_telegram=False),
+        None,
+        backend_name="her-v2",
+        backend=NS(effort="low"),
+        delivery_requested=False,
+        delivery_blocked=False,
+        activity_store=store,
+    )
+    notice = StreamEvent(
+        kind="fallback_warning",
+        summary="The image model is unavailable; answering in text.",
+        event_id="wb:visual-fallback:warning",
+        delivery_class=DELIVERY_USER_COMMENTARY,
+        origin="her_v2:visual_fallback",
+        required=True,
+        provenance="herv3_visual_fallback",
+    )
+
+    assert await callback(notice) is True
+    # The notice reached Workbench activity and nothing reached Telegram.
+    assert [event.event_id for event in store.events] == ["wb:visual-fallback:warning"]
+    assert sent == [] and bot.texts == []
+
+
+@pytest.mark.asyncio
+async def test_local_mode_workbench_visual_fallback_notice_does_not_abort(tmp_path):
+    """Real activity store + the production notice hop: no spurious abort."""
+
+    from adapters.her_v2_provider import HashiStageProvider
+    from orchestrator.request_activity import RequestActivityStore
+
+    runtime, sent, bot = _runtime(tmp_path, LOCAL_MODE_TOKEN)
+    store = RequestActivityStore()
+    store.start("wb-request", source="workbench")
+    workbench_item = _workbench_item(deliver_to_telegram=False)
+    workbench_item.request_id = "wb-request"
+    callback = wrap_her_persona_stream(
+        runtime,
+        workbench_item,
+        None,
+        backend_name="her-v2",
+        backend=NS(effort="low"),
+        delivery_requested=False,
+        delivery_blocked=False,
+        activity_store=store,
+    )
+    provider = object.__new__(HashiStageProvider)
+    provider._visual_fallback_warning_keys = set()
+    provider.on_stream_event = callback
+    request = NS(
+        request_ref="wb-request",
+        turn_id="wb-request",
+        invocation_id="wb-request",
+        stage=NS(value="reply"),
+    )
+
+    # Raises MEDIA_FALLBACK_UNAVAILABLE whenever the required notice is
+    # treated as undelivered, which aborted the vision fallback.
+    await provider._deliver_visual_fallback_warning(
+        {"text": "The image model is unavailable; answering in text."}, request
+    )
+
+    projected = [event["event_id"] for event in store.poll("wb-request")["events"]]
+    assert "wb-request:visual-fallback:warning" in projected
+    assert sent == [] and bot.texts == []
+
+
+@pytest.mark.asyncio
+async def test_local_mode_workbench_commentary_never_calls_telegram(tmp_path):
+    runtime, sent, bot = _runtime(tmp_path, LOCAL_MODE_TOKEN)
+    store = _ActivityStore()
+    callback = wrap_her_persona_stream(
+        runtime,
+        _workbench_item(deliver_to_telegram=False),
+        None,
+        backend_name="her-v2",
+        backend=NS(effort="low"),
+        delivery_requested=False,
+        delivery_blocked=False,
+        activity_store=store,
+    )
+
+    assert await callback(_commentary()) is True
+    assert len(store.events) == 1
+    assert sent == [] and bot.texts == []
+
+
+@pytest.mark.asyncio
+async def test_local_mode_without_workbench_still_requests_no_delivery(tmp_path):
+    """No bot and no Workbench receipt: stay silent, as before."""
+
+    runtime, sent, bot = _runtime(tmp_path, LOCAL_MODE_TOKEN)
+    callback = wrap_her_persona_stream(
+        runtime,
+        _item(),
+        None,
+        backend_name="her-v2",
+        backend=NS(effort="low"),
+        delivery_requested=True,
+        delivery_blocked=False,
+        activity_store=None,
+    )
+
+    assert callback.her_message_router.delivery_requested is False
+    assert await callback(_commentary()) is False
+    assert sent == [] and bot.texts == []
+
+
 def test_telegram_configured_reads_the_agent_credential_not_its_health():
     assert telegram_configured(NS(token=LOCAL_MODE_TOKEN)) is False
     assert telegram_configured(NS(token="")) is False
