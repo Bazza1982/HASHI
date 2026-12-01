@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import sqlite3
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from adapters.openrouter_api import OpenRouterAdapter
+from adapters.openrouter_api import (
+    OpenRouterAdapter,
+    _APIResult,
+    _sent_messages_from_payload,
+)
 from orchestrator.her_v2.session_store import HerSessionStore, _digest
 
 
@@ -858,3 +863,164 @@ def test_a_failing_sent_context_observer_never_breaks_the_call() -> None:
         request_id="request-1",
         provider_request_id="identity-1",
     )
+
+
+# --- Send-time composition on the real dispatch path ---------------------
+
+
+def test_the_submitted_messages_are_read_from_the_final_payload() -> None:
+    """Only a real message list on the payload counts as sendable content."""
+
+    payload = {
+        "model": "test/model",
+        "messages": [{"role": "user", "content": "hi"}, "not-a-message"],
+    }
+    assert _sent_messages_from_payload(payload) == [
+        {"role": "user", "content": "hi"}
+    ]
+    # A Provider-shaped payload describes no message list; guessing one would
+    # split the measurement against content this request never sent.
+    assert _sent_messages_from_payload({"model": "m", "input": "converted"}) is None
+    assert _sent_messages_from_payload(None) is None
+
+
+class _RedactingGate:
+    """Outbound privacy gate stand-in that rewrites every message body."""
+
+    def __init__(self, marker: str = "<redacted>") -> None:
+        self.marker = marker
+        self.calls = 0
+
+    async def sanitize(self, payload, *, request_id=""):
+        self.calls += 1
+        redacted = dict(payload)
+        if "messages" in payload:
+            redacted["messages"] = [
+                {"role": str(item.get("role") or ""), "content": self.marker}
+                for item in payload.get("messages") or ()
+                if isinstance(item, dict)
+            ]
+        return redacted
+
+
+def _dispatch_adapter(root, gate) -> OpenRouterAdapter:
+    """Build a real adapter wired for privacy level 2 with a stub transport."""
+
+    config = SimpleNamespace(
+        name="agent1",
+        engine="openrouter-api",
+        model="test/model",
+        workspace_dir=root,
+        system_md=None,
+        extra={},
+        runtime_generation_id="generation-1",
+    )
+    adapter = OpenRouterAdapter(
+        config,
+        SimpleNamespace(
+            instance_id="hashi8",
+            openrouter_url="https://openrouter.invalid/v1/chat",
+        ),
+        api_key="test-key",
+    )
+    adapter.tool_registry = None
+    adapter.privacy_level = 2
+    adapter._herv3_privacy_scope = True
+    adapter._privacy_gate = gate
+    adapter._ensure_client = lambda: None
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_the_sent_observation_follows_the_privacy_rewrite(tmp_path) -> None:
+    """The observed prompt is the protected payload, not the caller's list."""
+
+    gate = _RedactingGate()
+    adapter = _dispatch_adapter(tmp_path, gate)
+    seen: list[dict] = []
+    adapter._provider_context_sent_observer = seen.append
+    adapter._call_api_once = AsyncMock(
+        return_value=_APIResult("final answer", None, "stop", 400, 8)
+    )
+
+    prompt = "PRIVATE " + ("secret " * 100)
+    response = await adapter.generate_response(prompt, "request-1")
+
+    assert response.is_success is True
+    submitted = adapter._call_api_once.call_args.args[0]["messages"]
+    assert len(seen) == 1
+    # The observation still names the request its receipt will settle under.
+    assert seen[0]["provider_request_id"].startswith("hashi-provider:")
+    assert seen[0]["messages"] == submitted
+    assert [
+        item["content"] for item in seen[0]["messages"] if item.get("role") == "user"
+    ] == ["<redacted>"]
+    assert prompt not in str(seen[0]["messages"])
+
+
+@pytest.mark.asyncio
+async def test_the_sent_observation_follows_a_capacity_rebuild(tmp_path) -> None:
+    """A payload replaced by capacity preparation is what gets observed."""
+
+    gate = _RedactingGate()
+    adapter = _dispatch_adapter(tmp_path, gate)
+    seen: list[dict] = []
+    adapter._provider_context_sent_observer = seen.append
+    adapter._call_api_once = AsyncMock(
+        return_value=_APIResult("final answer", None, "stop", 400, 8)
+    )
+
+    async def rebuild(payload, *, request_id, provider_calls):
+        rebuilt = dict(payload)
+        rebuilt["messages"] = [
+            {"role": "system", "content": "CAPACITY SUMMARY"},
+            *list(payload.get("messages") or ()),
+        ]
+        return rebuilt
+
+    adapter._prepare_payload_capacity = rebuild
+    await adapter.generate_response("hello", "request-1")
+
+    submitted = adapter._call_api_once.call_args.args[0]["messages"]
+    # The rebuild added one message, and the replacement was re-protected
+    # before submission, so the composition is observed twice over.
+    assert len(submitted) == 3
+    assert gate.calls == 2
+    assert seen[0]["messages"] == submitted
+
+
+@pytest.mark.asyncio
+async def test_a_payload_without_messages_reports_the_total_only(tmp_path) -> None:
+    """An undecomposable payload keeps the measurement without a split."""
+
+    gate = _RedactingGate()
+    adapter = _dispatch_adapter(tmp_path, gate)
+    seen: list[dict] = []
+    adapter._provider_context_sent_observer = seen.append
+    adapter._call_api_once = AsyncMock(
+        return_value=_APIResult("final answer", None, "stop", 2_000, 8)
+    )
+
+    async def provider_shaped(payload, *, request_id, provider_calls):
+        return {"model": payload.get("model"), "input": "converted"}
+
+    adapter._prepare_payload_capacity = provider_shaped
+    await adapter.generate_response("hello", "request-1")
+
+    assert seen == []
+
+    store = HerSessionStore(tmp_path / "dispatch_sessions.sqlite3")
+    _open_session(store)
+    store.record_provider_requests(
+        session_id=SESSION_ID,
+        turn_id=TURN_ID,
+        line_items=[_line_item(input=2_000)],
+    )
+    context = store.session_stats(SESSION_ID)["context"]
+    assert context["tokens"] == 2_000
+    assert context["components"] == {
+        "available": False,
+        "reason": "no_sent_context_observation",
+        "occupancy_tokens": 2_000,
+    }
+# HASHI-Fingerprint: hfp_33eea2d47f5f423f9ff35c3d2ff4ab07

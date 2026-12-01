@@ -105,6 +105,13 @@ the pairing is an identity match and never a recency match:
   therefore valid in either arrival order: a receipt folded before its send is
   recorded is attached when the observation arrives, and one folded afterwards
   finds the observation already there.
+- The recorded prompt is read back from the payload that is actually submitted,
+  i.e. after outbound privacy processing and after any capacity rebuild has
+  replaced it. A privacy rewrite therefore splits the measurement against what
+  the Provider received, not against the caller's pre-filter messages. A payload
+  shape that carries no message list (or an empty one) records no observation:
+  the measurement is then reported without a split rather than against content
+  that request never sent.
 - A send observation with no settled receipt (a failed attempt, an orphan) can
   never be used, because no measurement names it.
 - A checkpoint stored by `record_provider_context_checkpoint()` is *not* a

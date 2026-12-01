@@ -650,6 +650,30 @@ def _stop_parameter_summary(value: Any) -> dict[str, Any]:
     return {"configured": True, "count": len(values), "values": summaries}
 
 
+def _sent_messages_from_payload(
+    payload: Mapping[str, Any] | None,
+) -> list[dict[str, Any]] | None:
+    """Return the messages a final Provider payload actually carries.
+
+    Send-time composition telemetry must describe the request that is
+    physically submitted, which is the payload *after* outbound privacy
+    processing and any capacity rebuild - not the caller's pre-processing
+    message list.  A payload shape that carries no message list yields
+    ``None`` so the caller can report the measurement without a split
+    instead of splitting it against messages that were never sent.
+    """
+
+    if not isinstance(payload, Mapping):
+        return None
+    raw = payload.get("messages")
+    if not isinstance(raw, (list, tuple)):
+        return None
+    messages = [dict(item) for item in raw if isinstance(item, Mapping)]
+    # An empty list cannot explain a measured prompt either, so it is treated
+    # the same way as an absent one.
+    return messages or None
+
+
 def _effective_protocol_parameters(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Return only non-secret parameters that influence wire semantics."""
 
@@ -5837,15 +5861,23 @@ class OpenRouterAdapter(BaseBackend):
                     provider_attempt = provider_call_retry_count + 1
                     provider_recovery_kind = next_provider_recovery_kind
                     # Record the exact prompt this call is about to send, under
-                    # the identity its own usage receipt will carry.
-                    self._observe_sent_provider_context(
-                        messages=messages,
-                        request_id=str(request_id or ""),
-                        provider_request_id=self._provider_request_identity(
+                    # the identity its own usage receipt will carry.  The
+                    # composition is read back from the submitted payload, so a
+                    # privacy rewrite or a capacity rebuild is what the
+                    # measurement is split against.  When the payload shape
+                    # cannot be decomposed the observation is skipped: the
+                    # measurement then stands alone instead of being split
+                    # against messages this request never sent.
+                    submitted_messages = _sent_messages_from_payload(payload)
+                    if submitted_messages is not None:
+                        self._observe_sent_provider_context(
+                            messages=submitted_messages,
                             request_id=str(request_id or ""),
-                            serial=provider_attempt_serial,
-                        ),
-                    )
+                            provider_request_id=self._provider_request_identity(
+                                request_id=str(request_id or ""),
+                                serial=provider_attempt_serial,
+                            ),
+                        )
                     self._active_provider_wire_context = {
                         "request_id": str(request_id or ""),
                         "call_serial": provider_attempt_serial,
