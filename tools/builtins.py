@@ -223,6 +223,9 @@ def _execution_receipt(
     if diagnostics.get("pipe_drain_timed_out"):
         receipt["pipe_drain_timed_out"] = True
         receipt["pipe_drain_grace_s"] = diagnostics.get("pipe_drain_grace_s")
+    if diagnostics.get("deadline_expired_after_exit"):
+        # The child finished; only the drain outlived the deadline.
+        receipt["deadline_expired_after_exit"] = True
     return receipt
 
 
@@ -440,6 +443,7 @@ async def execute_shell(
     partial_state: dict[str, bytes] = {}
     output_counters: dict[str, int] = {}
     drain_diagnostics: dict[str, Any] = {}
+    deadline_cleanup: dict[str, Any] | None = None
     started_at = time.monotonic()
     try:
         invocation = resolve_shell_invocation(command, args.get("shell"))
@@ -473,7 +477,14 @@ async def execute_shell(
             done, _pending = await asyncio.wait(
                 {communicate_task}, timeout=timeout
             )
-            if communicate_task not in done:
+            # The deadline bounds the whole "wait for exit and then drain the
+            # pipes" task, but an inherited pipe handle can outlive the child.
+            # Which of the two ran out first is recorded, because only a child
+            # that is still running is an execution timeout.
+            exited_before_deadline = (
+                communicate_task not in done and proc.returncode is not None
+            )
+            if communicate_task not in done and not exited_before_deadline:
                 cleanup = await _shield_bash_cleanup(
                     _cleanup_bash_process(
                         proc,
@@ -509,7 +520,25 @@ async def execute_shell(
                         "foreground_cleanup": cleanup,
                     },
                 )
-            stdout, stderr = await communicate_task
+            if exited_before_deadline:
+                # The direct child already exited; only the drain outlived the
+                # deadline. Keep the real exit code and the bytes already read,
+                # mark the output incomplete, and stay inside the deadline
+                # instead of reporting a retryable timeout for an action that
+                # already ran.
+                deadline_cleanup = await _shield_bash_cleanup(
+                    _cleanup_bash_process(proc, communicate_task, pgid=pgid)
+                )
+                drain_diagnostics["deadline_expired_after_exit"] = True
+                if not drain_diagnostics.get("drains_complete"):
+                    drain_diagnostics["pipe_drain_timed_out"] = True
+                    drain_diagnostics["pipe_drain_grace_s"] = (
+                        _PIPE_DRAIN_GRACE_SECONDS
+                    )
+                stdout = partial_state.get("stdout_bytes") or b""
+                stderr = partial_state.get("stderr_bytes") or b""
+            else:
+                stdout, stderr = await communicate_task
 
         output_parts = []
         if stdout:
@@ -547,7 +576,9 @@ async def execute_shell(
             if not truncated:
                 result = result[:20000] + "\n...[output truncated]"
 
-        if _bash_group_alive(pgid):
+        if deadline_cleanup is not None:
+            completion_cleanup = deadline_cleanup
+        elif _bash_group_alive(pgid):
             completion_cleanup = await _shield_bash_cleanup(
                 _cleanup_bash_process(proc, communicate_task, pgid=pgid)
             )

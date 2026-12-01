@@ -323,6 +323,11 @@ async def bounded_communicate(proc, *, activity: ToolActivity | None = None,
             if diagnostics is not None:
                 diagnostics['pipe_drain_timed_out'] = True
                 diagnostics['pipe_drain_grace_s'] = grace
+        elif diagnostics is not None:
+            # Positive evidence that both pipes really reached EOF: a caller
+            # whose own deadline expired can then tell a finished drain from a
+            # truncated one instead of guessing.
+            diagnostics['drains_complete'] = True
 
         # Let asyncio settle the transport when the pipes really reached EOF.
         # When a grandchild still holds them the transport cannot settle;

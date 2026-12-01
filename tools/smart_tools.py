@@ -706,24 +706,36 @@ def _bash_outcome(
     # record "forced". Only the executor's own stop reason, or the trusted
     # historical timeout line, can say a deadline expired.
     stop_reason = str(details.get("stop_reason") or "").casefold()
-    cancelled = stop_reason == "cancelled" or first_line_lower.startswith(
-        "error: tool 'shell' cancelled"
-    ) or first_line_lower.startswith("error: tool 'bash' cancelled")
+    # A recorded stop reason is the executor's receipt for *this* call. The
+    # command's stdout is data: a log line that merely quotes "command timed
+    # out" or "cancelled" must not rewrite what happened. The historical lines
+    # are therefore only read for a legacy result that carries no receipt at
+    # all, and only when the executor already flagged the call as failed.
+    has_receipt = bool(stop_reason)
+    legacy_text = (not has_receipt) and raw_is_error
+    cancelled = stop_reason == "cancelled" or (
+        legacy_text
+        and first_line_lower.startswith(
+            ("error: tool 'shell' cancelled", "error: tool 'bash' cancelled")
+        )
+    )
     if cancelled:
         return SmartToolOutcome(
             status="failed",
             effect="unknown",
             error=SmartToolError("cancelled", _legacy_error_message(text), False),
         )
-    if stop_reason == "timeout" or first_line_lower.startswith(
-        "error: command timed out"
+    if stop_reason == "timeout" or (
+        legacy_text and first_line_lower.startswith("error: command timed out")
     ):
         return SmartToolOutcome(
             status="failed",
             effect="unknown",
             error=SmartToolError("timeout", _legacy_error_message(text), True),
         )
-    if first_line_lower.startswith("error: command blocked by policy"):
+    if not has_receipt and first_line_lower.startswith(
+        "error: command blocked by policy"
+    ):
         return SmartToolOutcome(
             status="failed",
             effect="no_change",
@@ -731,7 +743,7 @@ def _bash_outcome(
                 "permission_denied", _legacy_error_message(text), False
             ),
         )
-    if first_line_lower.startswith("error: no command provided"):
+    if not has_receipt and first_line_lower.startswith("error: no command provided"):
         return SmartToolOutcome(
             status="failed",
             effect="no_change",

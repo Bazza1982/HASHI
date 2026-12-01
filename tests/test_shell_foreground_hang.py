@@ -347,4 +347,87 @@ def test_forced_cleanup_alone_is_not_a_retryable_timeout():
     assert outcome.error is not None
     assert outcome.error.code == "timeout"
     assert outcome.error.retryable is True
+
+
+@pytest.mark.asyncio
+async def test_stdout_text_cannot_rewrite_the_recorded_stop_reason(tmp_path):
+    """The command's own output is data, not a verdict.
+
+    A log dump that quotes "Error: command timed out" or "cancelled" used to make
+    the classifier report a retryable timeout for a command that exited 0. The
+    executor's receipt decides; historical lines are only read for a legacy
+    result that carries no receipt at all.
+    """
+
+    from tools.registry import ToolRegistry
+
+    quoting = {
+        "timeout": (
+            "Write-Output 'Error: command timed out after 300s'"
+            if os.name == "nt"
+            else "printf 'Error: command timed out after 300s\\n'"
+        ),
+        "cancelled": (
+            "Write-Output \"Error: tool 'shell' cancelled\""
+            if os.name == "nt"
+            else "printf \"Error: tool 'shell' cancelled\\n\""
+        ),
+    }
+
+    registry = ToolRegistry(
+        allowed_tools=["shell"],
+        access_root=tmp_path,
+        workspace_dir=tmp_path,
+        secrets={},
+        tool_options={"smart_registry": {"enabled": True}},
+    )
+
+    for label, command in quoting.items():
+        result = await registry.execute("shell", {"command": command})
+        details = result.details
+        assert details["stop_reason"] == "completed", label
+        assert details["exit_code"] == 0, label
+        assert result.is_error is False, (label, details.get("smart_error"))
+        assert details["smart_status"] == "success", label
+        assert "smart_error" not in details, label
+
+
+@pytest.mark.asyncio
+async def test_deadline_that_only_cuts_the_drain_keeps_the_real_exit(tmp_path):
+    """A child that already exited must not be reported as a retryable timeout.
+
+    The deadline used to bound "wait for exit, then drain the pipes" as one
+    unit, so an inherited pipe handle that outlived a finished child turned a
+    zero exit into ``stop_reason=timeout`` and invited the caller to redo an
+    action that had already run.
+    """
+
+    script_path = tmp_path / "grandchild_pipe.py"
+    script_path.write_text(_grandchild_pipe_script(5.0), encoding="utf-8")
+
+    result = await execute_shell(
+        {"command": f"{sys.executable} {script_path}"},
+        workspace_dir=tmp_path,
+        timeout_default=1.0,
+    )
+    details = result.details
+
+    assert details["exit_code"] == 0
+    assert details["stop_reason"] == "completed"
+    assert details["deadline_expired_after_exit"] is True
+    assert details["pipe_drain_timed_out"] is True
+    assert "parent-exited" in (details.get("partial_output") or "")
+    # The call never waited out the orphan that was holding the pipe open.
+    assert details["elapsed_ms"] < 4000
+
+    _spec, outcome = adapt_legacy_result(
+        "shell",
+        output=result.output,
+        raw_is_error=False,
+        details=details,
+    )
+    assert outcome.error is None
+    assert outcome.status != "failed"
+
+    await asyncio.sleep(0.2)  # the deadline path swept the orphan with the tree
 # HASHI-Fingerprint: hfp_7954c6a0189549e08c644e4e3ce9f694
