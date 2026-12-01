@@ -174,11 +174,10 @@ async def execute_hashi_scheduler_tool(
                 payload=payload,
             )
         elif tool_name == "hashi_scheduler_delete":
-            if args.get("authorization") != "explicit_user_authorization":
-                return (
-                    "Error: hashi_scheduler_delete requires explicit authorization for "
-                    "this exact task"
-                )
+            # Eligibility is the server's decision: it knows the persisted
+            # provenance of the task, this tool does not.  The marker is
+            # forwarded when supplied and omitted otherwise; the API answers
+            # explicit_confirmation_required for anything that is not self-scope.
             job_id = str(args.get("job_id") or "").strip()
             if not job_id:
                 return "Error: hashi_scheduler_delete requires job_id"
@@ -192,15 +191,18 @@ async def execute_hashi_scheduler_tool(
             revision = (snapshot.get("status") or {}).get("deletion_revision")
             if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
                 return "Error: HASHI Scheduler deletion requires an authenticated task snapshot"
+            delete_body = {
+                "kind": str(args.get("kind") or "").strip().lower(),
+                "requested_by": "hashi_tool_gateway",
+                "expected_revision": revision,
+            }
+            marker = str(args.get("authorization") or "").strip()
+            if marker:
+                delete_body["authorization"] = marker
             status, payload = await request_json(
                 "DELETE",
                 f"{base_url}/api/agents/{encoded_agent}/scheduler/jobs/{quote(job_id, safe='')}",
-                payload={
-                    "kind": str(args.get("kind") or "").strip().lower(),
-                    "requested_by": "hashi_tool_gateway",
-                    "authorization": "explicit_user_authorization",
-                    "expected_revision": revision,
-                },
+                payload=delete_body,
             )
         else:
             return f"Error: unsupported HASHI Scheduler tool '{tool_name}'"

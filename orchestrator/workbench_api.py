@@ -190,6 +190,9 @@ from orchestrator.multimodal_contract import (
 from orchestrator.pathing import BridgePaths, resolve_instance_id, resolve_path_value
 from orchestrator.service_endpoints import ServiceEndpointError, select_service_bind_host
 from orchestrator.scheduler_self_scope import (
+    CREATED_VIA_AGENT_TOOL_GATEWAY,
+    CREATED_VIA_FIELD,
+    CREATED_VIA_MANAGEMENT,
     SelfScopeDeleteLimiter,
     resolve_policy as resolve_scheduler_self_scope_policy,
     self_scope_applies,
@@ -16014,6 +16017,13 @@ class WorkbenchApiServer:
                     action=action,
                     note=note,
                     loop_meta=loop_meta,
+                    # Trusted provenance: only a scoped Agent tool-gateway Run can
+                    # create a heartbeat the Agent may later close by itself.
+                    created_via=(
+                        CREATED_VIA_AGENT_TOOL_GATEWAY
+                        if binding is not None
+                        else CREATED_VIA_MANAGEMENT
+                    ),
                 ))
             else:
                 exit_condition = str(payload.get("exit_condition") or "").strip()
@@ -16132,8 +16142,8 @@ class WorkbenchApiServer:
             payload = await request.json()
         except Exception:
             payload = {}
-        if not isinstance(payload, dict) or payload.get("authorization") != "explicit_user_authorization":
-            return web.json_response({"ok": False, "error": "explicit confirmation required"}, status=403)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False, "error": "request body must be an object"}, status=400)
         kind = str(payload.get("kind") or "").strip().lower()
         job_id = str(request.match_info.get("job_id") or "").strip()
         revision = payload.get("expected_revision")
@@ -16166,10 +16176,33 @@ class WorkbenchApiServer:
                 )
             mode, mode_source = self._scheduler_self_heartbeat_cancel_policy(runtime)
             self_scope = self_scope_applies(
-                kind=kind, caller_agent=agent_name, job_owner=job_owner, mode=mode,
+                kind=kind,
+                caller_agent=agent_name,
+                job_owner=job_owner,
+                mode=mode,
+                created_via=str(job.get(CREATED_VIA_FIELD) or ""),
             )
             if self_scope:
                 policy_source = f"{mode_source}:{mode}"
+        # The per-call user-request marker is the Agent-facing gate for every
+        # deletion the Agent is not entitled to close by itself.  Eligibility is
+        # decided here, by the server, from the persisted provenance - never by
+        # the caller's claim.  Self-scope heartbeats need no marker.
+        if not self_scope and payload.get("authorization") != "explicit_user_authorization":
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error_code": "explicit_confirmation_required",
+                    "error": "explicit confirmation required",
+                    "message": (
+                        "Deleting this task needs an explicit user request for this exact task. "
+                        "Only a heartbeat this Agent created may be closed without one; "
+                        "operator-created heartbeats, cron, nudge and other Agents' tasks keep "
+                        "the owner decision."
+                    ),
+                },
+                status=403,
+            )
         scope = dict(operation="activity.scheduler.delete", agent_id=agent_name, kind=kind,
                      job_id=job_id, expected_revision=revision, only_disabled=only_disabled)
         if self_scope and not self._scheduler_self_scope_limiter.allow(agent_name, kind, job_id):

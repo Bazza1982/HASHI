@@ -36,7 +36,13 @@ def _task(job_id: str, agent: str, **extra) -> dict:
     return job
 
 
-def _server(tmp_path):
+#: The provenance the Agent tool gateway writes.  Only tasks carrying it may be
+#: closed by the Agent itself.
+SELF_CREATED = {"created_via": "agent_tool_gateway"}
+OPERATOR_CREATED = {"created_via": "management"}
+
+
+def _server(tmp_path, *, momo_heartbeat=None):
     tasks_path = tmp_path / "tasks.json"
     tasks_path.write_text(
         json.dumps(
@@ -44,8 +50,8 @@ def _server(tmp_path):
                 "crons": [{"id": OWNED_CRON, "agent": "momo", "enabled": True, "schedule": "0 9 * * *",
                            "prompt": "send report"}],
                 "heartbeats": [
-                    _task(MOMO_HEARTBEAT, "momo"),
-                    _task(OTHER_HEARTBEAT, "lily"),
+                    momo_heartbeat or _task(MOMO_HEARTBEAT, "momo", **SELF_CREATED),
+                    _task(OTHER_HEARTBEAT, "lily", **SELF_CREATED),
                 ],
                 "nudges": [],
             }
@@ -101,8 +107,12 @@ class _AuditCapture:
         self.events.append(event)
 
 
-async def _delete_through_tool(server, runtime, tmp_path, *, kind, job_id):
-    """Exercise the real Agent path: tool -> status -> authenticated DELETE."""
+async def _delete_through_tool(server, runtime, tmp_path, *, kind, job_id, marker=True):
+    """Exercise the real Agent path: tool -> status -> authenticated DELETE.
+
+    ``marker=False`` sends exactly what an Agent would send when closing its own
+    heartbeat: no ``authorization`` argument at all.
+    """
     binding = active_run(server)
     async with TestServer(server.app) as upstream:
         url = str(upstream.make_url("")).rstrip("/")
@@ -120,10 +130,10 @@ async def _delete_through_tool(server, runtime, tmp_path, *, kind, job_id):
                 "workbench_api_base_url": url,
             },
         )
-        return await registry.execute(
-            "hashi_scheduler_delete",
-            {"job_id": job_id, "kind": kind, "authorization": "explicit_user_authorization"},
-        )
+        arguments = {"job_id": job_id, "kind": kind}
+        if marker:
+            arguments["authorization"] = "explicit_user_authorization"
+        return await registry.execute("hashi_scheduler_delete", arguments)
 
 
 def test_policy_resolution_prefers_agent_then_instance_then_default():
@@ -147,13 +157,20 @@ def test_policy_resolution_prefers_agent_then_instance_then_default():
 
 
 def test_self_scope_only_covers_an_exact_heartbeat_owner_match():
-    assert self_scope_applies(kind="heartbeat", caller_agent="momo", job_owner="momo", mode="normal")
-    assert self_scope_applies(kind="HEARTBEAT", caller_agent="Momo", job_owner="momo", mode="normal")
-    assert not self_scope_applies(kind="heartbeat", caller_agent="momo", job_owner="lily", mode="normal")
-    assert not self_scope_applies(kind="cron", caller_agent="momo", job_owner="momo", mode="normal")
-    assert not self_scope_applies(kind="nudge", caller_agent="momo", job_owner="momo", mode="normal")
-    assert not self_scope_applies(kind="heartbeat", caller_agent="momo", job_owner="momo", mode="restricted")
-    assert not self_scope_applies(kind="heartbeat", caller_agent="", job_owner="", mode="normal")
+    own = {"kind": "heartbeat", "caller_agent": "momo", "job_owner": "momo", "mode": "normal",
+           "created_via": "agent_tool_gateway"}
+    assert self_scope_applies(**own)
+    assert self_scope_applies(**{**own, "kind": "HEARTBEAT", "caller_agent": "Momo"})
+    assert not self_scope_applies(**{**own, "job_owner": "lily"})
+    assert not self_scope_applies(**{**own, "kind": "cron"})
+    assert not self_scope_applies(**{**own, "kind": "nudge"})
+    assert not self_scope_applies(**{**own, "mode": "restricted"})
+    assert not self_scope_applies(**{**own, "caller_agent": "", "job_owner": ""})
+    # Provenance is what separates "the Agent made this" from "an operator made
+    # this for the Agent"; the owner field alone is identical in both cases.
+    assert not self_scope_applies(**{**own, "created_via": "management"})
+    assert not self_scope_applies(**{**own, "created_via": ""})
+    assert not self_scope_applies(kind="heartbeat", caller_agent="momo", job_owner="momo", mode="normal")
 
 
 def test_rate_limiter_is_bounded_by_window_and_key_count():
@@ -176,7 +193,11 @@ async def test_normal_mode_closes_the_agents_own_heartbeat_without_an_owner_deci
     server.audit_writer = audit
     assert _approval_count(server) == 0
 
-    result = await _delete_through_tool(server, runtime, tmp_path, kind="heartbeat", job_id=MOMO_HEARTBEAT)
+    # No authorization marker and no human confirmation: this is the
+    # self-service contract the card asks for.
+    result = await _delete_through_tool(
+        server, runtime, tmp_path, kind="heartbeat", job_id=MOMO_HEARTBEAT, marker=False
+    )
 
     assert not result.is_error, result.output
     payload = json.loads(result.output)
@@ -197,6 +218,94 @@ async def test_normal_mode_closes_the_agents_own_heartbeat_without_an_owner_deci
     assert recorded[0].context["policy_source"] == "default:normal"
     assert recorded[0].context["expected_revision"]
     assert recorded[0].context["run_id"]
+
+
+@pytest.mark.asyncio
+async def test_an_operator_created_heartbeat_keeps_the_owner_decision(tmp_path):
+    """The persisted owner field cannot prove who wrote the task."""
+
+    server, runtime = _server(
+        tmp_path, momo_heartbeat=_task(MOMO_HEARTBEAT, "momo", **OPERATOR_CREATED)
+    )
+
+    result = await _delete_through_tool(
+        server, runtime, tmp_path, kind="heartbeat", job_id=MOMO_HEARTBEAT, marker=False
+    )
+
+    assert result.is_error, result.output
+    # A task the Agent may not close by itself needs the per-call user marker
+    # before an owner decision is even considered.
+    assert "explicit_confirmation_required" in result.output
+    assert runtime.skill_manager.get_job("heartbeat", MOMO_HEARTBEAT) is not None
+    assert _approval_count(server) == 0
+
+
+@pytest.mark.asyncio
+async def test_operator_created_heartbeat_with_the_marker_reaches_the_owner_decision(tmp_path):
+    server, runtime = _server(
+        tmp_path, momo_heartbeat=_task(MOMO_HEARTBEAT, "momo", **OPERATOR_CREATED)
+    )
+
+    result = await _delete_through_tool(
+        server, runtime, tmp_path, kind="heartbeat", job_id=MOMO_HEARTBEAT
+    )
+
+    assert result.is_error, result.output
+    assert "approval_required" in result.output
+    assert runtime.skill_manager.get_job("heartbeat", MOMO_HEARTBEAT) is not None
+    assert _approval_count(server) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeat_without_provenance_keeps_the_owner_decision(tmp_path):
+    """Tasks persisted before the marker existed are never treated as self-created."""
+
+    server, runtime = _server(tmp_path, momo_heartbeat=_task(MOMO_HEARTBEAT, "momo"))
+
+    result = await _delete_through_tool(server, runtime, tmp_path, kind="heartbeat", job_id=MOMO_HEARTBEAT)
+
+    assert result.is_error, result.output
+    assert "approval_required" in result.output
+    assert runtime.skill_manager.get_job("heartbeat", MOMO_HEARTBEAT) is not None
+
+
+@pytest.mark.asyncio
+async def test_cron_without_the_marker_is_refused_as_a_missing_confirmation(tmp_path):
+    """A policy refusal and a validation failure must not share one error."""
+
+    server, runtime = _server(tmp_path)
+
+    result = await _delete_through_tool(server, runtime, tmp_path, kind="cron", job_id=OWNED_CRON, marker=False)
+
+    assert result.is_error, result.output
+    assert "explicit_confirmation_required" in result.output
+    assert "approval_required" not in result.output
+    assert runtime.skill_manager.get_job("cron", OWNED_CRON) is not None
+
+
+def test_creation_provenance_records_who_wrote_the_definitions(tmp_path):
+    """The Agent tool gateway and the management API write different provenance."""
+
+    manager = SkillManager(tmp_path, tmp_path / "tasks.json")
+
+    agent_job = manager.upsert_heartbeat_job(
+        task_id="agent-made", agent_name="momo", interval_seconds=60, prompt="poll",
+        created_via="agent_tool_gateway",
+    )
+    operator_job = manager.upsert_heartbeat_job(
+        task_id="operator-made", agent_name="momo", interval_seconds=60, prompt="poll",
+        created_via="management",
+    )
+
+    assert agent_job["created_via"] == "agent_tool_gateway"
+    assert operator_job["created_via"] == "management"
+
+    # An operator taking the task over resets the self-scope eligibility.
+    manager.upsert_heartbeat_job(
+        task_id="agent-made", agent_name="momo", interval_seconds=60, prompt="poll",
+        created_via="management",
+    )
+    assert manager.get_job("heartbeat", "agent-made")["created_via"] == "management"
 
 
 @pytest.mark.asyncio

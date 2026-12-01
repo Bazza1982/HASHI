@@ -12,7 +12,15 @@ gate:
     the per-Agent rate limit all still apply.  This is the default because an
     Agent that cannot close its own scratch heartbeat accumulates empty wake-ups
     forever; the scope is narrow enough (``kind=heartbeat``, exact owner match,
-    tool-credential binding) that it grants nothing beyond that case.
+    ``created_via`` provenance, tool-credential binding) that it grants
+    nothing beyond that case.
+
+Provenance matters: the persisted ``agent`` field only says whose task it is,
+and the management API writes that same field when an operator creates a
+heartbeat *for* an Agent.  Self-scope therefore also requires
+``created_via == agent_tool_gateway``, which only the Agent tool gateway can
+write.  Heartbeats created by an operator, or persisted before this marker
+existed, keep the owner-decision path.
 
 ``restricted``
     The pre-fix behaviour: an owner decision is required even for the Agent's
@@ -43,6 +51,14 @@ SOURCE_INSTANCE = "instance"
 SOURCE_DEFAULT = "default"
 SOURCE_AGENT_INVALID = "agent_invalid"
 SOURCE_INSTANCE_INVALID = "instance_invalid"
+
+#: Provenance written by the Agent tool gateway only.  An operator creating a
+#: heartbeat through the management API gets ``CREATED_VIA_MANAGEMENT`` even
+#: though the persisted ``agent`` field is the same, so that field alone can
+#: never be read as "the Agent created this".
+CREATED_VIA_AGENT_TOOL_GATEWAY = "agent_tool_gateway"
+CREATED_VIA_MANAGEMENT = "management"
+CREATED_VIA_FIELD = "created_via"
 
 
 def _declared_mode(container: Any) -> Any:
@@ -92,11 +108,19 @@ def self_scope_applies(
     caller_agent: str,
     job_owner: str,
     mode: str,
+    created_via: str = "",
 ) -> bool:
-    """True only for a heartbeat whose owner is exactly the calling Agent."""
+    """True only for a heartbeat this Agent created and still owns.
+
+    ``created_via`` is the persisted provenance written at creation time.  An
+    empty or unknown value means "source unknown" (operator-created, or a task
+    persisted before the marker existed) and always keeps the owner decision.
+    """
     if mode != SELF_HEARTBEAT_CANCEL_NORMAL:
         return False
     if (kind or "").strip().lower() != "heartbeat":
+        return False
+    if (created_via or "").strip().casefold() != CREATED_VIA_AGENT_TOOL_GATEWAY:
         return False
     caller = (caller_agent or "").strip()
     owner = (job_owner or "").strip()

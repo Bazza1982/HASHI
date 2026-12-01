@@ -29,6 +29,7 @@ from orchestrator.her_v2.request_policy import (
     job_effort_policy,
 )
 from orchestrator.job_ownership import ownership_mismatch_label
+from orchestrator.scheduler_self_scope import CREATED_VIA_FIELD
 from orchestrator.timezone_policy import (
     UTC_TIMEZONE_NAME,
     canonical_timezone_name,
@@ -1574,6 +1575,7 @@ class SkillManager:
         action: str = "enqueue_prompt",
         note: str = "",
         loop_meta: dict[str, Any] | None = None,
+        created_via: str | None = None,
     ) -> dict[str, Any]:
         """Create or update one Agent-owned interval heartbeat.
 
@@ -1623,6 +1625,13 @@ class SkillManager:
                 "updated_at": now,
             }
         )
+        # Provenance for the self-scope cancellation policy: it records who wrote
+        # this definition, so an operator-created heartbeat can never be mistaken
+        # for one the Agent created.  Repeated writes overwrite it, so an
+        # operator taking the task over resets the self-scope eligibility.
+        provenance = str(created_via or "").strip()
+        if provenance:
+            job[CREATED_VIA_FIELD] = provenance
         if loop_meta is not None:
             if not isinstance(loop_meta, dict):
                 raise ValueError("loop_meta must be an object")
@@ -1939,3 +1948,4 @@ class SkillManager:
             f"Active mode is now OFF. Proactive heartbeat disabled and interval reset to "
             f"{self.ACTIVE_HEARTBEAT_DEFAULT_MINUTES} min."
         )
+# HASHI-Fingerprint: hfp_f56222858fd64881bcd9cf4895a2ba02
