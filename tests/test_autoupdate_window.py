@@ -1,0 +1,585 @@
+"""``/autoupdate``: the window, the idle estimate, the ledger and the command.
+
+Nothing here touches git, the release tool, Windows or a real reboot: the two
+seams that would (``read_head``/``target_commit_and_core_change`` and
+``_prepare_release``) are replaced, and the reboot is a recording fake.  The
+command surface itself (registry, scope table, catalog, panel boundary) is the
+real one, so those assertions are not simulations.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from orchestrator import autoupdate_window as window
+from orchestrator import ui_language
+from orchestrator.command_registry import load_runtime_commands
+from orchestrator.command_scopes import SCOPE_GLOBAL, build_command_catalog
+from orchestrator.commands import autoupdate as autoupdate_command
+
+UTC = timezone.utc
+AUTHORIZED_ID = 11
+
+
+def _epoch(year: int, month: int, day: int, hour: int, minute: int) -> float:
+    return datetime(year, month, day, hour, minute, tzinfo=UTC).timestamp()
+
+
+# ── window arithmetic ────────────────────────────────────────────────────────
+
+
+def test_parse_hhmm_accepts_real_times_only() -> None:
+    assert window.parse_hhmm("0010") == 10
+    assert window.parse_hhmm("0530") == 330
+    assert window.parse_hhmm("2330") == 23 * 60 + 30
+    assert window.parse_hhmm("010") == 10
+    assert window.parse_hhmm("2400") is None
+    assert window.parse_hhmm("0090") is None
+    assert window.parse_hhmm("12:30") is None
+    assert window.parse_hhmm("") is None
+    assert window.parse_hhmm(None) is None
+
+
+def test_boundary_rule_is_start_inside_end_outside() -> None:
+    start, end = window.parse_hhmm("0010"), window.parse_hhmm("0530")
+    assert window.window_contains(start, end, 0) is False          # 00:00
+    assert window.window_contains(start, end, 10) is True          # 00:10 exactly
+    assert window.window_contains(start, end, 5 * 60 + 29) is True  # 05:29
+    assert window.window_contains(start, end, 5 * 60 + 30) is False  # 05:30 exactly
+
+
+def test_window_crossing_midnight_is_one_window() -> None:
+    start, end = window.parse_hhmm("2330"), window.parse_hhmm("0130")
+    assert window.window_contains(start, end, 23 * 60 + 30) is True   # 23:30
+    assert window.window_contains(start, end, 30) is True             # 00:30
+    assert window.window_contains(start, end, 60 + 29) is True        # 01:29
+    assert window.window_contains(start, end, 60 + 30) is False       # 01:30
+    assert window.window_contains(start, end, 12 * 60) is False       # 12:00
+
+
+def test_zero_length_window_never_matches() -> None:
+    start = end = window.parse_hhmm("0300")
+    for minute in range(0, 24 * 60, 37):
+        assert window.window_contains(start, end, minute) is False
+
+
+def test_crossing_window_belongs_to_the_day_it_opened() -> None:
+    start, end = window.parse_hhmm("2330"), window.parse_hhmm("0130")
+    after_midnight = datetime(2026, 12, 2, 0, 30, tzinfo=UTC)
+    before_midnight = datetime(2026, 12, 1, 23, 45, tzinfo=UTC)
+    assert window.window_instance_key(start, end, after_midnight) == "2026-12-01"
+    assert window.window_instance_key(start, end, before_midnight) == "2026-12-01"
+    # The next night is a different window instance.
+    next_night = datetime(2026, 12, 2, 23, 45, tzinfo=UTC)
+    assert window.window_instance_key(start, end, next_night) == "2026-12-02"
+
+
+def test_next_window_start_rolls_forward() -> None:
+    start = window.parse_hhmm("0010")
+    midday = _epoch(2026, 12, 1, 12, 0)
+    assert window.next_window_start_epoch(start, midday, "UTC") == _epoch(
+        2026, 12, 2, 0, 10
+    )
+    early = _epoch(2026, 12, 1, 0, 1)
+    assert window.next_window_start_epoch(start, early, "UTC") == _epoch(
+        2026, 12, 1, 0, 10
+    )
+
+
+def test_idle_gap_is_unbounded_without_a_scheduled_job() -> None:
+    assert window.idle_gap_seconds(None, 1_000.0) == float("inf")
+    assert window.idle_gap_seconds(1_600.0, 1_000.0) == 600.0
+    assert window.idle_gap_seconds(900.0, 1_000.0) == 0.0
+
+
+# ── the ledger ───────────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def home(tmp_path) -> Path:
+    return tmp_path / "home"
+
+
+def test_settings_persist_and_survive_a_restart(home: Path) -> None:
+    path = window.state_path(home)
+    window.configure(path, start=10, end=330, timezone_name="UTC", actor="t")
+    # A fresh read models the next process: the window is still there.
+    settings = window.read_settings(path)
+    assert settings["enabled"] is True
+    assert (settings["start_text"], settings["end_text"]) == ("0010", "0530")
+    assert settings["timezone"] == "UTC"
+    assert window.read_settings(path)["raw"]["version"] == window.STATE_VERSION
+
+
+def test_disabling_keeps_the_window_definition(home: Path) -> None:
+    path = window.state_path(home)
+    window.configure(path, start=23 * 60 + 30, end=90, timezone_name="UTC")
+    window.disable(path)
+    settings = window.read_settings(path)
+    assert settings["enabled"] is False
+    assert settings["start_text"] == "2330"
+    assert settings["end_text"] == "0130"
+
+
+def test_unreadable_ledger_is_absent_not_a_default_window(home: Path) -> None:
+    path = window.state_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    assert window.read_settings(path)["enabled"] is False
+
+
+# ── the decision ─────────────────────────────────────────────────────────────
+
+
+class _Kernel:
+    """The smallest Core surface ``tick`` is allowed to depend on."""
+
+    def __init__(
+        self,
+        home: Path,
+        *,
+        next_start: float | None,
+        busy: bool = False,
+        request_accepted: bool = True,
+    ) -> None:
+        self.global_config = SimpleNamespace(
+            project_root=str(home / "code"),
+            bridge_home=str(home),
+            instance_id="probe",
+            timezone="UTC",
+        )
+        self.scheduler = SimpleNamespace(
+            next_start_estimate=lambda now=None: next_start,
+            any_runtime_busy=lambda: busy,
+        )
+        self.reboot_manager = SimpleNamespace(active_operation=None)
+        self.is_stopping = False
+        self._restart_request = None
+        self.reboots: list[dict] = []
+        self._accepted = request_accepted
+
+    async def request_reboot(self, **request: object) -> dict:
+        self.reboots.append(dict(request))
+        if not self._accepted:
+            return {"accepted": False, "reason": "busy"}
+        return {"accepted": True, "waiting": False, "operation": "op-1"}
+
+
+@pytest.fixture()
+def seams(monkeypatch):
+    """Replace the two side effects: source inspection and the release step."""
+
+    calls: dict[str, list] = {"prepare": [], "target": []}
+    state: dict[str, object] = {
+        "head": "a" * 40,
+        "target": "b" * 40,
+        "core": (),
+        "unknown": "",
+        "prepare_error": None,
+    }
+
+    def _head(root):  # noqa: ANN001
+        return str(state["head"])
+
+    def _target(root, remote="origin", branch="main"):  # noqa: ANN001
+        calls["target"].append((str(root), remote, branch))
+        target = state["target"]
+        return (
+            None if target is None else str(target),
+            tuple(state["core"]),
+            str(state["unknown"]),
+        )
+
+    def _prepare(root, home, instance):  # noqa: ANN001
+        calls["prepare"].append((str(root), str(home), instance))
+        if state["prepare_error"] is not None:
+            raise state["prepare_error"]
+        return {"target_commit": str(state["target"]), "state": "ready_to_reboot"}
+
+    monkeypatch.setattr(window, "read_head", _head)
+    monkeypatch.setattr(window, "target_commit_and_core_change", _target)
+    monkeypatch.setattr(window, "_prepare_release", _prepare)
+    return SimpleNamespace(calls=calls, state=state)
+
+
+async def _tick(kernel, home: Path, at: float) -> dict | None:
+    return await window.tick(kernel, clock=lambda: at)
+
+
+def _enable(home: Path, *, start: str = "0010", end: str = "0530") -> Path:
+    path = window.state_path(home)
+    window.configure(
+        path,
+        start=window.parse_hhmm(start),
+        end=window.parse_hhmm(end),
+        timezone_name="UTC",
+    )
+    return path
+
+
+@pytest.mark.asyncio
+async def test_outside_the_window_nothing_happens(home: Path, seams) -> None:
+    _enable(home)
+    kernel = _Kernel(home, next_start=None)
+    assert await _tick(kernel, home, _epoch(2026, 12, 2, 6, 0)) is None
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+
+
+@pytest.mark.asyncio
+async def test_agents_busy_are_waited_out_and_recorded(home: Path, seams) -> None:
+    path = _enable(home)
+    kernel = _Kernel(home, next_start=None, busy=True)
+    assert await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0)) is None
+    assert seams.calls["prepare"] == []
+    assert window.read_settings(path)["pending"]["reason"] == window.SKIP_AGENTS_BUSY
+
+
+@pytest.mark.asyncio
+async def test_a_short_gap_is_not_an_upgrade_window(home: Path, seams) -> None:
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    kernel = _Kernel(home, next_start=at + 5 * 60)
+    assert await _tick(kernel, home, at) is None
+    assert seams.calls["prepare"] == []
+    assert window.read_settings(path)["pending"]["reason"] == window.SKIP_NO_IDLE_WINDOW
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeat_every_20_minutes_still_leaves_a_gap(home: Path, seams) -> None:
+    """The card's case: a 20-minute heartbeat must not veto a 15-minute gap."""
+
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    heartbeat = at + 20 * 60
+    kernel = _Kernel(home, next_start=heartbeat)
+    detail = await _tick(kernel, home, at)
+    assert detail is not None and detail["status"] == window.STATUS_COMPLETED
+    assert seams.calls["prepare"] == [
+        (str(home / "code"), str(home), "probe")
+    ]
+    assert kernel.reboots and kernel.reboots[0]["mode"] == "max"
+    assert kernel.reboots[0]["agent_name"] == window.REBOOT_SOURCE
+    assert "restart" not in kernel.reboots[0]
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert (record["from_commit"], record["to_commit"]) == ("a" * 40, "b" * 40)
+
+
+@pytest.mark.asyncio
+async def test_one_window_runs_at_most_one_upgrade(home: Path, seams) -> None:
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    kernel = _Kernel(home, next_start=None)
+    await _tick(kernel, home, at)
+    await _tick(kernel, home, at + 60)
+    await _tick(kernel, home, at + 600)
+    assert len(seams.calls["prepare"]) == 1
+    assert len(kernel.reboots) == 1
+
+    # The next night is a new window instance and may run again.
+    tomorrow = _epoch(2026, 12, 3, 1, 0)
+    await _tick(kernel, home, tomorrow)
+    assert len(seams.calls["prepare"]) == 2
+    assert window.read_settings(path)["last_window"] == "2026-12-03"
+
+
+@pytest.mark.asyncio
+async def test_a_crossing_window_runs_once_across_midnight(home: Path, seams) -> None:
+    _enable(home, start="2330", end="0130")
+    kernel = _Kernel(home, next_start=None)
+    await _tick(kernel, home, _epoch(2026, 12, 1, 23, 40))
+    await _tick(kernel, home, _epoch(2026, 12, 2, 0, 40))
+    assert len(seams.calls["prepare"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_update_that_would_move_core_is_refused(home: Path, seams) -> None:
+    path = _enable(home)
+    seams.state["core"] = ("orchestrator/runtime_contract.py",)
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_REFUSED_CORE
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert record["status"] == window.STATUS_REFUSED_CORE
+    assert record["core_paths"] == ["orchestrator/runtime_contract.py"]
+
+
+@pytest.mark.asyncio
+async def test_already_current_source_does_not_deploy_or_restart(home: Path, seams) -> None:
+    path = _enable(home)
+    seams.state["target"] = seams.state["head"]
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_UP_TO_DATE
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    assert window.read_settings(path)["raw"]["last_run"]["status"] == (
+        window.STATUS_UP_TO_DATE
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_target_is_a_failure_not_a_deploy(home: Path, seams) -> None:
+    _enable(home)
+    seams.state["target"] = None
+    seams.state["unknown"] = "git fetch failed"
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "git fetch failed"
+    assert seams.calls["prepare"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_preparation_is_reported_and_not_retried(home: Path, seams) -> None:
+    path = _enable(home)
+    error = RuntimeError("worktree dirty")
+    error.phase = "stage_verify"  # type: ignore[attr-defined]
+    seams.state["prepare_error"] = error
+    kernel = _Kernel(home, next_start=None)
+    at = _epoch(2026, 12, 2, 1, 0)
+    detail = await _tick(kernel, home, at)
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "stage_verify"
+    assert kernel.reboots == []
+    # No retry loop inside the window, however long it stays open.
+    await _tick(kernel, home, at + 300)
+    assert len(seams.calls["prepare"]) == 1
+    assert window.read_settings(path)["raw"]["last_run"]["status"] == (
+        window.STATUS_DEPLOY_FAILED
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_reboot_is_reported_as_such(home: Path, seams) -> None:
+    path = _enable(home)
+    kernel = _Kernel(home, next_start=None, request_accepted=False)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_REBOOT_FAILED
+    assert detail["reason"] == "busy"
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert record["status"] == window.STATUS_REBOOT_FAILED
+    assert record["to_commit"] == "b" * 40
+
+
+@pytest.mark.asyncio
+async def test_a_window_that_closed_unused_is_recorded_and_not_made_up(
+    home: Path, seams
+) -> None:
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    kernel = _Kernel(home, next_start=at + 60)  # never a 15-minute gap
+    await _tick(kernel, home, at)
+    assert window.read_settings(path)["pending"]["reason"] == window.SKIP_NO_IDLE_WINDOW
+
+    # The window closes; the next tick after it records "not executed".
+    after = _epoch(2026, 12, 2, 6, 0)
+    assert await _tick(kernel, home, after) is None
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert record["status"] == window.STATUS_SKIPPED
+    assert record["reason"] == window.SKIP_NO_IDLE_WINDOW
+
+    # Re-entering the same window instance later (clock correction) never
+    # turns it into a late upgrade.
+    await _tick(kernel, home, _epoch(2026, 12, 2, 5, 0))
+    assert seams.calls["prepare"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_claim_left_by_a_crash_is_not_replayed(home: Path, seams) -> None:
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    window._write_last_run(
+        path,
+        window="2026-12-02",
+        status=window.STATUS_RUNNING,
+        detail={"started_at": at},
+        now=at,
+    )
+    kernel = _Kernel(home, next_start=None)
+    await _tick(kernel, home, at + 30)
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+
+
+@pytest.mark.asyncio
+async def test_the_watcher_stops_when_cancelled(home: Path, seams, monkeypatch) -> None:
+    task = asyncio.create_task(window.watch(_Kernel(home, next_start=None)))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_the_core_service_manager_owns_the_watcher(home: Path) -> None:
+    """The loop is started once, by the Core startup path, and cancels cleanly."""
+
+    from orchestrator.service_manager import ServiceManager
+
+    kernel = SimpleNamespace(
+        global_config=SimpleNamespace(bridge_home=str(home), timezone="UTC"),
+        scheduler=None,
+    )
+    manager = ServiceManager(kernel)
+    manager.start_autoupdate_watcher()
+    task = kernel.autoupdate_task
+    assert task.get_name() == "autoupdate-window"
+    manager.start_autoupdate_watcher()  # idempotent: one loop per instance
+    assert kernel.autoupdate_task is task
+    await asyncio.sleep(0)
+    await manager.stop_autoupdate_watcher()
+    assert task.cancelled() or task.done()
+    assert kernel.autoupdate_task is None
+
+
+# ── the command surface ──────────────────────────────────────────────────────
+
+
+class _FakeRuntime:
+    def __init__(self, *, authorized_id: int = AUTHORIZED_ID, home: Path) -> None:
+        self.name = "autoupdate-probe"
+        self.authorized_id = authorized_id
+        self.global_config = SimpleNamespace(
+            timezone="UTC", bridge_home=str(home), instance_id="probe"
+        )
+        self.sent: list[str] = []
+
+    async def _reply_text(self, update, text, **_kwargs):  # noqa: ANN001
+        self.sent.append(str(text))
+
+    def _is_authorized_user(self, user_id) -> bool:  # noqa: ANN001
+        return user_id == self.authorized_id
+
+
+def _update(*, user_id: int = AUTHORIZED_ID) -> SimpleNamespace:
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        effective_chat=SimpleNamespace(id=1),
+    )
+
+
+def _context(*args: str) -> SimpleNamespace:
+    return SimpleNamespace(args=list(args))
+
+
+def test_autoupdate_is_an_instance_wide_command_with_panel_actions() -> None:
+    commands = {command.name: command for command in load_runtime_commands()}
+    assert "autoupdate" in commands
+    command = commands["autoupdate"]
+    assert command.scope == SCOPE_GLOBAL
+    assert command.panel_visible is True
+    catalog = build_command_catalog(runtime_commands=load_runtime_commands())
+    row = {item["name"]: item for item in catalog["commands"]}["autoupdate"]
+    assert row["scope"] == SCOPE_GLOBAL
+    assert [action["command_template"] for action in row["actions"]["global"]] == [
+        "/autoupdate",
+        "/autoupdate off",
+    ]
+    assert "autoupdate" not in catalog["panels"]["agent"]
+
+
+@pytest.mark.asyncio
+async def test_setting_the_window_states_what_was_set(home: Path) -> None:
+    runtime = _FakeRuntime(home=home)
+    result = await autoupdate_command.autoupdate_command(
+        runtime, _update(), _context("0010", "0530")
+    )
+    assert result["ok"] is True
+    text = runtime.sent[-1]
+    assert "0010" in text and "0530" in text and "UTC" in text
+    assert "15" in text  # the free-gap rule travels with the receipt
+    settings = window.read_settings(window.state_path(home))
+    assert settings["enabled"] is True
+    assert (settings["start_text"], settings["end_text"]) == ("0010", "0530")
+
+
+@pytest.mark.asyncio
+async def test_crossing_window_is_accepted(home: Path) -> None:
+    runtime = _FakeRuntime(home=home)
+    await autoupdate_command.autoupdate_command(
+        runtime, _update(), _context("2330", "0130")
+    )
+    settings = window.read_settings(window.state_path(home))
+    assert (settings["start_text"], settings["end_text"]) == ("2330", "0130")
+
+
+@pytest.mark.asyncio
+async def test_status_shows_window_timezone_and_last_result(home: Path) -> None:
+    runtime = _FakeRuntime(home=home)
+    await autoupdate_command.autoupdate_command(
+        runtime, _update(), _context("0010", "0530")
+    )
+    runtime.sent.clear()
+    await autoupdate_command.autoupdate_command(runtime, _update(), _context())
+    text = runtime.sent[-1]
+    assert "0010" in text and "UTC" in text
+    assert "15" in text
+    assert ui_language.tr("autoupdate.result.none", locale="en") in text
+
+
+@pytest.mark.asyncio
+async def test_off_turns_it_off_and_keeps_the_window(home: Path) -> None:
+    runtime = _FakeRuntime(home=home)
+    await autoupdate_command.autoupdate_command(
+        runtime, _update(), _context("0010", "0530")
+    )
+    await autoupdate_command.autoupdate_command(runtime, _update(), _context("off"))
+    settings = window.read_settings(window.state_path(home))
+    assert settings["enabled"] is False
+    assert settings["start_text"] == "0010"
+
+
+@pytest.mark.asyncio
+async def test_bad_arguments_change_nothing(home: Path) -> None:
+    runtime = _FakeRuntime(home=home)
+    for args in (("0010",), ("0010", "9999"), ("0010", "0530", "extra"), ("zz",)):
+        await autoupdate_command.autoupdate_command(runtime, _update(), _context(*args))
+    assert window.read_settings(window.state_path(home))["enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_zero_length_window_is_refused(home: Path) -> None:
+    runtime = _FakeRuntime(home=home)
+    result = await autoupdate_command.autoupdate_command(
+        runtime, _update(), _context("0300", "0300")
+    )
+    assert result["ok"] is False
+    assert window.read_settings(window.state_path(home))["enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_only_the_owner_may_schedule(home: Path) -> None:
+    runtime = _FakeRuntime(home=home, authorized_id=AUTHORIZED_ID)
+    result = await autoupdate_command.autoupdate_command(
+        runtime, _update(user_id=AUTHORIZED_ID + 1), _context("0010", "0530")
+    )
+    assert result["ok"] is False
+    assert window.read_settings(window.state_path(home))["enabled"] is False
+    assert runtime.sent and "🔒" in runtime.sent[-1]
+
+
+def test_receipt_text_exists_in_every_locale() -> None:
+    keys = (
+        "autoupdate.denied",
+        "autoupdate.usage",
+        "autoupdate.boundary",
+        "autoupdate.result.completed",
+        "autoupdate.result.refused_core_version",
+        "autoupdate.result.skipped",
+        "autoupdate.skip.no_idle_window",
+        "panel.action.autoupdate.global_status",
+        "panel.action.autoupdate.global_off",
+    )
+    for locale in ("en", "zh-CN", "zh-TW"):
+        catalog = ui_language.load_catalog(locale)
+        for key in keys:
+            assert catalog.strings.get(key), (locale, key)
+# HASHI-Fingerprint: hfp_91a87c4bd6a3469d8a81725fd004f28b

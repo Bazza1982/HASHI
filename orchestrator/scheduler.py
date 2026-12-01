@@ -447,6 +447,36 @@ class TaskScheduler:
             deadlines.append(scheduled)
         return max(0.01, min(deadlines) - now)
 
+    def next_start_estimate(self, *, now: float | None = None) -> float | None:
+        """Epoch seconds of the next expected job start, or ``None``.
+
+        This is the same deadline the run loop waits for, exposed so a caller
+        that needs a quiet stretch (``/autoupdate``) reads the scheduler's own
+        answer instead of keeping a second, drifting opinion.  A deadline that
+        has already passed is returned as-is: it means work is due now, not a
+        gap.
+        """
+
+        instant = time.time() if now is None else float(now)
+        try:
+            tasks = self._load_tasks()
+        except Exception:
+            return None
+        try:
+            return self._next_scheduled_deadline(
+                tasks, now=instant, now_dt=utc_datetime_from_epoch(instant)
+            )
+        except Exception:
+            return None
+
+    def any_runtime_busy(self) -> bool:
+        """True when any Agent is generating or has queued work to run."""
+
+        for runtime in self._runtime_map().values():
+            if _runtime_busy(runtime):
+                return True
+        return False
+
     async def _wait_for_work(self, tasks: Mapping[str, Any]) -> None:
         try:
             await asyncio.wait_for(

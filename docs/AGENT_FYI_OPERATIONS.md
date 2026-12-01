@@ -73,6 +73,18 @@ checkout to `main`; `/hashideploy force` is human-owner-only, preserves local
 work in a stash and a backup ref, and still runs every gate. See
 [source preparation and adoption](HASHI_SOURCE_RELEASE_CLOSURE.md).
 
+Owner-only `/autoupdate [HHMM HHMM|off]` (instance-wide) lets the instance
+upgrade itself inside a daily window, reusing those same entry points rather
+than adding a second upgrade path: inside the window, when the scheduler's own
+next start leaves at least 15 minutes free and no Agent is working, it runs the
+`/hashideploy` preparation and then requests `/reboot max` — never `/restart`.
+One window runs at most one upgrade, the claim is durable before anything is
+fetched, and a window that found no room is recorded as "not executed" instead
+of being made up later. An update that would change Core source is refused,
+because only a Core cutover adopts Core and `/reboot` does not perform one. The
+window, its timezone and the last result are persisted in the instance state
+directory, so the setting survives a restart.
+
 Owner-only `/remote token [status|verify|set|clear|cancel]` (a subcommand of the
 existing `/remote` command) manages the HASHI Remote shared token without
 exposing it; the value is entered through a reply prompt, never inline, and

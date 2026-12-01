@@ -316,6 +316,18 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
     "group": _simple(SCOPE_GLOBAL, "lifecycle", visible=False),
     "start": _simple(SCOPE_GLOBAL, "lifecycle"),
     "hashideploy": _simple(SCOPE_GLOBAL, "ops"),
+    # The window upgrades the whole instance on its own, so it belongs to the
+    # instance panel and never to a per-Agent one.  ``offs`` is the only
+    # one-click form: setting a window needs two times, which the panel cannot
+    # guess, and inventing a default would schedule real upgrades.
+    "autoupdate": CommandScopeSpec(
+        scope=SCOPE_GLOBAL,
+        panel_category="ops",
+        global_actions=(
+            _a("status", "/autoupdate", label="panel.action.autoupdate.global_status"),
+            _a("off", "/autoupdate off", label="panel.action.autoupdate.global_off"),
+        ),
+    ),
     "hibernate": _simple(SCOPE_GLOBAL, "host", danger=True),
     # Host power: restart/shut down the *machine*, never HASHI itself.  These
     # are instance-wide only, and they deliberately carry no confirm dialog:

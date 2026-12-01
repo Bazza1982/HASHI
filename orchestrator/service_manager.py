@@ -422,6 +422,33 @@ class ServiceManager:
             await task
         self.kernel.delivery_health_task = None
 
+    def start_autoupdate_watcher(self):
+        """Run the ``/autoupdate`` clock in the Core, once per instance.
+
+        The window is instance-wide state, so the decision loop belongs here
+        and not in a Function Worker: a Worker is per Agent, is replaced on
+        every reboot and must not own a schedule that upgrades the instance.
+        """
+
+        from orchestrator import autoupdate_window
+
+        existing = getattr(self.kernel, "autoupdate_task", None)
+        if existing is not None and not existing.done():
+            return
+        self.kernel.autoupdate_task = asyncio.create_task(
+            autoupdate_window.watch(self.kernel), name="autoupdate-window"
+        )
+
+    async def stop_autoupdate_watcher(self, timeout: float = 5.0):
+        task = getattr(self.kernel, "autoupdate_task", None)
+        if task is None:
+            return
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(task, timeout=timeout)
+        self.kernel.autoupdate_task = None
+
     async def start_background_jobs(self):
         existing = getattr(self.kernel, "background_job_manager", None)
         if existing is not None:
@@ -451,6 +478,7 @@ class ServiceManager:
         await self.start_api_gateway(global_cfg, secrets)
         self.start_scheduler(global_cfg)
         self.start_delivery_health_watcher()
+        self.start_autoupdate_watcher()
         await self.start_background_jobs()
         reboot_manager = getattr(self.kernel, "reboot_manager", None)
         if reboot_manager is not None:
@@ -546,6 +574,7 @@ class ServiceManager:
         reboot_manager = getattr(self.kernel, "reboot_manager", None)
         if reboot_manager is not None:
             await reboot_manager.stop_delivery()
+        await self.stop_autoupdate_watcher()
         await self.stop_scheduler()
         await self.stop_delivery_health_watcher()
         await self.stop_background_jobs()
