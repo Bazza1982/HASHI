@@ -600,7 +600,7 @@ Gateway observability retains up to 16 KiB of each request or response body with
 
 ## Production incident diagnostics
 
-- The BGE dependency warning includes the process, workspace label, available request ID and caller frames. Repeated warnings from the same caller are sampled once per minute.
+- The BGE dependency warning includes the process, workspace label, available request ID and caller frames. Each alert shape warns once per process. Further occurrences increment the suppression tally. The first suppressed warning enables a single process-exit summary, so candidate imports stay side-effect-free.
 - A slow Telegram scan includes the three queue-discovery phase timings. Scan failures include SQLite error codes when available. An Exchange warning includes the connection phase and available socket, HTTP or WebSocket codes.
 - An unpriced usage entry records the pricing-cache status, expiry, revision and available request ID. A DSH SSE error records allowlisted ACP details if the harness supplies them. The event values remain absent when the harness only returns its error message.
 - Terminal encoding failures record the codec, classified reason and first unencodable codepoint. Device heartbeat errors record the failed phase, elapsed time and underlying error type when available.
