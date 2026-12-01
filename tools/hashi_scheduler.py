@@ -44,6 +44,40 @@ def scheduler_tool_credential(secrets, audit_context, allowed_tools):
                                      fencing_token=(audit_context or {}).get("hashi_fencing_token"),
                                      tools=[tool for tool in allowed_tools if tool.startswith(("hashi_scheduler_", "hashi_superloop_"))])
 
+def _owner_approval_hint(status: int, code: str, payload: Mapping[str, Any]) -> str:
+    """Keep the exact PAO request visible without accepting it as a decision."""
+    approval = payload.get("approval")
+    if status != 403 or code != "approval_required" or not isinstance(approval, Mapping):
+        return ""
+    approval_id = approval.get("approval_id")
+    state = approval.get("state")
+    decision_path = payload.get("decision_path")
+    scope = approval.get("scope")
+    if not (
+        isinstance(approval_id, str)
+        and re.fullmatch(r"approval_[0-9a-f]{32}", approval_id)
+        and isinstance(state, str) and state in {"pending", "decided", "consumed"}
+        and decision_path == f"/api/v1/approvals/{approval_id}"
+        and isinstance(scope, Mapping)
+        and isinstance(scope.get("operation"), str)
+        and scope["operation"] in {"activity.scheduler.run", "activity.scheduler.delete"}
+    ):
+        return ""
+    public_scope = {}
+    for key in ("operation", "agent_id", "kind", "job_id", "expected_revision", "only_disabled"):
+        value = scope.get(key)
+        if isinstance(value, str) and len(value) <= 256:
+            public_scope[key] = value
+        elif key == "only_disabled" and type(value) is bool:
+            public_scope[key] = value
+    request = {"approval_id": approval_id, "state": state, "scope": public_scope,
+               "decision_path": decision_path}
+    decision = approval.get("decision")
+    if isinstance(decision, str) and decision in {"approved", "denied"}:
+        request["decision"] = decision
+    return " Owner decision request (same active Run): " + json.dumps(request, ensure_ascii=True)
+
+
 def _render_result(status: int, payload: dict[str, Any]) -> str:
     if status >= 400 or payload.get("ok") is False:
         raw_code = payload.get("error_code")
@@ -56,7 +90,8 @@ def _render_result(status: int, payload: dict[str, Any]) -> str:
                 details.append(value.strip())
         reason = f" [{code}]" if code else ""
         detail = ": " + " ".join(details) if details else ""
-        return f"Error: HASHI Scheduler API request failed ({status}){reason}{detail}"
+        return (f"Error: HASHI Scheduler API request failed ({status}){reason}{detail}"
+                + _owner_approval_hint(status, code, payload))
     authoritative = {
         "authority": "HASHI Scheduler",
         "namespace": "hashi_scheduler",
