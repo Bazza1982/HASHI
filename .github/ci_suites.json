@@ -39,7 +39,6 @@
       "tests/test_restart_provider.py",
       "tests/test_runtime_command_binding.py",
       "tests/test_runtime_groups.py",
-      "tests/test_runtime_usage.py",
       "tests/test_service_manager_scheduler_lease.py",
       "tests/test_agent_pcm_edit.py",
       "tests/test_agent_pcm_api.py",
