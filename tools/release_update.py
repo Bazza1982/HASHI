@@ -1839,7 +1839,27 @@ def run_source_release(
         python_executable=str(runtime_command[0]),
     )
     preflight_adapter.preflight()
-    source = fast_forward_checkout(root, remote=remote, branch=branch)
+    # The pin check and the checkout move share the deployment lock the
+    # prepare-only entry already holds.  Without it a release that passed the
+    # check above could still advance the checkout after an automatic upgrade
+    # had pinned it, so the reboot would adopt a commit nobody checked.
+    from orchestrator.config_json import file_write_lock
+
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    try:
+        with file_write_lock(home / "state" / "source_deployment.lock"):
+            _refuse_pinned_checkout(home, expected_commit=None)
+            source = fast_forward_checkout(root, remote=remote, branch=branch)
+    except TimeoutError as exc:
+        raise ReleaseUpdateError(
+            "source_deployment_busy",
+            "another deployment is preparing this checkout",
+            details={
+                "cause": str(exc),
+                "restarts_performed": False,
+                "next_action": "Retry once the deployment holding the lock finishes.",
+            },
+        ) from exc
 
     _verify_release_source(root, home, instance_id, runtime_command)
 

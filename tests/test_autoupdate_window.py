@@ -1292,4 +1292,121 @@ def test_the_pinned_guard_runs_before_any_git_work(home: Path, tmp_path: Path) -
         )
     assert deployed.value.phase == "source_checkout_pinned"
 
+
+def test_a_pin_installed_after_the_first_check_stops_the_full_release(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release that passed the early check still must not move a pinned checkout."""
+
+    import sys as _sys
+
+    from tools import release_update as release
+
+    moved: list[str] = []
+
+    class _Adapter:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+        def preflight(self) -> None:
+            # The automatic upgrade pins the checkout while this release is
+            # between its first check and its fast-forward.
+            window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+
+    monkeypatch.setattr(release, "_require_clean_checkout", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(release, "LocalReleaseAdapter", _Adapter)
+    monkeypatch.setattr(
+        release,
+        "fast_forward_checkout",
+        lambda *a, **k: moved.append("fetch") or {"target_commit": "c" * 40},
+    )
+    with pytest.raises(release.ReleaseUpdateError) as caught:
+        release.run_source_release(
+            code_root=tmp_path,
+            bridge_home=home,
+            instance_id="probe",
+            api_port=0,
+            runtime_command=[_sys.executable, "-B"],
+        )
+    assert caught.value.phase == "source_checkout_pinned"
+    assert moved == []
+
+
+def test_the_checkout_move_runs_under_the_deployment_lock(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The move is serialised with the prepare-only entry, not raced by it."""
+
+    import sys as _sys
+    import threading
+
+    from orchestrator.config_json import file_write_lock
+    from tools import release_update as release
+
+    lock_path = home / "state" / "source_deployment.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    seen: dict[str, bool] = {}
+
+    def _fake_fast_forward(*args: object, **kwargs: object) -> dict[str, str]:
+        def _probe() -> None:
+            try:
+                with file_write_lock(lock_path, timeout=0.2):
+                    seen["free"] = True
+            except TimeoutError:
+                seen["blocked"] = True
+
+        worker = threading.Thread(target=_probe)
+        worker.start()
+        worker.join()
+        return {"target_commit": "c" * 40}
+
+    class _Adapter:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+        def preflight(self) -> None:
+            return None
+
+    def _stop(*args: object, **kwargs: object) -> None:
+        raise release.ReleaseUpdateError("probe", "stop after the move")
+
+    monkeypatch.setattr(release, "_require_clean_checkout", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(release, "LocalReleaseAdapter", _Adapter)
+    monkeypatch.setattr(release, "fast_forward_checkout", _fake_fast_forward)
+    monkeypatch.setattr(release, "_verify_release_source", _stop)
+    with pytest.raises(release.ReleaseUpdateError) as caught:
+        release.run_source_release(
+            code_root=tmp_path,
+            bridge_home=home,
+            instance_id="probe",
+            api_port=0,
+            runtime_command=[_sys.executable, "-B"],
+        )
+    assert caught.value.phase == "probe"
+    assert seen.get("blocked") is True and "free" not in seen
+
+
+def test_the_pin_becomes_visible_only_under_the_deployment_lock(
+    home: Path,
+) -> None:
+    """A pin cannot appear in the middle of a release's check-and-move."""
+
+    import threading
+
+    from orchestrator.config_json import file_write_lock
+
+    path = home / "state" / "source_deployment.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    worker = threading.Thread(
+        target=lambda: window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+    )
+    with file_write_lock(path):
+        worker.start()
+        worker.join(0.3)
+        assert worker.is_alive()
+        assert _pin(home) is None
+    worker.join(10)
+    assert not worker.is_alive()
+    assert _pin(home)["commit"] == "b" * 40
+
 # HASHI-Fingerprint: hfp_91a87c4bd6a3469d8a81725fd004f28b

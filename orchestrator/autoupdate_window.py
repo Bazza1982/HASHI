@@ -680,7 +680,14 @@ def _hold_checkout(
     temporary.write_text(
         json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8"
     )
-    os.replace(temporary, path)
+    # Publish the pin under the same deployment lock the release entries use:
+    # a release already inside its own check-and-move must finish before the
+    # pin becomes visible, otherwise the pin would describe a commit the
+    # checkout has already left.
+    from orchestrator.config_json import file_write_lock
+
+    with file_write_lock(Path(home) / "state" / "source_deployment.lock"):
+        os.replace(temporary, path)
 
 
 def _extend_checkout(home: Path | str, *, now: float | None = None) -> None:
