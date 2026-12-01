@@ -1093,8 +1093,11 @@ function Get-PowerTransitionVerdict {
     $to = $plannedAt.AddSeconds(120)
     $downFrom = $plannedAt.AddSeconds(-60)
     $downTo = $plannedAt.AddSeconds(300)
-    $order = $null
-    $orderCount = 0
+    # Every comment of ours in the window, oldest first. More than one can sit
+    # on disk: an earlier cycle of the same action leaves one behind, and a
+    # repeat of the command leaves another. They are told apart further down,
+    # once this round's shutdown is known - a lone comment cannot decide it.
+    $candidates = @()
     $outside = @()
     foreach ($row in $rows) {
         if ($row.id -ne 1074) { continue }
@@ -1105,10 +1108,10 @@ function Get-PowerTransitionVerdict {
         try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
         if ($null -eq $at) { continue }
         if (($at -lt $from) -or ($at -gt $to)) { $outside += $row; continue }
-        $orderCount = $orderCount + 1
-        if ($null -eq $order) { $order = $row }
+        $candidates += [pscustomobject]@{ row = $row; at = $at }
     }
-    if ($null -eq $order) {
+    $candidates = @($candidates | Sort-Object -Property at)
+    if (@($candidates).Count -eq 0) {
         $note = ''
         if (@($outside).Count -gt 0) {
             $note = '; the same comment exists outside this window at ' + ((@($outside) | ForEach-Object { [string]$_.time }) -join ',')
@@ -1120,25 +1123,20 @@ function Get-PowerTransitionVerdict {
                        '. A generic boot event does not identify the caller, so this round is NOT signed off' + $note)
         }
     }
-    if ($orderCount -gt 1) {
-        return [pscustomobject]@{
-            outcome = 'fail'; order_at = $null; down_at = $null; boot_from_log = $null
-            detail  = ('ambiguous: the order "' + $marker + '" is logged ' + $orderCount + ' times inside this round''s window (' +
-                       $from.ToString('o') + ' .. ' + $to.ToString('o') + '), so this round cannot claim the transition')
-        }
-    }
-    $orderAt = [datetime]::Parse([string]$order.time)
+    $firstOrderAt = $candidates[0].at
 
     # The machine has to actually go down around the recorded due time. This is
     # where the time constraint belongs: an order that never completed leaves
     # nothing here, and a boot hours later is then somebody else's restart.
     $downs = @()
     $unexpected = @()
+    $everyDown = @()
     foreach ($row in $rows) {
         $at = $null
         try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
         if ($null -eq $at) { continue }
-        if ($at -lt $orderAt.AddSeconds(-2)) { continue }
+        if (@(6006, 13) -contains $row.id) { $everyDown += $at }
+        if ($at -lt $firstOrderAt.AddSeconds(-2)) { continue }
         if (($at -lt $downFrom) -or ($at -gt $downTo)) { continue }
         if (@(6006, 13) -contains $row.id) { $downs += $at }
         if (@(41, 6008) -contains $row.id) { $unexpected += $at }
@@ -1146,21 +1144,63 @@ function Get-PowerTransitionVerdict {
     if (@($downs).Count -eq 0) {
         if (@($unexpected).Count -gt 0) {
             return [pscustomobject]@{
-                outcome = 'fail'; order_at = $orderAt; down_at = $null; boot_from_log = $null
+                outcome = 'fail'; order_at = $firstOrderAt; down_at = $null; boot_from_log = $null
                 detail  = ('evidence insufficient: the machine went down unexpectedly (' +
                            ((@($unexpected) | ForEach-Object { $_.ToString('o') }) -join ',') +
                            ', ids 41/6008) - that is a power loss or a bugcheck, not this round''s clean ' + $action)
             }
         }
         return [pscustomobject]@{
-            outcome = 'fail'; order_at = $orderAt; down_at = $null; boot_from_log = $null
-            detail  = ('evidence insufficient: "' + $marker + '" was ordered at ' + $orderAt.ToString('o') +
+            outcome = 'fail'; order_at = $firstOrderAt; down_at = $null; boot_from_log = $null
+            detail  = ('evidence insufficient: "' + $marker + '" was ordered at ' + $firstOrderAt.ToString('o') +
                        ' and due at ' + $plannedAt.ToString('o') + ', but no shutdown event (6006/13) falls in ' +
                        $downFrom.ToString('o') + ' .. ' + $downTo.ToString('o') +
                        '. A later boot caused by something else is not this round''s action')
         }
     }
     $downAt = (@($downs) | Sort-Object)[0]
+
+    # Now that the shutdown is known, decide which of our comments owns it.
+    # A comment is dropped when
+    #   - it was issued after the machine went down (it cannot have caused it),
+    #     or
+    #   - its own countdown already fired: a shutdown after it and before this
+    #     round's shutdown. A machine that goes down twice necessarily came
+    #     back up in between, so that shutdown is both the transition and the
+    #     proof of the reboot - the round before it is a finished cycle, not a
+    #     competitor. This is what a same-action repeat from an earlier, already
+    #     completed round looks like on disk.
+    # What is left is this round's own order plus any genuine repeat inside it -
+    # and a repeat inside this round is exactly what must stay ambiguous.
+    $ours = @()
+    foreach ($c in $candidates) {
+        if ($c.at -gt $downAt.AddSeconds(2)) { continue }
+        $finished = $false
+        foreach ($earlierDown in $everyDown) {
+            if (($earlierDown -ge $c.at.AddSeconds(-2)) -and ($earlierDown -lt $downAt)) { $finished = $true; break }
+        }
+        if ($finished) { continue }
+        $ours += $c
+    }
+    if (@($ours).Count -eq 0) {
+        return [pscustomobject]@{
+            outcome = 'fail'; order_at = $null; down_at = $downAt; boot_from_log = $null
+            detail  = ('evidence insufficient: every "' + $marker + '" comment inside this round''s window either belongs to a cycle ' +
+                       'that had already finished before the shutdown at ' + $downAt.ToString('o') +
+                       ' or was issued after it, so none of them can be shown to have produced that shutdown')
+        }
+    }
+    if (@($ours).Count -gt 1) {
+        return [pscustomobject]@{
+            outcome = 'fail'; order_at = $null; down_at = $downAt; boot_from_log = $null
+            detail  = ('ambiguous: the order "' + $marker + '" is logged ' + @($ours).Count +
+                       ' times inside this round''s window that can still own the shutdown at ' +
+                       $downAt.ToString('o') + ' (' + ((@($ours) | ForEach-Object { $_.at.ToString('o') }) -join ',') +
+                       '), so this round cannot claim the transition')
+        }
+    }
+    $order = $ours[0].row
+    $orderAt = $ours[0].at
 
     # The shutdown only counts as ours if nothing else could have produced it.
     # Every 1074 between this round's order and that shutdown is a candidate
