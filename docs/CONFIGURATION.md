@@ -151,6 +151,28 @@ get_commands(); inline controls can export CALLBACKS or get_callbacks().
 Picker metadata and implementation stay in that local module. Apply updates
 through the scoped Agent Function adoption path.
 
+## Self-cancelling heartbeats
+
+An Agent creates heartbeats as scratch state; when the work finishes it must be
+able to close the loop. `scheduler.self_heartbeat_cancel` decides whether that
+needs a human:
+
+| Value | Behaviour |
+|---|---|
+| `normal` (default) | Deleting **this Agent's own** `heartbeat` needs no owner decision |
+| `restricted` | Every deletion, including the Agent's own heartbeat, needs the trusted PAO owner decision |
+
+Set it per instance in the global configuration (`scheduler:
+{self_heartbeat_cancel: restricted}`) or per Agent in
+`agents[].extra.scheduler`. The Agent value wins. An unrecognised value is not
+a widening typo: it falls back to `restricted`.
+
+`normal` narrows nothing else. The deletion still needs the exact
+`expected_revision` snapshot from `hashi_scheduler_status`, an active Run, the
+audit record (with `self_scope=true` and the policy source) and the per-Agent
+rate limit. Deleting another Agent's task, a `cron` or a `nudge`, or acting
+under a governed profile keeps the owner decision in both modes.
+
 ## Backups and upgrades
 
 Back up the complete selected bridge home, including credentials and

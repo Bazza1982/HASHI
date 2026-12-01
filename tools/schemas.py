@@ -2235,9 +2235,16 @@ HASHI_SCHEDULER_TOOL_SCHEMAS = [
             "description": (
                 "Delete one cron, heartbeat, or nudge owned by the current Agent. "
                 "Call only after the user explicitly requests deleting that task. "
-                "Deletion also requires an exact PAO owner decision and a currently active Run. "
+                "Deleting a heartbeat this Agent created is self-scope: under the default "
+                "scheduler.self_heartbeat_cancel=normal policy it needs no owner decision, but the "
+                "task snapshot revision (expected_revision from hashi_scheduler_status), an active "
+                "Run and the audit record are still required. Under restricted, or for cron/nudge, "
+                "another Agent's task or a cross-Agent target, an exact PAO owner decision is always "
+                "required. "
                 "If approval_required is returned, keep the pending approval ID for the trusted "
-                "owner decision flow; do not approve it yourself or treat clarification text as approval."
+                "owner decision flow; do not approve it yourself or treat clarification text as approval. "
+                "Error codes are distinct: self_scope_rate_limited (429), revision_mismatch (409), "
+                "job_not_found (404), scheduler_run_not_active (401)."
             ),
             "parameters": {
                 "type": "object",

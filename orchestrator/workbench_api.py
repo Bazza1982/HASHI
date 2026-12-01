@@ -189,6 +189,11 @@ from orchestrator.multimodal_contract import (
 )
 from orchestrator.pathing import BridgePaths, resolve_instance_id, resolve_path_value
 from orchestrator.service_endpoints import ServiceEndpointError, select_service_bind_host
+from orchestrator.scheduler_self_scope import (
+    SelfScopeDeleteLimiter,
+    resolve_policy as resolve_scheduler_self_scope_policy,
+    self_scope_applies,
+)
 from orchestrator.agent_mutation import mutation_authority, invoke_mutation, invoke_async_mutation
 from orchestrator.session_store import (
     MAX_SESSION_ATTACHMENT_BYTES,
@@ -564,6 +569,7 @@ class WorkbenchApiServer:
         self.channel_registry = self._build_channel_registry()
         self.audit_writer = self._build_audit_writer()
         self.audit_ledger = self._build_audit_ledger()
+        self._scheduler_self_scope_limiter = SelfScopeDeleteLimiter()
         self.connector_credentials = self._build_connector_credentials()
         self.connector_secret_resolver = ConnectorSecretResolver(secrets=self.secrets)
         self._pending_oidc_flows: dict[str, object] = {}
@@ -15794,6 +15800,19 @@ class WorkbenchApiServer:
     def _scheduler_tool_authenticated(self, request, agent_name: str, tool: str) -> bool:
         return self._scheduler_tool_run(request, agent_name, tool) is not None
 
+    def _scheduler_self_heartbeat_cancel_policy(self, runtime) -> tuple[str, str]:
+        """Resolve ``scheduler.self_heartbeat_cancel`` for one Agent.
+
+        The Agent's own declaration wins; otherwise the instance-level one
+        applies.  An unreadable value can only narrow behaviour, never widen
+        it, because the resolver falls back to ``restricted``.
+        """
+        agent_config = getattr(runtime, "config", None)
+        return resolve_scheduler_self_scope_policy(
+            agent_extra=getattr(agent_config, "extra", None),
+            instance_scheduler=getattr(self.global_config, "scheduler", None),
+        )
+
     async def handle_agent_scheduler_jobs(self, request):
         """List this agent's authoritative HASHI Scheduler jobs."""
         agent_name = request.match_info.get("name")
@@ -16126,21 +16145,53 @@ class WorkbenchApiServer:
         manager = getattr(runtime, "skill_manager", None)
         if manager is None:
             return web.json_response({"ok": False, "error": "skill manager unavailable"}, status=503)
+        self_scope = False
+        policy_source = "approval_required"
         if binding is not None:
             job = manager.get_job(kind, job_id)
-            if not job or str(job.get("agent") or "").casefold() != agent_name.casefold():
-                return web.json_response({"ok": False, "error": "task not found"}, status=404)
+            job_owner = str((job or {}).get("agent") or "").strip()
+            if not job or job_owner.casefold() != agent_name.casefold():
+                return web.json_response(
+                    {"ok": False, "error_code": "job_not_found", "error": "task not found"},
+                    status=404,
+                )
             if scheduler_job_deletion_revision(job) != revision:
-                return web.json_response({"ok": False, "error_code": "snapshot_changed"}, status=409)
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error_code": "revision_mismatch",
+                        "error": "task changed after this snapshot was read; re-read it before deleting",
+                    },
+                    status=409,
+                )
+            mode, mode_source = self._scheduler_self_heartbeat_cancel_policy(runtime)
+            self_scope = self_scope_applies(
+                kind=kind, caller_agent=agent_name, job_owner=job_owner, mode=mode,
+            )
+            if self_scope:
+                policy_source = f"{mode_source}:{mode}"
         scope = dict(operation="activity.scheduler.delete", agent_id=agent_name, kind=kind,
                      job_id=job_id, expected_revision=revision, only_disabled=only_disabled)
-        try:
-            approval_guard = (
-                self.session_store.hold_operation_approval(binding=binding, scope=scope)
-                if binding is not None else nullcontext()
+        if self_scope and not self._scheduler_self_scope_limiter.allow(agent_name, kind, job_id):
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error_code": "self_scope_rate_limited",
+                    "message": "Too many self-scope heartbeat deletions in a row; wait before retrying.",
+                },
+                status=429,
             )
-            with approval_guard as approval:
-                if binding is not None and not approval["authorized"]:
+        try:
+            if self_scope:
+                # Self-scope keeps the active Run fence; only the owner
+                # decision is skipped.
+                effect_guard = self.session_store.hold_active_run(**binding)
+            elif binding is not None:
+                effect_guard = self.session_store.hold_operation_approval(binding=binding, scope=scope)
+            else:
+                effect_guard = nullcontext()
+            with effect_guard as approval:
+                if binding is not None and not self_scope and not approval["authorized"]:
                     return web.json_response({
                         "ok": False, "error_code": "approval_required", "approval": approval,
                         "message": (f"Owner approval {approval['approval_id']} is {approval['state']}. "
@@ -16160,8 +16211,30 @@ class WorkbenchApiServer:
         except (TypeError, ValueError) as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         if not ok:
-            return web.json_response({"ok": False, "error": message}, status=404)
-        return web.json_response({"ok": True, "agent": agent_name, "kind": kind, "job_id": job_id})
+            return web.json_response({"ok": False, "error_code": "job_not_found", "error": message}, status=404)
+        if self_scope:
+            logger.info(
+                "scheduler self-scope delete agent=%s kind=%s job=%s policy_source=%s",
+                agent_name, kind, job_id, policy_source,
+            )
+            self._append_enterprise_audit(
+                event_type="scheduler",
+                action="scheduler_job_delete",
+                status="self_scope_allowed",
+                actor_id=agent_name,
+                context={
+                    "self_scope": True,
+                    "policy_source": policy_source,
+                    "kind": kind,
+                    "job_id": job_id,
+                    "expected_revision": revision,
+                    "run_id": binding.get("run_id") if binding else None,
+                },
+            )
+        return web.json_response({
+            "ok": True, "agent": agent_name, "kind": kind, "job_id": job_id,
+            "self_scope": self_scope, "policy_source": policy_source,
+        })
 
     async def handle_agent_scheduler_delete(self, request):
         """The legacy route has the same authentication and revision guarantees."""
