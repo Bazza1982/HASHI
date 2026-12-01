@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -190,6 +191,50 @@ def _bash_timeout(
     )
 
 
+# A grandchild that inherited the pipe handles keeps the drain from reaching EOF
+# after the direct child exits. Output already read is kept; the drains get this
+# short grace period and are then abandoned rather than hanging the Run.
+_PIPE_DRAIN_GRACE_SECONDS = 2.0
+
+
+def _execution_receipt(
+    *,
+    started_at: float,
+    stop_reason: str,
+    counters: Mapping[str, Any],
+    partial: Mapping[str, bytes],
+    diagnostics: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Always-useful cancel/timeout facts for the audit trail."""
+
+    def _bytes(key: str) -> int:
+        raw = counters.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        return len(partial.get(key) or b'')
+
+    receipt: dict[str, Any] = {
+        "stop_reason": stop_reason,
+        "elapsed_ms": int(max(0.0, time.monotonic() - started_at) * 1000),
+        "stdout_bytes": _bytes("stdout_bytes"),
+        "stderr_bytes": _bytes("stderr_bytes"),
+        "output_counters": dict(counters),
+    }
+    if diagnostics.get("pipe_drain_timed_out"):
+        receipt["pipe_drain_timed_out"] = True
+        receipt["pipe_drain_grace_s"] = diagnostics.get("pipe_drain_grace_s")
+    if diagnostics.get("pipe_read_errors"):
+        # A read that ended in an error or a cancellation never reached EOF, so
+        # whatever was captured is a fragment.  Saying so is the difference
+        # between "that is all the command printed" and "the rest was lost".
+        receipt["pipe_drain_incomplete"] = True
+        receipt["pipe_read_errors"] = [dict(item) for item in diagnostics["pipe_read_errors"]]
+    if diagnostics.get("deadline_expired_after_exit"):
+        # The child finished; only the drain outlived the deadline.
+        receipt["deadline_expired_after_exit"] = True
+    return receipt
+
+
 def _bash_process_kwargs() -> dict[str, Any]:
     return process_group_kwargs()
 
@@ -238,6 +283,29 @@ async def _wait_for_bash_cleanup(
         if remaining <= 0:
             return False
         await asyncio.sleep(min(0.02, remaining))
+
+
+async def _stop_bash_reading(communicate_task: asyncio.Task | None) -> bool:
+    """Stop draining the foreground pipes now, keeping what was already read.
+
+    Returns True only when the drain had already reached EOF on its own.
+
+    Cancelling is deliberate: the deadline has expired, so any byte a
+    still-open pipe writes afterwards must not enter the receipt.  Waiting for
+    the drain instead let late output arrive past the deadline and made a
+    truncated, late capture look complete and on time.  Output already read
+    stays in the caller's ``partial`` mapping, and the cancelled task closes
+    its own read transports on the way out.
+    """
+
+    if communicate_task is None:
+        return False
+    if not communicate_task.done():
+        communicate_task.cancel()
+    await asyncio.gather(communicate_task, return_exceptions=True)
+    if communicate_task.cancelled() or communicate_task.exception() is not None:
+        return False
+    return True
 
 
 async def _cleanup_bash_process(
@@ -402,6 +470,10 @@ async def execute_shell(
     pgid: int | None = None
     invocation = None
     partial_state: dict[str, bytes] = {}
+    output_counters: dict[str, int] = {}
+    drain_diagnostics: dict[str, Any] = {}
+    deadline_cleanup: dict[str, Any] | None = None
+    started_at = time.monotonic()
     try:
         invocation = resolve_shell_invocation(command, args.get("shell"))
         proc = await asyncio.create_subprocess_exec(
@@ -419,7 +491,14 @@ async def execute_shell(
             activity.watch_process(proc)
             activity.update(state="running", liveness="alive")
         communicate_task = asyncio.create_task(
-            bounded_communicate(proc, activity=activity, partial=partial_state)
+            bounded_communicate(
+                proc,
+                activity=activity,
+                partial=partial_state,
+                drain_grace_seconds=_PIPE_DRAIN_GRACE_SECONDS,
+                diagnostics=drain_diagnostics,
+                counters=output_counters,
+            )
         )
         if timeout is None:
             stdout, stderr = await asyncio.shield(communicate_task)
@@ -427,7 +506,14 @@ async def execute_shell(
             done, _pending = await asyncio.wait(
                 {communicate_task}, timeout=timeout
             )
-            if communicate_task not in done:
+            # The deadline bounds the whole "wait for exit and then drain the
+            # pipes" task, but an inherited pipe handle can outlive the child.
+            # Which of the two ran out first is recorded, because only a child
+            # that is still running is an execution timeout.
+            exited_before_deadline = (
+                communicate_task not in done and proc.returncode is not None
+            )
+            if communicate_task not in done and not exited_before_deadline:
                 cleanup = await _shield_bash_cleanup(
                     _cleanup_bash_process(
                         proc,
@@ -452,11 +538,43 @@ async def execute_shell(
                         "cwd": str(Path(workspace_dir).resolve()),
                         "encoding": invocation.encoding,
                         "exit_code": proc.returncode,
+                        **_execution_receipt(
+                            started_at=started_at,
+                            stop_reason="timeout",
+                            counters=output_counters,
+                            partial=partial_state,
+                            diagnostics=drain_diagnostics,
+                        ),
                         "partial_output": partial_tail or None,
                         "foreground_cleanup": cleanup,
                     },
                 )
-            stdout, stderr = await communicate_task
+            if exited_before_deadline:
+                # The direct child already exited; only the drain outlived the
+                # deadline. Keep the real exit code and the bytes already read,
+                # mark the output incomplete, and stay inside the deadline
+                # instead of reporting a retryable timeout for an action that
+                # already ran.
+                #
+                # Reading stops here rather than in the cleanup: handing the
+                # still-reading task to ``_cleanup_bash_process`` made it wait
+                # for the drain, so output written after the deadline landed in
+                # the receipt and the capture looked complete and on time.
+                drained_cleanly = await _stop_bash_reading(communicate_task)
+                deadline_cleanup = await _shield_bash_cleanup(
+                    _cleanup_bash_process(proc, communicate_task, pgid=pgid)
+                )
+                drain_diagnostics["deadline_expired_after_exit"] = True
+                if not (drained_cleanly or drain_diagnostics.get("drains_complete")):
+                    if not drain_diagnostics.get("pipe_read_errors"):
+                        drain_diagnostics["pipe_drain_timed_out"] = True
+                    drain_diagnostics["pipe_drain_grace_s"] = (
+                        _PIPE_DRAIN_GRACE_SECONDS
+                    )
+                stdout = partial_state.get("stdout_bytes") or b""
+                stderr = partial_state.get("stderr_bytes") or b""
+            else:
+                stdout, stderr = await communicate_task
 
         output_parts = []
         if stdout:
@@ -494,7 +612,9 @@ async def execute_shell(
             if not truncated:
                 result = result[:20000] + "\n...[output truncated]"
 
-        if _bash_group_alive(pgid):
+        if deadline_cleanup is not None:
+            completion_cleanup = deadline_cleanup
+        elif _bash_group_alive(pgid):
             completion_cleanup = await _shield_bash_cleanup(
                 _cleanup_bash_process(proc, communicate_task, pgid=pgid)
             )
@@ -512,6 +632,18 @@ async def execute_shell(
                 "group_alive": False,
                 "errors": [],
             }
+        # A normal exit can still end with an incomplete drain, e.g. when a
+        # grandchild kept the handles open. Without these fields the caller and
+        # the audit trail treat the truncated output as the complete output.
+        drain_incomplete = bool(
+            drain_diagnostics.get("pipe_drain_timed_out")
+            or drain_diagnostics.get("pipe_read_errors")
+        )
+        partial_output = (
+            _bounded_partial_tail(stdout, stderr, invocation.encoding)
+            if drain_incomplete
+            else ""
+        )
         return BuiltinExecutionResult(
             result or "(no output)",
             {
@@ -523,6 +655,14 @@ async def execute_shell(
                 "cwd": str(Path(workspace_dir).resolve()),
                 "encoding": invocation.encoding,
                 "exit_code": proc.returncode,
+                **_execution_receipt(
+                    started_at=started_at,
+                    stop_reason="completed",
+                    counters=output_counters,
+                    partial=partial_state,
+                    diagnostics=drain_diagnostics,
+                ),
+                "partial_output": partial_output or None,
                 "foreground_cleanup": completion_cleanup,
             },
         )
@@ -555,6 +695,13 @@ async def execute_shell(
             "cwd": str(Path(workspace_dir).resolve()),
             "encoding": invocation.encoding if invocation is not None else None,
             "exit_code": proc.returncode if proc is not None else None,
+            **_execution_receipt(
+                started_at=started_at,
+                stop_reason="cancelled",
+                counters=output_counters,
+                partial=partial_state,
+                diagnostics=drain_diagnostics,
+            ),
             "partial_output": partial_tail or None,
             "foreground_cleanup": cleanup or {
                 "status": "not_started",

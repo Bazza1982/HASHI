@@ -138,8 +138,9 @@ TOOL_SCHEMAS = [
                         "exclusiveMinimum": 0,
                         "description": (
                             "Optional timeout in seconds for this command only. "
-                            "When omitted, the effective instance/tool configuration sets "
-                            "the deadline, if any. A configured maximum caps explicit values."
+                            "When omitted, the instance configuration applies if set; "
+                            "otherwise a built-in 300 second (5 minute) safety deadline "
+                            "applies. A configured maximum caps explicit values."
                         ),
                     },
                     "purpose": {"type": "string", "description": "Optional declared purpose, e.g. search; never grants authority."},
@@ -175,8 +176,9 @@ TOOL_SCHEMAS = [
                         "exclusiveMinimum": 0,
                         "description": (
                             "Optional timeout in seconds for this command only. "
-                            "The effective instance/tool configuration sets the default "
-                            "and any cap; omitted timeout does not specify a new deadline."
+                            "When omitted, the instance configuration applies if set; "
+                            "otherwise a built-in 300 second (5 minute) safety deadline "
+                            "applies. A configured maximum caps explicit values."
                         ),
                     },
                 },

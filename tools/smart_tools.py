@@ -349,6 +349,9 @@ _LOG_PATH_RE = re.compile(
 )
 _DEFAULT_LARGE_RECORD_BYTES = 1_000_000
 _DEFAULT_FILE_PROBE_BYTES = 2 * 1024 * 1024
+# Built-in fuse for foreground shell calls: an omitted timeout must never mean
+# "wait forever". Instances may still override the value in either direction.
+_DEFAULT_FOREGROUND_TIMEOUT_SECONDS = 300.0
 
 
 def _positive_int_setting(
@@ -697,16 +700,42 @@ def _bash_outcome(
         if matched:
             exit_code = int(matched.group(1))
 
-    cleanup = details.get("foreground_cleanup")
-    forced_timeout = isinstance(cleanup, Mapping) and cleanup.get("forced") is True
     first_line_lower = text.lstrip().splitlines()[0].casefold() if text.strip() else ""
-    if forced_timeout or first_line_lower.startswith("error: command timed out"):
+    # How the process tree was cleaned up never decides the classification: a
+    # cancelled call and even a normal exit that swept a leftover child both
+    # record "forced". Only the executor's own stop reason, or the trusted
+    # historical timeout line, can say a deadline expired.
+    stop_reason = str(details.get("stop_reason") or "").casefold()
+    # A recorded stop reason is the executor's receipt for *this* call. The
+    # command's stdout is data: a log line that merely quotes "command timed
+    # out" or "cancelled" must not rewrite what happened. The historical lines
+    # are therefore only read for a legacy result that carries no receipt at
+    # all, and only when the executor already flagged the call as failed.
+    has_receipt = bool(stop_reason)
+    legacy_text = (not has_receipt) and raw_is_error
+    cancelled = stop_reason == "cancelled" or (
+        legacy_text
+        and first_line_lower.startswith(
+            ("error: tool 'shell' cancelled", "error: tool 'bash' cancelled")
+        )
+    )
+    if cancelled:
+        return SmartToolOutcome(
+            status="failed",
+            effect="unknown",
+            error=SmartToolError("cancelled", _legacy_error_message(text), False),
+        )
+    if stop_reason == "timeout" or (
+        legacy_text and first_line_lower.startswith("error: command timed out")
+    ):
         return SmartToolOutcome(
             status="failed",
             effect="unknown",
             error=SmartToolError("timeout", _legacy_error_message(text), True),
         )
-    if first_line_lower.startswith("error: command blocked by policy"):
+    if not has_receipt and first_line_lower.startswith(
+        "error: command blocked by policy"
+    ):
         return SmartToolOutcome(
             status="failed",
             effect="no_change",
@@ -714,7 +743,7 @@ def _bash_outcome(
                 "permission_denied", _legacy_error_message(text), False
             ),
         )
-    if first_line_lower.startswith("error: no command provided"):
+    if not has_receipt and first_line_lower.startswith("error: no command provided"):
         return SmartToolOutcome(
             status="failed",
             effect="no_change",
@@ -968,6 +997,14 @@ class SmartToolRuntime:
         )
         self.foreground_timeout_seconds = _positive_float_setting(
             configured.get("foreground_timeout_seconds")
+        )
+        # A foreground shell with no deadline can hang a Run until a human steers
+        # it. The built-in safety default applies only when the instance does not
+        # configure one; an explicit instance value keeps full control.
+        self.shell_default_timeout_seconds = (
+            self.foreground_timeout_seconds
+            if self.foreground_timeout_seconds is not None
+            else _DEFAULT_FOREGROUND_TIMEOUT_SECONDS
         )
         raw_path = str(configured.get("ledger_path") or "tool_ledger.jsonl").strip()
         ledger_path = Path(raw_path)

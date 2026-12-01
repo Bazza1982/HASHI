@@ -88,6 +88,7 @@ class ToolActivity:
             'agent_id': str(context.get('agent_name') or ''),
             'selected_roots': [], 'scope_provenance': 'unknown',
             'last_worker_response': None, 'last_output': None, 'last_work_progress': None,
+            'seconds_since_last_output': None,
             'last_match_at': None, 'match_progress': 'unknown',
             'counters': {}, 'liveness': 'unknown', 'progress': 'unknown',
         }
@@ -171,9 +172,14 @@ class ToolActivity:
             return
         self.ever_visible |= visible
         self.sequence += 1
+        now = time.time()
+        last_output = self.snapshot.get('last_output')
+        silent_for = round(max(0.0, now - (last_output or self.started)), 3)
+        self.snapshot['seconds_since_last_output'] = silent_for
         metadata = {**self.snapshot, 'operation_id': self.operation_id,
                     'update_sequence': self.sequence,
                     'elapsed_ms': int((time.monotonic() - self.monotonic) * 1000),
+                    'seconds_since_last_output': silent_for,
                     'visible_update': visible, 'display_summary': self.summary()}
         event = StreamEvent(kind='tool_activity', summary=metadata['display_summary'] if visible else '',
                             tool_name=self.tool, delivery_class=DELIVERY_TECHNICAL,
@@ -207,15 +213,95 @@ class ToolActivity:
         await self.emit(visible=self.ever_visible)
 
 
+async def _await_process_exit(proc, poll_interval: float = 0.05) -> None:
+    """Wait for the child's own exit without waiting for its pipes to close.
+
+    ``Process.wait()`` on Windows only settles once the pipe transports finish,
+    and a grandchild that inherited the pipe handles keeps them open long after
+    the direct child exited. Polling the recorded return code observes the real
+    exit; the caller's own deadline still bounds a child that never exits.
+    """
+    while proc.returncode is None:
+        await asyncio.sleep(poll_interval)
+
+
+def _close_pipe_reader(reader) -> None:
+    """Close one local pipe read transport, never raising into the caller."""
+
+    transport = getattr(reader, '_transport', None)
+    if transport is None:
+        return
+    try:
+        transport.close()
+    except Exception:  # noqa: BLE001 - cleanup must not mask the real outcome
+        logging.getLogger(__name__).debug('pipe reader transport close failed',
+                                         exc_info=True)
+
+
+_DRAIN_STREAM_KEYS = ('stdout_bytes', 'stderr_bytes')
+
+
+def _drain_read_errors(drain_tasks) -> list[dict[str, str]]:
+    """Report read tasks that ended without reaching EOF.
+
+    A finished task is not proof of a finished stream.  ``return_exceptions``
+    below exists so teardown cannot crash, but using it as the only evidence
+    let a broken read pass for a completed drain, so every task is inspected
+    here instead.
+    """
+
+    errors: list[dict[str, str]] = []
+    for key, task in zip(_DRAIN_STREAM_KEYS, drain_tasks):
+        if task.cancelled():
+            errors.append({'stream': key, 'error': 'cancelled'})
+            continue
+        error = task.exception()
+        if error is not None:
+            errors.append({'stream': key, 'error': f'{type(error).__name__}: {error}'})
+    return errors
+
+
+async def _reclaim_pipe_readers(drain_tasks, proc) -> None:
+    """Cancel leftover drain tasks and close the local read transports.
+
+    A read task that is merely cancelled leaves its transport attached, so the
+    pipe handle outlives the call. Closing the readers here makes the teardown
+    complete whether the wait ended normally, ran out of drain grace, or was
+    cancelled by the caller mid-grace.
+    """
+
+    for task in drain_tasks:
+        if not task.done():
+            task.cancel()
+    try:
+        await asyncio.gather(*drain_tasks, return_exceptions=True)
+    finally:
+        _close_pipe_reader(getattr(proc, 'stdout', None))
+        _close_pipe_reader(getattr(proc, 'stderr', None))
+
+
 async def bounded_communicate(proc, *, activity: ToolActivity | None = None,
                               limit: int = 65536,
-                              partial: dict | None = None) -> tuple[bytes, bytes]:
+                              partial: dict | None = None,
+                              drain_grace_seconds: float = 2.0,
+                              diagnostics: dict | None = None,
+                              counters: dict | None = None) -> tuple[bytes, bytes]:
     """Drain both pipes concurrently; retain bounded head/tail without spooling.
 
     If *partial* is a mutable mapping, it is kept updated with the running
     bounded head/tail for each stream so a caller can recover the last
     available output even after this task is cancelled (e.g. shell timeout).
+
+    *counters* receives the exact byte totals per stream, and *diagnostics*
+    records ``pipe_drain_timed_out`` when the pipes never reach EOF.
+
+    Waiting for EOF before the process exit is what used to hang a Run forever:
+    on Windows a grandchild inherits the pipe write handle, so EOF never arrives
+    even though the direct child already exited. The process exit is therefore
+    awaited first and the drains only get a short grace period afterwards.
     """
+    state: dict[str, dict[str, object]] = {}
+
     async def drain(stream, key):
         head, tail = bytearray(), bytearray()
         total = 0
@@ -227,18 +313,79 @@ async def bounded_communicate(proc, *, activity: ToolActivity | None = None,
                 tail.extend(chunk[need:])
                 if len(tail) > limit // 2:
                     del tail[:-limit // 2]
-                if partial is not None:
-                    partial[key] = bytes(head) + bytes(tail)
-                if activity:
-                    counters = {**activity.snapshot['counters'], key: total}
-                    activity.update(counters=counters, output=True, worker_response=True)
+                _publish(key, bytes(head), bytes(tail), total)
         finally:
-            if partial is not None:
-                partial[key] = bytes(head) + bytes(tail)
-        if total > limit:
-            return bytes(head) + b'\n...[output omitted; bounded head/tail]\n' + bytes(tail)
-        return bytes(head) + bytes(tail)
-    stdout, stderr = await asyncio.gather(drain(proc.stdout, 'stdout_bytes'),
-                                        drain(proc.stderr, 'stderr_bytes'))
-    await proc.wait()
-    return stdout, stderr
+            _publish(key, bytes(head), bytes(tail), total)
+
+    def _publish(key: str, head: bytes, tail: bytes, total: int) -> None:
+        state[key] = {'head': head, 'tail': tail, 'total': total}
+        if partial is not None:
+            partial[key] = head + tail
+        if counters is not None:
+            counters[key] = total
+        if activity:
+            activity.update(
+                counters={**activity.snapshot['counters'], key: total},
+                output=True, worker_response=True)
+
+    drain_tasks = [
+        asyncio.create_task(drain(proc.stdout, 'stdout_bytes')),
+        asyncio.create_task(drain(proc.stderr, 'stderr_bytes')),
+    ]
+    try:
+        await _await_process_exit(proc)
+        grace = max(0.0, float(drain_grace_seconds))
+        if grace > 0:
+            _done, pending = await asyncio.wait(drain_tasks, timeout=grace)
+        else:
+            pending = {task for task in drain_tasks if not task.done()}
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*drain_tasks, return_exceptions=True)
+
+        # An empty pending set only means every read task ended.  Only a task
+        # that finished without raising reads the stream to EOF; a read error,
+        # or a task cancelled because the grace ran out, leaves the output
+        # incomplete.  Reporting those as a finished drain is what let a
+        # truncated capture pass for a complete one.
+        read_errors = _drain_read_errors(drain_tasks)
+        if diagnostics is not None:
+            if pending:
+                diagnostics['pipe_drain_timed_out'] = True
+                diagnostics['pipe_drain_grace_s'] = grace
+            if read_errors:
+                diagnostics['pipe_read_errors'] = read_errors
+            if pending or read_errors:
+                diagnostics['pipe_drain_incomplete'] = True
+            else:
+                # Positive evidence that both pipes really reached EOF: a
+                # caller whose own deadline expired can then tell a finished
+                # drain from a truncated one instead of guessing.
+                diagnostics['drains_complete'] = True
+
+        # Let asyncio settle the transport when the pipes really reached EOF.
+        # When a grandchild still holds them the transport cannot settle;
+        # skipping the call keeps this path bounded instead of waiting on a
+        # pipe nobody will close.
+        if proc.returncode is not None and not (diagnostics or {}).get('pipe_drain_timed_out'):
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.5)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+    finally:
+        # Every way out of the wait - normal exit, drain grace exhausted, or the
+        # caller cancelling mid-grace - must reclaim the local read tasks and
+        # their pipe transports. Cancelling only the tasks left the transports
+        # attached to the loop, which kept a finished call's pipes alive; output
+        # already read stays in *partial*.
+        await _reclaim_pipe_readers(drain_tasks, proc)
+
+    def assembled(key: str) -> bytes:
+        snapshot = state.get(key) or {}
+        head = snapshot.get('head') or b''
+        tail = snapshot.get('tail') or b''
+        if int(snapshot.get('total') or 0) > limit:
+            return head + b'\n...[output omitted; bounded head/tail]\n' + tail
+        return head + tail
+
+    return assembled('stdout_bytes'), assembled('stderr_bytes')

@@ -1424,7 +1424,27 @@ class ToolRegistry:
                 "output_truncated": True,
                 "output_original_chars": original_chars,
             }
-        is_error = structured_error or output.startswith("Error:") or (details or {}).get("search_outcome") in {"failed", "unavailable"}
+        shell_receipt = (
+            str((details or {}).get("stop_reason") or "")
+            if tool_name in {"shell", "bash"}
+            else ""
+        )
+        if shell_receipt:
+            # The executor's own receipt decides a shell result. Its output is
+            # data: a command may print a line that starts with "Error:" or
+            # quotes an old timeout without this call having failed.
+            receipt_exit = (details or {}).get("exit_code")
+            receipt_failed = (
+                shell_receipt != "completed"
+                or (
+                    isinstance(receipt_exit, int)
+                    and not isinstance(receipt_exit, bool)
+                    and receipt_exit != 0
+                )
+            )
+            is_error = structured_error or receipt_failed
+        else:
+            is_error = structured_error or output.startswith("Error:") or (details or {}).get("search_outcome") in {"failed", "unavailable"}
         if tool_name in OFFICE_TOOL_NAMES:
             is_error = (details or {}).get("office_result", {}).get("status") == "error"
         elif tool_name in TOOLKIT_TOOL_NAMES:
@@ -2151,11 +2171,11 @@ class ToolRegistry:
                 if "timeout_max" in effective_opts
                 else None
             )
-            configured_timeout_default = (
-                self.smart_tools.foreground_timeout_seconds
-                if self.smart_tools.enabled
-                else None
-            )
+            # The foreground safety fuse belongs to the executor, not to the
+            # smart-policy switch. Tying it to ``enabled`` left an instance that
+            # turned the policy off with no deadline at all, so a model call that
+            # omitted ``timeout`` could block a Run forever.
+            configured_timeout_default = self.smart_tools.shell_default_timeout_seconds
             executor = execute_bash if tool_name == "bash" else execute_shell
             return await executor(
                 arguments,
