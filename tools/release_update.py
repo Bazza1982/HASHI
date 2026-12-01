@@ -339,18 +339,80 @@ def _local_branch_tip(
     return text if _HEX_COMMIT.fullmatch(text) else None
 
 
+#: Written by the automatic upgrade for as long as its reboot is in flight.
+#: While it is in force the checkout may not be advanced off that commit, so
+#: the candidate the Kernel qualifies is the commit whose Core crossing was
+#: already checked - another preparation cannot slide a different one in.
+#: The pin is owned by the checkout, not by the instance: registered instances
+#: may share a ``code_root``, and each of them must see the same pin.  Its
+#: location and filename live in ``orchestrator.checkout_lease``.
+
+
+def checkout_pin(code_root: Path | str) -> dict[str, Any] | None:
+    """Return the pin in force on this checkout, or ``None``.
+
+    An unreadable pin counts as in force: a preparation that cannot prove the
+    checkout is free must not move it.
+    """
+
+    from orchestrator import checkout_lease
+
+    return checkout_lease.live_checkout_pin(code_root)
+
+
+def _refuse_pinned_checkout(
+    code_root: Path | str,
+    *,
+    expected_commit: str | None,
+    stage: str = "source_preflight",
+) -> None:
+    """Refuse a preparation the live automatic upgrade has not authorised."""
+
+    pin = checkout_pin(code_root)
+    if pin is None:
+        return
+    pinned = str(pin.get("commit") or "").strip().casefold()
+    wanted = str(expected_commit or "").strip().casefold()
+    if pinned and wanted and pinned == wanted:
+        return
+    raise ReleaseUpdateError(
+        "source_checkout_pinned",
+        "an automatic upgrade is holding this checkout until its reboot is adopted",
+        details={
+            "pinned_commit": pinned or None,
+            "expected_commit": wanted or None,
+            "pinned_by": pin.get("instance"),
+            "window": pin.get("window"),
+            "pin_unreadable": bool(pin.get("unreadable")),
+            "failure": _release_failure(
+                "source_pinned",
+                source_changed=False,
+                stage=stage,
+                expected_commit=wanted or None,
+            ),
+            "next_action": "Retry once the automatic upgrade finishes or its "
+                            "reboot receipt settles. Nothing was advanced.",
+        },
+    )
+
+
 def fast_forward_checkout(
     code_root: Path | str,
     *,
     remote: str = "origin",
     branch: str = "main",
     switch_to_branch: bool = True,
+    expected_commit: str | None = None,
 ) -> dict[str, Any]:
     """Fetch one branch and advance the selected checkout by fast-forward only.
 
     A clean checkout on another branch is only accepted when that HEAD is an
     ancestor of the fetched target; it is then moved to the requested branch at
     the exact target commit.  Nothing is reset, forced or discarded.
+
+    ``expected_commit`` pins the move to a commit someone else already vetted.
+    The fetched target is compared with it *before* the checkout is touched, so
+    a branch that moved in between is refused instead of being adopted.
     """
 
     root = Path(code_root).expanduser().resolve()
@@ -414,6 +476,25 @@ def fast_forward_checkout(
                 remote=selected_remote, branch=selected_branch,
                 previous_branch=previous_branch, previous_commit=old_commit,
             )},
+        )
+
+    pinned = str(expected_commit or "").strip().casefold()
+    if pinned and target_commit != pinned:
+        raise ReleaseUpdateError(
+            "source_target_changed",
+            "the branch moved past the committed target that was already checked",
+            details={
+                "expected_commit": pinned,
+                "target_commit": target_commit,
+                "failure": _release_failure(
+                    "commit_mismatch", source_changed=False, stage="pre_change",
+                    remote=selected_remote, branch=selected_branch,
+                    previous_branch=previous_branch, previous_commit=old_commit,
+                    target_commit=target_commit, expected_commit=pinned,
+                ),
+                "next_action": "Nothing was advanced. Re-run the check on the "
+                                "new tip, then adopt that commit.",
+            },
         )
 
     ancestry = _git(
@@ -1580,8 +1661,14 @@ def run_staged_source_release(
     *, code_root: Path | str, bridge_home: Path | str, instance_id: str,
     runtime_command: Sequence[str], remote: str = "origin", branch: str = "main",
     timeout: float = 300.0, force: bool = False,
+    expected_commit: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch, verify and prepare source without any live lifecycle adapter."""
+    """Fetch, verify and prepare source without any live lifecycle adapter.
+
+    ``expected_commit`` is optional and, when given, binds the whole preparation
+    to a commit the caller has already inspected: the fast-forward refuses any
+    other tip, and the staged receipt must describe that same commit.
+    """
     from orchestrator.config_json import file_write_lock
 
     root = Path(code_root).expanduser().resolve()
@@ -1590,12 +1677,42 @@ def run_staged_source_release(
         raise ReleaseUpdateError("stage_runtime", "a qualified management runtime is required")
     source = None
     try:
-        (home / "state").mkdir(parents=True, exist_ok=True)
-        with file_write_lock(home / "state" / "source_deployment.lock"):
+        from orchestrator import checkout_lease
+
+        # The lock and the pin belong to the checkout: another registered
+        # instance may publish from this same worktree with its own
+        # ``bridge_home``, and it has to contend for the same lock.
+        checkout_lease.ensure_lease_dir(root)
+        with file_write_lock(checkout_lease.deployment_lock_file(root)):
+            # A live automatic upgrade pins the checkout to the commit it has
+            # already checked; anything else would change the candidate the
+            # Kernel qualifies when it adopts that reboot.
+            _refuse_pinned_checkout(root, expected_commit=expected_commit)
             if force:
                 source = force_align_checkout(root, remote=remote, branch=branch)
             else:
-                source = fast_forward_checkout(root, remote=remote, branch=branch)
+                source = fast_forward_checkout(
+                    root, remote=remote, branch=branch,
+                    expected_commit=expected_commit,
+                )
+            pinned = str(expected_commit or "").strip().casefold()
+            if pinned and str(source.get("target_commit") or "").casefold() != pinned:
+                # Belt and braces: the checkout must describe the checked
+                # commit before anything is qualified or written down.
+                raise ReleaseUpdateError(
+                    "source_target_changed",
+                    "the prepared checkout is not the commit that was checked",
+                    details={
+                        "expected_commit": pinned,
+                        "target_commit": str(source.get("target_commit") or ""),
+                        "source": source,
+                        "restarts_performed": False,
+                        "failure": _release_failure(
+                            "commit_mismatch", source_changed=None, stage="unknown",
+                            expected_commit=pinned,
+                        ),
+                    },
+                )
             _verify_release_source(root, home, instance_id, runtime_command)
             # An older fetched coordinator rejects the distinct 'stage' verb;
             # it can never silently fall back to the restarting 'deploy' verb.
@@ -1701,6 +1818,7 @@ def run_source_release(
 
     root = Path(code_root).expanduser().resolve()
     home = Path(bridge_home).expanduser().resolve()
+    _refuse_pinned_checkout(root, expected_commit=None)
     current = _require_clean_checkout(root, phase="source_preflight")
     preflight_adapter = LocalReleaseAdapter(
         code_root=root,
@@ -1712,7 +1830,28 @@ def run_source_release(
         python_executable=str(runtime_command[0]),
     )
     preflight_adapter.preflight()
-    source = fast_forward_checkout(root, remote=remote, branch=branch)
+    # The pin check and the checkout move share the deployment lock the
+    # prepare-only entry already holds.  Without it a release that passed the
+    # check above could still advance the checkout after an automatic upgrade
+    # had pinned it, so the reboot would adopt a commit nobody checked.
+    from orchestrator import checkout_lease
+    from orchestrator.config_json import file_write_lock
+
+    checkout_lease.ensure_lease_dir(root)
+    try:
+        with file_write_lock(checkout_lease.deployment_lock_file(root)):
+            _refuse_pinned_checkout(root, expected_commit=None)
+            source = fast_forward_checkout(root, remote=remote, branch=branch)
+    except TimeoutError as exc:
+        raise ReleaseUpdateError(
+            "source_deployment_busy",
+            "another deployment is preparing this checkout",
+            details={
+                "cause": str(exc),
+                "restarts_performed": False,
+                "next_action": "Retry once the deployment holding the lock finishes.",
+            },
+        ) from exc
 
     _verify_release_source(root, home, instance_id, runtime_command)
 

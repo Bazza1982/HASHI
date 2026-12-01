@@ -69,14 +69,15 @@ def test_scope_split_matches_the_authoritative_command_list() -> None:
     }
     for command in load_runtime_commands():
         runtime[command.scope] += 1
-    assert runtime == {SCOPE_AGENT: 8, SCOPE_GLOBAL: 10, SCOPE_BOTH: 2}
+    # ``/autoupdate`` is the eleventh instance-wide runtime command.
+    assert runtime == {SCOPE_AGENT: 8, SCOPE_GLOBAL: 11, SCOPE_BOTH: 2}
 
     catalog = build_command_catalog(runtime_commands=load_runtime_commands())
     assert catalog["counts"] == {
         SCOPE_AGENT: 62,
-        SCOPE_GLOBAL: 23,
+        SCOPE_GLOBAL: 24,
         SCOPE_BOTH: 14,
-        "total": 99,
+        "total": 100,
     }
 
 
@@ -238,7 +239,7 @@ async def test_catalog_endpoint_serves_both_panels(tmp_path) -> None:
         assert payload["contract"] == {"type": "hashi.command-catalog", "version": 1}
         names = {row["name"] for row in payload["commands"]}
         assert {"reboot", "askme", "telegram", "hibernate"} <= names
-        assert payload["counts"]["total"] == 99
+        assert payload["counts"]["total"] == 100
 
         response = await client.get(
             "/api/commands/catalog", params={"panel": "agent", "locale": "zh-CN"}

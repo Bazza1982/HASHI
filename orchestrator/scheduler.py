@@ -447,6 +447,63 @@ class TaskScheduler:
             deadlines.append(scheduled)
         return max(0.01, min(deadlines) - now)
 
+    def idle_estimate(
+        self, *, now: float | None = None
+    ) -> tuple[float | None, bool, str]:
+        """``(next start, reliable, reason)`` for callers that need certainty.
+
+        ``next_start_estimate`` cannot distinguish "nothing is scheduled" from
+        "the task file could not be read": both come back as ``None``.  An
+        automatic upgrade must not treat an unreadable schedule as unlimited
+        free time, so this variant says which one it is.
+        """
+
+        instant = time.time() if now is None else float(now)
+        try:
+            tasks = self._load_tasks(strict=True)
+        except Exception:
+            return None, False, "scheduler_unavailable"
+        try:
+            return (
+                self._next_scheduled_deadline(
+                    tasks, now=instant, now_dt=utc_datetime_from_epoch(instant)
+                ),
+                True,
+                "",
+            )
+        except Exception:
+            return None, False, "scheduler_unavailable"
+
+    def next_start_estimate(self, *, now: float | None = None) -> float | None:
+        """Epoch seconds of the next expected job start, or ``None``.
+
+        This is the same deadline the run loop waits for, exposed so a caller
+        that needs a quiet stretch (``/autoupdate``) reads the scheduler's own
+        answer instead of keeping a second, drifting opinion.  A deadline that
+        has already passed is returned as-is: it means work is due now, not a
+        gap.
+        """
+
+        instant = time.time() if now is None else float(now)
+        try:
+            tasks = self._load_tasks()
+        except Exception:
+            return None
+        try:
+            return self._next_scheduled_deadline(
+                tasks, now=instant, now_dt=utc_datetime_from_epoch(instant)
+            )
+        except Exception:
+            return None
+
+    def any_runtime_busy(self) -> bool:
+        """True when any Agent is generating or has queued work to run."""
+
+        for runtime in self._runtime_map().values():
+            if _runtime_busy(runtime):
+                return True
+        return False
+
     async def _wait_for_work(self, tasks: Mapping[str, Any]) -> None:
         try:
             await asyncio.wait_for(
@@ -978,7 +1035,15 @@ class TaskScheduler:
             item["interval_seconds"] = int(job.get("interval_seconds") or 0)
         return item
 
-    def _load_tasks(self):
+    def _load_tasks(self, *, strict: bool = False):
+        """Load the task file.
+
+        A read or parse failure degrades to an empty schedule so the run loop
+        keeps serving, but that empty schedule is *not* evidence that nothing
+        is scheduled: it is never cached, and ``strict`` callers get the error
+        instead of an optimistic answer.
+        """
+
         # Mind the gap:
         # - Heartbeats are for interval loops ("every 10 minutes until done").
         # - Crons are only for fixed wall-clock schedules.
@@ -997,6 +1062,7 @@ class TaskScheduler:
         if self._tasks_cache is not None and signature == self._tasks_signature:
             return self._tasks_cache
 
+        readable = True
         if not self.tasks_path.exists():
             tasks = new_config_json(
                 self.tasks_path,
@@ -1007,6 +1073,9 @@ class TaskScheduler:
                 tasks = read_config_json(self.tasks_path)
             except Exception as e:
                 scheduler_logger.error(f"Failed to load tasks: {e}")
+                if strict:
+                    raise
+                readable = False
                 tasks = {"heartbeats": [], "crons": [], "nudges": []}
         tasks.setdefault("heartbeats", [])
         tasks.setdefault("crons", [])
@@ -1056,10 +1125,14 @@ class TaskScheduler:
                 )
             except Exception as e:
                 scheduler_logger.error(f"Failed to load managed active heartbeats: {e}")
+                if strict:
+                    raise
+                readable = False
 
         tasks["heartbeats"] = heartbeats
-        self._tasks_cache = tasks
-        self._tasks_signature = self._task_file_signature()
+        if readable:
+            self._tasks_cache = tasks
+            self._tasks_signature = self._task_file_signature()
         return tasks
 
     def _save_tasks(self, tasks: dict):
