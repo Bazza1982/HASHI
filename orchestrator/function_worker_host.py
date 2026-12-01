@@ -651,9 +651,10 @@ class WorkerKernelFacade:
         return dict(result) if isinstance(result, Mapping) else None
 
     async def refresh_capability_status(self) -> dict[str, Any]:
+        # The caller needs a live observation. Keep the catalogue on the
+        # topology stream instead of caching a snapshot whose expiry goes stale.
         result = await self.peer.request("core.capability.status", {})
-        self._capabilities = dict(result or {})
-        return dict(self._capabilities)
+        return dict(result or {})
 
     async def invoke_capability(
         self,

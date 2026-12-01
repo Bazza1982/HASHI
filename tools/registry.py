@@ -163,6 +163,17 @@ def _device_tool_requirement(tool_name: str) -> tuple[str, str] | None:
         return "computer_control", name.removeprefix("windows_")
     return None
 
+def _registration_available(row: dict, *, now: float, topology: bool) -> bool:
+    if "expires_at" not in row:
+        # Authenticated Worker topology contains broker registrations without
+        # per-heartbeat timestamps. The broker checks liveness on invocation.
+        return topology
+    try:
+        return float(row["expires_at"]) > now
+    except (TypeError, ValueError):
+        return False
+
+
 def resolve_tiers(tier_names: list[str]) -> list[str]:
     """Expand tier names into a flat list of tool names."""
     tools = []
@@ -571,12 +582,13 @@ class ToolRegistry:
                 )
         if any(item["function"]["name"].startswith("browser_") for item in definitions):
             snapshot = self._capability_status_snapshot() or {}
+            topology = self._is_worker_capability_topology(snapshot)
+            now = time.time()
             browsers = [
                 row for row in snapshot.get("capabilities") or []
                 if isinstance(row, dict)
                 and row.get("capability_kind") == "browser_control"
-                and isinstance(row.get("expires_at"), (int, float))
-                and row["expires_at"] > time.time()
+                and _registration_available(row, now=now, topology=topology)
             ]
             choices = ", ".join(
                 f"{row.get('browser_name') or 'Browser'} "
@@ -669,6 +681,11 @@ class ToolRegistry:
         self._http_capability_cache = (now, status)
         return copy.deepcopy(status)
 
+    def _is_worker_capability_topology(self, status: dict[str, Any]) -> bool:
+        # Only the authenticated Worker facade supplies the structural view.
+        # Full status always carries leases and explicit expiry timestamps.
+        return self._function_worker_capability_facade() is not None and "leases" not in status
+
     def _office_runtime(self):
         from tools.office.runtime import OfficeRuntime
         return OfficeRuntime(self.tool_options.get("office") or {})
@@ -718,37 +735,34 @@ class ToolRegistry:
             reason = "cross_instance_capability_snapshot"
         else:
             now = time.time()
+            topology = self._is_worker_capability_topology(status)
             matching_kind = []
-            live = []
+            active = False
+            supporting_action = 0
             for row in status.get("capabilities") or ():
                 if not isinstance(row, dict):
                     continue
                 if str(row.get("capability_kind") or "").casefold() != kind:
                     continue
                 matching_kind.append(row)
-                try:
-                    unexpired = float(row.get("expires_at") or 0) > now
-                except (TypeError, ValueError):
-                    unexpired = False
+                if not _registration_available(row, now=now, topology=topology):
+                    continue
+                active = True
                 actions = {
                     str(item).strip().casefold()
                     for item in row.get("supported_actions") or ()
                 }
-                if unexpired and action.casefold() in actions:
-                    live.append(row)
-            if live:
+                if action.casefold() in actions:
+                    supporting_action += 1
+            if supporting_action:
                 return {
                     "available": True,
                     "source": "capability_broker",
                     "capability_kind": kind,
                     "action": action,
-                    "registration_count": len(live),
+                    "registration_count": supporting_action,
                 }
-            if matching_kind and any(
-                float(row.get("expires_at") or 0) > now
-                for row in matching_kind
-                if isinstance(row.get("expires_at"), (int, float))
-            ):
+            if active:
                 reason = "action_not_supported"
             elif matching_kind:
                 reason = "registration_expired"

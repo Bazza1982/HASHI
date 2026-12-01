@@ -17,6 +17,12 @@ Function Worker repeats Tool Registry admission and invokes the existing Core
 Capability Broker. The gateway never opens the browser pipe or calls the device
 Worker directly. HERV3 uses the same Tool Registry and its existing Core RPC.
 
+The Agent tool catalogue uses the authenticated structural topology sent to
+Functions. This view omits heartbeat expiry and lease details. A live status
+read returns those details to its caller without replacing the catalogue view.
+Every browser invocation still goes through the owning Agent and Broker for
+current liveness, scope, authentication and lease checks.
+
 Each browser registration advertises a browser ID/name. Chrome and Edge may
 register through separate native-host pipes and Browser Workers. Browser tools
 expose the connected choices and accept an optional `browser_target`. Without a

@@ -182,6 +182,11 @@ def test_catalogue_tracks_browser_registration_expiry_and_recovery(tmp_path):
     assert _definition_names(registry) == set()
     assert registry.tool_availability("browser_get_text")["reason"] == "registration_expired"
 
+    # A full status receipt must carry expiry. Only structural Worker topology
+    # omits it intentionally.
+    del facade.capabilities["capabilities"][0]["expires_at"]
+    assert _definition_names(registry) == set()
+
     facade.capabilities["capabilities"] = [_browser_registration()]
     assert _definition_names(registry) == {"browser_get_text"}
 

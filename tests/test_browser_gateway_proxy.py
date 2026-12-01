@@ -105,6 +105,63 @@ async def test_installed_cli_file_tools_return_to_authoritative_owner(tmp_path):
         if proxy:
             await asyncio.to_thread(proxy.close)
 
+
+@pytest.mark.asyncio
+async def test_codex_catalogue_keeps_browser_from_worker_topology(tmp_path):
+    from tools.gateway.mcp_stdio import ToolGateway
+
+    class TopologyFacade(_Facade):
+        def capability_status(self):
+            status = super().capability_status()
+            status["capabilities"][0].pop("expires_at")
+            return status
+
+    facade = TopologyFacade()
+    config = SimpleNamespace(instance_id="HASHI4", project_root=Path(__file__).resolve().parents[1],
+                             bridge_home=tmp_path, secrets_path=tmp_path / "secret.json")
+    audit = {**_pao_audit(tmp_path, facade), "global_config": config}
+    registry = _registry(tmp_path, audit)
+    adapter = SimpleNamespace(tool_registry=registry,
+                              config=SimpleNamespace(workspace_dir=tmp_path), global_config=config)
+    invocation = prepare_hashi_mcp(adapter, backend="codex-cli")
+    try:
+        gateway = ToolGateway(load_gateway_context(Path(invocation["context_path"])))
+        tools = {tool["name"]: tool for tool in gateway.tool_definitions()}
+        assert "Google Chrome [chrome]" in tools["browser_get_text"]["description"]
+        assert "cdp_url" not in tools["browser_get_text"]["inputSchema"]["properties"]
+        result = await gateway.call(
+            "browser_get_text", {"url": "https://example.test", "browser_target": "chrome"}, "chrome-read"
+        )
+        assert not result["isError"], result
+        assert facade.calls[0][2]["_browser_target"] == "chrome"
+    finally:
+        invocation.close()
+        await asyncio.to_thread(adapter._browser_gateway_proxy.close)
+
+
+
+@pytest.mark.asyncio
+async def test_live_status_read_keeps_worker_catalogue_on_topology():
+    from unittest.mock import AsyncMock
+
+    from orchestrator.function_worker_host import WorkerKernelFacade
+
+    row = {
+        "capability_id": "cap-chrome", "capability_kind": "browser_control",
+        "supported_actions": ["get_text"],
+    }
+    topology = {"instance_id": "HASHI4", "capabilities": [row]}
+    live = {**topology, "capabilities": [{**row, "expires_at": time.time() + 90}], "leases": []}
+    peer = SimpleNamespace(request=AsyncMock(return_value=live))
+    worker = WorkerKernelFacade(peer=peer, paths=SimpleNamespace(), global_cfg=SimpleNamespace(),
+                                skill_manager=SimpleNamespace(), agent_name="fixture")
+    worker.update_topology({"capabilities": topology})
+
+    assert await worker.refresh_capability_status() == live
+    assert worker.capability_status() == topology
+    peer.request.assert_awaited_once_with("core.capability.status", {})
+
+
 @pytest.mark.asyncio
 async def test_cli_browser_gateway_uses_owner_registry_and_core_facade(tmp_path):
     facade = _Facade()
