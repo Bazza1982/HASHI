@@ -8,6 +8,7 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
@@ -38,6 +39,7 @@ from orchestrator.frontend_contracts import (
     normalize_delivery_receipt,
     normalize_media_group,
 )
+from orchestrator.frontend_database import is_sqlite_busy
 from orchestrator.session_titles import (
     automatic_session_title,
     is_system_session_title,
@@ -68,6 +70,57 @@ MAX_SESSION_ATTACHMENT_TOTAL_BYTES = SESSION_ATTACHMENT_LIMITS.total_bytes
 HCHAT_SESSION_ATTACHMENTS_PER_MESSAGE = HCHAT_MAX_ATTACHMENTS_PER_MESSAGE
 HCHAT_SESSION_ATTACHMENT_BYTES = HCHAT_MAX_ATTACHMENT_BYTES
 HCHAT_SESSION_ATTACHMENT_TOTAL_BYTES = HCHAT_MAX_TOTAL_ATTACHMENT_BYTES
+
+# A busy ``BEGIN IMMEDIATE`` has executed and committed nothing, so reserving the
+# SQLite writer is idempotent and may be retried for a short bounded window.
+# Statements executed *inside* a granted reservation are never retried: a writer
+# that already ran work must surface its error instead of replaying it. The
+# per-attempt busy timeout stays short so a starved caller gives the store's
+# Python mutex back quickly instead of parking every other thread behind it.
+WRITE_RESERVATION_ATTEMPTS = 6
+WRITE_RESERVATION_BUSY_TIMEOUT_MS = 200
+WRITE_RESERVATION_DELAY_SECONDS = 0.02
+WRITE_RESERVATION_MAX_DELAY_SECONDS = 0.08
+DEFAULT_BUSY_TIMEOUT_MS = 30_000
+
+
+def _reservation_delay(attempt: int) -> float:
+    """Capped backoff so parallel Workers do not retry in lock step."""
+    return min(
+        WRITE_RESERVATION_DELAY_SECONDS * (2 ** max(0, attempt - 1)),
+        WRITE_RESERVATION_MAX_DELAY_SECONDS,
+    )
+
+
+def _begin_immediate(connection: sqlite3.Connection) -> None:
+    """Reserve the writer, retrying only the phase that wrote nothing yet."""
+    busy: sqlite3.OperationalError | None = None
+    for attempt in range(1, WRITE_RESERVATION_ATTEMPTS + 1):
+        connection.execute(
+            f"PRAGMA busy_timeout={WRITE_RESERVATION_BUSY_TIMEOUT_MS}"
+        )
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_busy(exc):
+                raise
+            # Nothing was executed or committed by this attempt.
+            busy = exc
+            if attempt < WRITE_RESERVATION_ATTEMPTS:
+                time.sleep(_reservation_delay(attempt))
+            continue
+        connection.execute(f"PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}")
+        return
+    raise busy if busy is not None else RuntimeError("write reservation failed")
+
+
+class WriteReservationBusy(sqlite3.OperationalError):
+    """The writer reservation gave up before executing or committing a write.
+
+    Raised only by :meth:`SessionStore.mark_request_running`.  Nothing was
+    claimed, so the durable Run is still ``queued`` and the same request may be
+    retried later; callers must not treat it as a terminal failure.
+    """
 
 
 def _conversation_timestamp(
@@ -672,7 +725,7 @@ class SessionStore:
         )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA busy_timeout=30000")
+        connection.execute(f"PRAGMA busy_timeout={DEFAULT_BUSY_TIMEOUT_MS}")
         if removable_storage_profile():
             connection.execute("PRAGMA synchronous=NORMAL")
         return connection
@@ -5775,7 +5828,14 @@ class SessionStore:
     ) -> int | None:
         now = _utc_now()
         with self._lock, self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            try:
+                _begin_immediate(connection)
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_busy(exc):
+                    raise
+                # The bounded budget was spent before anything was written:
+                # the Run is still queued, so the caller keeps the request.
+                raise WriteReservationBusy(str(exc)) from exc
             row = connection.execute(
                 "SELECT * FROM runs WHERE request_id = ?", (str(request_id),)
             ).fetchone()

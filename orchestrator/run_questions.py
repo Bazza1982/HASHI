@@ -534,7 +534,8 @@ class RunQuestions:
             # run_questions_active_by_agent partial index instead of full-scanning
             # connector_delivery_tasks (SCAN d + TEMP B-TREE).
             return c.execute('''SELECT q.*, e.event_id FROM run_questions AS q
-                CROSS JOIN run_events AS e ON e.run_id=q.run_id AND e.kind='run.question.created'
+                CROSS JOIN run_events AS e ON e.run_id=q.run_id AND e.session_id=q.session_id
+                    AND e.kind='run.question.created'
                     AND json_extract(e.detail_json,'$.question_id')=q.question_id
                 CROSS JOIN connector_delivery_tasks AS d ON d.event_id=e.event_id
                 WHERE q.instance_id=? AND q.agent_id=?
@@ -549,12 +550,16 @@ class RunQuestions:
                 if row['state'] == 'pending']
 
     def _delivery_failure(self, c, row):
+        # Scope by session_id as well as run_id: run_events has no index on
+        # run_id, so the session predicate is what turns a full scan of the
+        # event log (one per pending question, 10-27s under the writer) into an
+        # index lookup. A run lives in exactly one session.
         rows = c.execute(
             "SELECT d.state FROM connector_delivery_tasks d "
             "JOIN run_events e ON e.event_id=d.event_id "
-            "WHERE e.run_id=? AND e.kind='run.question.created' "
+            "WHERE e.session_id=? AND e.run_id=? AND e.kind='run.question.created' "
             "AND json_extract(e.detail_json,'$.question_id')=?",
-            (row["run_id"], row["question_id"])).fetchall()
+            (row["session_id"], row["run_id"], row["question_id"])).fetchall()
         # ``unknown`` is an indeterminate post-send outcome. It is intentionally
         # neither retried nor interpreted as confirmed non-delivery; only an
         # explicit reconciliation may move that task again. Cancelling the

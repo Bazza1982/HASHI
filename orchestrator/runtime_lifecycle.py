@@ -34,6 +34,115 @@ RUNTIME_SERVICE_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 # remaining inside the per-runtime teardown deadline.
 RUNTIME_TELEGRAM_UPDATER_SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
+# A claim that never executed a write leaves the durable Run ``queued``, so the
+# same request can still be served later.  Rather than commit a failure the user
+# cannot retry, the item waits out the busy writer in place, bounded by the same
+# window the previous single wait allowed.  Waiting in place -- instead of
+# parking the item in a timer and re-queueing it -- keeps the turn slot it was
+# dequeued with, so the Session order, the frozen admission snapshot and every
+# existing stop path stay exactly as they were.
+BUSY_CLAIM_RETRY_LIMIT = 60
+BUSY_CLAIM_RETRY_BUDGET_SECONDS = 30.0
+BUSY_CLAIM_RETRY_DELAY_SECONDS = 0.5
+
+
+def _agent_stop_epoch(runtime: Any) -> int:
+    """The runtime stop fence every existing stop path already advances."""
+
+    try:
+        return max(0, int(getattr(runtime, "_agent_stop_epoch", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _stopped_by_user(runtime: Any, item: Any, epoch_at_start: int) -> bool:
+    """Was this cancelled wait cancelled by a user stop rather than a shutdown?
+
+    ``/stop`` both marks the exact request and advances the runtime stop fence,
+    whose existing meaning is "everything from before this point is stopped"
+    (that is what the queue recall and the reboot capture already read).  An
+    ordinary queue or Worker shutdown does neither, so it must not invent a user
+    stop.
+    """
+
+    from orchestrator import runtime_cancel
+
+    if item.request_id in runtime_cancel.requested_ids(runtime):
+        return True
+    return _agent_stop_epoch(runtime) > epoch_at_start
+
+
+async def _claim_queue_item_waiting_for_writer(runtime: Any, item: Any) -> Any:
+    """Claim this queued Run, retrying while the writer is briefly busy.
+
+    ``mark_request_running`` spends a short bounded writer budget and raises
+    ``WriteReservationBusy`` only when nothing was executed or committed, so the
+    durable Run is still ``queued`` and the request is still serviceable.  The
+    wait holds the Session this item already owns: a later request of the same
+    Session cannot overtake it, other Sessions keep running, and a stop that
+    lands during the wait still wins.  Returns ``None`` when the item must not
+    start a turn at all.
+    """
+
+    from orchestrator import runtime_cancel
+    from orchestrator.session_store import WriteReservationBusy
+
+    deadline = time.monotonic() + BUSY_CLAIM_RETRY_BUDGET_SECONDS
+    attempt = 0
+    stop_epoch_at_start = _agent_stop_epoch(runtime)
+    try:
+        while True:
+            try:
+                async with runtime_cancel.transition_lock(runtime):
+                    if (item.request_id in runtime_cancel.requested_ids(runtime)
+                            or runtime_cancel.queued_run_is_terminal(runtime, item)):
+                        runtime_cancel.requested_ids(runtime).discard(item.request_id)
+                        await runtime_cancel.finish_queued_request(runtime, item)
+                        return None
+                    if not item.prompt or not item.prompt.strip():
+                        runtime.logger.debug(f"Skipping empty prompt in queue (source={item.source}, id={item.request_id})")
+                        return None
+                    return runtime_pipeline.begin_queue_item(runtime, item)
+            except WriteReservationBusy:
+                attempt += 1
+                if attempt > BUSY_CLAIM_RETRY_LIMIT or time.monotonic() >= deadline:
+                    raise
+                runtime.error_logger.warning(
+                    "Writer busy before claim for %s: retrying in place (attempt %d, delay %.2fs)",
+                    getattr(item, "request_id", "unknown"),
+                    attempt,
+                    BUSY_CLAIM_RETRY_DELAY_SECONDS,
+                )
+            await asyncio.sleep(BUSY_CLAIM_RETRY_DELAY_SECONDS)
+    except asyncio.CancelledError:
+        # A stop still wins while the claim waits: nothing was claimed, so settle
+        # the queued Run through the normal terminal path instead of leaving it
+        # behind in the queue.  A queue or Worker shutdown cancels the same task
+        # without asking for a stop, though, and it must keep the pre-existing
+        # wrap-up semantics: an unclaimed request stays queued and is admitted
+        # again after restart, never persisted as a terminal user stop.
+        if _stopped_by_user(runtime, item, stop_epoch_at_start):
+            try:
+                if not runtime_cancel.queued_run_is_terminal(runtime, item):
+                    await runtime_cancel.finish_queued_request(
+                        runtime,
+                        item,
+                        error="Cancelled while waiting for the writer",
+                    )
+            except Exception as terminal_exc:
+                runtime.error_logger.exception(
+                    "Queued-claim stop terminal persistence failed: "
+                    f"{type(terminal_exc).__name__}: {terminal_exc}"
+                )
+            except asyncio.CancelledError:
+                pass
+        else:
+            runtime.logger.debug(
+                "Queue cancelled while waiting for the writer; leaving %s queued",
+                getattr(item, "request_id", "unknown"),
+            )
+        raise
+
 
 def arm_hchat_egress_fence_for_request(runtime: Any, item: Any) -> None:
     """Arm the send fence for the act-on-reply turn that is about to run.
@@ -455,19 +564,13 @@ async def process_queue(runtime: Any) -> None:
 
 async def _process_single_item(runtime: Any, item: Any) -> None:
     from orchestrator import runtime_cancel
+
     feedback = None
     feedback_cleaned = False
     try:
-        async with runtime_cancel.transition_lock(runtime):
-            if (item.request_id in runtime_cancel.requested_ids(runtime)
-                    or runtime_cancel.queued_run_is_terminal(runtime, item)):
-                runtime_cancel.requested_ids(runtime).discard(item.request_id)
-                await runtime_cancel.finish_queued_request(runtime, item)
-                return
-            if not item.prompt or not item.prompt.strip():
-                runtime.logger.debug(f"Skipping empty prompt in queue (source={item.source}, id={item.request_id})")
-                return
-            queue_start = runtime_pipeline.begin_queue_item(runtime, item)
+        queue_start = await _claim_queue_item_waiting_for_writer(runtime, item)
+        if queue_start is None:
+            return
         await _publish_worker_metadata(
             runtime,
             transition="request start",
