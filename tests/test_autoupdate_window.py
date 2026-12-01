@@ -12,6 +12,7 @@ real one, so those assertions are not simulations.
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1134,4 +1135,161 @@ def test_receipt_text_exists_in_every_locale() -> None:
         catalog = ui_language.load_catalog(locale)
         for key in keys:
             assert catalog.strings.get(key), (locale, key)
+
+# ── checkout pin: the candidate the Kernel adopts is the checked commit ──────
+
+
+def _pin(home: Path) -> dict | None:
+    path = home / "state" / "autoupdate_checkout_pin.json"
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_the_upgrade_pins_the_checkout_until_the_reboot_settles(
+    home: Path, seams
+) -> None:
+    """The Kernel qualifies its candidate later, from the checkout."""
+
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, at)
+    assert detail["status"] == window.STATUS_REBOOT_PENDING
+    pin = _pin(home)
+    assert pin is not None and pin["commit"] == "b" * 40
+    # The reboot is over: the checkout may be prepared again.
+    _reboot_receipt(
+        home,
+        request_key="autoupdate:2026-12-02",
+        status="failed",
+        reason="agent_busy",
+    )
+    await _tick(kernel, home, at + 60)
+    assert _pin(home) is None
+    assert window.read_settings(path)["raw"]["last_run"]["status"] == (
+        window.STATUS_REBOOT_FAILED
+    )
+
+
+def test_a_pinned_checkout_refuses_every_other_preparation(home: Path) -> None:
+    from tools import release_update as release
+
+    window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+    with pytest.raises(release.ReleaseUpdateError) as caught:
+        release._refuse_pinned_checkout(home, expected_commit=None)
+    assert caught.value.phase == "source_checkout_pinned"
+    with pytest.raises(release.ReleaseUpdateError):
+        release._refuse_pinned_checkout(home, expected_commit="c" * 40)
+    # The upgrade that wrote the pin is the one preparation allowed through.
+    release._refuse_pinned_checkout(home, expected_commit="b" * 40)
+
+
+def test_an_expired_pin_does_not_hold_the_checkout(home: Path) -> None:
+    from tools import release_update as release
+
+    window._hold_checkout(home, commit="b" * 40, window="2026-12-02", now=0.0)
+    release._refuse_pinned_checkout(home, expected_commit=None)
+
+
+def test_an_unreadable_pin_still_holds_the_checkout(home: Path) -> None:
+    from tools import release_update as release
+
+    path = window._checkout_pin_file(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(release.ReleaseUpdateError):
+        release._refuse_pinned_checkout(home, expected_commit="b" * 40)
+
+
+@pytest.mark.asyncio
+async def test_a_pin_that_cannot_be_written_stops_the_upgrade(
+    home: Path, seams, monkeypatch
+) -> None:
+    """An unprovable pin is a veto, exactly like an unprovable Core check."""
+
+    _enable(home)
+
+    def _boom(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise OSError("pinned state is read-only")
+
+    monkeypatch.setattr(window, "_hold_checkout", _boom)
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "checkout_pin_unavailable"
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_preparation_releases_the_pin(home: Path, seams) -> None:
+    _enable(home)
+    seams.state["prepare_error"] = RuntimeError("fetch failed")
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert _pin(home) is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_reboot_releases_the_pin(home: Path, seams) -> None:
+    _enable(home)
+    kernel = _Kernel(home, next_start=None, request_accepted=False)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_REBOOT_FAILED
+    assert _pin(home) is None
+
+
+@pytest.mark.asyncio
+async def test_the_pin_lasts_as_long_as_the_reboot_it_protects(
+    home: Path, seams
+) -> None:
+    at = _epoch(2026, 12, 2, 1, 0)
+    _pending_ledger(home, at=at)
+    window._hold_checkout(home, commit="b" * 40, window="2026-12-02", now=at)
+    first = _pin(home)["expires_at"]
+    kernel = _Kernel(home, next_start=None)
+    await _tick(kernel, home, at + 600)
+    assert _pin(home)["expires_at"] > first
+
+
+@pytest.mark.asyncio
+async def test_a_pin_without_a_pending_reboot_is_dropped(
+    home: Path, seams
+) -> None:
+    window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+    kernel = _Kernel(home, next_start=None)
+    await _tick(kernel, home, _epoch(2026, 12, 2, 6, 0))
+    assert _pin(home) is None
+
+
+def test_the_pinned_guard_runs_before_any_git_work(home: Path, tmp_path: Path) -> None:
+    """Both preparation entries refuse a pinned checkout before touching git."""
+
+    import sys as _sys
+
+    from tools import release_update as release
+
+    window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+    with pytest.raises(release.ReleaseUpdateError) as staged:
+        release.run_staged_source_release(
+            code_root=tmp_path / "not-a-repo",
+            bridge_home=home,
+            instance_id="probe",
+            runtime_command=[_sys.executable, "-B"],
+            expected_commit="c" * 40,
+        )
+    assert staged.value.phase == "source_checkout_pinned"
+    with pytest.raises(release.ReleaseUpdateError) as deployed:
+        release.run_source_release(
+            code_root=tmp_path / "not-a-repo",
+            bridge_home=home,
+            instance_id="probe",
+            api_port=0,
+            runtime_command=[_sys.executable, "-B"],
+        )
+    assert deployed.value.phase == "source_checkout_pinned"
+
 # HASHI-Fingerprint: hfp_91a87c4bd6a3469d8a81725fd004f28b

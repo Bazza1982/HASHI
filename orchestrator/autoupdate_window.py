@@ -29,7 +29,9 @@ upgrade on its own, and only when it can prove there is room for it:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -631,6 +633,85 @@ def _upgrade_in_flight(kernel: Any) -> bool:
 # ── the upgrade itself ───────────────────────────────────────────────────────
 
 
+#: How long the checkout pin may outlive its reboot.  Long enough for a
+#: cutover, short enough that a crash cannot freeze deployments forever.
+CHECKOUT_PIN_TTL_SECONDS = 30 * 60
+
+
+def _checkout_pin_file(home: Path | str) -> Path:
+    return Path(home) / "state" / "autoupdate_checkout_pin.json"
+
+
+def _read_checkout_pin(home: Path | str) -> dict[str, Any] | None:
+    try:
+        raw = _checkout_pin_file(home).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _hold_checkout(
+    home: Path | str, *, commit: str, window: str, now: float | None = None
+) -> None:
+    """Pin the checkout to the checked commit until the reboot is settled.
+
+    The Kernel qualifies its candidate from the checkout when it consumes the
+    reboot request, so the commit it sees has to be the one whose Core crossing
+    was checked.  Without this pin another legitimate preparation could advance
+    the checkout in the meantime.  A pin that cannot be written is a veto: the
+    upgrade stops instead of submitting a reboot nobody can vouch for.
+    """
+
+    moment = float(now) if now is not None else time.time()
+    payload = {
+        "schema": 1,
+        "commit": str(commit),
+        "window": str(window),
+        "held_at": moment,
+        "expires_at": moment + CHECKOUT_PIN_TTL_SECONDS,
+    }
+    path = _checkout_pin_file(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+    )
+    os.replace(temporary, path)
+
+
+def _extend_checkout(home: Path | str, *, now: float | None = None) -> None:
+    """Keep a pin alive while its reboot is still waiting for an idle gap."""
+
+    current = _read_checkout_pin(home)
+    if current is None:
+        return
+    commit = str(current.get("commit") or "")
+    if not commit:
+        return
+    try:
+        _hold_checkout(
+            home,
+            commit=commit,
+            window=str(current.get("window") or ""),
+            now=now,
+        )
+    except OSError as exc:
+        _LOG.warning("Autoupdate checkout pin could not be extended: %s", exc)
+
+
+def _release_checkout(home: Path | str) -> None:
+    try:
+        _checkout_pin_file(home).unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        _LOG.warning("Autoupdate checkout pin could not be released: %s", exc)
+
+
 def _prepare_release(
     root: Path,
     home: Path,
@@ -776,6 +857,22 @@ async def _perform(
             "running_commit": running_commit,
             "running_unconfirmed": False,
         }
+    # Hold the checkout on the checked commit *before* the preparation: the
+    # Kernel qualifies its candidate from whatever the checkout says when it
+    # consumes the reboot request, so no other preparation may advance it in
+    # between.  An unprovable pin stops the upgrade here.
+    try:
+        await asyncio.to_thread(
+            _hold_checkout, home_path, commit=target, window=window, now=now
+        )
+    except OSError as exc:
+        return {
+            "status": STATUS_DEPLOY_FAILED,
+            "from_commit": from_commit,
+            "to_commit": target,
+            "reason": "checkout_pin_unavailable",
+            "detail": str(exc),
+        }
     try:
         prepared = await asyncio.to_thread(
             _prepare_release,
@@ -785,6 +882,7 @@ async def _perform(
             expected_commit=target,
         )
     except Exception as exc:  # ReleaseUpdateError carries the real reason
+        _release_checkout(home_path)
         return {
             "status": STATUS_DEPLOY_FAILED,
             "from_commit": from_commit,
@@ -795,6 +893,7 @@ async def _perform(
     to_commit = str(prepared.get("target_commit") or "")
     if to_commit != target:
         # The preparation must have qualified exactly the checked commit.
+        _release_checkout(home_path)
         return {
             "status": STATUS_DEPLOY_FAILED,
             "from_commit": from_commit,
@@ -804,10 +903,9 @@ async def _perform(
         }
     settled = await asyncio.to_thread(read_head, root_path)
     if settled.casefold() != to_commit.casefold():
-        # The preparation lock is already released, so another legitimate
-        # preparation may have advanced the checkout after ours returned.  A
-        # reboot now would qualify a commit whose Core crossing was never
-        # checked: refuse instead of submitting it.
+        # Even pinned, the checkout is re-read: anything that moved it anyway
+        # means this reboot would qualify a commit nobody checked.
+        _release_checkout(home_path)
         return {
             "status": STATUS_DEPLOY_FAILED,
             "from_commit": from_commit,
@@ -824,6 +922,7 @@ async def _perform(
     try:
         reboot = await kernel.request_reboot(**request)
     except Exception as exc:
+        _release_checkout(home_path)
         return {
             "status": STATUS_REBOOT_FAILED,
             "from_commit": from_commit,
@@ -832,6 +931,8 @@ async def _perform(
             "detail": str(exc),
         }
     if not reboot.get("accepted"):
+        # Nothing will qualify a candidate, so the checkout is free again.
+        _release_checkout(home_path)
         return {
             "status": STATUS_REBOOT_FAILED,
             "from_commit": from_commit,
@@ -854,7 +955,7 @@ async def _perform(
     }
 
 
-def _settle_pending_reboot(
+def _settle_pending_reboot_outcome(
     path: Path | str,
     *,
     home: Path,
@@ -937,6 +1038,25 @@ def _settle_pending_reboot(
     )
 
 
+def _settle_pending_reboot(
+    path: Path | str,
+    *,
+    home: Path,
+    kernel: Any,
+    now: float,
+) -> dict[str, Any] | None:
+    """Settle a pending reboot and release the checkout when it is over."""
+
+    settled = _settle_pending_reboot_outcome(
+        path, home=home, kernel=kernel, now=now
+    )
+    if settled is not None:
+        # Terminal: whatever the Kernel adopted it has already adopted, so the
+        # checkout may be prepared again.
+        _release_checkout(home)
+    return settled
+
+
 async def tick(kernel: Any, *, clock: Callable[[], float] = time.time) -> dict[str, Any] | None:
     """One decision.  Returns the recorded detail, or ``None`` when idle.
 
@@ -950,6 +1070,17 @@ async def tick(kernel: Any, *, clock: Callable[[], float] = time.time) -> dict[s
     path = state_path(Path(home))
     settings = read_settings(path)
     now = float(clock())
+    document = load_state(path)
+    pending = str(
+        (dict(document.get("last_run") or {}) if document else {}).get("status") or ""
+    ) == STATUS_REBOOT_PENDING
+    if pending:
+        # Waiting for an idle gap can take a while: the pin has to last as
+        # long as the reboot it protects.
+        _extend_checkout(Path(home), now=now)
+    else:
+        # No reboot is adopting a candidate, so no pin may survive here.
+        _release_checkout(Path(home))
     settled = _settle_pending_reboot(
         path, home=Path(home), kernel=kernel, now=now
     )

@@ -339,6 +339,77 @@ def _local_branch_tip(
     return text if _HEX_COMMIT.fullmatch(text) else None
 
 
+#: Written by the automatic upgrade for as long as its reboot is in flight.
+#: While it is in force the checkout may not be advanced off that commit, so
+#: the candidate the Kernel qualifies is the commit whose Core crossing was
+#: already checked - another preparation cannot slide a different one in.
+CHECKOUT_PIN_FILENAME = "autoupdate_checkout_pin.json"
+
+
+def checkout_pin(bridge_home: Path | str) -> dict[str, Any] | None:
+    """Return the checkout pin in force for this instance, or ``None``.
+
+    An unreadable pin counts as in force: a preparation that cannot prove the
+    checkout is free must not move it.
+    """
+
+    path = Path(bridge_home).expanduser() / "state" / CHECKOUT_PIN_FILENAME
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"commit": "", "unreadable": True, "path": str(path)}
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        return {"commit": "", "unreadable": True, "path": str(path)}
+    if not isinstance(value, dict):
+        return {"commit": "", "unreadable": True, "path": str(path)}
+    try:
+        expires_at = float(value.get("expires_at") or 0.0)
+    except (TypeError, ValueError):
+        expires_at = 0.0
+    if expires_at and time.time() > expires_at:
+        return None
+    return value
+
+
+def _refuse_pinned_checkout(
+    bridge_home: Path | str,
+    *,
+    expected_commit: str | None,
+    stage: str = "source_preflight",
+) -> None:
+    """Refuse a preparation the live automatic upgrade has not authorised."""
+
+    pin = checkout_pin(bridge_home)
+    if pin is None:
+        return
+    pinned = str(pin.get("commit") or "").strip().casefold()
+    wanted = str(expected_commit or "").strip().casefold()
+    if pinned and wanted and pinned == wanted:
+        return
+    raise ReleaseUpdateError(
+        "source_checkout_pinned",
+        "an automatic upgrade is holding this checkout until its reboot is adopted",
+        details={
+            "pinned_commit": pinned or None,
+            "expected_commit": wanted or None,
+            "window": pin.get("window"),
+            "pin_unreadable": bool(pin.get("unreadable")),
+            "failure": _release_failure(
+                "source_pinned",
+                source_changed=False,
+                stage=stage,
+                expected_commit=wanted or None,
+            ),
+            "next_action": "Retry once the automatic upgrade finishes or its "
+                            "reboot receipt settles. Nothing was advanced.",
+        },
+    )
+
+
 def fast_forward_checkout(
     code_root: Path | str,
     *,
@@ -1622,6 +1693,10 @@ def run_staged_source_release(
     try:
         (home / "state").mkdir(parents=True, exist_ok=True)
         with file_write_lock(home / "state" / "source_deployment.lock"):
+            # A live automatic upgrade pins the checkout to the commit it has
+            # already checked; anything else would change the candidate the
+            # Kernel qualifies when it adopts that reboot.
+            _refuse_pinned_checkout(home, expected_commit=expected_commit)
             if force:
                 source = force_align_checkout(root, remote=remote, branch=branch)
             else:
@@ -1752,6 +1827,7 @@ def run_source_release(
 
     root = Path(code_root).expanduser().resolve()
     home = Path(bridge_home).expanduser().resolve()
+    _refuse_pinned_checkout(home, expected_commit=None)
     current = _require_clean_checkout(root, phase="source_preflight")
     preflight_adapter = LocalReleaseAdapter(
         code_root=root,
