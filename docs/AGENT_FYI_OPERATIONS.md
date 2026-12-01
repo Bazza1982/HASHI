@@ -83,7 +83,10 @@ fetched, and a window that found no room is recorded as "not executed" instead
 of being made up later. An update that would change Core source is refused,
 because only a Core cutover adopts Core and `/reboot` does not perform one. The
 window, its timezone and the last result are persisted in the instance state
-directory, so the setting survives a restart.
+directory, so the setting survives a restart. While an upgrade has the
+checkout pinned, another instance sharing that worktree cannot claim it, even
+for the same commit. Claim, renewal, and release use the same deployment lock.
+Renewal and release must match the recorded instance, upgrade window and claim.
 
 Owner-only `/remote token [status|verify|set|clear|cancel]` (a subcommand of the
 existing `/remote` command) manages the HASHI Remote shared token without

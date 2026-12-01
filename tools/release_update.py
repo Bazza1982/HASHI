@@ -357,26 +357,7 @@ def checkout_pin(code_root: Path | str) -> dict[str, Any] | None:
 
     from orchestrator import checkout_lease
 
-    path = checkout_lease.checkout_pin_file(code_root)
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return {"commit": "", "unreadable": True, "path": str(path)}
-    try:
-        value = json.loads(raw)
-    except (ValueError, TypeError):
-        return {"commit": "", "unreadable": True, "path": str(path)}
-    if not isinstance(value, dict):
-        return {"commit": "", "unreadable": True, "path": str(path)}
-    try:
-        expires_at = float(value.get("expires_at") or 0.0)
-    except (TypeError, ValueError):
-        expires_at = 0.0
-    if expires_at and time.time() > expires_at:
-        return None
-    return value
+    return checkout_lease.live_checkout_pin(code_root)
 
 
 def _refuse_pinned_checkout(

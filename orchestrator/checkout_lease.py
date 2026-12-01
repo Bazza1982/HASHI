@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 #: Written by the automatic upgrade while its reboot is in flight.
@@ -91,4 +92,36 @@ def deployment_lock_file(code_root: str | Path) -> Path:
 
 def checkout_pin_file(code_root: str | Path) -> Path:
     return lease_dir(code_root) / PIN_FILENAME
+
+
+
+def read_checkout_pin(code_root: Path | str) -> dict | None:
+    """Distinguish an absent marker from one whose contents cannot be proved."""
+
+    path = checkout_pin_file(code_root)
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        value = None
+    if not isinstance(value, dict):
+        return {"commit": "", "unreadable": True, "path": str(path)}
+    return value
+
+
+def live_checkout_pin(code_root: Path | str, *, now: float | None = None) -> dict | None:
+    """Return the marker that still protects the checkout, failing closed."""
+
+    pin = read_checkout_pin(code_root)
+    if pin is None:
+        return None
+    try:
+        expires_at = float(pin.get("expires_at") or 0.0)
+    except (TypeError, ValueError):
+        expires_at = 0.0
+    moment = time.time() if now is None else now
+    if expires_at and moment >= expires_at:
+        return None
+    return pin
 # HASHI-Fingerprint: hfp_1c73dcc83e864abc9f1fd2f257a7bc5d

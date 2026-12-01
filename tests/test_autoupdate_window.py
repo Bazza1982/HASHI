@@ -496,7 +496,9 @@ def _reboot_receipt(
     return str(record["id"])
 
 
-def _pending_ledger(home: Path, *, at: float, request_key: str = "autoupdate:2026-12-02") -> Path:
+def _pending_ledger(
+    home: Path, *, at: float, request_key: str = "autoupdate:2026-12-02", pin_id: str = ""
+) -> Path:
     path = window.state_path(home)
     window._write_last_run(
         path,
@@ -507,6 +509,7 @@ def _pending_ledger(home: Path, *, at: float, request_key: str = "autoupdate:202
             "to_commit": "b" * 40,
             "request_key": request_key,
             "operation_id": "op-9",
+            "checkout_pin_id": pin_id,
             "accepted_at": at,
         },
         now=at,
@@ -1267,10 +1270,10 @@ async def test_the_pin_lasts_as_long_as_the_reboot_it_protects(
     home: Path, seams
 ) -> None:
     at = _epoch(2026, 12, 2, 1, 0)
-    _pending_ledger(home, at=at)
-    window._hold_checkout(
+    pin_id = window._hold_checkout(
         _checkout(home), commit="b" * 40, window="2026-12-02", instance="probe", now=at
     )
+    _pending_ledger(home, at=at, pin_id=pin_id)
     first = _pin(home)["expires_at"]
     kernel = _Kernel(home, next_start=None)
     await _tick(kernel, home, at + 600)
@@ -1278,13 +1281,23 @@ async def test_the_pin_lasts_as_long_as_the_reboot_it_protects(
 
 
 @pytest.mark.asyncio
-async def test_a_pin_without_a_pending_reboot_is_dropped(
+async def test_a_tick_does_not_release_a_pin_while_preparation_is_in_flight(
     home: Path, seams
 ) -> None:
-    window._hold_checkout(_checkout(home), commit="b" * 40, window="2026-12-02", instance="probe")
+    checkout = _checkout(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    window._write_last_run(window.state_path(home), window="2026-12-02",
+                           status=window.STATUS_RUNNING, now=at)
+    window._hold_checkout(checkout, commit="b" * 40, window="2026-12-02",
+                          instance="probe", now=at)
     kernel = _Kernel(home, next_start=None)
-    await _tick(kernel, home, _epoch(2026, 12, 2, 6, 0))
-    assert _pin(home) is None
+
+    await _tick(kernel, home, at + 60)
+
+    assert checkout_lease.live_checkout_pin(checkout, now=at + 60)["commit"] == "b" * 40
+    assert checkout_lease.live_checkout_pin(
+        checkout, now=at + window.CHECKOUT_PIN_TTL_SECONDS
+    ) is None
 
 
 def test_the_pinned_guard_runs_before_any_git_work(home: Path, tmp_path: Path) -> None:
@@ -1513,24 +1526,85 @@ def test_only_the_upgrade_that_wrote_the_pin_renews_or_drops_it(
 ) -> None:
     checkout = tmp_path / "shared-checkout"
     at = 1_000.0
-    window._hold_checkout(
+    pin_id = window._hold_checkout(
         checkout, commit="b" * 40, window="2026-12-02", instance="alpha", now=at
     )
     first = checkout_lease.checkout_pin_file(checkout).read_text(encoding="utf-8")
 
-    # Another instance sharing the checkout neither renews nor drops it.
-    window._extend_checkout(checkout, instance="beta", now=at + 600)
-    assert checkout_lease.checkout_pin_file(checkout).read_text(
-        encoding="utf-8"
-    ) == first
-    window._release_checkout(checkout, instance="beta")
-    assert checkout_lease.checkout_pin_file(checkout).exists()
+    pin_file = checkout_lease.checkout_pin_file(checkout)
+    for owner, run in (("beta", "2026-12-02"), ("alpha", "2026-12-01")):
+        window._extend_checkout(checkout, instance=owner, window=run, pin_id=pin_id, now=at + 600)
+        window._release_checkout(checkout, instance=owner, window=run, pin_id=pin_id)
+        assert pin_file.read_text(encoding="utf-8") == first
 
-    # The upgrade that wrote it does both.
-    window._extend_checkout(checkout, instance="alpha", now=at + 600)
+    window._extend_checkout(checkout, instance="alpha", window="2026-12-02",
+                            pin_id=pin_id, now=at + 600)
     assert _expires_at(checkout) > at + window.CHECKOUT_PIN_TTL_SECONDS
-    window._release_checkout(checkout, instance="alpha")
-    assert not checkout_lease.checkout_pin_file(checkout).exists()
+    window._release_checkout(checkout, instance="alpha", window="2026-12-02", pin_id=pin_id)
+    assert not pin_file.exists()
+
+
+def test_expired_pin_cannot_be_renewed_by_its_previous_owner(tmp_path: Path) -> None:
+    checkout = tmp_path / "shared-checkout"
+    at = 1_000.0
+    expires = at + window.CHECKOUT_PIN_TTL_SECONDS
+    old_pin = window._hold_checkout(checkout, commit="b" * 40, window="2026-12-02",
+                                    instance="alpha", now=at)
+
+    window._extend_checkout(checkout, instance="alpha", window="2026-12-02",
+                            pin_id=old_pin, now=expires)
+    assert checkout_lease.live_checkout_pin(checkout, now=expires) is None
+
+    new_pin = window._hold_checkout(checkout, commit="c" * 40, window="2026-12-02",
+                                    instance="alpha", now=expires)
+    assert new_pin != old_pin
+    window._extend_checkout(checkout, instance="alpha", window="2026-12-02",
+                            pin_id=old_pin, now=expires + 60)
+    window._release_checkout(checkout, instance="alpha", window="2026-12-02", pin_id=old_pin)
+    active = checkout_lease.live_checkout_pin(checkout, now=expires)
+    assert active["commit"] == "c" * 40
+    assert active["expires_at"] == expires + window.CHECKOUT_PIN_TTL_SECONDS
+
+
+@pytest.mark.parametrize("action", ["renew", "release"])
+def test_pin_maintenance_checks_ownership_after_taking_the_lock(tmp_path, monkeypatch, action):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from orchestrator import config_json
+
+    checkout = tmp_path / "shared-checkout"
+    at = 1_000.0
+    pin_id = window._hold_checkout(checkout, commit="b" * 40, window="2026-12-02",
+                                    instance="alpha", now=at)
+    identity = {"instance": "alpha", "window": "2026-12-02", "pin_id": pin_id}
+    waiting = Event()
+    real_lock = config_json.file_write_lock
+
+    @contextmanager
+    def signal_before_lock(path):
+        waiting.set()
+        with real_lock(path):
+            yield
+
+    monkeypatch.setattr(config_json, "file_write_lock", signal_before_lock)
+    replacement = {
+        "schema": 3, "instance": "beta", "window": "2026-12-02", "pin_id": "other-claim",
+        "commit": "c" * 40, "expires_at": at + window.CHECKOUT_PIN_TTL_SECONDS,
+    }
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with real_lock(checkout_lease.deployment_lock_file(checkout)):
+            if action == "renew":
+                task = pool.submit(window._extend_checkout, checkout, now=at + 60, **identity)
+            else:
+                task = pool.submit(window._release_checkout, checkout, **identity)
+            assert waiting.wait(timeout=5)
+            window._write_checkout_pin(checkout, replacement)
+        task.result(timeout=5)
+
+    assert checkout_lease.read_checkout_pin(checkout) == replacement
 
 
 def _expires_at(checkout: Path) -> float:
@@ -1558,24 +1632,74 @@ def test_an_upgrade_does_not_take_over_another_instances_pin(
 
 
 @pytest.mark.asyncio
-async def test_a_second_instance_stands_down_while_another_pins(
+async def test_a_second_instance_cannot_take_the_pin_for_the_same_target(
     tmp_path: Path, seams
 ) -> None:
-    """Two watchers on one checkout: the second must not reboot a candidate."""
+    from tools import release_update as release
 
-    home_b = tmp_path / "home-b"
+    home_a, home_b = tmp_path / "home-a", tmp_path / "home-b"
+    _enable(home_a)
     _enable(home_b)
-    checkout = _checkout(home_b)
+    first = _Kernel(home_a, next_start=None)
+    first.global_config.instance_id = "alpha"
+    second = _Kernel(home_b, next_start=None, request_accepted=False)
+    second.global_config.project_root = first.global_config.project_root
+    second.global_config.instance_id = "beta"
     at = _epoch(2026, 12, 2, 1, 0)
-    window._hold_checkout(
-        checkout, commit="d" * 40, window="2026-12-02", instance="alpha", now=at
-    )
-    kernel = _Kernel(home_b, next_start=None)
-    detail = await _tick(kernel, home_b, at)
-    assert detail["status"] == window.STATUS_DEPLOY_FAILED
-    assert detail["reason"] == "checkout_pinned_by_other"
-    assert detail["pinned_by"] == "alpha"
-    assert seams.calls["prepare"] == []
-    assert kernel.reboots == []
+
+    accepted = await _tick(first, home_a, at)
+    assert accepted["status"] == window.STATUS_REBOOT_PENDING
+    original = _pin(home_a)
+    assert original["instance"] == "alpha"
+
+    declined = await _tick(second, home_b, at)
+    assert declined["reason"] == "checkout_pinned_by_other"
+    assert declined["pinned_by"] == "alpha"
+    assert _pin(home_a) == original
+    assert len(seams.calls["prepare"]) == 1
+    assert second.reboots == []
+    with pytest.raises(release.ReleaseUpdateError) as error:
+        release._refuse_pinned_checkout(_checkout(home_a), expected_commit=None)
+    assert error.value.phase == "source_checkout_pinned"
+
+
+def test_parallel_pin_claims_choose_one_owner_under_the_worktree_lock(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Barrier
+
+    from orchestrator import config_json
+
+    checkout = tmp_path / "shared-checkout"
+    barrier = Barrier(2)
+    real_lock = config_json.file_write_lock
+
+    @contextmanager
+    def rendezvous(path):
+        barrier.wait(timeout=5)
+        with real_lock(path):
+            yield
+
+    monkeypatch.setattr(config_json, "file_write_lock", rendezvous)
+
+    def claim(owner, commit):
+        try:
+            window._hold_checkout(checkout, commit=commit, window="2026-12-02", instance=owner)
+        except window.CheckoutPinnedByOther as exc:
+            return False, owner, exc.pinned_by
+        return True, owner, commit
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(claim, "alpha", "b" * 40)
+        second = pool.submit(claim, "beta", "c" * 40)
+        results = [first.result(timeout=10), second.result(timeout=10)]
+
+    assert sum(success for success, _, _ in results) == 1
+    _, owner, commit = next(result for result in results if result[0])
+    assert next(result[2] for result in results if not result[0]) == owner
+    pin = checkout_lease.checkout_pin_file(checkout)
+    payload = json.loads(pin.read_text(encoding="utf-8"))
+    assert (payload["instance"], payload["commit"]) == (owner, commit)
+
 
 # HASHI-Fingerprint: hfp_91a87c4bd6a3469d8a81725fd004f28b
