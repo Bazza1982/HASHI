@@ -305,6 +305,17 @@ PAO is the sole owner of:
 An Engine may own its internal Engine Session but must not become a second
 owner of the enclosing Conversation Session.
 
+After an Agent workspace wipe, PAO leaves the instance scheduler's cron and
+heartbeat definitions untouched. PCM retains the Agent's local /sys slots and
+parked topics in the workspace, while global /sys slots and PAO Conversation
+history remain in their separate stores. PAO rebuilds the selected Engine
+adapter and its durable Engine Session services from the cleared workspace
+before reporting that the Agent is ready. The user then selects a new HASHI
+Conversation Session with /new. A failed file deletion or adapter rebuild
+reports the incomplete or unavailable state and must not claim a ready Agent.
+After an incomplete wipe, a successful retry rebuilds the workspace runtime
+and selected Engine even when no previous adapter is available.
+
 Conversation commands preserve the failing stage, a safe cause and a per-operation
 diagnostic reference. A backend-reset rejection can retain the known previous
 Conversation selection; a failed storage/binding acknowledgement cannot prove

@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 import logging
 from typing import List, Dict, Any
@@ -11,7 +12,7 @@ class MemoryIndex:
         self._init_db()
 
     def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             # Create a virtual table using FTS5
             conn.execute('''
                 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
@@ -60,7 +61,7 @@ class MemoryIndex:
         if not directory.exists():
             return
             
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             for md_file in directory.rglob('*.md'):
                 mtime = md_file.stat().st_mtime
                 
@@ -102,7 +103,7 @@ class MemoryIndex:
     def search(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
         results = []
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
                 conn.row_factory = sqlite3.Row
                 # Escape query for FTS to avoid syntax errors
                 safe_query = query.replace('"', '""')

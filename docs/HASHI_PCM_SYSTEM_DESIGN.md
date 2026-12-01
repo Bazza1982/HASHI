@@ -96,6 +96,26 @@ Each HASHI agent has a native workspace configured during setup. By default, the
 
 `<HASHI_ROOT>/workspaces/<agent_name>`
 
+#### Workspace wipe and retained instructions
+
+`/wipe CONFIRM` removes workspace-local memory rows and the old memory SQLite
+database, including its WAL/SHM sidecars, together with ordinary workspace
+files. It keeps the canonical `agent.md` file but removes its optional
+`[memory]` and `[hcc]` blocks through the guarded PCM writer. The
+`[persona]` and permanent `[sys]` text remain. All local `/sys` slot text
+and active flags in `sys_prompts.json` remain; instance-global slots are
+outside the Agent workspace and are untouched. `parked_topics.json` also
+remains, so its saved summaries can still be loaded intentionally.
+
+The memory store and index close their SQLite connections after each operation
+so Windows can remove the old databases. A retry skips an already deleted
+memory database. Workspace file links are removed without clearing the linked
+database contents. A failed memory clear or file deletion is reported as
+an incomplete wipe; it cannot produce the normal success receipt. Recreated
+empty runtime databases after the wipe are new state, not retained memory.
+Canonical audit and PAO Conversation history outside the workspace remain
+under their own retention contracts.
+
 #### Workzones
 
 Workzones give an Agent access to, and focus on, one or more project folders. PAO owns ten owner/Agent-scoped slots, shared across Sessions: `main` plus `1` through `9`. Each Run freezes the admitted profile revision. `/workzone` without a number addresses `main`; `/workzone 1` through `/workzone 9` address attached roots.

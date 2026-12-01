@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import json
@@ -6517,3 +6517,174 @@ async def test_fresh_binding_failure_still_closes_the_new_turn(tmp_path):
         )["status"]
         == "completed"
     )
+
+@pytest.mark.asyncio
+async def test_wipe_then_new_reopens_her_store_for_first_turn(tmp_path, monkeypatch):
+    from orchestrator import runtime_workspace
+
+    config = _agent_config(tmp_path)
+    provider = _DirectProvider()
+    config._her_v2_stage_provider = provider
+    global_config = _global_config(tmp_path)
+    runtime = SimpleNamespace()
+    config._hashi_runtime = runtime
+    owner = HERv2Adapter(config, global_config)
+    assert await owner.initialize()
+    old_coordinator = owner._session_coordinator
+    assert old_coordinator.store.path.exists()
+
+    class Manager:
+        current_backend = owner
+
+        async def initialize_active_backend(self):
+            replacement = HERv2Adapter(config, global_config)
+            if not await replacement.initialize():
+                return False
+            self.current_backend = replacement
+            return True
+
+    manager = Manager()
+    replies = []
+
+    async def reply(_update, message, **_kwargs):
+        replies.append(message)
+
+    async def no_delays(_runtime):
+        return 0
+
+    monkeypatch.setattr(runtime_workspace.runtime_pending, "delayed_count", no_delays)
+    runtime.name = "agent"
+    runtime.workspace_dir = config.workspace_dir
+    runtime.config = config
+    runtime.backend_manager = manager
+    runtime._is_authorized_user = lambda _user_id: True
+    runtime._backend_busy = lambda: False
+    runtime._observer_workspace_keep_names = lambda: set()
+    runtime._clear_transfer_state = lambda: None
+    runtime._reply_text = reply
+    runtime._get_active_skill_sections = lambda: []
+    runtime._get_available_skill_catalogue = lambda: []
+    runtime._get_available_tool_catalogue = lambda: []
+    runtime.reload_post_turn_observers = lambda: None
+    runtime.sys_prompt_manager = None
+    runtime._request_meta_by_id = {}
+    runtime.current_request_meta = {}
+
+    await runtime_workspace.cmd_wipe(
+        runtime,
+        SimpleNamespace(effective_user=SimpleNamespace(id=1)),
+        SimpleNamespace(args=["CONFIRM"]),
+    )
+    assert manager.current_backend is not owner
+    assert manager.current_backend._session_coordinator is not old_coordinator
+    assert await manager.current_backend.handle_new_session() is True
+
+    request_meta = {
+        "request_id": "first-after-wipe",
+        "hashi_session_id": "new-pao-session",
+        "hashi_message_id": "message-after-wipe",
+        "context_generation": 1,
+        "session_workspace": str(tmp_path / "new-session"),
+    }
+    runtime._request_meta_by_id["first-after-wipe"] = request_meta
+    runtime.current_request_meta = request_meta
+    prompt, audit = manager.current_backend.prepare_fixed_turn_input(
+        prompt_payload={
+            "transport_snapshot": {
+                "version": 1,
+                "sections": [
+                    {
+                        "key": "current_user_request",
+                        "title": "CURRENT USER REQUEST",
+                        "text": "Introduce yourself.",
+                        "authority": "current_user",
+                        "rank": 3,
+                        "protected": True,
+                        "metadata": {},
+                        "order": 0,
+                    }
+                ],
+            }
+        },
+        user_message="Introduce yourself.",
+        request_id="first-after-wipe",
+        request_meta=request_meta,
+    )
+    response = await manager.current_backend.generate_response(
+        prompt, "first-after-wipe"
+    )
+    assert audit["operation"] == "open_session"
+    assert response.is_success is True
+    assert replies and "Wiped workspace" in replies[-1]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_at", ["workspace", "backend"])
+async def test_wipe_reports_unavailable_backend_when_rebuild_fails(tmp_path, monkeypatch, fail_at):
+    from orchestrator import runtime_workspace
+
+    config = _agent_config(tmp_path)
+    config._her_v2_stage_provider = _DirectProvider()
+    owner = HERv2Adapter(config, _global_config(tmp_path))
+    assert await owner.initialize()
+
+    class Manager:
+        current_backend = owner
+        restore_attempts = 0
+
+        async def initialize_active_backend(self):
+            self.restore_attempts += 1
+            return False
+
+    if fail_at == "workspace":
+        def fail_to_open_memory_index(_path):
+            raise PermissionError("memory index is unavailable")
+
+        monkeypatch.setattr(runtime_workspace, "MemoryIndex", fail_to_open_memory_index)
+
+    async def no_delays(_runtime):
+        return 0
+
+    replies = []
+
+    async def reply(_update, message, **_kwargs):
+        replies.append(message)
+
+    monkeypatch.setattr(runtime_workspace.runtime_pending, "delayed_count", no_delays)
+    runtime = SimpleNamespace(
+        name="agent",
+        workspace_dir=config.workspace_dir,
+        config=config,
+        backend_manager=Manager(),
+        sys_prompt_manager=None,
+        logger=logging.getLogger("test.workspace_wipe"),
+        _is_authorized_user=lambda _user_id: True,
+        _backend_busy=lambda: False,
+        _observer_workspace_keep_names=lambda: set(),
+        _clear_transfer_state=lambda: None,
+        _reply_text=reply,
+        _get_active_skill_sections=lambda: [],
+        _get_available_skill_catalogue=lambda: [],
+        _get_available_tool_catalogue=lambda: [],
+        reload_post_turn_observers=lambda: None,
+    )
+    await runtime_workspace.cmd_wipe(
+        runtime,
+        SimpleNamespace(effective_user=SimpleNamespace(id=1)),
+        SimpleNamespace(args=["CONFIRM"]),
+    )
+    assert runtime.backend_manager.current_backend is None
+    assert len(replies) == 1
+    assert "could not restart" in replies[0]
+    assert "Wiped workspace for " not in replies[0]
+
+    await runtime_workspace.cmd_wipe(
+        runtime,
+        SimpleNamespace(effective_user=SimpleNamespace(id=1)),
+        SimpleNamespace(args=["CONFIRM"]),
+    )
+
+    assert runtime.backend_manager.current_backend is None
+    assert runtime.backend_manager.restore_attempts == (2 if fail_at == "backend" else 0)
+    assert len(replies) == 2
+    assert "could not restart" in replies[1]
+    assert "Wiped workspace for " not in replies[1]

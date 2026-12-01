@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import shutil
-from contextlib import suppress
+import stat
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -12,6 +12,7 @@ from orchestrator.command_ui import card_title, confirm_card
 from orchestrator.handoff_builder import HandoffBuilder
 from orchestrator.her_v2.runtime_configuration import HER_V2_CONFIGURATION_STATE_KEY
 from orchestrator.memory_index import MemoryIndex
+from orchestrator.pcm import parse_pcm_text, render_pcm_document, update_pcm_text
 from orchestrator.memory_search_mode import (
     apply_memory_injection_preferences,
     get_memory_sync_preference,
@@ -372,15 +373,41 @@ async def cmd_wipe(runtime: Any, update: Any, context: Any) -> None:
         )
         return
 
-    keep_names = {"agent.md", "post_turn_observers.json"} | runtime._observer_workspace_keep_names()
-    removed_files, removed_dirs = await _wipe_workspace(runtime, keep_names)
-    _reinitialize_workspace_runtime(runtime)
-    _reset_pending_context(runtime)
+    manager = runtime.backend_manager
+    keep_names = {"agent.md", "sys_prompts.json", "parked_topics.json"}
 
-    if runtime.backend_manager.current_backend and getattr(runtime.backend_manager.current_backend.capabilities, "supports_sessions", False):
-        with suppress(Exception):
-            await runtime.backend_manager.current_backend.handle_new_session()
+    def clear_embedded_memory(text: str) -> str:
+        document = parse_pcm_text(text)
+        if not document.memory and document.hcc is None:
+            return text
+        return render_pcm_document(persona=document.persona, system=document.system)
 
+    try:
+        update_pcm_text(runtime.workspace_dir, clear_embedded_memory)
+    except Exception:
+        runtime.logger.exception("Workspace wipe could not clear agent.md memory")
+        await runtime._reply_text(update, ui_language.tr("workspace.wipe.aborted"))
+        return
+
+    try:
+        removed_files, removed_dirs = await _wipe_workspace(runtime, keep_names)
+    except Exception:
+        runtime.logger.exception("Workspace wipe could not remove every unprotected file")
+        await runtime._reply_text(update, ui_language.tr("workspace.wipe.incomplete"))
+        return
+
+    try:
+        _reinitialize_workspace_runtime(runtime)
+        _reset_pending_context(runtime)
+        restored = await manager.initialize_active_backend()
+    except Exception:
+        runtime.logger.exception("Backend restoration after workspace wipe failed")
+        restored = False
+    if not restored:
+        await runtime._reply_text(
+            update, ui_language.tr("workspace.wipe.backend_restore_failed")
+        )
+        return
     await runtime._reply_text(
         update,
         ui_language.tr(
@@ -417,22 +444,39 @@ async def cmd_clear(runtime: Any, update: Any, context: Any) -> None:
 async def _wipe_workspace(runtime: Any, keep_names: set[str]) -> tuple[int, int]:
     removed_files = 0
     removed_dirs = 0
-    if runtime.backend_manager.current_backend:
-        with suppress(Exception):
-            await runtime.backend_manager.current_backend.shutdown()
+    manager = runtime.backend_manager
+    backend = manager.current_backend
+    manager.current_backend = None
+    if backend is not None:
+        await backend.shutdown()
 
+    # Clear rows before unlinking an existing workspace-owned database. A retry
+    # can find the file already deleted, and linked files are only unlinked.
+    memory_store = getattr(runtime, "memory_store", None)
+    if memory_store is not None:
+        try:
+            database_stat = memory_store.db_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISREG(database_stat.st_mode) and database_stat.st_nlink <= 1:
+                memory_store.clear_all()
+
+    failed: list[str] = []
     for child in list(runtime.workspace_dir.iterdir()):
         if child.name in keep_names:
             continue
         try:
-            if child.is_dir():
+            if child.is_dir() and not child.is_symlink():
                 shutil.rmtree(child)
                 removed_dirs += 1
             else:
-                child.unlink(missing_ok=True)
+                child.unlink()
                 removed_files += 1
-        except Exception:
-            pass
+        except OSError:
+            failed.append(child.name)
+    if failed:
+        raise OSError("workspace wipe left files: " + ", ".join(sorted(failed)))
     return removed_files, removed_dirs
 
 
