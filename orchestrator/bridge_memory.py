@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import hashlib
 import inspect
 import json
@@ -84,10 +85,51 @@ def global_sys_prompt_state_path(global_config: Any) -> Path:
 _BGE_CACHE_LOCK = threading.Lock()
 _BGE_ENCODER_CACHE: dict[tuple[str, str], "BgeM3Encoder"] = {}
 _BGE_DIAGNOSTIC_LOCK = threading.Lock()
-_BGE_DIAGNOSTIC_TIMES: dict[tuple, float] = {}
+# One fallback alert per process per caller shape. Every repeat only bumps a
+# counter, so one unavailable dependency cannot flood the operational log; the
+# counter is what proves how many duplicate lines were collapsed.
+#
+# Two invariants matter here and both used to be broken by eviction:
+#   * a shape that already alerted never alerts again in this process, and
+#   * the suppression tally only ever grows.
+# Tracked shapes are capped so a pathological caller cannot grow this table
+# forever; past the cap every further shape shares one overflow slot, which
+# still alerts at most once instead of resurfacing on every eviction.
+_BGE_DIAGNOSTIC_SUPPRESSED: dict[tuple, int] = {}
+_BGE_DIAGNOSTIC_SUPPRESSED_TOTAL = 0
+_BGE_DIAGNOSTIC_MAX_KEYS = 128
+_BGE_DIAGNOSTIC_OVERFLOW_KEY: tuple = ("<overflow>",)
+
+
+def bge_fallback_suppressed_total() -> int:
+    """Return how many repeat fallback alerts this process collapsed silently."""
+
+    with _BGE_DIAGNOSTIC_LOCK:
+        return _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL
+
+
+def _log_bge_fallback_suppression_summary() -> None:
+    """Write the suppression tally once at exit so the count survives in the log."""
+
+    try:
+        with _BGE_DIAGNOSTIC_LOCK:
+            total = _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL
+            shapes = len(_BGE_DIAGNOSTIC_SUPPRESSED)
+        if total <= 0:
+            return
+        logging.getLogger("hashi.bridge_memory").info(
+            "Semantic vector memory fallback alerts suppressed pid=%s suppressed=%s alert_shapes=%s",
+            os.getpid(), total, shapes,
+        )
+    except Exception:  # pragma: no cover - interpreter shutdown must never raise
+        pass
+
+
+atexit.register(_log_bge_fallback_suppression_summary)
 
 
 def _report_encoder_unavailable(exc: Exception, workspace: str | None) -> None:
+    global _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL
     frames = []
     request_id = None
     frame = sys._getframe(1)
@@ -101,19 +143,24 @@ def _report_encoder_unavailable(exc: Exception, workspace: str | None) -> None:
     if not isinstance(module, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", module):
         module = None
     key = (workspace, tuple(frames[:7]), type(exc).__name__, module)
-    now = time.monotonic()
     with _BGE_DIAGNOSTIC_LOCK:
-        last = _BGE_DIAGNOSTIC_TIMES.get(key)
-        if last is not None and now - last < 60:
+        if key not in _BGE_DIAGNOSTIC_SUPPRESSED and len(_BGE_DIAGNOSTIC_SUPPRESSED) >= _BGE_DIAGNOSTIC_MAX_KEYS:
+            # Keep remembering what already alerted. Evicting a reported shape
+            # made it look new on its next hit, which resurrected the flood and
+            # rolled the tally backwards; overflow shapes collapse into one slot
+            # instead and still alert only once.
+            key = _BGE_DIAGNOSTIC_OVERFLOW_KEY
+        seen = _BGE_DIAGNOSTIC_SUPPRESSED.get(key)
+        if seen is not None:
+            _BGE_DIAGNOSTIC_SUPPRESSED[key] = seen + 1
+            _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL += 1
             return
-        if len(_BGE_DIAGNOSTIC_TIMES) >= 128 and key not in _BGE_DIAGNOSTIC_TIMES:
-            del _BGE_DIAGNOSTIC_TIMES[min(_BGE_DIAGNOSTIC_TIMES, key=_BGE_DIAGNOSTIC_TIMES.get)]
-        _BGE_DIAGNOSTIC_TIMES[key] = now
+        _BGE_DIAGNOSTIC_SUPPRESSED[key] = 0
     logging.getLogger("hashi.bridge_memory").warning(
         "Semantic vector memory encoder unavailable; using the local-hash fallback "
-        "pid=%s workspace=%s request_id=%s error_type=%s dependency=%s caller_stack=%s",
+        "pid=%s workspace=%s request_id=%s error_type=%s dependency=%s suppressed=%s caller_stack=%s",
         os.getpid(), workspace or "-", request_id or "-", type(exc).__name__,
-        module or "-", " <- ".join(frames),
+        module or "-", 0, " <- ".join(frames),
     )
 
 # Conversational framing alone is not evidence that a memory is about a topic.

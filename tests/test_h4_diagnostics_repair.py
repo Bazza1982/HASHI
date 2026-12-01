@@ -73,7 +73,7 @@ def test_vector_dependency_warning_is_attributed_and_sampled(tmp_path, monkeypat
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", blocked_import)
-    monkeypatch.setattr(bridge_memory, "_BGE_DIAGNOSTIC_TIMES", {})
+    monkeypatch.setattr(bridge_memory, "_BGE_DIAGNOSTIC_SUPPRESSED", {})
     request_id = "request-20261127"
     for _ in range(2):
         encoder = bridge_memory.BgeM3Encoder.cached(
