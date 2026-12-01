@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import stat
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -373,7 +374,6 @@ async def cmd_wipe(runtime: Any, update: Any, context: Any) -> None:
         return
 
     manager = runtime.backend_manager
-    had_backend = manager.current_backend is not None
     keep_names = {"agent.md", "sys_prompts.json", "parked_topics.json"}
 
     def clear_embedded_memory(text: str) -> str:
@@ -392,27 +392,22 @@ async def cmd_wipe(runtime: Any, update: Any, context: Any) -> None:
     try:
         removed_files, removed_dirs = await _wipe_workspace(runtime, keep_names)
     except Exception:
-        manager.current_backend = None
         runtime.logger.exception("Workspace wipe could not remove every unprotected file")
         await runtime._reply_text(update, ui_language.tr("workspace.wipe.incomplete"))
         return
-    _reinitialize_workspace_runtime(runtime)
-    _reset_pending_context(runtime)
 
-    if had_backend:
-        # The old adapter still holds stores beneath the deleted backend_state
-        # directory. Rebuild its owner services before accepting another Run.
-        manager.current_backend = None
-        try:
-            restored = await manager.initialize_active_backend()
-        except Exception:
-            runtime.logger.exception("Backend restoration after workspace wipe failed")
-            restored = False
-        if not restored:
-            await runtime._reply_text(
-                update, ui_language.tr("workspace.wipe.backend_restore_failed")
-            )
-            return
+    try:
+        _reinitialize_workspace_runtime(runtime)
+        _reset_pending_context(runtime)
+        restored = await manager.initialize_active_backend()
+    except Exception:
+        runtime.logger.exception("Backend restoration after workspace wipe failed")
+        restored = False
+    if not restored:
+        await runtime._reply_text(
+            update, ui_language.tr("workspace.wipe.backend_restore_failed")
+        )
+        return
     await runtime._reply_text(
         update,
         ui_language.tr(
@@ -449,15 +444,23 @@ async def cmd_clear(runtime: Any, update: Any, context: Any) -> None:
 async def _wipe_workspace(runtime: Any, keep_names: set[str]) -> tuple[int, int]:
     removed_files = 0
     removed_dirs = 0
-    if runtime.backend_manager.current_backend:
-        await runtime.backend_manager.current_backend.shutdown()
+    manager = runtime.backend_manager
+    backend = manager.current_backend
+    manager.current_backend = None
+    if backend is not None:
+        await backend.shutdown()
 
-    # Clear rows before unlinking the SQLite file. On Windows, a failed unlink
-    # must still be reported as incomplete rather than leaving readable memory
-    # behind a success receipt.
+    # Clear rows before unlinking an existing workspace-owned database. A retry
+    # can find the file already deleted, and linked files are only unlinked.
     memory_store = getattr(runtime, "memory_store", None)
     if memory_store is not None:
-        memory_store.clear_all()
+        try:
+            database_stat = memory_store.db_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISREG(database_stat.st_mode) and database_stat.st_nlink <= 1:
+                memory_store.clear_all()
 
     failed: list[str] = []
     for child in list(runtime.workspace_dir.iterdir()):
@@ -475,6 +478,7 @@ async def _wipe_workspace(runtime: Any, keep_names: set[str]) -> tuple[int, int]
     if failed:
         raise OSError("workspace wipe left files: " + ", ".join(sorted(failed)))
     return removed_files, removed_dirs
+
 
 def _reinitialize_workspace_runtime(runtime: Any) -> None:
     runtime.workspace_dir.mkdir(parents=True, exist_ok=True)

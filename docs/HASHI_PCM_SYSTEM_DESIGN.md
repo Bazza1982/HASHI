@@ -107,8 +107,10 @@ and active flags in `sys_prompts.json` remain; instance-global slots are
 outside the Agent workspace and are untouched. `parked_topics.json` also
 remains, so its saved summaries can still be loaded intentionally.
 
-The store closes each SQLite connection after its transaction so Windows can
-remove the old database. A failed memory clear or file deletion is reported as
+The memory store and index close their SQLite connections after each operation
+so Windows can remove the old databases. A retry skips an already deleted
+memory database. Workspace file links are removed without clearing the linked
+database contents. A failed memory clear or file deletion is reported as
 an incomplete wipe; it cannot produce the normal success receipt. Recreated
 empty runtime databases after the wipe are new state, not retained memory.
 Canonical audit and PAO Conversation history outside the workspace remain

@@ -6618,7 +6618,8 @@ async def test_wipe_then_new_reopens_her_store_for_first_turn(tmp_path, monkeypa
     assert replies and "Wiped workspace" in replies[-1]
 
 @pytest.mark.asyncio
-async def test_wipe_reports_unavailable_backend_when_rebuild_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail_at", ["workspace", "backend"])
+async def test_wipe_reports_unavailable_backend_when_rebuild_fails(tmp_path, monkeypatch, fail_at):
     from orchestrator import runtime_workspace
 
     config = _agent_config(tmp_path)
@@ -6628,9 +6629,17 @@ async def test_wipe_reports_unavailable_backend_when_rebuild_fails(tmp_path, mon
 
     class Manager:
         current_backend = owner
+        restore_attempts = 0
 
         async def initialize_active_backend(self):
+            self.restore_attempts += 1
             return False
+
+    if fail_at == "workspace":
+        def fail_to_open_memory_index(_path):
+            raise PermissionError("memory index is unavailable")
+
+        monkeypatch.setattr(runtime_workspace, "MemoryIndex", fail_to_open_memory_index)
 
     async def no_delays(_runtime):
         return 0
@@ -6647,6 +6656,7 @@ async def test_wipe_reports_unavailable_backend_when_rebuild_fails(tmp_path, mon
         config=config,
         backend_manager=Manager(),
         sys_prompt_manager=None,
+        logger=logging.getLogger("test.workspace_wipe"),
         _is_authorized_user=lambda _user_id: True,
         _backend_busy=lambda: False,
         _observer_workspace_keep_names=lambda: set(),
@@ -6665,4 +6675,16 @@ async def test_wipe_reports_unavailable_backend_when_rebuild_fails(tmp_path, mon
     assert runtime.backend_manager.current_backend is None
     assert len(replies) == 1
     assert "could not restart" in replies[0]
-    assert "Wiped workspace" not in replies[0]
+    assert "Wiped workspace for " not in replies[0]
+
+    await runtime_workspace.cmd_wipe(
+        runtime,
+        SimpleNamespace(effective_user=SimpleNamespace(id=1)),
+        SimpleNamespace(args=["CONFIRM"]),
+    )
+
+    assert runtime.backend_manager.current_backend is None
+    assert runtime.backend_manager.restore_attempts == (2 if fail_at == "backend" else 0)
+    assert len(replies) == 2
+    assert "could not restart" in replies[1]
+    assert "Wiped workspace for " not in replies[1]

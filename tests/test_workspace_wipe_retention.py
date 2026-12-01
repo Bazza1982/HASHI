@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import logging
+import os
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -164,7 +165,9 @@ async def test_wipe_reports_incomplete_deletion_without_a_success_receipt(
         current_backend = Backend()
 
         async def initialize_active_backend(self) -> bool:
-            raise AssertionError("No backend should restart after incomplete deletion")
+            assert not blocked.exists()
+            self.current_backend = Backend()
+            return True
 
     replies: list[str] = []
 
@@ -175,9 +178,10 @@ async def test_wipe_reports_incomplete_deletion_without_a_success_receipt(
         return 0
 
     original_rmtree = runtime_workspace.shutil.rmtree
+    locked = True
 
     def deny_blocked(path: Path) -> None:
-        if path == blocked:
+        if locked and path == blocked:
             raise PermissionError("file is in use")
         original_rmtree(path)
 
@@ -189,11 +193,16 @@ async def test_wipe_reports_incomplete_deletion_without_a_success_receipt(
         config=SimpleNamespace(system_md=agent_md),
         backend_manager=Manager(),
         memory_store=memory,
+        sys_prompt_manager=None,
         logger=logging.getLogger("test.workspace_wipe"),
         _is_authorized_user=lambda _user_id: True,
         _backend_busy=lambda: False,
         _clear_transfer_state=lambda: None,
         _reply_text=reply,
+        _get_active_skill_sections=lambda: [],
+        _get_available_skill_catalogue=lambda: [],
+        _get_available_tool_catalogue=lambda: [],
+        reload_post_turn_observers=lambda: None,
     )
 
     await runtime_workspace.cmd_wipe(
@@ -207,6 +216,43 @@ async def test_wipe_reports_incomplete_deletion_without_a_success_receipt(
     assert len(replies) == 1
     assert "Wipe incomplete" in replies[0]
     assert "Wiped workspace" not in replies[0]
+    assert not memory.db_path.exists()
+
+    locked = False
+    await runtime_workspace.cmd_wipe(
+        runtime,
+        SimpleNamespace(effective_user=SimpleNamespace(id=1)),
+        SimpleNamespace(args=["CONFIRM"]),
+    )
+
+    assert not blocked.exists()
+    assert runtime.backend_manager.current_backend is not None
+    assert runtime.memory_store.get_stats() == {"turns": 0, "memories": 0}
+    assert len(replies) == 2 and "Wiped workspace" in replies[1]
+
+
+@pytest.mark.asyncio
+async def test_wipe_does_not_clear_a_memory_database_linked_outside_workspace(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    memory = BridgeMemoryStore(workspace, bge_enabled=False)
+    memory.record_turn("user", "test", "Keep the external copy")
+    retained = tmp_path / "retained.sqlite"
+    # Both test paths are on the same volume. The workspace owns one name only.
+    os.link(memory.db_path, retained)
+    runtime = SimpleNamespace(
+        workspace_dir=workspace,
+        backend_manager=SimpleNamespace(current_backend=None),
+        memory_store=memory,
+    )
+
+    await runtime_workspace._wipe_workspace(runtime, set())
+
+    assert not memory.db_path.exists()
+    with closing(sqlite3.connect(retained)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM turns").fetchone() == (1,)
+
+
 @pytest.mark.asyncio
 async def test_wipe_keeps_workspace_when_agent_instructions_are_invalid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

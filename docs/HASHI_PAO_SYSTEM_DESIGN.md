@@ -313,6 +313,8 @@ adapter and its durable Engine Session services from the cleared workspace
 before reporting that the Agent is ready. The user then selects a new HASHI
 Conversation Session with /new. A failed file deletion or adapter rebuild
 reports the incomplete or unavailable state and must not claim a ready Agent.
+After an incomplete wipe, a successful retry rebuilds the workspace runtime
+and selected Engine even when no previous adapter is available.
 
 Conversation commands preserve the failing stage, a safe cause and a per-operation
 diagnostic reference. A backend-reset rejection can retain the known previous
