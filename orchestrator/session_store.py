@@ -114,6 +114,15 @@ def _begin_immediate(connection: sqlite3.Connection) -> None:
     raise busy if busy is not None else RuntimeError("write reservation failed")
 
 
+class WriteReservationBusy(sqlite3.OperationalError):
+    """The writer reservation gave up before executing or committing a write.
+
+    Raised only by :meth:`SessionStore.mark_request_running`.  Nothing was
+    claimed, so the durable Run is still ``queued`` and the same request may be
+    retried later; callers must not treat it as a terminal failure.
+    """
+
+
 def _conversation_timestamp(
     started_at: Any,
     start_ms: int,
@@ -5819,7 +5828,14 @@ class SessionStore:
     ) -> int | None:
         now = _utc_now()
         with self._lock, self._connection() as connection:
-            _begin_immediate(connection)
+            try:
+                _begin_immediate(connection)
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_busy(exc):
+                    raise
+                # The bounded budget was spent before anything was written:
+                # the Run is still queued, so the caller keeps the request.
+                raise WriteReservationBusy(str(exc)) from exc
             row = connection.execute(
                 "SELECT * FROM runs WHERE request_id = ?", (str(request_id),)
             ).fetchone()

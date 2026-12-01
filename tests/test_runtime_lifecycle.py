@@ -630,3 +630,214 @@ async def test_control_only_success_finishes_durable_run_and_activity(
     assert activity["state"] == "failed"
     restored = SessionStore(database, instance_id="HASHI1")
     assert restored.get_run(accepted.run_id)["state"] == "failed"
+
+
+def _busy_claim_runtime(tmp_path, name="busy-claim"):
+    """Real store, real queue and the real consumer entry for one request."""
+
+    import asyncio
+    from types import MethodType
+
+    from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
+    from orchestrator.request_activity import RequestActivityStore
+    from orchestrator.session_store import SessionStore
+    from tests.test_runtime_pipeline import _item, _runtime
+
+    runtime = _runtime()
+    database = tmp_path / "sessions.sqlite3"
+    runtime.session_store = SessionStore(database, instance_id="HASHI1")
+    session = runtime.session_store.create_session(
+        owner_id="owner", agent_id=runtime.name, title=name
+    )
+    accepted = runtime.session_store.accept_run(
+        session_id=session["session_id"],
+        owner_id="owner",
+        agent_id=runtime.name,
+        request_id="req-busy-claim",
+        text="Serve this once the writer frees up",
+        source="session-api",
+        idempotency_key=name,
+    )
+    item = _item(
+        request_id=accepted.request_id,
+        session_id=session["session_id"],
+        run_id=accepted.run_id,
+        context_generation=1,
+        owner_id="owner",
+        source="session-api",
+        session_surface="workbench",
+        session_channel_key="default",
+    )
+    runtime.request_activity = RequestActivityStore()
+    runtime.request_activity.start(item.request_id)
+    runtime.queue = asyncio.Queue()
+    runtime._request_listeners = {}
+    runtime._pending_request_results = {}
+    runtime._background_request_ids = set()
+    runtime._request_meta_by_id = {}
+    runtime._session_executions = {}
+    runtime._session_execution_tasks = {}
+    runtime._notify_request_listeners = MethodType(
+        FlexibleAgentRuntime._notify_request_listeners, runtime
+    )
+    runtime._remote_backend_block_reason = lambda _source: None
+    runtime._notify_right_brain_interrupted = lambda *args, **kwargs: None
+    runtime.error_logger.exception = lambda *args, **kwargs: None
+    return runtime, database, session, accepted, item
+
+
+def _hold_writer(database):
+    """Hold the real SQLite writer from another connection until released."""
+
+    import sqlite3
+    import threading
+
+    ready = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with sqlite3.connect(database) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            ready.set()
+            release.wait(30)
+            connection.rollback()
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+    return release, thread
+
+
+def _patch_busy_claim_turn(monkeypatch, *, entered):
+    """Stop the turn right after the claim so the test observes the Run."""
+
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    async def hold_prompt(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        runtime_lifecycle.runtime_workzone, "activate_backend_state", AsyncMock()
+    )
+    monkeypatch.setattr(
+        runtime_lifecycle.runtime_pipeline, "build_turn_prompt", hold_prompt
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_media.finish_native_voice_transcript_path", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "orchestrator.frontend_whatsapp_mirror.deliver_whatsapp_mirror", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_debug_reporting.schedule_terminal_diagnostic",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_debug_reporting.schedule_failure_report",
+        lambda *args, **kwargs: None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_queue_entry_defers_a_busy_claim_instead_of_failing_the_request(
+    tmp_path, monkeypatch
+):
+    """A writer still busy after the short budget must not cost the request.
+
+    The reservation wrote nothing, so the Run stays queued: the real queue entry
+    puts the item back and the retry turns it into a normal running turn exactly
+    once.
+    """
+
+    import asyncio
+    import time
+
+    runtime, database, _session, accepted, item = _busy_claim_runtime(tmp_path)
+    entered = asyncio.Event()
+    _patch_busy_claim_turn(monkeypatch, entered=entered)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_DEFER_DELAY_SECONDS", 0.02)
+
+    release, holder = _hold_writer(database)
+    task = None
+    try:
+        await runtime.queue.put(item)
+        await runtime_lifecycle._process_single_item(runtime, await runtime.queue.get())
+
+        # Nothing was claimed and nothing terminal was projected.
+        assert runtime.session_store.get_run(accepted.run_id)["state"] == "queued"
+        assert runtime.listener_payloads == []
+        assert runtime._pending_request_results == {}
+
+        # The same item comes back through the runtime's own queue.
+        started = time.monotonic()
+        retried = await asyncio.wait_for(runtime.queue.get(), timeout=10)
+        assert time.monotonic() - started < 10
+        assert retried is item
+        release.set()
+        holder.join(10)
+        assert not holder.is_alive()
+
+        task = asyncio.create_task(
+            runtime_lifecycle._process_single_item(runtime, retried)
+        )
+        runtime._session_execution_tasks[item.request_id] = task
+        await asyncio.wait_for(entered.wait(), timeout=20)
+        run = runtime.session_store.get_run(accepted.run_id)
+        assert run["state"] == "running"
+        assert int(run["attempt"]) == 1
+        assert int(run["fencing_token"]) == 1
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_queue_entry_still_fails_after_the_deferral_budget(tmp_path, monkeypatch):
+    """Deferral is bounded: once spent, the previous terminal outcome returns.
+
+    The store-level tests already prove a real busy writer produces the
+    deferrable error, so this case injects that exact error and only measures
+    the queue's own bound.
+    """
+
+    import asyncio
+
+    from orchestrator.session_store import WriteReservationBusy
+
+    runtime, _database, _session, accepted, item = _busy_claim_runtime(
+        tmp_path, name="busy-claim-bounded"
+    )
+    entered = asyncio.Event()
+    _patch_busy_claim_turn(monkeypatch, entered=entered)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_DEFER_DELAY_SECONDS", 0.01)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_DEFER_LIMIT", 1)
+    claims = []
+
+    def always_busy(*args, **kwargs):
+        claims.append(1)
+        raise WriteReservationBusy("database is locked")
+
+    monkeypatch.setattr(runtime.session_store, "mark_request_running", always_busy)
+
+    await runtime.queue.put(item)
+    await runtime_lifecycle._process_single_item(runtime, await runtime.queue.get())
+    assert runtime.session_store.get_run(accepted.run_id)["state"] == "queued"
+    assert runtime._pending_request_results == {}
+
+    retried = await asyncio.wait_for(runtime.queue.get(), timeout=10)
+    assert retried is item
+    await runtime_lifecycle._process_single_item(runtime, retried)
+
+    # The deferral budget is gone: the pre-existing terminal path applies.
+    assert len(claims) == 2
+    run = runtime.session_store.get_run(accepted.run_id)
+    assert run["state"] == "failed"
+    terminal = runtime._pending_request_results[item.request_id]
+    assert terminal["error_code"] == "RUNTIME_EXCEPTION"
+    assert terminal["error_retryable"] is False
+    assert not entered.is_set()
+    assert runtime.queue.empty()

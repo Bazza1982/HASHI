@@ -122,16 +122,26 @@ def test_mark_request_running_retries_a_transient_write_lock(tmp_path, monkeypat
 
 
 def test_mark_request_running_gives_up_inside_the_bounded_budget(tmp_path, monkeypatch):
-    """Exhaustion is bounded, leaves nothing claimed, and keeps the run queued."""
+    """Exhaustion is bounded, claims nothing, and tells the caller to keep it.
+
+    The short budget must not turn a request that is still serviceable into a
+    terminal failure: the raised error says nothing was written, so the queue
+    entry defers the item instead of committing a failure.
+    """
+
     store = _store(tmp_path)
     run = _queued_run(store)
     state = _scripted_connect(monkeypatch, begin_failures=10_000)
 
     started = time.monotonic()
-    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+    with pytest.raises(
+        session_store_module.WriteReservationBusy, match="database is locked"
+    ) as raised:
         store.mark_request_running(run.request_id, worker_id="qa-worker")
     elapsed = time.monotonic() - started
 
+    # Still an OperationalError for callers that only know that contract.
+    assert isinstance(raised.value, sqlite3.OperationalError)
     assert state["begin_calls"] == session_store_module.WRITE_RESERVATION_ATTEMPTS
     assert elapsed < 2.5
     assert store.get_run(run.run_id)["state"] == "queued"
@@ -160,9 +170,11 @@ def test_granted_reservation_is_never_replayed(tmp_path, monkeypatch):
         monkeypatch, busy_on_statement="UPDATE runs SET state = 'running'"
     )
 
-    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+    with pytest.raises(sqlite3.OperationalError, match="database is locked") as raised:
         store.mark_request_running(run.request_id, worker_id="qa-worker")
 
+    # A granted reservation is never replayed and never reported as deferrable.
+    assert not isinstance(raised.value, session_store_module.WriteReservationBusy)
     assert state["begin_calls"] == 1
     assert store.get_run(run.run_id)["state"] == "queued"
 

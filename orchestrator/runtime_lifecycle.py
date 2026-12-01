@@ -34,6 +34,70 @@ RUNTIME_SERVICE_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 # remaining inside the per-runtime teardown deadline.
 RUNTIME_TELEGRAM_UPDATER_SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
+# A claim that never executed a write leaves the durable Run ``queued``, so the
+# same request can still be served later.  Rather than commit a failure the user
+# cannot retry, the queue puts the item back after a short pause and tries again
+# inside the same window the previous writer wait allowed.
+BUSY_CLAIM_DEFER_LIMIT = 60
+BUSY_CLAIM_DEFER_BUDGET_SECONDS = 30.0
+BUSY_CLAIM_DEFER_DELAY_SECONDS = 0.5
+
+
+def _busy_claim_deferrals(runtime: Any) -> dict[str, dict[str, float]]:
+    records = getattr(runtime, "_busy_claim_deferrals", None)
+    if not isinstance(records, dict):
+        records = {}
+        runtime._busy_claim_deferrals = records
+    return records
+
+
+def _defer_busy_claim(runtime: Any, item: Any) -> bool:
+    """Keep an unclaimed request instead of failing it terminally.
+
+    ``mark_request_running`` spends a short bounded writer budget and then gives
+    up; nothing was written and the durable Run is still ``queued``.  Re-queue
+    the same item so the runtime's own consumer retries it, bounded by the
+    budget the single long wait used to provide.
+    """
+
+    request_id = str(getattr(item, "request_id", "") or "")
+    queue = getattr(runtime, "queue", None)
+    if not request_id or queue is None:
+        return False
+    records = _busy_claim_deferrals(runtime)
+    now = time.monotonic()
+    record = records.get(request_id)
+    if record is None:
+        record = {"started": now, "count": 0.0}
+        records[request_id] = record
+    record["count"] = float(record.get("count", 0.0)) + 1
+    if (
+        record["count"] > BUSY_CLAIM_DEFER_LIMIT
+        or now - float(record.get("started", now)) > BUSY_CLAIM_DEFER_BUDGET_SECONDS
+    ):
+        records.pop(request_id, None)
+        return False
+    delay = BUSY_CLAIM_DEFER_DELAY_SECONDS
+    runtime.error_logger.warning(
+        "Writer busy before claim for %s: deferring the queued request "
+        "(attempt %d, delay %.2fs)",
+        request_id,
+        int(record["count"]),
+        delay,
+    )
+
+    def requeue() -> None:
+        # The deferral released the turn slot when this item unwound, so the
+        # retry re-enters its chat's delivery order at the back of the queue.
+        try:
+            runtime_delivery_order.register_turn(runtime, item)
+        except Exception:  # pragma: no cover - ordering is best effort here
+            pass
+        queue.put_nowait(item)
+
+    asyncio.get_running_loop().call_later(delay, requeue)
+    return True
+
 
 def arm_hchat_egress_fence_for_request(runtime: Any, item: Any) -> None:
     """Arm the send fence for the act-on-reply turn that is about to run.
@@ -455,6 +519,8 @@ async def process_queue(runtime: Any) -> None:
 
 async def _process_single_item(runtime: Any, item: Any) -> None:
     from orchestrator import runtime_cancel
+    from orchestrator.session_store import WriteReservationBusy
+
     feedback = None
     feedback_cleaned = False
     try:
@@ -467,7 +533,18 @@ async def _process_single_item(runtime: Any, item: Any) -> None:
             if not item.prompt or not item.prompt.strip():
                 runtime.logger.debug(f"Skipping empty prompt in queue (source={item.source}, id={item.request_id})")
                 return
-            queue_start = runtime_pipeline.begin_queue_item(runtime, item)
+            try:
+                queue_start = runtime_pipeline.begin_queue_item(runtime, item)
+            except WriteReservationBusy:
+                # Nothing was executed or claimed, so this request is still
+                # serviceable: a stop wins, otherwise the queue retries it.
+                if item.request_id in runtime_cancel.requested_ids(runtime):
+                    runtime_cancel.requested_ids(runtime).discard(item.request_id)
+                    await runtime_cancel.finish_queued_request(runtime, item)
+                    return
+                if _defer_busy_claim(runtime, item):
+                    return
+                raise
         await _publish_worker_metadata(
             runtime,
             transition="request start",
