@@ -1090,6 +1090,28 @@ class AgentRuntimeHandle:
         )
         return bool(result[0]), str(result[1])
 
+    async def archive_hchat_reply(
+        self,
+        *,
+        from_agent: str,
+        from_instance: str = "",
+        text: str,
+        message_id: str = "",
+    ) -> bool:
+        """Store an HChat reply in the Agent's own Worker."""
+
+        return bool(
+            await self._route(
+                "runtime.archive_hchat_reply",
+                {
+                    "from_agent": str(from_agent),
+                    "from_instance": str(from_instance),
+                    "text": str(text),
+                    "message_id": str(message_id),
+                },
+            )
+        )
+
     async def invoke_scheduler_skill(
         self,
         skill_id: str,
@@ -3181,6 +3203,24 @@ class FunctionWorkerSupervisor:
                 chat_id=int(params["chat_id"]),
                 locale=str(params["locale"]),
             )
+        if method == "core.route.archive_hchat_reply":
+            # A reply belongs to the receiving Agent's session store, so only
+            # that Agent's Worker can store it.  Core owns the handle, so this
+            # hop names the target and lets its Worker do the write.
+            archive = getattr(target, "archive_hchat_reply", None)
+            if not callable(archive):
+                raise FunctionWorkerError(
+                    f"Target Agent cannot archive replies: {params['agent_name']}"
+                )
+            archived = archive(
+                from_agent=str(params.get("from_agent") or ""),
+                from_instance=str(params.get("from_instance") or ""),
+                text=str(params.get("text") or ""),
+                message_id=str(params.get("message_id") or ""),
+            )
+            if inspect.isawaitable(archived):
+                archived = await archived
+            return bool(archived)
         if method == "core.route.run_job":
             # One Agent's control panel starts another Agent's scheduled job.
             # The Core owns every Worker handle, so it is the only hop that can

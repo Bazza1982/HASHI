@@ -31,6 +31,8 @@ from orchestrator.hchat_reply_policy import (
     split_reply_policy_tag,
     wire_reply_policy,
 )
+from orchestrator.function_worker_host import RemoteRuntimeReference
+from orchestrator.function_worker_supervisor import FunctionWorkerSupervisor
 from orchestrator.session_store import SessionStore
 from tools import hchat_send
 
@@ -277,6 +279,94 @@ def test_archiving_is_idempotent_for_the_same_message(tmp_path):
         if m.get("source") == "hchat-reply"
     ]
     assert len(archived) == 1
+
+
+# --------------------------------------------------------------------------
+# Cross-Worker: the reply owner runs in another Function Worker, so the
+# archive call travels through Core instead of failing on its proxy object.
+# --------------------------------------------------------------------------
+
+class _ReplyOwnerRuntime:
+    """The receiving Agent's runtime, as its own Worker reaches it."""
+
+    def __init__(self, name: str, *, stored: bool = True) -> None:
+        self.name = name
+        self._stored = stored
+        self.archived: list[dict] = []
+
+    def archive_hchat_reply(self, **kwargs):
+        self.archived.append(kwargs)
+        return self._stored
+
+
+class _CorePeer:
+    """The Core connection a Worker sees, routed by the real supervisor."""
+
+    def __init__(self, supervisor, caller: str = "yun") -> None:
+        self._supervisor = supervisor
+        self._caller = caller
+        self.calls: list[tuple[str, dict]] = []
+
+    async def request(self, method, params, timeout=None):
+        self.calls.append((method, dict(params)))
+        return await self._supervisor._route_worker_request(
+            SimpleNamespace(agent_name=self._caller), method, dict(params)
+        )
+
+
+def _core_reaching(owner: _ReplyOwnerRuntime):
+    supervisor = FunctionWorkerSupervisor.__new__(FunctionWorkerSupervisor)
+    supervisor.kernel = SimpleNamespace(_runtime_map=lambda: {owner.name: owner})
+    return supervisor
+
+
+def test_remote_reference_stores_the_reply_in_the_owner_worker(local_instance):
+    owner = _ReplyOwnerRuntime("yuhuan")
+    peer = _CorePeer(_core_reaching(owner))
+    reference = RemoteRuntimeReference(peer, {"name": "yuhuan", "online": True})
+    runtime = _reply_runtime(reference)
+
+    outcome = asyncio.run(
+        runtime._hchat_route_reply(
+            _reply_item("[hchat from yuhuan@HASHI1] please merge the doc"),
+            "done, merged at noon",
+        )
+    )
+
+    assert peer.calls[0][0] == "core.route.archive_hchat_reply"
+    # The write lands in the owner's own runtime, not in the proxy.
+    assert owner.archived == [
+        {
+            "from_agent": "yun",
+            "from_instance": "HASHI1",
+            "text": "done, merged at noon",
+            "message_id": "req-reply-1",
+        }
+    ]
+    # A coroutine must never be mistaken for a stored reply.
+    assert outcome["disposition"] == "local_reply_archived"
+    assert outcome["state"] == "archived"
+
+
+def test_remote_reference_reports_a_refused_archive_instead_of_claiming_it(
+    local_instance,
+):
+    owner = _ReplyOwnerRuntime("yuhuan", stored=False)
+    peer = _CorePeer(_core_reaching(owner))
+    runtime = _reply_runtime(
+        RemoteRuntimeReference(peer, {"name": "yuhuan", "online": True})
+    )
+
+    outcome = asyncio.run(
+        runtime._hchat_route_reply(
+            _reply_item("[hchat from yuhuan@HASHI1] please merge the doc"),
+            "done, merged at noon",
+        )
+    )
+
+    assert owner.archived  # the owner was asked
+    assert outcome["disposition"] == "local_agent_not_admitted"
+    assert outcome["state"] == "failed"
 
 
 def test_inbound_policy_prefers_the_frame_field():
