@@ -890,6 +890,58 @@ function Invoke-DestructivePhase {
         $effective = Get-JsonField -Json $record.json -Name 'effective_at'
         $cancelCommand = Get-JsonField -Json $record.json -Name 'cancel_command'
         Add-Check 'D1' ($command + ' is accepted') 'pass' ('ok = true, fires at ' + $effective)
+
+        # The moment this script read the answer is NOT the moment Windows
+        # accepted the order: the HTTP call and the reply delivery sit in
+        # between, and a slower delivery used to make an honest receipt look
+        # early.  The scheduling record the handler wrote carries the pair that
+        # matters (scheduled_wall / deadline_wall, see
+        # orchestrator/commands/pc_power.py:712-745), so that pair - not the
+        # arrival time - is the one absolute basis B2/B3/B6 compare against.
+        $scheduledText = ''
+        $plannedText = ''
+        $recordAction = ''
+        $recordSeconds = ''
+        $basisProblems = New-Object System.Collections.ArrayList
+        $basisFacts = New-Object System.Collections.ArrayList
+        $live = Get-LiveRecord
+        if ($null -eq $live) {
+            [void]$basisProblems.Add('the scheduling record is missing after an accepted order, so no absolute basis can be saved')
+        } else {
+            $recordAction = [string]$live.action
+            $recordSeconds = [string]$live.seconds
+            [void]$basisFacts.Add('record action=' + $recordAction + ' seconds=' + $recordSeconds + ' state=' + [string]$live.state)
+            if ($recordAction -ne $Action) { [void]$basisProblems.Add('the record names action ' + $recordAction + ', not ' + $Action) }
+            if ($recordSeconds -ne [string]$Seconds) { [void]$basisProblems.Add('the record names ' + $recordSeconds + 's, not ' + $Seconds + 's') }
+            $scheduledWall = $null
+            $deadlineWall = $null
+            try { $scheduledWall = [double]$live.scheduled_wall } catch { $scheduledWall = $null }
+            try { $deadlineWall = [double]$live.deadline_wall } catch { $deadlineWall = $null }
+            if (($null -eq $scheduledWall) -or ($null -eq $deadlineWall)) {
+                [void]$basisProblems.Add('the record carries no scheduled_wall/deadline_wall')
+            } else {
+                $epoch = [datetime]'1970-01-01T00:00:00Z'
+                $scheduledAt = $epoch.AddSeconds($scheduledWall).ToLocalTime()
+                $plannedAt = $epoch.AddSeconds($deadlineWall).ToLocalTime()
+                $span = ($plannedAt - $scheduledAt).TotalSeconds
+                if ([math]::Abs($span - $Seconds) -gt 2) {
+                    [void]$basisProblems.Add(('the record spans {0}s, not {1}s' -f [math]::Round($span, 1), $Seconds))
+                }
+                $scheduledText = $scheduledAt.ToString('o')
+                $plannedText = $plannedAt.ToString('o')
+                [void]$basisFacts.Add('accepted ' + $scheduledAt.ToString('o') + ' -> due ' + $plannedAt.ToString('o'))
+                if ($effective -and ($plannedAt.ToString('HH:mm:ss') -ne $effective)) {
+                    [void]$basisFacts.Add('the receipt says ' + $effective + ', the record says ' + $plannedAt.ToString('HH:mm:ss') + ' (the record wins)')
+                }
+            }
+        }
+        if (@($basisProblems).Count -eq 0) {
+            Add-Check 'D2' 'the scheduling record names this action, this window, and an absolute due time' 'pass' ((@($basisFacts) -join '; '))
+        } else {
+            Add-Check 'D2' 'the scheduling record names this action, this window, and an absolute due time' 'fail' `
+                ((@($basisProblems) -join '; ') + ' -- B2/B3/B6 will refuse to sign off without a sound basis')
+        }
+
         $expectation = [pscustomobject]@{
             run_id               = $run
             action               = $Action
@@ -902,6 +954,11 @@ function Invoke-DestructivePhase {
             receipt_file         = $receiptFile
             receipt_ok           = $true
             receipt_recorded_at  = (Get-Date).ToString('o')
+            basis                = 'scheduling_record'
+            scheduled_at         = $scheduledText
+            planned_at           = $plannedText
+            record_action        = $recordAction
+            record_seconds       = $recordSeconds
             effective_at         = $effective
             cancel_command       = $cancelCommand
         }
@@ -987,39 +1044,57 @@ function Get-PowerTransitionVerdict {
     # (orchestrator/commands/pc_power.py, _build_argv) and Windows records that
     # comment in the 1074 event. The comment is ASCII on every locale, so it -
     # not the localised "restart"/"power off" wording - is what identifies the
-    # order. A generic 6005/6009/12/41 record only proves that the machine
-    # booted, never who asked for it: on its own it is insufficient evidence,
-    # and this function refuses to sign that off.
+    # order.
+    #
+    # The order alone proves nothing. It can be cancelled, and Windows can be
+    # restarted hours later by something else (Windows Update) with a generic
+    # 6005 to show for it. So the verdict walks the chain on ONE absolute
+    # basis, taken from the scheduling record saved by the Destructive phase:
+    #   1. one 1074 carrying our comment, issued when the record says it was;
+    #   2. the machine actually going down (6006/13) around the recorded due
+    #      time - the time constraint belongs here, because the operator may
+    #      power the machine back on hours later by hand;
+    #   3. a boot (12/6005/6009) after that shutdown.
+    # A competing order, an unexpected power loss (41/6008), an order with no
+    # shutdown behind it, or only a generic boot record leaves the round
+    # unsigned.
     param($Expectation, $Events, $BootTime)
 
     $action = [string]$Expectation.action
     $marker = 'Hashi /pc' + $action
     if ($action -eq 'reboot') { $otherMarker = 'Hashi /pcshutdown' } else { $otherMarker = 'Hashi /pcreboot' }
 
-    $searchFrom = $null
-    try { $searchFrom = [datetime]::Parse([string]$Expectation.receipt_recorded_at) } catch { $searchFrom = $null }
-    if ($null -eq $searchFrom) {
-        return [pscustomobject]@{ outcome = 'fail'; detail = 'the expectation carries no readable receipt time, so no window can be matched' }
+    $scheduledAt = $null
+    $plannedAt = $null
+    try { $scheduledAt = [datetime]::Parse([string]$Expectation.scheduled_at) } catch { $scheduledAt = $null }
+    try { $plannedAt = [datetime]::Parse([string]$Expectation.planned_at) } catch { $plannedAt = $null }
+    if (($null -eq $scheduledAt) -or ($null -eq $plannedAt)) {
+        return [pscustomobject]@{
+            outcome = 'fail'; order_at = $null; down_at = $null; boot_from_log = $null
+            detail  = 'the expectation carries no scheduling-record times (scheduled_at/planned_at), so no event can be tied to this round'
+        }
     }
-    if ($null -eq $BootTime) {
-        return [pscustomobject]@{ outcome = 'fail'; detail = 'the recorded boot time is unavailable, so a power transition cannot be tied to this round' }
-    }
-    $bootAt = [datetime]$BootTime
-    $planned = $searchFrom.AddSeconds([int]$Expectation.seconds)
 
     $rows = @()
     foreach ($row in @($Events)) { if ($null -ne $row) { $rows += $row } }
-    if ($rows.Count -eq 0) {
-        return [pscustomobject]@{ outcome = 'fail'; detail = 'the System log holds no power event since before the receipt' }
-    }
     $ids = (@($rows) | ForEach-Object { [string]$_.id }) -join ','
+    if ($rows.Count -eq 0) {
+        return [pscustomobject]@{
+            outcome = 'fail'; order_at = $null; down_at = $null; boot_from_log = $null
+            detail  = 'the System log holds no power event since before this round was accepted; a generic boot record alone cannot identify the caller'
+        }
+    }
 
-    # The order is issued inside [receipt - 90s, planned + 600s]: clock jitter,
-    # a slow HTTP call and a shutdown.exe still waiting for its window all sit
-    # inside that band. Anything outside it belongs to another round.
-    $from = $searchFrom.AddSeconds(-90)
-    $to = $planned.AddSeconds(600)
+    # The order lands inside [recorded acceptance - 60s, due + 120s]: clock
+    # rounding and a shutdown.exe still arming itself sit inside that band.
+    # The machine going down lands inside [due - 60s, due + 300s]: a Windows
+    # that takes its time - and nothing longer - is still this round.
+    $from = $scheduledAt.AddSeconds(-60)
+    $to = $plannedAt.AddSeconds(120)
+    $downFrom = $plannedAt.AddSeconds(-60)
+    $downTo = $plannedAt.AddSeconds(300)
     $order = $null
+    $orderCount = 0
     $outside = @()
     foreach ($row in $rows) {
         if ($row.id -ne 1074) { continue }
@@ -1030,6 +1105,7 @@ function Get-PowerTransitionVerdict {
         try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
         if ($null -eq $at) { continue }
         if (($at -lt $from) -or ($at -gt $to)) { $outside += $row; continue }
+        $orderCount = $orderCount + 1
         if ($null -eq $order) { $order = $row }
     }
     if ($null -eq $order) {
@@ -1038,70 +1114,113 @@ function Get-PowerTransitionVerdict {
             $note = '; the same comment exists outside this window at ' + ((@($outside) | ForEach-Object { [string]$_.time }) -join ',')
         }
         return [pscustomobject]@{
-            outcome = 'fail'
+            outcome = 'fail'; order_at = $null; down_at = $null; boot_from_log = $null
             detail  = ('evidence insufficient: no 1074 event carries "' + $marker + '" inside this round''s window (' +
                        $from.ToString('o') + ' .. ' + $to.ToString('o') + '); the events found were ids ' + $ids +
                        '. A generic boot event does not identify the caller, so this round is NOT signed off' + $note)
         }
     }
+    if ($orderCount -gt 1) {
+        return [pscustomobject]@{
+            outcome = 'fail'; order_at = $null; down_at = $null; boot_from_log = $null
+            detail  = ('ambiguous: the order "' + $marker + '" is logged ' + $orderCount + ' times inside this round''s window (' +
+                       $from.ToString('o') + ' .. ' + $to.ToString('o') + '), so this round cannot claim the transition')
+        }
+    }
     $orderAt = [datetime]::Parse([string]$order.time)
 
-    $conflict = $null
+    # A second order covering this window takes the transition away from us:
+    # with two of them, whichever shut the machine down cannot be told apart.
     foreach ($row in $rows) {
         if ($row.id -ne 1074) { continue }
         $text = [string]$row.text
         if (-not $text) { $text = [string]$row.message }
-        if ($text -notmatch [regex]::Escape($otherMarker)) { continue }
+        if ($text -match [regex]::Escape($marker)) { continue }
         $at = $null
         try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
-        if (($null -ne $at) -and ($at -ge $orderAt.AddSeconds(-600)) -and ($at -le $orderAt.AddSeconds(600))) {
-            $conflict = $row
-            break
-        }
-    }
-    if ($null -ne $conflict) {
-        return [pscustomobject]@{
-            outcome = 'fail'
-            detail  = ('ambiguous: both "' + $marker + '" and "' + $otherMarker + '" were ordered near ' +
-                       $orderAt.ToString('o') + ', so this round cannot claim the transition')
-        }
-    }
-
-    if ($bootAt -le $planned.AddSeconds(-2)) {
-        return [pscustomobject]@{
-            outcome = 'fail'
-            detail  = ('the order was issued at ' + $orderAt.ToString('o') + ' for ' + $planned.ToString('o') +
-                       ', but the recorded boot time is ' + $bootAt.ToString('o') + ' - the machine came up before the action was due')
+        if ($null -eq $at) { continue }
+        $inActionWindow = (($at -ge $downFrom) -and ($at -le $downTo))
+        $ourOtherAction = ($text -match [regex]::Escape($otherMarker)) -and
+            ($at -ge $orderAt.AddSeconds(-600)) -and ($at -le $orderAt.AddSeconds(600))
+        if ($inActionWindow -or $ourOtherAction) {
+            return [pscustomobject]@{
+                outcome = 'fail'; order_at = $orderAt; down_at = $null; boot_from_log = $null
+                detail  = ('ambiguous: another shutdown order at ' + $at.ToString('o') + ' (' +
+                           [string]$row.message + ') covers this round''s window, so this round cannot claim the transition')
+            }
         }
     }
 
-    $transition = @()
+    # The machine has to actually go down around the recorded due time. This is
+    # where the time constraint belongs: an order that never completed leaves
+    # nothing here, and a boot hours later is then somebody else's restart.
+    $downs = @()
     $unexpected = @()
     foreach ($row in $rows) {
         $at = $null
         try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
         if ($null -eq $at) { continue }
-        if ($at -lt $orderAt) { continue }
-        if (@(41, 6008, 6006, 12, 13, 6005, 6009) -contains $row.id) { $transition += $row }
-        if (@(41, 6008) -contains $row.id) { $unexpected += $row }
+        if ($at -lt $orderAt.AddSeconds(-2)) { continue }
+        if (($at -lt $downFrom) -or ($at -gt $downTo)) { continue }
+        if (@(6006, 13) -contains $row.id) { $downs += $at }
+        if (@(41, 6008) -contains $row.id) { $unexpected += $at }
     }
-    if (@($transition).Count -eq 0) {
+    if (@($downs).Count -eq 0) {
+        if (@($unexpected).Count -gt 0) {
+            return [pscustomobject]@{
+                outcome = 'fail'; order_at = $orderAt; down_at = $null; boot_from_log = $null
+                detail  = ('evidence insufficient: the machine went down unexpectedly (' +
+                           ((@($unexpected) | ForEach-Object { $_.ToString('o') }) -join ',') +
+                           ', ids 41/6008) - that is a power loss or a bugcheck, not this round''s clean ' + $action)
+            }
+        }
         return [pscustomobject]@{
-            outcome = 'fail'
-            detail  = ('the ' + $action + ' order is logged at ' + $orderAt.ToString('o') +
-                       ', but no power transition (6006/6008/41/12/13/6005/6009) follows it')
+            outcome = 'fail'; order_at = $orderAt; down_at = $null; boot_from_log = $null
+            detail  = ('evidence insufficient: "' + $marker + '" was ordered at ' + $orderAt.ToString('o') +
+                       ' and due at ' + $plannedAt.ToString('o') + ', but no shutdown event (6006/13) falls in ' +
+                       $downFrom.ToString('o') + ' .. ' + $downTo.ToString('o') +
+                       '. A later boot caused by something else is not this round''s action')
+        }
+    }
+    $downAt = (@($downs) | Sort-Object)[0]
+
+    # ...and a boot has to follow that shutdown. No upper bound: the operator
+    # may power the machine back on hours later by hand.
+    $boots = @()
+    foreach ($row in $rows) {
+        if (@(12, 6005, 6009) -notcontains $row.id) { continue }
+        $at = $null
+        try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
+        if ($null -eq $at) { continue }
+        if ($at -lt $downAt.AddSeconds(-2)) { continue }
+        $boots += $at
+    }
+    if (@($boots).Count -eq 0) {
+        return [pscustomobject]@{
+            outcome = 'fail'; order_at = $orderAt; down_at = $downAt; boot_from_log = $null
+            detail  = ('the machine went down at ' + $downAt.ToString('o') + ', but the log holds no boot (12/6005/6009) after it')
+        }
+    }
+    $bootFromLog = (@($boots) | Sort-Object)[0]
+
+    if ($null -ne $BootTime) {
+        $bootAt = [datetime]$BootTime
+        if ($bootAt -lt $downAt.AddSeconds(-2)) {
+            return [pscustomobject]@{
+                outcome = 'fail'; order_at = $orderAt; down_at = $downAt; boot_from_log = $bootFromLog
+                detail  = ('the recorded boot time ' + $bootAt.ToString('o') + ' is before this round''s shutdown at ' +
+                           $downAt.ToString('o') + ', so the machine did not come back from it')
+            }
         }
     }
 
-    $note = ''
-    if (@($unexpected).Count -gt 0) {
-        $note = '; note: unexpected-shutdown events after the order: ' + ((@($unexpected) | ForEach-Object { [string]$_.id }) -join ',')
-    }
     return [pscustomobject]@{
-        outcome = 'pass'
-        detail  = ('"' + $marker + '" ordered at ' + $orderAt.ToString('o') + ', planned ' + $planned.ToString('o') +
-                   ', boot ' + $bootAt.ToString('o') + ', transition ids ' +
-                   ((@($transition) | ForEach-Object { [string]$_.id }) -join ',') + $note)
+        outcome       = 'pass'
+        order_at      = $orderAt
+        down_at       = $downAt
+        boot_from_log = $bootFromLog
+        detail        = ('"' + $marker + '" ordered at ' + $orderAt.ToString('o') + ', due ' + $plannedAt.ToString('o') +
+                         ', shutdown logged at ' + $downAt.ToString('o') + ', boot at ' + $bootFromLog.ToString('o'))
     }
 }
 
@@ -1146,12 +1265,16 @@ function Invoke-AfterBootPhase {
     # B2: this round's own receipt must say the action was accepted on this
     # host for this window. The copy inside the expectation is not enough: the
     # receipt file itself is opened and checked field by field.
+    #
+    # The times come from the scheduling record the Destructive phase saved
+    # (scheduled_at / planned_at), never from the moment this script read the
+    # HTTP answer: delivery lag used to make an honest receipt look early.
     $effective = [string]$expect.effective_at
-    $recordedAtText = [string]$expect.receipt_recorded_at
-    $recordedAt = $null
-    try { $recordedAt = [datetime]::Parse($recordedAtText) } catch { $recordedAt = $null }
-    $planned = $null
-    if ($null -ne $recordedAt) { $planned = $recordedAt.AddSeconds([int]$expect.seconds) }
+    $scheduledAt = $null
+    $plannedAt = $null
+    try { $scheduledAt = [datetime]::Parse([string]$expect.scheduled_at) } catch { $scheduledAt = $null }
+    try { $plannedAt = [datetime]::Parse([string]$expect.planned_at) } catch { $plannedAt = $null }
+    $basisOk = (($null -ne $scheduledAt) -and ($null -ne $plannedAt))
     $receiptState = Get-ReceiptFileState -Path ([string]$expect.receipt_file)
     $receipt = $receiptState.data
     $receiptFacts = New-Object System.Collections.ArrayList
@@ -1171,17 +1294,21 @@ function Invoke-AfterBootPhase {
         if ($rHost -and ($rHost -ine $env:COMPUTERNAME)) { [void]$receiptProblems.Add('receipt host ' + $rHost + ' is not this machine') }
         if ($rEffective -ne $effective) { [void]$receiptProblems.Add('receipt effective_at ' + $rEffective + ' differs from the expectation ' + $effective) }
     }
-    if ($null -ne $planned) {
-        [void]$receiptFacts.Add('planned ' + $planned.ToString('HH:mm:ss'))
-        if ($effective -and ($effective -ne $planned.ToString('HH:mm:ss'))) {
+    if ($basisOk) {
+        [void]$receiptFacts.Add('accepted ' + $scheduledAt.ToString('o') + ', due ' + $plannedAt.ToString('o') + ' (from the scheduling record)')
+        if ($effective) {
             $drift = $null
-            try { $drift = ([datetime]::Parse($planned.ToString('yyyy-MM-dd') + ' ' + $effective) - $planned).TotalSeconds } catch { $drift = $null }
+            try {
+                $drift = ([timespan]::Parse($effective)).TotalSeconds - $plannedAt.TimeOfDay.TotalSeconds
+                if ($drift -gt 43200) { $drift -= 86400 }
+                if ($drift -lt -43200) { $drift += 86400 }
+            } catch { $drift = $null }
             if (($null -eq $drift) -or ([math]::Abs($drift) -gt 2)) {
-                [void]$receiptProblems.Add('the receipt fires at ' + $effective + ', which is not the planned ' + $planned.ToString('HH:mm:ss') + ' (+' + $expect.seconds + 's)')
+                [void]$receiptProblems.Add('the receipt fires at ' + $effective + ', which is not the record''s due time ' + $plannedAt.ToString('HH:mm:ss') + ' (+' + $expect.seconds + 's)')
             }
         }
     } else {
-        [void]$receiptProblems.Add('the expectation carries no readable receipt time')
+        [void]$receiptProblems.Add('the expectation carries no scheduling-record times (scheduled_at/planned_at), so the receipt cannot be tied to a sound basis')
     }
     if (([string]$expect.host -ine $env:COMPUTERNAME) -or ([string]$expect.action -ne $Action) -or ($expect.receipt_ok -ne $true)) {
         [void]$receiptProblems.Add('the expectation itself does not match this machine/action')
@@ -1192,18 +1319,42 @@ function Invoke-AfterBootPhase {
         Add-Check 'B2' 'this round''s receipt proves the action was accepted on this host' 'fail' ((@($receiptProblems) -join '; '))
     }
 
-    # B3: the machine came up after the action was DUE, not merely after the
-    # receipt was written. A boot in the same minute, before the window ran
-    # out, is not this round's action.
+    # The OS log is read once here: B3 (the machine came up after THIS round's
+    # shutdown) and B6 (the shutdown itself is this round's) are two questions
+    # about the same evidence, and both need the scheduling record's basis.
     $boot = Get-LastBootTime
-    if (($null -eq $boot) -or ($null -eq $planned)) {
-        Add-Check 'B3' 'the machine booted after this round''s action was due' 'skip' 'LastBootUpTime or the planned time is unavailable on this host'
-    } elseif ($boot -gt $planned.AddSeconds(-2)) {
-        Add-Check 'B3' 'the machine booted after this round''s action was due' 'pass' `
-            ('boot ' + $boot.ToString('o') + ' vs action due ' + $planned.ToString('o'))
+    $verdict = $null
+    $verdictProblem = ''
+    $eventFile = ''
+    if (-not $basisOk) {
+        $verdictProblem = 'the expectation carries no scheduling-record times'
     } else {
-        Add-Check 'B3' 'the machine booted after this round''s action was due' 'fail' `
-            ('boot ' + $boot.ToString('o') + ' is before the action was due (' + $planned.ToString('o') + '); wrong evidence dir, or the machine never went down')
+        $events = Get-PowerEvents -Since $scheduledAt.AddSeconds(-120)
+        if (-not $events.ok) {
+            $verdictProblem = 'System event log unreadable: ' + $events.reason
+        } else {
+            $eventFile = Join-Path $evidencePath ('power-events-' + $Action + '-' + $expect.run_id + '.json')
+            Save-Json -Path $eventFile -Value $events.events
+            $verdict = Get-PowerTransitionVerdict -Expectation $expect -Events $events.events -BootTime $boot
+        }
+    }
+
+    # B3: the machine came up after THIS ROUND'S SHUTDOWN, not merely after the
+    # order. A manual power-on hours later is fine, so no upper bound applies;
+    # a boot that happened before the machine went down is not this round's.
+    if ($null -eq $boot) {
+        Add-Check 'B3' 'the machine booted after this round''s shutdown' 'skip' 'LastBootUpTime is unavailable on this host'
+    } elseif ($null -eq $verdict) {
+        Add-Check 'B3' 'the machine booted after this round''s shutdown' 'skip' ($verdictProblem + '; the boot cannot be compared against a shutdown')
+    } elseif ($null -eq $verdict.down_at) {
+        Add-Check 'B3' 'the machine booted after this round''s shutdown' 'fail' `
+            ('no shutdown event belongs to this round, so the boot cannot be tied to it: ' + $verdict.detail)
+    } elseif ($boot -gt $verdict.down_at.AddSeconds(-2)) {
+        Add-Check 'B3' 'the machine booted after this round''s shutdown' 'pass' `
+            ('boot ' + $boot.ToString('o') + ' vs this round''s shutdown ' + $verdict.down_at.ToString('o'))
+    } else {
+        Add-Check 'B3' 'the machine booted after this round''s shutdown' 'fail' `
+            ('boot ' + $boot.ToString('o') + ' is before this round''s shutdown (' + $verdict.down_at.ToString('o') + '); wrong evidence dir, or the machine never went down')
     }
 
     # B4: ask the official status first. That call is also what drops a record
@@ -1235,21 +1386,14 @@ function Invoke-AfterBootPhase {
         Add-Check 'B5' 'no countdown record survived the power action' 'pass' 'state file absent'
     }
 
-    # B6: the OS record of THIS round's action, read only. It needs the Hashi
-    # comment on a 1074 event, not just "the machine booted": a generic boot
-    # event cannot tell this round's action from anybody else's restart.
-    if ($null -eq $recordedAt) {
-        Add-Check 'B6' 'the OS logged this round''s power action' 'skip' 'the receipt carries no wall time to search from'
+    # B6: the OS record of THIS round's action, read only. Three links have to
+    # hold: our 1074 comment at the recorded acceptance time, the machine going
+    # down at the recorded due time, and a boot after that shutdown. A generic
+    # boot record, a competing order or an unexpected power loss is not proof.
+    if ($null -eq $verdict) {
+        Add-Check 'B6' 'the OS logged this round''s power action' 'skip' $verdictProblem
     } else {
-        $events = Get-PowerEvents -Since $recordedAt.AddSeconds(-120)
-        if (-not $events.ok) {
-            Add-Check 'B6' 'the OS logged this round''s power action' 'skip' ('System event log unreadable: ' + $events.reason)
-        } else {
-            $eventFile = Join-Path $evidencePath ('power-events-' + $Action + '-' + $expect.run_id + '.json')
-            Save-Json -Path $eventFile -Value $events.events
-            $verdict = Get-PowerTransitionVerdict -Expectation $expect -Events $events.events -BootTime $boot
-            Add-Check 'B6' 'the OS logged this round''s power action' $verdict.outcome ($verdict.detail + ' -> ' + $eventFile)
-        }
+        Add-Check 'B6' 'the OS logged this round''s power action' $verdict.outcome ($verdict.detail + ' -> ' + $eventFile)
     }
 
     # B7: the instance serves commands again.
