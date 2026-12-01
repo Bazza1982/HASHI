@@ -1129,28 +1129,6 @@ function Get-PowerTransitionVerdict {
     }
     $orderAt = [datetime]::Parse([string]$order.time)
 
-    # A second order covering this window takes the transition away from us:
-    # with two of them, whichever shut the machine down cannot be told apart.
-    foreach ($row in $rows) {
-        if ($row.id -ne 1074) { continue }
-        $text = [string]$row.text
-        if (-not $text) { $text = [string]$row.message }
-        if ($text -match [regex]::Escape($marker)) { continue }
-        $at = $null
-        try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
-        if ($null -eq $at) { continue }
-        $inActionWindow = (($at -ge $downFrom) -and ($at -le $downTo))
-        $ourOtherAction = ($text -match [regex]::Escape($otherMarker)) -and
-            ($at -ge $orderAt.AddSeconds(-600)) -and ($at -le $orderAt.AddSeconds(600))
-        if ($inActionWindow -or $ourOtherAction) {
-            return [pscustomobject]@{
-                outcome = 'fail'; order_at = $orderAt; down_at = $null; boot_from_log = $null
-                detail  = ('ambiguous: another shutdown order at ' + $at.ToString('o') + ' (' +
-                           [string]$row.message + ') covers this round''s window, so this round cannot claim the transition')
-            }
-        }
-    }
-
     # The machine has to actually go down around the recorded due time. This is
     # where the time constraint belongs: an order that never completed leaves
     # nothing here, and a boot hours later is then somebody else's restart.
@@ -1182,6 +1160,66 @@ function Get-PowerTransitionVerdict {
                        '. A later boot caused by something else is not this round''s action')
         }
     }
+    $downAt = (@($downs) | Sort-Object)[0]
+
+    # The shutdown only counts as ours if nothing else could have produced it.
+    # Every 1074 between this round's order and that shutdown is a candidate
+    # cause - including a repeat of our own comment, which is what a cancelled
+    # order followed by a second /pcreboot leaves on disk: two of our comments,
+    # only the second one fires. The span is deliberately bounded by the order
+    # and the shutdown and not by the wider due window: an order issued after
+    # the machine went down cannot have caused it, and one that already fired
+    # before this round started belongs to a finished cycle (checked below),
+    # so neither may veto an honest round.
+    foreach ($row in $rows) {
+        if ($row.id -ne 1074) { continue }
+        if ([object]::ReferenceEquals($row, $order)) { continue }
+        $at = $null
+        try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
+        if ($null -eq $at) { continue }
+        if ($at -lt $orderAt.AddSeconds(-2)) { continue }
+        if ($at -ge $downAt) { continue }
+        $text = [string]$row.text
+        if (-not $text) { $text = [string]$row.message }
+        return [pscustomobject]@{
+            outcome = 'fail'; order_at = $orderAt; down_at = $null; boot_from_log = $null
+            detail  = ('ambiguous: another shutdown order at ' + $at.ToString('o') + ' (' +
+                       $text + ') sits between this round''s order ' + $orderAt.ToString('o') +
+                       ' and the shutdown at ' + $downAt.ToString('o') + ', so this round cannot claim the transition')
+        }
+    }
+
+    # An older order of the other action may still be counting down and be the
+    # one that fired. It only blocks this round while it is unfinished: once
+    # the machine has already gone down and come back between that order and
+    # this one, it is a completed cycle and must NOT veto this round.
+    foreach ($row in $rows) {
+        if ($row.id -ne 1074) { continue }
+        $text = [string]$row.text
+        if (-not $text) { $text = [string]$row.message }
+        if ($text -notmatch [regex]::Escape($otherMarker)) { continue }
+        $at = $null
+        try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
+        if ($null -eq $at) { continue }
+        if (($at -lt $orderAt.AddSeconds(-600)) -or ($at -ge $orderAt.AddSeconds(-2))) { continue }
+        $finished = $false
+        foreach ($downRow in $rows) {
+            if (@(6006, 13) -notcontains $downRow.id) { continue }
+            $downTime = $null
+            try { $downTime = [datetime]::Parse([string]$downRow.time) } catch { $downTime = $null }
+            if ($null -eq $downTime) { continue }
+            if (($downTime -ge $at.AddSeconds(-2)) -and ($downTime -le $orderAt)) { $finished = $true; break }
+        }
+        if (-not $finished) {
+            return [pscustomobject]@{
+                outcome = 'fail'; order_at = $orderAt; down_at = $null; boot_from_log = $null
+                detail  = ('ambiguous: the other action "' + $otherMarker + '" was ordered at ' + $at.ToString('o') +
+                           ' and has no shutdown behind it before this round''s order, so that countdown may still be ' +
+                           'the one that fires; this round cannot claim the transition')
+            }
+        }
+    }
+
     $downAt = (@($downs) | Sort-Object)[0]
 
     # ...and a boot has to follow that shutdown. No upper bound: the operator
