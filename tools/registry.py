@@ -2152,7 +2152,7 @@ class ToolRegistry:
                 else None
             )
             configured_timeout_default = (
-                self.smart_tools.foreground_timeout_seconds
+                self.smart_tools.shell_default_timeout_seconds
                 if self.smart_tools.enabled
                 else None
             )

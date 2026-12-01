@@ -192,8 +192,11 @@ async def test_tool_registry_does_not_supply_an_implicit_bash_timeout_cap(
     )
 
     assert result.is_error is False
+    # No implicit cap is invented for an explicitly requested timeout...
     assert captured["timeout_max"] is None
-    assert captured["timeout_default"] is None
+    # ...but an omitted timeout now falls back to the built-in 5 minute fuse
+    # instead of waiting forever.
+    assert captured["timeout_default"] == 300.0
 
 
 @pytest.mark.asyncio
@@ -607,3 +610,4 @@ async def test_tool_registry_enterprise_browser_gate_can_be_explicitly_enabled(t
     )
 
     assert registry._check_enterprise_browser_gate("browser_get_text", tool_call_id="call-browser-allow") is None
+# HASHI-Fingerprint: hfp_eaabae1237514926ade76de70eae153b

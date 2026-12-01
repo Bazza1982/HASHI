@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -188,6 +189,41 @@ def _bash_timeout(
         },
         None,
     )
+
+
+# A grandchild that inherited the pipe handles keeps the drain from reaching EOF
+# after the direct child exits. Output already read is kept; the drains get this
+# short grace period and are then abandoned rather than hanging the Run.
+_PIPE_DRAIN_GRACE_SECONDS = 2.0
+
+
+def _execution_receipt(
+    *,
+    started_at: float,
+    stop_reason: str,
+    counters: Mapping[str, Any],
+    partial: Mapping[str, bytes],
+    diagnostics: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Always-useful cancel/timeout facts for the audit trail."""
+
+    def _bytes(key: str) -> int:
+        raw = counters.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        return len(partial.get(key) or b'')
+
+    receipt: dict[str, Any] = {
+        "stop_reason": stop_reason,
+        "elapsed_ms": int(max(0.0, time.monotonic() - started_at) * 1000),
+        "stdout_bytes": _bytes("stdout_bytes"),
+        "stderr_bytes": _bytes("stderr_bytes"),
+        "output_counters": dict(counters),
+    }
+    if diagnostics.get("pipe_drain_timed_out"):
+        receipt["pipe_drain_timed_out"] = True
+        receipt["pipe_drain_grace_s"] = diagnostics.get("pipe_drain_grace_s")
+    return receipt
 
 
 def _bash_process_kwargs() -> dict[str, Any]:
@@ -402,6 +438,9 @@ async def execute_shell(
     pgid: int | None = None
     invocation = None
     partial_state: dict[str, bytes] = {}
+    output_counters: dict[str, int] = {}
+    drain_diagnostics: dict[str, Any] = {}
+    started_at = time.monotonic()
     try:
         invocation = resolve_shell_invocation(command, args.get("shell"))
         proc = await asyncio.create_subprocess_exec(
@@ -419,7 +458,14 @@ async def execute_shell(
             activity.watch_process(proc)
             activity.update(state="running", liveness="alive")
         communicate_task = asyncio.create_task(
-            bounded_communicate(proc, activity=activity, partial=partial_state)
+            bounded_communicate(
+                proc,
+                activity=activity,
+                partial=partial_state,
+                drain_grace_seconds=_PIPE_DRAIN_GRACE_SECONDS,
+                diagnostics=drain_diagnostics,
+                counters=output_counters,
+            )
         )
         if timeout is None:
             stdout, stderr = await asyncio.shield(communicate_task)
@@ -452,6 +498,13 @@ async def execute_shell(
                         "cwd": str(Path(workspace_dir).resolve()),
                         "encoding": invocation.encoding,
                         "exit_code": proc.returncode,
+                        **_execution_receipt(
+                            started_at=started_at,
+                            stop_reason="timeout",
+                            counters=output_counters,
+                            partial=partial_state,
+                            diagnostics=drain_diagnostics,
+                        ),
                         "partial_output": partial_tail or None,
                         "foreground_cleanup": cleanup,
                     },
@@ -555,6 +608,13 @@ async def execute_shell(
             "cwd": str(Path(workspace_dir).resolve()),
             "encoding": invocation.encoding if invocation is not None else None,
             "exit_code": proc.returncode if proc is not None else None,
+            **_execution_receipt(
+                started_at=started_at,
+                stop_reason="cancelled",
+                counters=output_counters,
+                partial=partial_state,
+                diagnostics=drain_diagnostics,
+            ),
             "partial_output": partial_tail or None,
             "foreground_cleanup": cleanup or {
                 "status": "not_started",

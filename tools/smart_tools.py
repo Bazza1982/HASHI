@@ -349,6 +349,9 @@ _LOG_PATH_RE = re.compile(
 )
 _DEFAULT_LARGE_RECORD_BYTES = 1_000_000
 _DEFAULT_FILE_PROBE_BYTES = 2 * 1024 * 1024
+# Built-in fuse for foreground shell calls: an omitted timeout must never mean
+# "wait forever". Instances may still override the value in either direction.
+_DEFAULT_FOREGROUND_TIMEOUT_SECONDS = 300.0
 
 
 def _positive_int_setting(
@@ -700,7 +703,22 @@ def _bash_outcome(
     cleanup = details.get("foreground_cleanup")
     forced_timeout = isinstance(cleanup, Mapping) and cleanup.get("forced") is True
     first_line_lower = text.lstrip().splitlines()[0].casefold() if text.strip() else ""
-    if forced_timeout or first_line_lower.startswith("error: command timed out"):
+    # A cancelled call tears the process tree down too, so the cleanup record also
+    # says "forced". The executor records the real source; that record wins, and a
+    # cancelled call is never reported as a retryable timeout.
+    stop_reason = str(details.get("stop_reason") or "").casefold()
+    cancelled = stop_reason == "cancelled" or first_line_lower.startswith(
+        "error: tool 'shell' cancelled"
+    ) or first_line_lower.startswith("error: tool 'bash' cancelled")
+    if cancelled:
+        return SmartToolOutcome(
+            status="failed",
+            effect="unknown",
+            error=SmartToolError("cancelled", _legacy_error_message(text), False),
+        )
+    if forced_timeout or stop_reason == "timeout" or first_line_lower.startswith(
+        "error: command timed out"
+    ):
         return SmartToolOutcome(
             status="failed",
             effect="unknown",
@@ -968,6 +986,14 @@ class SmartToolRuntime:
         )
         self.foreground_timeout_seconds = _positive_float_setting(
             configured.get("foreground_timeout_seconds")
+        )
+        # A foreground shell with no deadline can hang a Run until a human steers
+        # it. The built-in safety default applies only when the instance does not
+        # configure one; an explicit instance value keeps full control.
+        self.shell_default_timeout_seconds = (
+            self.foreground_timeout_seconds
+            if self.foreground_timeout_seconds is not None
+            else _DEFAULT_FOREGROUND_TIMEOUT_SECONDS
         )
         raw_path = str(configured.get("ledger_path") or "tool_ledger.jsonl").strip()
         ledger_path = Path(raw_path)
