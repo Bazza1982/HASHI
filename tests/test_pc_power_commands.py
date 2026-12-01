@@ -79,6 +79,20 @@ def _fresh_host_state(tmp_path, monkeypatch):
     pc_power._reset_host_state()
 
 
+def _clock(monkeypatch, *, mono: float = 1_000_000.0, wall: float = 1_700_000_000.0):
+    """Drive the two clocks the command reads.
+
+    Decisions are made on the monotonic clock; the wall clock only feeds the
+    ``effective_at`` display.  A test that wants "the countdown is over" moves
+    the monotonic one, exactly like the host does.
+    """
+
+    state = {"mono": mono, "wall": wall}
+    monkeypatch.setattr(pc_power, "_mono_clock", lambda: state["mono"])
+    monkeypatch.setattr(pc_power, "_wall_clock", lambda: state["wall"])
+    return state
+
+
 @pytest.fixture()
 def windows(monkeypatch):
     monkeypatch.setattr(pc_power, "_platform", lambda: "win32")
@@ -179,9 +193,9 @@ async def test_a_retried_invocation_never_reaches_the_os_twice(windows):
 
 @pytest.mark.asyncio
 async def test_an_expired_countdown_does_not_block_a_fresh_request(windows, monkeypatch):
+    clock = _clock(monkeypatch)
     runtime, _ = await _run("reboot")
-    later = pc_power._wall_clock() + 11
-    monkeypatch.setattr(pc_power, "_wall_clock", lambda: later)
+    clock["mono"] += 11
 
     _, second = await _run("reboot", runtime=runtime)
 
@@ -202,7 +216,9 @@ async def test_the_command_does_not_block_while_the_countdown_runs(windows):
     assert result["ok"] is True
     assert elapsed < 1.0, "the handler must not wait out the buffer"
     # The countdown is still ahead of us: it has not fired inside the handler.
-    assert pc_power._pending()["deadline"] > pc_power._wall_clock()
+    pending = pc_power._pending()
+    assert pending["state"] == pc_power.STATE_ACCEPTED
+    assert pending["deadline_mono"] > pc_power._mono_clock()
     assert result["effective_at"] == "12:39:46"
 
 
@@ -269,6 +285,7 @@ async def test_cancel_with_nothing_pending_never_touches_the_system(windows):
 
 @pytest.mark.asyncio
 async def test_status_reports_the_live_countdown_and_idle_state(windows, monkeypatch):
+    clock = _clock(monkeypatch)
     runtime, _ = await _run("reboot")
 
     _, pending = await _run("reboot", "status", runtime=runtime)
@@ -280,8 +297,7 @@ async def test_status_reports_the_live_countdown_and_idle_state(windows, monkeyp
     assert other_agent["pending"] is True
     assert other_agent["action"] == "reboot"
 
-    later = pc_power._wall_clock() + 11
-    monkeypatch.setattr(pc_power, "_wall_clock", lambda: later)
+    clock["mono"] += 11
     _, idle = await _run("reboot", "status")
     assert idle["pending"] is False
 
@@ -381,9 +397,9 @@ async def test_leftover_arguments_are_refused_before_anything_runs(windows, args
 
 @pytest.mark.asyncio
 async def test_an_expired_record_is_not_cancelled_on_the_host(windows, monkeypatch):
+    clock = _clock(monkeypatch)
     await _run("reboot")
-    later = pc_power._wall_clock() + 11
-    monkeypatch.setattr(pc_power, "_wall_clock", lambda: later)
+    clock["mono"] += 11
 
     _, result = await _run("reboot", "cancel")
 
@@ -605,15 +621,15 @@ def test_two_independent_workers_never_schedule_twice(tmp_path):
 async def test_a_slow_dispatch_does_not_expire_the_cancel_window(windows, monkeypatch):
     """A busy thread must not make HASHI believe the window closed early."""
 
-    clock = {"now": 1_700_000_000.0}
-    monkeypatch.setattr(pc_power, "_wall_clock", lambda: clock["now"])
+    clock = _clock(monkeypatch)
 
     def _slow_schedule(argv):
         windows.append(list(argv))
         if "/t" in argv:
             # The call sat in the worker queue for 6s before Windows accepted a
             # 5s countdown: HASHI's own clock must not start before that point.
-            clock["now"] += 6.0
+            clock["mono"] += 6.0
+            clock["wall"] += 6.0
         return 0, ""
 
     monkeypatch.setattr(pc_power, "_invoke_shutdown", _slow_schedule)
@@ -622,7 +638,7 @@ async def test_a_slow_dispatch_does_not_expire_the_cancel_window(windows, monkey
 
     assert result["ok"] is True
     pending = pc_power._pending()
-    assert pending["deadline"] == pytest.approx(clock["now"] + 5.0), (
+    assert pending["deadline_mono"] == pytest.approx(clock["mono"] + 5.0), (
         "the deadline must be measured from the moment Windows accepted the countdown"
     )
 
@@ -649,6 +665,169 @@ async def test_an_unavailable_host_lock_never_touches_the_system(windows, monkey
     assert result["error_code"] == "pc_power_host_busy"
     assert pc_power._pending() is None
     assert "again" in runtime.sent[-1].lower() or "稍后" in runtime.sent[-1]
+
+
+# --- the record is established before Windows is asked ----------------------
+
+
+@pytest.mark.asyncio
+async def test_an_unwritable_state_file_stops_the_request_before_windows(windows, monkeypatch):
+    """Proving the record is writable belongs *before* scheduling, not after."""
+
+    def _no_write(_record):
+        raise OSError(13, "Permission denied")
+
+    monkeypatch.setattr(pc_power, "_write_record", _no_write)
+
+    runtime, result = await _run("reboot")
+
+    assert windows == [], "nothing may be scheduled that HASHI cannot record"
+    assert result["ok"] is False
+    assert result["error_code"] == "pc_power_state_unwritable"
+    assert "nothing" in runtime.sent[-1].lower()
+    assert pc_power._pending() is None
+
+
+@pytest.mark.asyncio
+async def test_an_unrecordable_acceptance_is_aborted_in_the_same_operation(windows, monkeypatch):
+    """Windows accepted, the accepted record did not land: never leave it running."""
+
+    real_write = pc_power._write_record
+
+    def _fail_accepted(record):
+        if record.get("state") == pc_power.STATE_ACCEPTED:
+            raise OSError(28, "No space left on device")
+        return real_write(record)
+
+    monkeypatch.setattr(pc_power, "_write_record", _fail_accepted)
+
+    runtime, result = await _run("reboot", "30")
+
+    assert windows == [
+        [pc_power._shutdown_exe(), "/r", "/f", "/t", "30", "/c", "Hashi /pcreboot"],
+        [pc_power._shutdown_exe(), "/a"],
+    ], "the countdown HASHI could not record must not be left counting down"
+    assert result["ok"] is False
+    assert result["error_code"] == "pc_power_state_unrecorded_aborted"
+    assert result["aborted"] is True
+    assert pc_power._pending() is None
+    assert "no restart or shutdown is counting down" in runtime.sent[-1].lower()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_abort_is_reported_as_a_possibly_live_countdown(windows, monkeypatch):
+    """If the abort does not take, say so and never pretend the host is clean."""
+
+    real_write = pc_power._write_record
+
+    def _fail_accepted(record):
+        if record.get("state") == pc_power.STATE_ACCEPTED:
+            raise OSError(28, "No space left on device")
+        return real_write(record)
+
+    monkeypatch.setattr(pc_power, "_write_record", _fail_accepted)
+
+    def _os(argv):
+        windows.append(list(argv))
+        if "/a" in argv:
+            return 5, "Access is denied."
+        return 0, ""
+
+    monkeypatch.setattr(pc_power, "_invoke_shutdown", _os)
+
+    runtime, result = await _run("reboot", "30")
+
+    assert result["error_code"] == "pc_power_state_unrecorded_live"
+    assert "shutdown /a" in runtime.sent[-1]
+    # The claim stays behind: the host must not look clean to the next Worker.
+    assert pc_power._pending()["state"] == pc_power.STATE_CLAIM
+
+    probe = _FakeRuntime()
+    _, status = await _run("reboot", "status", runtime=probe)
+    assert status["pending"] is False, "an unproven attempt is not a countdown"
+    assert status["confirmed"] is False
+
+    calls_before = len(windows)
+    _, cancel = await _run("reboot", "cancel", runtime=probe)
+    assert cancel["cancelled"] is False
+    assert cancel["error_code"] == "pc_power_state_unconfirmed"
+    assert len(windows) == calls_before, "an unproven countdown must not be aborted blind"
+    assert "shutdown /a" in probe.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_an_unproven_attempt_does_not_get_a_second_schedule(windows):
+    """A Worker that died mid-call must not let the next command double-schedule."""
+
+    now = pc_power._mono_clock()
+    pc_power._write_record(
+        {
+            "version": pc_power.STATE_VERSION,
+            "state": pc_power.STATE_CLAIM,
+            "action": "reboot",
+            "seconds": 30,
+            "claimed_mono": now - 1.0,
+            "claimed_wall": pc_power._wall_clock(),
+            "request_id": "crashed-worker",
+            "worker_pid": 999999,
+        }
+    )
+
+    runtime, result = await _run("reboot")
+
+    assert windows == [], "a possibly pending countdown must not be doubled"
+    assert result["error_code"] == "pc_power_schedule_unconfirmed"
+    assert "status" in runtime.sent[-1]
+
+
+# --- the window is measured on the monotonic clock --------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_wall_clock_jump_forward_never_closes_the_cancel_window(windows, monkeypatch):
+    """A clock correction is not evidence that Windows stopped counting down."""
+
+    clock = _clock(monkeypatch)
+    await _run("reboot", "300")
+
+    clock["wall"] += 86400.0  # the host's wall clock jumps a day forward
+    clock["mono"] += 5.0  # five real seconds pass
+
+    _, result = await _run("reboot", "cancel")
+
+    assert result["cancelled"] is True, "the window is still open, so a cancel must reach Windows"
+    assert windows[-1] == [pc_power._shutdown_exe(), "/a"]
+    assert pc_power._pending() is None
+
+
+@pytest.mark.asyncio
+async def test_a_record_from_a_previous_boot_is_not_a_live_countdown(windows):
+    """The monotonic clock restarts at boot, so yesterday's record proves nothing."""
+
+    now = pc_power._mono_clock()
+    pc_power._write_record(
+        {
+            "version": pc_power.STATE_VERSION,
+            "state": pc_power.STATE_ACCEPTED,
+            "action": "reboot",
+            "seconds": 300,
+            "scheduled_mono": now + 5_000.0,  # written on an earlier boot
+            "deadline_mono": now + 5_300.0,
+            "scheduled_wall": pc_power._wall_clock(),
+            "deadline_wall": pc_power._wall_clock() + 300.0,
+            "effective_at": "00:00:00",
+            "request_id": "previous-boot",
+            "worker_pid": 1,
+        }
+    )
+
+    runtime, status = await _run("reboot", "status")
+    assert status["pending"] is False
+    assert pc_power._pending() is None
+
+    _, cancel = await _run("reboot", "cancel", runtime=runtime)
+    assert cancel["cancelled"] is False
+    assert windows == [], "a previous boot's record says nothing about this one"
 
 
 # --- discovery: catalogue, panel boundary, menu -----------------------------

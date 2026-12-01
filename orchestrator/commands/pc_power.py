@@ -25,6 +25,16 @@ Design notes:
 * The recorded deadline starts when Windows *accepted* the countdown, not when
   the command arrived: a Worker that queued before the OS call must not make
   HASHI believe the window closed while Windows is still counting down.
+* The window is measured with the boot-relative monotonic clock, which every
+  process of this machine shares and which a wall-clock correction cannot
+  move.  Wall time is kept for display only.  A record from a previous boot
+  (the monotonic clock restarted) is never treated as a live countdown.
+* A record is written *before* the OS is asked (a claim) and again once Windows
+  accepted it.  That proves the state file is writable before anything is
+  scheduled, and it leaves a cross-Worker marker if the Worker dies mid-call.
+  If Windows accepted the request but the accepted record cannot be written,
+  HASHI aborts the countdown it just created inside the same locked operation:
+  it never leaves a live countdown behind that it can no longer cancel.
 * The whole argument list is validated before anything is scheduled: zero
   arguments (default buffer) or exactly one recognised argument, never a
   valid first argument followed by leftovers.
@@ -83,11 +93,21 @@ ERROR_SHUTDOWN_IS_SCHEDULED = 1190
 # One host, one countdown.  The record lives in the instance state directory, so
 # every Function Worker of this instance sees the same one and a cancel from any
 # Agent refers to the same scheduled action.
-STATE_VERSION = 1
+STATE_VERSION = 2
+STATE_LEGACY_VERSION = 1
+STATE_CLAIM = "claim"
+STATE_ACCEPTED = "accepted"
 STATE_FILENAME = "host_power_countdown.json"
 LOCK_FILENAME = "host_power_countdown.lock"
 LOCK_WAIT_SECONDS = 20.0
 LOCK_POLL_SECONDS = 0.02
+
+# A claim record only covers the OS call.  Once it is older than that, the
+# Worker that wrote it is gone and the attempt must not block the host forever.
+CLAIM_TTL_SECONDS = INVOKE_TIMEOUT_SECONDS + 10.0
+# A record whose monotonic age exceeds its own window by this much belongs to a
+# previous boot (or to a clock that restarted); it is never a live countdown.
+STALE_RECORD_SLACK_SECONDS = 600.0
 
 _HOST_LOCK: asyncio.Lock | None = None
 
@@ -102,11 +122,24 @@ def _platform() -> str:
     return sys.platform
 
 
-def _wall_clock() -> float:
-    """The host-wide clock the shared countdown record is measured against.
+def _mono_clock() -> float:
+    """The clock the shared countdown record is measured against.
 
-    Wall-clock (not per-process monotonic) keeps the deadline meaningful for a
-    record written by one Worker and read by another.
+    ``time.monotonic`` is boot-relative and shared by every process of this
+    machine (``GetTickCount64`` on Windows, ``CLOCK_MONOTONIC`` elsewhere), so a
+    record written by one Worker is meaningful to another - and a wall-clock
+    correction can never close the cancel window early.  It restarts at boot,
+    which is exactly how a record from before a reboot is recognised as stale.
+    """
+
+    return time.monotonic()
+
+
+def _wall_clock() -> float:
+    """Wall time, kept for display (``effective_at``) and legacy records only.
+
+    Decisions never depend on it: it can jump, and a forward jump used to make a
+    cancel look expired while Windows was still counting down.
     """
 
     return time.time()
@@ -229,11 +262,31 @@ def _read_record() -> dict[str, Any] | None:
         record = json.loads(raw)
     except (TypeError, ValueError):
         return None
-    if not isinstance(record, dict) or record.get("version") != STATE_VERSION:
-        return None
-    if not isinstance(record.get("deadline"), (int, float)):
+    if not isinstance(record, dict):
         return None
     if not isinstance(record.get("action"), str):
+        return None
+    version = record.get("version")
+    if version == STATE_LEGACY_VERSION:
+        # A record written before the monotonic clock existed: still usable,
+        # but only the wall clock can be compared with it.
+        if not isinstance(record.get("deadline"), (int, float)):
+            return None
+        record = {**record, "state": STATE_ACCEPTED}
+        return record
+    if version != STATE_VERSION:
+        return None
+    state = record.get("state")
+    if state == STATE_CLAIM:
+        if not isinstance(record.get("claimed_mono"), (int, float)):
+            return None
+        return record
+    if state != STATE_ACCEPTED:
+        return None
+    for key in ("scheduled_mono", "deadline_mono"):
+        if not isinstance(record.get(key), (int, float)):
+            return None
+    if not isinstance(record.get("seconds"), (int, float)):
         return None
     return record
 
@@ -271,15 +324,58 @@ def _reset_host_state() -> None:
         _HOST_LOCK = None
 
 
-def _live_pending(now: float) -> dict[str, Any] | None:
-    """The countdown still running at ``now``; the caller holds the host lock."""
+def _remaining_seconds(record: dict[str, Any], now_mono: float) -> float | None:
+    """Seconds left on ``record`` at ``now_mono``, or ``None`` when it is over.
+
+    Only the monotonic clock decides.  A record whose monotonic age is negative
+    was written before this boot: Windows is not counting anything down any
+    more, so it must not be reported (or cancelled) as live.
+    """
+
+    if record.get("version") == STATE_LEGACY_VERSION:
+        # Pre-monotonic record: the wall clock is the only evidence it carries.
+        remaining = float(record["deadline"]) - _wall_clock()
+        return remaining if remaining > 0 else None
+    started = float(record["scheduled_mono"])
+    age = now_mono - started
+    if age < 0:  # the machine rebooted since the record was written
+        return None
+    if age > float(record["seconds"]) + STALE_RECORD_SLACK_SECONDS:
+        return None
+    remaining = float(record["deadline_mono"]) - now_mono
+    return remaining if remaining > 0 else None
+
+
+def _live_pending(now_mono: float) -> dict[str, Any] | None:
+    """The accepted countdown still running at ``now_mono``; caller holds the lock."""
 
     record = _read_record()
-    if record is None:
+    if record is None or record.get("state") != STATE_ACCEPTED:
         return None
-    if float(record["deadline"]) > now:
+    if _remaining_seconds(record, now_mono) is not None:
         return record
     # The countdown we recorded has already elapsed; it is not ours any more.
+    _remove_record()
+    return None
+
+
+def _claimed_pending(now_mono: float) -> dict[str, Any] | None:
+    """A schedule attempt whose outcome is still unproven; caller holds the lock.
+
+    The claim is written before Windows is asked, so finding one means a Worker
+    asked Windows for a countdown and never got as far as recording the answer.
+    It is not proof that a countdown is running, so nothing is cancelled on its
+    strength - but it is proof that HASHI's own record of the host is
+    incomplete, which is why a second schedule waits and a status/cancel says so
+    instead of guessing.
+    """
+
+    record = _read_record()
+    if record is None or record.get("state") != STATE_CLAIM:
+        return None
+    age = now_mono - float(record["claimed_mono"])
+    if 0 <= age <= CLAIM_TTL_SECONDS:
+        return record
     _remove_record()
     return None
 
@@ -423,16 +519,22 @@ def _schedule_on_host(
         # The window Windows is counting down starts when it accepted the
         # request.  Reading the clock *before* the call would start HASHI's
         # record early and let a cancel be refused while Windows still counts.
-        accepted_at = _wall_clock()
+        accepted_mono = _mono_clock()
+        accepted_wall = _wall_clock()
         when = (datetime.now().astimezone() + timedelta(seconds=seconds)).strftime("%H:%M:%S")
         ack_key = "pcpower.reboot.ack" if action == ACTION_REBOOT else "pcpower.shutdown.ack"
         text = _tr(ack_key, seconds=int(seconds), when=when, command=command)
         record = {
             "version": STATE_VERSION,
+            "state": STATE_ACCEPTED,
             "action": action,
             "seconds": int(seconds),
-            "scheduled_at": accepted_at,
-            "deadline": accepted_at + float(seconds),
+            # The monotonic deadline is the one that decides; the wall pair is
+            # carried for display and for reading an older record.
+            "scheduled_mono": accepted_mono,
+            "deadline_mono": accepted_mono + float(seconds),
+            "scheduled_wall": accepted_wall,
+            "deadline_wall": accepted_wall + float(seconds),
             "effective_at": when,
             "request_id": delivery_id,
             "worker_pid": os.getpid(),
@@ -459,6 +561,62 @@ def _schedule_on_host(
     return text, _rejected("pc_power_failed", text), None
 
 
+def _abort_unrecorded(command: str, error: OSError) -> tuple[str, dict[str, Any]]:
+    """Undo a countdown Windows accepted but could not be recorded for.
+
+    HASHI must never leave a live countdown behind that it cannot cancel (and
+    that a later ``cancel`` would refuse to touch, having no proof of its own).
+    So the request it just made is aborted here, inside the same locked
+    operation, and the receipt states the real outcome.  The claim record stays
+    on disk when the abort does not take, so status/cancel still see an
+    unproven attempt instead of a clean host.
+    """
+
+    try:
+        code, detail = _invoke_shutdown(_build_cancel_argv())
+    except FileNotFoundError:
+        code, detail = None, _tr("pcpower.error.exe_missing", path=_shutdown_exe())
+    except subprocess.TimeoutExpired:
+        code, detail = None, _tr(
+            "pcpower.error.timeout",
+            seconds=int(INVOKE_TIMEOUT_SECONDS),
+            command=command,
+        )
+    except OSError as exc:
+        code, detail = None, _tr(
+            "pcpower.error.invoke_failed", command=command, code="n/a", detail=str(exc)
+        )
+
+    if code == 0:
+        _remove_record()
+        text = _tr(
+            "pcpower.error.state_unrecorded_aborted",
+            command=command,
+            detail=str(error),
+        )
+        return text, {
+            "ok": False,
+            "error_code": "pc_power_state_unrecorded_aborted",
+            "aborted": True,
+            "request_outcome": "aborted",
+            "message": text,
+        }
+
+    text = _tr(
+        "pcpower.error.state_unrecorded_live",
+        command=command,
+        detail=str(error),
+        abort=detail or str(code),
+    )
+    return text, {
+        "ok": False,
+        "error_code": "pc_power_state_unrecorded_live",
+        "aborted": False,
+        "request_outcome": "unknown",
+        "message": text,
+    }
+
+
 def _schedule_with_host_lock(
     action: str,
     seconds: int,
@@ -469,10 +627,10 @@ def _schedule_with_host_lock(
 
     try:
         with _host_state_lock():
-            now = _wall_clock()
-            live = _live_pending(now)
+            now_mono = _mono_clock()
+            live = _live_pending(now_mono)
             if live is not None:
-                remaining = max(1, math.ceil(float(live["deadline"]) - now))
+                remaining = max(1, math.ceil(float(_remaining_seconds(live, now_mono) or 0.0)))
                 text = _tr(
                     "pcpower.already_pending",
                     action=_action_label(str(live["action"])),
@@ -485,19 +643,49 @@ def _schedule_with_host_lock(
                     "remaining_seconds": remaining,
                 }
 
-            text, result, record = _schedule_on_host(action, seconds, command, delivery_id)
-            if record is not None:
-                try:
-                    _write_record(record)
-                except OSError as exc:
-                    # Windows took the request; only our record failed.  Saying
-                    # "failed" would hide a live countdown, so say exactly that.
-                    text = _tr(
-                        "pcpower.error.state_unrecorded",
-                        command=command,
-                        detail=str(exc),
-                    )
-                    return text, _rejected("pc_power_state_unrecorded", text)
+            claim = _claimed_pending(now_mono)
+            if claim is not None:
+                # A previous attempt asked Windows and never recorded the
+                # answer.  Scheduling again could put a second countdown on the
+                # host, so this one waits and says why.
+                text = _tr("pcpower.error.schedule_unconfirmed", command=command)
+                return text, _rejected("pc_power_schedule_unconfirmed", text)
+
+            claim = {
+                "version": STATE_VERSION,
+                "state": STATE_CLAIM,
+                "action": action,
+                "seconds": int(seconds),
+                "claimed_mono": now_mono,
+                "claimed_wall": _wall_clock(),
+                "request_id": delivery_id,
+                "worker_pid": os.getpid(),
+            }
+            try:
+                # Proving the state file is writable *before* the OS is asked is
+                # what keeps this from becoming a countdown HASHI cannot see.
+                _write_record(claim)
+            except OSError as exc:
+                text = _tr(
+                    "pcpower.error.state_unwritable",
+                    command=command,
+                    detail=str(exc),
+                )
+                return text, _rejected("pc_power_state_unwritable", text)
+
+            text, result, accepted = _schedule_on_host(action, seconds, command, delivery_id)
+            if accepted is None:
+                # Windows refused or the outcome is unknown: drop the claim so
+                # the host does not look busy because of this attempt.
+                _remove_record()
+                return text, result
+
+            try:
+                _write_record(accepted)
+            except OSError as exc:
+                # Windows took the request; only the accepted record failed.
+                # Do not report "failed" over a live countdown.
+                return _abort_unrecorded(command, exc)
             return text, result
     except _HostStateBusy:
         # Lock not ours: nothing was attempted, so nothing changed on the host.
@@ -580,8 +768,28 @@ def _cancel_with_host_lock(action: str, command: str) -> tuple[str, dict[str, An
 
     try:
         with _host_state_lock():
-            live = _live_pending(_wall_clock())
+            now_mono = _mono_clock()
+            live = _live_pending(now_mono)
             if live is None:
+                claim = _claimed_pending(now_mono)
+                if claim is not None:
+                    # HASHI asked Windows and never recorded the answer.  That
+                    # is not proof of a countdown, so ``/a`` is not sent - it
+                    # aborts whatever the machine is counting down, including
+                    # someone else's.  Say exactly how uncertain this is.
+                    text = _tr(
+                        "pcpower.cancel.unconfirmed",
+                        command=command,
+                        age=max(1, math.ceil(now_mono - float(claim["claimed_mono"]))),
+                    )
+                    return text, {
+                        "ok": False,
+                        "error_code": "pc_power_state_unconfirmed",
+                        "action": action,
+                        "cancelled": False,
+                        "request_outcome": "unknown",
+                        "message": text,
+                    }
                 # Windows' ``/a`` aborts whatever countdown exists on the
                 # machine, including one HASHI refused to schedule or never
                 # created.  Without our own live record there is nothing we can
@@ -616,18 +824,34 @@ def _status_with_host_lock(action: str) -> tuple[str, dict[str, Any]]:
     """Read the shared countdown (runs in a thread, under the host lock)."""
 
     command = _command_for(action)
+    claim: dict[str, Any] | None = None
     try:
         with _host_state_lock():
-            now = _wall_clock()
-            pending = _live_pending(now)
+            now_mono = _mono_clock()
+            pending = _live_pending(now_mono)
+            if pending is None:
+                claim = _claimed_pending(now_mono)
     except _HostStateBusy:
         text = _tr("pcpower.error.host_busy", command=command)
         return text, _rejected("pc_power_host_busy", text)
 
     if pending is None:
+        if claim is not None:
+            text = _tr(
+                "pcpower.status.unconfirmed",
+                command=command,
+                age=max(1, math.ceil(now_mono - float(claim["claimed_mono"]))),
+            )
+            return text, {
+                "ok": True,
+                "pending": False,
+                "confirmed": False,
+                "request_outcome": "unknown",
+                "message": text,
+            }
         text = _tr("pcpower.status.idle")
         return text, {"ok": True, "pending": False, "message": text}
-    remaining = max(1, math.ceil(float(pending["deadline"]) - now))
+    remaining = max(1, math.ceil(float(_remaining_seconds(pending, now_mono) or 1.0)))
     text = _tr(
         "pcpower.status.pending",
         action=_action_label(str(pending["action"])),
