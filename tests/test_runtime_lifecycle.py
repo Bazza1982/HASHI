@@ -993,9 +993,80 @@ async def test_stop_during_the_busy_claim_wait_never_runs_the_request(
     assert task.done()
     assert not entered.is_set()
     assert runtime.session_store.get_run(accepted.run_id)["state"] == "stopped"
+    assert runtime._pending_request_results[item.request_id]["interrupt_reason"] == "user_stop"
     attempts_at_stop = len(claims)
     await asyncio.sleep(0.3)
     # The stopped request is not revived by the wait it was in.
     assert len(claims) == attempts_at_stop
     assert not entered.is_set()
-# HASHI-Fingerprint: hfp_dbc66bb2e69144a9bd32b34545f77fd1
+
+
+@pytest.mark.asyncio
+async def test_worker_shutdown_during_the_busy_claim_wait_keeps_the_run_queued(
+    tmp_path, monkeypatch
+):
+    """An ordinary shutdown is not a stop and must not settle the request.
+
+    Shutting the queue processor down cancels the same task without any stop
+    marker, so the still-unclaimed Run has to keep the pre-existing wrap-up
+    semantics: it stays queued and is admitted again by the next consumer
+    instead of being persisted as a terminal user stop.
+    """
+
+    from orchestrator import runtime_cancel
+
+    runtime, _database, _session, accepted, item = _busy_claim_runtime(
+        tmp_path, name="busy-shutdown"
+    )
+    entered = asyncio.Event()
+    _patch_busy_claim_turn(monkeypatch, entered=entered)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_DELAY_SECONDS", 0.05)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_BUDGET_SECONDS", 20.0)
+    monkeypatch.setattr(runtime_lifecycle, "BUSY_CLAIM_RETRY_LIMIT", 1000)
+    real_claim = runtime.session_store.mark_request_running
+    claims = _count_busy_claims(monkeypatch, runtime, fail=True)
+
+    await runtime.queue.put(item)
+    dequeued = await runtime.queue.get()
+    task = asyncio.create_task(runtime_lifecycle._process_single_item(runtime, dequeued))
+    runtime._session_execution_tasks[item.request_id] = task
+    await asyncio.wait_for(_wait_until(lambda: len(claims) >= 1), timeout=20)
+    assert runtime.session_store.get_run(accepted.run_id)["state"] == "queued"
+    # The shutdown path cancels the task without asking for a stop.
+    assert item.request_id not in runtime_cancel.requested_ids(runtime)
+    runtime._session_execution_tasks.pop(item.request_id, None)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    run = runtime.session_store.get_run(accepted.run_id)
+    assert run["state"] == "queued"
+    assert not runtime_cancel.queued_run_is_terminal(runtime, item)
+    # Nothing was published as a terminal result, so no user stop was invented.
+    assert item.request_id not in runtime._pending_request_results
+    assert not entered.is_set()
+    attempts_at_shutdown = len(claims)
+    await asyncio.sleep(0.3)
+    assert len(claims) == attempts_at_shutdown
+
+    # The next consumer serves it: the request is still admissible, not lost.
+    monkeypatch.setattr(runtime.session_store, "mark_request_running", real_claim)
+    entered.clear()
+
+    class _TurnReached(Exception):
+        pass
+
+    async def enter_and_stop(_runtime, _queued_item, **_kwargs):
+        entered.set()
+        raise _TurnReached("isolated turn boundary")
+
+    monkeypatch.setattr(
+        runtime_lifecycle.runtime_pipeline, "build_turn_prompt", enter_and_stop
+    )
+    try:
+        await runtime_lifecycle._process_single_item(runtime, dequeued)
+    except Exception:
+        pass
+    assert entered.is_set()
+
+# HASHI-Fingerprint: hfp_7c7ded90214648f9b4496e38aac39a17

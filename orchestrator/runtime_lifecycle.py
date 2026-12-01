@@ -46,6 +46,32 @@ BUSY_CLAIM_RETRY_BUDGET_SECONDS = 30.0
 BUSY_CLAIM_RETRY_DELAY_SECONDS = 0.5
 
 
+def _agent_stop_epoch(runtime: Any) -> int:
+    """The runtime stop fence every existing stop path already advances."""
+
+    try:
+        return max(0, int(getattr(runtime, "_agent_stop_epoch", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _stopped_by_user(runtime: Any, item: Any, epoch_at_start: int) -> bool:
+    """Was this cancelled wait cancelled by a user stop rather than a shutdown?
+
+    ``/stop`` both marks the exact request and advances the runtime stop fence,
+    whose existing meaning is "everything from before this point is stopped"
+    (that is what the queue recall and the reboot capture already read).  An
+    ordinary queue or Worker shutdown does neither, so it must not invent a user
+    stop.
+    """
+
+    from orchestrator import runtime_cancel
+
+    if item.request_id in runtime_cancel.requested_ids(runtime):
+        return True
+    return _agent_stop_epoch(runtime) > epoch_at_start
+
+
 async def _claim_queue_item_waiting_for_writer(runtime: Any, item: Any) -> Any:
     """Claim this queued Run, retrying while the writer is briefly busy.
 
@@ -63,6 +89,7 @@ async def _claim_queue_item_waiting_for_writer(runtime: Any, item: Any) -> Any:
 
     deadline = time.monotonic() + BUSY_CLAIM_RETRY_BUDGET_SECONDS
     attempt = 0
+    stop_epoch_at_start = _agent_stop_epoch(runtime)
     try:
         while True:
             try:
@@ -90,21 +117,30 @@ async def _claim_queue_item_waiting_for_writer(runtime: Any, item: Any) -> Any:
     except asyncio.CancelledError:
         # A stop still wins while the claim waits: nothing was claimed, so settle
         # the queued Run through the normal terminal path instead of leaving it
-        # behind in the queue.
-        try:
-            if not runtime_cancel.queued_run_is_terminal(runtime, item):
-                await runtime_cancel.finish_queued_request(
-                    runtime,
-                    item,
-                    error="Cancelled while waiting for the writer",
+        # behind in the queue.  A queue or Worker shutdown cancels the same task
+        # without asking for a stop, though, and it must keep the pre-existing
+        # wrap-up semantics: an unclaimed request stays queued and is admitted
+        # again after restart, never persisted as a terminal user stop.
+        if _stopped_by_user(runtime, item, stop_epoch_at_start):
+            try:
+                if not runtime_cancel.queued_run_is_terminal(runtime, item):
+                    await runtime_cancel.finish_queued_request(
+                        runtime,
+                        item,
+                        error="Cancelled while waiting for the writer",
+                    )
+            except Exception as terminal_exc:
+                runtime.error_logger.exception(
+                    "Queued-claim stop terminal persistence failed: "
+                    f"{type(terminal_exc).__name__}: {terminal_exc}"
                 )
-        except Exception as terminal_exc:
-            runtime.error_logger.exception(
-                "Queued-claim stop terminal persistence failed: "
-                f"{type(terminal_exc).__name__}: {terminal_exc}"
+            except asyncio.CancelledError:
+                pass
+        else:
+            runtime.logger.debug(
+                "Queue cancelled while waiting for the writer; leaving %s queued",
+                getattr(item, "request_id", "unknown"),
             )
-        except asyncio.CancelledError:
-            pass
         raise
 
 
