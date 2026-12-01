@@ -45,6 +45,103 @@ async def test_scheduler_tool_keeps_real_http_rejection_reason(tmp_path, status,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("via_gateway", [False, True])
+async def test_scheduler_tool_preserves_exact_owner_approval_and_never_self_approves(tmp_path, via_gateway):
+    import aiohttp
+    import re
+    from tools.gateway.context import load_gateway_context, write_gateway_context
+    from tools.registry import ToolRegistry
+    from tests.test_scheduler_run_authorization import active_run, setup_personal
+
+    server, runtime = _server(tmp_path, persistent_session_v1=True)
+    setup_personal(server, runtime)
+    binding = active_run(server)
+    arguments = {"kind": "cron", "job_id": "daily-report",
+                 "authorization": "explicit_user_authorization"}
+    async with TestServer(server.app) as upstream, aiohttp.ClientSession() as client:
+        base = str(upstream.make_url("")).rstrip("/")
+        registry = ToolRegistry(
+            allowed_tools=["hashi_scheduler_rerun"], access_root=tmp_path,
+            workspace_dir=runtime.workspace_dir, secrets={"workbench_admin_token": server.admin_token},
+            audit_context={"agent_name": "momo", "global_config": server.global_config,
+                           "instance_id": server.global_config.instance_id,
+                           "request_id": binding["request_id"], "hashi_run_id": binding["run_id"],
+                           "hashi_fencing_token": binding["fencing_token"], "workbench_api_base_url": base},
+        )
+        if via_gateway:
+            gateway_path = tmp_path / "gateway.json"
+            write_gateway_context(registry, gateway_path, backend="codex", workbench_api_base_url=base)
+            assert server.admin_token not in gateway_path.read_text(encoding="utf-8")
+            registry = load_gateway_context(gateway_path).build_registry()
+
+        async def rerun():
+            result = await registry.execute("hashi_scheduler_rerun", arguments)
+            assert result.is_error == result.output.startswith("Error:")
+            return result.output
+
+        first = await rerun()
+        assert first.startswith("Error:") and "approval_required" in first
+        match = re.search(r"approval_[0-9a-f]{32}", first)
+        assert match, first
+        approval_id = match.group()
+        assert f"/api/v1/approvals/{approval_id}" in first
+        assert "pending" in first and "activity.scheduler.run" in first
+        assert "daily-report" in first and "momo" in first
+        assert not runtime.reruns
+
+        again = await rerun()
+        assert approval_id in again and not runtime.reruns
+        async with client.post(base + "/api/v1/approvals/" + approval_id,
+                               json={"decision": "approved"},
+                               headers={"X-Workbench-Token": server.admin_token}) as response:
+            assert response.status == 200, await response.text()
+        accepted = json.loads(await rerun())
+        assert accepted["ok"] is True and len(runtime.reruns) == 1
+        consumed = await rerun()
+        assert "approval_required" in consumed and "consumed" in consumed
+        assert len(runtime.reruns) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tampered", ["path", "state", "scope"])
+async def test_scheduler_tool_omits_malformed_owner_approval_metadata(tampered):
+    from aiohttp import web
+    from tools.hashi_scheduler import execute_hashi_scheduler_tool
+
+    approval_id = "approval_" + "a" * 32
+    payload = {
+        "ok": False, "error_code": "approval_required", "message": "Owner decision required.",
+        "decision_path": f"/api/v1/approvals/{approval_id}",
+        "approval": {"approval_id": approval_id, "state": "pending",
+                     "scope": {"operation": "activity.scheduler.run", "agent_id": "momo",
+                               "kind": "cron", "job_id": "daily-report"},
+                     "owner_id": "private-owner-field"},
+    }
+    if tampered == "path":
+        payload["decision_path"] = "https://untrusted.invalid/approve"
+    elif tampered == "state":
+        payload["approval"]["state"] = ["pending"]
+    else:
+        payload["approval"]["scope"]["operation"] = ["activity.scheduler.run"]
+
+    async def reject(request):
+        return web.json_response(payload, status=403)
+
+    app = web.Application()
+    app.router.add_post("/api/agents/momo/jobs/run", reject)
+    async with TestServer(app) as upstream:
+        result = await execute_hashi_scheduler_tool(
+            "hashi_scheduler_rerun",
+            {"kind": "cron", "job_id": "daily-report", "authorization": "explicit_user_authorization"},
+            audit_context={"agent_name": "momo",
+                           "workbench_api_base_url": str(upstream.make_url("/")).rstrip("/")},
+        )
+    assert result.startswith("Error:") and "approval_required" in result
+    assert approval_id not in result and "untrusted.invalid" not in result
+    assert "private-owner-field" not in result
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", ["hashi_scheduler_list", "hashi_scheduler_update"])
 async def test_scheduler_transport_timeout_is_safe_and_never_replays(tool_name, monkeypatch):
     import asyncio

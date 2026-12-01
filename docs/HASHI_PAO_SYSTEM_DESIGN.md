@@ -795,6 +795,13 @@ and `activity.superloop.delete` (Agent and loop ID). Model strings cannot approv
 either action. Confirmed Scheduler deletion above retains its existing writer,
 ownership and revision checks unchanged.
 
+For scoped Scheduler tool rejections, the tool result retains the exact PAO
+approval ID, state, operation scope and matching decision path so the owner
+request can be identified. Only validated Scheduler metadata is projected; other
+approval fields remain private. This is an observation, not a decision or grant:
+the authenticated owner must act while the originating Run is active. A missing
+or malformed reference never becomes an authorization.
+
 Short local effects reacquire and hold the Run fence through the write, including
 after body parsing. Async queue/Worker operations validate admission without
 holding a SQLite transaction across an await. An accepted scheduled child has
