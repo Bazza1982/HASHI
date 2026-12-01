@@ -2652,8 +2652,13 @@ def wrap_her_persona_stream(
             and event_id
             and event_id in activity_presented_event_ids
         )
+        # The Workbench receipt alone answers for the event unless a Telegram
+        # copy is genuinely owed.  A mirror preference on a LOCAL MODE Agent
+        # owes nothing (there is no bot), so the raw preference must not keep
+        # the receipt from being accepted: that path logged one
+        # "HER delivery not accepted" warning per ordinary progress event.
         if activity_accepted and (
-            not delivery_requested or bool(getattr(event, "required", False))
+            not telegram_delivery_requested or bool(getattr(event, "required", False))
         ):
             return True
         if getattr(event, "kind", None) == "voice_warning":

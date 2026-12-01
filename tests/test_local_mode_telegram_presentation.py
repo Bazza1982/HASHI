@@ -281,6 +281,67 @@ async def test_local_mode_without_workbench_still_requests_no_delivery(tmp_path)
     assert sent == [] and bot.texts == []
 
 
+@pytest.mark.asyncio
+async def test_local_mode_workbench_commentary_receipt_survives_mirror_preference(
+    tmp_path,
+):
+    """A mirror preference on a botless Agent owes no Telegram copy.
+
+    Workbench requests keep the Telegram mirror preference (owner default or
+    an explicit toggle) even when the Agent carries the LOCAL MODE sentinel.
+    The receipt the activity store accepted is the whole delivery, so the
+    presenter must confirm it instead of falling into ``_send_event`` and
+    logging one "HER delivery not accepted" warning per progress event.
+    """
+
+    runtime, sent, bot = _runtime(tmp_path, LOCAL_MODE_TOKEN)
+    handler = _CaptureHandler()
+    runtime.logger.addHandler(handler)
+    runtime.logger.setLevel(logging.DEBUG)
+    store = _ActivityStore()
+    try:
+        callback = wrap_her_persona_stream(
+            runtime,
+            _workbench_item(deliver_to_telegram=True),
+            None,
+            backend_name="her-v2",
+            backend=NS(effort="low"),
+            delivery_requested=True,
+            delivery_blocked=False,
+            activity_store=store,
+        )
+        assert await callback(_commentary()) is True
+    finally:
+        runtime.logger.removeHandler(handler)
+
+    assert [event.event_id for event in store.events] == ["local-mode:commentary:1"]
+    assert sent == [] and bot.texts == []
+    assert [msg for msg in handler.warnings() if "not accepted" in msg] == []
+
+
+@pytest.mark.asyncio
+async def test_configured_agent_mirror_preference_still_reaches_telegram(tmp_path):
+    """The receipt must not swallow the copy a real bot is owed."""
+
+    runtime, sent, bot = _runtime(tmp_path, "123456:real-bot-token")
+    store = _ActivityStore()
+    callback = wrap_her_persona_stream(
+        runtime,
+        _workbench_item(deliver_to_telegram=True),
+        None,
+        backend_name="her-v2",
+        backend=NS(effort="low"),
+        delivery_requested=True,
+        delivery_blocked=False,
+        activity_store=store,
+    )
+
+    assert await callback(_commentary()) is True
+    assert len(store.events) == 1
+    assert len(sent) == 1 and "Found the cause" in sent[0]
+    assert bot.texts == []
+
+
 def test_telegram_configured_reads_the_agent_credential_not_its_health():
     assert telegram_configured(NS(token=LOCAL_MODE_TOKEN)) is False
     assert telegram_configured(NS(token="")) is False
