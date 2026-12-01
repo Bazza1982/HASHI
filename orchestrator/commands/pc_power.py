@@ -39,9 +39,9 @@ Design notes:
 * A record is written *before* the OS is asked (a claim) and again once Windows
   accepted it.  That proves the state file is writable before anything is
   scheduled, and it leaves a cross-Worker marker if the Worker dies mid-call.
-  The claim is re-anchored once the write returns: Windows can only be asked
-  after that, so measuring the attempt from before the write would let a slow
-  disk shrink the window that attempt may still be counting down.
+  An unresolved claim ages out only when a recorded system call finish time
+  covers the whole requested countdown. If the Worker stops or cannot save
+  that time, the claim remains unresolved for the current boot.
   If Windows accepted the request but the accepted record cannot be written,
   HASHI aborts the countdown it just created inside the same locked operation:
   it never leaves a live countdown behind that it can no longer cancel.
@@ -115,11 +115,9 @@ LOCK_FILENAME = "host_power_countdown.lock"
 LOCK_WAIT_SECONDS = 20.0
 LOCK_POLL_SECONDS = 0.02
 
-# An unproven attempt (a claim, or a record from a build without a boot
-# identity) covers the bounded OS call *plus* the countdown it may have
-# started.  Only once all of that has passed can HASHI rule the action out and
-# let the next command through; a fixed short TTL would let a 300s countdown be
-# forgotten after 25s and be scheduled twice.
+# Allow for the full requested countdown after the system call finished.
+# For an accepted record without a verified boot, also retain the older
+# conservative interval measured from the recorded schedule time.
 UNCONFIRMED_SLACK_SECONDS = 5.0
 # A record whose monotonic age exceeds its own window by this much belongs to a
 # previous boot (or to a clock that restarted); it is never a live countdown.
@@ -506,9 +504,8 @@ def _unconfirmed_pending(now_mono: float) -> dict[str, Any] | None:
     and a record from a build without a boot identity.
 
     Neither proves a countdown is running, so nothing is cancelled on their
-    strength.  Neither may be dropped early either: the attempt can still be
-    counting down for its whole window, so it is kept until the bounded OS call
-    plus that window has passed, and a second schedule waits until then.
+    strength. A claim without a usable finish time cannot prove when its
+    whole countdown would have elapsed, so it remains unresolved.
     """
 
     record = _read_record()
@@ -521,17 +518,23 @@ def _unconfirmed_pending(now_mono: float) -> dict[str, Any] | None:
         # A claim from an earlier boot cannot still be in flight.
         _remove_record()
         return None
-    started = record.get("claimed_mono")
-    if not isinstance(started, (int, float)):
-        started = record.get("scheduled_mono")
-    if not isinstance(started, (int, float)):
-        _remove_record()
-        return None
     window = float(record.get("seconds") or 0.0)
-    retention = window + INVOKE_TIMEOUT_SECONDS + UNCONFIRMED_SLACK_SECONDS
-    age = now_mono - float(started)
-    if 0.0 <= age <= retention:
-        return record
+    retention = window + UNCONFIRMED_SLACK_SECONDS
+    if record.get("state") == STATE_CLAIM:
+        finished = record.get("call_finished_mono")
+        if (
+            type(finished) not in (int, float)
+            or not 0 <= record["claimed_mono"] <= finished <= now_mono
+        ):
+            return record
+        if now_mono - finished <= retention:
+            return record
+    else:
+        # A previously accepted record with unproven boot identity carries
+        # a recorded schedule time even though it cannot authorize a cancel.
+        age = now_mono - float(record["scheduled_mono"])
+        if 0.0 <= age <= retention + INVOKE_TIMEOUT_SECONDS:
+            return record
     _remove_record()
     return None
 
@@ -809,6 +812,15 @@ def _abort_unrecorded(command: str, error: OSError) -> tuple[str, dict[str, Any]
     }
 
 
+def _record_unconfirmed_completion(claim: dict[str, Any]) -> None:
+    """Give an unresolved call a safe expiry anchor, if storage allows it."""
+
+    finished = _mono_clock()
+    # The earlier claim remains unresolved if the replacement cannot be saved.
+    with suppress(OSError):
+        _write_record({**claim, "call_finished_mono": finished})
+
+
 def _schedule_with_host_lock(
     action: str,
     seconds: int,
@@ -866,33 +878,11 @@ def _schedule_with_host_lock(
                 )
                 return text, _rejected("pc_power_state_unwritable", text)
 
-            # Windows is only asked once the write above returned, so the attempt
-            # cannot be older than that instant.  Anchoring it before the write
-            # would let a slow disk (a stalled volume, an AV scan) expire the
-            # unresolved record *before* the countdown it covers could even
-            # start - and the next command would lay a second one on the host.
-            claim["claimed_mono"] = _mono_clock()
-            claim["claimed_wall"] = _wall_clock()
-            try:
-                _write_record(claim)
-            except OSError as exc:
-                # Nothing has been asked of Windows yet, so this attempt cannot
-                # be counting down: drop the marker and refuse honestly.
-                _remove_record()
-                text = _tr(
-                    "pcpower.error.state_unwritable",
-                    command=command,
-                    detail=str(exc),
-                )
-                return text, _rejected("pc_power_state_unwritable", text)
-
             text, result, accepted = _schedule_on_host(action, seconds, command, delivery_id)
             if accepted is None:
                 if result.get("request_outcome") == "unknown":
-                    # Windows never answered, so it may have accepted the
-                    # countdown.  The claim stays on disk: the next command is
-                    # refused until this attempt can no longer be running,
-                    # instead of laying a second countdown on the host.
+                    # Windows may have accepted before the call finished.
+                    _record_unconfirmed_completion(claim)
                     return text, result
                 # A definite refusal: drop the claim so the host does not look
                 # busy because of this attempt.
@@ -904,7 +894,9 @@ def _schedule_with_host_lock(
             except OSError as exc:
                 # Windows took the request; only the accepted record failed.
                 # Do not report "failed" over a live countdown.
-                return _abort_unrecorded(command, exc)
+                text, result = _abort_unrecorded(command, exc)
+                if result.get("request_outcome") == "unknown":
+                    _record_unconfirmed_completion(claim)
             return text, result
     except _HostStateBusy:
         # Lock not ours: nothing was attempted, so nothing changed on the host.

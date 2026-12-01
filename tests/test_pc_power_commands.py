@@ -773,10 +773,11 @@ async def test_a_failed_abort_is_reported_as_a_possibly_live_countdown(windows, 
 
 
 @pytest.mark.asyncio
-async def test_an_unproven_attempt_does_not_get_a_second_schedule(windows):
-    """A Worker that died mid-call must not let the next command double-schedule."""
+async def test_an_unproven_attempt_without_completion_keeps_protection(windows, monkeypatch):
+    """A crashed Worker has no completion time from which to expire its claim."""
 
-    now = pc_power._mono_clock()
+    clock = _clock(monkeypatch)
+    now = clock["mono"]
     pc_power._write_record(
         {
             "version": pc_power.STATE_VERSION,
@@ -784,18 +785,20 @@ async def test_an_unproven_attempt_does_not_get_a_second_schedule(windows):
             "boot_id": pc_power._boot_identity(),
             "action": "reboot",
             "seconds": 30,
-            "claimed_mono": now - 1.0,
-            "claimed_wall": pc_power._wall_clock(),
+            "claimed_mono": now - 600.0,
+            "claimed_wall": clock["wall"] - 600.0,
             "request_id": "crashed-worker",
             "worker_pid": 999999,
         }
     )
 
-    runtime, result = await _run("reboot")
-
-    assert windows == [], "a possibly pending countdown must not be doubled"
+    runtime, status = await _run("reboot", "status")
+    assert status["request_outcome"] == "unknown", "a write time cannot prove the countdown is over"
+    _, result = await _run("reboot", runtime=runtime)
     assert result["error_code"] == "pc_power_schedule_unconfirmed"
-    assert "status" in runtime.sent[-1]
+    _, cancel = await _run("reboot", "cancel", runtime=runtime)
+    assert cancel["request_outcome"] == "unknown"
+    assert windows == [], "a possibly pending countdown must not be repeated or blindly cancelled"
 
 
 # --- the window is measured on the monotonic clock --------------------------
@@ -989,54 +992,51 @@ async def test_a_claim_from_another_boot_does_not_block_a_new_schedule(windows):
 
 
 @pytest.mark.asyncio
-async def test_a_slow_pre_write_cannot_shorten_the_unresolved_window(windows, monkeypatch):
-    """The attempt is anchored when its record lands, not when the write began."""
-
+@pytest.mark.parametrize("completion_write_fails", [False, True])
+async def test_a_slow_pre_write_cannot_shorten_the_unresolved_window(
+    windows, monkeypatch, completion_write_fails,
+):
     clock = _clock(monkeypatch)
     real_write = pc_power._write_record
-    stall = {"seconds": 120.0}
 
     def _stalling_write(record):
-        if stall["seconds"]:
-            # The volume hangs for two minutes between the clock being read and
-            # the claim actually landing.  Windows is only asked after this
-            # returns, so the attempt cannot be older than that instant.
-            delay = stall["seconds"]
-            stall["seconds"] = 0.0
-            clock["mono"] += delay
-            clock["wall"] += delay
+        if not windows:
+            # Delay every pre-write, including the last write before dispatch.
+            clock["mono"] += 30.0
+        elif completion_write_fails:
+            raise OSError("could not save the timeout result")
         return real_write(record)
 
-    monkeypatch.setattr(pc_power, "_write_record", _stalling_write)
-
-    calls: list[list[str]] = []
-
     def _slow(argv):
-        calls.append(list(argv))
+        windows.append(list(argv))
+        clock["mono"] += pc_power.INVOKE_TIMEOUT_SECONDS
         raise subprocess.TimeoutExpired(argv, pc_power.INVOKE_TIMEOUT_SECONDS)
 
+    monkeypatch.setattr(pc_power, "_write_record", _stalling_write)
     monkeypatch.setattr(pc_power, "_invoke_shutdown", _slow)
 
-    _, first = await _run("reboot", "30")
+    seconds = 300
+    runtime, first = await _run("reboot", str(seconds))
     assert first["request_outcome"] == "unknown"
+    finished = clock["mono"]
 
-    retention = (
-        30.0 + pc_power.INVOKE_TIMEOUT_SECONDS + pc_power.UNCONFIRMED_SLACK_SECONDS
-    )  # 50 s, counted from the claim landing
-    anchored = pc_power._mono_clock()
-    # 20 s inside the real window, but 150 s after the clock was first read - so
-    # an attempt anchored before the write would already have been forgotten.
-    clock["mono"] = anchored + (retention - 20.0)
-
-    runtime = _FakeRuntime()
+    # Windows could have accepted immediately before the timeout.
+    clock["mono"] = finished + seconds - 1
+    _, status = await _run("reboot", "status", runtime=runtime)
+    assert status["request_outcome"] == "unknown"
     _, blocked = await _run("reboot", runtime=runtime)
     assert blocked["error_code"] == "pc_power_schedule_unconfirmed"
-    assert len(calls) == 1, "Windows may still be counting that attempt down"
+    assert len(windows) == 1
 
-    clock["mono"] = anchored + retention + 1.0
+    clock["mono"] = finished + seconds + pc_power.UNCONFIRMED_SLACK_SECONDS + 1
     _, settled = await _run("reboot", "status", runtime=runtime)
-    assert settled["pending"] is False
-    assert pc_power._pending() is None, "once its whole window is over it is dropped"
+    if completion_write_fails:
+        assert settled["request_outcome"] == "unknown"
+        assert pc_power._pending() is not None
+    else:
+        assert settled["pending"] is False
+        assert "request_outcome" not in settled
+        assert pc_power._pending() is None
 
 
 @pytest.mark.asyncio
