@@ -177,6 +177,17 @@ def _status_text(
                 window_end=settings.get("end_text") or "",
                 timezone=escape(timezone_name),
             )
+        # Turning the window off does not erase what already happened: the
+        # last result (and the reboot it is still waiting for) stays visible in
+        # both views, not only while the window is enabled.
+        last_run = dict(settings.get("last_run") or {})
+        if last_run:
+            text += "\n\n" + _tr(
+                "autoupdate.status.last",
+                result=_result_line(last_run, timezone_name),
+            )
+        if reboot_line:
+            text += "\n" + reboot_line
         return text
     start = int(settings["start"])
     lines = [

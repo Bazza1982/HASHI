@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import subprocess
 import sys
 import time
@@ -65,6 +66,9 @@ CHECK_INTERVAL_SECONDS = 30.0
 WRITE_ATTEMPTS = 4
 #: Bounded git calls: a hung fetch must not hold the watcher forever.
 GIT_TIMEOUT_SECONDS = 120.0
+
+#: A full git object name; anything else is not evidence of a commit.
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
 STATUS_RUNNING = "running"
 STATUS_COMPLETED = "completed"
@@ -361,14 +365,19 @@ def _claim_window(
     path: Path | str,
     *,
     window: str,
+    start: int,
+    end: int,
+    timezone_name: str,
     now: float | None = None,
 ) -> bool:
     """Claim this window instance and write the running record in one update.
 
-    Eligibility ("this window has not run yet") and the write are decided by
-    the same read-modify-write, so two callers can never both believe they own
-    the window: one of them re-reads the ledger and finds the claim already
-    there.
+    Eligibility and the write are decided by the same read-modify-write, so two
+    callers can never both believe they own the window: one of them re-reads the
+    ledger and finds the claim already there.  The judgement that led here can
+    be a minute old, and another Worker may have turned the switch off or
+    redefined the window in the meantime, so the same update re-reads the
+    settings and abandons the claim when they no longer describe this window.
     """
 
     stamp = (
@@ -380,6 +389,17 @@ def _claim_window(
 
     def _change(document: dict[str, Any]) -> dict[str, Any]:
         claimed["ok"] = False
+        if not document.get("enabled"):
+            # Turned off after the judgement: nothing may be claimed now.
+            return document
+        if parse_hhmm(document.get("start")) != int(start) or parse_hhmm(
+            document.get("end")
+        ) != int(end):
+            return document
+        if canonical_timezone_name(str(document.get("timezone") or "")) != (
+            canonical_timezone_name(timezone_name)
+        ):
+            return document
         if str(document.get("last_window") or "") == window:
             return document
         document["last_run"] = {
@@ -495,14 +515,25 @@ def core_source_paths() -> tuple[str, ...]:
 def target_commit_and_core_change(
     root: Path | str,
     *,
+    base_commit: str = "",
     remote: str = "origin",
     branch: str = "main",
 ) -> tuple[str | None, tuple[str, ...], str]:
     """Fetch, then report the target commit and any Core source it would move.
 
+    The comparison runs between ``base_commit`` - the commit the Core process
+    is actually *running*, as its own startup artifact reports it - and the
+    target.  The checkout is deliberately not the base: a previous
+    ``/hashideploy`` may already have prepared it to a main that moves Core
+    while this Core still executes the older source, and comparing the
+    checkout with the target would then report "no change" for exactly the
+    case that must be refused.
+
     Fetching updates remote-tracking refs only; the checkout, the running
     process and the instance state are untouched.  Returns
-    ``(target, core_paths_changed, reason_when_unknown)``.
+    ``(target, core_paths_changed, reason_when_unknown)``.  An unknown or
+    unprovable base is a reason, never an empty diff: a Core crossing that
+    cannot be proven is a veto.
     """
 
     path = Path(root)
@@ -519,15 +550,21 @@ def target_commit_and_core_change(
     target = resolved.stdout.strip()
     if not target:
         return None, (), "cannot resolve the target branch"
-    current = read_head(path)
-    if not current or current == target:
+    base = str(base_commit or "").strip().casefold()
+    if not _COMMIT_RE.match(base):
+        return target, (), "running_core_unverified"
+    if base == target.casefold():
         return target, (), ""
+    probe = _git(path, "cat-file", "-e", f"{base}^{{commit}}")
+    if probe.returncode != 0:
+        # The running commit is not in this history: no baseline to compare.
+        return target, (), "running_core_commit_unknown"
     paths = core_source_paths()
     if not paths:
         # Without the manifest no Core crossing can be proven; refuse to guess.
         return target, (), "core source manifest unavailable"
     try:
-        changed = _git(path, "diff", "--name-only", current, target, "--", *paths)
+        changed = _git(path, "diff", "--name-only", base, target, "--", *paths)
     except (OSError, subprocess.SubprocessError) as exc:
         return target, (), str(exc)
     if changed.returncode != 0:
@@ -689,8 +726,11 @@ async def _perform(
     from_commit = await asyncio.to_thread(read_head, root_path)
     running_commit = running_source_commit(kernel)
     try:
+        # The Core crossing is checked against what this process is *running*,
+        # not against the checkout: a prepared checkout that already sits on a
+        # newer main would otherwise look like "no change".
         target, moved_core, unknown = await asyncio.to_thread(
-            target_commit_and_core_change, root_path
+            target_commit_and_core_change, root_path, base_commit=running_commit
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {
@@ -724,18 +764,17 @@ async def _perform(
             "core_paths": list(moved_core[:5]),
             "core_path_count": len(moved_core),
         }
-    if target == from_commit and (not running_commit or running_commit == target):
-        # The checkout is the target *and* the running Functions agree (or the
-        # running version is unknown, which the receipt states instead of
-        # claiming agreement).  A previous upgrade that was prepared but never
-        # adopted leaves the checkout at the target with an older running
-        # version: that is not "up to date" and falls through to adoption.
+    if running_commit.casefold() == target.casefold():
+        # The *running* source is already the target, so there is nothing to
+        # adopt.  A previous upgrade that was prepared but never adopted
+        # leaves the checkout at the target with an older running version:
+        # that is not "up to date" and falls through to adoption below.
         return {
             "status": STATUS_UP_TO_DATE,
             "from_commit": from_commit,
             "to_commit": target,
-            "running_commit": running_commit or "",
-            "running_unconfirmed": not running_commit,
+            "running_commit": running_commit,
+            "running_unconfirmed": False,
         }
     try:
         prepared = await asyncio.to_thread(
@@ -762,6 +801,19 @@ async def _perform(
             "to_commit": to_commit or target,
             "target_commit": target,
             "reason": "prepared_commit_mismatch",
+        }
+    settled = await asyncio.to_thread(read_head, root_path)
+    if settled.casefold() != to_commit.casefold():
+        # The preparation lock is already released, so another legitimate
+        # preparation may have advanced the checkout after ours returned.  A
+        # reboot now would qualify a commit whose Core crossing was never
+        # checked: refuse instead of submitting it.
+        return {
+            "status": STATUS_DEPLOY_FAILED,
+            "from_commit": from_commit,
+            "to_commit": settled or to_commit,
+            "target_commit": target,
+            "reason": "source_moved_before_reboot",
         }
     request = {
         "mode": "max",
@@ -929,8 +981,17 @@ async def tick(kernel: Any, *, clock: Callable[[], float] = time.time) -> dict[s
 
     # Claim first: a crash after this point spends the window instead of
     # starting a second upgrade on the next tick.  Eligibility and the write
-    # are one conditional update, so a second caller loses the race here.
-    if not _claim_window(path, window=key, now=now):
+    # are one conditional update, so a second caller loses the race here - and
+    # the same update re-reads the switch and the window, so an ``off`` or a
+    # redefinition that landed after the judgement still wins.
+    if not _claim_window(
+        path,
+        window=key,
+        start=start,
+        end=end,
+        timezone_name=timezone_name,
+        now=now,
+    ):
         return settled
     detail = await _perform(kernel, window=key, now=now)
     recorded = _write_last_run(

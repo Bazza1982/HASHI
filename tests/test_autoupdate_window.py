@@ -1,8 +1,10 @@
 """``/autoupdate``: the window, the idle estimate, the ledger and the command.
 
-Nothing here touches git, the release tool, Windows or a real reboot: the two
-seams that would (``read_head``/``target_commit_and_core_change`` and
-``_prepare_release``) are replaced, and the reboot is a recording fake.  The
+Most of this file replaces the two side-effect seams (``read_head`` /
+``target_commit_and_core_change`` and ``_prepare_release``) and records the
+reboot with a fake.  The Core-crossing rule is also exercised against a real
+temporary git repository, because the whole point of it is what git says about
+two commits; nothing touches the release tool, Windows or a real reboot.  The
 command surface itself (registry, scope table, catalog, panel boundary) is the
 real one, so those assertions are not simulations.
 """
@@ -10,6 +12,7 @@ real one, so those assertions are not simulations.
 from __future__ import annotations
 
 import asyncio
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -146,7 +149,9 @@ class _Kernel:
         next_start: float | None,
         busy: bool = False,
         request_accepted: bool = True,
-        running_commit: str = "",
+        # The commit this Core is running; by default the checkout's base, so
+        # an upgrade from "a"*40 to the target "b"*40 is the normal case.
+        running_commit: str = "a" * 40,
         schedule_reliable: bool = True,
         operation_id: str = "op-1",
     ) -> None:
@@ -208,8 +213,9 @@ def seams(monkeypatch):
     def _head(root):  # noqa: ANN001
         return str(state["head"])
 
-    def _target(root, remote="origin", branch="main"):  # noqa: ANN001
+    def _target(root, *, base_commit="", remote="origin", branch="main"):  # noqa: ANN001
         calls["target"].append((str(root), remote, branch))
+        calls.setdefault("base_commit", []).append(str(base_commit))
         target = state["target"]
         return (
             None if target is None else str(target),
@@ -223,8 +229,13 @@ def seams(monkeypatch):
         if state["prepare_error"] is not None:
             raise state["prepare_error"]
         commit = state.get("prepared_commit")
+        target = str(commit if commit is not None else state["target"])
+        moved = state.get("head_after_prepare")
+        # A successful preparation leaves the checkout on the prepared commit;
+        # ``head_after_prepare`` models a second preparation that then moves it.
+        state["head"] = str(moved) if moved else target
         return {
-            "target_commit": str(commit if commit is not None else state["target"]),
+            "target_commit": target,
             "state": "ready_to_reboot",
         }
 
@@ -519,6 +530,148 @@ async def test_preparation_must_qualify_exactly_the_checked_commit(
 
 
 @pytest.mark.asyncio
+async def test_a_prepared_checkout_cannot_hide_a_core_crossing(home: Path, seams) -> None:
+    """A checkout already prepared to a Core-moving main is still a refusal.
+
+    The decision is taken against the running Core commit, not against the
+    checkout, so a previous ``/hashideploy`` cannot make the crossing vanish.
+    """
+
+    path = _enable(home)
+    running = "a" * 40
+    seams.state["head"] = "b" * 40  # someone prepared the checkout to main
+    seams.state["core"] = ("__main__.py",)
+    kernel = _Kernel(home, next_start=None, running_commit=running)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_REFUSED_CORE
+    assert seams.calls["base_commit"] == [running]
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    assert window.read_settings(path)["raw"]["last_run"]["status"] == (
+        window.STATUS_REFUSED_CORE
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_running_core_that_cannot_be_proven_is_never_a_pass(
+    home: Path, seams
+) -> None:
+    path = _enable(home)
+    seams.state["unknown"] = "running_core_unverified"
+    kernel = _Kernel(home, next_start=None, running_commit="")
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "running_core_unverified"
+    assert detail["core_check"] == "unproven"
+    assert seams.calls["base_commit"] == [""]
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    assert window.read_settings(path)["raw"]["last_run"]["core_check"] == "unproven"
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_moved_after_preparation_is_not_rebooted(
+    home: Path, seams
+) -> None:
+    """The preparation lock is gone by now: a newer checkout must stop us."""
+
+    path = _enable(home)
+    seams.state["head_after_prepare"] = "e" * 40  # another legit preparation
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "source_moved_before_reboot"
+    assert kernel.reboots == []
+    assert window.read_settings(path)["raw"]["last_run"]["status"] == (
+        window.STATUS_DEPLOY_FAILED
+    )
+
+
+def _repo_with_prepared_core_main(tmp_path: Path) -> tuple[Path, str, str]:
+    """A checkout prepared to a Core-moving main while Core runs an older code.
+
+    Returns ``(root, running_commit, prepared_commit)``, with ``origin/main``
+    pointing at the prepared commit.
+    """
+
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    def run(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args], cwd=root, capture_output=True, text=True, check=True
+        )
+        return result.stdout.strip()
+
+    run("init", "-q", "-b", "work")
+    run("config", "user.email", "probe@example.invalid")
+    run("config", "user.name", "Probe")
+    (root / "orchestrator").mkdir()
+    (root / "orchestrator" / "runtime_contract.py").write_text(
+        "PATHS = ()\n", encoding="utf-8"
+    )
+    (root / "tools").mkdir()
+    (root / "tools" / "release_update.py").write_text("VALUE = 1\n", encoding="utf-8")
+    run("add", ".")
+    run("commit", "-q", "-m", "running source")
+    running = run("rev-parse", "HEAD")
+    (root / "tools" / "release_update.py").write_text("VALUE = 2\n", encoding="utf-8")
+    run("add", ".")
+    run("commit", "-q", "-m", "functions only")
+    (root / "orchestrator" / "runtime_contract.py").write_text(
+        "PATHS = ('x',)\n", encoding="utf-8"
+    )
+    run("add", ".")
+    run("commit", "-q", "-m", "core moves")
+    prepared = run("rev-parse", "HEAD")
+    bare = tmp_path / "origin.git"
+    subprocess.run(
+        ["git", "init", "-q", "--bare", str(bare)], check=True, capture_output=True
+    )
+    run("remote", "add", "origin", str(bare))
+    run("push", "-q", "origin", "HEAD:refs/heads/main")
+    return root, running, prepared
+
+
+def test_the_core_check_compares_the_running_commit_not_the_checkout(
+    tmp_path: Path,
+) -> None:
+    root, running, prepared = _repo_with_prepared_core_main(tmp_path)
+    assert window.read_head(root) == prepared  # the checkout is already prepared
+
+    target, moved, unknown = window.target_commit_and_core_change(
+        root, base_commit=running
+    )
+    assert (target, unknown) == (prepared, "")
+    assert moved == ("orchestrator/runtime_contract.py",)
+
+    # The checkout-based comparison is exactly what used to pass: no diff.
+    same_target, nothing_moved, nothing_unknown = (
+        window.target_commit_and_core_change(root, base_commit=prepared)
+    )
+    assert (same_target, nothing_moved, nothing_unknown) == (prepared, (), "")
+
+
+def test_an_unprovable_running_commit_is_never_an_empty_diff(tmp_path: Path) -> None:
+    root, running, prepared = _repo_with_prepared_core_main(tmp_path)
+    assert running  # the repository does contain the running commit here
+
+    target, moved, unknown = window.target_commit_and_core_change(
+        root, base_commit=""
+    )
+    assert (target, moved, unknown) == (prepared, (), "running_core_unverified")
+
+    target, moved, unknown = window.target_commit_and_core_change(
+        root, base_commit="f" * 40
+    )
+    assert (target, moved, unknown) == (
+        prepared,
+        (),
+        "running_core_commit_unknown",
+    )
+
+
+@pytest.mark.asyncio
 async def test_acceptance_is_pending_not_completion(home: Path, seams) -> None:
     path = _enable(home)
     kernel = _Kernel(home, next_start=None)
@@ -643,6 +796,54 @@ async def test_an_unreadable_schedule_is_not_an_unlimited_gap(
     assert seams.calls["prepare"] == []
     assert kernel.reboots == []
     assert window.read_settings(path)["pending"]["reason"] == "scheduler_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_turning_the_window_off_after_the_judgement_stops_the_claim(
+    home: Path, seams, monkeypatch
+) -> None:
+    """An ``off`` from another Worker lands between the estimate and the claim."""
+
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+
+    def _gap(kernel, *, now):  # noqa: ANN001
+        window.disable(path)  # a different Worker's /autoupdate off
+        assert window.read_settings(path)["enabled"] is False
+        return (float("inf"), "")
+
+    monkeypatch.setattr(window, "scheduler_ready_gap", _gap)
+    kernel = _Kernel(home, next_start=None)
+    assert await _tick(kernel, home, at) is None
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    assert window.read_settings(path)["last_window"] is None
+
+
+@pytest.mark.asyncio
+async def test_redefining_the_window_after_the_judgement_abandons_the_claim(
+    home: Path, seams, monkeypatch
+) -> None:
+    path = _enable(home)  # 0010-0530
+    at = _epoch(2026, 12, 2, 1, 0)
+
+    def _gap(kernel, *, now):  # noqa: ANN001
+        window.configure(
+            path,
+            start=window.parse_hhmm("0200"),
+            end=window.parse_hhmm("0600"),
+            timezone_name="UTC",
+        )
+        return (float("inf"), "")
+
+    monkeypatch.setattr(window, "scheduler_ready_gap", _gap)
+    kernel = _Kernel(home, next_start=None)
+    assert await _tick(kernel, home, at) is None
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    settings = window.read_settings(path)
+    assert settings["last_window"] is None
+    assert (settings["start_text"], settings["end_text"]) == ("0200", "0600")
 
 
 def test_the_scheduler_reports_an_unreadable_task_file(home: Path) -> None:
@@ -849,6 +1050,38 @@ async def test_off_turns_it_off_and_keeps_the_window(home: Path) -> None:
     settings = window.read_settings(window.state_path(home))
     assert settings["enabled"] is False
     assert settings["start_text"] == "0010"
+
+
+@pytest.mark.asyncio
+async def test_the_off_view_keeps_the_last_result(home: Path) -> None:
+    """Turning the window off must not hide what the last run did."""
+
+    runtime = _FakeRuntime(home=home)
+    await autoupdate_command.autoupdate_command(
+        runtime, _update(), _context("0010", "0530")
+    )
+    window._write_last_run(
+        window.state_path(home),
+        window="2026-12-02",
+        status=window.STATUS_COMPLETED,
+        detail={
+            "from_commit": "a" * 40,
+            "to_commit": "b" * 40,
+            "running_commit": "b" * 40,
+        },
+        now=_epoch(2026, 12, 2, 1, 0),
+    )
+    window.disable(window.state_path(home))
+    runtime.sent.clear()
+    await autoupdate_command.autoupdate_command(runtime, _update(), _context())
+    text = runtime.sent[-1]
+    assert (
+        ui_language.tr("autoupdate.status.disabled", locale="en").casefold()
+        in text.casefold()
+    )
+    assert "b" * 12 in text  # the completed run's target is still reported
+    # Turning it off does not claim a newer result than the ledger has.
+    assert "waiting for that reboot to finish" not in text
 
 
 @pytest.mark.asyncio
