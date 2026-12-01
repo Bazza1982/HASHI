@@ -85,18 +85,27 @@ def global_sys_prompt_state_path(global_config: Any) -> Path:
 _BGE_CACHE_LOCK = threading.Lock()
 _BGE_ENCODER_CACHE: dict[tuple[str, str], "BgeM3Encoder"] = {}
 _BGE_DIAGNOSTIC_LOCK = threading.Lock()
-# One fallback alert per process per caller shape. Every repeat only bumps this
+# One fallback alert per process per caller shape. Every repeat only bumps a
 # counter, so one unavailable dependency cannot flood the operational log; the
 # counter is what proves how many duplicate lines were collapsed.
+#
+# Two invariants matter here and both used to be broken by eviction:
+#   * a shape that already alerted never alerts again in this process, and
+#   * the suppression tally only ever grows.
+# Tracked shapes are capped so a pathological caller cannot grow this table
+# forever; past the cap every further shape shares one overflow slot, which
+# still alerts at most once instead of resurfacing on every eviction.
 _BGE_DIAGNOSTIC_SUPPRESSED: dict[tuple, int] = {}
+_BGE_DIAGNOSTIC_SUPPRESSED_TOTAL = 0
 _BGE_DIAGNOSTIC_MAX_KEYS = 128
+_BGE_DIAGNOSTIC_OVERFLOW_KEY: tuple = ("<overflow>",)
 
 
 def bge_fallback_suppressed_total() -> int:
     """Return how many repeat fallback alerts this process collapsed silently."""
 
     with _BGE_DIAGNOSTIC_LOCK:
-        return sum(_BGE_DIAGNOSTIC_SUPPRESSED.values())
+        return _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL
 
 
 def _log_bge_fallback_suppression_summary() -> None:
@@ -104,8 +113,8 @@ def _log_bge_fallback_suppression_summary() -> None:
 
     try:
         with _BGE_DIAGNOSTIC_LOCK:
-            total = sum(_BGE_DIAGNOSTIC_SUPPRESSED.values())
-            shapes = sum(1 for count in _BGE_DIAGNOSTIC_SUPPRESSED.values() if count)
+            total = _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL
+            shapes = len(_BGE_DIAGNOSTIC_SUPPRESSED)
         if total <= 0:
             return
         logging.getLogger("hashi.bridge_memory").info(
@@ -120,6 +129,7 @@ atexit.register(_log_bge_fallback_suppression_summary)
 
 
 def _report_encoder_unavailable(exc: Exception, workspace: str | None) -> None:
+    global _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL
     frames = []
     request_id = None
     frame = sys._getframe(1)
@@ -134,13 +144,17 @@ def _report_encoder_unavailable(exc: Exception, workspace: str | None) -> None:
         module = None
     key = (workspace, tuple(frames[:7]), type(exc).__name__, module)
     with _BGE_DIAGNOSTIC_LOCK:
+        if key not in _BGE_DIAGNOSTIC_SUPPRESSED and len(_BGE_DIAGNOSTIC_SUPPRESSED) >= _BGE_DIAGNOSTIC_MAX_KEYS:
+            # Keep remembering what already alerted. Evicting a reported shape
+            # made it look new on its next hit, which resurrected the flood and
+            # rolled the tally backwards; overflow shapes collapse into one slot
+            # instead and still alert only once.
+            key = _BGE_DIAGNOSTIC_OVERFLOW_KEY
         seen = _BGE_DIAGNOSTIC_SUPPRESSED.get(key)
         if seen is not None:
             _BGE_DIAGNOSTIC_SUPPRESSED[key] = seen + 1
+            _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL += 1
             return
-        if len(_BGE_DIAGNOSTIC_SUPPRESSED) >= _BGE_DIAGNOSTIC_MAX_KEYS:
-            oldest = min(_BGE_DIAGNOSTIC_SUPPRESSED, key=_BGE_DIAGNOSTIC_SUPPRESSED.get)
-            del _BGE_DIAGNOSTIC_SUPPRESSED[oldest]
         _BGE_DIAGNOSTIC_SUPPRESSED[key] = 0
     logging.getLogger("hashi.bridge_memory").warning(
         "Semantic vector memory encoder unavailable; using the local-hash fallback "
