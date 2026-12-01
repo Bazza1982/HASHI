@@ -126,7 +126,10 @@ function Add-Check {
     if ($Outcome -eq 'skip') { $colour = 'Yellow' }
     Write-Host ("[{0}] {1}  {2}" -f $Outcome.ToUpper(), $Id, $Title) -ForegroundColor $colour
     if ($Detail) { Write-Host ("           {0}" -f $Detail) -ForegroundColor DarkGray }
-    if ($Outcome -eq 'fail' -and $script:ExitHint -eq 0) { $script:ExitHint = 3 }
+    # A failure outranks a skip even when the skip was recorded first: a run
+    # that ends on a real failure must exit 3, never 2. Only a precondition
+    # refusal (4) survives a later check.
+    if ($Outcome -eq 'fail' -and $script:ExitHint -ne 4) { $script:ExitHint = 3 }
     if ($Outcome -eq 'skip' -and $script:ExitHint -eq 0) { $script:ExitHint = 2 }
 }
 
@@ -649,61 +652,92 @@ function Invoke-SafePhase {
         # S5 cancel against the deadline, not after the pending checks
         $cancel = Invoke-HashiCommand -Command '/pcreboot cancel'
         $cancelled = Get-JsonField -Json $cancel.json -Name 'cancelled'
-        if (((Get-JsonField -Json $cancel.json -Name 'ok') -eq $true) -and ($cancelled -eq $true)) {
+        $cancelOutcome = Get-RequestOutcome -Record $cancel
+        $cancelConfirmed = (((Get-JsonField -Json $cancel.json -Name 'ok') -eq $true) -and ($cancelled -eq $true))
+        if ($cancelConfirmed) {
             Add-Check 'S5' '/pcreboot cancel aborts the countdown' 'pass' 'cancelled = true'
         } else {
-            $outcome = Get-RequestOutcome -Record $cancel
-            if ($outcome -eq 'unknown') {
+            if ($cancelOutcome -eq 'unknown') {
                 Add-Check 'S5' '/pcreboot cancel aborts the countdown' 'fail' ('cancel outcome unknown: ' + $cancel.raw + ' -- the host may still hold a countdown')
             } else {
                 Add-Check 'S5' '/pcreboot cancel aborts the countdown' 'fail' $cancel.raw
             }
         }
-        if (-not (Test-Path -LiteralPath (Get-StateFilePath))) {
+        $recordGone = -not (Test-Path -LiteralPath (Get-StateFilePath))
+        if ($recordGone) {
             Add-Check 'S5b' 'the record is gone after a successful cancel' 'pass' 'state file removed'
         } else {
             Add-Check 'S5b' 'the record is gone after a successful cancel' 'fail' 'state file still present'
         }
 
-        # S6 cancel again
-        $cancelAgain = Invoke-HashiCommand -Command '/pcreboot cancel'
-        $cancelledAgain = Get-JsonField -Json $cancelAgain.json -Name 'cancelled'
-        if (((Get-JsonField -Json $cancelAgain.json -Name 'ok') -eq $true) -and ($cancelledAgain -eq $false)) {
-            Add-Check 'S6' 'a second cancel reports nothing pending' 'pass' 'cancelled = false'
+        # An unproven cancel ends the round. Once the script knows a countdown
+        # MAY still be running, it must not send a second real power order: the
+        # finally block below recovers instead, and every remaining check is
+        # recorded as skipped so nothing disappears silently.
+        $roundAborted = ((-not $cancelConfirmed) -or (-not $recordGone))
+        if ($roundAborted) {
+            Add-Check 'S5c' 'the round stops when the cancel is not confirmed' 'fail' `
+                ('cancel confirmed=' + $cancelConfirmed + ' record gone=' + $recordGone +
+                 ' -- no further power order is sent; the recovery branch runs now')
         } else {
-            Add-Check 'S6' 'a second cancel reports nothing pending' 'fail' $cancelAgain.raw
+            Add-Check 'S5c' 'the round may continue only on a confirmed cancel' 'pass' 'cancelled = true and the record is gone'
         }
 
-        # S7 bad arguments never reach the OS
-        foreach ($bad in @('/pcreboot 4', '/pcreboot 301', '/pcreboot 30 extra')) {
-            $refused = Invoke-HashiCommand -Command $bad
-            $code = Get-JsonField -Json $refused.json -Name 'error_code'
-            if (($code -eq 'pc_power_bad_arguments') -and ((Get-RequestOutcome -Record $refused) -ne 'unknown')) {
-                Add-Check ('S7:' + $bad) 'bad arguments are refused' 'pass' 'pc_power_bad_arguments'
+        if (-not $roundAborted) {
+            # S6 cancel again
+            $cancelAgain = Invoke-HashiCommand -Command '/pcreboot cancel'
+            $cancelledAgain = Get-JsonField -Json $cancelAgain.json -Name 'cancelled'
+            if (((Get-JsonField -Json $cancelAgain.json -Name 'ok') -eq $true) -and ($cancelledAgain -eq $false)) {
+                Add-Check 'S6' 'a second cancel reports nothing pending' 'pass' 'cancelled = false'
             } else {
-                Add-Check ('S7:' + $bad) 'bad arguments are refused' 'fail' ('got ' + $code)
+                Add-Check 'S6' 'a second cancel reports nothing pending' 'fail' $cancelAgain.raw
             }
-        }
-        if (-not (Test-Path -LiteralPath (Get-StateFilePath))) {
-            Add-Check 'S7b' 'no bad argument scheduled anything' 'pass' 'state file absent'
+
+            # S7 bad arguments never reach the OS
+            foreach ($bad in @('/pcreboot 4', '/pcreboot 301', '/pcreboot 30 extra')) {
+                $refused = Invoke-HashiCommand -Command $bad
+                $code = Get-JsonField -Json $refused.json -Name 'error_code'
+                if (($code -eq 'pc_power_bad_arguments') -and ((Get-RequestOutcome -Record $refused) -ne 'unknown')) {
+                    Add-Check ('S7:' + $bad) 'bad arguments are refused' 'pass' 'pc_power_bad_arguments'
+                } else {
+                    Add-Check ('S7:' + $bad) 'bad arguments are refused' 'fail' ('got ' + $code)
+                }
+            }
+            if (-not (Test-Path -LiteralPath (Get-StateFilePath))) {
+                Add-Check 'S7b' 'no bad argument scheduled anything' 'pass' 'state file absent'
+            } else {
+                Add-Check 'S7b' 'no bad argument scheduled anything' 'fail' 'a record was written'
+            }
         } else {
-            Add-Check 'S7b' 'no bad argument scheduled anything' 'fail' 'a record was written'
+            Add-Check 'S6' 'a second cancel reports nothing pending' 'skip' 'not attempted: the first cancel is unproven'
+            Add-Check 'S7' 'bad arguments are refused' 'skip' 'not attempted: the first cancel is unproven'
+            Add-Check 'S7b' 'no bad argument scheduled anything' 'skip' 'not attempted: the first cancel is unproven'
         }
 
-        # S8 the shutdown command behaves the same way, with its own deadline
-        $shutdownWindow = $script:SAFE_WINDOW_SECONDS
-        $shutdown = Invoke-HashiCommand -Command ('/pcshutdown ' + $shutdownWindow) -TimeoutSeconds 20
-        if (Assert-ReceiptOk -Record $shutdown -Id 'S8' -Title ('/pcshutdown ' + $shutdownWindow + ' is accepted')) {
-            $shutdownDeadline = New-AbsoluteDeadline -From $shutdown.finished -Seconds $shutdownWindow -MarginSeconds $script:CANCEL_MARGIN_SECONDS
-            if (Test-PastDeadline -Deadline $shutdownDeadline) {
-                Add-Check 'S8b' '/pcshutdown cancel aborts that countdown' 'skip' 'cancelled by the recovery step before the buffer expired'
-            } else {
-                $shutdownCancel = Invoke-HashiCommand -Command '/pcshutdown cancel'
-                $shutdownCancelled = Get-JsonField -Json $shutdownCancel.json -Name 'cancelled'
-                if (((Get-JsonField -Json $shutdownCancel.json -Name 'ok') -eq $true) -and ($shutdownCancelled -eq $true)) {
-                    Add-Check 'S8b' '/pcshutdown cancel aborts that countdown' 'pass' 'cancelled = true'
+        # S8 is the second real power order of this phase. It may only be sent
+        # once the host is confirmed idle: both actions report pending = false,
+        # no unproven outcome and no countdown record on disk.
+        if ($roundAborted) {
+            Add-Check 'S8' '/pcshutdown is accepted' 'skip' 'not attempted: the host may still hold a countdown'
+            Add-Check 'S8b' '/pcshutdown cancel aborts that countdown' 'skip' 'not attempted: the host may still hold a countdown'
+        } elseif (-not (Assert-HostIdle -Id 'S7c' -Title 'the host is confirmed idle before the next real power order')) {
+            Add-Check 'S8' '/pcshutdown is accepted' 'skip' 'not attempted: the host is not confirmed idle'
+            Add-Check 'S8b' '/pcshutdown cancel aborts that countdown' 'skip' 'not attempted: the host is not confirmed idle'
+        } else {
+            $shutdownWindow = $script:SAFE_WINDOW_SECONDS
+            $shutdown = Invoke-HashiCommand -Command ('/pcshutdown ' + $shutdownWindow) -TimeoutSeconds 20
+            if (Assert-ReceiptOk -Record $shutdown -Id 'S8' -Title ('/pcshutdown ' + $shutdownWindow + ' is accepted')) {
+                $shutdownDeadline = New-AbsoluteDeadline -From $shutdown.finished -Seconds $shutdownWindow -MarginSeconds $script:CANCEL_MARGIN_SECONDS
+                if (Test-PastDeadline -Deadline $shutdownDeadline) {
+                    Add-Check 'S8b' '/pcshutdown cancel aborts that countdown' 'skip' 'cancelled by the recovery step before the buffer expired'
                 } else {
-                    Add-Check 'S8b' '/pcshutdown cancel aborts that countdown' 'fail' $shutdownCancel.raw
+                    $shutdownCancel = Invoke-HashiCommand -Command '/pcshutdown cancel'
+                    $shutdownCancelled = Get-JsonField -Json $shutdownCancel.json -Name 'cancelled'
+                    if (((Get-JsonField -Json $shutdownCancel.json -Name 'ok') -eq $true) -and ($shutdownCancelled -eq $true)) {
+                        Add-Check 'S8b' '/pcshutdown cancel aborts that countdown' 'pass' 'cancelled = true'
+                    } else {
+                        Add-Check 'S8b' '/pcshutdown cancel aborts that countdown' 'fail' $shutdownCancel.raw
+                    }
                 }
             }
         }
@@ -771,15 +805,35 @@ function Invoke-NonAdminPhase {
 
         if ($ok -eq $true) {
             # The instance is elevated, so this environment cannot exercise the
-            # standard-user case. Say so, cancel at once, and never count it.
+            # standard-user case. It may only be recorded as skipped once the
+            # countdown it just started is provably gone: an unconfirmed cancel
+            # leaves a live countdown behind and that is a failure, never a skip.
             $effective = Get-JsonField -Json $receipt.json -Name 'effective_at'
             $cancel = Invoke-HashiCommand -Command '/pcreboot cancel'
             $cancelled = Get-JsonField -Json $cancel.json -Name 'cancelled'
-            Add-Check 'N1' 'the instance refuses with pc_power_permission_required' 'skip' `
-                ('not executable here: the instance is elevated and accepted the order (fires at ' + $effective + '); ' +
-                 'the countdown was cancelled (cancelled=' + $cancelled + '). Repeat this phase on an instance started as a standard user.')
-            Add-Check 'N2' 'a refused order leaves no countdown record' 'skip' 'no refusal happened here'
-            Add-Check 'N3' 'HASHI reports pending = false after the refusal' 'skip' 'no refusal happened here'
+            $cancelOk = ((Get-JsonField -Json $cancel.json -Name 'ok') -eq $true)
+            $recordGone = -not (Test-Path -LiteralPath (Get-StateFilePath))
+            if ($cancelOk -and ($cancelled -eq $true) -and $recordGone) {
+                Add-Check 'N1' 'the instance refuses with pc_power_permission_required' 'skip' `
+                    ('not executable here: the instance is elevated and accepted the order (fires at ' + $effective + '); ' +
+                     'the countdown was cancelled and its record is gone. Repeat this phase on an instance started as a standard user.')
+                Add-Check 'N2' 'a refused order leaves no countdown record' 'skip' 'no refusal happened here'
+                Add-Check 'N3' 'HASHI reports pending = false after the refusal' 'skip' 'no refusal happened here'
+                return
+            }
+
+            Add-Check 'N1' 'the instance refuses with pc_power_permission_required' 'fail' `
+                ('the instance is elevated and accepted the order (fires at ' + $effective + '), and the cancel was NOT confirmed: ' +
+                 'ok=' + $cancelOk + ' cancelled=' + $cancelled + ' record present=' + (-not $recordGone) +
+                 '. The countdown may still be running: run -Phase Recover now, then repeat this phase as a standard user.')
+            if ($recordGone) {
+                Add-Check 'N2' 'a refused order leaves no countdown record' 'fail' 'the order was accepted, so nothing was refused'
+            } else {
+                Add-Check 'N2' 'a refused order leaves no countdown record' 'fail' ('a countdown record is still on disk: ' + (Get-StateFilePath))
+            }
+            $status = Invoke-HashiCommand -Command '/pcreboot status'
+            $pending = Get-JsonField -Json $status.json -Name 'pending'
+            Add-Check 'N3' 'HASHI reports pending = false after the refusal' 'fail' ('pending = ' + $pending + ' (an elevated instance accepted the order)')
             return
         }
 
@@ -887,13 +941,177 @@ function Get-LastBootTime {
     }
 }
 
+function Get-ReceiptFileState {
+    param([string]$Path)
+    $result = [pscustomobject]@{ present = $false; data = $null; reason = '' }
+    if (-not $Path) { $result.reason = 'the expectation names no receipt file'; return $result }
+    if (-not (Test-Path -LiteralPath $Path)) { $result.reason = ('the receipt file is missing: ' + $Path); return $result }
+    try {
+        $result.data = (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json)
+        $result.present = $true
+    } catch {
+        $result.reason = ('the receipt file is unreadable: ' + $_.Exception.Message)
+    }
+    return $result
+}
+
+function ConvertTo-PowerEventRows {
+    # One row per System event. 'text' keeps the whole message, because the
+    # comment of a shutdown order ("Hashi /pc<action>") sits below the first
+    # line on most Windows builds.
+    param($Events)
+    $rows = @()
+    foreach ($event in @($Events)) {
+        if ($null -eq $event) { continue }
+        $text = ''
+        if ($event.Message) { $text = [string]$event.Message }
+        if ($text.Length -gt 4000) { $text = $text.Substring(0, 4000) }
+        $first = ''
+        if ($text) { $first = ($text -split "`r?`n")[0] }
+        $rows += [pscustomobject]@{
+            time     = $event.TimeCreated.ToString('o')
+            id       = [int]$event.Id
+            provider = [string]$event.ProviderName
+            message  = $first
+            text     = $text
+        }
+    }
+    return $rows
+}
+
+function Get-PowerTransitionVerdict {
+    # Decides whether the OS log proves THIS round's power action.
+    #
+    # HASHI starts every countdown with
+    #   shutdown.exe /s|/r /f /t <n> /c "Hashi /pc<action>"
+    # (orchestrator/commands/pc_power.py, _build_argv) and Windows records that
+    # comment in the 1074 event. The comment is ASCII on every locale, so it -
+    # not the localised "restart"/"power off" wording - is what identifies the
+    # order. A generic 6005/6009/12/41 record only proves that the machine
+    # booted, never who asked for it: on its own it is insufficient evidence,
+    # and this function refuses to sign that off.
+    param($Expectation, $Events, $BootTime)
+
+    $action = [string]$Expectation.action
+    $marker = 'Hashi /pc' + $action
+    if ($action -eq 'reboot') { $otherMarker = 'Hashi /pcshutdown' } else { $otherMarker = 'Hashi /pcreboot' }
+
+    $searchFrom = $null
+    try { $searchFrom = [datetime]::Parse([string]$Expectation.receipt_recorded_at) } catch { $searchFrom = $null }
+    if ($null -eq $searchFrom) {
+        return [pscustomobject]@{ outcome = 'fail'; detail = 'the expectation carries no readable receipt time, so no window can be matched' }
+    }
+    if ($null -eq $BootTime) {
+        return [pscustomobject]@{ outcome = 'fail'; detail = 'the recorded boot time is unavailable, so a power transition cannot be tied to this round' }
+    }
+    $bootAt = [datetime]$BootTime
+    $planned = $searchFrom.AddSeconds([int]$Expectation.seconds)
+
+    $rows = @()
+    foreach ($row in @($Events)) { if ($null -ne $row) { $rows += $row } }
+    if ($rows.Count -eq 0) {
+        return [pscustomobject]@{ outcome = 'fail'; detail = 'the System log holds no power event since before the receipt' }
+    }
+    $ids = (@($rows) | ForEach-Object { [string]$_.id }) -join ','
+
+    # The order is issued inside [receipt - 90s, planned + 600s]: clock jitter,
+    # a slow HTTP call and a shutdown.exe still waiting for its window all sit
+    # inside that band. Anything outside it belongs to another round.
+    $from = $searchFrom.AddSeconds(-90)
+    $to = $planned.AddSeconds(600)
+    $order = $null
+    $outside = @()
+    foreach ($row in $rows) {
+        if ($row.id -ne 1074) { continue }
+        $text = [string]$row.text
+        if (-not $text) { $text = [string]$row.message }
+        if ($text -notmatch [regex]::Escape($marker)) { continue }
+        $at = $null
+        try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
+        if ($null -eq $at) { continue }
+        if (($at -lt $from) -or ($at -gt $to)) { $outside += $row; continue }
+        if ($null -eq $order) { $order = $row }
+    }
+    if ($null -eq $order) {
+        $note = ''
+        if (@($outside).Count -gt 0) {
+            $note = '; the same comment exists outside this window at ' + ((@($outside) | ForEach-Object { [string]$_.time }) -join ',')
+        }
+        return [pscustomobject]@{
+            outcome = 'fail'
+            detail  = ('evidence insufficient: no 1074 event carries "' + $marker + '" inside this round''s window (' +
+                       $from.ToString('o') + ' .. ' + $to.ToString('o') + '); the events found were ids ' + $ids +
+                       '. A generic boot event does not identify the caller, so this round is NOT signed off' + $note)
+        }
+    }
+    $orderAt = [datetime]::Parse([string]$order.time)
+
+    $conflict = $null
+    foreach ($row in $rows) {
+        if ($row.id -ne 1074) { continue }
+        $text = [string]$row.text
+        if (-not $text) { $text = [string]$row.message }
+        if ($text -notmatch [regex]::Escape($otherMarker)) { continue }
+        $at = $null
+        try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
+        if (($null -ne $at) -and ($at -ge $orderAt.AddSeconds(-600)) -and ($at -le $orderAt.AddSeconds(600))) {
+            $conflict = $row
+            break
+        }
+    }
+    if ($null -ne $conflict) {
+        return [pscustomobject]@{
+            outcome = 'fail'
+            detail  = ('ambiguous: both "' + $marker + '" and "' + $otherMarker + '" were ordered near ' +
+                       $orderAt.ToString('o') + ', so this round cannot claim the transition')
+        }
+    }
+
+    if ($bootAt -le $planned.AddSeconds(-2)) {
+        return [pscustomobject]@{
+            outcome = 'fail'
+            detail  = ('the order was issued at ' + $orderAt.ToString('o') + ' for ' + $planned.ToString('o') +
+                       ', but the recorded boot time is ' + $bootAt.ToString('o') + ' - the machine came up before the action was due')
+        }
+    }
+
+    $transition = @()
+    $unexpected = @()
+    foreach ($row in $rows) {
+        $at = $null
+        try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
+        if ($null -eq $at) { continue }
+        if ($at -lt $orderAt) { continue }
+        if (@(41, 6008, 6006, 12, 13, 6005, 6009) -contains $row.id) { $transition += $row }
+        if (@(41, 6008) -contains $row.id) { $unexpected += $row }
+    }
+    if (@($transition).Count -eq 0) {
+        return [pscustomobject]@{
+            outcome = 'fail'
+            detail  = ('the ' + $action + ' order is logged at ' + $orderAt.ToString('o') +
+                       ', but no power transition (6006/6008/41/12/13/6005/6009) follows it')
+        }
+    }
+
+    $note = ''
+    if (@($unexpected).Count -gt 0) {
+        $note = '; note: unexpected-shutdown events after the order: ' + ((@($unexpected) | ForEach-Object { [string]$_.id }) -join ',')
+    }
+    return [pscustomobject]@{
+        outcome = 'pass'
+        detail  = ('"' + $marker + '" ordered at ' + $orderAt.ToString('o') + ', planned ' + $planned.ToString('o') +
+                   ', boot ' + $bootAt.ToString('o') + ', transition ids ' +
+                   ((@($transition) | ForEach-Object { [string]$_.id }) -join ',') + $note)
+    }
+}
+
 function Get-PowerEvents {
-    param([datetime]$Since, [int]$MaxEvents = 25)
+    param([datetime]$Since, [int]$MaxEvents = 60)
     $result = [pscustomobject]@{ ok = $false; events = @(); reason = '' }
     try {
         $events = Get-WinEvent -FilterHashtable @{
             LogName   = 'System'
-            Id        = @(41, 1074, 1076, 6005, 6006, 6008)
+            Id        = @(12, 13, 41, 1074, 1076, 6005, 6006, 6008, 6009)
             StartTime = $Since
         } -MaxEvents $MaxEvents -ErrorAction Stop
     } catch {
@@ -906,19 +1124,8 @@ function Get-PowerEvents {
         $result.reason = $message
         return $result
     }
-    $rows = @()
-    foreach ($event in @($events)) {
-        $first = ''
-        if ($event.Message) { $first = ($event.Message -split "`r?`n")[0] }
-        $rows += [pscustomobject]@{
-            time     = $event.TimeCreated.ToString('o')
-            id       = $event.Id
-            provider = $event.ProviderName
-            message  = $first
-        }
-    }
     $result.ok = $true
-    $result.events = $rows
+    $result.events = (ConvertTo-PowerEventRows -Events $events)
     return $result
 }
 
@@ -936,30 +1143,67 @@ function Invoke-AfterBootPhase {
     Add-Check 'B1' 'the expectation written before the power action is present' 'pass' `
         ('run ' + $expect.run_id + ' -> ' + $found.file)
 
-    # B2: the receipt itself must say this action really was scheduled.
+    # B2: this round's own receipt must say the action was accepted on this
+    # host for this window. The copy inside the expectation is not enough: the
+    # receipt file itself is opened and checked field by field.
     $effective = [string]$expect.effective_at
     $recordedAtText = [string]$expect.receipt_recorded_at
     $recordedAt = $null
     try { $recordedAt = [datetime]::Parse($recordedAtText) } catch { $recordedAt = $null }
-    if (($expect.receipt_ok -eq $true) -and ([string]$expect.action -eq $Action) -and
-        ([string]$expect.host -ieq $env:COMPUTERNAME) -and $effective -and ($null -ne $recordedAt)) {
-        Add-Check 'B2' 'the receipt proves this action was accepted on this host' 'pass' `
-            ('action=' + $expect.action + ' seconds=' + $expect.seconds + ' fires at ' + $effective)
+    $planned = $null
+    if ($null -ne $recordedAt) { $planned = $recordedAt.AddSeconds([int]$expect.seconds) }
+    $receiptState = Get-ReceiptFileState -Path ([string]$expect.receipt_file)
+    $receipt = $receiptState.data
+    $receiptFacts = New-Object System.Collections.ArrayList
+    $receiptProblems = New-Object System.Collections.ArrayList
+    if (-not $receiptState.present) {
+        [void]$receiptProblems.Add($receiptState.reason)
     } else {
-        Add-Check 'B2' 'the receipt proves this action was accepted on this host' 'fail' `
-            ('ok=' + $expect.receipt_ok + ' action=' + $expect.action + ' host=' + $expect.host + ' effective_at=' + $effective)
+        $rOk = Get-JsonField -Json $receipt -Name 'ok'
+        $rAction = [string](Get-JsonField -Json $receipt -Name 'action')
+        $rSeconds = [string](Get-JsonField -Json $receipt -Name 'seconds')
+        $rEffective = [string](Get-JsonField -Json $receipt -Name 'effective_at')
+        $rHost = [string](Get-JsonField -Json $receipt -Name 'host')
+        [void]$receiptFacts.Add('ok=' + $rOk + ' action=' + $rAction + ' seconds=' + $rSeconds + ' fires at ' + $rEffective)
+        if ($rOk -ne $true) { [void]$receiptProblems.Add('the receipt does not say ok = true') }
+        if ($rAction -ne $Action) { [void]$receiptProblems.Add('receipt action ' + $rAction + ' is not ' + $Action) }
+        if ($rSeconds -ne [string]$expect.seconds) { [void]$receiptProblems.Add('receipt seconds ' + $rSeconds + ' is not ' + $expect.seconds) }
+        if ($rHost -and ($rHost -ine $env:COMPUTERNAME)) { [void]$receiptProblems.Add('receipt host ' + $rHost + ' is not this machine') }
+        if ($rEffective -ne $effective) { [void]$receiptProblems.Add('receipt effective_at ' + $rEffective + ' differs from the expectation ' + $effective) }
+    }
+    if ($null -ne $planned) {
+        [void]$receiptFacts.Add('planned ' + $planned.ToString('HH:mm:ss'))
+        if ($effective -and ($effective -ne $planned.ToString('HH:mm:ss'))) {
+            $drift = $null
+            try { $drift = ([datetime]::Parse($planned.ToString('yyyy-MM-dd') + ' ' + $effective) - $planned).TotalSeconds } catch { $drift = $null }
+            if (($null -eq $drift) -or ([math]::Abs($drift) -gt 2)) {
+                [void]$receiptProblems.Add('the receipt fires at ' + $effective + ', which is not the planned ' + $planned.ToString('HH:mm:ss') + ' (+' + $expect.seconds + 's)')
+            }
+        }
+    } else {
+        [void]$receiptProblems.Add('the expectation carries no readable receipt time')
+    }
+    if (([string]$expect.host -ine $env:COMPUTERNAME) -or ([string]$expect.action -ne $Action) -or ($expect.receipt_ok -ne $true)) {
+        [void]$receiptProblems.Add('the expectation itself does not match this machine/action')
+    }
+    if (@($receiptProblems).Count -eq 0) {
+        Add-Check 'B2' 'this round''s receipt proves the action was accepted on this host' 'pass' ((@($receiptFacts) -join '; '))
+    } else {
+        Add-Check 'B2' 'this round''s receipt proves the action was accepted on this host' 'fail' ((@($receiptProblems) -join '; '))
     }
 
-    # B3: the machine really went down after that receipt.
+    # B3: the machine came up after the action was DUE, not merely after the
+    # receipt was written. A boot in the same minute, before the window ran
+    # out, is not this round's action.
     $boot = Get-LastBootTime
-    if (($null -eq $boot) -or ($null -eq $recordedAt)) {
-        Add-Check 'B3' 'the machine booted after the receipt was written' 'skip' 'LastBootUpTime unavailable on this host'
-    } elseif ($boot -gt $recordedAt) {
-        Add-Check 'B3' 'the machine booted after the receipt was written' 'pass' `
-            ('boot ' + $boot.ToString('o') + ' vs receipt ' + $recordedAt.ToString('o'))
+    if (($null -eq $boot) -or ($null -eq $planned)) {
+        Add-Check 'B3' 'the machine booted after this round''s action was due' 'skip' 'LastBootUpTime or the planned time is unavailable on this host'
+    } elseif ($boot -gt $planned.AddSeconds(-2)) {
+        Add-Check 'B3' 'the machine booted after this round''s action was due' 'pass' `
+            ('boot ' + $boot.ToString('o') + ' vs action due ' + $planned.ToString('o'))
     } else {
-        Add-Check 'B3' 'the machine booted after the receipt was written' 'fail' `
-            ('boot ' + $boot.ToString('o') + ' is not after the receipt ' + $recordedAt.ToString('o') + ' (wrong evidence dir, or the machine never went down)')
+        Add-Check 'B3' 'the machine booted after this round''s action was due' 'fail' `
+            ('boot ' + $boot.ToString('o') + ' is before the action was due (' + $planned.ToString('o') + '); wrong evidence dir, or the machine never went down')
     }
 
     # B4: ask the official status first. That call is also what drops a record
@@ -991,20 +1235,20 @@ function Invoke-AfterBootPhase {
         Add-Check 'B5' 'no countdown record survived the power action' 'pass' 'state file absent'
     }
 
-    # B6: Windows' own record of the power transition, read only.
+    # B6: the OS record of THIS round's action, read only. It needs the Hashi
+    # comment on a 1074 event, not just "the machine booted": a generic boot
+    # event cannot tell this round's action from anybody else's restart.
     if ($null -eq $recordedAt) {
-        Add-Check 'B6' 'the OS logged a power transition after the receipt' 'skip' 'the receipt carries no wall time to search from'
+        Add-Check 'B6' 'the OS logged this round''s power action' 'skip' 'the receipt carries no wall time to search from'
     } else {
-        $events = Get-PowerEvents -Since $recordedAt
+        $events = Get-PowerEvents -Since $recordedAt.AddSeconds(-120)
         if (-not $events.ok) {
-            Add-Check 'B6' 'the OS logged a power transition after the receipt' 'skip' ('System event log unreadable: ' + $events.reason)
-        } elseif (@($events.events).Count -eq 0) {
-            Add-Check 'B6' 'the OS logged a power transition after the receipt' 'fail' 'no shutdown/restart event in the System log after the receipt'
+            Add-Check 'B6' 'the OS logged this round''s power action' 'skip' ('System event log unreadable: ' + $events.reason)
         } else {
             $eventFile = Join-Path $evidencePath ('power-events-' + $Action + '-' + $expect.run_id + '.json')
             Save-Json -Path $eventFile -Value $events.events
-            $ids = (@($events.events) | ForEach-Object { $_.id }) -join ','
-            Add-Check 'B6' 'the OS logged a power transition after the receipt' 'pass' ('event ids ' + $ids + ' -> ' + $eventFile)
+            $verdict = Get-PowerTransitionVerdict -Expectation $expect -Events $events.events -BootTime $boot
+            Add-Check 'B6' 'the OS logged this round''s power action' $verdict.outcome ($verdict.detail + ' -> ' + $eventFile)
         }
     }
 
