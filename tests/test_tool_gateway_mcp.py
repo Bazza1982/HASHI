@@ -427,13 +427,29 @@ async def test_gateway_exposes_agent_owned_scheduler_and_superloop_mutations(
         },
     )
 
-    denied = await gateway.call(
+    # The tool no longer refuses a marker-less delete by itself: eligibility is
+    # decided by the server from the persisted task provenance, so the request
+    # is forwarded verbatim.
+    forwarded = await gateway.call(
         "hashi_scheduler_delete",
         {"kind": "heartbeat", "job_id": "momo-loop-1"},
-        "delete-denied",
+        "delete-without-marker",
     )
-    assert denied["isError"] is True
-    assert calls[-1][0] == "PATCH"
+    assert forwarded["isError"] is False
+    assert calls[-2] == (
+        "GET",
+        "http://10.255.255.254:18800/api/agents/momo/scheduler/status?kind=heartbeat&job_id=momo-loop-1",
+        None,
+    )
+    assert calls[-1] == (
+        "DELETE",
+        "http://10.255.255.254:18800/api/agents/momo/scheduler/jobs/momo-loop-1",
+        {
+            "kind": "heartbeat",
+            "requested_by": "hashi_tool_gateway",
+            "expected_revision": "a" * 64,
+        },
+    )
 
     deleted = await gateway.call(
         "hashi_scheduler_delete",

@@ -151,6 +151,44 @@ get_commands(); inline controls can export CALLBACKS or get_callbacks().
 Picker metadata and implementation stay in that local module. Apply updates
 through the scoped Agent Function adoption path.
 
+## Self-cancelling heartbeats
+
+An Agent creates heartbeats as scratch state; when the work finishes it must be
+able to close the loop. `scheduler.self_heartbeat_cancel` decides whether that
+needs a human:
+
+| Value | Behaviour |
+|---|---|
+| `normal` (default) | Deleting **this Agent's own** `heartbeat` needs no owner decision |
+| `restricted` | Every deletion, including the Agent's own heartbeat, needs the trusted PAO owner decision |
+
+Set it per instance in the global configuration (`scheduler:
+{self_heartbeat_cancel: restricted}`) or per Agent in
+`agents[].extra.scheduler`. The Agent value wins. An unrecognised value is not
+a widening typo: it falls back to `restricted`.
+
+`normal` narrows nothing else. The deletion still needs the exact
+`expected_revision` snapshot from `hashi_scheduler_status`, an active Run, the
+audit record (with `self_scope=true` and the policy source) and the per-Agent
+rate limit. Deleting another Agent's task, a `cron` or a `nudge`, or acting
+under a governed profile keeps the owner decision in both modes.
+
+Self-scope also needs provenance. The persisted `agent` field only says whose
+task it is, and the management API writes that same field when an operator
+creates a heartbeat *for* an Agent. Heartbeats therefore carry
+`created_via`, and only `agent_tool_gateway` (written exclusively by the scoped
+Agent tool-gateway Run) is self-scope eligible. An operator-created heartbeat,
+or one persisted before the marker existed, keeps the owner decision even under
+`normal`. An operator re-writing such a task resets the marker.
+
+The Agent-facing tool matches that split. Closing a heartbeat it created is
+`hashi_scheduler_delete` with just `kind` and `job_id`; no `authorization`
+marker and no human confirmation. Every other deletion needs
+`authorization=explicit_user_authorization` and then the trusted owner decision.
+The refusals stay distinguishable: a missing marker returns
+`explicit_confirmation_required` (403), a blocked owner decision returns
+`approval_required` (403), and a stale snapshot `revision_mismatch` (409).
+
 ## Backups and upgrades
 
 Back up the complete selected bridge home, including credentials and

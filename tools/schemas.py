@@ -2234,10 +2234,21 @@ HASHI_SCHEDULER_TOOL_SCHEMAS = [
             "name": "hashi_scheduler_delete",
             "description": (
                 "Delete one cron, heartbeat, or nudge owned by the current Agent. "
-                "Call only after the user explicitly requests deleting that task. "
-                "Deletion also requires an exact PAO owner decision and a currently active Run. "
+                "Closing a heartbeat this Agent created is self-service: call it with just kind and "
+                "job_id, no authorization marker and no human confirmation. Under the default "
+                "scheduler.self_heartbeat_cancel=normal policy the server allows it, and the task "
+                "snapshot revision (expected_revision from hashi_scheduler_status), an active Run "
+                "and the audit record are still enforced. For every other task - cron, nudge, "
+                "another Agent's job, a heartbeat an operator created for this Agent, or any task "
+                "under the restricted policy - call only after the user explicitly requested "
+                "deleting that exact task, and pass authorization=explicit_user_authorization; an "
+                "exact PAO owner decision is then still required. "
                 "If approval_required is returned, keep the pending approval ID for the trusted "
-                "owner decision flow; do not approve it yourself or treat clarification text as approval."
+                "owner decision flow; do not approve it yourself or treat clarification text as approval. "
+                "Error codes are distinct: self_scope_rate_limited (429), revision_mismatch (409), "
+                "job_not_found (404), explicit_confirmation_required (403 for a task that is not "
+                "self-scope when the marker is missing), approval_required (403 for a trusted owner "
+                "decision), scheduler_run_not_active (401)."
             ),
             "parameters": {
                 "type": "object",
@@ -2247,10 +2258,14 @@ HASHI_SCHEDULER_TOOL_SCHEMAS = [
                     "authorization": {
                         "type": "string",
                         "enum": ["explicit_user_authorization"],
-                        "description": "Intent marker only; never substitutes for the trusted PAO owner decision.",
+                        "description": (
+                            "Intent marker for a deletion the user asked for. Required for every "
+                            "task this Agent may not close by itself; omit it when closing a "
+                            "heartbeat this Agent created."
+                        ),
                     },
                 },
-                "required": ["kind", "job_id", "authorization"],
+                "required": ["kind", "job_id"],
                 "additionalProperties": False,
             },
         },

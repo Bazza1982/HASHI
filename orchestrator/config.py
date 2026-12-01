@@ -192,6 +192,10 @@ class GlobalConfig:
     # Stable PAO owner scope.  Telegram account replacement must not fork the
     # same person's Sessions, Workzones, or owner-scoped preferences.
     owner_scope_id: str | None = None
+    # Scheduler policy is free-form here so the operating manual can document
+    # ``scheduler.self_heartbeat_cancel: normal | restricted`` without a
+    # schema bump; the deletion path validates the value it reads.
+    scheduler: dict[str, Any] = field(default_factory=dict)
 
 @dataclass
 class AgentConfig:
@@ -763,6 +767,7 @@ class ConfigManager:
             enterprise_scheduler_lease_pool_max_size=enterprise_scheduler_lease_pool_max_size,
             wiki_provider=dict(g_raw.get("wiki_provider") or {}),
             central_memory=dict(g_raw.get("central_memory") or {}),
+            scheduler=dict(g_raw.get("scheduler") or {}),
             canonical_audit=canonical_audit_config,
             fingerprint=FingerprintPolicy.from_mapping(g_raw.get("fingerprint", {})),
             persistent_session_v1=_truthy(
