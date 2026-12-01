@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import base64
+import csv
+import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -25,6 +29,117 @@ def _relative_members(names: list[str]) -> set[str]:
         if parts:
             members.add(PurePosixPath(*parts).as_posix())
     return members
+
+
+def _pip_available() -> bool:
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import importlib.util, sys; "
+            "sys.exit(0 if importlib.util.find_spec('pip') is not None else 1)",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return probe.returncode == 0
+
+
+def _safe_wheel_path(name: str) -> PurePosixPath:
+    relative = PurePosixPath(name)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise AssertionError(f"wheel member escapes the install target: {name}")
+    if relative.parts and ":" in relative.parts[0]:
+        raise AssertionError(f"wheel member escapes the install target: {name}")
+    return relative
+
+
+def _verify_wheel_record(archive: zipfile.ZipFile, members: list[str]) -> None:
+    """Check every wheel member against the digests the wheel itself declares."""
+
+    [record_name] = [name for name in members if name.endswith(".dist-info/RECORD")]
+    rows = list(csv.reader(io.StringIO(archive.read(record_name).decode("utf-8"))))
+    recorded = set()
+    for row in rows:
+        assert len(row) == 3, f"malformed RECORD row: {row!r}"
+        name, digest, size = row
+        _safe_wheel_path(name)
+        recorded.add(name)
+        if not digest:
+            continue
+        algorithm, _, expected = digest.partition("=")
+        assert algorithm == "sha256", f"unsupported RECORD digest: {digest!r}"
+        payload = archive.read(name)
+        actual = base64.urlsafe_b64encode(hashlib.sha256(payload).digest())
+        assert actual.rstrip(b"=").decode("ascii") == expected, (
+            f"RECORD digest mismatch for {name}"
+        )
+        if size:
+            assert len(payload) == int(size), f"RECORD size mismatch for {name}"
+    file_members = {name for name in members if not name.endswith("/")}
+    assert file_members == recorded, (
+        f"wheel members not covered by RECORD: {file_members ^ recorded}"
+    )
+
+
+def _install_wheel_without_pip(wheel: Path, target: Path) -> None:
+    """Materialise a pure-Python wheel where pip --no-deps --target would.
+
+    The CI smoke job runs the contract tests inside a uv-managed virtual
+    environment, which deliberately ships no ``pip`` module.  Unpacking the
+    wheel ourselves keeps the install assertion meaningful everywhere and adds
+    RECORD digest verification on top of what ``pip`` reports through its exit
+    code.
+    """
+
+    target.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(wheel) as archive:
+        members = archive.namelist()
+        _verify_wheel_record(archive, members)
+        for name in members:
+            if name.endswith("/"):
+                continue
+            destination = target.joinpath(*_safe_wheel_path(name).parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(archive.read(name))
+
+
+def _install_wheel(wheel: Path, target: Path) -> str:
+    """Install the wheel with pip when the interpreter has it, else unpack it."""
+
+    if _pip_available():
+        install = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--no-deps",
+                "--target",
+                str(target),
+                str(wheel),
+            ],
+            cwd=wheel.parent,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        assert install.returncode == 0, install.stdout + install.stderr
+        return "pip"
+    _install_wheel_without_pip(wheel, target)
+    return "wheel-unpack"
+
+
+def _assert_installed_layout(install_dir: Path, required: set[str]) -> None:
+    for member in sorted(required):
+        installed = install_dir.joinpath(*PurePosixPath(member).parts)
+        assert installed.is_file(), f"missing from the installed wheel: {member}"
+    dist_infos = sorted(install_dir.glob("*.dist-info"))
+    assert len(dist_infos) == 1, f"unexpected dist-info directories: {dist_infos}"
+    assert (dist_infos[0] / "METADATA").is_file()
+    assert (dist_infos[0] / "WHEEL").is_file()
 
 
 def test_python_build_artifacts_match_the_nagare_flow_publication_boundary(
@@ -99,24 +214,9 @@ def test_python_build_artifacts_match_the_nagare_flow_publication_boundary(
     assert wheel_leaks == set()
 
     install_dir = tmp_path / "installed"
-    install = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "--no-deps",
-            "--target",
-            str(install_dir),
-            str(wheel),
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    assert install.returncode == 0, install.stdout + install.stderr
+    installer = _install_wheel(wheel, install_dir)
+    assert installer in {"pip", "wheel-unpack"}, installer
+    _assert_installed_layout(install_dir, required)
 
     workflow = tmp_path / "installed-smoke.yaml"
     workflow.write_text(
@@ -192,3 +292,82 @@ runpy.run_module("nagare.cli", run_name="__main__")
     smoke_result = json.loads(output.read_text(encoding="utf-8"))
     assert smoke_result["success"] is True
     assert (runs_root / smoke_result["run_id"] / "state.json").is_file()
+
+
+def _write_synthetic_wheel(
+    path: Path,
+    members: dict[str, bytes],
+    *,
+    corrupt: str | None = None,
+) -> None:
+    """Build a tiny wheel whose RECORD is authoritative for its members."""
+
+    dist_info = "demo-0.1.0.dist-info"
+    files = dict(members)
+    files[f"{dist_info}/WHEEL"] = (
+        b"Wheel-Version: 1.0\nGenerator: contract-test\nRoot-Is-Purelib: true\n"
+        b"Tag: py3-none-any\n"
+    )
+    files[f"{dist_info}/METADATA"] = (
+        b"Metadata-Version: 2.1\nName: demo\nVersion: 0.1.0\n"
+    )
+    record_lines = []
+    for name, payload in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest())
+        record_lines.append(
+            f"{name},sha256={digest.rstrip(b'=').decode('ascii')},{len(payload)}"
+        )
+    record_lines.append(f"{dist_info}/RECORD,,")
+    files[f"{dist_info}/RECORD"] = ("\n".join(record_lines) + "\n").encode("utf-8")
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, payload in files.items():
+            if name == corrupt:
+                payload = payload + b"# tampered\n"
+            archive.writestr(name, payload)
+
+
+def test_wheel_unpack_fallback_materialises_and_verifies_contents(tmp_path):
+    wheel = tmp_path / "demo-0.1.0-py3-none-any.whl"
+    _write_synthetic_wheel(
+        wheel,
+        {
+            "demo/__init__.py": b"VALUE = 1\n",
+            "demo/nested/mod.py": b"VALUE = 2\n",
+        },
+    )
+
+    install_dir = tmp_path / "installed"
+    _install_wheel_without_pip(wheel, install_dir)
+
+    assert (install_dir / "demo" / "__init__.py").read_bytes() == b"VALUE = 1\n"
+    assert (install_dir / "demo" / "nested" / "mod.py").read_bytes() == b"VALUE = 2\n"
+    [dist_info] = sorted(install_dir.glob("*.dist-info"))
+    assert (dist_info / "METADATA").is_file()
+    assert (dist_info / "RECORD").is_file()
+
+
+def test_wheel_unpack_fallback_rejects_content_that_disagrees_with_record(tmp_path):
+    wheel = tmp_path / "demo-0.1.0-py3-none-any.whl"
+    _write_synthetic_wheel(
+        wheel,
+        {"demo/__init__.py": b"VALUE = 1\n"},
+        corrupt="demo/__init__.py",
+    )
+
+    with pytest.raises(
+        AssertionError, match="RECORD digest mismatch for demo/__init__.py"
+    ):
+        _install_wheel_without_pip(wheel, tmp_path / "installed")
+
+
+def test_wheel_unpack_fallback_rejects_members_outside_the_install_target(tmp_path):
+    wheel = tmp_path / "demo-0.1.0-py3-none-any.whl"
+    _write_synthetic_wheel(
+        wheel,
+        {"demo/__init__.py": b"VALUE = 1\n", "../escape.py": b"x\n"},
+    )
+
+    with pytest.raises(AssertionError, match="escapes the install target"):
+        _install_wheel_without_pip(wheel, tmp_path / "installed")
+    assert not (tmp_path / "escape.py").exists()
+# HASHI-Fingerprint: hfp_a703f9a07e044e5ba7b2e362d362866f
