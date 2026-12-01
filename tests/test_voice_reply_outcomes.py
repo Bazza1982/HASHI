@@ -194,3 +194,69 @@ async def test_concurrent_synthesis_failures_keep_their_own_reason_and_reference
     assert (first.code, first.reason) == ("tts_timeout", "first reason")
     assert (second.code, second.reason) == ("tts_text_invalid", "second reason")
     assert first.reference != second.reference
+
+
+class _ErrorRecorder:
+    """Capture error-level voice outcomes without a logging pipeline."""
+
+    def __init__(self):
+        self.messages: list[str] = []
+
+    def _record(self, message, *args, **kwargs):
+        self.messages.append(str(message))
+
+    error = warning = exception = _record
+
+
+@pytest.mark.asyncio
+async def test_local_mode_agent_has_no_telegram_voice_failure_to_report(tmp_path, monkeypatch):
+    """A LOCAL MODE Agent was never given a Telegram bot.
+
+    ``yun``/``yun_1`` answer on Workbench, so their answers must not report a
+    disconnected Telegram every single turn.
+    """
+
+    from orchestrator.telegram_transport import LOCAL_MODE_TOKEN
+
+    runtime, counts, _ = voice_runtime(tmp_path, monkeypatch)
+    runtime.token = LOCAL_MODE_TOKEN
+    runtime.telegram_connected = False
+    recorder = _ErrorRecorder()
+    runtime.error_logger = recorder
+    runtime._mark_error = lambda *args: pytest.fail(
+        "A LOCAL MODE Agent has no Telegram failure to report"
+    )
+
+    result = await runtime._send_voice_reply_result(
+        123, "fixture reply", "local-mode-voice", force=True
+    )
+
+    assert (result.delivered, result.stage, result.code) == (
+        False, "configuration", "voice_replies_disabled",
+    )
+    assert counts["synthesis"] == 0 and counts["send"] == 0
+    assert recorder.messages == []
+
+
+@pytest.mark.asyncio
+async def test_configured_agent_that_drops_offline_still_reports_disconnection(tmp_path, monkeypatch):
+    """A real token keeps its disconnect reporting: only LOCAL MODE is silent."""
+
+    runtime, counts, _ = voice_runtime(tmp_path, monkeypatch)
+    runtime.token = "123456:real-bot-token"
+    runtime.telegram_connected = False
+    recorder = _ErrorRecorder()
+    runtime.error_logger = recorder
+    marks = []
+    runtime._mark_error = lambda summary: marks.append(summary)
+
+    result = await runtime._send_voice_reply_result(
+        123, "fixture reply", "disconnected-voice", force=True
+    )
+
+    assert (result.delivered, result.stage, result.code) == (
+        False, "configuration", "telegram_disconnected",
+    )
+    assert len(recorder.messages) == 1 and "telegram_disconnected" in recorder.messages[0]
+    assert len(marks) == 1
+    assert counts["synthesis"] == 0 and counts["send"] == 0

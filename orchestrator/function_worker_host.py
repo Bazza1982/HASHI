@@ -42,12 +42,12 @@ from orchestrator.runtime_contract import (
 )
 from orchestrator.service_endpoints import endpoint_from_snapshot
 from orchestrator.lifecycle_timing import span, timed
+from orchestrator.telegram_transport import LOCAL_MODE_TOKEN
 
 logger = logging.getLogger("BridgeU.FunctionWorker")
 
 WORKER_PREPARE_TIMEOUT_SECONDS = 180.0
 WORKER_DRAIN_TIMEOUT_SECONDS = 120.0
-LOCAL_MODE_TOKEN = "WORKBENCH_ONLY_NO_TOKEN"
 MENU_SYNC_RETRY_INITIAL_SECONDS = 5.0
 MENU_SYNC_RETRY_MAX_SECONDS = 60.0
 # A forced reboot manifest carries prompts, never attachments. Every queued

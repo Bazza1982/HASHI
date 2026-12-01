@@ -33,6 +33,7 @@ from orchestrator.canonical_audit import CanonicalAuditConfigurationError
 from orchestrator.flexible_backend_registry import canonical_backend_engine
 from orchestrator.frontend_delivery import telegram_mirror_allowed_for_run
 from orchestrator.her_v2.v3_config import resolve_provider_option
+from orchestrator.telegram_transport import telegram_configured
 from orchestrator.memory_plus_mode import (
     extract_memory_plus_update_details,
     is_memory_plus_enabled,
@@ -2467,7 +2468,16 @@ def wrap_her_persona_stream(
         == "workbench"
     )
     activity_presented_event_ids: set[str] = set()
-    presentation_requested = bool(delivery_requested or workbench_activity_delivery)
+    # A LOCAL MODE Agent has no Telegram bot, so it must not request Telegram
+    # delivery: every send would answer InvalidToken. Workbench activity is a
+    # separate receipt and keeps its own path, including the required notices
+    # HERV3 waits on before choosing a fallback.
+    telegram_delivery_requested = bool(
+        delivery_requested and telegram_configured(runtime)
+    )
+    presentation_requested = bool(
+        telegram_delivery_requested or workbench_activity_delivery
+    )
     presentation_blocked = bool(delivery_blocked and not workbench_activity_delivery)
     bot = getattr(getattr(runtime, "app", None), "bot", None)
     initial_resolution_capable = bool(
@@ -2476,6 +2486,10 @@ def wrap_her_persona_stream(
     )
 
     async def _send_event(event, *, purpose: str, commentary: bool = False):
+        if not telegram_configured(runtime):
+            # Never hand a LOCAL MODE Agent's event to a Telegram client: the
+            # sentinel token only produces InvalidToken.
+            return False
         await runtime_delivery_order.wait_for_turn(runtime, item.request_id)
         if not telegram_mirror_allowed_for_run(runtime, item.request_id):
             return False
@@ -2638,8 +2652,13 @@ def wrap_her_persona_stream(
             and event_id
             and event_id in activity_presented_event_ids
         )
+        # The Workbench receipt alone answers for the event unless a Telegram
+        # copy is genuinely owed.  A mirror preference on a LOCAL MODE Agent
+        # owes nothing (there is no bot), so the raw preference must not keep
+        # the receipt from being accepted: that path logged one
+        # "HER delivery not accepted" warning per ordinary progress event.
         if activity_accepted and (
-            not delivery_requested or bool(getattr(event, "required", False))
+            not telegram_delivery_requested or bool(getattr(event, "required", False))
         ):
             return True
         if getattr(event, "kind", None) == "voice_warning":
