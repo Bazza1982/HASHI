@@ -988,6 +988,132 @@ async def test_a_claim_from_another_boot_does_not_block_a_new_schedule(windows):
     assert len(windows) == 1, "the stale claim must not block this boot's request"
 
 
+@pytest.mark.asyncio
+async def test_a_slow_pre_write_cannot_shorten_the_unresolved_window(windows, monkeypatch):
+    """The attempt is anchored when its record lands, not when the write began."""
+
+    clock = _clock(monkeypatch)
+    real_write = pc_power._write_record
+    stall = {"seconds": 120.0}
+
+    def _stalling_write(record):
+        if stall["seconds"]:
+            # The volume hangs for two minutes between the clock being read and
+            # the claim actually landing.  Windows is only asked after this
+            # returns, so the attempt cannot be older than that instant.
+            delay = stall["seconds"]
+            stall["seconds"] = 0.0
+            clock["mono"] += delay
+            clock["wall"] += delay
+        return real_write(record)
+
+    monkeypatch.setattr(pc_power, "_write_record", _stalling_write)
+
+    calls: list[list[str]] = []
+
+    def _slow(argv):
+        calls.append(list(argv))
+        raise subprocess.TimeoutExpired(argv, pc_power.INVOKE_TIMEOUT_SECONDS)
+
+    monkeypatch.setattr(pc_power, "_invoke_shutdown", _slow)
+
+    _, first = await _run("reboot", "30")
+    assert first["request_outcome"] == "unknown"
+
+    retention = (
+        30.0 + pc_power.INVOKE_TIMEOUT_SECONDS + pc_power.UNCONFIRMED_SLACK_SECONDS
+    )  # 50 s, counted from the claim landing
+    anchored = pc_power._mono_clock()
+    # 20 s inside the real window, but 150 s after the clock was first read - so
+    # an attempt anchored before the write would already have been forgotten.
+    clock["mono"] = anchored + (retention - 20.0)
+
+    runtime = _FakeRuntime()
+    _, blocked = await _run("reboot", runtime=runtime)
+    assert blocked["error_code"] == "pc_power_schedule_unconfirmed"
+    assert len(calls) == 1, "Windows may still be counting that attempt down"
+
+    clock["mono"] = anchored + retention + 1.0
+    _, settled = await _run("reboot", "status", runtime=runtime)
+    assert settled["pending"] is False
+    assert pc_power._pending() is None, "once its whole window is over it is dropped"
+
+
+@pytest.mark.asyncio
+async def test_a_clock_correction_is_not_a_reboot(windows, monkeypatch):
+    """An estimated boot identity may never discard a countdown as stale."""
+
+    clock = _clock(monkeypatch)
+    monkeypatch.setattr(
+        pc_power,
+        "_boot_identity",
+        lambda: f"{pc_power.BOOT_ESTIMATE_PREFIX}{int(clock['wall'] - clock['mono'])}",
+    )
+
+    _, first = await _run("reboot", "300")
+    assert first["ok"] is True
+    assert pc_power._pending() is not None
+
+    # The host clock is corrected forward by a day.  The estimate moves with it,
+    # but nothing restarted and Windows is still counting that countdown down.
+    clock["wall"] += 86_400.0
+    clock["mono"] += 10.0
+
+    runtime = _FakeRuntime()
+    _, status = await _run("reboot", "status", runtime=runtime)
+    assert status["pending"] is False
+    assert status["confirmed"] is False, "an unprovable identity is not a reboot"
+    assert pc_power._pending() is not None, "the countdown must not be dropped"
+
+    _, blocked = await _run("reboot", runtime=runtime)
+    assert blocked["error_code"] == "pc_power_schedule_unconfirmed"
+    assert len(windows) == 1, "no second countdown on the host"
+
+    _, cancel = await _run("reboot", "cancel", runtime=runtime)
+    assert cancel["cancelled"] is False
+    assert cancel["request_outcome"] == "unknown"
+    assert len(windows) == 1, "and /a is never sent blind"
+
+
+@pytest.mark.asyncio
+async def test_a_kernel_identity_survives_a_reader_that_can_only_estimate(windows, monkeypatch):
+    """Losing the kernel API must not turn a live countdown into a stale record."""
+
+    clock = _clock(monkeypatch)
+    now = pc_power._mono_clock()
+    pc_power._write_record(
+        {
+            "version": pc_power.STATE_VERSION,
+            "state": pc_power.STATE_ACCEPTED,
+            "boot_id": "win-boot:133400000000000000",
+            "action": "reboot",
+            "seconds": 300,
+            "scheduled_mono": now - 30.0,
+            "deadline_mono": now + 270.0,
+            "scheduled_wall": clock["wall"] - 30.0,
+            "deadline_wall": clock["wall"] + 270.0,
+            "effective_at": "00:00:00",
+            "request_id": "kernel-boot",
+            "worker_pid": 1,
+        }
+    )
+    monkeypatch.setattr(
+        pc_power,
+        "_boot_identity",
+        lambda: f"{pc_power.BOOT_ESTIMATE_PREFIX}1700000000",
+    )
+
+    runtime = _FakeRuntime()
+    _, status = await _run("reboot", "status", runtime=runtime)
+    assert status["pending"] is False
+    assert status["confirmed"] is False
+    assert pc_power._pending() is not None, "the countdown is kept, not ruled out"
+
+    _, blocked = await _run("reboot", runtime=runtime)
+    assert blocked["error_code"] == "pc_power_schedule_unconfirmed"
+    assert windows == [], "a possibly live countdown is never doubled"
+
+
 # --- discovery: catalogue, panel boundary, menu -----------------------------
 
 

@@ -31,10 +31,17 @@ Design notes:
   is never treated as a live countdown - and the monotonic clock alone cannot
   tell two boots apart (a record written late in the previous boot can look
   "recent" in this one), so every record also carries the boot identity it was
-  written under, which is checked on every read.
+  written under, which is checked on every read.  That identity is only trusted
+  when it comes from the kernel: the fallback estimate (``wall - monotonic``)
+  moves when the clock is corrected, so it may never *disprove* a record.  When
+  either side is only an estimate, the record keeps its unresolved protection
+  instead of being dropped as if this boot had ended.
 * A record is written *before* the OS is asked (a claim) and again once Windows
   accepted it.  That proves the state file is writable before anything is
   scheduled, and it leaves a cross-Worker marker if the Worker dies mid-call.
+  The claim is re-anchored once the write returns: Windows can only be asked
+  after that, so measuring the attempt from before the write would let a slow
+  disk shrink the window that attempt may still be counting down.
   If Windows accepted the request but the accepted record cannot be written,
   HASHI aborts the countdown it just created inside the same locked operation:
   it never leaves a live countdown behind that it can no longer cancel.
@@ -156,6 +163,12 @@ def _wall_clock() -> float:
 
 _BOOT_IDENTITY: str | None = None
 
+# The fallback identity is an estimate, not a fact: ``wall - monotonic`` moves
+# whenever the clock is corrected.  Records carrying it (and records read while
+# only an estimate is available) are never ruled out by comparing identities -
+# a clock correction is not a reboot.
+BOOT_ESTIMATE_PREFIX = "estimate:"
+
 
 def _boot_identity() -> str:
     """An identifier of *this* system start, stable for every process of it.
@@ -187,8 +200,27 @@ def _read_boot_identity() -> str:
             return token
     # Last resort: the monotonic clock restarts at boot, so this value still
     # changes across a reboot - but a wall-clock correction moves it too, so it
-    # is a weaker identity than the ones above and says so.
-    return f"estimate:{int(_wall_clock() - _mono_clock())}"
+    # is a weaker identity than the ones above and says so.  Anything that
+    # carries this prefix is treated as "cannot tell two boots apart": it may
+    # never make a record look stale.
+    return f"{BOOT_ESTIMATE_PREFIX}{int(_wall_clock() - _mono_clock())}"
+
+
+def _boot_identity_verified(token: Any) -> bool:
+    """Whether ``token`` names a boot the kernel told us about.
+
+    Only such a token can prove that a record belongs to a *different* boot.
+    """
+
+    if not isinstance(token, str) or not token.strip():
+        return False
+    return not token.startswith(BOOT_ESTIMATE_PREFIX)
+
+
+def _boot_identity_comparable(boot_id: Any) -> bool:
+    """Whether this record and this process both know their boot for real."""
+
+    return _boot_identity_verified(boot_id) and _boot_identity_verified(_boot_identity())
 
 
 def _windows_boot_identity() -> str | None:
@@ -365,6 +397,13 @@ def _read_record() -> dict[str, Any] | None:
         return None
     elif not isinstance(record.get("boot_id"), str) or not record["boot_id"]:
         return None
+    elif not _boot_identity_comparable(record.get("boot_id")):
+        # One side knows its boot only by estimate, and a clock correction moves
+        # that estimate.  Comparing them would read a corrected clock as a
+        # reboot and throw away a countdown that Windows may still be running,
+        # so the record keeps its unresolved protection (never called live,
+        # never cancelled blind, and it still blocks a second schedule).
+        record = {**record, "unproven_boot": True}
     state = record.get("state")
     if state == STATE_CLAIM:
         if not isinstance(record.get("claimed_mono"), (int, float)):
@@ -820,6 +859,26 @@ def _schedule_with_host_lock(
                 # what keeps this from becoming a countdown HASHI cannot see.
                 _write_record(claim)
             except OSError as exc:
+                text = _tr(
+                    "pcpower.error.state_unwritable",
+                    command=command,
+                    detail=str(exc),
+                )
+                return text, _rejected("pc_power_state_unwritable", text)
+
+            # Windows is only asked once the write above returned, so the attempt
+            # cannot be older than that instant.  Anchoring it before the write
+            # would let a slow disk (a stalled volume, an AV scan) expire the
+            # unresolved record *before* the countdown it covers could even
+            # start - and the next command would lay a second one on the host.
+            claim["claimed_mono"] = _mono_clock()
+            claim["claimed_wall"] = _wall_clock()
+            try:
+                _write_record(claim)
+            except OSError as exc:
+                # Nothing has been asked of Windows yet, so this attempt cannot
+                # be counting down: drop the marker and refuse honestly.
+                _remove_record()
                 text = _tr(
                     "pcpower.error.state_unwritable",
                     command=command,
