@@ -293,6 +293,32 @@ def test_manifest_skips_optional_assets_inside_ignored_nested_repository(tmp_pat
     ) == expected_commit
 
 
+def test_bridge_memory_import_is_pure_and_runtime_emits_one_bge_summary():
+    script = """
+import importlib
+import logging
+from orchestrator.function_generation import candidate_import_guard
+
+logging.basicConfig(level=logging.INFO)
+with candidate_import_guard():
+    memory = importlib.import_module("orchestrator.bridge_memory")
+
+for _ in range(4):
+    memory._report_encoder_unavailable(ModuleNotFoundError(name="numpy"), "test-workspace")
+"""
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stderr.count("Semantic vector memory encoder unavailable;") == 1
+    assert completed.stderr.count("Semantic vector memory fallback alerts suppressed") == 1
+    assert "suppressed=3 alert_shapes=1" in completed.stderr
+
+
 def test_candidate_import_guard_blocks_probe_side_effects_but_not_live_thread(tmp_path):
     probe_output = tmp_path / "probe.txt"
     live_output = tmp_path / "live.txt"

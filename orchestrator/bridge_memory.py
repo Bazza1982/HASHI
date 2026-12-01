@@ -125,9 +125,6 @@ def _log_bge_fallback_suppression_summary() -> None:
         pass
 
 
-atexit.register(_log_bge_fallback_suppression_summary)
-
-
 def _report_encoder_unavailable(exc: Exception, workspace: str | None) -> None:
     global _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL
     frames = []
@@ -154,6 +151,9 @@ def _report_encoder_unavailable(exc: Exception, workspace: str | None) -> None:
         if seen is not None:
             _BGE_DIAGNOSTIC_SUPPRESSED[key] = seen + 1
             _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL += 1
+            # Install the exit summary only when runtime work actually suppresses an alert.
+            if _BGE_DIAGNOSTIC_SUPPRESSED_TOTAL == 1:
+                atexit.register(_log_bge_fallback_suppression_summary)
             return
         _BGE_DIAGNOSTIC_SUPPRESSED[key] = 0
     logging.getLogger("hashi.bridge_memory").warning(
