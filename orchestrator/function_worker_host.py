@@ -8,6 +8,7 @@ Agent runtime class into the live Core module space.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import sys
@@ -435,6 +436,35 @@ class RemoteRuntimeReference:
                     "agent_name": self.name,
                     "chat_id": int(chat_id),
                     "locale": str(locale),
+                },
+            )
+        )
+
+    async def archive_hchat_reply(
+        self,
+        *,
+        from_agent: str,
+        from_instance: str = "",
+        text: str,
+        message_id: str = "",
+    ) -> bool:
+        """Store an HChat reply in the *owner's* Worker, routed by the Core.
+
+        The reply belongs to the receiving Agent's session store, which lives
+        in that Agent's Worker.  This side only holds a reference to it, so the
+        write travels through the Core like every other cross-Worker call
+        instead of assuming the owner's methods are local.
+        """
+
+        return bool(
+            await self.peer.request(
+                "core.route.archive_hchat_reply",
+                {
+                    "agent_name": self.name,
+                    "from_agent": str(from_agent),
+                    "from_instance": str(from_instance),
+                    "text": str(text),
+                    "message_id": str(message_id),
                 },
             )
         )
@@ -2273,6 +2303,18 @@ class FunctionWorkerHost:
                 ]
             result = await runtime._run_job_now(resolved, kind=params.get("kind"))
             return list(result)
+        if method == "runtime.archive_hchat_reply":
+            # The reply is stored by the Agent that received it; this Worker
+            # owns that session store, so the write runs here.
+            archived = runtime.archive_hchat_reply(
+                from_agent=str(params.get("from_agent") or ""),
+                from_instance=str(params.get("from_instance") or ""),
+                text=str(params.get("text") or ""),
+                message_id=str(params.get("message_id") or ""),
+            )
+            if inspect.isawaitable(archived):
+                archived = await archived
+            return bool(archived)
         if method == "runtime.invoke_scheduler_skill":
             result = await runtime.invoke_scheduler_skill(
                 str(params["skill_id"]),

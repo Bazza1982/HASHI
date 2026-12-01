@@ -4661,6 +4661,11 @@ class FlexibleAgentRuntime:
                                 text=response_text,
                                 message_id=str(getattr(item, "request_id", "") or ""),
                             )
+                            # A peer reached through the Core answers
+                            # asynchronously; awaiting only when needed keeps
+                            # the single-process path exactly as it was.
+                            if inspect.isawaitable(archived):
+                                archived = await archived
                         except Exception as e:
                             self.logger.warning(
                                 "Failed to archive hchat reply to '%s': %s",
