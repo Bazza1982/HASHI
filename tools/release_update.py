@@ -343,17 +343,21 @@ def _local_branch_tip(
 #: While it is in force the checkout may not be advanced off that commit, so
 #: the candidate the Kernel qualifies is the commit whose Core crossing was
 #: already checked - another preparation cannot slide a different one in.
-CHECKOUT_PIN_FILENAME = "autoupdate_checkout_pin.json"
+#: The pin is owned by the checkout, not by the instance: registered instances
+#: may share a ``code_root``, and each of them must see the same pin.  Its
+#: location and filename live in ``orchestrator.checkout_lease``.
 
 
-def checkout_pin(bridge_home: Path | str) -> dict[str, Any] | None:
-    """Return the checkout pin in force for this instance, or ``None``.
+def checkout_pin(code_root: Path | str) -> dict[str, Any] | None:
+    """Return the pin in force on this checkout, or ``None``.
 
     An unreadable pin counts as in force: a preparation that cannot prove the
     checkout is free must not move it.
     """
 
-    path = Path(bridge_home).expanduser() / "state" / CHECKOUT_PIN_FILENAME
+    from orchestrator import checkout_lease
+
+    path = checkout_lease.checkout_pin_file(code_root)
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -376,14 +380,14 @@ def checkout_pin(bridge_home: Path | str) -> dict[str, Any] | None:
 
 
 def _refuse_pinned_checkout(
-    bridge_home: Path | str,
+    code_root: Path | str,
     *,
     expected_commit: str | None,
     stage: str = "source_preflight",
 ) -> None:
     """Refuse a preparation the live automatic upgrade has not authorised."""
 
-    pin = checkout_pin(bridge_home)
+    pin = checkout_pin(code_root)
     if pin is None:
         return
     pinned = str(pin.get("commit") or "").strip().casefold()
@@ -396,6 +400,7 @@ def _refuse_pinned_checkout(
         details={
             "pinned_commit": pinned or None,
             "expected_commit": wanted or None,
+            "pinned_by": pin.get("instance"),
             "window": pin.get("window"),
             "pin_unreadable": bool(pin.get("unreadable")),
             "failure": _release_failure(
@@ -1691,12 +1696,17 @@ def run_staged_source_release(
         raise ReleaseUpdateError("stage_runtime", "a qualified management runtime is required")
     source = None
     try:
-        (home / "state").mkdir(parents=True, exist_ok=True)
-        with file_write_lock(home / "state" / "source_deployment.lock"):
+        from orchestrator import checkout_lease
+
+        # The lock and the pin belong to the checkout: another registered
+        # instance may publish from this same worktree with its own
+        # ``bridge_home``, and it has to contend for the same lock.
+        checkout_lease.ensure_lease_dir(root)
+        with file_write_lock(checkout_lease.deployment_lock_file(root)):
             # A live automatic upgrade pins the checkout to the commit it has
             # already checked; anything else would change the candidate the
             # Kernel qualifies when it adopts that reboot.
-            _refuse_pinned_checkout(home, expected_commit=expected_commit)
+            _refuse_pinned_checkout(root, expected_commit=expected_commit)
             if force:
                 source = force_align_checkout(root, remote=remote, branch=branch)
             else:
@@ -1827,7 +1837,7 @@ def run_source_release(
 
     root = Path(code_root).expanduser().resolve()
     home = Path(bridge_home).expanduser().resolve()
-    _refuse_pinned_checkout(home, expected_commit=None)
+    _refuse_pinned_checkout(root, expected_commit=None)
     current = _require_clean_checkout(root, phase="source_preflight")
     preflight_adapter = LocalReleaseAdapter(
         code_root=root,
@@ -1843,12 +1853,13 @@ def run_source_release(
     # prepare-only entry already holds.  Without it a release that passed the
     # check above could still advance the checkout after an automatic upgrade
     # had pinned it, so the reboot would adopt a commit nobody checked.
+    from orchestrator import checkout_lease
     from orchestrator.config_json import file_write_lock
 
-    (home / "state").mkdir(parents=True, exist_ok=True)
+    checkout_lease.ensure_lease_dir(root)
     try:
-        with file_write_lock(home / "state" / "source_deployment.lock"):
-            _refuse_pinned_checkout(home, expected_commit=None)
+        with file_write_lock(checkout_lease.deployment_lock_file(root)):
+            _refuse_pinned_checkout(root, expected_commit=None)
             source = fast_forward_checkout(root, remote=remote, branch=branch)
     except TimeoutError as exc:
         raise ReleaseUpdateError(

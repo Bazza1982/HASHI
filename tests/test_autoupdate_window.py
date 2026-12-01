@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -21,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 from orchestrator import autoupdate_window as window
+from orchestrator import checkout_lease
 from orchestrator import ui_language
 from orchestrator.command_registry import load_runtime_commands
 from orchestrator.command_scopes import SCOPE_GLOBAL, build_command_catalog
@@ -104,9 +106,22 @@ def test_idle_gap_is_unbounded_without_a_scheduled_job() -> None:
 # ── the ledger ───────────────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _leased_checkouts(tmp_path, monkeypatch) -> None:
+    """Keep each test's per-checkout lease out of the real user profile."""
+
+    monkeypatch.setenv(checkout_lease.ENV_OVERRIDE, str(tmp_path / "leases"))
+
+
 @pytest.fixture()
 def home(tmp_path) -> Path:
     return tmp_path / "home"
+
+
+def _checkout(home: Path) -> Path:
+    """The worktree the fake kernel publishes from (see ``_Kernel``)."""
+
+    return home / "code"
 
 
 def test_settings_persist_and_survive_a_restart(home: Path) -> None:
@@ -1140,7 +1155,7 @@ def test_receipt_text_exists_in_every_locale() -> None:
 
 
 def _pin(home: Path) -> dict | None:
-    path = home / "state" / "autoupdate_checkout_pin.json"
+    path = checkout_lease.checkout_pin_file(_checkout(home))
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
@@ -1176,31 +1191,36 @@ async def test_the_upgrade_pins_the_checkout_until_the_reboot_settles(
 def test_a_pinned_checkout_refuses_every_other_preparation(home: Path) -> None:
     from tools import release_update as release
 
-    window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+    window._hold_checkout(
+        _checkout(home), commit="b" * 40, window="2026-12-02", instance="probe"
+    )
     with pytest.raises(release.ReleaseUpdateError) as caught:
-        release._refuse_pinned_checkout(home, expected_commit=None)
+        release._refuse_pinned_checkout(_checkout(home), expected_commit=None)
     assert caught.value.phase == "source_checkout_pinned"
+    assert caught.value.details["pinned_by"] == "probe"
     with pytest.raises(release.ReleaseUpdateError):
-        release._refuse_pinned_checkout(home, expected_commit="c" * 40)
+        release._refuse_pinned_checkout(_checkout(home), expected_commit="c" * 40)
     # The upgrade that wrote the pin is the one preparation allowed through.
-    release._refuse_pinned_checkout(home, expected_commit="b" * 40)
+    release._refuse_pinned_checkout(_checkout(home), expected_commit="b" * 40)
 
 
 def test_an_expired_pin_does_not_hold_the_checkout(home: Path) -> None:
     from tools import release_update as release
 
-    window._hold_checkout(home, commit="b" * 40, window="2026-12-02", now=0.0)
-    release._refuse_pinned_checkout(home, expected_commit=None)
+    window._hold_checkout(
+        _checkout(home), commit="b" * 40, window="2026-12-02", instance="probe", now=0.0
+    )
+    release._refuse_pinned_checkout(_checkout(home), expected_commit=None)
 
 
 def test_an_unreadable_pin_still_holds_the_checkout(home: Path) -> None:
     from tools import release_update as release
 
-    path = window._checkout_pin_file(home)
+    path = window._checkout_pin_file(_checkout(home))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{not json", encoding="utf-8")
     with pytest.raises(release.ReleaseUpdateError):
-        release._refuse_pinned_checkout(home, expected_commit="b" * 40)
+        release._refuse_pinned_checkout(_checkout(home), expected_commit="b" * 40)
 
 
 @pytest.mark.asyncio
@@ -1248,7 +1268,9 @@ async def test_the_pin_lasts_as_long_as_the_reboot_it_protects(
 ) -> None:
     at = _epoch(2026, 12, 2, 1, 0)
     _pending_ledger(home, at=at)
-    window._hold_checkout(home, commit="b" * 40, window="2026-12-02", now=at)
+    window._hold_checkout(
+        _checkout(home), commit="b" * 40, window="2026-12-02", instance="probe", now=at
+    )
     first = _pin(home)["expires_at"]
     kernel = _Kernel(home, next_start=None)
     await _tick(kernel, home, at + 600)
@@ -1259,7 +1281,7 @@ async def test_the_pin_lasts_as_long_as_the_reboot_it_protects(
 async def test_a_pin_without_a_pending_reboot_is_dropped(
     home: Path, seams
 ) -> None:
-    window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+    window._hold_checkout(_checkout(home), commit="b" * 40, window="2026-12-02", instance="probe")
     kernel = _Kernel(home, next_start=None)
     await _tick(kernel, home, _epoch(2026, 12, 2, 6, 0))
     assert _pin(home) is None
@@ -1272,10 +1294,13 @@ def test_the_pinned_guard_runs_before_any_git_work(home: Path, tmp_path: Path) -
 
     from tools import release_update as release
 
-    window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+    checkout = tmp_path / "not-a-repo"
+    window._hold_checkout(
+        checkout, commit="b" * 40, window="2026-12-02", instance="probe"
+    )
     with pytest.raises(release.ReleaseUpdateError) as staged:
         release.run_staged_source_release(
-            code_root=tmp_path / "not-a-repo",
+            code_root=checkout,
             bridge_home=home,
             instance_id="probe",
             runtime_command=[_sys.executable, "-B"],
@@ -1284,7 +1309,7 @@ def test_the_pinned_guard_runs_before_any_git_work(home: Path, tmp_path: Path) -
     assert staged.value.phase == "source_checkout_pinned"
     with pytest.raises(release.ReleaseUpdateError) as deployed:
         release.run_source_release(
-            code_root=tmp_path / "not-a-repo",
+            code_root=checkout,
             bridge_home=home,
             instance_id="probe",
             api_port=0,
@@ -1311,7 +1336,9 @@ def test_a_pin_installed_after_the_first_check_stops_the_full_release(
         def preflight(self) -> None:
             # The automatic upgrade pins the checkout while this release is
             # between its first check and its fast-forward.
-            window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+            window._hold_checkout(
+                tmp_path, commit="b" * 40, window="2026-12-02", instance="probe"
+            )
 
     monkeypatch.setattr(release, "_require_clean_checkout", lambda *a, **k: "a" * 40)
     monkeypatch.setattr(release, "LocalReleaseAdapter", _Adapter)
@@ -1343,8 +1370,8 @@ def test_the_checkout_move_runs_under_the_deployment_lock(
     from orchestrator.config_json import file_write_lock
     from tools import release_update as release
 
-    lock_path = home / "state" / "source_deployment.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = checkout_lease.deployment_lock_file(tmp_path)
+    checkout_lease.ensure_lease_dir(tmp_path)
     seen: dict[str, bool] = {}
 
     def _fake_fast_forward(*args: object, **kwargs: object) -> dict[str, str]:
@@ -1395,10 +1422,12 @@ def test_the_pin_becomes_visible_only_under_the_deployment_lock(
 
     from orchestrator.config_json import file_write_lock
 
-    path = home / "state" / "source_deployment.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = checkout_lease.deployment_lock_file(_checkout(home))
+    checkout_lease.ensure_lease_dir(_checkout(home))
     worker = threading.Thread(
-        target=lambda: window._hold_checkout(home, commit="b" * 40, window="2026-12-02")
+        target=lambda: window._hold_checkout(
+            _checkout(home), commit="b" * 40, window="2026-12-02", instance="probe"
+        )
     )
     with file_write_lock(path):
         worker.start()
@@ -1408,5 +1437,145 @@ def test_the_pin_becomes_visible_only_under_the_deployment_lock(
     worker.join(10)
     assert not worker.is_alive()
     assert _pin(home)["commit"] == "b" * 40
+
+
+# ── one lease per checkout, not per instance ──────────────────────────────────
+
+
+def test_two_instances_publishing_from_one_checkout_share_the_lease(
+    tmp_path: Path,
+) -> None:
+    """Two registered instances may point at the same ``code_root``."""
+
+    checkout = tmp_path / "shared-checkout"
+    # Same worktree reached by a different spelling: same lease.
+    assert checkout_lease.lease_dir(checkout) == checkout_lease.lease_dir(
+        checkout.parent / "." / checkout.name
+    )
+    if os.name == "nt":  # Windows paths are case insensitive
+        assert checkout_lease.lease_dir(checkout) == checkout_lease.lease_dir(
+            Path(str(checkout).upper())
+        )
+    # An independent worktree keeps its own lease.
+    assert checkout_lease.lease_dir(checkout) != checkout_lease.lease_dir(
+        tmp_path / "other-checkout"
+    )
+
+
+def test_another_instances_full_release_cannot_move_a_pinned_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second instance holds its own lock, so the pin has to be shared."""
+
+    import sys as _sys
+
+    from tools import release_update as release
+
+    checkout = tmp_path / "shared-checkout"
+    home_b = tmp_path / "home-b"
+    moved: list[str] = []
+
+    class _Adapter:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+        def preflight(self) -> None:
+            return None
+
+    monkeypatch.setattr(release, "_require_clean_checkout", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(release, "LocalReleaseAdapter", _Adapter)
+    monkeypatch.setattr(
+        release,
+        "fast_forward_checkout",
+        lambda *a, **k: moved.append("fetch") or {"target_commit": "c" * 40},
+    )
+    # Instance ``alpha`` pins the checkout for the commit it already checked.
+    window._hold_checkout(
+        checkout, commit="b" * 40, window="2026-12-02", instance="alpha"
+    )
+    with pytest.raises(release.ReleaseUpdateError) as caught:
+        release.run_source_release(
+            code_root=checkout,
+            bridge_home=home_b,
+            instance_id="beta",
+            api_port=0,
+            runtime_command=[_sys.executable, "-B"],
+        )
+    assert caught.value.phase == "source_checkout_pinned"
+    assert caught.value.details["pinned_by"] == "alpha"
+    assert moved == []
+    # The upgrade that wrote the pin is still allowed through on its commit.
+    release._refuse_pinned_checkout(checkout, expected_commit="b" * 40)
+
+
+def test_only_the_upgrade_that_wrote_the_pin_renews_or_drops_it(
+    tmp_path: Path,
+) -> None:
+    checkout = tmp_path / "shared-checkout"
+    at = 1_000.0
+    window._hold_checkout(
+        checkout, commit="b" * 40, window="2026-12-02", instance="alpha", now=at
+    )
+    first = checkout_lease.checkout_pin_file(checkout).read_text(encoding="utf-8")
+
+    # Another instance sharing the checkout neither renews nor drops it.
+    window._extend_checkout(checkout, instance="beta", now=at + 600)
+    assert checkout_lease.checkout_pin_file(checkout).read_text(
+        encoding="utf-8"
+    ) == first
+    window._release_checkout(checkout, instance="beta")
+    assert checkout_lease.checkout_pin_file(checkout).exists()
+
+    # The upgrade that wrote it does both.
+    window._extend_checkout(checkout, instance="alpha", now=at + 600)
+    assert _expires_at(checkout) > at + window.CHECKOUT_PIN_TTL_SECONDS
+    window._release_checkout(checkout, instance="alpha")
+    assert not checkout_lease.checkout_pin_file(checkout).exists()
+
+
+def _expires_at(checkout: Path) -> float:
+    payload = json.loads(
+        checkout_lease.checkout_pin_file(checkout).read_text(encoding="utf-8")
+    )
+    return float(payload["expires_at"])
+
+
+def test_an_upgrade_does_not_take_over_another_instances_pin(
+    tmp_path: Path,
+) -> None:
+    checkout = tmp_path / "shared-checkout"
+    window._hold_checkout(
+        checkout, commit="b" * 40, window="2026-12-02", instance="alpha"
+    )
+    with pytest.raises(window.CheckoutPinnedByOther) as caught:
+        window._hold_checkout(
+            checkout, commit="c" * 40, window="2026-12-02", instance="beta"
+        )
+    assert caught.value.pinned_by == "alpha"
+    assert _expires_at(checkout) > 0 and json.loads(
+        checkout_lease.checkout_pin_file(checkout).read_text(encoding="utf-8")
+    )["commit"] == "b" * 40
+
+
+@pytest.mark.asyncio
+async def test_a_second_instance_stands_down_while_another_pins(
+    tmp_path: Path, seams
+) -> None:
+    """Two watchers on one checkout: the second must not reboot a candidate."""
+
+    home_b = tmp_path / "home-b"
+    _enable(home_b)
+    checkout = _checkout(home_b)
+    at = _epoch(2026, 12, 2, 1, 0)
+    window._hold_checkout(
+        checkout, commit="d" * 40, window="2026-12-02", instance="alpha", now=at
+    )
+    kernel = _Kernel(home_b, next_start=None)
+    detail = await _tick(kernel, home_b, at)
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "checkout_pinned_by_other"
+    assert detail["pinned_by"] == "alpha"
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
 
 # HASHI-Fingerprint: hfp_91a87c4bd6a3469d8a81725fd004f28b

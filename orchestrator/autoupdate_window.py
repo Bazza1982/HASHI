@@ -40,6 +40,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from orchestrator import checkout_lease
 from orchestrator.config_json import (
     ConfigConflictError,
     ConfigDocument,
@@ -638,13 +639,25 @@ def _upgrade_in_flight(kernel: Any) -> bool:
 CHECKOUT_PIN_TTL_SECONDS = 30 * 60
 
 
-def _checkout_pin_file(home: Path | str) -> Path:
-    return Path(home) / "state" / "autoupdate_checkout_pin.json"
+class CheckoutPinnedByOther(RuntimeError):
+    """Another instance sharing this checkout is running its own upgrade."""
+
+    def __init__(self, instance: str, commit: str) -> None:
+        owner = instance or "another instance"
+        super().__init__(f"an automatic upgrade in {owner} is holding this checkout")
+        self.pinned_by = instance
+        self.pinned_commit = commit
 
 
-def _read_checkout_pin(home: Path | str) -> dict[str, Any] | None:
+def _checkout_pin_file(root: Path | str) -> Path:
+    """The pin belongs to the checkout, so every instance sees the same one."""
+
+    return checkout_lease.checkout_pin_file(root)
+
+
+def _read_checkout_pin(root: Path | str) -> dict[str, Any] | None:
     try:
-        raw = _checkout_pin_file(home).read_text(encoding="utf-8")
+        raw = _checkout_pin_file(root).read_text(encoding="utf-8")
     except (OSError, ValueError):
         return None
     try:
@@ -654,28 +667,69 @@ def _read_checkout_pin(home: Path | str) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def _pin_is_live(pin: Mapping[str, Any] | None, moment: float) -> bool:
+    if not isinstance(pin, Mapping):
+        return False
+    try:
+        expires_at = float(pin.get("expires_at") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return bool(expires_at) and expires_at > moment
+
+
+def _owned_pin(root: Path | str, instance: str) -> dict[str, Any] | None:
+    """The live pin this instance created, if it is still the one in force.
+
+    A pin written by another instance sharing the checkout is never renewed or
+    dropped from here: only the upgrade that wrote it may do that.
+    """
+
+    current = _read_checkout_pin(root)
+    if not isinstance(current, dict):
+        return None
+    owner = str(current.get("instance") or "").strip().casefold()
+    if not owner or owner != str(instance or "").strip().casefold():
+        return None
+    return current
+
+
 def _hold_checkout(
-    home: Path | str, *, commit: str, window: str, now: float | None = None
+    root: Path | str,
+    *,
+    commit: str,
+    window: str,
+    instance: str,
+    now: float | None = None,
 ) -> None:
     """Pin the checkout to the checked commit until the reboot is settled.
 
     The Kernel qualifies its candidate from the checkout when it consumes the
     reboot request, so the commit it sees has to be the one whose Core crossing
-    was checked.  Without this pin another legitimate preparation could advance
-    the checkout in the meantime.  A pin that cannot be written is a veto: the
+    was checked.  Without this pin another legitimate preparation - from this
+    instance or from any other one publishing from the same checkout - could
+    advance it in the meantime.  A pin that cannot be written is a veto: the
     upgrade stops instead of submitting a reboot nobody can vouch for.
     """
 
     moment = float(now) if now is not None else time.time()
+    wanted = str(commit).strip().casefold()
+    current = _read_checkout_pin(root)
+    if _pin_is_live(current, moment):
+        owner = str(current.get("instance") or "")
+        held = str(current.get("commit") or "").strip().casefold()
+        if owner and owner.strip().casefold() != str(instance).strip().casefold():
+            if held != wanted:
+                raise CheckoutPinnedByOther(owner, held)
     payload = {
-        "schema": 1,
+        "schema": 2,
         "commit": str(commit),
         "window": str(window),
+        "instance": str(instance),
         "held_at": moment,
         "expires_at": moment + CHECKOUT_PIN_TTL_SECONDS,
     }
-    path = _checkout_pin_file(home)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    checkout_lease.ensure_lease_dir(root)
+    path = _checkout_pin_file(root)
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(
         json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8"
@@ -686,14 +740,16 @@ def _hold_checkout(
     # checkout has already left.
     from orchestrator.config_json import file_write_lock
 
-    with file_write_lock(Path(home) / "state" / "source_deployment.lock"):
+    with file_write_lock(checkout_lease.deployment_lock_file(root)):
         os.replace(temporary, path)
 
 
-def _extend_checkout(home: Path | str, *, now: float | None = None) -> None:
+def _extend_checkout(
+    root: Path | str, *, instance: str, now: float | None = None
+) -> None:
     """Keep a pin alive while its reboot is still waiting for an idle gap."""
 
-    current = _read_checkout_pin(home)
+    current = _owned_pin(root, instance)
     if current is None:
         return
     commit = str(current.get("commit") or "")
@@ -701,18 +757,23 @@ def _extend_checkout(home: Path | str, *, now: float | None = None) -> None:
         return
     try:
         _hold_checkout(
-            home,
+            root,
             commit=commit,
             window=str(current.get("window") or ""),
+            instance=instance,
             now=now,
         )
     except OSError as exc:
         _LOG.warning("Autoupdate checkout pin could not be extended: %s", exc)
 
 
-def _release_checkout(home: Path | str) -> None:
+def _release_checkout(root: Path | str, *, instance: str) -> None:
+    """Only the upgrade that wrote this pin may drop it."""
+
+    if _owned_pin(root, instance) is None:
+        return
     try:
-        _checkout_pin_file(home).unlink()
+        _checkout_pin_file(root).unlink()
     except FileNotFoundError:
         return
     except OSError as exc:
@@ -870,8 +931,25 @@ async def _perform(
     # between.  An unprovable pin stops the upgrade here.
     try:
         await asyncio.to_thread(
-            _hold_checkout, home_path, commit=target, window=window, now=now
+            _hold_checkout,
+            root_path,
+            commit=target,
+            window=window,
+            instance=instance,
+            now=now,
         )
+    except CheckoutPinnedByOther as exc:
+        # Another instance publishing from this same checkout is mid-upgrade:
+        # its reboot and this one cannot both be vouchsafed for, so this one
+        # stands down instead of taking the pin over.
+        return {
+            "status": STATUS_DEPLOY_FAILED,
+            "from_commit": from_commit,
+            "to_commit": target,
+            "reason": "checkout_pinned_by_other",
+            "pinned_by": exc.pinned_by,
+            "detail": str(exc),
+        }
     except OSError as exc:
         return {
             "status": STATUS_DEPLOY_FAILED,
@@ -889,7 +967,7 @@ async def _perform(
             expected_commit=target,
         )
     except Exception as exc:  # ReleaseUpdateError carries the real reason
-        _release_checkout(home_path)
+        _release_checkout(root_path, instance=instance)
         return {
             "status": STATUS_DEPLOY_FAILED,
             "from_commit": from_commit,
@@ -900,7 +978,7 @@ async def _perform(
     to_commit = str(prepared.get("target_commit") or "")
     if to_commit != target:
         # The preparation must have qualified exactly the checked commit.
-        _release_checkout(home_path)
+        _release_checkout(root_path, instance=instance)
         return {
             "status": STATUS_DEPLOY_FAILED,
             "from_commit": from_commit,
@@ -912,7 +990,7 @@ async def _perform(
     if settled.casefold() != to_commit.casefold():
         # Even pinned, the checkout is re-read: anything that moved it anyway
         # means this reboot would qualify a commit nobody checked.
-        _release_checkout(home_path)
+        _release_checkout(root_path, instance=instance)
         return {
             "status": STATUS_DEPLOY_FAILED,
             "from_commit": from_commit,
@@ -929,7 +1007,7 @@ async def _perform(
     try:
         reboot = await kernel.request_reboot(**request)
     except Exception as exc:
-        _release_checkout(home_path)
+        _release_checkout(root_path, instance=instance)
         return {
             "status": STATUS_REBOOT_FAILED,
             "from_commit": from_commit,
@@ -939,7 +1017,7 @@ async def _perform(
         }
     if not reboot.get("accepted"):
         # Nothing will qualify a candidate, so the checkout is free again.
-        _release_checkout(home_path)
+        _release_checkout(root_path, instance=instance)
         return {
             "status": STATUS_REBOOT_FAILED,
             "from_commit": from_commit,
@@ -1049,6 +1127,8 @@ def _settle_pending_reboot(
     path: Path | str,
     *,
     home: Path,
+    root: Path | None,
+    instance: str,
     kernel: Any,
     now: float,
 ) -> dict[str, Any] | None:
@@ -1057,10 +1137,10 @@ def _settle_pending_reboot(
     settled = _settle_pending_reboot_outcome(
         path, home=home, kernel=kernel, now=now
     )
-    if settled is not None:
+    if settled is not None and root is not None:
         # Terminal: whatever the Kernel adopted it has already adopted, so the
-        # checkout may be prepared again.
-        _release_checkout(home)
+        # checkout may be prepared again - by the upgrade that pinned it.
+        _release_checkout(root, instance=instance)
     return settled
 
 
@@ -1071,9 +1151,16 @@ async def tick(kernel: Any, *, clock: Callable[[], float] = time.time) -> dict[s
     when a window closes unused, or when a run finishes.
     """
 
-    home = getattr(getattr(kernel, "global_config", None), "bridge_home", None)
+    config = getattr(kernel, "global_config", None)
+    home = getattr(config, "bridge_home", None)
     if not home:
         return None
+    # The pin belongs to the checkout this instance publishes from, so the
+    # maintenance below is addressed to that worktree and to this instance:
+    # a pin another instance wrote is never extended or dropped from here.
+    raw_root = getattr(config, "project_root", None)
+    root = Path(raw_root) if raw_root else None
+    instance = str(getattr(config, "instance_id", "") or "")
     path = state_path(Path(home))
     settings = read_settings(path)
     now = float(clock())
@@ -1081,15 +1168,17 @@ async def tick(kernel: Any, *, clock: Callable[[], float] = time.time) -> dict[s
     pending = str(
         (dict(document.get("last_run") or {}) if document else {}).get("status") or ""
     ) == STATUS_REBOOT_PENDING
-    if pending:
-        # Waiting for an idle gap can take a while: the pin has to last as
-        # long as the reboot it protects.
-        _extend_checkout(Path(home), now=now)
-    else:
-        # No reboot is adopting a candidate, so no pin may survive here.
-        _release_checkout(Path(home))
+    if root is not None:
+        if pending:
+            # Waiting for an idle gap can take a while: the pin has to last as
+            # long as the reboot it protects.
+            _extend_checkout(root, instance=instance, now=now)
+        else:
+            # No reboot of ours is adopting a candidate: no pin of ours may
+            # survive here.
+            _release_checkout(root, instance=instance)
     settled = _settle_pending_reboot(
-        path, home=Path(home), kernel=kernel, now=now
+        path, home=Path(home), root=root, instance=instance, kernel=kernel, now=now
     )
     if not settings["enabled"]:
         return settled
