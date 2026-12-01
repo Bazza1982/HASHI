@@ -345,12 +345,17 @@ def fast_forward_checkout(
     remote: str = "origin",
     branch: str = "main",
     switch_to_branch: bool = True,
+    expected_commit: str | None = None,
 ) -> dict[str, Any]:
     """Fetch one branch and advance the selected checkout by fast-forward only.
 
     A clean checkout on another branch is only accepted when that HEAD is an
     ancestor of the fetched target; it is then moved to the requested branch at
     the exact target commit.  Nothing is reset, forced or discarded.
+
+    ``expected_commit`` pins the move to a commit someone else already vetted.
+    The fetched target is compared with it *before* the checkout is touched, so
+    a branch that moved in between is refused instead of being adopted.
     """
 
     root = Path(code_root).expanduser().resolve()
@@ -414,6 +419,25 @@ def fast_forward_checkout(
                 remote=selected_remote, branch=selected_branch,
                 previous_branch=previous_branch, previous_commit=old_commit,
             )},
+        )
+
+    pinned = str(expected_commit or "").strip().casefold()
+    if pinned and target_commit != pinned:
+        raise ReleaseUpdateError(
+            "source_target_changed",
+            "the branch moved past the committed target that was already checked",
+            details={
+                "expected_commit": pinned,
+                "target_commit": target_commit,
+                "failure": _release_failure(
+                    "commit_mismatch", source_changed=False, stage="pre_change",
+                    remote=selected_remote, branch=selected_branch,
+                    previous_branch=previous_branch, previous_commit=old_commit,
+                    target_commit=target_commit, expected_commit=pinned,
+                ),
+                "next_action": "Nothing was advanced. Re-run the check on the "
+                                "new tip, then adopt that commit.",
+            },
         )
 
     ancestry = _git(
@@ -1580,8 +1604,14 @@ def run_staged_source_release(
     *, code_root: Path | str, bridge_home: Path | str, instance_id: str,
     runtime_command: Sequence[str], remote: str = "origin", branch: str = "main",
     timeout: float = 300.0, force: bool = False,
+    expected_commit: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch, verify and prepare source without any live lifecycle adapter."""
+    """Fetch, verify and prepare source without any live lifecycle adapter.
+
+    ``expected_commit`` is optional and, when given, binds the whole preparation
+    to a commit the caller has already inspected: the fast-forward refuses any
+    other tip, and the staged receipt must describe that same commit.
+    """
     from orchestrator.config_json import file_write_lock
 
     root = Path(code_root).expanduser().resolve()
@@ -1595,7 +1625,28 @@ def run_staged_source_release(
             if force:
                 source = force_align_checkout(root, remote=remote, branch=branch)
             else:
-                source = fast_forward_checkout(root, remote=remote, branch=branch)
+                source = fast_forward_checkout(
+                    root, remote=remote, branch=branch,
+                    expected_commit=expected_commit,
+                )
+            pinned = str(expected_commit or "").strip().casefold()
+            if pinned and str(source.get("target_commit") or "").casefold() != pinned:
+                # Belt and braces: the checkout must describe the checked
+                # commit before anything is qualified or written down.
+                raise ReleaseUpdateError(
+                    "source_target_changed",
+                    "the prepared checkout is not the commit that was checked",
+                    details={
+                        "expected_commit": pinned,
+                        "target_commit": str(source.get("target_commit") or ""),
+                        "source": source,
+                        "restarts_performed": False,
+                        "failure": _release_failure(
+                            "commit_mismatch", source_changed=None, stage="unknown",
+                            expected_commit=pinned,
+                        ),
+                    },
+                )
             _verify_release_source(root, home, instance_id, runtime_command)
             # An older fetched coordinator rejects the distinct 'stage' verb;
             # it can never silently fall back to the restarting 'deploy' verb.

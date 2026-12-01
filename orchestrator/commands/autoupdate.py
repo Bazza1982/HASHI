@@ -49,6 +49,8 @@ _SKIP_REASON_KEYS = {
 
 _RESULT_KEYS = {
     window.STATUS_COMPLETED: "autoupdate.result.completed",
+    window.STATUS_REBOOT_PENDING: "autoupdate.result.reboot_pending",
+    window.STATUS_REBOOT_UNCONFIRMED: "autoupdate.result.reboot_unconfirmed",
     window.STATUS_UP_TO_DATE: "autoupdate.result.up_to_date",
     window.STATUS_REFUSED_CORE: "autoupdate.result.refused_core_version",
     window.STATUS_DEPLOY_FAILED: "autoupdate.result.deploy_failed",
@@ -119,10 +121,15 @@ def _result_line(record: dict[str, Any], timezone_name: str) -> str:
     values = {
         "from": _short(record.get("from_commit")),
         "to": _short(record.get("to_commit")),
+        "running": _short(record.get("running_commit")),
         "reason": escape(str(record.get("reason") or "—")),
         "paths": escape(", ".join(str(item) for item in record.get("core_paths") or [])),
         "count": escape(str(record.get("core_path_count") or "")),
     }
+    if status == window.STATUS_UP_TO_DATE and record.get("running_unconfirmed"):
+        # The checkout is current; the running version is not known.  Saying
+        # "already on the latest source" without that caveat would overstate it.
+        template = "autoupdate.result.up_to_date_unconfirmed"
     if status == window.STATUS_SKIPPED:
         values["reason"] = _tr(
             _SKIP_REASON_KEYS.get(str(record.get("reason") or ""), "autoupdate.skip.other")
@@ -141,7 +148,25 @@ def _result_line(record: dict[str, Any], timezone_name: str) -> str:
     return line
 
 
-def _status_text(settings: dict[str, Any], timezone_name: str) -> str:
+def _reboot_progress_line(home: str, last_run: dict[str, Any]) -> str:
+    """The live phase of the reboot this upgrade is waiting for."""
+
+    if str(last_run.get("status") or "") != window.STATUS_REBOOT_PENDING:
+        return ""
+    receipt = window.reboot_receipt(
+        home,
+        operation_id=str(last_run.get("operation_id") or ""),
+        request_key=str(last_run.get("request_key") or ""),
+    )
+    phase = ""
+    if receipt is not None:
+        phase = str(receipt.get("phase") or receipt.get("status") or "")
+    return _tr("autoupdate.status.reboot_phase", phase=escape(phase or "—"))
+
+
+def _status_text(
+    settings: dict[str, Any], timezone_name: str, *, reboot_line: str = ""
+) -> str:
     if not settings["enabled"]:
         start = settings.get("start")
         text = card_title("⏸️", _tr("autoupdate.status.disabled"))
@@ -182,6 +207,8 @@ def _status_text(settings: dict[str, Any], timezone_name: str) -> str:
             result=_result_line(dict(settings.get("last_run") or {}), timezone_name),
         )
     )
+    if reboot_line:
+        lines.append(reboot_line)
     return "\n".join(lines)
 
 
@@ -192,7 +219,8 @@ async def _show_status(runtime: Any, update: Any) -> dict[str, Any]:
         return {"ok": False, "error_code": "autoupdate_state_unavailable"}
     timezone_name = _instance_timezone(runtime)
     settings = window.read_settings(window.state_path(home))
-    await _reply(runtime, update, _status_text(settings, timezone_name))
+    reboot_line = _reboot_progress_line(home, dict(settings.get("last_run") or {}))
+    await _reply(runtime, update, _status_text(settings, timezone_name, reboot_line=reboot_line))
     return {"ok": True, "enabled": settings["enabled"], "message": settings}
 
 

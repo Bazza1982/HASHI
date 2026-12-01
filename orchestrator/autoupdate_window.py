@@ -68,6 +68,10 @@ GIT_TIMEOUT_SECONDS = 120.0
 
 STATUS_RUNNING = "running"
 STATUS_COMPLETED = "completed"
+#: The reboot queue accepted the request; nothing has been adopted yet.
+STATUS_REBOOT_PENDING = "reboot_pending"
+#: The reboot reported success but the running version could not be verified.
+STATUS_REBOOT_UNCONFIRMED = "reboot_unconfirmed"
 STATUS_UP_TO_DATE = "up_to_date"
 STATUS_REFUSED_CORE = "refused_core_version"
 STATUS_DEPLOY_FAILED = "deploy_failed"
@@ -78,9 +82,12 @@ STATUS_SKIPPED = "skipped"
 REBOOT_SOURCE = "autoupdate"
 
 #: Non-terminal outcomes are reported, but the window is spent either way.
+#: ``reboot_pending`` is deliberately absent: the window is spent but the
+#: outcome is still open until the reboot receipt reaches a terminal state.
 FINISHED_STATUSES = frozenset(
     {
         STATUS_COMPLETED,
+        STATUS_REBOOT_UNCONFIRMED,
         STATUS_UP_TO_DATE,
         STATUS_REFUSED_CORE,
         STATUS_DEPLOY_FAILED,
@@ -289,10 +296,10 @@ def configure(
             updated_at=stamp,
             updated_by=str(actor or ""),
         )
-        # A new window definition opens a new window instance: the previous
-        # ledger must not suppress its first run.
-        document.pop("pending", None)
-        document["last_window"] = None
+        # The window instance that has already been claimed or executed is
+        # *not* reset here: saving the same window again (or turning it off and
+        # on again) must not hand the same day a second upgrade.  Only a new
+        # window instance, which is a new local date, may run again.
         return document
 
     return _mutate(path, _change)
@@ -348,6 +355,46 @@ def _write_last_run(
         return document
 
     return _mutate(path, _change)
+
+
+def _claim_window(
+    path: Path | str,
+    *,
+    window: str,
+    now: float | None = None,
+) -> bool:
+    """Claim this window instance and write the running record in one update.
+
+    Eligibility ("this window has not run yet") and the write are decided by
+    the same read-modify-write, so two callers can never both believe they own
+    the window: one of them re-reads the ledger and finds the claim already
+    there.
+    """
+
+    stamp = (
+        datetime.now().astimezone().isoformat()
+        if now is None
+        else datetime.fromtimestamp(float(now)).astimezone().isoformat()
+    )
+    claimed = {"ok": False}
+
+    def _change(document: dict[str, Any]) -> dict[str, Any]:
+        claimed["ok"] = False
+        if str(document.get("last_window") or "") == window:
+            return document
+        document["last_run"] = {
+            "window": window,
+            "status": STATUS_RUNNING,
+            "at": stamp,
+            "started_at": now,
+        }
+        document["last_window"] = window
+        document.pop("pending", None)
+        claimed["ok"] = True
+        return document
+
+    _mutate(path, _change)
+    return bool(claimed["ok"])
 
 
 def _note_pending(
@@ -513,6 +560,18 @@ def scheduler_ready_gap(kernel: Any, *, now: float) -> tuple[float, str]:
                 return 0.0, SKIP_AGENTS_BUSY
         except Exception:  # pragma: no cover - a broken probe must fail closed
             return 0.0, SKIP_AGENTS_BUSY
+    # Prefer the estimate that says whether it could be computed at all: "no
+    # job scheduled" and "the schedule could not be read" must never look the
+    # same, because only the first one is an unlimited gap.
+    detailed = getattr(scheduler, "idle_estimate", None)
+    if callable(detailed):
+        try:
+            next_start, reliable, reason = detailed(now=now)
+        except Exception:  # pragma: no cover - a broken probe must fail closed
+            return 0.0, "scheduler_unavailable"
+        if not reliable:
+            return 0.0, str(reason or "scheduler_unavailable")
+        return idle_gap_seconds(next_start, now), ""
     estimate = getattr(scheduler, "next_start_estimate", None)
     if not callable(estimate):
         return 0.0, "scheduler_unavailable"
@@ -535,8 +594,20 @@ def _upgrade_in_flight(kernel: Any) -> bool:
 # ── the upgrade itself ───────────────────────────────────────────────────────
 
 
-def _prepare_release(root: Path, home: Path, instance: str) -> dict[str, Any]:
-    """Reuse the existing ``/hashideploy`` preparation; never activate it."""
+def _prepare_release(
+    root: Path,
+    home: Path,
+    instance: str,
+    *,
+    expected_commit: str = "",
+) -> dict[str, Any]:
+    """Reuse the existing ``/hashideploy`` preparation; never activate it.
+
+    ``expected_commit`` is the commit whose Core crossing was already checked.
+    The preparation re-fetches, so it is pinned: the entry refuses to advance
+    the checkout to anything else, which keeps the check and the write on the
+    same commit instead of trusting whatever ``main`` is a minute later.
+    """
 
     from tools.release_update import run_staged_source_release
 
@@ -545,10 +616,65 @@ def _prepare_release(root: Path, home: Path, instance: str) -> dict[str, Any]:
         bridge_home=home,
         instance_id=instance,
         runtime_command=[sys.executable, "-B"],
+        expected_commit=str(expected_commit or "") or None,
     )
 
 
-async def _perform(kernel: Any, *, window: str) -> dict[str, Any]:
+def running_source_commit(kernel: Any) -> str:
+    """The Functions source commit this Core is actually running, if known."""
+
+    try:
+        from orchestrator.version_info import _startup_source_commit
+
+        return str(_startup_source_commit(kernel) or "")
+    except Exception:  # a missing startup receipt is "unknown", never a guess
+        return ""
+
+
+#: Reboot receipt states that will not change again.
+_REBOOT_TERMINAL = frozenset({"succeeded", "rejected", "failed", "unconfirmed"})
+#: How long an accepted request may exist before its receipt must be visible.
+REBOOT_RECEIPT_GRACE_SECONDS = 15 * 60
+
+
+def reboot_receipt(
+    home: Path | str,
+    *,
+    operation_id: str = "",
+    request_key: str = "",
+) -> dict[str, Any] | None:
+    """Read the existing reboot receipt this upgrade is attached to."""
+
+    from orchestrator.reboot_receipts import RebootReceipts
+
+    try:
+        store = RebootReceipts(Path(home))
+        record = store.get(operation_id) if operation_id else None
+        if record is None and request_key:
+            record = store.by_request(REBOOT_SOURCE, request_key)
+    except Exception as exc:  # unreadable store is unknown, not a success
+        _LOG.warning("Autoupdate reboot receipt unavailable: %s", exc)
+        return None
+    return dict(record) if isinstance(record, Mapping) else None
+
+
+def _operation_id(result: Mapping[str, Any]) -> str:
+    """The structured id of the reboot operation, from the existing receipt."""
+
+    operation = result.get("operation")
+    if isinstance(operation, Mapping):
+        value = str(operation.get("operation_id") or operation.get("id") or "")
+        if value:
+            return value
+    record = result.get("record")
+    if isinstance(record, Mapping):
+        return str(record.get("id") or "")
+    return ""
+
+
+async def _perform(
+    kernel: Any, *, window: str, now: float | None = None
+) -> dict[str, Any]:
     """One upgrade attempt.  Returns the ledger detail; never raises upward."""
 
     config = getattr(kernel, "global_config", None)
@@ -561,6 +687,7 @@ async def _perform(kernel: Any, *, window: str) -> dict[str, Any]:
     home_path = Path(home)
     # Git and the release tool are blocking: they run off the Core event loop.
     from_commit = await asyncio.to_thread(read_head, root_path)
+    running_commit = running_source_commit(kernel)
     try:
         target, moved_core, unknown = await asyncio.to_thread(
             target_commit_and_core_change, root_path
@@ -577,6 +704,15 @@ async def _perform(kernel: Any, *, window: str) -> dict[str, Any]:
             "from_commit": from_commit,
             "reason": unknown or "target_unknown",
         }
+    if unknown:
+        # A Core crossing that could not be *proven* is a veto, not a pass.
+        return {
+            "status": STATUS_DEPLOY_FAILED,
+            "from_commit": from_commit,
+            "to_commit": target,
+            "reason": unknown,
+            "core_check": "unproven",
+        }
     if moved_core:
         # /reboot adopts Functions only; moving Core here would leave the
         # running Core and the checkout describing different versions.
@@ -588,15 +724,26 @@ async def _perform(kernel: Any, *, window: str) -> dict[str, Any]:
             "core_paths": list(moved_core[:5]),
             "core_path_count": len(moved_core),
         }
-    if target == from_commit:
+    if target == from_commit and (not running_commit or running_commit == target):
+        # The checkout is the target *and* the running Functions agree (or the
+        # running version is unknown, which the receipt states instead of
+        # claiming agreement).  A previous upgrade that was prepared but never
+        # adopted leaves the checkout at the target with an older running
+        # version: that is not "up to date" and falls through to adoption.
         return {
             "status": STATUS_UP_TO_DATE,
             "from_commit": from_commit,
             "to_commit": target,
+            "running_commit": running_commit or "",
+            "running_unconfirmed": not running_commit,
         }
     try:
         prepared = await asyncio.to_thread(
-            _prepare_release, root_path, home_path, instance
+            _prepare_release,
+            root_path,
+            home_path,
+            instance,
+            expected_commit=target,
         )
     except Exception as exc:  # ReleaseUpdateError carries the real reason
         return {
@@ -606,7 +753,16 @@ async def _perform(kernel: Any, *, window: str) -> dict[str, Any]:
             "reason": str(getattr(exc, "phase", "") or "") or "deploy_failed",
             "detail": str(exc),
         }
-    to_commit = str(prepared.get("target_commit") or target)
+    to_commit = str(prepared.get("target_commit") or "")
+    if to_commit != target:
+        # The preparation must have qualified exactly the checked commit.
+        return {
+            "status": STATUS_DEPLOY_FAILED,
+            "from_commit": from_commit,
+            "to_commit": to_commit or target,
+            "target_commit": target,
+            "reason": "prepared_commit_mismatch",
+        }
     request = {
         "mode": "max",
         "agent_name": REBOOT_SOURCE,
@@ -630,13 +786,103 @@ async def _perform(kernel: Any, *, window: str) -> dict[str, Any]:
             "to_commit": to_commit,
             "reason": str(reboot.get("reason") or "rejected"),
         }
+    # Acceptance only queues the reboot: the Agents can still be busy, the
+    # cutover can still be refused.  The receipt is settled against the real
+    # operation later, never assumed here.
     return {
-        "status": STATUS_COMPLETED,
+        "status": STATUS_REBOOT_PENDING,
         "from_commit": from_commit,
         "to_commit": to_commit,
+        "running_commit": running_commit or "",
+        "adopting_prepared_checkout": target == from_commit,
+        "request_key": str(request["request_key"]),
+        "operation_id": _operation_id(reboot),
+        "accepted_at": float(now) if now is not None else time.time(),
         "reboot_waiting": bool(reboot.get("waiting")),
-        "operation": str(reboot.get("operation") or ""),
     }
+
+
+def _settle_pending_reboot(
+    path: Path | str,
+    *,
+    home: Path,
+    kernel: Any,
+    now: float,
+) -> dict[str, Any] | None:
+    """Turn an accepted reboot into its real outcome, once it is terminal.
+
+    Runs before anything else in a tick and does not care whether a window is
+    open: after the cutover the process that accepted the request is gone, so
+    the next Core is the one that can read what actually happened.
+    """
+
+    document = load_state(path)
+    if document is None:
+        return None
+    last = dict(document.get("last_run") or {})
+    if str(last.get("status") or "") != STATUS_REBOOT_PENDING:
+        return None
+    window = str(last.get("window") or "")
+    operation_id = str(last.get("operation_id") or "")
+    request_key = str(last.get("request_key") or "")
+    base = {
+        "from_commit": last.get("from_commit") or "",
+        "to_commit": last.get("to_commit") or "",
+        "request_key": request_key,
+        "operation_id": operation_id,
+        "accepted_at": last.get("accepted_at"),
+    }
+    receipt = reboot_receipt(home, operation_id=operation_id, request_key=request_key)
+    if receipt is None:
+        try:
+            accepted_at = float(last.get("accepted_at"))
+        except (TypeError, ValueError):
+            accepted_at = float(now)
+        if float(now) - accepted_at < REBOOT_RECEIPT_GRACE_SECONDS:
+            return None
+        return _write_last_run(
+            path,
+            window=window,
+            status=STATUS_REBOOT_UNCONFIRMED,
+            detail={**base, "reason": "reboot_receipt_missing"},
+            now=now,
+        )
+    status = str(receipt.get("status") or "")
+    if status not in _REBOOT_TERMINAL:
+        return None
+    receipt_reason = str(
+        receipt.get("reason") or receipt.get("outcome") or status or ""
+    )
+    if status != "succeeded":
+        return _write_last_run(
+            path,
+            window=window,
+            status=STATUS_REBOOT_FAILED,
+            detail={**base, "reboot_status": status, "reason": receipt_reason},
+            now=now,
+        )
+    running = running_source_commit(kernel)
+    to_commit = str(base.get("to_commit") or "")
+    if running and to_commit and running.casefold() == to_commit.casefold():
+        return _write_last_run(
+            path,
+            window=window,
+            status=STATUS_COMPLETED,
+            detail={**base, "running_commit": running, "reboot_status": status},
+            now=now,
+        )
+    return _write_last_run(
+        path,
+        window=window,
+        status=STATUS_REBOOT_UNCONFIRMED,
+        detail={
+            **base,
+            "running_commit": running,
+            "reboot_status": status,
+            "reason": "running_version_unverified",
+        },
+        now=now,
+    )
 
 
 async def tick(kernel: Any, *, clock: Callable[[], float] = time.time) -> dict[str, Any] | None:
@@ -651,15 +897,18 @@ async def tick(kernel: Any, *, clock: Callable[[], float] = time.time) -> dict[s
         return None
     path = state_path(Path(home))
     settings = read_settings(path)
+    now = float(clock())
+    settled = _settle_pending_reboot(
+        path, home=Path(home), kernel=kernel, now=now
+    )
     if not settings["enabled"]:
-        return None
+        return settled
     start = int(settings["start"])
     end = int(settings["end"])
     timezone_name = settings["timezone"] or getattr(
         getattr(kernel, "global_config", None), "timezone", None
     ) or UTC_TIMEZONE_NAME
     zone = timezone_for_name(canonical_timezone_name(timezone_name))
-    now = float(clock())
     local = datetime.fromtimestamp(now, tz=zone)
     key = window_instance_key(start, end, local)
     inside = window_contains(start, end, local.hour * 60 + local.minute)
@@ -679,11 +928,11 @@ async def tick(kernel: Any, *, clock: Callable[[], float] = time.time) -> dict[s
         return None
 
     # Claim first: a crash after this point spends the window instead of
-    # starting a second upgrade on the next tick.
-    _write_last_run(
-        path, window=key, status=STATUS_RUNNING, detail={"started_at": now}, now=now
-    )
-    detail = await _perform(kernel, window=key)
+    # starting a second upgrade on the next tick.  Eligibility and the write
+    # are one conditional update, so a second caller loses the race here.
+    if not _claim_window(path, window=key, now=now):
+        return settled
+    detail = await _perform(kernel, window=key, now=now)
     recorded = _write_last_run(
         path,
         window=key,

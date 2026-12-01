@@ -146,6 +146,9 @@ class _Kernel:
         next_start: float | None,
         busy: bool = False,
         request_accepted: bool = True,
+        running_commit: str = "",
+        schedule_reliable: bool = True,
+        operation_id: str = "op-1",
     ) -> None:
         self.global_config = SimpleNamespace(
             project_root=str(home / "code"),
@@ -153,8 +156,14 @@ class _Kernel:
             instance_id="probe",
             timezone="UTC",
         )
+        reliable = schedule_reliable
         self.scheduler = SimpleNamespace(
             next_start_estimate=lambda now=None: next_start,
+            idle_estimate=lambda now=None: (
+                (next_start, True, "")
+                if reliable
+                else (None, False, "scheduler_unavailable")
+            ),
             any_runtime_busy=lambda: busy,
         )
         self.reboot_manager = SimpleNamespace(active_operation=None)
@@ -162,12 +171,25 @@ class _Kernel:
         self._restart_request = None
         self.reboots: list[dict] = []
         self._accepted = request_accepted
+        self._operation = operation_id
+        # The running Functions source commit, as the startup artifact knows it.
+        self._startup_artifact = None
+        if running_commit:
+            self._startup_artifact = (
+                SimpleNamespace(receipt=SimpleNamespace(source_commit=running_commit)),
+                home,
+            )
 
     async def request_reboot(self, **request: object) -> dict:
         self.reboots.append(dict(request))
         if not self._accepted:
             return {"accepted": False, "reason": "busy"}
-        return {"accepted": True, "waiting": False, "operation": "op-1"}
+        return {
+            "accepted": True,
+            "waiting": False,
+            "record": {"id": self._operation},
+            "operation": {"operation_id": self._operation},
+        }
 
 
 @pytest.fixture()
@@ -195,11 +217,16 @@ def seams(monkeypatch):
             str(state["unknown"]),
         )
 
-    def _prepare(root, home, instance):  # noqa: ANN001
+    def _prepare(root, home, instance, *, expected_commit=""):  # noqa: ANN001
         calls["prepare"].append((str(root), str(home), instance))
+        calls.setdefault("expected_commit", []).append(str(expected_commit))
         if state["prepare_error"] is not None:
             raise state["prepare_error"]
-        return {"target_commit": str(state["target"]), "state": "ready_to_reboot"}
+        commit = state.get("prepared_commit")
+        return {
+            "target_commit": str(commit if commit is not None else state["target"]),
+            "state": "ready_to_reboot",
+        }
 
     monkeypatch.setattr(window, "read_head", _head)
     monkeypatch.setattr(window, "target_commit_and_core_change", _target)
@@ -259,15 +286,19 @@ async def test_a_heartbeat_every_20_minutes_still_leaves_a_gap(home: Path, seams
     heartbeat = at + 20 * 60
     kernel = _Kernel(home, next_start=heartbeat)
     detail = await _tick(kernel, home, at)
-    assert detail is not None and detail["status"] == window.STATUS_COMPLETED
+    assert detail is not None and detail["status"] == window.STATUS_REBOOT_PENDING
     assert seams.calls["prepare"] == [
         (str(home / "code"), str(home), "probe")
     ]
+    # The preparation is pinned to the commit whose Core crossing was checked.
+    assert seams.calls["expected_commit"] == ["b" * 40]
     assert kernel.reboots and kernel.reboots[0]["mode"] == "max"
     assert kernel.reboots[0]["agent_name"] == window.REBOOT_SOURCE
     assert "restart" not in kernel.reboots[0]
     record = window.read_settings(path)["raw"]["last_run"]
     assert (record["from_commit"], record["to_commit"]) == ("a" * 40, "b" * 40)
+    assert record["operation_id"] == "op-1"
+    assert record["status"] == window.STATUS_REBOOT_PENDING
 
 
 @pytest.mark.asyncio
@@ -409,6 +440,265 @@ async def test_a_claim_left_by_a_crash_is_not_replayed(home: Path, seams) -> Non
     assert kernel.reboots == []
 
 
+def _reboot_receipt(
+    home: Path,
+    *,
+    request_key: str,
+    status: str,
+    phase: str = "finished",
+    reason: str = "",
+) -> str:
+    """Publish the real reboot receipt this upgrade is attached to."""
+
+    from orchestrator.reboot_receipts import RebootReceipts
+
+    store = RebootReceipts(home)
+    record = store.create(
+        source=window.REBOOT_SOURCE,
+        targets=("probe",),
+        display_names={"probe": "Probe"},
+        mode="max",
+        origin={"surface": "system"},
+        locale="en",
+        request_key=request_key,
+    )
+    changes: dict[str, object] = {"status": status, "phase": phase}
+    if reason:
+        changes["reason"] = reason
+    store.update(str(record["id"]), **changes)
+    return str(record["id"])
+
+
+def _pending_ledger(home: Path, *, at: float, request_key: str = "autoupdate:2026-12-02") -> Path:
+    path = window.state_path(home)
+    window._write_last_run(
+        path,
+        window="2026-12-02",
+        status=window.STATUS_REBOOT_PENDING,
+        detail={
+            "from_commit": "a" * 40,
+            "to_commit": "b" * 40,
+            "request_key": request_key,
+            "operation_id": "op-9",
+            "accepted_at": at,
+        },
+        now=at,
+    )
+    return path
+
+
+@pytest.mark.asyncio
+async def test_an_unproven_core_check_is_never_a_pass(home: Path, seams) -> None:
+    """``git diff`` failing must stop the upgrade, not be read as "no Core change"."""
+
+    path = _enable(home)
+    seams.state["unknown"] = "core source manifest unavailable"
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "core source manifest unavailable"
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    assert window.read_settings(path)["raw"]["last_run"]["core_check"] == "unproven"
+
+
+@pytest.mark.asyncio
+async def test_preparation_must_qualify_exactly_the_checked_commit(
+    home: Path, seams
+) -> None:
+    path = _enable(home)
+    seams.state["prepared_commit"] = "c" * 40  # main moved after the check
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "prepared_commit_mismatch"
+    assert kernel.reboots == []
+    assert window.read_settings(path)["raw"]["last_run"]["status"] == (
+        window.STATUS_DEPLOY_FAILED
+    )
+
+
+@pytest.mark.asyncio
+async def test_acceptance_is_pending_not_completion(home: Path, seams) -> None:
+    path = _enable(home)
+    kernel = _Kernel(home, next_start=None)
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+    assert detail["status"] == window.STATUS_REBOOT_PENDING
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert record["status"] == window.STATUS_REBOOT_PENDING
+    assert record["operation_id"] == "op-1"
+    assert record["request_key"] == "autoupdate:2026-12-02"
+
+
+@pytest.mark.asyncio
+async def test_a_settled_reboot_is_reported_as_completed_with_its_version(
+    home: Path, seams
+) -> None:
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    await _tick(_Kernel(home, next_start=None), home, at)
+    _reboot_receipt(home, request_key="autoupdate:2026-12-02", status="succeeded")
+    # The next Core, after the cutover, reads the same receipt.
+    kernel = _Kernel(home, next_start=None, running_commit="b" * 40)
+    await _tick(kernel, home, at + 120)
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert record["status"] == window.STATUS_COMPLETED
+    assert record["running_commit"] == "b" * 40
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_reboot_is_not_reported_as_completed(
+    home: Path, seams
+) -> None:
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    await _tick(_Kernel(home, next_start=None), home, at)
+    _reboot_receipt(
+        home, request_key="autoupdate:2026-12-02", status="rejected", reason="busy"
+    )
+    await _tick(_Kernel(home, next_start=None, running_commit="a" * 40), home, at + 120)
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert record["status"] == window.STATUS_REBOOT_FAILED
+    assert record["reason"] == "busy"
+
+
+@pytest.mark.asyncio
+async def test_success_without_a_verified_running_version_is_unconfirmed(
+    home: Path, seams
+) -> None:
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    await _tick(_Kernel(home, next_start=None), home, at)
+    _reboot_receipt(home, request_key="autoupdate:2026-12-02", status="succeeded")
+    await _tick(_Kernel(home, next_start=None), home, at + 120)  # running unknown
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert record["status"] == window.STATUS_REBOOT_UNCONFIRMED
+    assert record["reason"] == "running_version_unverified"
+
+
+@pytest.mark.asyncio
+async def test_a_running_version_that_still_differs_is_unconfirmed(
+    home: Path, seams
+) -> None:
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    await _tick(_Kernel(home, next_start=None), home, at)
+    _reboot_receipt(home, request_key="autoupdate:2026-12-02", status="succeeded")
+    kernel = _Kernel(home, next_start=None, running_commit="d" * 40)
+    await _tick(kernel, home, at + 120)
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert record["status"] == window.STATUS_REBOOT_UNCONFIRMED
+    assert record["running_commit"] == "d" * 40
+
+
+@pytest.mark.asyncio
+async def test_a_missing_receipt_only_after_the_grace(home: Path, seams) -> None:
+    at = _epoch(2026, 12, 2, 1, 0)
+    path = _pending_ledger(home, at=at)
+    kernel = _Kernel(home, next_start=None)
+    await _tick(kernel, home, at + 60)
+    assert window.read_settings(path)["raw"]["last_run"]["status"] == (
+        window.STATUS_REBOOT_PENDING
+    )
+    await _tick(kernel, home, at + window.REBOOT_RECEIPT_GRACE_SECONDS + 60)
+    record = window.read_settings(path)["raw"]["last_run"]
+    assert record["status"] == window.STATUS_REBOOT_UNCONFIRMED
+    assert record["reason"] == "reboot_receipt_missing"
+
+
+@pytest.mark.asyncio
+async def test_saving_the_same_window_again_does_not_reopen_it(home: Path, seams) -> None:
+    """Re-typing the window, or off+on, must not hand the same day a second run."""
+
+    path = _enable(home)
+    at = _epoch(2026, 12, 2, 1, 0)
+    kernel = _Kernel(home, next_start=None)
+    await _tick(kernel, home, at)
+    for _ in range(2):
+        window.configure(
+            path,
+            start=window.parse_hhmm("0010"),
+            end=window.parse_hhmm("0530"),
+            timezone_name="UTC",
+        )
+        window.disable(path)
+        window.configure(
+            path,
+            start=window.parse_hhmm("0010"),
+            end=window.parse_hhmm("0530"),
+            timezone_name="UTC",
+        )
+    await _tick(kernel, home, at + 60)
+    assert len(seams.calls["prepare"]) == 1
+    assert len(kernel.reboots) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_schedule_is_not_an_unlimited_gap(
+    home: Path, seams
+) -> None:
+    path = _enable(home)
+    kernel = _Kernel(home, next_start=None, schedule_reliable=False)
+    assert await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0)) is None
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    assert window.read_settings(path)["pending"]["reason"] == "scheduler_unavailable"
+
+
+def test_the_scheduler_reports_an_unreadable_task_file(home: Path) -> None:
+    """The real scheduler: a broken task file is "unknown", never "nothing due"."""
+
+    from orchestrator.scheduler import TaskScheduler
+
+    home.mkdir(parents=True, exist_ok=True)
+    tasks_path = home / "tasks.json"
+    tasks_path.write_text("{ this is not json", encoding="utf-8")
+    scheduler = TaskScheduler(tasks_path, home / "state.json", [], 0, timezone_name="UTC")
+    next_start, reliable, reason = scheduler.idle_estimate()
+    assert (next_start, reliable) == (None, False)
+    assert reason == "scheduler_unavailable"
+
+
+def test_the_real_scheduler_distinguishes_empty_from_unreadable(home: Path) -> None:
+    """The reviewer's case: a heartbeat two minutes out, then an unreadable file."""
+
+    from orchestrator.scheduler import TaskScheduler
+
+    home.mkdir(parents=True, exist_ok=True)
+    now = window.time.time()
+    tasks_path = home / "tasks.json"
+    tasks_path.write_text(
+        '{"heartbeats": [{"id": "probe", "agent": "probe", "interval_seconds": 180,'
+        ' "enabled": true}], "crons": [], "nudges": []}',
+        encoding="utf-8",
+    )
+    scheduler = TaskScheduler(tasks_path, home / "state.json", [], 0, timezone_name="UTC")
+    scheduler._startup_recovery_pending = False
+    scheduler.state.setdefault("heartbeats", {})["probe"] = now - 60
+    next_start, reliable, reason = scheduler.idle_estimate(now=now)
+    assert reliable is True and reason == ""
+    assert next_start is not None and next_start > now + 60
+
+    tasks_path.write_text("{ broken", encoding="utf-8")
+    unread = scheduler.idle_estimate(now=now)
+    assert unread == (None, False, "scheduler_unavailable")
+    # The legacy estimate answers "nothing scheduled", which is exactly the
+    # unlimited gap an automatic upgrade must never believe.
+    assert scheduler.next_start_estimate(now=now) is None
+
+
+def test_the_scheduler_reports_a_readable_schedule_as_reliable(home: Path) -> None:
+    from orchestrator.scheduler import TaskScheduler
+
+    home.mkdir(parents=True, exist_ok=True)
+    scheduler = TaskScheduler(
+        home / "tasks.json", home / "state.json", [], 0, timezone_name="UTC"
+    )
+    next_start, reliable, reason = scheduler.idle_estimate()
+    assert reliable is True and reason == ""
+    assert next_start is not None
+
+
 @pytest.mark.asyncio
 async def test_the_watcher_stops_when_cancelled(home: Path, seams, monkeypatch) -> None:
     task = asyncio.create_task(window.watch(_Kernel(home, next_start=None)))
@@ -526,6 +816,30 @@ async def test_status_shows_window_timezone_and_last_result(home: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_status_shows_the_pending_reboot_and_its_live_phase(home: Path) -> None:
+    runtime = _FakeRuntime(home=home)
+    await autoupdate_command.autoupdate_command(
+        runtime, _update(), _context("0010", "0530")
+    )
+    at = _epoch(2026, 12, 2, 1, 0)
+    _pending_ledger(home, at=at)
+    _reboot_receipt(
+        home,
+        request_key="autoupdate:2026-12-02",
+        status="running",
+        phase="stopping_targets",
+    )
+    runtime.sent.clear()
+    await autoupdate_command.autoupdate_command(runtime, _update(), _context())
+    text = runtime.sent[-1]
+    assert ui_language.tr(
+        "autoupdate.status.reboot_phase", locale="en", phase="stopping_targets"
+    ) in text
+    # The last result says "waiting", it does not claim the upgrade finished.
+    assert "waiting for that reboot to finish" in text
+
+
+@pytest.mark.asyncio
 async def test_off_turns_it_off_and_keeps_the_window(home: Path) -> None:
     runtime = _FakeRuntime(home=home)
     await autoupdate_command.autoupdate_command(
@@ -572,6 +886,11 @@ def test_receipt_text_exists_in_every_locale() -> None:
         "autoupdate.usage",
         "autoupdate.boundary",
         "autoupdate.result.completed",
+        "autoupdate.result.reboot_pending",
+        "autoupdate.result.reboot_unconfirmed",
+        "autoupdate.result.up_to_date",
+        "autoupdate.result.up_to_date_unconfirmed",
+        "autoupdate.status.reboot_phase",
         "autoupdate.result.refused_core_version",
         "autoupdate.result.skipped",
         "autoupdate.skip.no_idle_window",
