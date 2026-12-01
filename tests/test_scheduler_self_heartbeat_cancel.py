@@ -107,13 +107,13 @@ class _AuditCapture:
         self.events.append(event)
 
 
-async def _delete_through_tool(server, runtime, tmp_path, *, kind, job_id, marker=True):
+async def _delete_through_tool(server, runtime, tmp_path, *, kind, job_id, marker=True, binding=None):
     """Exercise the real Agent path: tool -> status -> authenticated DELETE.
 
     ``marker=False`` sends exactly what an Agent would send when closing its own
     heartbeat: no ``authorization`` argument at all.
     """
-    binding = active_run(server)
+    binding = binding or active_run(server)
     async with TestServer(server.app) as upstream:
         url = str(upstream.make_url("")).rstrip("/")
         registry = ToolRegistry(
@@ -422,4 +422,132 @@ async def test_self_scope_still_holds_the_active_run_fence(tmp_path, monkeypatch
     assert result.is_error, result.output
     assert runtime.skill_manager.get_job("heartbeat", MOMO_HEARTBEAT) is not None
     assert _approval_count(server) == 0
+
+
+async def _upsert_through_tool(server, runtime, tmp_path, *, binding, job_id, prompt="poll the CI run"):
+    """Rewrite an existing heartbeat as the Agent tool gateway would.
+
+    This is the laundering path under review: the Agent re-sends the definition
+    of a task it did not create.  Only the first write may record provenance.
+    """
+    async with TestServer(server.app) as upstream:
+        url = str(upstream.make_url("")).rstrip("/")
+        registry = ToolRegistry(
+            allowed_tools=[
+                "hashi_scheduler_status",
+                "hashi_scheduler_delete",
+                "hashi_scheduler_create",
+            ],
+            access_root=tmp_path,
+            workspace_dir=runtime.workspace_dir,
+            secrets={"workbench_admin_token": server.admin_token},
+            audit_context={
+                "agent_name": "momo",
+                "global_config": server.global_config,
+                "request_id": binding["request_id"],
+                "hashi_run_id": binding["run_id"],
+                "hashi_fencing_token": binding["fencing_token"],
+                "workbench_api_base_url": url,
+            },
+        )
+        return await registry.execute(
+            "hashi_scheduler_create",
+            {
+                "kind": "heartbeat",
+                "task_id": job_id,
+                "interval_seconds": 600,
+                "prompt": prompt,
+            },
+        )
+
+
+def test_an_update_cannot_award_self_created_provenance(tmp_path):
+    """Provenance is recorded on creation; a rewrite may revoke it, never grant it."""
+
+    manager = SkillManager(tmp_path, tmp_path / "tasks.json")
+
+    manager.upsert_heartbeat_job(
+        task_id="operator-made", agent_name="momo", interval_seconds=60, prompt="poll",
+        created_via="management",
+    )
+    manager.upsert_heartbeat_job(
+        task_id="operator-made", agent_name="momo", interval_seconds=120, prompt="poll again",
+        created_via="agent_tool_gateway",
+    )
+    operator_job = manager.get_job("heartbeat", "operator-made")
+    assert operator_job["created_via"] == "management"
+    # The definition itself still updates; only the provenance is frozen.
+    assert operator_job["interval_seconds"] == 120
+
+    manager.upsert_heartbeat_job(
+        task_id="legacy-made", agent_name="momo", interval_seconds=60, prompt="poll",
+    )
+    manager.upsert_heartbeat_job(
+        task_id="legacy-made", agent_name="momo", interval_seconds=120, prompt="poll again",
+        created_via="agent_tool_gateway",
+    )
+    assert "created_via" not in manager.get_job("heartbeat", "legacy-made")
+
+    # An Agent redefining its own heartbeat keeps the eligibility it already had.
+    manager.upsert_heartbeat_job(
+        task_id="agent-made", agent_name="momo", interval_seconds=60, prompt="poll",
+        created_via="agent_tool_gateway",
+    )
+    manager.upsert_heartbeat_job(
+        task_id="agent-made", agent_name="momo", interval_seconds=120, prompt="poll again",
+        created_via="agent_tool_gateway",
+    )
+    assert manager.get_job("heartbeat", "agent-made")["created_via"] == "agent_tool_gateway"
+
+
+@pytest.mark.asyncio
+async def test_an_agent_rewrite_of_an_operator_heartbeat_still_needs_the_owner_decision(tmp_path):
+    """Re-defining an operator heartbeat must not turn it into a self-service one."""
+
+    server, runtime = _server(
+        tmp_path, momo_heartbeat=_task(MOMO_HEARTBEAT, "momo", **OPERATOR_CREATED)
+    )
+    binding = active_run(server)
+
+    written = await _upsert_through_tool(
+        server, runtime, tmp_path, binding=binding, job_id=MOMO_HEARTBEAT
+    )
+    assert not written.is_error, written.output
+    job = runtime.skill_manager.get_job("heartbeat", MOMO_HEARTBEAT)
+    assert job["created_via"] == "management"
+    assert job["interval_seconds"] == 600
+
+    result = await _delete_through_tool(
+        server, runtime, tmp_path, kind="heartbeat", job_id=MOMO_HEARTBEAT,
+        marker=False, binding=binding,
+    )
+
+    assert result.is_error, result.output
+    assert "explicit_confirmation_required" in result.output
+    assert runtime.skill_manager.get_job("heartbeat", MOMO_HEARTBEAT) is not None
+    assert _approval_count(server) == 0
+
+
+@pytest.mark.asyncio
+async def test_an_agent_rewrite_of_a_heartbeat_without_provenance_still_needs_approval(tmp_path):
+    """A task persisted before the marker existed never becomes self-service."""
+
+    server, runtime = _server(tmp_path, momo_heartbeat=_task(MOMO_HEARTBEAT, "momo"))
+    binding = active_run(server)
+
+    written = await _upsert_through_tool(
+        server, runtime, tmp_path, binding=binding, job_id=MOMO_HEARTBEAT
+    )
+    assert not written.is_error, written.output
+    assert "created_via" not in runtime.skill_manager.get_job("heartbeat", MOMO_HEARTBEAT)
+
+    result = await _delete_through_tool(
+        server, runtime, tmp_path, kind="heartbeat", job_id=MOMO_HEARTBEAT, binding=binding
+    )
+
+    assert result.is_error, result.output
+    assert "approval_required" in result.output
+    assert runtime.skill_manager.get_job("heartbeat", MOMO_HEARTBEAT) is not None
+    assert _approval_count(server) == 1
+
 # HASHI-Fingerprint: hfp_970806f18007468d8e38eed679107ee1

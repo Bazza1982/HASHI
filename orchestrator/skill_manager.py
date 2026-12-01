@@ -29,7 +29,7 @@ from orchestrator.her_v2.request_policy import (
     job_effort_policy,
 )
 from orchestrator.job_ownership import ownership_mismatch_label
-from orchestrator.scheduler_self_scope import CREATED_VIA_FIELD
+from orchestrator.scheduler_self_scope import CREATED_VIA_FIELD, CREATED_VIA_MANAGEMENT
 from orchestrator.timezone_policy import (
     UTC_TIMEZONE_NAME,
     canonical_timezone_name,
@@ -1625,13 +1625,17 @@ class SkillManager:
                 "updated_at": now,
             }
         )
-        # Provenance for the self-scope cancellation policy: it records who wrote
-        # this definition, so an operator-created heartbeat can never be mistaken
-        # for one the Agent created.  Repeated writes overwrite it, so an
-        # operator taking the task over resets the self-scope eligibility.
+        # Provenance for the self-scope cancellation policy: records who created
+        # this heartbeat, so an operator-created one can never be mistaken for
+        # one the Agent created.  Only the first write may award it: an update to
+        # an existing task can revoke eligibility (an operator taking the task
+        # over) but never grant it, otherwise an Agent could launder a
+        # management-created or pre-marker heartbeat into self-scope just by
+        # rewriting its definition.
         provenance = str(created_via or "").strip()
         if provenance:
-            job[CREATED_VIA_FIELD] = provenance
+            if existing is None or provenance == CREATED_VIA_MANAGEMENT:
+                job[CREATED_VIA_FIELD] = provenance
         if loop_meta is not None:
             if not isinstance(loop_meta, dict):
                 raise ValueError("loop_meta must be an object")
