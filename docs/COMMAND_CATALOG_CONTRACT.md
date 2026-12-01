@@ -191,6 +191,16 @@ one. Omitting `panel_scope` keeps every older caller unchanged, and a backend
 that predates this field simply ignores it, so the two sides can be upgraded in
 either order.
 
+### Windows host power status
+
+The Windows host power commands share one instance countdown record. An
+unconfirmed request reports an unknown outcome and blocks another schedule.
+If the system call finishes without a definitive result, the protection
+window starts at the recorded finish time and covers the full requested
+countdown plus a timing margin. A claim without a usable finish time remains
+unconfirmed until there is reliable evidence that it belongs to an earlier
+host boot. An unconfirmed record does not authorize a cancellation.
+
 ### Choosing an Agent to carry an instance command
 
 The panels run an instance command through the command channel of one Agent,

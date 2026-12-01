@@ -317,6 +317,26 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
     "start": _simple(SCOPE_GLOBAL, "lifecycle"),
     "hashideploy": _simple(SCOPE_GLOBAL, "ops"),
     "hibernate": _simple(SCOPE_GLOBAL, "host", danger=True),
+    # Host power: restart/shut down the *machine*, never HASHI itself.  These
+    # are instance-wide only, and they deliberately carry no confirm dialog:
+    # the protection is the short, cancellable ``shutdown /t`` countdown that
+    # ``orchestrator/commands/pc_power.py`` schedules before anything happens.
+    "pcreboot": CommandScopeSpec(
+        scope=SCOPE_GLOBAL,
+        panel_category="host",
+        global_actions=(
+            _a("invoke", "/pcreboot", label="panel.action.pcreboot.global_invoke"),
+            _a("cancel", "/pcreboot cancel", label="panel.action.pcreboot.global_cancel"),
+        ),
+    ),
+    "pcshutdown": CommandScopeSpec(
+        scope=SCOPE_GLOBAL,
+        panel_category="host",
+        global_actions=(
+            _a("invoke", "/pcshutdown", label="panel.action.pcshutdown.global_invoke"),
+            _a("cancel", "/pcshutdown cancel", label="panel.action.pcshutdown.global_cancel"),
+        ),
+    ),
     "restart": _simple(SCOPE_GLOBAL, "ops", danger=True),
     "sleep": _simple(SCOPE_GLOBAL, "host", danger=True),
     "wol": _simple(SCOPE_GLOBAL, "host"),
