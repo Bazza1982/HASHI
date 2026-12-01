@@ -516,6 +516,40 @@ function Invoke-SelfTestPhase {
 
     $selfElevated = Test-SelfElevated
     Add-Check 'ST9' 'elevation of THIS shell is known' 'pass' ("elevated = " + $selfElevated)
+
+    $acceptedAt = [datetime]::Parse('2026-12-01T10:00:00')
+    $expect = [pscustomobject]@{
+        action = 'shutdown'
+        scheduled_at = $acceptedAt.ToString('o')
+        planned_at = $acceptedAt.AddSeconds(30).ToString('o')
+    }
+    $events = @(
+        [pscustomobject]@{ id = 1074; time = $acceptedAt.AddSeconds(-55).ToString('o'); text = 'Hashi /pcshutdown' }
+        [pscustomobject]@{ id = 13; time = $acceptedAt.AddSeconds(-27).ToString('o'); text = '' }
+        [pscustomobject]@{ id = 12; time = $acceptedAt.AddSeconds(-6).ToString('o'); text = '' }
+        [pscustomobject]@{ id = 1074; time = $acceptedAt.ToString('o'); text = 'Hashi /pcshutdown' }
+    )
+
+    $cancelled = Get-PowerTransitionVerdict -Expectation $expect -Events $events -BootTime $acceptedAt.AddSeconds(-6)
+    if (($cancelled.outcome -eq 'fail') -and ($null -eq $cancelled.order_at) -and ($null -eq $cancelled.down_at)) {
+        Add-Check 'ST10' 'a cancelled 30s shutdown cannot claim a previous power cycle' 'pass' $cancelled.detail
+    } else {
+        Add-Check 'ST10' 'a cancelled 30s shutdown cannot claim a previous power cycle' 'fail' $cancelled.detail
+    }
+
+    $downAt = $acceptedAt.AddSeconds(31)
+    $bootAt = $downAt.AddHours(3)
+    $events += @(
+        [pscustomobject]@{ id = 13; time = $downAt.ToString('o'); text = '' }
+        [pscustomobject]@{ id = 12; time = $bootAt.ToString('o'); text = '' }
+    )
+    $completed = Get-PowerTransitionVerdict -Expectation $expect -Events $events -BootTime $bootAt
+    if (($completed.outcome -eq 'pass') -and ($completed.order_at -eq $acceptedAt) -and
+        ($completed.down_at -eq $downAt) -and ($completed.boot_from_log -eq $bootAt)) {
+        Add-Check 'ST11' 'a completed 30s shutdown uses its own order, shutdown, and delayed boot' 'pass' $completed.detail
+    } else {
+        Add-Check 'ST11' 'a completed 30s shutdown uses its own order, shutdown, and delayed boot' 'fail' $completed.detail
+    }
 }
 
 function Invoke-PreflightPhase {
@@ -1087,11 +1121,12 @@ function Get-PowerTransitionVerdict {
 
     # The order lands inside [recorded acceptance - 60s, due + 120s]: clock
     # rounding and a shutdown.exe still arming itself sit inside that band.
-    # The machine going down lands inside [due - 60s, due + 300s]: a Windows
-    # that takes its time - and nothing longer - is still this round.
+    # The shutdown window allows variance around the due time, but a prior
+    # cycle cannot be ours even when a short countdown makes the windows overlap.
     $from = $scheduledAt.AddSeconds(-60)
     $to = $plannedAt.AddSeconds(120)
     $downFrom = $plannedAt.AddSeconds(-60)
+    if ($downFrom -lt $scheduledAt) { $downFrom = $scheduledAt }
     $downTo = $plannedAt.AddSeconds(300)
     # Every comment of ours in the window, oldest first. More than one can sit
     # on disk: an earlier cycle of the same action leaves one behind, and a
@@ -1144,15 +1179,15 @@ function Get-PowerTransitionVerdict {
     if (@($downs).Count -eq 0) {
         if (@($unexpected).Count -gt 0) {
             return [pscustomobject]@{
-                outcome = 'fail'; order_at = $firstOrderAt; down_at = $null; boot_from_log = $null
+                outcome = 'fail'; order_at = $null; down_at = $null; boot_from_log = $null
                 detail  = ('evidence insufficient: the machine went down unexpectedly (' +
                            ((@($unexpected) | ForEach-Object { $_.ToString('o') }) -join ',') +
                            ', ids 41/6008) - that is a power loss or a bugcheck, not this round''s clean ' + $action)
             }
         }
         return [pscustomobject]@{
-            outcome = 'fail'; order_at = $firstOrderAt; down_at = $null; boot_from_log = $null
-            detail  = ('evidence insufficient: "' + $marker + '" was ordered at ' + $firstOrderAt.ToString('o') +
+            outcome = 'fail'; order_at = $null; down_at = $null; boot_from_log = $null
+            detail  = ('evidence insufficient: this "' + $marker + '" round was accepted at ' + $scheduledAt.ToString('o') +
                        ' and due at ' + $plannedAt.ToString('o') + ', but no shutdown event (6006/13) falls in ' +
                        $downFrom.ToString('o') + ' .. ' + $downTo.ToString('o') +
                        '. A later boot caused by something else is not this round''s action')
@@ -1262,15 +1297,17 @@ function Get-PowerTransitionVerdict {
 
     $downAt = (@($downs) | Sort-Object)[0]
 
-    # ...and a boot has to follow that shutdown. No upper bound: the operator
-    # may power the machine back on hours later by hand.
+    # Allow the existing log-time tolerance around the shutdown, with this
+    # round's acceptance as the earliest boot. Manual boots have no upper bound.
+    $bootFrom = $downAt.AddSeconds(-2)
+    if ($bootFrom -lt $scheduledAt) { $bootFrom = $scheduledAt }
     $boots = @()
     foreach ($row in $rows) {
         if (@(12, 6005, 6009) -notcontains $row.id) { continue }
         $at = $null
         try { $at = [datetime]::Parse([string]$row.time) } catch { $at = $null }
         if ($null -eq $at) { continue }
-        if ($at -lt $downAt.AddSeconds(-2)) { continue }
+        if ($at -lt $bootFrom) { continue }
         $boots += $at
     }
     if (@($boots).Count -eq 0) {
@@ -1283,7 +1320,7 @@ function Get-PowerTransitionVerdict {
 
     if ($null -ne $BootTime) {
         $bootAt = [datetime]$BootTime
-        if ($bootAt -lt $downAt.AddSeconds(-2)) {
+        if ($bootAt -lt $bootFrom) {
             return [pscustomobject]@{
                 outcome = 'fail'; order_at = $orderAt; down_at = $downAt; boot_from_log = $bootFromLog
                 detail  = ('the recorded boot time ' + $bootAt.ToString('o') + ' is before this round''s shutdown at ' +
