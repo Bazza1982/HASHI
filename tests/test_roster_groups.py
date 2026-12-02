@@ -150,6 +150,7 @@ class _StubApi:
             types.SimpleNamespace(name=name) for name in self._agents
         ]
         self._v1_owner_id = lambda request: "owner"
+        self._check_admin_auth = lambda request: True
 
     _roster_group_store = WorkbenchApiServer._roster_group_store
     _roster_group_failure = staticmethod(WorkbenchApiServer._roster_group_failure)
@@ -181,6 +182,7 @@ async def test_handlers_read_and_write_groups(tmp_path):
     assert get_response.status == 200
     assert await _body(get_response) == {
         "ok": True, "schema_version": 1, "revision": 0, "groups": [], "ungrouped_members": [],
+        "can_write": True,
     }
 
     put_response = await _StubApi.handle_v1_roster_groups_put(
@@ -230,4 +232,33 @@ async def test_handlers_require_an_owner(tmp_path):
         stub, make_mocked_request("GET", "/api/v1/roster/groups")
     )
     assert response.status == 401
+
+
+@pytest.mark.asyncio
+async def test_writes_require_an_instance_administrator(tmp_path):
+    """A caller without the instance administrator credential may read, not write."""
+
+    stub = _StubApi(tmp_path)
+    stub._check_admin_auth = lambda request: False
+
+    get_response = await _StubApi.handle_v1_roster_groups_get(
+        stub, make_mocked_request("GET", "/api/v1/roster/groups")
+    )
+    assert get_response.status == 200
+    assert (await _body(get_response))["can_write"] is False
+
+    refused = await _StubApi.handle_v1_roster_groups_put(
+        stub,
+        _json_request("PUT", _payload(0, [{"id": "g", "name": "Research", "members": ["yun"]}])),
+    )
+    assert refused.status == 403
+    assert (await _body(refused))["error_code"] == "roster_admin_required"
+
+    # Nothing was written: the revision is still 0 and the groups are still empty.
+    after = await _StubApi.handle_v1_roster_groups_get(
+        stub, make_mocked_request("GET", "/api/v1/roster/groups")
+    )
+    body = await _body(after)
+    assert body["revision"] == 0
+    assert body["groups"] == []
 # HASHI-Fingerprint: hfp_bf66a6acad474b9c9c0146e6c9af1c1d

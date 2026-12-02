@@ -92,9 +92,36 @@ delete somebody's group assignment without telling either side.
 One document per instance, guarded by one in-process lock. The document is
 display state only; it is not a scheduler or Agent configuration input.
 
+## Authorization
+
+Reading is owner-scoped, like the rest of `/api/v1`.
+
+Writing is an **instance-administrator** action, because every frontend of this
+instance reads the same document. The write path reuses the instance's existing
+administrator judgement (`_check_admin_auth`): the enterprise administrator role
+on a governed profile, the configured administrator token otherwise, and — on a
+personal instance with no administrator token configured — the owner who already
+passed the `/api/v1` authentication.
+
+A caller that fails that check is refused with:
+
+| Status | `error_code` | Meaning |
+| --- | --- | --- |
+| 403 | `roster_admin_required` | This credential may not change the instance's groups |
+
+`GET` therefore reports `can_write` so a caller can disable its controls instead
+of discovering the refusal on save:
+
+```json
+{ "ok": true, "schema_version": 1, "revision": 3, "groups": [],
+  "ungrouped_members": [], "can_write": true }
+```
+
 ## Compatibility
 
 Workbench treats this contract as optional: a connection whose instance does not
 answer `GET /api/v1/roster/groups` must keep using Workbench-owned groups and
 say so, rather than showing a silently empty group list. Choosing "HASHI
-groups" against such an instance is refused with a readable reason.
+groups" against such an instance is refused with a readable reason, and the
+previous choice is kept. A `can_write` of `false` is refused the same way
+(`group_source_instance_admin_required` on the Workbench side).
