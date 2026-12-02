@@ -223,6 +223,284 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
         )
         self.assertEqual(resp_tg.status, 400)
 
+    def _stored_message_context(self, message_id: str, session_id: str) -> dict:
+        owner = SessionStore.owner_id_for(self.global_config)
+        msg = self.session_store.get_message(
+            message_id, session_id=session_id, owner_id=owner
+        )
+        return msg["message_context"]
+
+    async def _post_notify(self, payload: dict):
+        return await self.client.post(
+            "/api/admin/notify",
+            json=payload,
+            headers={"X-Admin-Token": "test-admin-secret"},
+        )
+
+    async def test_workbench_only_text_defaults_to_markdown(self):
+        markdown_text = (
+            "**已核对 MSI 三项服务**\n"
+            "- `gateway` 正常\n"
+            "- `simulmt` 正常\n"
+            "- `gallery` 正常"
+        )
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": markdown_text,
+                "workbench_only": True,
+                "publication_id": "wb-markdown-default-1",
+            }
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        context = self._stored_message_context(body["message_id"], body["session_id"])
+        self.assertEqual(context["content_format"], "markdown")
+        blocks = context["frontend_presentation"]["content_blocks"]
+        self.assertEqual(blocks[0]["format"], "markdown")
+        self.assertEqual(blocks[0]["text"], markdown_text)
+
+    async def test_workbench_only_text_can_opt_back_into_plain_text(self):
+        plain_text = "**原文保留**\n- 这一段要按纯文本显示"
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": plain_text,
+                "workbench_only": True,
+                "publication_id": "wb-plain-explicit-1",
+                "content_format": "plain-text",
+            }
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        context = self._stored_message_context(body["message_id"], body["session_id"])
+        self.assertEqual(context["content_format"], "plain-text")
+        blocks = context["frontend_presentation"]["content_blocks"]
+        self.assertEqual(blocks[0]["format"], "plain")
+        self.assertEqual(blocks[0]["text"], plain_text)
+
+    async def test_system_notice_stays_plain_text_even_when_markdown_requested(self):
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "message_key": "api.restart.completed",
+                "message_args": {"instance": "HASHI"},
+                "workbench_only": True,
+                "publication_id": "wb-restart-receipt-1",
+                "content_format": "markdown",
+            }
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        context = self._stored_message_context(body["message_id"], body["session_id"])
+        self.assertEqual(context["content_format"], "plain-text")
+        blocks = context["frontend_presentation"]["content_blocks"]
+        self.assertEqual(blocks[0]["format"], "plain")
+
+    async def test_retry_without_content_format_keeps_legacy_plain_text_notice(self):
+        from orchestrator.frontend_projection import build_frontend_presentation_context
+
+        text = "**旧版发布器写入的纯文本回执**\n- 升级前就已经发布"
+        pub = "wb-legacy-plain-1"
+        owner = SessionStore.owner_id_for(self.global_config)
+        session = self.session_store.resolve_primary_session(
+            owner_id=owner, agent_id="agent7", establish=True
+        )
+        seeded = self.session_store.append_presentation_message(
+            session_id=session["session_id"],
+            owner_id=owner,
+            agent_id="agent7",
+            role="assistant",
+            text=text,
+            source="frontend.runtime_notice",
+            idempotency_key=f"workbench:workbench:publication:{pub}",
+            content_format="plain-text",
+            presentation_channel="notification",
+            history_eligible=False,
+            message_context=build_frontend_presentation_context(
+                text=text,
+                content_format="plain-text",
+                presentation_channel="notification",
+                message_context=None,
+            ),
+            outbox=True,
+            delivery_route={},
+        )
+        seeded_context = self._stored_message_context(
+            seeded["message_id"], seeded["session_id"]
+        )
+        self.assertEqual(seeded_context["content_format"], "plain-text")
+
+        # A pre-upgrade publisher never sent content_format: its retry must
+        # replay the stored row instead of conflicting on the new default.
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": text,
+                "workbench_only": True,
+                "publication_id": pub,
+            }
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        self.assertEqual(body["message_id"], seeded["message_id"])
+        self.assertEqual(body["delivery_event_id"], seeded["delivery_event_id"])
+        replayed = self._stored_message_context(body["message_id"], body["session_id"])
+        self.assertEqual(replayed["content_format"], "plain-text")
+        self.assertEqual(
+            replayed["frontend_presentation"]["content_blocks"][0]["format"], "plain"
+        )
+
+        # An explicit format change or changed body still conflicts.
+        resp_flip = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": text,
+                "workbench_only": True,
+                "publication_id": pub,
+                "content_format": "markdown",
+            }
+        )
+        self.assertEqual(resp_flip.status, 409)
+        resp_body = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": text + "（改过正文）",
+                "workbench_only": True,
+                "publication_id": pub,
+            }
+        )
+        self.assertEqual(resp_body.status, 409)
+
+    async def test_explicit_null_content_format_is_rejected_before_publish(self):
+        for index, raw_format in enumerate((None, 123)):
+            text = f"显式非法格式不该被发布 {index}"
+            resp = await self._post_notify(
+                {
+                    "agent": "agent7",
+                    "text": text,
+                    "workbench_only": True,
+                    "publication_id": f"wb-bad-format-{index}",
+                    "content_format": raw_format,
+                }
+            )
+            self.assertEqual(resp.status, 400)
+            body = await resp.json()
+            self.assertIn("content_format", body["error"])
+            conn = sqlite3.connect(self.db_path)
+            try:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE text = ?", (text,)
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(count, 0)
+
+    async def test_invalid_content_format_is_rejected(self):
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": "hi",
+                "workbench_only": True,
+                "publication_id": "wb-bad-format-1",
+                "content_format": "html",
+            }
+        )
+        self.assertEqual(resp.status, 400)
+        body = await resp.json()
+        self.assertFalse(body["ok"])
+        self.assertIn("content_format", body["error"])
+        self.assertEqual(self.runtime.telegram_calls, [])
+
+    def _stored_message_text(self, message_id: str, session_id: str) -> str:
+        owner = SessionStore.owner_id_for(self.global_config)
+        msg = self.session_store.get_message(
+            message_id, session_id=session_id, owner_id=owner
+        )
+        for block in msg["content"]:
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                return text
+        self.fail("stored message has no text block")
+
+    async def test_system_receipt_does_not_adopt_stored_markdown_format(self):
+        # Learn the exact text a restart receipt renders to.
+        probe = await self._post_notify(
+            {
+                "agent": "agent7",
+                "message_key": "api.restart.completed",
+                "message_args": {"instance": "HASHI"},
+                "workbench_only": True,
+                "publication_id": "wb-receipt-probe-1",
+            }
+        )
+        self.assertEqual(probe.status, 200)
+        probe_body = await probe.json()
+        receipt_text = self._stored_message_text(
+            probe_body["message_id"], probe_body["session_id"]
+        )
+        self.assertTrue(receipt_text)
+        probe_context = self._stored_message_context(
+            probe_body["message_id"], probe_body["session_id"]
+        )
+        self.assertEqual(probe_context["content_format"], "plain-text")
+
+        # An ordinary Workbench notice already owns this publication id with
+        # byte-identical text, and was stored as Markdown.
+        shared_pub = "wb-receipt-vs-markdown-1"
+        published = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": receipt_text,
+                "workbench_only": True,
+                "publication_id": shared_pub,
+            }
+        )
+        self.assertEqual(published.status, 200)
+        published_body = await published.json()
+        published_context = self._stored_message_context(
+            published_body["message_id"], published_body["session_id"]
+        )
+        self.assertEqual(published_context["content_format"], "markdown")
+
+        # A system receipt that omits content_format must stay plain text: the
+        # stored Markdown row is a real format conflict, never a replay.
+        conflict = await self._post_notify(
+            {
+                "agent": "agent7",
+                "message_key": "api.restart.completed",
+                "message_args": {"instance": "HASHI"},
+                "workbench_only": True,
+                "publication_id": shared_pub,
+            }
+        )
+        self.assertEqual(conflict.status, 409)
+        self.assertFalse((await conflict.json())["ok"])
+
+        # Identical plain-text system receipts still retry safely.
+        retry_payload = {
+            "agent": "agent7",
+            "message_key": "api.restart.completed",
+            "message_args": {"instance": "HASHI"},
+            "workbench_only": True,
+            "publication_id": "wb-receipt-retry-1",
+        }
+        first = await self._post_notify(retry_payload)
+        self.assertEqual(first.status, 200)
+        first_body = await first.json()
+        again = await self._post_notify(retry_payload)
+        self.assertEqual(again.status, 200)
+        again_body = await again.json()
+        self.assertEqual(again_body["message_id"], first_body["message_id"])
+        again_context = self._stored_message_context(
+            again_body["message_id"], again_body["session_id"]
+        )
+        self.assertEqual(again_context["content_format"], "plain-text")
+        self.assertEqual(
+            again_context["frontend_presentation"]["content_blocks"][0]["format"],
+            "plain",
+        )
+
     async def test_invalid_audio_metadata_and_unauth_rejected_without_500(self):
         resp_unauth = await self.client.post(
             "/api/admin/notify",
@@ -268,3 +546,4 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+# HASHI-Fingerprint: hfp_a81ac7b59a4647558d73decd51d9e98d

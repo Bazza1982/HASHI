@@ -5376,6 +5376,37 @@ class SessionStore:
             raise SessionConflict("presentation publication has no delivery event")
         return {**self._message_dict(row), "delivery_event_id": str(event["event_id"])}
 
+    def stored_presentation_content_format(
+        self,
+        *,
+        session_id: str,
+        owner_id: str,
+        agent_id: str,
+        idempotency_key: str,
+    ) -> str | None:
+        """Read back the format frozen on an already committed publication.
+
+        Used by callers that omit the format so that retrying a notice written
+        by an older publisher replays the original row instead of conflicting
+        with it. Session and agent boundaries match the publish path.
+        """
+
+        session = self.get_session(session_id, owner_id=owner_id)
+        if session["agent_id"] != str(agent_id).lower():
+            raise SessionNotFound(session_id)
+        message_id = self._presentation_message_id(session_id, idempotency_key)
+        with self._lock, self._connection() as connection:
+            row = connection.execute(
+                "SELECT message_context_json FROM messages"
+                " WHERE message_id=? AND session_id=?",
+                (message_id, str(session_id)),
+            ).fetchone()
+        if row is None:
+            return None
+        context = _json_object(row["message_context_json"])
+        stored = str(context.get("content_format") or "").strip().casefold()
+        return stored or None
+
     def append_presentation_message(
         self,
         *,

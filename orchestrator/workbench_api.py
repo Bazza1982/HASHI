@@ -218,6 +218,8 @@ from orchestrator.voice_transcript_gate import state_after_transcription
 logger = logging.getLogger("BridgeU.WorkbenchAPI")
 _PRIMARY_SESSION_UNSET = object()
 _MAINTENANCE_FALLBACK_SECONDS = 300
+# Accepted `content_format` values for `/api/admin/notify` text replies.
+_ADMIN_NOTIFY_CONTENT_FORMATS = frozenset({"markdown", "plain-text"})
 
 
 def is_request_loopback(request) -> bool:
@@ -17708,6 +17710,39 @@ class WorkbenchApiServer:
                 locale=(normalize_locale(payload.get("ui_locale")) if origin else preferred_locale(runtime)),
                 **render_args,
             )
+        # Workbench renders Markdown for agent replies by default; callers may
+        # opt back into plain text explicitly. Rendered system notices
+        # (message_key receipts) stay plain text so machine-formatted restart
+        # and failure text is never reinterpreted as Markdown.
+        #
+        # A missing field and an explicit value are different requests: only an
+        # absent field may fall back to the stored format of an already
+        # published notice, so pre-upgrade publishers that never sent this
+        # field keep getting their original receipt instead of a 409.
+        content_format = "markdown"
+        content_format_supplied = "content_format" in payload
+        if content_format_supplied:
+            raw_content_format = payload.get("content_format")
+            if not isinstance(raw_content_format, str):
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "content_format must be 'markdown' or 'plain-text'",
+                    },
+                    status=400,
+                )
+            requested_format = raw_content_format.strip().casefold()
+            if requested_format not in _ADMIN_NOTIFY_CONTENT_FORMATS:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "content_format must be 'markdown' or 'plain-text'",
+                    },
+                    status=400,
+                )
+            content_format = requested_format
+        if message_key:
+            content_format = "plain-text"
         audio = payload.get("audio")
         surface = str(payload.get("surface") or "").strip().casefold()
         workbench_only = bool(payload.get("workbench_only")) or surface == "workbench"
@@ -17851,7 +17886,16 @@ class WorkbenchApiServer:
                     expected_context_generation=(
                         origin["context_generation"] if origin else None
                     ),
-                    content_format="plain-text",
+                    content_format=content_format,
+                    # Without an explicit format, a retry of an already
+                    # published ordinary notice keeps the format it was
+                    # stored with; new notices still default to Markdown.
+                    # System receipts (message_key) are pinned to plain text
+                    # and must never inherit a stored Markdown format: that
+                    # stays a genuine conflict, exactly as before.
+                    adopt_stored_content_format=(
+                        not content_format_supplied and not message_key
+                    ),
                     presentation_channel="notification",
                     frozen_delivery_route=freeze_run_delivery_route(
                         message_source_id="workbench",

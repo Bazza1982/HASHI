@@ -803,6 +803,7 @@ def publish_frontend_message(
     explicit_owner_id: str | None = None,
     explicit_session_id: str | None = None,
     content_format: str = "plain-text",
+    adopt_stored_content_format: bool = False,
     presentation_channel: str = "command",
     message_context: Mapping[str, Any] | None = None,
     expected_context_generation: int | None = None,
@@ -814,12 +815,6 @@ def publish_frontend_message(
         build_frontend_presentation_context,
     )
 
-    canonical_message_context = build_frontend_presentation_context(
-        text=text,
-        content_format=content_format,
-        presentation_channel=presentation_channel,
-        message_context=message_context,
-    )
     store = ensure_store(runtime)
     resolved_owner = owner_id(runtime, explicit_owner_id)
     normalized_surface = str(surface or "").strip().casefold()
@@ -837,6 +832,27 @@ def publish_frontend_message(
             channel_key=str(channel_key),
             explicit_session_id=explicit_session_id,
         )
+    publication_key = (
+        f"{normalized_surface}:{channel_key}:publication:{publication_id}"
+    )
+    if adopt_stored_content_format:
+        # A publisher that omits the format keeps the format already frozen on
+        # its committed notice, so a retry is an idempotent replay rather than
+        # a format conflict.
+        stored_format = store.stored_presentation_content_format(
+            session_id=session["session_id"],
+            owner_id=resolved_owner,
+            agent_id=runtime.name,
+            idempotency_key=publication_key,
+        )
+        if stored_format:
+            content_format = stored_format
+    canonical_message_context = build_frontend_presentation_context(
+        text=text,
+        content_format=content_format,
+        presentation_channel=presentation_channel,
+        message_context=message_context,
+    )
     from orchestrator.frontend_delivery import (
         configured_owner_mirror_destinations,
         freeze_run_delivery_route,
@@ -860,9 +876,7 @@ def publish_frontend_message(
         role=role,
         text=text,
         source=source,
-        idempotency_key=(
-            f"{normalized_surface}:{channel_key}:publication:{publication_id}"
-        ),
+        idempotency_key=publication_key,
         content_format=content_format,
         presentation_channel=presentation_channel,
         history_eligible=False,
