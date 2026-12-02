@@ -15,6 +15,10 @@ This section describes prepared source, not a published tag or installer.
 
 ### HERV3 OpenRouter batch path
 
+- Use [`/batch submit`, `status`, and `results`](docs/OPENROUTER_BATCH_API.md#user-entry-batch)
+  for asynchronous jobs without changing the realtime HERV3 route. A job ID
+  lets an operator check results later. [#326](https://github.com/Bazza1982/HASHI/pull/326)
+
 - Add an independent asynchronous OpenRouter `/api/v1/batches` path that
   submits the base model id (the Batch API selects the `:batch` variant),
   publishes per-model reasoning tiers with defaults, and keeps realtime
@@ -73,6 +77,18 @@ included since the v4 Beta, migration steps and publication limits.
 
 ### Added
 
+- Connect external coding agents with the [shadow inbox](docs/SHADOW_INBOX.md).
+  HASHI relays messages to a local inbox; the external agent runs its own
+  model and tools. A delivery acknowledgement is not a completed reply.
+  [#330](https://github.com/Bazza1982/HASHI/pull/330)
+- Let Workbench opt into [instance-owned display groups](docs/ROSTER_GROUPS_CONTRACT.md).
+  Workbench-owned groups remain the default, with no change to routing or
+  permissions. [#328](https://github.com/Bazza1982/HASHI/pull/328)
+- Send Workbench-only text or native voice without sending to Telegram. Text
+  replies use Markdown by default; explicit plain text and rendered system
+  receipts retain their plain-text behavior. See the [Workbench reply guide](docs/SHADOW_INBOX.md#4-reply-directly-to-workbench-post-apiadminnotify).
+  [#329](https://github.com/Bazza1982/HASHI/pull/329) ·
+  [#332](https://github.com/Bazza1982/HASHI/pull/332)
 - HAL context event `#rework_exhausted`: the takeover workflow HAL raises on the
   board transition that exhausts a card's rework round budget, with the same
   `where` conditions and card variables as `#whiteboard_stage`. One automatic

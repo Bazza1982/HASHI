@@ -37,6 +37,17 @@ Use /backend for selectable engines and /provider, /model, and /effort for
 the active route's settings. These menus reflect instance opt-ins and
 capabilities. This page intentionally does not duplicate a model/version list.
 
+The [shadow inbox](SHADOW_INBOX.md) is a local message relay for an external
+coding agent, not a model hosted by HASHI. The external agent owns its inbox
+watcher, execution and replies. A pure shadow configuration does not use PCM
+or a HASHI system prompt. The inbox acknowledgement confirms delivery, not task
+completion.
+
+HERV3 users with a supported OpenRouter configuration can submit asynchronous
+work with [`/batch`](OPENROUTER_BATCH_API.md#user-entry-batch). Submissions return
+a job ID; use `/batch status` and `/batch results` to follow it. Interactive
+turns still use the realtime route.
+
 ## TUI and messaging
 
 The built-in TUI is the reference terminal client. Telegram is optional;
@@ -56,6 +67,11 @@ desktop/web client using the authenticated HASHI Remote Workbench Gateway.
 HASHI does not install or update it. See [the integration boundary](WORKBENCH_NOTES.md)
 and [Shared Token setup](HASHI_REMOTE_SHARED_TOKEN.md). `hashi ui` is a
 compatibility launcher for an external client.
+
+Workbench owns its display groups by default. When configured to use
+[HASHI groups](ROSTER_GROUPS_CONTRACT.md), frontends connected to the same
+instance share that display order and membership. Writes are instance-admin
+only; display groups do not grant permissions or route work.
 
 ## Backend API and model Gateway
 
