@@ -25,6 +25,13 @@ from orchestrator.session_store import (
 
 logger = logging.getLogger("HASHI.RuntimeSession")
 _SHARED_PRIMARY_SURFACES = frozenset({"telegram", "workbench"})
+# Sources allowed to pin an explicit Workbench Session instead of the shared
+# primary one.  ``session-api`` is the authenticated Session API;
+# ``network-auto-resume`` is the outage recovery prompt, which must continue the
+# Session of the Run that failed rather than the primary conversation.
+_EXPLICIT_WORKBENCH_SESSION_SOURCES = frozenset(
+    {"session-api", "network-auto-resume"}
+)
 _INTERNAL_NON_CHAT_SOURCES = frozenset({"startup", "system", "session_reset"})
 AGENT_ACTIVITY_SURFACE = "agent-activity"
 AGENT_ACTIVITY_CHANNEL = "runs"
@@ -586,9 +593,17 @@ def resolve_request_session(
             raise SessionConflict("Agent activity Session changed during admission")
         if session.get("session_kind") != SESSION_KIND_AGENT_ACTIVITY:
             raise SessionConflict("Agent activity resolved to a conversation Session")
-    elif explicit_session_id is not None and surface == "workbench" and str(source or "").strip().casefold() == "session-api":
+    elif (
+        explicit_session_id is not None
+        and surface == "workbench"
+        and str(source or "").strip().casefold()
+        in _EXPLICIT_WORKBENCH_SESSION_SOURCES
+    ):
         # The authenticated Session API validates owner, Agent and generation.
         # Its selected Workbench view need not change the shared primary binding.
+        # ``network-auto-resume`` continues the Session its failed Run belonged
+        # to; sending that prompt to the shared primary conversation would put
+        # it in a conversation that never saw the work.
         session = store.resolve_session(
             owner_id=resolved_owner, agent_id=runtime.name, surface=surface,
             channel_key=channel_key, explicit_session_id=explicit_session_id,

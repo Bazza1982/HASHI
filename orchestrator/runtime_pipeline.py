@@ -4744,6 +4744,12 @@ async def handle_backend_error(
         )
         return
 
+    from orchestrator import network_auto_resume
+
+    failure_diagnostics = backend_failure_diagnostics(response)
+    await network_auto_resume.arm(
+        runtime, item, failure_fields, failure_diagnostics=failure_diagnostics
+    )
     runtime._mark_error(err_msg)
     runtime.error_logger.error(
         "Flex Backend error for %s (%s, source=%s, code=%s, retryable=%s, "
@@ -4758,7 +4764,6 @@ async def handle_backend_error(
         failure_fields.get("side_effects_possible", False),
         err_msg,
     )
-    failure_diagnostics = backend_failure_diagnostics(response)
     if failure_diagnostics:
         runtime.error_logger.error(
             "Backend failure diagnostics for %s: %s",

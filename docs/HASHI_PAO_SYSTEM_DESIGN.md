@@ -153,6 +153,22 @@ HERV3. PAO may store or forward a Model Provider preference through a typed
 Engine contract, but it must not absorb provider-specific request, thread, or
 reasoning semantics.
 
+### Recovery after a provider network failure
+
+After the Engine finishes its short retries and returns a network failure,
+PAO can keep one in-memory recovery wait per Agent. The timer checks the HTTP
+address recorded on the failed model POST, using the transport evidence carried
+by the terminal failure. Adapters retain that request when a stream ends
+early, a response body cannot be decoded, or the connection drops after
+successful HTTP headers. Later route changes do not change the recorded
+address. If the failure has no usable HTTP address, PAO delivers the normal
+error and skips the wait. The check sends no model payload or credentials.
+
+A reachable endpoint can trigger one recovery prompt in the original Session
+and context generation. The prompt asks the Agent to verify completed work
+before deciding whether to continue. A new user message or an explicit stop or
+Session reset cancels the wait. The original request is not replayed.
+
 ### 1.1 User-controlled model-capacity recovery (2026-10-27)
 
 PAO owns the cross-Engine policy and Codex outer execution boundary; HERV3

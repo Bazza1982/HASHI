@@ -1511,6 +1511,18 @@ async def _trace_provider_response(response: httpx.Response) -> None:
         state["http_status"] = response.status_code
 
 
+def _decode_provider_json(response: httpx.Response) -> Any:
+    """Keep the request on decode errors without changing their classification."""
+    try:
+        return response.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        try:
+            exc.request = response.request
+        except (AttributeError, RuntimeError):
+            pass  # A client without request metadata cannot prove its endpoint.
+        raise
+
+
 def _provider_http_failure_diagnostics(error: Exception) -> dict[str, Any]:
     """Preserve the complete HTTP request/response evidence for local audit."""
 
@@ -1658,7 +1670,7 @@ def _backend_failure_response(
     elif isinstance(error, MultimodalContractError):
         code = error.code
         description = str(error)
-    elif status is not None:
+    elif status is not None and status >= 400:
         stable_code = _stable_provider_error_code(response)
         if stable_code == "CONTEXT_CAPACITY_REJECTED":
             code = stable_code
@@ -5120,7 +5132,7 @@ class OpenRouterAdapter(BaseBackend):
             "tool_call_fragments": [],
             "assembly_snapshots": [],
         }
-        data = response.json()
+        data = _decode_provider_json(response)
         choices = data.get("choices") or []
         if not choices:
             return _APIResult(
@@ -5287,9 +5299,10 @@ class OpenRouterAdapter(BaseBackend):
         )
         if presend_timeout is not None:
             request_kwargs["timeout"] = presend_timeout
+        endpoint = self._chat_completions_url()
         async with self.client.stream(
             "POST",
-            self._chat_completions_url(),
+            endpoint,
             json=payload,
             headers=headers,
             **request_kwargs,
@@ -5304,9 +5317,7 @@ class OpenRouterAdapter(BaseBackend):
                 # Minimal OpenAI-compatible clients and deterministic test
                 # doubles may omit httpx's response.request metadata.  Error
                 # events still need a concrete request for HTTPStatusError.
-                stream_request = httpx.Request(
-                    "POST", self._chat_completions_url()
-                )
+                stream_request = httpx.Request("POST", endpoint)
             wire_evidence["request"] = _request_wire_evidence(
                 payload, stream_request
             )
@@ -5335,7 +5346,8 @@ class OpenRouterAdapter(BaseBackend):
                     data = json.loads(data_str)
                 except json.JSONDecodeError as exc:
                     error = httpx.RemoteProtocolError(
-                        "provider stream contained invalid JSON data"
+                        "provider stream contained invalid JSON data",
+                        request=stream_request,
                     )
                     raise _annotate_stream_exception(error, protocol_state) from exc
                 if not isinstance(data, Mapping):
@@ -5537,7 +5549,8 @@ class OpenRouterAdapter(BaseBackend):
 
         if not saw_done and not finish_reason:
             error = httpx.RemoteProtocolError(
-                "provider stream ended without a completion marker"
+                "provider stream ended without a completion marker",
+                request=stream_request,
             )
             raise _annotate_stream_exception(error, protocol_state)
         full_text = audio_transcript or "".join(text_chunks)
