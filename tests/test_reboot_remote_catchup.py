@@ -888,22 +888,18 @@ async def test_a_catch_up_nobody_can_read_never_restarts(tmp_path, monkeypatch):
     assert calls == []
 
 
-def test_the_notice_names_a_remote_that_did_not_follow(tmp_path):
-    """The operator's own reboot answer must carry the Remote problem."""
-
-    manager = _manager(tmp_path)
+def _failed_catch_up_notice(manager, *, request_key):
     record = manager.receipts.create(
         source="shirley",
         targets=["zelda"],
         display_names={"zelda": "Zelda"},
         mode="max",
-        request_key="catch-up-notice",
+        request_key=request_key,
     )
     _finish_with_catch_up(manager, record)
     settled_notice = manager._operation_projection(
         manager.receipts.get(record["id"])
     )["notice"]
-
     manager.receipts.update(
         record["id"],
         remote_restart={
@@ -914,14 +910,65 @@ def test_the_notice_names_a_remote_that_did_not_follow(tmp_path):
             "verified": False,
         },
     )
-    projected = manager._operation_projection(manager.receipts.get(record["id"]))
+    return manager._operation_projection(
+        manager.receipts.get(record["id"])
+    ), settled_notice
+
+
+def test_the_receipt_body_keeps_the_remote_problem_out_of_its_prose(tmp_path):
+    """The status-bar surface reads the projection, not a glued-on sentence."""
+
+    manager = _manager(tmp_path)
+    projected, settled_notice = _failed_catch_up_notice(
+        manager, request_key="catch-up-notice"
+    )
 
     # The reboot itself still succeeded; only the Remote fell behind.
     assert projected["status"] == "completed"
     assert "remote_restart_failed:remote_commit_mismatch" in projected["warnings"]
     assert projected["remote"]["status"] == "failed"
+    # ...and that is where a status-bar surface learns it from.
+    assert "remote_catch_up" not in projected["notice"]
+    assert "did not follow" not in projected["notice"]
+    # Neither does the prose keep claiming the Remote follows on its own.
+    assert "follows this reboot on its own" not in projected["notice"]
     assert projected["notice"] != settled_notice
-    assert "Remote" in projected["notice"]
+
+
+def test_a_transport_without_a_status_bar_still_names_the_remote(tmp_path):
+    """Telegram has nowhere else to say it, so its notice keeps the line."""
+
+    from orchestrator import reboot_ui
+
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="telegram-catch-up",
+    )
+    _finish_with_catch_up(manager, record)
+    manager.receipts.update(
+        record["id"],
+        remote_restart={
+            "status": "unconfirmed",
+            "reason": "remote_restart_pending_expired",
+            "target_commit": ADOPTED,
+            "verified": False,
+        },
+    )
+    settled = manager.receipts.get(record["id"])
+
+    telegram = reboot_ui.render_notice(settled, surface="telegram", locale="en")
+    workbench = reboot_ui.render_notice(settled, surface="workbench", locale="en")
+    default = reboot_ui.render_notice(settled, locale="en")
+
+    assert "Remote" in telegram and len(telegram) > len(workbench)
+    assert "did not" in telegram or "could not" in telegram
+    assert "remote_catch_up" not in workbench
+    # A caller that never names its surface keeps the old, complete text.
+    assert default == telegram
 
 
 def _pending_receipt(manager, tmp_path, *, key, queued_at):
@@ -1166,3 +1213,130 @@ async def test_a_hand_back_that_overruns_its_hold_does_not_restart_behind_a_read
     assert stored["remote_restart"]["status"] == "unconfirmed"
     assert stored["remote_restart"]["reason"] == "remote_restart_pending_expired"
 # HASHI-Fingerprint: hfp_5610e33fde284565bf7450f623e0c5a7
+
+
+
+def test_an_operator_retry_keeps_the_receipt_discoverable(tmp_path):
+    """A retry moves only the catch-up marker; discovery must follow it.
+
+    Without the marker's clock the operator's retry is invisible: the receipt's
+    last progress event is older than the discovery window, so a reload drops
+    the warning while the Remote is still behind.
+    """
+
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        origin={"surface": "workbench", "owner_id": "user:7"},
+        request_key="retry-discovery",
+    )
+    manager._finish(record, "succeeded")
+    finished = manager.receipts.get(record["id"])
+    old = time.time() - 900
+    manager.receipts.update(
+        record["id"],
+        finished_at=old,
+        progress=[
+            {**event, "created_at": old} for event in finished.get("progress") or ()
+        ],
+        remote_restart={
+            "status": "failed",
+            "reason": "remote_restart_pending_expired",
+            "target_commit": ADOPTED,
+            "verified": False,
+        },
+    )
+    assert manager.visible_operations(owner_id="user:7") == [], (
+        "an expired catch-up from long ago is not discovered"
+    )
+
+    # The operator presses the retry and the instance accepts it.
+    manager.receipts.update(
+        record["id"],
+        remote_restart={
+            "status": "pending",
+            "target_commit": ADOPTED,
+            "verified": False,
+            "queued_at": time.time(),
+        },
+    )
+
+    visible = manager.visible_operations(owner_id="user:7")
+    assert [operation["operation_id"] for operation in visible] == [record["id"]]
+    assert visible[0]["remote"]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_a_settled_retry_keeps_its_clock_and_stays_discoverable(
+    tmp_path, monkeypatch
+):
+    """Settling must refresh the clock a reader measures the promise by.
+
+    An operator retried a receipt older than the reboot's own age. The round the
+    retry queued then answers ``restarted / verified``. Replacing the marker
+    wholesale used to drop the catch-up clock, so the receipt left discovery the
+    moment it finally resolved and the page that stopped on the queued
+    ``pending`` could never see the recovery.
+    """
+
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        origin={"surface": "workbench", "owner_id": "user:7"},
+        request_key="settled-retry-clock",
+    )
+    manager._finish(record, "succeeded")
+    finished = manager.receipts.get(record["id"])
+    old = time.time() - 90000
+    manager.receipts.update(
+        record["id"],
+        finished_at=old,
+        progress=[
+            {**event, "created_at": old} for event in finished.get("progress") or ()
+        ],
+        remote_restart={
+            "status": "pending",
+            "target_commit": ADOPTED,
+            "verified": False,
+            "queued_at": time.time(),
+            "requested_by": "user:7",
+        },
+    )
+
+    async def fake_restart(self, record, *, target_commit):
+        return {
+            "status": "restarted",
+            "target_commit": target_commit,
+            "running_commit": target_commit,
+            "verified": True,
+            "old_pid": 11,
+            "new_pid": 22,
+        }
+
+    monkeypatch.setattr(RebootManager, "_restart_stale_remote", fake_restart)
+    await manager._apply_remote_restart(manager.receipts.get(record["id"]))
+
+    stored = manager.receipts.get(record["id"])
+    assert stored["remote_restart"]["status"] == "restarted"
+    assert stored["remote_restart"]["requested_by"] == "user:7"
+    assert stored["remote_restart"]["heartbeat_at"] >= time.time() - 30, (
+        "the settlement has to refresh the catch-up clock"
+    )
+    assert stored["remote_restart"]["queued_at"], "the queue time is kept"
+
+    visible = manager.visible_operations(owner_id="user:7")
+    assert [operation["operation_id"] for operation in visible] == [record["id"]], (
+        "the resolved retry stays discoverable so the warning can clear"
+    )
+    projection = visible[0]
+    assert projection["remote"]["status"] == "restarted"
+    assert projection["remote"]["catch_up_at"] > 0, (
+        "a reader needs the catch-up clock to bound its own observation"
+    )
+    assert projection["remote"]["catch_up_at"] <= time.time() + 1

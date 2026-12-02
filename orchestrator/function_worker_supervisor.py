@@ -2758,6 +2758,30 @@ class FunctionWorkerSupervisor:
                 if key in params
             }
             return self.kernel.reboot_manager.submit({**allowed, "agent_name": client.agent_name})
+        if method == "core.remote.catch_up":
+            # /remote restart cannot run on the Worker: the Remote manager lives
+            # in this instance's shared runtime, and the Worker only holds a
+            # facade. The Worker therefore asks Core, exactly like /reboot does,
+            # so the restart happens under the same audited supervision and the
+            # owner binding is decided here rather than by the caller.
+            handle = self.kernel._runtime_map().get(client.agent_name)
+            if handle is None or handle.client is not client:
+                raise FunctionWorkerProtocolError(
+                    "Remote catch-up request came from an inactive Worker"
+                )
+            owner = str(params.get("owner_id") or "").strip()
+            if not owner or len(owner) > 256:
+                raise ValueError("invalid Remote catch-up owner")
+            requested = params.get("operation_id")
+            if requested is not None:
+                if type(requested) is not str or not 0 < len(requested) <= 64:
+                    raise ValueError("invalid Remote catch-up operation")
+            manager = getattr(self.kernel, "reboot_manager", None)
+            if manager is None or not hasattr(manager, "request_remote_catch_up"):
+                return {"status": "refused", "reason": "remote_manager_unavailable"}
+            return await manager.request_remote_catch_up(
+                owner_id=owner, operation_id=(requested or None)
+            )
         if method == "core.telegram.summary":
             handle = self.kernel._runtime_map().get(client.agent_name)
             if handle is None or handle.client is not client:
