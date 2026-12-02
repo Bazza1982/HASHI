@@ -8,6 +8,7 @@ store, no second credential path and no second provider client.
 from __future__ import annotations
 
 import html
+from pathlib import Path
 
 from orchestrator import ui_language
 from orchestrator.batch_entry import (
@@ -196,22 +197,90 @@ def _chunks(text: str, limit: int) -> list[str]:
     return chunks or [text]
 
 
-async def _send_long(runtime, update, text: str) -> None:
-    """Deliver the whole answer, in as many messages as it needs."""
+async def _send_long(
+    runtime,
+    update,
+    text: str,
+    *,
+    path: str = "",
+    artifact_error: str = "",
+) -> None:
+    """Deliver the whole answer, in as many messages as it needs.
 
-    trailer = ""
+    A result longer than ``RESULT_DELIVERY_MAX`` is not trimmed to a preview:
+    the head is delivered in full and the receipt then names the saved record,
+    verified present on disk and with its size, so the tail is something the
+    person can actually fetch.  When that record could not be written the
+    receipt says so rather than pointing at a file that is not there.
+    """
+
+    inline = text
+    remaining = 0
     if len(text) > RESULT_DELIVERY_MAX:
-        cut = text.rfind("\n", 0, RESULT_DELIVERY_MAX)
-        cut = RESULT_DELIVERY_MAX if cut <= 0 else cut
-        text = text[:cut]
-        trailer = tr("results.truncated", chars=str(RESULT_DELIVERY_MAX))
-    chunks = _chunks(text, REPLY_CHUNK)
+        cut = _inline_cut(text, RESULT_DELIVERY_MAX)
+        inline = text[:cut]
+        remaining = len(text) - cut
+    chunks = _chunks(inline, REPLY_CHUNK)
     total = len(chunks)
     for index, chunk in enumerate(chunks, 1):
         header = "" if total == 1 else tr("results.part", index=str(index), total=str(total)) + "\n"
         await _send(runtime, update, header + chunk)
-    if trailer:
-        await _send(runtime, update, trailer)
+    if remaining:
+        await _send(runtime, update, _overflow_receipt(remaining, path, artifact_error))
+
+
+def _inline_cut(text: str, limit: int) -> int:
+    """Where the inline part ends, never inside an HTML tag.
+
+    Backing off to the previous newline used to be the rule, but a card whose
+    first line is a 100 000-character answer backed off to the title and
+    delivered nothing: the budget is spent where it is spent, and ``_chunks``
+    is what keeps fragments whole.
+    """
+
+    index = min(limit, len(text))
+    tag = text.rfind("<", 0, index)
+    if tag > 0 and text.find(">", tag, index) == -1:
+        index = tag
+    return max(index, 0)
+
+
+def _artifact_size(path: str) -> int | None:
+    """The saved record's size, or ``None`` when it cannot be read on disk."""
+
+    candidate = str(path or "").strip()
+    if not candidate:
+        return None
+    try:
+        file = Path(candidate)
+        if not file.is_file():
+            return None
+        return file.stat().st_size
+    except OSError:
+        return None
+
+
+def _overflow_receipt(remaining: int, path: str, artifact_error: str) -> str:
+    """What the person can still get, said exactly.
+
+    The receipt only names a file that was just verified to exist: "the full
+    record is above" was false whenever the saved-path line had been cut too.
+    """
+
+    saved = str(path or "").strip()
+    size = _artifact_size(saved)
+    if size is not None:
+        return tr(
+            "results.overflow_saved",
+            remaining=str(remaining),
+            path=html.escape(saved),
+            bytes=str(size),
+        )
+    message = tr("results.overflow_unsaved", remaining=str(remaining))
+    detail = str(artifact_error or "").strip()
+    if detail:
+        message += "\n" + tr("results.save_failed", detail=html.escape(detail[:300]))
+    return message
 
 
 async def _send(runtime, update, text: str) -> None:
@@ -418,7 +487,13 @@ async def batch_command(runtime, update, context) -> None:
             await _send(runtime, update, _job_card(job, note))
         elif action == "results":
             payload = await service.results(rest)
-            await _send_long(runtime, update, _results_card(payload))
+            await _send_long(
+                runtime,
+                update,
+                _results_card(payload),
+                path=payload.path,
+                artifact_error=payload.artifact_error,
+            )
         elif action == "retry":
             job, note = await service.retry(rest)
             head = tr("retried", job_id=html.escape(str(job.job_id)))

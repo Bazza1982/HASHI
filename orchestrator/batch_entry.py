@@ -506,11 +506,27 @@ class BatchEntryService:
         return len([job for job in store.list_jobs() if self.visible(job)])
 
     def _job_target(self, job: BatchJob) -> BatchTarget | None:
-        """The Provider recorded on the job, never the current selection."""
+        """The Provider recorded on the job, never the current selection.
+
+        The model presented to the Provider gate is the ``:batch`` variant the
+        job was admitted under, not the base id stored on the record.  A card
+        configuration that opens only the variant (leaving the base model
+        unauthorized) is exactly what the batch entry exists for, and reading a
+        finished job must not be refused for the id the adapter normalises away
+        anyway: ``OpenRouterBatchClient.create_batch`` puts the base id on the
+        wire.  A job can only exist because the variant was allowed at submit
+        time, so this presents an id the Agent already holds.
+        """
 
         provider = str(getattr(job, "provider", "") or "").strip()
-        model = str(getattr(job, "base_model_id", "") or "").strip()
-        if provider and model:
+        base_model = str(getattr(job, "base_model_id", "") or "").strip()
+        if provider and base_model:
+            try:
+                model = resolve_batch_spec(base_model).batch_model_id
+            except BatchModelNotSupported:
+                # A record from a build that knew a model this one does not:
+                # present what it stored rather than inventing a variant.
+                model = base_model
             return BatchTarget(
                 provider=provider,
                 model=model,

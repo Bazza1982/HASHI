@@ -3429,7 +3429,8 @@
     "batch.error.variant_not_allowed": "{model} 批处理变体未对该 Agent 的 Provider 开放（{detail}）。请先在模型允许清单里启用它，或改用 /batch models 列出的模型。",
     "batch.error.provider_unavailable": "这个任务提交时使用的 Provider {provider} 在本机不可用：{detail}",
     "batch.results.save_failed": "完整记录写盘失败：{detail}。上面显示的就是唯一一份。",
-    "batch.results.truncated": "本次只发送前 {chars} 个字符；完整记录在上面那个文件里。",
+    "batch.results.overflow_saved": "还有 {remaining} 个字符没有在聊天里展开。完整记录已写入 <code>{path}</code>（{bytes} 字节），可用 <code>/getfile {path}</code> 取回。",
+  "batch.results.overflow_unsaved": "还有 {remaining} 个字符没有在聊天里展开，完整记录也没能写入磁盘，剩余部分暂时取不到。请稍后重试 <code>/batch results</code>。",
     "batch.results.part": "第 {index}/{total} 段"
   },
   "commands": {

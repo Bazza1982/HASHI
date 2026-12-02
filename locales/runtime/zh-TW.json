@@ -3429,7 +3429,8 @@
     "batch.error.variant_not_allowed": "{model} 批次變體未對該 Agent 的 Provider 開放（{detail}）。請先在模型允許清單裡啟用它，或改用 /batch models 列出的模型。",
     "batch.error.provider_unavailable": "這個任務提交時使用的 Provider {provider} 在本機不可用：{detail}",
     "batch.results.save_failed": "完整記錄寫入磁碟失敗：{detail}。上面顯示的就是唯一一份。",
-    "batch.results.truncated": "本次只傳送前 {chars} 個字元；完整記錄在上面那個檔案裡。",
+    "batch.results.overflow_saved": "還有 {remaining} 個字元沒有在聊天裡展開。完整記錄已寫入 <code>{path}</code>（{bytes} 位元組），可用 <code>/getfile {path}</code> 取回。",
+  "batch.results.overflow_unsaved": "還有 {remaining} 個字元沒有在聊天裡展開，完整記錄也沒能寫入磁碟，剩餘部分暫時取不到。請稍後重試 <code>/batch results</code>。",
     "batch.results.part": "第 {index}/{total} 段"
   },
   "commands": {

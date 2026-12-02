@@ -809,14 +809,17 @@ async def test_a_query_uses_the_provider_the_job_was_submitted_with(tmp_path):
         runtime, _update(f"/batch status {stored.job_id}"), SimpleNamespace(args=[])
     )
 
-    assert manager.calls[-1] == ("openrouter-api", DEEPSEEK, "prov-first"), (
+    # The Provider replayed is the recorded one; the model presented to the
+    # gate is the batch variant the job was admitted under (the base id the
+    # record stores stays on the wire, normalised by the adapter).
+    assert manager.calls[-1] == ("openrouter-api", f"{DEEPSEEK}:batch", "prov-first"), (
         "a read must replay the recorded Provider, not the newly selected one"
     )
 
     await batch_module.batch_command(
         runtime, _update(f"/batch results {stored.job_id}"), SimpleNamespace(args=[])
     )
-    assert manager.calls[-1] == ("openrouter-api", DEEPSEEK, "prov-first")
+    assert manager.calls[-1] == ("openrouter-api", f"{DEEPSEEK}:batch", "prov-first")
     assert second.calls == [], "the other Provider was never called"
 
 
@@ -1155,3 +1158,220 @@ async def test_an_answer_longer_than_the_old_cap_is_stored_and_delivered_whole(t
 
 
 # HASHI-Fingerprint: hfp_ceaf7b2dcca74137acdd9c628cd9e1d9
+
+
+# ---------------------------------------------------------------------------
+# Round 4: a job is read back under the variant it was admitted by, and an
+# over-long answer always leaves the user with something they can actually get.
+# ---------------------------------------------------------------------------
+
+ENGINE = "openrouter-api"
+
+
+def _provider_gate(tmp_path, *, models: list[str]):
+    """A real FlexibleBackendManager holding one HERV3 Provider.
+
+    ``_instance_provider_backend_cfg`` is the code that refuses a model the
+    Provider does not offer, so the gate is exercised as it ships rather than
+    re-implemented here.
+    """
+
+    from orchestrator.config import FlexibleAgentConfig, GlobalConfig
+    from orchestrator.flexible_backend_manager import FlexibleBackendManager
+
+    workspace = tmp_path / "gate-agent"
+    workspace.mkdir(exist_ok=True)
+    config = FlexibleAgentConfig(
+        name="gate-agent",
+        workspace_dir=workspace,
+        system_md=workspace / "agent.md",
+        telegram_token_key="gate-agent",
+        active_backend="her-v2",
+        allowed_backends=[
+            {
+                "engine": "her-v2",
+                "model": "role-configured",
+                "effort": "high",
+                "her_v2": {
+                    "main": {"engine": ENGINE, "model": GEMINI, "provider_id": "relay"},
+                    "v3_provider_allowlist": ["relay"],
+                },
+            }
+        ],
+        project_root=workspace,
+    )
+    global_config = GlobalConfig(
+        authorized_id=1,
+        base_logs_dir=workspace / "logs",
+        base_media_dir=workspace / "media",
+        project_root=workspace,
+        her_providers={
+            "providers": {
+                "relay": {
+                    "engine": ENGINE,
+                    "status": "stable",
+                    "models": list(models),
+                    "available_models": list(models),
+                    "base_url": CHAT_URL,
+                    "api_key_secret": "relay-key",
+                }
+            }
+        },
+    )
+    return FlexibleBackendManager(config, global_config, secrets={"relay-key": "sk-test"})
+
+
+class FreshBackend:
+    """A stubbed adapter that hands out a new service per command.
+
+    The command closes the service it is given, so a shared client would be
+    dead by the second command — a harness detail, not a product behaviour.
+    """
+
+    def __init__(self, provider: Provider, root) -> None:
+        self.provider = provider
+        self.root = root
+        self.store_roots: list = []
+        self.shutdown_called = False
+
+    def create_batch_service(self, *, store_root=None) -> OpenRouterBatchService:
+        root = store_root or self.root
+        self.store_roots.append(root)
+        client = OpenRouterBatchClient(
+            api_key="test-key",
+            chat_completions_url=CHAT_URL,
+            transport=httpx.MockTransport(self.provider),
+        )
+        return OpenRouterBatchService(client, BatchJobStore(root))
+
+    async def shutdown(self) -> None:
+        self.shutdown_called = True
+
+
+class GatedManager:
+    """The real Provider gate in front of a stubbed adapter.
+
+    Only the backend construction is stubbed out; the decision about which
+    model may reach the Provider is the manager's own.
+    """
+
+    def __init__(self, gate, backend, *, provider=ENGINE, provider_id="relay"):
+        self.gate = gate
+        self.backend = backend
+        self.provider = provider
+        self.provider_id = provider_id
+        self.privacy_level = 1
+        self.created: list[tuple] = []
+
+    def get_her_v3_target(self):
+        # The Agent's current selection is the base Gemini model: submit rides
+        # it, which is exactly the configuration the card describes.
+        return SimpleNamespace(provider=self.provider, model=GEMINI, provider_id=self.provider_id)
+
+    def get_her_v3_provider_options(self):
+        return self.gate.get_her_v3_provider_options()
+
+    def create_ephemeral_backend(self, engine, target_model=None, provider_id=None):
+        self.created.append((engine, target_model, provider_id))
+        cfg = self.gate._instance_provider_backend_cfg(
+            engine, target_model=target_model, provider_id=provider_id
+        )
+        if not cfg:
+            raise ValueError(f"Backend {engine} is not configured for gate-agent.")
+        return self.backend
+
+    def create_herv3_provider_backend(self, engine, target_model=None, provider_id=None):
+        return self.create_ephemeral_backend(engine, target_model, provider_id)
+
+
+@pytest.mark.asyncio
+async def test_a_job_reads_back_when_only_its_batch_variant_is_allowed(tmp_path):
+    """The read path must ask the gate for the variant, not the base id.
+
+    The card's configuration opens the ``:batch`` variant and leaves the base
+    deepseek id unauthorized.  Submit rides the current Gemini selection and
+    succeeds; status and results then have to reach the same Provider, and the
+    subject they present is the variant the job was admitted under.
+    """
+
+    provider = Provider(statuses=["validating", "completed"], result_texts=["done"])
+    backend = FreshBackend(provider, tmp_path / "jobs")
+    manager = GatedManager(_provider_gate(tmp_path, models=[GEMINI, f"{DEEPSEEK}:batch"]), backend)
+    runtime, replies = _runtime(manager=manager, global_config=_config(tmp_path))
+
+    await _submit(runtime, f"/batch submit --model {DEEPSEEK} one task")
+    job = BatchJobStore(batch_entry.store_root(runtime)).list_jobs()[0]
+    assert job.provider_id == "relay"
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch status {job.job_id}"), SimpleNamespace(args=[])
+    )
+    status_text = replies[-1]
+    assert "unavailable" not in status_text.lower(), status_text
+    assert batch_module.tr("state.failed") not in status_text
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+    assert "done" in "\n".join(replies)
+    presented = [call[1] for call in manager.created if call[0] == ENGINE]
+    # Submit rides the Agent's current selection; the two reads present the
+    # variant the job was admitted under, which is what the card authorizes.
+    assert presented[0] == GEMINI
+    assert presented.count(f"{DEEPSEEK}:batch") >= 2
+    assert DEEPSEEK not in presented, "the base id is not what the gate allows"
+    assert len(provider.calls) >= 2, "the provider served the reads, not just the submit"
+
+
+@pytest.mark.asyncio
+async def test_an_answer_too_long_for_the_chat_points_at_the_record(tmp_path):
+    """105000 characters on one line: the tail is reachable, not just announced.
+
+    The old receipt said the whole record was "in the file above" after both
+    the body and the saved-path line had been cut off the card.
+    """
+
+    body = "x" * 105_000
+    provider = Provider(statuses=["completed"], result_texts=[body])
+    runtime, replies = _runtime(service=_service(tmp_path, provider))
+
+    await _submit(runtime, "one enormous answer")
+    job = BatchJobStore(tmp_path).list_jobs()[0]
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+
+    artifact = tmp_path / "results" / f"{job.job_id}.json"
+    assert artifact.is_file()
+    assert json.loads(artifact.read_text(encoding="utf-8"))["results"][0]["text"] == body
+
+    delivered = "\n".join(replies)
+    assert delivered.count("x") >= 90_000, "the body must actually be sent, not dropped"
+    assert str(artifact) in replies[-1], "the receipt must name the record it points at"
+    assert "/getfile" in replies[-1], "the receipt must say how to fetch the rest"
+
+
+@pytest.mark.asyncio
+async def test_a_record_that_could_not_be_written_is_not_pointed_at(tmp_path):
+    """No false pointer: without a file the receipt says the rest is missing."""
+
+    body = "y" * 105_000
+    provider = Provider(statuses=["completed"], result_texts=[body])
+    runtime, replies = _runtime(service=_service(tmp_path, provider))
+
+    await _submit(runtime, "one enormous answer")
+    job = BatchJobStore(tmp_path).list_jobs()[0]
+    # A file where the record directory should be: the write really fails.
+    (tmp_path / "results").write_text("not a directory", encoding="utf-8")
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+
+    receipt = replies[-1]
+    assert str(tmp_path / "results" / f"{job.job_id}.json") not in receipt, (
+        "no pointer to a file that is not there"
+    )
+    assert "/getfile" not in receipt, "the fetch hint would be a lie here"
+    assert "FileExistsError" in receipt, "the write failure itself must be reported"
+    assert "".join(replies).count("y") >= 90_000, "the head still arrives"
