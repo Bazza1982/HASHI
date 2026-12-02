@@ -51,6 +51,18 @@ def test_ingress_envelope_is_versioned_and_does_not_elevate_declared_identity():
     assert normalize_frontend_ingress_envelope(declared)["principal"]["assurance"] == "declared"
 
 
+@pytest.mark.parametrize(
+    "assurance",
+    ["shared_network_member_declared", "authenticated_client_declared"],
+)
+def test_ingress_accepts_remote_transport_assurance(assurance):
+    # Remote authenticates the peer but the peer declares the sender, so this
+    # fact must pass admission instead of failing the whole HChat delivery.
+    value = _ingress(principal={"kind": "agent", "assurance": assurance})
+    normalized = normalize_frontend_ingress_envelope(value)
+    assert normalized["principal"] == {"kind": "agent", "assurance": assurance}
+
+
 def test_ingress_rejects_unknown_versions_and_malformed_identity():
     wrong_version = _ingress()
     wrong_version["version"] = 99
