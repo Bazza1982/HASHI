@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 import wave
@@ -42,6 +43,7 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
     async def get_application(self):
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
+        self.db_path = root / "state" / "sessions.db"
         self.global_config = SimpleNamespace(
             bridge_home=root,
             instance_id="MSI-TEST",
@@ -49,7 +51,7 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
             workbench_port=0,
             admin_token="test-admin-secret",
         )
-        self.session_store = SessionStore(root / "state" / "sessions.db")
+        self.session_store = SessionStore(self.db_path)
         self.runtime = _FakeRuntime("agent7", self.global_config, self.session_store)
 
         server = WorkbenchApiServer.__new__(WorkbenchApiServer)
@@ -71,7 +73,26 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
         await super().tearDownAsync()
         self._tmp.cleanup()
 
-    async def test_workbench_only_voice_and_text_delivery_skips_telegram_and_llm(self):
+    def _persisted_route_and_outbox(self, delivery_event_id: str) -> tuple[dict, list[str]]:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT detail_json FROM run_events WHERE event_id = ?",
+                (delivery_event_id,),
+            ).fetchone()
+            outbox_connectors = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT connector_id FROM connector_delivery_tasks WHERE event_id = ?",
+                    (delivery_event_id,),
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        detail = json.loads(row[0]) if row and row[0] else {}
+        return detail.get("delivery_route") or {}, outbox_connectors
+
+    async def test_workbench_only_voice_idempotency_and_omitted_publication_id(self):
         wav = _minimal_wav_bytes()
         payload = {
             "agent": "agent7",
@@ -92,24 +113,38 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
         self.assertEqual(resp.status, 200)
         body = await resp.json()
         self.assertTrue(body["ok"])
-        self.assertEqual(body["agent"], "agent7")
         self.assertEqual(body["surface"], "workbench")
-        self.assertTrue(body["workbench_only"])
         self.assertTrue(body["attachment_id"])
         self.assertEqual(self.runtime.telegram_calls, [])
         self.assertEqual(self.runtime.llm_calls, 0)
 
-        # Idempotent replay with same publication_id must reuse the same message
+        # Persisted delivery route must target only workbench (no telegram/mirrors)
+        route, connectors = self._persisted_route_and_outbox(body["delivery_event_id"])
+        self.assertEqual((route.get("primary") or {}).get("surface"), "workbench")
+        self.assertEqual(route.get("mirrors"), [])
+        self.assertEqual(connectors, ["backend_api"])
+
+        # Idempotent replay with same publication_id reuses the same message
         resp2 = await self.client.post(
             "/api/admin/notify",
             json=payload,
             headers={"X-Admin-Token": "test-admin-secret"},
         )
         self.assertEqual(resp2.status, 200)
-        body2 = await resp2.json()
-        self.assertEqual(body2["message_id"], body["message_id"])
+        self.assertEqual((await resp2.json())["message_id"], body["message_id"])
 
-        # Verify persisted message has native voice_message media component & caption
+        # Omitting publication_id on audio notification succeeds via uuid4().hex
+        no_pub = {k: v for k, v in payload.items() if k != "publication_id"}
+        resp3 = await self.client.post(
+            "/api/admin/notify",
+            json=no_pub,
+            headers={"X-Admin-Token": "test-admin-secret"},
+        )
+        self.assertEqual(resp3.status, 200)
+        body3 = await resp3.json()
+        self.assertTrue(body3["publication_id"].startswith("admin-notify-"))
+        self.assertNotEqual(body3["message_id"], body["message_id"])
+
         owner = SessionStore.owner_id_for(self.global_config)
         msg = self.session_store.get_message(
             body["message_id"], session_id=body["session_id"], owner_id=owner
@@ -120,31 +155,83 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
         self.assertEqual(content[0]["presentation_role"], "voice")
         self.assertIn("姐妹双人播报", content[0]["caption"])
 
-    async def test_workbench_only_text_notice_skips_telegram(self):
+    async def test_workbench_only_text_omitted_pub_id_and_origin_handling(self):
+        # 1. Text-only omitting publication_id succeeds and persists workbench-only route
         resp = await self.client.post(
             "/api/admin/notify",
-            json={
-                "agent": "agent7",
-                "text": "纯文字免推理投递测试",
-                "workbench_only": True,
-                "publication_id": "text-only-1",
-            },
+            json={"agent": "agent7", "text": "纯文字免推理投递测试", "workbench_only": True},
             headers={"X-Admin-Token": "test-admin-secret"},
         )
         self.assertEqual(resp.status, 200)
         body = await resp.json()
-        self.assertTrue(body["ok"])
-        self.assertEqual(body["surface"], "workbench")
+        self.assertTrue(body["publication_id"].startswith("admin-notify-"))
+        route, connectors = self._persisted_route_and_outbox(body["delivery_event_id"])
+        self.assertEqual((route.get("primary") or {}).get("surface"), "workbench")
+        self.assertEqual(route.get("mirrors"), [])
+        self.assertEqual(connectors, ["backend_api"])
         self.assertEqual(self.runtime.telegram_calls, [])
 
-    async def test_invalid_audio_signature_and_unauth_rejected(self):
+        # 2. Workbench-only text WITH valid workbench origin preserves session binding and skips Telegram
+        owner = SessionStore.owner_id_for(self.global_config)
+        sess = self.session_store.get_session(
+            body["session_id"], owner_id=owner, agent_id="agent7"
+        )
+        resp_origin = await self.client.post(
+            "/api/admin/notify",
+            json={
+                "agent": "agent7",
+                "text": "带 origin 的纯文字通知",
+                "workbench_only": True,
+                "publication_id": "wb-origin-text-1",
+                "origin": {
+                    "surface": "workbench",
+                    "owner_id": owner,
+                    "session_id": sess["session_id"],
+                    "context_generation": sess["context_generation"],
+                    "session_channel_key": "workbench",
+                },
+            },
+            headers={"X-Admin-Token": "test-admin-secret"},
+        )
+        self.assertEqual(resp_origin.status, 200)
+        body_origin = await resp_origin.json()
+        self.assertEqual(body_origin["session_id"], sess["session_id"])
+        route2, connectors2 = self._persisted_route_and_outbox(body_origin["delivery_event_id"])
+        self.assertEqual((route2.get("primary") or {}).get("surface"), "workbench")
+        self.assertEqual(route2.get("mirrors"), [])
+        self.assertEqual(connectors2, ["backend_api"])
+        self.assertEqual(self.runtime.telegram_calls, [])
+
+        # 3. Conflicting telegram origin with workbench_only is rejected with 400
+        resp_tg = await self.client.post(
+            "/api/admin/notify",
+            json={
+                "agent": "agent7",
+                "text": "冲突 origin",
+                "workbench_only": True,
+                "publication_id": "wb-origin-conflict-1",
+                "origin": {
+                    "surface": "telegram",
+                    "chat_id": 123456,
+                    "owner_id": owner,
+                    "session_id": sess["session_id"],
+                    "context_generation": sess["context_generation"],
+                    "session_channel_key": "123456",
+                },
+            },
+            headers={"X-Admin-Token": "test-admin-secret"},
+        )
+        self.assertEqual(resp_tg.status, 400)
+
+    async def test_invalid_audio_metadata_and_unauth_rejected_without_500(self):
         resp_unauth = await self.client.post(
             "/api/admin/notify",
             json={"agent": "agent7", "text": "hi", "workbench_only": True},
         )
         self.assertEqual(resp_unauth.status, 403)
 
-        resp_bad = await self.client.post(
+        # Bad signature -> 400
+        resp_bad_sig = await self.client.post(
             "/api/admin/notify",
             json={
                 "agent": "agent7",
@@ -158,7 +245,25 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
             },
             headers={"X-Admin-Token": "test-admin-secret"},
         )
-        self.assertEqual(resp_bad.status, 400)
+        self.assertEqual(resp_bad_sig.status, 400)
+
+        # Format / MIME mismatch -> 400 (never 500)
+        resp_mismatch = await self.client.post(
+            "/api/admin/notify",
+            json={
+                "agent": "agent7",
+                "text": "mismatch",
+                "workbench_only": True,
+                "audio": {
+                    "data_base64": base64.b64encode(_minimal_wav_bytes()).decode("ascii"),
+                    "media_type": "audio/mpeg",
+                    "format": "wav",
+                    "filename": "mismatch.mp3",
+                },
+            },
+            headers={"X-Admin-Token": "test-admin-secret"},
+        )
+        self.assertEqual(resp_mismatch.status, 400)
 
 
 if __name__ == "__main__":

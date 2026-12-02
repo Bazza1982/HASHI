@@ -17665,16 +17665,20 @@ class WorkbenchApiServer:
                 audio_bytes = base64.b64decode(raw_b64, validate=True)
                 if not audio_bytes or len(audio_bytes) > MAX_AUDIO_ASSET_BYTES:
                     raise AudioAssetError("audio payload size out of bounds")
-                audio_format = normalize_audio_format(
-                    audio.get("format"), mime_type=media_type
-                )
+                audio_format = normalize_audio_format(None, mime_type=media_type)
+                declared_format = audio.get("format")
+                if declared_format is not None and str(declared_format).strip():
+                    if normalize_audio_format(declared_format) != audio_format:
+                        raise AudioAssetError(
+                            "audio.format does not match audio.media_type"
+                        )
                 validate_audio_signature(audio_bytes, audio_format)
             except (ValueError, AudioAssetError) as exc:
                 return web.json_response(
                     {"ok": False, "error": str(exc)}, status=400
                 )
             pub_id = str(payload.get("publication_id") or "").strip() or (
-                f"admin-notify-{uuid.uuid4().hex}"
+                f"admin-notify-{uuid4().hex}"
             )
             if len(pub_id) > 200:
                 return web.json_response(
@@ -17712,9 +17716,9 @@ class WorkbenchApiServer:
                     ),
                     origin_only=True,
                 )
-            except ValueError as exc:
+            except (ValueError, AudioAssetError) as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=400)
-            except SessionConflict as exc:
+            except (SessionConflict, IdempotencyConflict) as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=409)
             return web.json_response(
                 {
@@ -17733,9 +17737,14 @@ class WorkbenchApiServer:
             return web.json_response(
                 {"ok": False, "error": "text is required"}, status=400
             )
-        if workbench_only and origin is None:
+        if workbench_only:
+            if origin is not None and origin.get("surface") == "telegram":
+                return web.json_response(
+                    {"ok": False, "error": "workbench-only notifications cannot target telegram origin"},
+                    status=400,
+                )
             pub_id = str(payload.get("publication_id") or "").strip() or (
-                f"admin-notify-{uuid.uuid4().hex}"
+                f"admin-notify-{uuid4().hex}"
             )
             if len(pub_id) > 200:
                 return web.json_response(
@@ -17750,26 +17759,33 @@ class WorkbenchApiServer:
             from orchestrator import runtime_session
             from orchestrator.frontend_delivery import freeze_run_delivery_route
 
-            published = runtime_session.publish_frontend_message(
-                target_runtime,
-                role="assistant",
-                text=text,
-                source="frontend.runtime_notice",
-                publication_id=pub_id,
-                surface="workbench",
-                channel_key="workbench",
-                explicit_owner_id=owner,
-                content_format="plain-text",
-                presentation_channel="notification",
-                frozen_delivery_route=freeze_run_delivery_route(
-                    message_source_id="workbench",
-                    session_surface="workbench",
-                    session_channel_key="workbench",
-                    chat_id="workbench",
-                    telegram_requested=False,
-                    additional_mirrors=(),
-                ),
-            )
+            try:
+                published = runtime_session.publish_frontend_message(
+                    target_runtime,
+                    role="assistant",
+                    text=text,
+                    source="frontend.runtime_notice",
+                    publication_id=pub_id,
+                    surface="workbench",
+                    channel_key="workbench",
+                    explicit_owner_id=owner,
+                    explicit_session_id=origin["session_id"] if origin else None,
+                    expected_context_generation=(
+                        origin["context_generation"] if origin else None
+                    ),
+                    content_format="plain-text",
+                    presentation_channel="notification",
+                    frozen_delivery_route=freeze_run_delivery_route(
+                        message_source_id="workbench",
+                        session_surface="workbench",
+                        session_channel_key="workbench",
+                        chat_id="workbench",
+                        telegram_requested=False,
+                        additional_mirrors=(),
+                    ),
+                )
+            except SessionConflict as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=409)
             return web.json_response(
                 {
                     "ok": True,
