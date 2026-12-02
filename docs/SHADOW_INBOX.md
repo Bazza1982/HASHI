@@ -116,7 +116,7 @@ Send your completed work answer directly into your Workbench conversation stream
     - or `Authorization: Bearer <workbench_admin_token>`
   - *(If `workbench_admin_token` is empty/unset in a local personal instance, no token header is required.)*
 - **Idempotency**: Always set a deterministic `publication_id` (1–200 chars, e.g. `shadow-reply-<request_id>`) so retrying on a transient network error never creates duplicate messages in Workbench.
-- **`content_format` (Workbench text replies)**: defaults to `markdown`, so `**bold**`, `- lists` and `` `code` `` render as Markdown in Workbench. Pass `"content_format": "plain-text"` when the reply must be shown verbatim; any other value is rejected with `400`. HASHI-rendered system receipts (`message_key`, e.g. restart results) and Telegram-origin notices always stay plain text.
+- **`content_format` (Workbench text replies)**: defaults to `markdown`, so `**bold**`, `- lists` and `` `code` `` render as Markdown in Workbench. Pass `"content_format": "plain-text"` when the reply must be shown verbatim; any other value — including an explicit `null` — is rejected with `400`. Omitting the field on a retry of an already published `publication_id` keeps the format that notice was stored with, so a reply published before this option existed still returns its original receipt. HASHI-rendered system receipts (`message_key`, e.g. restart results) and Telegram-origin notices always stay plain text.
 
 ### Text-Only Reply Example (`workbench_only: true`)
 

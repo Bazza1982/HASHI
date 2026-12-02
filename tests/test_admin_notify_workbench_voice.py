@@ -297,6 +297,105 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
         blocks = context["frontend_presentation"]["content_blocks"]
         self.assertEqual(blocks[0]["format"], "plain")
 
+    async def test_retry_without_content_format_keeps_legacy_plain_text_notice(self):
+        from orchestrator.frontend_projection import build_frontend_presentation_context
+
+        text = "**旧版发布器写入的纯文本回执**\n- 升级前就已经发布"
+        pub = "wb-legacy-plain-1"
+        owner = SessionStore.owner_id_for(self.global_config)
+        session = self.session_store.resolve_primary_session(
+            owner_id=owner, agent_id="agent7", establish=True
+        )
+        seeded = self.session_store.append_presentation_message(
+            session_id=session["session_id"],
+            owner_id=owner,
+            agent_id="agent7",
+            role="assistant",
+            text=text,
+            source="frontend.runtime_notice",
+            idempotency_key=f"workbench:workbench:publication:{pub}",
+            content_format="plain-text",
+            presentation_channel="notification",
+            history_eligible=False,
+            message_context=build_frontend_presentation_context(
+                text=text,
+                content_format="plain-text",
+                presentation_channel="notification",
+                message_context=None,
+            ),
+            outbox=True,
+            delivery_route={},
+        )
+        seeded_context = self._stored_message_context(
+            seeded["message_id"], seeded["session_id"]
+        )
+        self.assertEqual(seeded_context["content_format"], "plain-text")
+
+        # A pre-upgrade publisher never sent content_format: its retry must
+        # replay the stored row instead of conflicting on the new default.
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": text,
+                "workbench_only": True,
+                "publication_id": pub,
+            }
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        self.assertEqual(body["message_id"], seeded["message_id"])
+        self.assertEqual(body["delivery_event_id"], seeded["delivery_event_id"])
+        replayed = self._stored_message_context(body["message_id"], body["session_id"])
+        self.assertEqual(replayed["content_format"], "plain-text")
+        self.assertEqual(
+            replayed["frontend_presentation"]["content_blocks"][0]["format"], "plain"
+        )
+
+        # An explicit format change or changed body still conflicts.
+        resp_flip = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": text,
+                "workbench_only": True,
+                "publication_id": pub,
+                "content_format": "markdown",
+            }
+        )
+        self.assertEqual(resp_flip.status, 409)
+        resp_body = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": text + "（改过正文）",
+                "workbench_only": True,
+                "publication_id": pub,
+            }
+        )
+        self.assertEqual(resp_body.status, 409)
+
+    async def test_explicit_null_content_format_is_rejected_before_publish(self):
+        for index, raw_format in enumerate((None, 123)):
+            text = f"显式非法格式不该被发布 {index}"
+            resp = await self._post_notify(
+                {
+                    "agent": "agent7",
+                    "text": text,
+                    "workbench_only": True,
+                    "publication_id": f"wb-bad-format-{index}",
+                    "content_format": raw_format,
+                }
+            )
+            self.assertEqual(resp.status, 400)
+            body = await resp.json()
+            self.assertIn("content_format", body["error"])
+            conn = sqlite3.connect(self.db_path)
+            try:
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE text = ?", (text,)
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(count, 0)
+
     async def test_invalid_content_format_is_rejected(self):
         resp = await self._post_notify(
             {

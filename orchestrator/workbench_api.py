@@ -17714,10 +17714,24 @@ class WorkbenchApiServer:
         # opt back into plain text explicitly. Rendered system notices
         # (message_key receipts) stay plain text so machine-formatted restart
         # and failure text is never reinterpreted as Markdown.
+        #
+        # A missing field and an explicit value are different requests: only an
+        # absent field may fall back to the stored format of an already
+        # published notice, so pre-upgrade publishers that never sent this
+        # field keep getting their original receipt instead of a 409.
         content_format = "markdown"
-        raw_content_format = payload.get("content_format")
-        if raw_content_format is not None:
-            requested_format = str(raw_content_format).strip().casefold()
+        content_format_supplied = "content_format" in payload
+        if content_format_supplied:
+            raw_content_format = payload.get("content_format")
+            if not isinstance(raw_content_format, str):
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "content_format must be 'markdown' or 'plain-text'",
+                    },
+                    status=400,
+                )
+            requested_format = raw_content_format.strip().casefold()
             if requested_format not in _ADMIN_NOTIFY_CONTENT_FORMATS:
                 return web.json_response(
                     {
@@ -17873,6 +17887,10 @@ class WorkbenchApiServer:
                         origin["context_generation"] if origin else None
                     ),
                     content_format=content_format,
+                    # Without an explicit format, a retry of an already
+                    # published notice keeps the format it was stored with;
+                    # new notices still default to Markdown.
+                    adopt_stored_content_format=not content_format_supplied,
                     presentation_channel="notification",
                     frozen_delivery_route=freeze_run_delivery_route(
                         message_source_id="workbench",
