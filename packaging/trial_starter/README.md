@@ -38,19 +38,32 @@ travels with it.
    member must be listed and must hash to its recorded digest.
 4. Qualifies both shipped runtimes in place, producing the release selector the
    core requires.
-5. Downloads pinned Node and the prebuilt Workbench bundle.
-6. Writes the instance config: `secrets.json` carries only the per-customer
-   trial key; `agents.json` comes from `agents.trial.json` with the backend port
-   patched in.
-7. Starts the backend on `HASHI_BACKEND_PORT` (default 18800) and waits for
+5. Downloads pinned Node and the prebuilt Workbench bundle. Each program folder
+   is stamped with the pin it was built from: when a payload is re-published and
+   the pin changes, the folder is rebuilt from the new bytes instead of reusing
+   the old program, while `data/` (instance state, workspaces) is left alone.
+6. Writes the instance config: `secrets.json` carries the per-customer trial key
+   plus the shared token; `agents.json` comes from `agents.trial.json` with the
+   backend and Remote ports patched in. The agent filter passed to `main.py` is
+   read from that template, so the agent it ships is the agent that starts.
+7. Starts **Remote** on `HASHI_REMOTE_PORT` (default 18767, loopback, no TLS, no
+   mDNS) and waits for `/health`.
+8. Starts the backend on `HASHI_BACKEND_PORT` (default 18800) and waits for
    `/api/health`.
-8. Starts Workbench on `HASHI_WEB_PORT` (default **18802**), seeds exactly one
-   connection (`trial` → backend), then proves the association: the connections
-   API must report `active_connection=trial` and `/api/agents` through the web UI
-   must answer for `HASHI-TRIAL`. Only then does it open the browser and write
-   `trial-state.json`.
+9. Starts Workbench on `HASHI_WEB_PORT` (default **18802**) with exactly one
+   connection (`trial` → **Remote**, not the backend), using the same shared
+   token Remote reads from the instance secrets file.
+10. Proves the chain before claiming success: the trial agent's overview must
+    answer through the web UI, `active_connection` must be `trial`, and the
+    authenticated `instance_id` must be `HASHI-TRIAL`. Only then does it open the
+    browser and write `trial-state.json`.
 
-Backend and web deliberately use **different** ports: the core binds its own
+Workbench never speaks to the Core API directly — it goes through Remote's
+authenticated `/workbench/v1/proxy/api/…` relay, which signs every request with
+the shared token. Pointing the connection at the backend port, or leaving the
+token unset, ends in a 503 before a single request leaves the machine.
+
+All three services therefore use **different** ports: the core binds its own
 `workbench_port` and serves `/api/health` there, so reusing that port for the UI
 makes the second listener fail on Windows (WSAEADDRINUSE 10048).
 
@@ -65,13 +78,17 @@ access or writes. `-NoLaunch` skips opening the browser.
    (`packaging/portable_windows/build.py`). That image already contains
    `app/hashi/`, `runtime/` (Core + Functions + media sidecars) and
    `runtime/role-capsule.json`.
-2. Publish it as a **release asset**, not as a branch archive:
-   `gh release create v<version> --attach hashi-portable-<version>.zip`, then
-   note the numeric asset id from
+2. Publish it as a **release asset**, not as a branch archive. The asset file is
+   a positional argument, not `--attach`:
+   `gh release create v<version> .\hashi-portable-<version>.zip -R Bazza1982/HASHI -t "HASHI <version>" -n "portable image"`,
+   then note the numeric asset id from
    `GET /repos/Bazza1982/HASHI/releases/tags/v<version>` and pin
    `https://api.github.com/repos/Bazza1982/HASHI/releases/assets/<id>`.
    Private assets are downloaded with `HASHI_TRIAL_GITHUB_TOKEN` (read-only) and
-   `Accept: application/octet-stream`; the starter never writes the token.
+   `Accept: application/octet-stream`; the starter never writes the token, and it
+   only ever sends it to `https://api.github.com/repos/Bazza1982/…/releases/assets/<id>`
+   for the two allowed repositories. Any other host — or another repository on
+   the same host — is refused before the request is made.
 3. Do the same for the Workbench prebuilt bundle zip (`server/`, `ui/dist`,
    `package.json`, bundled deps) — never `npm install` on the customer machine.
 4. Pin Node from `https://nodejs.org/dist/v<version>/node-v<version>-win-x64.zip`.

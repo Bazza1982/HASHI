@@ -34,6 +34,7 @@ BASE_ENV = {
     "WORKBENCH_BUNDLE_URL": "https://api.github.com/repos/Bazza1982/hashi-workbench-v2/releases/assets/202",
     "WORKBENCH_BUNDLE_SHA256": "c" * 64,
     "HASHI_BACKEND_PORT": "18800",
+    "HASHI_REMOTE_PORT": "18767",
     "HASHI_WEB_PORT": "18802",
 }
 
@@ -76,7 +77,9 @@ def _run(script: Path, *extra: str) -> subprocess.CompletedProcess[str]:
 def test_package_stays_light() -> None:
     total = sum(path.stat().st_size for path in PACKAGE.iterdir() if path.is_file())
     assert total < 40_000, f"starter package grew to {total} bytes"
-    assert len(_script().splitlines()) <= 200, "bootstrap must stay a two-screen script"
+    # Still a two-screen script; the Remote wiring (start + token pairing) is
+    # what moved the bound, not a configuration wizard.
+    assert len(_script().splitlines()) <= 260, "bootstrap must stay a two-screen script"
 
 
 def test_script_is_ascii_so_a_chinese_console_cannot_garble_it() -> None:
@@ -130,23 +133,69 @@ def test_core_payload_is_expanded_against_the_capsule_table() -> None:
     assert "member hash mismatch" in script
 
 
-def test_backend_and_web_use_separate_ports() -> None:
+def test_backend_remote_and_web_use_separate_ports() -> None:
     script = _script()
-    assert "HASHI_BACKEND_PORT" in script
-    assert "HASHI_WEB_PORT" in script
+    for key in ("HASHI_BACKEND_PORT", "HASHI_REMOTE_PORT", "HASHI_WEB_PORT"):
+        assert key in script, f"{key} missing from the starter"
     assert "must differ" in script
     assert "/api/health" in script
-    # The health probe must target the backend port, never the web port.
+    # Every health probe must target its own port.
     assert '"http://127.0.0.1:$BackendPort/api/health"' in script
+    assert '"http://127.0.0.1:$RemotePort/health"' in script
+
+
+def test_web_ui_reaches_the_instance_through_remote_with_a_paired_token() -> None:
+    script = _script()
+    # Workbench has no direct Core-API mode: it signs every request through
+    # Remote's proxy, so the connection must point at the Remote port.
+    assert "'-m', 'remote'" in script
+    assert '"http://127.0.0.1:$RemotePort"' in script
+    assert "'--workbench-port', \"$BackendPort\"" in script
+    # One shared token, read by Remote from the instance and handed to Workbench.
+    assert "hashi_remote_shared_token" in script
+    assert "HASHI_REMOTE_SHARED_TOKEN" in script
+
+
+def test_agent_filter_comes_from_the_shipped_template() -> None:
+    script = _script()
+    # The filter must name an agent the template actually ships; a hardcoded
+    # name that disagrees with the template starts the core with nothing to run.
+    assert "$names = @($agents.agents" in script
+    assert "'--agents', ($names -join ',')" in script
+    assert "ships no agent name" in script
 
 
 def test_web_ui_must_prove_it_drives_this_instance() -> None:
     script = _script()
     assert "/api/hashi/connections" in script
     assert "active_connection" in script
-    assert "/api/agents" in script
+    assert "/api/config" in script
+    assert "authenticated_instance_id" in script
+    assert "/overview" in script
     assert "HASHI-TRIAL" in script
     assert "HASHI_WORKBENCH_CONNECTIONS_JSON" in script
+
+
+def test_a_new_pin_rebuilds_the_install_folder() -> None:
+    script = _script()
+    # A per-pin stamp: reusing an old program just because its folder exists is
+    # how a re-published payload ends up verified but never used.
+    assert ".pin" in script
+    assert "Get-Content -LiteralPath $stamp -Raw" in script
+    assert "Remove-Item -LiteralPath $Target -Recurse -Force" in script
+
+
+def test_the_download_token_only_ever_reaches_the_allowed_asset_host() -> None:
+    script = _script()
+    gate = script.index("function Test-AssetHost")
+    assert "api.github.com" in script[gate:gate + 400]
+    assert "repos/bazza1982/(hashi|hashi-workbench-v2)/releases/assets/" in script
+    # The Authorization header is only set inside the allowlisted branch.
+    allowed = script.index("if (Test-AssetHost $uri)")
+    header = script.index('headers[\'Authorization\']')
+    refused = script.index("outside the allowed repositories")
+    assert allowed < header < refused
+    assert "'https'" in script and "'api.github.com'" in script
 
 
 def test_payloads_are_pinned_and_immutable() -> None:
@@ -202,7 +251,7 @@ def test_dry_run_prints_plan_without_touching_anything(tmp_path: Path) -> None:
     result = _run(_stage(tmp_path), "-DryRun")
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
-    assert "[9/9]" in output
+    assert "[10/10]" in output
     assert "Nothing was downloaded or written" in output
 
 
