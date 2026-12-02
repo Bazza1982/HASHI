@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from aiohttp import web
 
+from orchestrator.roster_groups import RosterGroupError, RosterGroupStore
 from orchestrator.message_freshness import (
     classify_freshness,
     CONFIRMATION_EXPIRY_SECONDS,
@@ -871,6 +872,14 @@ class WorkbenchApiServer:
             self.handle_admin_her_provider_delete,
         )
         self.app.router.add_get("/api/agents", self.handle_agents)
+        # Display-only Agent groups. Workbench keeps its own groups by default;
+        # with "HASHI groups" selected this instance is the single authority.
+        self.app.router.add_get(
+            "/api/v1/roster/groups", self.handle_v1_roster_groups_get
+        )
+        self.app.router.add_put(
+            "/api/v1/roster/groups", self.handle_v1_roster_groups_put
+        )
         self.app.router.add_post(
             "/api/admin/add-agent", self.handle_admin_add_agent
         )
@@ -9188,6 +9197,55 @@ class WorkbenchApiServer:
             for runtime in self._runtime_list()
         ]
         return web.json_response({"ok": True, "agents": agents})
+
+    def _roster_group_store(self) -> RosterGroupStore:
+        """One store per instance root; membership is checked against live Agents."""
+        store = getattr(self, "_roster_groups", None)
+        if store is None:
+            store = RosterGroupStore(
+                state_dir=self.config_path.parent / "state",
+                known_agents=lambda: [runtime.name for runtime in self._runtime_list()],
+            )
+            self._roster_groups = store
+        return store
+
+    @staticmethod
+    def _roster_group_failure(exc: Exception) -> web.Response:
+        if isinstance(exc, RosterGroupError):
+            return web.json_response(exc.payload(), status=exc.status)
+        return web.json_response(
+            {"ok": False, "error_code": "roster_storage_unavailable",
+             "error": "Groups are unavailable."},
+            status=503,
+        )
+
+    async def handle_v1_roster_groups_get(self, request):
+        owner = self._v1_owner_id(request)
+        if owner is None:
+            return self._v1_error(ValueError("not authenticated"), status=401)
+        try:
+            document = self._roster_group_store().read()
+        except Exception as exc:
+            return self._roster_group_failure(exc)
+        return web.json_response({"ok": True, **document})
+
+    async def handle_v1_roster_groups_put(self, request):
+        owner = self._v1_owner_id(request)
+        if owner is None:
+            return self._v1_error(ValueError("not authenticated"), status=401)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error_code": "roster_invalid",
+                 "error": "Groups request is not valid JSON."},
+                status=400,
+            )
+        try:
+            document = self._roster_group_store().replace(payload)
+        except Exception as exc:
+            return self._roster_group_failure(exc)
+        return web.json_response({"ok": True, **document})
 
     async def handle_v1_agent_primary_session(self, request):
         """Resolve the owner-scoped conversation shared by interactive frontends."""
