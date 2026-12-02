@@ -717,12 +717,85 @@ def test_probe_follows_the_agent_own_endpoint_and_ignores_the_default(monkeypatc
     """A non-HERV3 Agent is only recovered by its own adapter's Provider."""
 
     agent_url = "https://agent-provider.invalid/v1"
+    request_url = f"{agent_url}/chat/completions"
     default_url = "https://provider.invalid/api/v1/chat/completions"
-    seen = _install_target_probe(monkeypatch, {agent_url: True, default_url: True})
+    seen = _install_target_probe(monkeypatch, {request_url: True, default_url: True})
     runtime = FakeRuntime(config_extra={"base_url": agent_url}, active_backend="openai-compatible-api")
 
     assert nar._probe(runtime) is True
-    assert [entry["url"] for entry in seen] == [agent_url]
+    # ``base_url`` is a server root for this adapter, which posts to
+    # ``/chat/completions``; the probe asks that path, not the root.
+    assert [entry["url"] for entry in seen] == [request_url]
+
+
+def test_probe_resolves_a_provider_base_url_to_its_request_path(monkeypatch):
+    """A Provider that only names ``base_url`` is probed where it is called."""
+
+    provider_root = "https://relay.invalid/v1"
+    request_url = f"{provider_root}/chat/completions"
+    runtime = FakeRuntime(
+        active_backend="her-v2",
+        her_v3_provider="openai-compatible-api",
+        her_providers={
+            "providers": {
+                "relay_cloud": {
+                    "engine": "openai-compatible-api",
+                    "base_url": provider_root,
+                }
+            }
+        },
+    )
+    runtime.backend_manager = SimpleNamespace(
+        get_her_v3_target=lambda: SimpleNamespace(
+            provider="openai-compatible-api", provider_id="relay_cloud"
+        )
+    )
+
+    # The root answering (docs page, auth landing) is not this Run recovering:
+    # the path the turn posts to is still down.
+    root_answers = _install_target_probe(monkeypatch, {provider_root: True})
+    assert nar._probe(runtime) is False
+    assert [entry["url"] for entry in root_answers] == [request_url]
+
+    path_answers = _install_target_probe(monkeypatch, {request_url: True})
+    assert nar._probe(runtime) is True
+    assert [entry["url"] for entry in path_answers] == [request_url]
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "https://relay.invalid/v1",
+        "https://relay.invalid/v1/",
+        "https://relay.invalid",
+        "https://relay.invalid/",
+        "https://relay.invalid/v1/chat/completions",
+    ],
+)
+def test_base_url_resolution_matches_the_adapter(configured):
+    """The probe asks exactly the endpoint the adapter builds from this value."""
+
+    from adapters.openai_compatible_api import normalize_chat_completions_url
+
+    expected = normalize_chat_completions_url(configured)
+    # ``openai-compatible-api`` owns that helper; ``hli-api`` reuses it.
+    assert nar._request_endpoint(configured, "openai-compatible-api", "base_url") == expected
+    assert nar._request_endpoint(configured, "hli-api", "base_url") == expected
+
+
+def test_engines_without_a_fixed_request_path_keep_the_configured_url():
+    """Only adapters that append the completion path get a resolved probe."""
+
+    assert (
+        nar._request_endpoint("http://box.invalid:11434", "ollama", "base_url")
+        == "http://box.invalid:11434"
+    )
+    assert (
+        nar._request_endpoint(
+            "https://relay.invalid/v1/chat/completions", "ollama", "chat_completions_url"
+        )
+        == "https://relay.invalid/v1/chat/completions"
+    )
 
 
 def test_arming_pins_the_provider_of_the_failed_run(monkeypatch):

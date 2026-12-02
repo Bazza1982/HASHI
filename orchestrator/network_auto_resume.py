@@ -38,7 +38,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orchestrator import ui_language
-from orchestrator.flexible_backend_registry import HER_V2_ENGINE
+from orchestrator.flexible_backend_registry import (
+    HER_V2_ENGINE,
+    canonical_backend_engine,
+)
 
 logger = logging.getLogger("BridgeU.Orchestrator")
 
@@ -255,6 +258,48 @@ def _usable_endpoint(value: Any) -> str | None:
     return url
 
 
+_COMPLETIONS_SUFFIX = "/chat/completions"
+# Adapters that treat a configured ``base_url`` as a server root and append
+# the request path themselves: ``adapters/openai_compatible_api.py``
+# (``normalize_chat_completions_url``), ``adapters/hli_api.py`` (same helper)
+# and ``adapters/hashi_api.py`` (``/v1`` first, then ``/chat/completions``).
+_BASE_URL_ENGINES = frozenset({"openai-compatible-api", "hli-api", "hashi-api"})
+
+
+def _request_endpoint(url: str, engine: str, key: str) -> str:
+    """Resolve the endpoint the adapter would actually send the turn to.
+
+    A ``chat_completions_url`` already names the request endpoint.  A
+    ``base_url`` is a server root for the OpenAI-compatible adapters, which
+    append their own path before posting.  Probing the raw root let a Provider
+    answer on its index or auth page while the path this Run uses was still
+    failing, so recovery was reported for an endpoint that never worked.
+    """
+
+    if key != "base_url":
+        return url
+    canonical = canonical_backend_engine(engine)
+    if canonical not in _BASE_URL_ENGINES:
+        return url
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path.rstrip("/")
+    if canonical == "hashi-api" and path in {"", "/"}:
+        path = "/v1"
+    if not path.endswith(_COMPLETIONS_SUFFIX):
+        path = f"{path}{_COMPLETIONS_SUFFIX}"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def _endpoint_from(mapping: Mapping, engine: str) -> str | None:
+    """The request endpoint one configuration mapping resolves to."""
+
+    for key in ("chat_completions_url", "base_url"):
+        url = _usable_endpoint(mapping.get(key))
+        if url is not None:
+            return _request_endpoint(url, engine, key)
+    return None
+
+
 @dataclass(frozen=True)
 class _ProbeTarget:
     """The one Provider the failed Run was talking to, and its endpoint."""
@@ -268,7 +313,9 @@ def _active_engine(runtime: Any) -> str:
     return str(getattr(config, "active_backend", "") or "").strip()
 
 
-def _provider_profile_endpoint(runtime: Any, provider: str) -> str | None:
+def _provider_profile_endpoint(
+    runtime: Any, provider: str, engine: str = ""
+) -> str | None:
     """The endpoint one named instance Provider is actually called on.
 
     The adapter reads ``chat_completions_url`` before ``base_url``
@@ -288,23 +335,26 @@ def _provider_profile_endpoint(runtime: Any, provider: str) -> str | None:
     for name, profile in providers.items():
         if str(name).strip().casefold() != wanted or not isinstance(profile, Mapping):
             continue
-        for key in ("chat_completions_url", "base_url"):
-            url = _usable_endpoint(profile.get(key))
-            if url is not None:
-                return url
-        return None
+        profile_engine = str(profile.get("engine") or "").strip() or engine
+        return _endpoint_from(profile, profile_engine)
     return None
 
 
-def _agent_endpoint(runtime: Any) -> str | None:
+def _agent_engine(runtime: Any) -> str:
+    """The adapter engine this Agent's own configuration names."""
+
+    config = getattr(runtime, "config", None)
+    return str(
+        getattr(config, "engine", "") or getattr(config, "active_backend", "") or ""
+    ).strip()
+
+
+def _agent_endpoint(runtime: Any, engine: str = "") -> str | None:
     """The endpoint the Agent's own adapter configuration carries."""
 
     extra = getattr(getattr(runtime, "config", None), "extra", None)
     if isinstance(extra, Mapping):
-        for key in ("chat_completions_url", "base_url"):
-            url = _usable_endpoint(extra.get(key))
-            if url is not None:
-                return url
+        return _endpoint_from(extra, engine or _agent_engine(runtime))
     return None
 
 
@@ -319,10 +369,7 @@ def _engine_endpoint(runtime: Any, engine: str) -> str | None:
             continue
         if str(row.get("engine") or "").strip() != engine:
             continue
-        for key in ("chat_completions_url", "base_url"):
-            url = _usable_endpoint(row.get(key))
-            if url is not None:
-                return url
+        return _endpoint_from(row, engine)
     return None
 
 
@@ -350,27 +397,27 @@ def _failed_provider(runtime: Any) -> _ProbeTarget | None:
         if target is not None:
             provider_id = str(getattr(target, "provider_id", "") or "").strip()
             provider = provider_id or str(getattr(target, "provider", "") or "").strip()
+            target_engine = str(getattr(target, "provider", "") or "").strip()
             if provider_id:
                 # A named Provider is called through its own profile.  Falling
                 # back to whichever address the same engine happens to carry
                 # would probe a different Provider and call this one recovered
                 # while it is still down.
-                url = _provider_profile_endpoint(runtime, provider_id) or _agent_endpoint(
-                    runtime
-                )
+                url = _provider_profile_endpoint(
+                    runtime, provider_id, target_engine
+                ) or _agent_endpoint(runtime, target_engine)
             else:
                 # A legacy engine-only selection runs on the Agent's adapter.
-                url = _agent_endpoint(runtime) or _engine_endpoint(runtime, provider)
+                url = _agent_endpoint(runtime, target_engine) or _engine_endpoint(
+                    runtime, provider
+                )
             if url is None:
                 return None
             return _ProbeTarget(provider=provider or engine, url=url)
     # Every other engine talks to exactly the endpoint its adapter carries.
-    extra = getattr(getattr(runtime, "config", None), "extra", None)
-    if isinstance(extra, Mapping):
-        for key in ("chat_completions_url", "base_url"):
-            url = _usable_endpoint(extra.get(key))
-            if url is not None:
-                return _ProbeTarget(provider=engine or "agent", url=url)
+    agent_url = _agent_endpoint(runtime, engine)
+    if agent_url is not None:
+        return _ProbeTarget(provider=engine or "agent", url=agent_url)
     url = _engine_endpoint(runtime, engine)
     if url is None:
         # The instance-level default belongs to the default Provider itself,
