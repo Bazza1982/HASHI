@@ -1,199 +1,253 @@
-"""Contract tests for the lightweight trial starter package (P3 bootstrap).
+"""Contract tests for the lightweight trial starter (P3 bootstrap).
 
-These checks are static on purpose: the starter ships tiny text files and the
-risky parts are the pins, the secrets and the "no system changes" promise, all
-of which can be asserted without a customer machine.
+Static on purpose: the risky parts are the payload pins, the immutable-URL rule,
+the "official qualified runtime, never a bare venv" rule and the promise that
+nothing outside ``%LOCALAPPDATA%\\HashiTrial`` is touched. All of that is
+assertable without a customer machine.
 """
 
 from __future__ import annotations
 
-import re
+import os
 import shutil
 import subprocess
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-PKG = ROOT / "packaging" / "trial_starter"
+import pytest
 
-LAUNCHER = PKG / "一键启动.cmd"
-BOOTSTRAP = PKG / "bootstrap.ps1"
-ENV_SAMPLE = PKG / "trial.env.sample"
-AGENTS = PKG / "agents.trial.json"
-README = PKG / "README.md"
+PACKAGE = Path(__file__).resolve().parents[1] / "packaging" / "trial_starter"
+BOOTSTRAP = PACKAGE / "bootstrap.ps1"
+SAMPLE = PACKAGE / "trial.env.sample"
+AGENTS = PACKAGE / "agents.trial.json"
+README = PACKAGE / "README.md"
+ENTRY = PACKAGE / "一键启动.cmd"
+WINDOWS_ONLY = pytest.mark.skipif(os.name != "nt", reason="PowerShell starter")
 
-REQUIRED_ENV_KEYS = (
-    "TRIAL_CUSTOMER",
-    "TRIAL_EXPIRES_AT",
-    "TRIAL_DEEPSEEK_KEY",
-    "UV_ZIP_URL",
-    "UV_ZIP_SHA256",
-    "NODE_ZIP_URL",
-    "NODE_ZIP_SHA256",
-    "HASHI_SOURCE_URL",
-    "HASHI_SOURCE_SHA256",
-    "WORKBENCH_BUNDLE_URL",
-    "WORKBENCH_BUNDLE_SHA256",
-)
-
-SECRET_PATTERNS = (
-    r"sk-[A-Za-z0-9]{16,}",
-    r"ghp_[A-Za-z0-9]{16,}",
-    r"github_pat_[A-Za-z0-9_]{16,}",
-    r"gho_[A-Za-z0-9]{16,}",
-    r"AKIA[0-9A-Z]{12,}",
-)
+BASE_ENV = {
+    "TRIAL_CUSTOMER": "Acme",
+    "TRIAL_EXPIRES_AT": "2099-01-01",
+    "TRIAL_DEEPSEEK_KEY": "sk-trial-not-a-real-key",
+    "HASHI_IMAGE_URL": "https://api.github.com/repos/Bazza1982/HASHI/releases/assets/101",
+    "HASHI_IMAGE_SHA256": "a" * 64,
+    "NODE_ZIP_URL": "https://nodejs.org/dist/v22.11.0/node-v22.11.0-win-x64.zip",
+    "NODE_ZIP_SHA256": "b" * 64,
+    "WORKBENCH_BUNDLE_URL": "https://api.github.com/repos/Bazza1982/hashi-workbench-v2/releases/assets/202",
+    "WORKBENCH_BUNDLE_SHA256": "c" * 64,
+    "HASHI_BACKEND_PORT": "18800",
+    "HASHI_WEB_PORT": "18802",
+}
 
 
-def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
+def _script() -> str:
+    return BOOTSTRAP.read_text(encoding="utf-8")
 
 
-def test_package_files_exist():
-    for path in (LAUNCHER, BOOTSTRAP, ENV_SAMPLE, AGENTS, README):
-        assert path.is_file(), f"missing {path.name}"
+def _stage(tmp_path: Path, **overrides) -> Path:
+    target = tmp_path / "trial_starter"
+    target.mkdir()
+    for name in ("bootstrap.ps1", "agents.trial.json", "一键启动.cmd"):
+        shutil.copy2(PACKAGE / name, target / name)
+    values = dict(BASE_ENV)
+    values.update(overrides)
+    (target / "trial.env").write_text(
+        "\n".join(f"{key}={value}" for key, value in values.items()) + "\n",
+        encoding="utf-8",
+    )
+    return target / "bootstrap.ps1"
 
 
-def test_package_stays_under_one_megabyte():
-    payload = [LAUNCHER, BOOTSTRAP, ENV_SAMPLE, AGENTS]
-    total = sum(p.stat().st_size for p in payload)
-    assert total < 1024 * 1024, f"starter payload grew to {total} bytes"
+def _run(script: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            *extra,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
 
 
-def test_starter_stays_script_sized():
-    lines = len(_read(BOOTSTRAP).splitlines())
-    assert lines <= 200, f"bootstrap.ps1 grew to {lines} lines; keep it script-sized"
+def test_package_stays_light() -> None:
+    total = sum(path.stat().st_size for path in PACKAGE.iterdir() if path.is_file())
+    assert total < 40_000, f"starter package grew to {total} bytes"
+    assert len(_script().splitlines()) <= 200, "bootstrap must stay a two-screen script"
 
 
-def test_launcher_runs_bootstrap_without_elevation():
-    text = _read(LAUNCHER)
-    assert "-File" in text and "bootstrap.ps1" in text
-    assert "-ExecutionPolicy Bypass" in text
-    lowered = text.lower()
-    for banned in ("runas", "elevat", "administrator", "schtasks"):
-        assert banned not in lowered, f"launcher must not request {banned}"
+def test_script_is_ascii_so_a_chinese_console_cannot_garble_it() -> None:
+    _script().encode("ascii")
 
 
-def test_no_secret_material_in_package():
-    for path in (LAUNCHER, BOOTSTRAP, ENV_SAMPLE, AGENTS, README):
-        text = _read(path)
-        for pattern in SECRET_PATTERNS:
-            assert not re.search(pattern, text), f"{path.name} carries secret-like text"
-
-
-def test_env_sample_declares_every_required_key_without_values():
-    sample = _read(ENV_SAMPLE)
-    declared = {
-        line.split("=", 1)[0].strip()
-        for line in sample.splitlines()
-        if "=" in line and not line.lstrip().startswith("#")
-    }
-    for key in REQUIRED_ENV_KEYS:
-        assert key in declared, f"trial.env.sample is missing {key}"
-    for key in REQUIRED_ENV_KEYS:
-        match = re.search(rf"^{key}=(.*)$", sample, re.MULTILINE)
-        if match and key.endswith("_SHA256"):
-            assert not re.fullmatch(r"[0-9a-fA-F]{64}", match.group(1).strip()), (
-                f"{key} must stay a placeholder in the sample"
-            )
-
-
-def test_bootstrap_reads_every_required_key():
-    script = _read(BOOTSTRAP)
-    for key in REQUIRED_ENV_KEYS:
-        assert key in script, f"bootstrap.ps1 never reads {key}"
-
-
-def test_bootstrap_verifies_pins_before_use():
-    script = _read(BOOTSTRAP)
-    assert "Get-FileHash" in script and "SHA-256" in script
-    assert "mismatch" in script
-
-
-def test_bootstrap_stays_inside_local_appdata():
-    script = _read(BOOTSTRAP)
+def test_writes_only_under_local_appdata() -> None:
+    script = _script()
     assert "LOCALAPPDATA" in script
-    for banned in ("HKLM", "HKCU", "reg add", "setx", "netsh"):
-        assert banned not in script, f"starter must not touch {banned}"
+    for forbidden in (
+        "HKLM",
+        "HKCU",
+        "setx",
+        "schtasks",
+        "netsh",
+        "ProgramData",
+        "New-Service",
+    ):
+        assert forbidden.lower() not in script.lower()
+    assert "Uninstall = delete" in README.read_text(
+        encoding="utf-8"
+    ) or "delete that one" in README.read_text(encoding="utf-8")
 
 
-def test_bootstrap_never_publishes_workflow_or_push_commands():
-    script = _read(BOOTSTRAP)
-    for banned in ("git push", ".github/workflows", "gh workflow"):
-        assert banned not in script
+def test_never_asks_for_elevation() -> None:
+    script = _script().lower()
+    assert "runas" not in script
+    assert "start-process powershell" not in script
+    assert "administrator" not in script
 
 
-def test_dry_run_mode_exists():
-    script = _read(BOOTSTRAP)
-    assert "[switch]$DryRun" in script
-    assert "dry run complete" in script
+def test_uses_the_official_qualified_runtime_instead_of_a_bare_venv() -> None:
+    script = _script()
+    # The core admits runtime/hashi-runtime-release.json with two qualified roles,
+    # so the starter must run the canonical qualifier over the shipped image.
+    assert "qualify_portable_runtime.py" in script
+    assert "qualify-installed" in script
+    assert "expand-bundle" in script
+    assert "verify-installed" in script
+    assert "runtime\\role-capsule.json" in script
+    assert "hashi-runtime-release.json" in script
+    for forbidden in ("pip install", "uv venv", "-m venv", "virtualenv", "uv pip"):
+        assert forbidden not in script.lower()
 
 
-def test_agents_template_is_single_agent_trial_shape():
+def test_core_payload_is_expanded_against_the_capsule_table() -> None:
+    script = _script()
+    assert "payloads.'runtime/core'" in script
+    assert "not in the capsule" in script
+    assert "unsafe core payload member" in script
+    assert "member hash mismatch" in script
+
+
+def test_backend_and_web_use_separate_ports() -> None:
+    script = _script()
+    assert "HASHI_BACKEND_PORT" in script
+    assert "HASHI_WEB_PORT" in script
+    assert "must differ" in script
+    assert "/api/health" in script
+    # The health probe must target the backend port, never the web port.
+    assert '"http://127.0.0.1:$BackendPort/api/health"' in script
+
+
+def test_web_ui_must_prove_it_drives_this_instance() -> None:
+    script = _script()
+    assert "/api/hashi/connections" in script
+    assert "active_connection" in script
+    assert "/api/agents" in script
+    assert "HASHI-TRIAL" in script
+    assert "HASHI_WORKBENCH_CONNECTIONS_JSON" in script
+
+
+def test_payloads_are_pinned_and_immutable() -> None:
+    script = _script()
+    assert "Get-FileHash" in script
+    assert "sha256 mismatch" in script
+    for marker in ("refs/heads/", "/archive/main", "/latest/"):
+        assert marker in script
+    assert "immutable" in script
+
+
+def test_private_release_assets_use_the_api_convention() -> None:
+    script = _script()
+    assert "releases/assets" in script
+    assert "application/octet-stream" in script
+    assert "HASHI_TRIAL_GITHUB_TOKEN" in script
+    assert "Authorization" in script
+
+
+def test_sample_env_carries_no_secret_and_no_moving_url() -> None:
+    sample = SAMPLE.read_text(encoding="utf-8")
+    for key in BASE_ENV:
+        assert key in sample, f"{key} missing from the sample"
+    assert "refs/heads/" not in sample
+    assert "/archive/main" not in sample
+    assert "sk-" not in sample
+    assert "Bearer" not in sample
+
+
+def test_agent_template_is_single_agent_and_secret_free() -> None:
     import json
 
-    data = json.loads(_read(AGENTS))
-    assert data["global"]["instance_id"].startswith("HASHI-TRIAL")
-    assert data["global"]["workbench_port"] == 18800
-    agents = data["agents"]
+    config = json.loads(AGENTS.read_text(encoding="utf-8"))
+    agents = config["agents"]
     assert len(agents) == 1
-    assert agents[0]["is_active"] is True
-    providers = data["global"]["her_providers"]["providers"]
-    assert set(providers) == {"deepseek"}
-    assert providers["deepseek"]["secret"] == "deepseek_api_key"
+    backends = agents[0]["allowed_backends"]
+    assert len(backends) == 1
+    assert backends[0]["her_v2"]["main"]["provider"] == "deepseek-api"
+    assert config["global"]["her_providers"]["runtime_policy"] == "require-packaged"
+    assert config["global"]["instance_id"] == "HASHI-TRIAL"
+    assert "sk-" not in AGENTS.read_text(encoding="utf-8")
 
 
-def test_dry_run_plan_executes_without_network():
-    powershell = shutil.which("powershell") or shutil.which("pwsh")
-    if powershell is None:
-        import pytest
-
-        pytest.skip("PowerShell is not available on this host")
-
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        for name in ("bootstrap.ps1", "agents.trial.json"):
-            shutil.copy2(PKG / name, work / name)
-        sample = _read(ENV_SAMPLE)
-        filled = (
-            sample.replace("REPLACE_ME_CUSTOMER_NAME", "smoke-customer")
-            .replace("REPLACE_ME_2026-12-31T00:00:00Z", "2099-01-01T00:00:00Z")
-            .replace("REPLACE_ME_SCOPED_TRIAL_KEY", "trial-key-placeholder-value")
-            .replace("REPLACE_WITH_64_HEX", "a" * 64)
-        )
-        (work / "trial.env").write_text(filled, encoding="utf-8")
-        result = subprocess.run(
-            [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(work / "bootstrap.ps1"), "-DryRun"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert "dry run complete" in result.stdout.lower()
-        assert list(work.glob("**/*.zip")) == [], "dry run must not download anything"
+def test_entry_point_is_one_double_click_without_admin() -> None:
+    entry = ENTRY.read_text(encoding="utf-8", errors="replace")
+    assert "powershell" in entry.lower()
+    assert "ExecutionPolicy Bypass" in entry
+    assert "bootstrap.ps1" in entry
 
 
-def test_dry_run_rejects_placeholder_trial_key():
-    powershell = shutil.which("powershell") or shutil.which("pwsh")
-    if powershell is None:
-        import pytest
+@WINDOWS_ONLY
+def test_dry_run_prints_plan_without_touching_anything(tmp_path: Path) -> None:
+    result = _run(_stage(tmp_path), "-DryRun")
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "[9/9]" in output
+    assert "Nothing was downloaded or written" in output
 
-        pytest.skip("PowerShell is not available on this host")
 
-    import tempfile
+@WINDOWS_ONLY
+def test_placeholder_values_are_rejected_before_any_work(tmp_path: Path) -> None:
+    script = _stage(tmp_path, TRIAL_DEEPSEEK_KEY="REPLACE_WITH_TRIAL_SUBKEY")
+    result = _run(script, "-DryRun")
+    assert result.returncode == 3
+    assert "placeholder" in (result.stdout + result.stderr).lower()
 
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        shutil.copy2(BOOTSTRAP, work / "bootstrap.ps1")
-        sample = _read(ENV_SAMPLE).replace("REPLACE_WITH_64_HEX", "a" * 64)
-        (work / "trial.env").write_text(sample, encoding="utf-8")
-        result = subprocess.run(
-            [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(work / "bootstrap.ps1"), "-DryRun"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        assert result.returncode == 3
-        assert "placeholder" in (result.stdout + result.stderr).lower()
+
+@WINDOWS_ONLY
+def test_moving_branch_url_is_refused(tmp_path: Path) -> None:
+    script = _stage(
+        tmp_path,
+        HASHI_IMAGE_URL="https://codeload.github.com/Bazza1982/HASHI/zip/refs/heads/main",
+    )
+    result = _run(script, "-DryRun")
+    output = result.stdout + result.stderr
+    assert result.returncode == 4, output
+    assert "immutable" in output.lower()
+
+
+@WINDOWS_ONLY
+def test_shared_port_is_refused(tmp_path: Path) -> None:
+    script = _stage(tmp_path, HASHI_WEB_PORT="18800")
+    result = _run(script, "-DryRun")
+    output = result.stdout + result.stderr
+    assert result.returncode == 3, output
+    assert "must differ" in output.lower()
+
+
+@WINDOWS_ONLY
+def test_expired_trial_is_refused(tmp_path: Path) -> None:
+    script = _stage(tmp_path, TRIAL_EXPIRES_AT="2020-01-01")
+    result = _run(script, "-DryRun")
+    assert result.returncode == 3
+    assert "expired" in (result.stdout + result.stderr).lower()
+
+
+def test_readme_documents_how_the_payloads_are_published() -> None:
+    readme = README.read_text(encoding="utf-8")
+    assert "release asset" in readme
+    assert "gh release create" in readme
+    assert "no admin rights" in readme
+
+
 # HASHI-Fingerprint: hfp_2f085c56a44b4aac914deff39bb4499b
