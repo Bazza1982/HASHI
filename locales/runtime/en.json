@@ -3422,7 +3422,14 @@
     "batch.error.invalid_prompt": "Missing prompt: /batch submit &lt;prompt&gt;",
     "batch.error.invalid_flags": "{flag} needs a value.",
     "batch.error.privacy_gate_unavailable": "Privacy level 2 has no qualified Provider for a batch submission.",
-    "batch.error.service": "Batch failed: {detail}"
+    "batch.error.service": "Batch failed: {detail}",
+    "batch.error.no_owner": "This Agent has no identity, so a batch job cannot be attributed to it.",
+    "batch.error.owner_unknown": "Batch job {job_id} has no recorded owner, so it stays isolated. Submit the work again to get an attributable job id.",
+    "batch.error.variant_not_allowed": "The {model} batch variant is not enabled for this Agent's Provider ({detail}). Enable it in the model allowlist first, or pick a model from /batch models.",
+    "batch.error.provider_unavailable": "The Provider {provider} this job was submitted through is not available here: {detail}",
+    "batch.results.save_failed": "The full record could not be written to disk: {detail}. What is shown above is the only copy.",
+    "batch.results.truncated": "Only the first {chars} characters are sent here; the full record is in the file above.",
+    "batch.results.part": "part {index}/{total}"
   },
   "commands": {
     "config": "Configure HERV3 Providers and models",

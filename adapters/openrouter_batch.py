@@ -261,17 +261,29 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-def idempotency_key(items: Sequence[Mapping[str, Any]], *, base_model: str) -> str:
-    """Deterministic identity of one intended batch submission."""
+def idempotency_key(
+    items: Sequence[Mapping[str, Any]], *, base_model: str, scope: str = ""
+) -> str:
+    """Deterministic identity of one intended batch submission.
+
+    ``scope`` names the owner the work belongs to.  Two parties submitting the
+    same content must not be folded into one record, so the owner is part of
+    the identity and not merely a field: a shared store still deduplicates
+    exactly one party's repeated submission, and nothing else.
+    """
 
     digest = hashlib.sha256()
     digest.update(base_model.casefold().encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(str(scope or "").casefold().encode("utf-8"))
     digest.update(b"\0")
     digest.update(_canonical(list(items)).encode("utf-8"))
     return "batch-" + digest.hexdigest()
 
 
-def submission_identity(items: Sequence[Mapping[str, Any]], *, base_model: str) -> str:
+def submission_identity(
+    items: Sequence[Mapping[str, Any]], *, base_model: str, scope: str = ""
+) -> str:
     """Content identity of one intended submission, ignoring wire item ids.
 
     The wire ids are derived from this value, so they must not take part in it.
@@ -281,7 +293,7 @@ def submission_identity(items: Sequence[Mapping[str, Any]], *, base_model: str) 
         {key: value for key, value in dict(item).items() if key != "custom_id"}
         for item in items
     ]
-    return idempotency_key(stripped, base_model=base_model)
+    return idempotency_key(stripped, base_model=base_model, scope=scope)
 
 
 ITEM_ID_PREFIX = "hashi-"
@@ -394,6 +406,14 @@ class BatchJob:
     # instance may still be talking to the provider; the claim is only taken
     # over once it is stale.
     claim_owner: str | None = None
+    # Who the work belongs to, and which Provider paid for it.  One store is
+    # shared by every Agent on the instance, so these fields — not the job id —
+    # are what decides who may see a record.  An empty ``owner`` means the
+    # record predates attribution and is visible to nobody.
+    owner: str = ""
+    caller: str = ""
+    provider: str = ""
+    provider_id: str = ""
 
     @property
     def is_terminal(self) -> bool:
@@ -421,6 +441,10 @@ class BatchJob:
             "result_counts": self.result_counts,
             "raw_status": self.raw_status,
             "claim_owner": self.claim_owner,
+            "owner": self.owner,
+            "caller": self.caller,
+            "provider": self.provider,
+            "provider_id": self.provider_id,
         }
 
     @classmethod
@@ -446,6 +470,10 @@ class BatchJob:
             result_counts=dict(data.get("result_counts") or {}),
             raw_status=dict(data.get("raw_status") or {}),
             claim_owner=data.get("claim_owner"),
+            owner=str(data.get("owner") or ""),
+            caller=str(data.get("caller") or ""),
+            provider=str(data.get("provider") or ""),
+            provider_id=str(data.get("provider_id") or ""),
         )
 
 
@@ -534,6 +562,12 @@ def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
     merged.attempts = max(current.attempts, merged.attempts)
     if current.claim_owner and not merged.claim_owner:
         merged.claim_owner = current.claim_owner
+    # A later write describes the same work, so it may not drop the identity
+    # that decides who may read the record.  Only an empty incoming value is
+    # filled in; a recorded owner is never replaced.
+    for field_name in ("owner", "caller", "provider", "provider_id"):
+        if not getattr(merged, field_name) and getattr(current, field_name):
+            setattr(merged, field_name, getattr(current, field_name))
     return merged
 
 
@@ -1127,8 +1161,19 @@ class OpenRouterBatchService:
         max_tokens: int | None = None,
         temperature: float | None = None,
         response_format: Mapping[str, Any] | None = None,
+        owner: str = "",
+        caller: str = "",
+        provider: str = "",
+        provider_id: str = "",
     ) -> tuple[BatchJob, bool]:
-        """Create (or find) the local job for one intended submission."""
+        """Create (or find) the local job for one intended submission.
+
+        ``owner``/``caller`` are recorded on the new record and take part in the
+        deduplication identity, so one shared store can hold every Agent's jobs
+        without ever folding two parties' work together.  ``provider`` is the
+        Provider that will pay for the submission; queries and retries bind to
+        it instead of to whoever happens to be selected later.
+        """
 
         spec = resolve_batch_spec(model)
         # Resolve the tier once so the job record matches the wire body, even
@@ -1149,7 +1194,9 @@ class OpenRouterBatchService:
         # back on a batch record, and that echo is the only thing that can tie
         # a remote batch to this submission.  Two different contents must never
         # share one id, which is exactly what a default ``item-1`` did.
-        key = submission_identity([item], base_model=spec.base_model_id)
+        key = submission_identity(
+            [item], base_model=spec.base_model_id, scope=f"{owner}\0{caller}"
+        )
         item["custom_id"] = submission_item_id(key, index=0, label=custom_id)
         job = BatchJob(
             job_id=uuid4().hex,
@@ -1157,6 +1204,10 @@ class OpenRouterBatchService:
             base_model_id=spec.base_model_id,
             reasoning_effort=resolved_effort,
             items=[item],
+            owner=str(owner or ""),
+            caller=str(caller or ""),
+            provider=str(provider or ""),
+            provider_id=str(provider_id or ""),
         )
         # Look-up and insert are one atomic step on the shared store: two
         # instances cannot both decide "no such job yet" and both submit.
@@ -1172,6 +1223,10 @@ class OpenRouterBatchService:
         max_tokens: int | None = None,
         temperature: float | None = None,
         response_format: Mapping[str, Any] | None = None,
+        owner: str = "",
+        caller: str = "",
+        provider: str = "",
+        provider_id: str = "",
     ) -> BatchJob:
         job, _ = self.prepare(
             messages,
@@ -1181,6 +1236,10 @@ class OpenRouterBatchService:
             max_tokens=max_tokens,
             temperature=temperature,
             response_format=response_format,
+            owner=owner,
+            caller=caller,
+            provider=provider,
+            provider_id=provider_id,
         )
         return await self.submit_job(job.job_id)
 

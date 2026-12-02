@@ -17,6 +17,7 @@ from orchestrator.batch_entry import (
     STATE_RUNNING,
     BatchEntryError,
     BatchEntryService,
+    BatchResultPayload,
     catalogue,
     is_partial,
     result_error,
@@ -42,6 +43,12 @@ RESERVED_SUBCOMMANDS = {
 
 #: How many jobs the bare /batch dashboard lists.
 DASHBOARD_JOBS = 8
+#: Telegram caps one message at 4096 characters; split well below it so a long
+#: result set arrives complete instead of being trimmed to a preview.
+REPLY_CHUNK = 3500
+#: Upper bound on how much result text one command delivers inline.  Beyond it
+#: the user is told so explicitly rather than silently losing the tail.
+RESULT_DELIVERY_MAX = 100_000
 #: Default and maximum size of /batch list.
 LIST_DEFAULT = 10
 LIST_MAX = 30
@@ -127,6 +134,57 @@ def _flags(raw: str) -> tuple[dict[str, str], str]:
     return options, rest
 
 
+def _caller(update) -> str:
+    """Who sent this command.  One Agent's chats are separate parties."""
+
+    chat = getattr(update, "effective_chat", None) or getattr(update, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    return "" if chat_id is None else str(chat_id)
+
+
+def _chunks(text: str, limit: int) -> list[str]:
+    """Split on line boundaries so every chunk carries whole HTML fragments."""
+
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            if current:
+                chunks.append("".join(current))
+                current = []
+                size = 0
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if current and size + len(line) > limit:
+            chunks.append("".join(current))
+            current = []
+            size = 0
+        current.append(line)
+        size += len(line)
+    if current:
+        chunks.append("".join(current))
+    return chunks or [text]
+
+
+async def _send_long(runtime, update, text: str) -> None:
+    """Deliver the whole answer, in as many messages as it needs."""
+
+    trailer = ""
+    if len(text) > RESULT_DELIVERY_MAX:
+        cut = text.rfind("\n", 0, RESULT_DELIVERY_MAX)
+        cut = RESULT_DELIVERY_MAX if cut <= 0 else cut
+        text = text[:cut]
+        trailer = tr("results.truncated", chars=str(RESULT_DELIVERY_MAX))
+    chunks = _chunks(text, REPLY_CHUNK)
+    total = len(chunks)
+    for index, chunk in enumerate(chunks, 1):
+        header = "" if total == 1 else tr("results.part", index=str(index), total=str(total)) + "\n"
+        await _send(runtime, update, header + chunk)
+    if trailer:
+        await _send(runtime, update, trailer)
+
+
 async def _send(runtime, update, text: str) -> None:
     if hasattr(runtime, "_reply_text"):
         await runtime._reply_text(update, text, parse_mode="HTML")
@@ -199,7 +257,11 @@ def _job_card(job, note: str) -> str:
     return "\n".join(lines)
 
 
-def _results_card(job, note: str, items: list[dict], path: str) -> str:
+def _results_card(payload: BatchResultPayload) -> str:
+    job = payload.job
+    note = payload.note
+    items = payload.items
+    path = payload.path
     lines = [card_title("📄", TITLE_RESULTS)]
     lines.append(tr("job.state", state=html.escape(str(_state_label(job)))))
     if user_state(job) != STATE_COMPLETED:
@@ -210,6 +272,10 @@ def _results_card(job, note: str, items: list[dict], path: str) -> str:
             lines.append(tr("job.note", note=html.escape(str(note)[:300])))
         if path:
             lines.append(tr("results.saved", path=html.escape(path)))
+        if payload.artifact_error:
+            lines.append(
+                tr("results.save_failed", detail=html.escape(payload.artifact_error[:300]))
+            )
         return "\n".join(lines)
     if not items:
         lines.append(tr("results.none"))
@@ -235,6 +301,10 @@ def _results_card(job, note: str, items: list[dict], path: str) -> str:
                 lines.append(tr("results.usage", usage=html.escape(parts)))
     if note:
         lines.append(tr("job.note", note=html.escape(str(note)[:300])))
+    if payload.artifact_error:
+        lines.append(
+            tr("results.save_failed", detail=html.escape(payload.artifact_error[:300]))
+        )
     if path:
         lines.append(tr("results.saved", path=html.escape(path)))
     return "\n".join(lines)
@@ -276,6 +346,22 @@ def _error_text(error: BatchEntryError) -> str:
         return tr("error.invalid_flags", flag=html.escape(detail))
     if code == "provider_unsupported":
         return tr("error.provider_unsupported", provider=html.escape(detail))
+    if code == "provider_unavailable":
+        provider, _sep, reason = detail.partition("|")
+        return tr(
+            "error.provider_unavailable",
+            provider=html.escape(provider),
+            detail=html.escape(reason),
+        )
+    if code == "variant_not_allowed":
+        model, _sep, reason = detail.partition("|")
+        return tr(
+            "error.variant_not_allowed",
+            model=html.escape(model),
+            detail=html.escape(reason),
+        )
+    if code == "owner_unknown":
+        return tr("error.owner_unknown", job_id=html.escape(detail))
     if code == "no_key":
         return tr("error.no_key", provider=html.escape(detail))
     if code == "effort":
@@ -287,7 +373,7 @@ def _error_text(error: BatchEntryError) -> str:
 
 
 async def batch_command(runtime, update, context) -> None:
-    service = BatchEntryService(runtime)
+    service = BatchEntryService(runtime, caller=_caller(update))
     raw = _raw_after(update, getattr(context, "args", None))
     action, rest = _split(raw)
     try:
@@ -302,8 +388,8 @@ async def batch_command(runtime, update, context) -> None:
             job, note = await service.refresh(rest)
             await _send(runtime, update, _job_card(job, note))
         elif action == "results":
-            job, note, items, path = await service.results(rest)
-            await _send(runtime, update, _results_card(job, note, items, path))
+            payload = await service.results(rest)
+            await _send_long(runtime, update, _results_card(payload))
         elif action == "retry":
             job, note = await service.retry(rest)
             head = tr("retried", job_id=html.escape(str(job.job_id)))
@@ -320,9 +406,11 @@ async def batch_command(runtime, update, context) -> None:
 async def _dashboard(service: BatchEntryService) -> str:
     lines = [card_title("🗂", TITLE_JOBS), tr("scope"), "", tr("usage")]
     try:
-        async with service.opened() as (handle, _target):
-            total = service.total(handle)
-            jobs = service.recent(handle, DASHBOARD_JOBS)
+        # Listing is a read of the local record: it needs no Provider, and it
+        # shows only this caller's jobs.
+        handle = service.store()
+        total = service.total(handle)
+        jobs = service.recent(handle, DASHBOARD_JOBS)
     except BatchEntryError as error:
         lines.extend(["", _error_text(error)])
         return "\n".join(lines)
@@ -343,9 +431,9 @@ async def _list(service: BatchEntryService, rest: str) -> str:
         count = max(1, min(LIST_MAX, int(text)))
     lines = [card_title("📚", TITLE_JOBS)]
     try:
-        async with service.opened() as (handle, _target):
-            total = service.total(handle)
-            jobs = service.recent(handle, count)
+        handle = service.store()
+        total = service.total(handle)
+        jobs = service.recent(handle, count)
     except BatchEntryError as error:
         lines.append(_error_text(error))
         return "\n".join(lines)

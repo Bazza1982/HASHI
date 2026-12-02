@@ -21,6 +21,7 @@ from adapters.openrouter_batch import (
     OpenRouterBatchClient,
     OpenRouterBatchService,
 )
+from orchestrator import batch_entry
 from orchestrator.batch_entry import (
     STATE_COMPLETED,
     STATE_FAILED,
@@ -134,27 +135,69 @@ class Backend:
     def __init__(self, service: OpenRouterBatchService) -> None:
         self.service = service
         self.shutdown_called = False
+        self.store_roots: list = []
 
-    def create_batch_service(self) -> OpenRouterBatchService:
-        return self.service
+    def create_batch_service(self, *, store_root=None) -> OpenRouterBatchService:
+        # The real adapter honours ``store_root``; doing the same here is what
+        # keeps the command's read side on the store the provider writes to.
+        self.store_roots.append(store_root)
+        if store_root is None:
+            return self.service
+        return OpenRouterBatchService(self.service.client, BatchJobStore(store_root))
 
     async def shutdown(self) -> None:
         self.shutdown_called = True
 
 
 class Manager:
-    def __init__(self, backend=None, *, model: str = DEEPSEEK, provider: str = "openrouter-api"):
+    def __init__(
+        self,
+        backend=None,
+        *,
+        model: str = DEEPSEEK,
+        provider: str = "openrouter-api",
+        provider_id: str | None = None,
+        backends: dict | None = None,
+        policy_models: list[str] | None = None,
+    ):
         self.backend = backend
         self.model = model
         self.provider = provider
+        self.provider_id = provider_id
+        self.backends = dict(backends or {})
+        self.policy_models = policy_models
         self.privacy_level = 1
         self.calls: list[tuple] = []
 
+    def select(self, *, provider: str, model: str | None = None, provider_id: str | None = None):
+        """Point the Agent at another Provider, the way /config her would."""
+
+        self.provider = provider
+        self.provider_id = provider_id
+        if model is not None:
+            self.model = model
+
     def get_her_v3_target(self):
-        return SimpleNamespace(provider=self.provider, model=self.model, provider_id=None)
+        return SimpleNamespace(
+            provider=self.provider, model=self.model, provider_id=self.provider_id
+        )
+
+    def get_her_v3_provider_options(self):
+        if self.policy_models is None:
+            return []
+        return [
+            {
+                "provider_id": self.provider_id,
+                "engine": self.provider,
+                "models": list(self.policy_models),
+                "available": True,
+            }
+        ]
 
     def create_ephemeral_backend(self, engine, target_model=None, provider_id=None):
         self.calls.append((engine, target_model, provider_id))
+        if self.backends:
+            return self.backends.get(str(provider_id or engine), self.backend)
         return self.backend
 
     def create_herv3_provider_backend(self, engine, target_model=None, provider_id=None):
@@ -162,25 +205,32 @@ class Manager:
         return self.backend
 
 
-def _runtime(*, service=None, manager=None):
+def _runtime(*, service=None, manager=None, name="may", global_config=None):
     replies: list[str] = []
 
     async def reply_text(_update, text, **_kwargs):
         replies.append(text)
 
     runtime = SimpleNamespace(
-        name="may",
+        name=name,
         _reply_text=reply_text,
         injected_batch_service=service,
         backend_manager=manager,
+        global_config=global_config,
     )
     return runtime, replies
 
 
-def _update(text: str):
+def _config(base):
+    return SimpleNamespace(bridge_home=str(base))
+
+
+def _update(text: str, *, chat_id=None):
+    chat = None if chat_id is None else SimpleNamespace(id=chat_id)
     return SimpleNamespace(
         effective_message=SimpleNamespace(text=text),
         message=SimpleNamespace(text=text),
+        effective_chat=chat,
     )
 
 
@@ -482,7 +532,7 @@ async def test_the_current_herv3_target_is_the_default_model(tmp_path):
     service = _service(tmp_path, provider)
     backend = Backend(service)
     manager = Manager(backend, model=DEEPSEEK)
-    runtime, replies = _runtime(manager=manager)
+    runtime, replies = _runtime(manager=manager, global_config=_config(tmp_path))
 
     await batch_module.batch_command(
         runtime, _update("/batch submit write a haiku"), SimpleNamespace(args=[])
@@ -491,7 +541,12 @@ async def test_the_current_herv3_target_is_the_default_model(tmp_path):
     assert manager.calls == [("openrouter-api", DEEPSEEK, None)]
     assert provider.submissions[0]["model"] == DEEPSEEK
     assert backend.shutdown_called, "the ephemeral backend must be released"
-    assert BatchJobStore(tmp_path).list_jobs()[0].job_id in replies[-1]
+    stored = BatchJobStore(batch_entry.store_root(runtime)).list_jobs()[0]
+    assert stored.job_id in replies[-1]
+    assert stored.provider == "openrouter-api", (
+        "the job must remember which Provider paid, so a later query cannot "
+        "bill a different one"
+    )
 
 
 @pytest.mark.asyncio
@@ -591,9 +646,9 @@ def test_a_job_prefix_resolves_and_an_ambiguous_prefix_is_refused(tmp_path):
         )
     )
 
-    assert BatchEntryService.find(SimpleNamespace(store=store), "job-aaaa-1").job_id == first.job_id
+    assert BatchEntryService.find(store, "job-aaaa-1").job_id == first.job_id
     with pytest.raises(BatchEntryError) as ambiguous:
-        BatchEntryService.find(SimpleNamespace(store=store), "job-aaaa")
+        BatchEntryService.find(store, "job-aaaa")
     assert ambiguous.value.code == "ambiguous"
 
 
@@ -617,4 +672,293 @@ def test_user_state_maps_every_service_state_to_a_visible_bucket():
     assert user_state(job("expired")) == STATE_FAILED
     assert user_state(job("cancelled")) == STATE_FAILED
     assert user_state(job("submission_unconfirmed")) == STATE_UNCONFIRMED
+
+
+# ---------------------------------------------------------------------------
+# Attribution: one shared store, no shared work
+# ---------------------------------------------------------------------------
+
+
+async def _submit(runtime, prompt: str, *, model: str = DEEPSEEK, chat_id=None) -> None:
+    await batch_module.batch_command(
+        runtime,
+        _update(f"/batch submit --model {model} {prompt}", chat_id=chat_id),
+        SimpleNamespace(args=[]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_batch_belongs_to_one_agent_and_one_caller(tmp_path):
+    """Every Agent shares one instance store; nobody shares the work."""
+
+    provider = Provider(statuses=["completed"])
+    service = _service(tmp_path, provider)
+    may, may_replies = _runtime(service=service, name="may")
+    await _submit(may, "may's private work", chat_id=111)
+    job_id = BatchJobStore(tmp_path).list_jobs()[0].job_id
+
+    # The owner sees it, from the chat that submitted it.
+    await batch_module.batch_command(
+        may, _update(f"/batch status {job_id}", chat_id=111), SimpleNamespace(args=[])
+    )
+    assert may_replies[-1] != batch_module.tr("error.not_found", job_id=job_id)
+    assert "state:" in may_replies[-1]
+
+    # Another Agent on the same instance gets the same answer as for an id that
+    # does not exist: no record, and no hint that it does.
+    not_found = batch_module.tr("error.not_found", job_id=job_id)
+    other, other_replies = _runtime(service=service, name="kqs2")
+    await batch_module.batch_command(
+        other, _update(f"/batch status {job_id}", chat_id=222), SimpleNamespace(args=[])
+    )
+    assert other_replies[-1] == not_found
+
+    await batch_module.batch_command(
+        other, _update("/batch list", chat_id=222), SimpleNamespace(args=[])
+    )
+    assert job_id not in other_replies[-1]
+
+    await batch_module.batch_command(
+        other, _update(f"/batch results {job_id}", chat_id=222), SimpleNamespace(args=[])
+    )
+    assert other_replies[-1] == not_found
+
+    # Same Agent, another chat: still a different party.
+    same_agent_other_chat, third_replies = _runtime(service=service, name="may")
+    await batch_module.batch_command(
+        same_agent_other_chat,
+        _update(f"/batch status {job_id}", chat_id=333),
+        SimpleNamespace(args=[]),
+    )
+    assert third_replies[-1] == not_found
+
+    # A record written before attribution existed belongs to nobody.
+    legacy = BatchJobStore(tmp_path).save(
+        BatchJob(
+            job_id="legacy-1",
+            idempotency_key="legacy-key",
+            base_model_id=DEEPSEEK,
+            reasoning_effort=None,
+            state="completed",
+        )
+    )
+    assert legacy.owner == ""
+    await batch_module.batch_command(
+        may, _update("/batch status legacy-1", chat_id=111), SimpleNamespace(args=[])
+    )
+    assert may_replies[-1] == batch_module.tr("error.not_found", job_id="legacy-1")
+
+
+@pytest.mark.asyncio
+async def test_one_agents_repeat_is_deduplicated_without_folding_two_agents_together(
+    tmp_path,
+):
+    """The store is shared, so the identity — not the content — prevents sharing."""
+
+    provider = Provider(statuses=["completed"])
+    service = _service(tmp_path, provider)
+    may, _ = _runtime(service=service, name="may")
+    kqs2, _ = _runtime(service=service, name="kqs2")
+
+    await _submit(may, "identical words", chat_id=111)
+    await _submit(may, "identical words", chat_id=111)
+    await _submit(kqs2, "identical words", chat_id=222)
+
+    jobs = BatchJobStore(tmp_path).list_jobs()
+    assert len(jobs) == 2, "two parties, two records — one repeat is folded"
+    assert sorted(job.owner for job in jobs) == ["kqs2", "may"]
+    assert len(provider.posts()) == 2, "the repeated submission must not be re-sent"
+
+
+@pytest.mark.asyncio
+async def test_a_query_uses_the_provider_the_job_was_submitted_with(tmp_path):
+    """Switching Provider must not redirect a job's read to the new credential."""
+
+    first, second = Provider(statuses=["completed"]), Provider(statuses=["completed"])
+    manager = Manager(
+        model=DEEPSEEK,
+        provider="openrouter-api",
+        provider_id="prov-first",
+        backends={
+            "prov-first": Backend(_service(tmp_path, first)),
+            "prov-second": Backend(_service(tmp_path, second)),
+        },
+    )
+    runtime, replies = _runtime(manager=manager, global_config=_config(tmp_path))
+    await _submit(runtime, "x")
+    assert manager.calls[-1] == ("openrouter-api", DEEPSEEK, "prov-first")
+    stored = BatchJobStore(batch_entry.store_root(runtime)).list_jobs()[0]
+    assert (stored.provider, stored.provider_id) == ("openrouter-api", "prov-first")
+
+    manager.select(provider="openrouter-api", provider_id="prov-second")
+    await batch_module.batch_command(
+        runtime, _update(f"/batch status {stored.job_id}"), SimpleNamespace(args=[])
+    )
+
+    assert manager.calls[-1] == ("openrouter-api", DEEPSEEK, "prov-first"), (
+        "a read must replay the recorded Provider, not the newly selected one"
+    )
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {stored.job_id}"), SimpleNamespace(args=[])
+    )
+    assert manager.calls[-1] == ("openrouter-api", DEEPSEEK, "prov-first")
+    assert second.calls == [], "the other Provider was never called"
+
+
+# ---------------------------------------------------------------------------
+# The Agent/Provider policy decides which batch variant may be sent
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_batch_variant_the_policy_did_not_open_is_refused_before_http(tmp_path):
+    provider = Provider()
+    manager = Manager(
+        Backend(_service(tmp_path, provider)),
+        model=DEEPSEEK,
+        provider="openrouter-api",
+        provider_id="prov-a",
+        # The base model is enabled; the :batch variant is not.
+        policy_models=[DEEPSEEK],
+    )
+    runtime, replies = _runtime(manager=manager, global_config=_config(tmp_path))
+
+    await _submit(runtime, "a haiku")
+
+    assert provider.calls == [], "nothing may reach the provider"
+    assert BatchJobStore(batch_entry.store_root(runtime)).list_jobs() == []
+    assert f"{DEEPSEEK}:batch" in replies[-1], "the refusal names the variant"
+
+
+@pytest.mark.asyncio
+async def test_a_batch_variant_the_policy_opened_is_submitted(tmp_path):
+    provider = Provider()
+    manager = Manager(
+        Backend(_service(tmp_path, provider)),
+        model=DEEPSEEK,
+        provider="openrouter-api",
+        provider_id="prov-a",
+        policy_models=[DEEPSEEK, f"{DEEPSEEK}:batch"],
+    )
+    runtime, replies = _runtime(manager=manager, global_config=_config(tmp_path))
+
+    await _submit(runtime, "a haiku")
+
+    assert len(provider.posts()) == 1
+    stored = BatchJobStore(batch_entry.store_root(runtime)).list_jobs()[0]
+    assert stored.job_id in replies[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_re_checks_the_same_policy_and_the_recorded_provider(tmp_path):
+    provider = Provider()
+    runtime, replies = _runtime(global_config=_config(tmp_path))
+    runtime.backend_manager = Manager(
+        model=DEEPSEEK,
+        provider="openrouter-api",
+        provider_id="prov-a",
+        policy_models=[DEEPSEEK],
+    )
+    store = BatchJobStore(batch_entry.store_root(runtime))
+    client = OpenRouterBatchClient(
+        api_key="test-key",
+        chat_completions_url=CHAT_URL,
+        transport=httpx.MockTransport(provider),
+    )
+    service = OpenRouterBatchService(client, store)
+    job, _ = service.prepare(
+        [{"role": "user", "content": "x"}],
+        model=DEEPSEEK,
+        owner="may",
+        provider="openrouter-api",
+        provider_id="prov-a",
+    )
+    job.state = "failed"
+    job.retryable = True
+    store.save(job)
+    runtime.backend_manager.backend = Backend(service)
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch retry {job.job_id}"), SimpleNamespace(args=[])
+    )
+
+    assert provider.calls == [], "a refused retry must not reach the provider"
+    assert f"{DEEPSEEK}:batch" in replies[-1]
+
+
+# ---------------------------------------------------------------------------
+# Long results arrive whole; a failed save is reported
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_recorded_answer_is_delivered_whole_not_as_a_preview(tmp_path):
+    """The service stores up to 2000 characters per item; all of it must arrive."""
+
+    recorded = "".join(f"line {index:04d} of the answer\n" for index in range(40))
+    recorded = (recorded * 8)[:2000]
+    provider = Provider(statuses=["completed"], result_texts=[recorded])
+    service = _service(tmp_path, provider)
+    runtime, replies = _runtime(service=service)
+    await _submit(runtime, "one long one")
+    job = BatchJobStore(tmp_path).list_jobs()[0]
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+
+    delivered = "\n".join(replies[1:])
+    assert recorded.splitlines()[-1] in delivered, "the tail must survive"
+    assert recorded in delivered, "the whole recorded answer must arrive"
+
+
+@pytest.mark.asyncio
+async def test_a_large_answer_set_is_split_instead_of_truncated(tmp_path):
+    """Many recorded answers exceed one message, so they arrive in parts."""
+
+    runtime, replies = _runtime(service=_service(tmp_path, Provider()))
+    job = BatchJob(
+        job_id="job-many",
+        idempotency_key="k",
+        base_model_id=DEEPSEEK,
+        reasoning_effort=None,
+        state="completed",
+        owner="may",
+    )
+    items = [
+        {"custom_id": f"c{index}", "text": f"answer {index} " + "x" * 1500, "usage": {}}
+        for index in range(20)
+    ]
+    payload = batch_entry.BatchResultPayload(job=job, items=items, path="")
+
+    await batch_module._send_long(runtime, _update("/batch results"), batch_module._results_card(payload))
+
+    delivered = "\n".join(replies)
+    for index in range(20):
+        assert f"answer {index} " in delivered
+    assert len(replies) > 1, "the answer set is split rather than truncated"
+    assert all(len(reply) <= batch_module.REPLY_CHUNK + 40 for reply in replies)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_result_save_is_reported_and_the_answer_still_arrives(tmp_path):
+    provider = Provider(statuses=["completed"], result_texts=["still delivered"])
+    service = _service(tmp_path, provider)
+    runtime, replies = _runtime(service=service)
+    await _submit(runtime, "x")
+    job = BatchJobStore(tmp_path).list_jobs()[0]
+
+    # Make the real write path fail: ``results`` cannot become a directory
+    # because a regular file already sits there.
+    (tmp_path / "results").write_text("in the way", encoding="utf-8")
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+
+    assert "still delivered" in replies[-1], "the answer is not lost with the file"
+    assert "FileExistsError" in replies[-1], "a failed save must be named"
+
+
 # HASHI-Fingerprint: hfp_ceaf7b2dcca74137acdd9c628cd9e1d9

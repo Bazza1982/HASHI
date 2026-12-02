@@ -64,9 +64,10 @@ store, no second client and no second credential resolution.
   `failed`, and `submission_unconfirmed`. The last one is an unknown outcome
   (the submission may or may not exist at the provider); folding it into
   "failed" would invite a duplicate submission and a duplicate bill.
-* **Results** print per-item text and write the whole job record to
-  `<store>/results/<job id>.json`. Nothing is thrown away by the bounded chat
-  reply.
+* **Results** print per-item text in full and write the whole job record to
+  `<store>/results/<job id>.json`. A large answer set is split across several
+  messages instead of being cut down to a preview, and if the record cannot be
+  written the user is told so — the answer above it is then the only copy.
 * **Retry** is offered only for a submission the provider *definitely*
   rejected (`retryable`). An unconfirmed job is parked on purpose and refuses
   to be resent.
@@ -76,6 +77,33 @@ store, no second client and no second credential resolution.
 Provider failures, refusals and the reasons behind them are rendered, never
 swallowed: a rejected submission shows the provider's message, and a refresh
 that cannot reach the provider keeps the stored record and says why.
+
+### Who may see a job
+
+One instance shares one job store between every Agent, so ownership lives in
+the record rather than in the directory:
+
+* `owner` is the Agent that submitted it, `caller` is the chat that asked
+  (Telegram chat id). Lookups, listings and result reads are filtered on both,
+  and a rejected lookup answers exactly like an unknown id — no record, no hint
+  that it exists.
+* The owner is part of the submission identity, so the store still folds one
+  party's repeated submission while never folding two parties' work together.
+* Records written before attribution existed carry no owner. They are shown to
+  nobody rather than to everybody: submit the work again to get a job id that
+  belongs to someone.
+
+### Which model may be sent, and which Provider pays
+
+* The model that reaches OpenRouter is the `:batch` **variant**
+  (`<base>:batch`), not the base id. That variant is what the existing
+  HERV3 Agent/Provider policy has to allow, so `submit` and `retry` both check
+  it against the allowlist — before the record is written and before any HTTP
+  call. Enabling the base model alone does not open its batch variant.
+* Every record stores the Provider (`provider`, `provider_id`) that was billed.
+  `status`, `results` and `retry` replay that Provider instead of the one
+  currently selected, so switching Providers cannot redirect a query to
+  another account's credential.
 
 ## Job lifecycle
 
@@ -118,8 +146,10 @@ The per-request `model` does **not** replace the outer `model`, and omitting
 ## No double submission, no double billing
 
 * Each intended submission has a deterministic idempotency key over the base
-  model and the canonical request items. The same content always resolves to
-  the same local job; a job that already has a `batch_id` is returned as-is.
+  model, the canonical request items and the submission scope (`owner` +
+  `caller`). The same content from the same party always resolves to the same
+  local job; a job that already has a `batch_id` is returned as-is. Content is
+  never folded across parties, because one store holds every Agent's work.
 * Look-up and insert are **one atomic store operation**
   (`BatchJobStore.claim_or_get`), and the submission attempt is claimed the
   same way (`BatchJobStore.begin_submission`). The store takes one exclusive
@@ -161,3 +191,10 @@ unknown outcome, cursor-paged results, 409-as-not-ready, incomplete result
 sets, reconciliation (verifiable, unverifiable, absent and ambiguous
 candidates), restart recovery, status mapping, partial failures, expiration,
 deferred result reads and durable job reload.
+
+`tests/test_batch_command.py` covers the user entry: attribution (a second
+Agent, a second chat and a pre-attribution record all see nothing), the
+repeated submission that is folded and the identical content from two parties
+that is not, Provider binding across a Provider switch, the batch-variant
+allowlist gate on `submit` and `retry`, whole-answer delivery across several
+messages, and a failed record write that is still reported.

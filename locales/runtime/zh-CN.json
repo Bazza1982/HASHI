@@ -3422,7 +3422,14 @@
     "batch.error.invalid_prompt": "缺少提示词：/batch submit &lt;提示词&gt;",
     "batch.error.invalid_flags": "{flag} 需要一个值。",
     "batch.error.privacy_gate_unavailable": "隐私等级 2 没有可用于批任务提交的合规服务商。",
-    "batch.error.service": "批任务失败：{detail}"
+    "batch.error.service": "批任务失败：{detail}",
+    "batch.error.no_owner": "这个 Agent 没有可用身份，批任务无法归属给它。",
+    "batch.error.owner_unknown": "批任务 {job_id} 没有归属记录，已保持隔离。请重新提交这份任务，以获得可归属的任务号。",
+    "batch.error.variant_not_allowed": "{model} 批处理变体未对该 Agent 的 Provider 开放（{detail}）。请先在模型允许清单里启用它，或改用 /batch models 列出的模型。",
+    "batch.error.provider_unavailable": "这个任务提交时使用的 Provider {provider} 在本机不可用：{detail}",
+    "batch.results.save_failed": "完整记录写盘失败：{detail}。上面显示的就是唯一一份。",
+    "batch.results.truncated": "本次只发送前 {chars} 个字符；完整记录在上面那个文件里。",
+    "batch.results.part": "第 {index}/{total} 段"
   },
   "commands": {
     "config": "配置 HERV3 服务商与模型",
