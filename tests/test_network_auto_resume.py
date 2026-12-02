@@ -749,5 +749,78 @@ def test_arming_pins_the_provider_of_the_failed_run(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_named_provider_probe_uses_its_own_chat_completions_url(monkeypatch):
+    """The Provider is called on its own endpoint, not the engine's other address."""
+
+    provider_url = "https://relay.invalid/v1/chat/completions"
+    other_url = "https://other-provider.invalid/v1/chat/completions"
+    seen = _install_target_probe(monkeypatch, {provider_url: True, other_url: True})
+    runtime = FakeRuntime(
+        active_backend="her-v2",
+        her_v3_provider="relay_cloud",
+        her_providers={
+            "providers": {"relay_cloud": {"chat_completions_url": provider_url}}
+        },
+    )
+    runtime.config.allowed_backends = [
+        {"engine": "openai-compatible-api", "base_url": other_url}
+    ]
+    runtime.backend_manager = SimpleNamespace(
+        get_her_v3_target=lambda: SimpleNamespace(
+            provider="openai-compatible-api", provider_id="relay_cloud"
+        )
+    )
+
+    assert nar._probe(runtime) is True
+    # The adapter reads ``chat_completions_url`` first; probing the same-engine
+    # row instead reported a Provider recovered on somebody else's address.
+    assert [entry["url"] for entry in seen] == [provider_url]
+
+
+def test_waiting_probes_the_endpoint_bound_when_the_failure_happened(monkeypatch):
+    """A route switch mid-wait must not move the probe onto the new Provider."""
+
+    _install_sleep(monkeypatch)
+    failed_url = "https://relay-a.invalid/v1"
+    switched_url = "https://relay-b.invalid/v1"
+    seen: list[str] = []
+    runtime = FakeRuntime(
+        active_backend="her-v2",
+        her_v3_provider="relay_a",
+        her_providers={"providers": {"relay_a": {"base_url": failed_url}}},
+    )
+
+    def fake_probe_target(url):
+        seen.append(url)
+        return url == switched_url
+
+    monkeypatch.setattr(nar, "_probe_target", fake_probe_target)
+
+    async def scenario():
+        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
+        slot = nar.current(runtime)
+        assert slot is not None
+        assert slot.probe_url == failed_url
+        # The Agent is re-routed to another Provider while the timer waits.
+        runtime.global_config.her_providers = {
+            "providers": {
+                "relay_a": {"base_url": failed_url},
+                "relay_b": {"base_url": switched_url},
+            }
+        }
+        runtime.backend_manager = SimpleNamespace(
+            get_her_v3_target=lambda: SimpleNamespace(
+                provider="openai-compatible-api", provider_id="relay_b"
+            )
+        )
+        await asyncio.wait_for(slot.task, timeout=5)
+
+    asyncio.run(scenario())
+
+    # B answering is not A recovering: every tick asks the bound endpoint.
+    assert seen and set(seen) == {failed_url}
+    assert runtime.injected == []
+
+
 # HASHI-Fingerprint: hfp_955659a1f58749e293ae68407b867233
 # HASHI-Fingerprint: hfp_6e2c328c2c604d8489866fcce96c3e4f

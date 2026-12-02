@@ -269,7 +269,14 @@ def _active_engine(runtime: Any) -> str:
 
 
 def _provider_profile_endpoint(runtime: Any, provider: str) -> str | None:
-    """The endpoint configured for one named instance Provider."""
+    """The endpoint one named instance Provider is actually called on.
+
+    The adapter reads ``chat_completions_url`` before ``base_url``
+    (``adapters/openai_compatible_api.py``), so the probe reads them in the
+    same order.  Reading only ``base_url`` let a Provider that names its own
+    completion endpoint look unreachable while it was serving fine — and let
+    another address of the same engine stand in for it.
+    """
 
     raw = getattr(_config(runtime), "her_providers", None)
     providers = raw.get("providers") if isinstance(raw, Mapping) else None
@@ -281,7 +288,23 @@ def _provider_profile_endpoint(runtime: Any, provider: str) -> str | None:
     for name, profile in providers.items():
         if str(name).strip().casefold() != wanted or not isinstance(profile, Mapping):
             continue
-        return _usable_endpoint(profile.get("base_url"))
+        for key in ("chat_completions_url", "base_url"):
+            url = _usable_endpoint(profile.get(key))
+            if url is not None:
+                return url
+        return None
+    return None
+
+
+def _agent_endpoint(runtime: Any) -> str | None:
+    """The endpoint the Agent's own adapter configuration carries."""
+
+    extra = getattr(getattr(runtime, "config", None), "extra", None)
+    if isinstance(extra, Mapping):
+        for key in ("chat_completions_url", "base_url"):
+            url = _usable_endpoint(extra.get(key))
+            if url is not None:
+                return url
     return None
 
 
@@ -325,14 +348,19 @@ def _failed_provider(runtime: Any) -> _ProbeTarget | None:
             except Exception:  # not on HERV3, or not configured yet
                 target = None
         if target is not None:
-            provider = str(
-                getattr(target, "provider_id", "") or getattr(target, "provider", "")
-            ).strip()
-            # A named Provider's own base_url; without one it runs on its
-            # adapter's configured endpoint, which is still this Provider.
-            url = _provider_profile_endpoint(runtime, provider) or _engine_endpoint(
-                runtime, str(getattr(target, "provider", "") or "")
-            )
+            provider_id = str(getattr(target, "provider_id", "") or "").strip()
+            provider = provider_id or str(getattr(target, "provider", "") or "").strip()
+            if provider_id:
+                # A named Provider is called through its own profile.  Falling
+                # back to whichever address the same engine happens to carry
+                # would probe a different Provider and call this one recovered
+                # while it is still down.
+                url = _provider_profile_endpoint(runtime, provider_id) or _agent_endpoint(
+                    runtime
+                )
+            else:
+                # A legacy engine-only selection runs on the Agent's adapter.
+                url = _agent_endpoint(runtime) or _engine_endpoint(runtime, provider)
             if url is None:
                 return None
             return _ProbeTarget(provider=provider or engine, url=url)
@@ -391,8 +419,30 @@ def _probe(runtime: Any) -> bool:
     return _probe_target(target.url)
 
 
-async def _probe_async(runtime: Any) -> bool:
-    return await asyncio.to_thread(_probe, runtime)
+def _probe_slot(slot: _Slot) -> bool:
+    """Ask the endpoint this wait was armed against, not today's route.
+
+    Re-resolving at every tick let a route switch mid-wait silently move the
+    probe onto a different Provider: the new one answering was reported as the
+    failed one recovering.  The endpoint captured when the failure was handled
+    is the only honest target for this wait.
+    """
+
+    url = str(slot.probe_url or "").strip()
+    if not url:
+        logger.warning(
+            "Network auto-resume has no Provider endpoint bound for %s; "
+            "recovery stays unconfirmed",
+            slot.agent or "?",
+        )
+        return False
+    return _probe_target(url)
+
+
+async def _probe_async(target: Any) -> bool:
+    if isinstance(target, _Slot):
+        return await asyncio.to_thread(_probe_slot, target)
+    return await asyncio.to_thread(_probe, target)
 
 
 async def _notify_waiting(runtime: Any, slot: _Slot) -> None:
@@ -578,7 +628,7 @@ async def _run(runtime: Any, slot: _Slot) -> None:
             if not is_enabled(runtime):
                 cancel(runtime, reason="disabled")
                 return
-            if await _probe_async(runtime):
+            if await _probe_async(slot):
                 await _deliver_recovery(runtime, slot)
                 return
             logger.info(
