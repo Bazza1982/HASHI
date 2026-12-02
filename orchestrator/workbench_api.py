@@ -17630,9 +17630,173 @@ class WorkbenchApiServer:
                 locale=(normalize_locale(payload.get("ui_locale")) if origin else preferred_locale(runtime)),
                 **render_args,
             )
+        audio = payload.get("audio")
+        surface = str(payload.get("surface") or "").strip().casefold()
+        workbench_only = bool(payload.get("workbench_only")) or surface == "workbench"
+        if audio is not None:
+            if origin is not None and origin.get("surface") == "telegram":
+                return web.json_response(
+                    {"ok": False, "error": "audio notifications are workbench-only"},
+                    status=400,
+                )
+            if not isinstance(audio, Mapping):
+                return web.json_response(
+                    {"ok": False, "error": "audio must be an object"}, status=400
+                )
+            raw_b64 = audio.get("data_base64")
+            if not isinstance(raw_b64, str) or not raw_b64.strip():
+                return web.json_response(
+                    {"ok": False, "error": "audio.data_base64 is required"}, status=400
+                )
+            media_type = str(audio.get("media_type") or "").strip().casefold()
+            if not media_type.startswith("audio/"):
+                return web.json_response(
+                    {"ok": False, "error": "audio.media_type must be an audio/* MIME type"},
+                    status=400,
+                )
+            from orchestrator.audio_assets import (
+                AudioAssetError,
+                MAX_AUDIO_ASSET_BYTES,
+                normalize_audio_format,
+                validate_audio_signature,
+            )
+
+            try:
+                audio_bytes = base64.b64decode(raw_b64, validate=True)
+                if not audio_bytes or len(audio_bytes) > MAX_AUDIO_ASSET_BYTES:
+                    raise AudioAssetError("audio payload size out of bounds")
+                audio_format = normalize_audio_format(None, mime_type=media_type)
+                declared_format = audio.get("format")
+                if declared_format is not None and str(declared_format).strip():
+                    if normalize_audio_format(declared_format) != audio_format:
+                        raise AudioAssetError(
+                            "audio.format does not match audio.media_type"
+                        )
+                validate_audio_signature(audio_bytes, audio_format)
+            except (ValueError, AudioAssetError) as exc:
+                return web.json_response(
+                    {"ok": False, "error": str(exc)}, status=400
+                )
+            pub_id = str(payload.get("publication_id") or "").strip() or (
+                f"admin-notify-{uuid4().hex}"
+            )
+            if len(pub_id) > 200:
+                return web.json_response(
+                    {"ok": False, "error": "publication_id is too long"}, status=400
+                )
+            raw_name = str(audio.get("filename") or f"voice-notice.{audio_format}").strip()
+            safe_name = Path(raw_name).name or f"voice-notice.{audio_format}"
+            semantic_role = str(audio.get("semantic_role") or "voice_message").strip().casefold()
+            presentation_role = str(audio.get("presentation_role") or "voice").strip().casefold()
+            owner = SessionStore.owner_id_for(self.global_config)
+            target_runtime = runtime or SimpleNamespace(
+                global_config=self.global_config,
+                session_store=self.session_store,
+                name=agent_name,
+            )
+            from orchestrator import runtime_session
+
+            try:
+                published = runtime_session.publish_frontend_media_notification(
+                    target_runtime,
+                    filename=safe_name,
+                    media_type=media_type,
+                    payload=audio_bytes,
+                    sha256=hashlib.sha256(audio_bytes).hexdigest(),
+                    caption=text,
+                    publication_id=pub_id,
+                    surface="workbench",
+                    channel_key="workbench",
+                    semantic_role=semantic_role,
+                    presentation_role=presentation_role,
+                    explicit_owner_id=owner,
+                    explicit_session_id=origin["session_id"] if origin else None,
+                    expected_context_generation=(
+                        origin["context_generation"] if origin else None
+                    ),
+                    origin_only=True,
+                )
+            except (ValueError, AudioAssetError) as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=400)
+            except (SessionConflict, IdempotencyConflict) as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=409)
+            return web.json_response(
+                {
+                    "ok": True,
+                    "agent": agent_name,
+                    "surface": "workbench",
+                    "workbench_only": True,
+                    "publication_id": pub_id,
+                    "session_id": published["session_id"],
+                    "message_id": published["message_id"],
+                    "delivery_event_id": published["delivery_event_id"],
+                    "attachment_id": published["attachment_id"],
+                }
+            )
         if not text:
             return web.json_response(
                 {"ok": False, "error": "text is required"}, status=400
+            )
+        if workbench_only:
+            if origin is not None and origin.get("surface") == "telegram":
+                return web.json_response(
+                    {"ok": False, "error": "workbench-only notifications cannot target telegram origin"},
+                    status=400,
+                )
+            pub_id = str(payload.get("publication_id") or "").strip() or (
+                f"admin-notify-{uuid4().hex}"
+            )
+            if len(pub_id) > 200:
+                return web.json_response(
+                    {"ok": False, "error": "publication_id is too long"}, status=400
+                )
+            owner = SessionStore.owner_id_for(self.global_config)
+            target_runtime = runtime or SimpleNamespace(
+                global_config=self.global_config,
+                session_store=self.session_store,
+                name=agent_name,
+            )
+            from orchestrator import runtime_session
+            from orchestrator.frontend_delivery import freeze_run_delivery_route
+
+            try:
+                published = runtime_session.publish_frontend_message(
+                    target_runtime,
+                    role="assistant",
+                    text=text,
+                    source="frontend.runtime_notice",
+                    publication_id=pub_id,
+                    surface="workbench",
+                    channel_key="workbench",
+                    explicit_owner_id=owner,
+                    explicit_session_id=origin["session_id"] if origin else None,
+                    expected_context_generation=(
+                        origin["context_generation"] if origin else None
+                    ),
+                    content_format="plain-text",
+                    presentation_channel="notification",
+                    frozen_delivery_route=freeze_run_delivery_route(
+                        message_source_id="workbench",
+                        session_surface="workbench",
+                        session_channel_key="workbench",
+                        chat_id="workbench",
+                        telegram_requested=False,
+                        additional_mirrors=(),
+                    ),
+                )
+            except SessionConflict as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=409)
+            return web.json_response(
+                {
+                    "ok": True,
+                    "agent": agent_name,
+                    "surface": "workbench",
+                    "workbench_only": True,
+                    "publication_id": pub_id,
+                    "session_id": published["session_id"],
+                    "message_id": published["message_id"],
+                    "delivery_event_id": published["delivery_event_id"],
+                }
             )
         if origin:
             from html import escape
