@@ -344,11 +344,14 @@ async def test_status_walks_queued_then_running_then_completed(tmp_path):
     )
     text = replies[-1]
     assert "rain on the roof" in text
-    # The whole record is on disk, so trimming the chat reply loses nothing.
+    # The record is still written for diagnostics, but the card does not name it:
+    # the path is in the instance's shared state directory, which /getfile
+    # refuses for this Agent, so a pointer to it would not be a way to read.
     artifact = tmp_path / "results" / f"{job_id}.json"
     assert artifact.exists()
-    assert str(artifact) in text
     assert json.loads(artifact.read_text(encoding="utf-8"))["job_id"] == job_id
+    assert str(artifact) not in text
+    assert "/getfile" not in text
 
 
 @pytest.mark.asyncio
@@ -1324,11 +1327,14 @@ async def test_a_job_reads_back_when_only_its_batch_variant_is_allowed(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_an_answer_too_long_for_the_chat_points_at_the_record(tmp_path):
-    """105000 characters on one line: the tail is reachable, not just announced.
+async def test_an_answer_too_long_for_the_chat_is_paged_not_lost(tmp_path):
+    """105000 characters on one line: the tail is reachable from the same chat.
 
-    The old receipt said the whole record was "in the file above" after both
-    the body and the saved-path line had been cut off the card.
+    The receipt used to name the saved record and tell the reader to fetch it
+    with /getfile, but that file lives in the instance's shared state directory,
+    which /getfile refuses for this Agent, so the tail was unreachable however
+    carefully it had been written.  What the receipt names now is the read that
+    the same person can actually run, and it re-checks the job's ownership.
     """
 
     body = "x" * 105_000
@@ -1345,15 +1351,49 @@ async def test_an_answer_too_long_for_the_chat_points_at_the_record(tmp_path):
     assert artifact.is_file()
     assert json.loads(artifact.read_text(encoding="utf-8"))["results"][0]["text"] == body
 
-    delivered = "\n".join(replies)
-    assert delivered.count("x") >= 90_000, "the body must actually be sent, not dropped"
-    assert str(artifact) in replies[-1], "the receipt must name the record it points at"
-    assert "/getfile" in replies[-1], "the receipt must say how to fetch the rest"
+    first = "\n".join(replies)
+    assert first.count("x") >= 90_000, "the body must actually be sent, not dropped"
+    receipt = replies[-1]
+    assert f"/batch results {job.job_id} --part 2" in receipt, (
+        "the receipt must name a read this person can actually run"
+    )
+    assert "/getfile" not in receipt, "that path is outside what /getfile may open"
+    assert "part 1 of 2" in receipt
+
+    replies.clear()
+    await batch_module.batch_command(
+        runtime,
+        _update(f"/batch results {job.job_id} --part 2"),
+        SimpleNamespace(args=[]),
+    )
+    second = "\n".join(replies)
+    assert second.count("x") > 0, "the second part must carry the tail"
+    assert "--part 3" not in second, "there is no third part"
 
 
 @pytest.mark.asyncio
-async def test_a_record_that_could_not_be_written_is_not_pointed_at(tmp_path):
-    """No false pointer: without a file the receipt says the rest is missing."""
+async def test_a_part_beyond_the_end_is_clamped_and_says_so(tmp_path):
+    """Asking for part 9 of a two-part job delivers the last part, labelled."""
+
+    body = "z" * 105_000
+    provider = Provider(statuses=["completed"], result_texts=[body])
+    runtime, replies = _runtime(service=_service(tmp_path, provider))
+
+    await _submit(runtime, "one enormous answer")
+    job = BatchJobStore(tmp_path).list_jobs()[0]
+    await batch_module.batch_command(
+        runtime,
+        _update(f"/batch results {job.job_id} --part 9"),
+        SimpleNamespace(args=[]),
+    )
+
+    assert "".join(replies).count("z") > 0, "the last part still arrives"
+    assert f"--part 11" not in "".join(replies), "no next part is invented"
+
+
+@pytest.mark.asyncio
+async def test_a_record_that_could_not_be_written_is_still_readable_in_parts(tmp_path):
+    """A failed record file is reported, and it no longer strands the tail."""
 
     body = "y" * 105_000
     provider = Provider(statuses=["completed"], result_texts=[body])
@@ -1368,10 +1408,139 @@ async def test_a_record_that_could_not_be_written_is_not_pointed_at(tmp_path):
         runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
     )
 
+    delivered = "\n".join(replies)
     receipt = replies[-1]
     assert str(tmp_path / "results" / f"{job.job_id}.json") not in receipt, (
         "no pointer to a file that is not there"
     )
     assert "/getfile" not in receipt, "the fetch hint would be a lie here"
-    assert "FileExistsError" in receipt, "the write failure itself must be reported"
-    assert "".join(replies).count("y") >= 90_000, "the head still arrives"
+    assert "FileExistsError" in delivered, "the write failure itself must be reported"
+    assert f"/batch results {job.job_id} --part 2" in receipt, (
+        "the tail is reachable even though the record file is not"
+    )
+    assert delivered.count("y") >= 90_000, "the head still arrives"
+
+
+# ---------------------------------------------------------------------------
+# Round 5: the batch path resolves the Provider credential itself and never
+# builds a realtime adapter; a long answer is read back in parts rather than
+# pointed at a file /getfile refuses.
+# ---------------------------------------------------------------------------
+
+
+class TransportedManager:
+    """The real manager with only the HTTP transport stubbed.
+
+    Everything else â€” the Provider allowlist, the privacy gate and the credential
+    lookup â€” is the shipped code, so the read below walks the same resolution a
+    production instance walks.
+    """
+
+    def __init__(self, manager, transport) -> None:
+        self._manager = manager
+        self._transport = transport
+
+    def __getattr__(self, name):
+        return getattr(self._manager, name)
+
+    def create_batch_service(
+        self, engine, *, target_model=None, provider_id=None, store_root, transport=None
+    ):
+        return self._manager.create_batch_service(
+            engine,
+            target_model=target_model,
+            provider_id=provider_id,
+            store_root=store_root,
+            transport=self._transport,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_variant_only_card_reads_back_without_building_a_realtime_adapter(
+    tmp_path,
+):
+    """Real manager, real credential lookup, real adapter refusal.
+
+    The previous round passed the ``:batch`` variant to the realtime factory, so
+    the real ``OpenRouterAdapter`` constructor refused it and every read of a job
+    admitted under a variant-only card died before reaching the Provider.  The
+    stub manager used here before could not see that, because it never built an
+    adapter at all.
+    """
+
+    from adapters.openrouter_batch import RealtimeBatchModelError
+
+    provider = Provider(statuses=["completed"], result_texts=["kept"])
+    gate = _provider_gate(tmp_path, models=[GEMINI, f"{DEEPSEEK}:batch"])
+
+    # The realtime entry keeps its rule, on the real adapter class.
+    with pytest.raises(RealtimeBatchModelError):
+        gate.create_ephemeral_backend(
+            ENGINE, target_model=f"{DEEPSEEK}:batch", provider_id="relay"
+        )
+
+    # A record as a submission under this card leaves it.
+    stub = FreshBackend(provider, tmp_path / "jobs")
+    runtime, replies = _runtime(
+        manager=GatedManager(gate, stub), global_config=_config(tmp_path)
+    )
+    await _submit(runtime, "one task")
+    job = BatchJobStore(batch_entry.store_root(runtime)).list_jobs()[0]
+    assert job.provider_id == "relay"
+    assert job.base_model_id == DEEPSEEK
+
+    # Read it back through the real manager.  Building a realtime adapter here is
+    # exactly the defect, so make that a hard failure rather than a silent path.
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the batch read must not construct a realtime adapter")
+
+    gate.create_ephemeral_backend = refuse
+    gate.create_herv3_provider_backend = refuse
+    runtime.backend_manager = TransportedManager(gate, httpx.MockTransport(provider))
+    calls_before = len(provider.calls)
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch status {job.job_id}"), SimpleNamespace(args=[])
+    )
+    status_text = replies[-1]
+    assert "unavailable" not in status_text.lower(), status_text
+    assert batch_module.tr("state.failed") not in status_text
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+    assert "kept" in "\n".join(replies)
+    assert len(provider.calls) > calls_before, "the Provider really served the read"
+
+
+@pytest.mark.asyncio
+async def test_the_provider_credential_is_the_one_the_manager_resolves(tmp_path):
+    """One credential path: the batch service gets the Provider's own key."""
+
+    gate = _provider_gate(tmp_path, models=[GEMINI, f"{DEEPSEEK}:batch"])
+    service = gate.create_batch_service(
+        ENGINE,
+        target_model=f"{DEEPSEEK}:batch",
+        provider_id="relay",
+        store_root=tmp_path / "jobs",
+    )
+    try:
+        # The key is the Provider's own secret, resolved through the manager.
+        assert service.client._headers["Authorization"] == "Bearer sk-test"
+        assert service.client.root == "https://openrouter.ai/api/v1"
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_a_variant_the_provider_does_not_offer_is_still_refused(tmp_path):
+    """The allowlist still decides which variant may be read, not the page."""
+
+    gate = _provider_gate(tmp_path, models=[GEMINI])
+    with pytest.raises(ValueError):
+        gate.create_batch_service(
+            ENGINE,
+            target_model=f"{DEEPSEEK}:batch",
+            provider_id="relay",
+            store_root=tmp_path / "jobs",
+        )

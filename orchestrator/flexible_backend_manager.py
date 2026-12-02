@@ -1802,6 +1802,54 @@ class FlexibleBackendManager:
             provider_id=provider_id,
         )
 
+    def create_batch_service(
+        self,
+        engine: str,
+        *,
+        target_model: str | None = None,
+        provider_id: str | None = None,
+        store_root: Path | str,
+        transport: Any = None,
+    ):
+        """Build a Provider's asynchronous batch service from its own identity.
+
+        This deliberately does not construct the realtime adapter.  The batch
+        path is not a realtime turn: ``OpenRouterAdapter.__init__`` refuses a
+        ``:batch`` variant (``assert_realtime_model_allowed``) and that refusal
+        has to stay, because the variant genuinely cannot serve a live turn.  A
+        job admitted under a card that authorises only the variant therefore used
+        to be unreadable — the read built a realtime adapter and died in its
+        constructor.  What the batch path actually needs from a Provider is its
+        credential and endpoint, so both are resolved here through the same
+        profile and secret lookups the adapter uses; there is still one
+        credential path, and the realtime entry keeps its rejection rule.
+        """
+
+        from adapters.openrouter_batch import batch_service_for_credential
+
+        engine = canonical_backend_engine(engine)
+        require_level_available(self.privacy_level)
+        if int(self.privacy_level) == 2:
+            if canonical_backend_engine(self.config.active_backend) != HER_V2_ENGINE:
+                raise PrivacyPolicyError("HERV3 Provider requires the HERV3 backend")
+            require_herv3_provider_compatibility(engine, self.privacy_level)
+        else:
+            require_backend_compatibility(engine, self.privacy_level)
+        backend_cfg_raw = self._instance_provider_backend_cfg(
+            engine, target_model=target_model, provider_id=provider_id
+        )
+        if not backend_cfg_raw:
+            raise ValueError(
+                f"Backend {engine} is not configured for {self.config.name}."
+            )
+        api_key = self._resolve_api_key(engine, backend_cfg_raw)
+        return batch_service_for_credential(
+            api_key=api_key,
+            chat_completions_url=self.global_config.openrouter_url,
+            store_root=store_root,
+            transport=transport,
+        )
+
     def create_herv3_provider_backend(
         self,
         engine: str,

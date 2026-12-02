@@ -8,7 +8,6 @@ store, no second credential path and no second provider client.
 from __future__ import annotations
 
 import html
-from pathlib import Path
 
 from orchestrator import ui_language
 from orchestrator.batch_entry import (
@@ -47,8 +46,11 @@ DASHBOARD_JOBS = 8
 #: Telegram caps one message at 4096 characters; split well below it so a long
 #: result set arrives complete instead of being trimmed to a preview.
 REPLY_CHUNK = 3500
-#: Upper bound on how much result text one command delivers inline.  Beyond it
-#: the user is told so explicitly rather than silently losing the tail.
+#: How much result text one command delivers.  A longer answer is not trimmed:
+#: it is split into parts the same person can page through with
+#: ``/batch results <job> --part N``, which re-checks the job's ownership every
+#: time.  Pointing at a saved file instead was wrong: the record lives in the
+#: instance's shared state directory, which /getfile refuses to read.
 RESULT_DELIVERY_MAX = 100_000
 #: Default and maximum size of /batch list.
 LIST_DEFAULT = 10
@@ -56,6 +58,7 @@ LIST_MAX = 30
 
 _MODEL_FLAGS = {"--model", "-m"}
 _EFFORT_FLAGS = {"--effort", "-e"}
+_PART_FLAGS = {"--part", "-p"}
 
 TITLE_JOBS = "Batch jobs"
 TITLE_MODELS = "Batch models"
@@ -135,6 +138,37 @@ def _flags(raw: str) -> tuple[dict[str, str], str]:
     return options, rest
 
 
+def _job_and_page(rest: str) -> tuple[str, int]:
+    """Split ``<job id> [--part N]``.
+
+    The page number belongs to the delivery, not to the job: an answer longer
+    than one message is read back in parts by the same person, and every part
+    runs the same ownership check as the first.
+    """
+
+    words = str(rest or "").split()
+    token: list[str] = []
+    page = 1
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word in _PART_FLAGS:
+            index += 1
+            if index >= len(words):
+                raise BatchEntryError("invalid_flags", word)
+            try:
+                page = int(words[index])
+            except ValueError:
+                raise BatchEntryError("invalid_flags", word) from None
+            if page < 1:
+                raise BatchEntryError("invalid_flags", word)
+            index += 1
+            continue
+        token.append(word)
+        index += 1
+    return " ".join(token).strip(), page
+
+
 #: Surfaces whose transport address really is a party boundary.
 _TRANSPORT_SURFACES = {"telegram", "whatsapp"}
 
@@ -202,85 +236,67 @@ async def _send_long(
     update,
     text: str,
     *,
-    path: str = "",
-    artifact_error: str = "",
+    job_id: str = "",
+    page: int = 1,
 ) -> None:
-    """Deliver the whole answer, in as many messages as it needs.
+    """Deliver one part of the answer, in as many messages as it needs.
 
-    A result longer than ``RESULT_DELIVERY_MAX`` is not trimmed to a preview:
-    the head is delivered in full and the receipt then names the saved record,
-    verified present on disk and with its size, so the tail is something the
-    person can actually fetch.  When that record could not be written the
-    receipt says so rather than pointing at a file that is not there.
+    A result longer than ``RESULT_DELIVERY_MAX`` is not trimmed to a preview and
+    not pointed at a file: the head is delivered in full and the receipt says
+    exactly how to read the next part, ``/batch results <job> --part N``.  That
+    route re-checks who is asking, which a saved path could not do — the record
+    sits in the instance's shared state directory, outside what /getfile may
+    open for this Agent.
     """
 
-    inline = text
-    remaining = 0
-    if len(text) > RESULT_DELIVERY_MAX:
-        cut = _inline_cut(text, RESULT_DELIVERY_MAX)
-        inline = text[:cut]
-        remaining = len(text) - cut
-    chunks = _chunks(inline, REPLY_CHUNK)
+    start, end, pages, current = _page_span(text, page)
+    chunks = _chunks(text[start:end], REPLY_CHUNK)
     total = len(chunks)
     for index, chunk in enumerate(chunks, 1):
         header = "" if total == 1 else tr("results.part", index=str(index), total=str(total)) + "\n"
         await _send(runtime, update, header + chunk)
-    if remaining:
-        await _send(runtime, update, _overflow_receipt(remaining, path, artifact_error))
-
-
-def _inline_cut(text: str, limit: int) -> int:
-    """Where the inline part ends, never inside an HTML tag.
-
-    Backing off to the previous newline used to be the rule, but a card whose
-    first line is a 100 000-character answer backed off to the title and
-    delivered nothing: the budget is spent where it is spent, and ``_chunks``
-    is what keeps fragments whole.
-    """
-
-    index = min(limit, len(text))
-    tag = text.rfind("<", 0, index)
-    if tag > 0 and text.find(">", tag, index) == -1:
-        index = tag
-    return max(index, 0)
-
-
-def _artifact_size(path: str) -> int | None:
-    """The saved record's size, or ``None`` when it cannot be read on disk."""
-
-    candidate = str(path or "").strip()
-    if not candidate:
-        return None
-    try:
-        file = Path(candidate)
-        if not file.is_file():
-            return None
-        return file.stat().st_size
-    except OSError:
-        return None
-
-
-def _overflow_receipt(remaining: int, path: str, artifact_error: str) -> str:
-    """What the person can still get, said exactly.
-
-    The receipt only names a file that was just verified to exist: "the full
-    record is above" was false whenever the saved-path line had been cut too.
-    """
-
-    saved = str(path or "").strip()
-    size = _artifact_size(saved)
-    if size is not None:
-        return tr(
-            "results.overflow_saved",
-            remaining=str(remaining),
-            path=html.escape(saved),
-            bytes=str(size),
+    if end < len(text):
+        await _send(
+            runtime,
+            update,
+            _overflow_receipt(
+                job_id, page=current, pages=pages, remaining=len(text) - end
+            ),
         )
-    message = tr("results.overflow_unsaved", remaining=str(remaining))
-    detail = str(artifact_error or "").strip()
-    if detail:
-        message += "\n" + tr("results.save_failed", detail=html.escape(detail[:300]))
-    return message
+
+
+def _page_span(text: str, page: int) -> tuple[int, int, int, int]:
+    """The slice of ``text`` this invocation delivers, and which part it is.
+
+    Parts are fixed windows, so nothing is lost between them.  A page number past
+    the end is clamped: the caller is told which part it actually got, instead of
+    being handed a different part without knowing.
+    """
+
+    pages = max(1, (len(text) + RESULT_DELIVERY_MAX - 1) // RESULT_DELIVERY_MAX)
+    current = min(max(1, int(page)), pages)
+    start = (current - 1) * RESULT_DELIVERY_MAX
+    return start, min(len(text), start + RESULT_DELIVERY_MAX), pages, current
+
+
+def _overflow_receipt(job_id: str, *, page: int, pages: int, remaining: int) -> str:
+    """How to read the rest, in a form that actually works.
+
+    The old receipt named the saved record and told the reader to fetch it with
+    /getfile.  That path is in the instance's shared state directory, which
+    /getfile refuses for this Agent, so the tail was lost even though the file
+    existed.  Paging is the route that is reachable from the same conversation
+    that asked for the job, and it re-checks the job's ownership every time.
+    """
+
+    current = min(max(1, int(page)), max(1, int(pages)))
+    return tr(
+        "results.overflow_part",
+        remaining=str(remaining),
+        page=str(current),
+        total=str(int(pages)),
+        command=html.escape(f"/batch results {job_id} --part {current + 1}"),
+    )
 
 
 async def _send(runtime, update, text: str) -> None:
@@ -359,7 +375,6 @@ def _results_card(payload: BatchResultPayload) -> str:
     job = payload.job
     note = payload.note
     items = payload.items
-    path = payload.path
     lines = [card_title("📄", TITLE_RESULTS)]
     lines.append(tr("job.state", state=html.escape(str(_state_label(job)))))
     if user_state(job) != STATE_COMPLETED:
@@ -368,13 +383,20 @@ def _results_card(payload: BatchResultPayload) -> str:
             lines.append(tr("job.error", error=html.escape(str(job.error)[:500])))
         if note:
             lines.append(tr("job.note", note=html.escape(str(note)[:300])))
-        if path:
-            lines.append(tr("results.saved", path=html.escape(path)))
         if payload.artifact_error:
             lines.append(
                 tr("results.save_failed", detail=html.escape(payload.artifact_error[:300]))
             )
         return "\n".join(lines)
+    # Job-level facts come before the answer bodies.  A 100 000-character answer
+    # is read in parts, so anything appended after it would land on a later part
+    # and be invisible to the person reading the first one.
+    if note:
+        lines.append(tr("job.note", note=html.escape(str(note)[:300])))
+    if payload.artifact_error:
+        lines.append(
+            tr("results.save_failed", detail=html.escape(payload.artifact_error[:300]))
+        )
     if not items:
         lines.append(tr("results.none"))
     for index, item in enumerate(items, 1):
@@ -397,14 +419,6 @@ def _results_card(payload: BatchResultPayload) -> str:
             )
             if parts:
                 lines.append(tr("results.usage", usage=html.escape(parts)))
-    if note:
-        lines.append(tr("job.note", note=html.escape(str(note)[:300])))
-    if payload.artifact_error:
-        lines.append(
-            tr("results.save_failed", detail=html.escape(payload.artifact_error[:300]))
-        )
-    if path:
-        lines.append(tr("results.saved", path=html.escape(path)))
     return "\n".join(lines)
 
 
@@ -486,13 +500,14 @@ async def batch_command(runtime, update, context) -> None:
             job, note = await service.refresh(rest)
             await _send(runtime, update, _job_card(job, note))
         elif action == "results":
-            payload = await service.results(rest)
+            token, page = _job_and_page(rest)
+            payload = await service.results(token)
             await _send_long(
                 runtime,
                 update,
                 _results_card(payload),
-                path=payload.path,
-                artifact_error=payload.artifact_error,
+                job_id=str(payload.job.job_id),
+                page=page,
             )
         elif action == "retry":
             job, note = await service.retry(rest)

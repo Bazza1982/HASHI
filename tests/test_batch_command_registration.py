@@ -37,7 +37,7 @@ def test_batch_catalog_keys_exist_in_every_locale():
                 "batch.scope",
                 "batch.usage",
                 "batch.submitted",
-                "batch.results.saved",
+                "batch.results.overflow_part",
                 "batch.error.no_target",
             )
             if key not in catalog.strings

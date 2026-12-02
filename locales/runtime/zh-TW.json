@@ -3378,7 +3378,7 @@
     "panel.action.pcshutdown.global_invoke": "關閉這台電腦",
     "panel.action.pcshutdown.global_cancel": "取消待執行的關機",
     "batch.scope": "非同步批任務（OpenRouter）：提交、查詢、取結果。",
-    "batch.usage": "用法：\n/batch submit [--model &lt;模型&gt;] [--effort &lt;檔位&gt;] &lt;提示詞&gt;\n/batch status &lt;任務號&gt;\n/batch results &lt;任務號&gt;\n/batch retry &lt;任務號&gt;\n/batch list [筆數]\n/batch models",
+    "batch.usage": "用法：\n/batch submit [--model &lt;模型&gt;] [--effort &lt;檔位&gt;] &lt;提示詞&gt;\n/batch status &lt;任務號&gt;\n/batch results &lt;任務號&gt; [--part &lt;第幾段&gt;]\n/batch retry &lt;任務號&gt;\n/batch list [筆數]\n/batch models",
     "batch.state.queued": "排隊中",
     "batch.state.running": "進行中",
     "batch.state.completed": "完成",
@@ -3394,7 +3394,6 @@
     "batch.job.note": "備註：{note}",
     "batch.results.item": "第 {index} 筆：成功 · {chars} 字",
     "batch.results.usage": "用量：{usage}",
-    "batch.results.saved": "完整記錄：<code>{path}</code>",
     "batch.results.not_ready": "還沒有結果：該任務目前是 {state}。",
     "batch.results.none": "服務商沒有為這個任務回傳結果內容。",
     "batch.results.error_item": "第 {index} 筆失敗：{error}",
@@ -3428,10 +3427,9 @@
     "batch.error.owner_unknown": "批任務 {job_id} 沒有歸屬記錄，已保持隔離。請重新提交這份任務，以取得可歸屬的任務號。",
     "batch.error.variant_not_allowed": "{model} 批次變體未對該 Agent 的 Provider 開放（{detail}）。請先在模型允許清單裡啟用它，或改用 /batch models 列出的模型。",
     "batch.error.provider_unavailable": "這個任務提交時使用的 Provider {provider} 在本機不可用：{detail}",
-    "batch.results.save_failed": "完整記錄寫入磁碟失敗：{detail}。上面顯示的就是唯一一份。",
-    "batch.results.overflow_saved": "還有 {remaining} 個字元沒有在聊天裡展開。完整記錄已寫入 <code>{path}</code>（{bytes} 位元組），可用 <code>/getfile {path}</code> 取回。",
-  "batch.results.overflow_unsaved": "還有 {remaining} 個字元沒有在聊天裡展開，完整記錄也沒能寫入磁碟，剩餘部分暫時取不到。請稍後重試 <code>/batch results</code>。",
-    "batch.results.part": "第 {index}/{total} 段"
+    "batch.results.save_failed": "記錄檔寫入失敗：{detail}。任務本身與它的結果不受影響。",
+    "batch.results.part": "第 {index}/{total} 段",
+    "batch.results.overflow_part": "還有 {remaining} 個字元沒放進這則訊息（第 {page}/{total} 段）。用 <code>{command}</code> 取得下一段。"
   },
   "commands": {
     "config": "設定 HERV3 服務商與模型",

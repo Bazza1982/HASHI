@@ -1600,6 +1600,32 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed
 
 
+def batch_service_for_credential(
+    *,
+    api_key: str | None,
+    chat_completions_url: str,
+    store_root: Path | str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> OpenRouterBatchService:
+    """Build a batch service from a resolved Provider credential.
+
+    The batch path needs three things from a Provider: its key, its endpoint and
+    a job store.  It does not need a realtime adapter, and asking for one is what
+    used to fail: ``OpenRouterAdapter.__init__`` refuses a ``:batch`` variant by
+    design (that variant cannot serve a realtime turn), so a job admitted by a
+    card that authorises only the variant could not be read back.  The caller
+    resolves the credential through the same Provider profile and secret lookup
+    the adapter uses, so there is still exactly one credential path.
+    """
+
+    client = OpenRouterBatchClient(
+        api_key=api_key,
+        chat_completions_url=chat_completions_url,
+        transport=transport,
+    )
+    return OpenRouterBatchService(client, BatchJobStore(store_root))
+
+
 def batch_service_for_backend(
     backend: Any,
     *,
@@ -1662,6 +1688,7 @@ __all__ = [
     "base_model_id",
     "batch_api_root",
     "batch_service_for_backend",
+    "batch_service_for_credential",
     "batch_store_root_from_global_config",
     "build_batch_item",
     "idempotency_key",

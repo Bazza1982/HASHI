@@ -9,8 +9,11 @@ job id, and read the answers back without writing Python.
 Three rules keep this layer honest:
 
 * it never opens a second job store, client or credential path — every call
-  goes through ``OpenRouterAdapter.create_batch_service()``, which reuses the
-  Provider credential the realtime adapter already resolved;
+  reuses the Provider identity and credential the HERV3 manager already
+  resolves.  A submission rides the realtime adapter's
+  ``create_batch_service()``; a recorded job is read back through the manager's
+  ``create_batch_service()``, because a ``:batch`` variant is refused by the
+  realtime adapter by design and must stay refused;
 * it never invents a state the service did not report.  ``submission_unconfirmed``
   is an unknown outcome, not a failure, so it keeps its own label instead of
   being folded into "failed";
@@ -52,6 +55,7 @@ from adapters.openrouter_batch import (
     OpenRouterBatchService,
     base_model_id,
     batch_store_root_from_global_config,
+    is_batch_variant,
     resolve_batch_spec,
 )
 
@@ -348,6 +352,37 @@ class BatchEntryService:
             chosen = _current_target(self.runtime)
         if chosen is None:
             raise BatchEntryError("no_target" if need_model else "unavailable")
+        if is_batch_variant(chosen.model) and callable(
+            getattr(manager, "create_batch_service", None)
+        ):
+            # A recorded job is read back under the ``:batch`` variant it was
+            # admitted by.  Building that through the realtime adapter is what
+            # used to fail: the adapter refuses a batch variant in its
+            # constructor, and it must keep doing so, because the variant cannot
+            # serve a live turn.  The batch service is therefore built from the
+            # Provider's own identity and credential instead, and the adapter is
+            # never constructed on this path at all.
+            try:
+                service = manager.create_batch_service(
+                    chosen.provider,
+                    target_model=chosen.model,
+                    provider_id=chosen.provider_id,
+                    store_root=self._store_root(),
+                )
+            except BatchEntryError:
+                raise
+            except BatchError as error:
+                raise BatchEntryError("no_key", chosen.provider) from error
+            except Exception as error:
+                raise BatchEntryError(
+                    "provider_unavailable", f"{chosen.provider}|{error}"
+                ) from error
+            try:
+                yield service, chosen
+            finally:
+                with contextlib.suppress(Exception):
+                    await service.close()
+            return
         backend = None
         service = None
         try:

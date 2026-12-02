@@ -42,14 +42,26 @@ No second credential store, no separate key file.
 ## User entry: `/batch`
 
 `orchestrator/commands/batch.py` is the only user-facing entry to this path.
-It is a renderer over `orchestrator/batch_entry.py`, which builds every service
-through `OpenRouterAdapter.create_batch_service()`. There is no second job
-store, no second client and no second credential resolution.
+It is a renderer over `orchestrator/batch_entry.py`. There is no second job
+store, no second client and no second credential resolution, but there are two
+ways a service is built, and they exist for opposite reasons:
+
+* a **submission** rides `OpenRouterAdapter.create_batch_service()` on the
+  adapter the Agent's current selection already needs;
+* a **recorded job** (`status`, `results`, `retry`) is read back under the
+  `:batch` variant it was admitted by, through
+  `FlexibleBackendManager.create_batch_service()`. The realtime adapter is
+  deliberately not constructed there: its constructor refuses a `:batch`
+  variant (`assert_realtime_model_allowed`), because such a variant cannot serve
+  a live turn, and that refusal must stay. Building the batch service from the
+  Provider's own identity and secret is what makes a variant-only card readable
+  at all; the credential still comes from the one Provider profile and secret
+  lookup, and a variant the Provider does not offer is still refused.
 
 ```
 /batch submit [--model <id>] [--effort <tier>] <prompt>
 /batch status <job id>
-/batch results <job id>
+/batch results <job id> [--part <n>]
 /batch retry <job id>
 /batch list [count]
 /batch models
@@ -66,11 +78,19 @@ store, no second client and no second credential resolution.
   "failed" would invite a duplicate submission and a duplicate bill.
 * **Results** keep the whole answer**: collection no longer truncates a
   successful item, so what the provider returned is what the record, the
-  artifact and `results` all agree on. Per-item text is printed in full
-  and the whole job record is written to
-  `<store>/results/<job id>.json`. A large answer set is split across several
-  messages instead of being cut down to a preview, and if the record cannot be
-  written the user is told so — the answer above it is then the only copy.
+  artifact and `results` all agree on. Per-item text is printed in full and the
+  whole job record is written to `<store>/results/<job id>.json` for
+  diagnostics.
+* **An answer longer than one delivery is paged, not lost.** Each part carries
+  up to 100 000 characters and the receipt names the next read:
+  `/batch results <job id> --part N`. Every part re-applies the same ownership
+  check as the first, so paging cannot be used to reach another party's job.
+  Naming the record file instead would be a pointer to nowhere: the store lives
+  in the instance's shared state directory, which `/getfile` refuses for an
+  Agent, so the tail could not be fetched that way even when the file had been
+  written perfectly. A record that could not be written is reported as such, and
+  the answer is still readable in parts, because the parts come from the stored
+  job and not from the file.
 * **Retry** is offered only for a submission the provider *definitely*
   rejected (`retryable`). An unconfirmed job is parked on purpose and refuses
   to be resent.

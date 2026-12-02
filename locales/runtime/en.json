@@ -3378,7 +3378,7 @@
     "panel.action.pcshutdown.global_invoke": "Shut down this PC",
     "panel.action.pcshutdown.global_cancel": "Cancel pending PC shutdown",
     "batch.scope": "Asynchronous OpenRouter batch jobs: submit, check, read back.",
-    "batch.usage": "Usage:\n/batch submit [--model &lt;id&gt;] [--effort &lt;tier&gt;] &lt;prompt&gt;\n/batch status &lt;job id&gt;\n/batch results &lt;job id&gt;\n/batch retry &lt;job id&gt;\n/batch list [count]\n/batch models",
+    "batch.usage": "Usage:\n/batch submit [--model &lt;id&gt;] [--effort &lt;tier&gt;] &lt;prompt&gt;\n/batch status &lt;job id&gt;\n/batch results &lt;job id&gt; [--part &lt;n&gt;]\n/batch retry &lt;job id&gt;\n/batch list [count]\n/batch models",
     "batch.state.queued": "queued",
     "batch.state.running": "running",
     "batch.state.completed": "completed",
@@ -3394,7 +3394,6 @@
     "batch.job.note": "note: {note}",
     "batch.results.item": "item {index}: ok · {chars} chars",
     "batch.results.usage": "tokens: {usage}",
-    "batch.results.saved": "full record: <code>{path}</code>",
     "batch.results.not_ready": "No results yet: this job is {state}.",
     "batch.results.none": "The provider returned no result body for this job.",
     "batch.results.error_item": "item {index} failed: {error}",
@@ -3428,10 +3427,9 @@
     "batch.error.owner_unknown": "Batch job {job_id} has no recorded owner, so it stays isolated. Submit the work again to get an attributable job id.",
     "batch.error.variant_not_allowed": "The {model} batch variant is not enabled for this Agent's Provider ({detail}). Enable it in the model allowlist first, or pick a model from /batch models.",
     "batch.error.provider_unavailable": "The Provider {provider} this job was submitted through is not available here: {detail}",
-    "batch.results.save_failed": "The full record could not be written to disk: {detail}. What is shown above is the only copy.",
-    "batch.results.overflow_saved": "{remaining} characters did not fit in this chat. The full record is saved at <code>{path}</code> ({bytes} bytes); fetch it with <code>/getfile {path}</code>.",
-  "batch.results.overflow_unsaved": "{remaining} characters did not fit in this chat and the full record could not be written to disk, so the rest is not available yet. Try <code>/batch results</code> again later.",
-    "batch.results.part": "part {index}/{total}"
+    "batch.results.save_failed": "The record file could not be written: {detail}. The job itself and its answers are unaffected.",
+    "batch.results.part": "part {index}/{total}",
+    "batch.results.overflow_part": "{remaining} characters did not fit in this message (part {page} of {total}). Read the next part with <code>{command}</code>."
   },
   "commands": {
     "config": "Configure HERV3 Providers and models",
