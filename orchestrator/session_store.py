@@ -6362,7 +6362,10 @@ class SessionStore:
                 "failed",
                 "unknown",
             }:
-                raise ValueError("unsupported assistant delivery outcome state")
+                raise ValueError(
+                    "unsupported assistant delivery outcome state: "
+                    f"{outcome_status!r}"
+                )
             if delivered != (outcome_status == "delivered"):
                 raise ValueError(
                     "assistant delivery outcome state contradicts delivered"
