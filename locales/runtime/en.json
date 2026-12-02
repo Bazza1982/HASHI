@@ -1779,6 +1779,8 @@
     "callback.error": "Error: {reason}",
     "background.cancelled": "⚠️ Background task [{summary}] was cancelled before completing.",
     "background.error": "⚠️ Background task error ({backend}): {error}",
+    "network_auto_resume.waiting": "Network interrupted. In {minutes} minutes I'll check connectivity and resume automatically if it is back; send any message or /stop to cancel.",
+    "network_auto_resume.gave_up": "The network still looks unreachable after about 8 hours, so automatic resume has stopped. Please check the connection and retry when ready.",
     "group.current_count": "{count} groups",
     "group.description": "Description",
     "group.members": "MEMBERS",

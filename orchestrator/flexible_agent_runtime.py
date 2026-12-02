@@ -1185,6 +1185,12 @@ class FlexibleAgentRuntime:
         idempotency_key: str | None = None,
         reply_to_message_id: Any | None = None,
     ):
+        # Any human turn is intervention: a pending network auto-resume slot for
+        # this Agent must never fire after the user said something new.
+        from orchestrator import network_auto_resume
+
+        if network_auto_resume.should_cancel_for_source(source):
+            network_auto_resume.cancel(self, reason="new_message")
         # Mirror targets are server-owned. Legacy client delivery flags cannot
         # override the owner's persistent connector preference.
         from orchestrator import runtime_session
@@ -10686,6 +10692,9 @@ class FlexibleAgentRuntime:
         await runtime_workzone.callback_workzone(self, update, context)
 
     async def cmd_new(self, update: Update, context: Any):
+        from orchestrator import network_auto_resume
+
+        network_auto_resume.cancel(self, reason="/new")
         await runtime_session.cmd_new(self, update, context)
 
     async def cmd_sessions(self, update: Update, context: Any):
@@ -11190,9 +11199,15 @@ class FlexibleAgentRuntime:
         await runtime_workspace.cmd_wipe(self, update, context)
 
     async def cmd_clear(self, update: Update, context: Any):
+        from orchestrator import network_auto_resume
+
+        network_auto_resume.cancel(self, reason="/clear")
         await runtime_workspace.cmd_clear(self, update, context)
 
     async def cmd_stop(self, update: Update, context: Any):
+        from orchestrator import network_auto_resume
+
+        network_auto_resume.cancel(self, reason="/stop")
         return await runtime_control.cmd_stop(self, update, context)
 
     async def cmd_steer(self, update: Update, context: Any):

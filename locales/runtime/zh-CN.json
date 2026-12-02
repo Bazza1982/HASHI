@@ -1779,6 +1779,8 @@
     "callback.error": "错误：{reason}",
     "background.cancelled": "⚠️ 后台任务 [{summary}] 在完成前已取消。",
     "background.error": "⚠️ 后台任务出错（{backend}）：{error}",
+    "network_auto_resume.waiting": "网络中断，将在 {minutes} 分钟后检测恢复并自动续跑；发送任意消息或 /stop 可随时取消。",
+    "network_auto_resume.gave_up": "网络持续不可达已约 8 小时，自动续航已停止。请检查网络后再重试。",
     "group.current_count": "{count} 个群组",
     "group.description": "说明",
     "group.members": "成员",

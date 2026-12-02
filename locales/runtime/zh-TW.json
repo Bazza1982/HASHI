@@ -1779,6 +1779,8 @@
     "callback.error": "錯誤：{reason}",
     "background.cancelled": "⚠️ 後臺任務 [{summary}] 在完成前已取消。",
     "background.error": "⚠️ 後臺任務出錯（{backend}）：{error}",
+    "network_auto_resume.waiting": "網路中斷，將在 {minutes} 分鐘後偵測恢復並自動續跑；傳送任意訊息或 /stop 可隨時取消。",
+    "network_auto_resume.gave_up": "網路持續不可達約 8 小時，自動續跑已停止。請檢查網路後再重試。",
     "group.current_count": "{count} 個群組",
     "group.description": "說明",
     "group.members": "成員",

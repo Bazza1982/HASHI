@@ -160,6 +160,9 @@ class GlobalConfig:
     gh_copilot_cmd: str = "gh copilot"
     hermes_home: str | None = None
     openrouter_url: str = "https://openrouter.ai/api/v1/chat/completions"
+    # Minimal network-outage auto-resume: after a turn dies on a connection or
+    # timeout error, probe connectivity and then nudge the Agent to re-check.
+    network_auto_resume: bool = True
     her_providers: dict[str, Any] = field(default_factory=dict)
     permission_service: dict[str, Any] | None = None
     permission_frontend: dict[str, Any] | None = None
@@ -770,6 +773,7 @@ class ConfigManager:
             ),
             hermes_home=g_raw.get("hermes_home"),
             openrouter_url=g_raw.get("openrouter_url", "https://openrouter.ai/api/v1/chat/completions"),
+            network_auto_resume=_truthy(g_raw.get("network_auto_resume", True)),
             her_providers=dict(g_raw.get("her_providers") or {}),
             permission_service=g_raw.get("permission_service"),
             permission_frontend=g_raw.get("permission_frontend"),
