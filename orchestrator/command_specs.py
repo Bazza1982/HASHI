@@ -750,7 +750,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "tools",
         guide=CommandGuide(
             # `token` is a subcommand of this handler, not a second command.
-            "/remote [status|refresh|exchange|direct|on|off|token]",
+            "/remote [status|refresh|exchange|direct|on|off|restart|token]",
             ("status", "refresh", "exchange", "direct", "on", "off", "token"),
             example="/remote token status",
         ),

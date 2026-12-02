@@ -1715,6 +1715,70 @@ async def cmd_remote(runtime: Any, update: Any, context: Any) -> None:
 
         await run_remote_token(runtime, update, list(context.args[1:]))
         return
+    if arg == "restart":
+        # A client cannot stop and start the Remote through the gateway it is
+        # restarting: the stop lands, the gateway dies, and the start never gets
+        # delivered. So the whole restart happens here, once, through the same
+        # verified catch-up the automatic path uses -- the OS supervisor
+        # replaces the process, and the outcome lands on the reboot receipt the
+        # client is already reading. Refusals change nothing.
+        manager = getattr(runtime, "reboot_manager", None)
+        if manager is None or not hasattr(manager, "request_remote_catch_up"):
+            await runtime._reply_text(update, ui_language.tr("remote.restart.unavailable"))
+            return
+        from orchestrator import runtime_session
+
+        explicit_owner = getattr(update, "_hashi_owner_id", None) or getattr(
+            update, "_hashi_session_owner_id", None
+        )
+        owner_id = str(explicit_owner) if explicit_owner else runtime_session.owner_id(runtime)
+        requested = str(context.args[1]).strip() if len(context.args) > 1 else ""
+        try:
+            result = await manager.request_remote_catch_up(
+                owner_id=owner_id, operation_id=requested or None
+            )
+        except Exception as exc:
+            await runtime._reply_text(
+                update,
+                ui_language.tr(
+                    "remote.restart.refused",
+                    reason=html.escape(type(exc).__name__),
+                    operation=html.escape(requested or "-"),
+                ),
+                parse_mode="HTML",
+            )
+            return
+        status = str(result.get("status") or "")
+        operation_text = html.escape(str(result.get("operation_id") or requested or "-"))
+        if status == "pending" and result.get("reason") != "already_queued":
+            await runtime._reply_text(
+                update,
+                ui_language.tr("remote.restart.queued", operation=operation_text),
+                parse_mode="HTML",
+            )
+            return
+        if status == "pending":
+            await runtime._reply_text(
+                update,
+                ui_language.tr("remote.restart.already_queued", operation=operation_text),
+                parse_mode="HTML",
+            )
+            return
+        reason = str(result.get("reason") or "refused")
+        if reason == "nothing_to_catch_up":
+            await runtime._reply_text(update, ui_language.tr("remote.restart.nothing_to_catch_up"))
+            return
+        await runtime._reply_text(
+            update,
+            ui_language.tr(
+                "remote.restart.refused",
+                reason=html.escape(reason),
+                operation=operation_text,
+            ),
+            parse_mode="HTML",
+        )
+        return
+
     cfg = runtime._remote_config_snapshot()
     lifecycle = remote_lifecycle.load_settings(cfg["root"])
     disabled = remote_lifecycle.read_disabled_state(cfg["root"])

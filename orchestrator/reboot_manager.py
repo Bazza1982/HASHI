@@ -1967,6 +1967,119 @@ class RebootManager:
             result.append(self._operation_projection(record))
         return result
 
+    @staticmethod
+    def _receipt_owner(record: Mapping[str, Any]) -> str:
+        """The owner a receipt belongs to, Telegram origins included."""
+
+        origin = record.get("origin") or {}
+        owner = str(origin.get("owner_id") or "")
+        if not owner and str(origin.get("actor_id") or "").isdigit():
+            owner = "user:" + str(origin["actor_id"])
+        return owner
+
+    def _latest_unsettled_remote(self, owner_id: str) -> Mapping[str, Any] | None:
+        """The newest receipt whose Remote is not proven to be current.
+
+        A queued promise counts: the operator must hear "already queued" rather
+        than have a second restart stacked on the first.
+        """
+
+        owner = str(owner_id or "")
+        if not owner:
+            return None
+        try:
+            records = list(self.receipts.records())
+        except Exception:
+            return None
+        for record in reversed(records):
+            if not isinstance(record, Mapping):
+                continue
+            if self._receipt_owner(record) != owner:
+                continue
+            if str(record.get("mode") or "") not in BROAD_REBOOT_MODES:
+                continue
+            marker = record.get("remote_restart")
+            status = str(marker.get("status") or "") if isinstance(marker, Mapping) else ""
+            if status in REMOTE_RESTART_PROBLEM_STATES or status == "pending":
+                return record
+        return None
+
+    async def request_remote_catch_up(
+        self, *, owner_id: str, operation_id: str | None = None
+    ) -> dict[str, Any]:
+        """Operator-requested retry of the post-reboot Remote catch-up.
+
+        A client cannot stop and start the Remote through the very gateway it is
+        restarting: the stop succeeds, the gateway goes away, and the start is
+        never delivered. The whole restart therefore runs here, in one action,
+        through the same verified routine the automatic catch-up uses -- the OS
+        supervisor replaces the process, so nothing depends on the caller's
+        connection surviving -- and the outcome is written onto the receipt the
+        operator is already reading. Nothing is restarted when the evidence does
+        not support it; the caller gets a reason instead.
+        """
+
+        def refuse(reason: str, **extra: Any) -> dict[str, Any]:
+            return {"status": "refused", "reason": reason, **extra}
+
+        target = str(operation_id or "").strip()
+        record: Mapping[str, Any] | None
+        if target:
+            try:
+                stored = self.receipts.get(target)
+            except Exception:
+                stored = None
+            if not isinstance(stored, Mapping) or self._receipt_owner(stored) != str(
+                owner_id or ""
+            ):
+                return refuse("operation_not_found")
+            record = stored
+        else:
+            record = self._latest_unsettled_remote(owner_id)
+            if record is None:
+                return refuse("nothing_to_catch_up")
+        operation = str(record.get("id") or "")
+        if not self._catch_up_admitted(record):
+            return refuse("operation_not_settled", operation_id=operation)
+        if not self._remote_catch_up_expected(record):
+            return refuse("mode_does_not_restart_remote", operation_id=operation)
+        marker = record.get("remote_restart")
+        if (
+            isinstance(marker, Mapping)
+            and str(marker.get("status") or "") == "pending"
+            and not remote_restart_pending_expired(marker)
+        ):
+            # A catch-up is already queued: retrying it would cut the gateway a
+            # second time for the same promise.
+            return {
+                "status": "pending",
+                "reason": "already_queued",
+                "operation_id": operation,
+                "target_commit": marker.get("target_commit") or None,
+            }
+        pending = self._remote_restart_pending_marker(record)
+        pending["requested_by"] = "operator"
+        try:
+            self.receipts.update(operation, remote_restart=pending)
+        except (OSError, ValueError):
+            self.receipt_fault = True
+            bridge_logger.exception(
+                "Operator Remote catch-up could not be promised: operation=%s",
+                operation,
+            )
+            return refuse("receipt_not_writable", operation_id=operation)
+        try:
+            task = asyncio.create_task(self._apply_remote_restart(dict(record)))
+        except RuntimeError:  # no running loop: nothing can be restarted here
+            return refuse("event_loop_unavailable", operation_id=operation)
+        self._remote_restart_tasks.add(task)
+        task.add_done_callback(self._remote_restart_tasks.discard)
+        return {
+            "status": "pending",
+            "operation_id": operation,
+            "target_commit": pending.get("target_commit"),
+        }
+
     def operation(
         self,
         operation_id: str,
