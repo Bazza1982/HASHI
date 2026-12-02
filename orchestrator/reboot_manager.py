@@ -1898,6 +1898,13 @@ class RebootManager:
                 )
                 if remote_restart.get(key) is not None
             }
+            # The moment the catch-up was last proven alive. A reader measures
+            # the promise against this clock, not against the reboot's own age:
+            # an accepted retry starts a fresh round, and the warning may only
+            # disappear once that round answers.
+            clock = _remote_restart_clock(remote_restart)
+            if clock > 0:
+                remote_view["catch_up_at"] = clock
             if remote_view.get("status") == "pending" and remote_restart_pending_expired(
                 remote_restart
             ):
@@ -3004,12 +3011,25 @@ class RebootManager:
                 outcome.get("status"),
                 outcome.get("reason"),
             )
-        if isinstance(promised, Mapping) and promised.get("requested_by"):
+        if isinstance(promised, Mapping):
+            carried = {}
             # Carry the provenance into the result: a reader must be able to
             # tell an operator-requested restart from the automatic one, and a
             # refusal leaves no marker at all, so this is also the difference
             # between "the instance accepted it" and "the instance said no".
-            outcome = {**outcome, "requested_by": promised.get("requested_by")}
+            if promised.get("requested_by"):
+                carried["requested_by"] = promised.get("requested_by")
+            for key in ("queued_at", "started_at"):
+                if promised.get(key):
+                    carried[key] = promised.get(key)
+            if carried:
+                # The settlement refreshes the same clock the visibility window
+                # reads. Replacing the marker wholesale used to drop it, so a
+                # receipt an operator had just retried fell out of discovery the
+                # moment it finally resolved, and the warning it left on screen
+                # could never clear.
+                carried["heartbeat_at"] = time.time()
+                outcome = {**outcome, **carried}
         try:
             self.receipts.update(operation_id, remote_restart=outcome)
         except (OSError, ValueError):

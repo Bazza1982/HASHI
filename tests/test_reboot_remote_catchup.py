@@ -1267,3 +1267,76 @@ def test_an_operator_retry_keeps_the_receipt_discoverable(tmp_path):
     visible = manager.visible_operations(owner_id="user:7")
     assert [operation["operation_id"] for operation in visible] == [record["id"]]
     assert visible[0]["remote"]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_a_settled_retry_keeps_its_clock_and_stays_discoverable(
+    tmp_path, monkeypatch
+):
+    """Settling must refresh the clock a reader measures the promise by.
+
+    An operator retried a receipt older than the reboot's own age. The round the
+    retry queued then answers ``restarted / verified``. Replacing the marker
+    wholesale used to drop the catch-up clock, so the receipt left discovery the
+    moment it finally resolved and the page that stopped on the queued
+    ``pending`` could never see the recovery.
+    """
+
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        origin={"surface": "workbench", "owner_id": "user:7"},
+        request_key="settled-retry-clock",
+    )
+    manager._finish(record, "succeeded")
+    finished = manager.receipts.get(record["id"])
+    old = time.time() - 90000
+    manager.receipts.update(
+        record["id"],
+        finished_at=old,
+        progress=[
+            {**event, "created_at": old} for event in finished.get("progress") or ()
+        ],
+        remote_restart={
+            "status": "pending",
+            "target_commit": ADOPTED,
+            "verified": False,
+            "queued_at": time.time(),
+            "requested_by": "user:7",
+        },
+    )
+
+    async def fake_restart(self, record, *, target_commit):
+        return {
+            "status": "restarted",
+            "target_commit": target_commit,
+            "running_commit": target_commit,
+            "verified": True,
+            "old_pid": 11,
+            "new_pid": 22,
+        }
+
+    monkeypatch.setattr(RebootManager, "_restart_stale_remote", fake_restart)
+    await manager._apply_remote_restart(manager.receipts.get(record["id"]))
+
+    stored = manager.receipts.get(record["id"])
+    assert stored["remote_restart"]["status"] == "restarted"
+    assert stored["remote_restart"]["requested_by"] == "user:7"
+    assert stored["remote_restart"]["heartbeat_at"] >= time.time() - 30, (
+        "the settlement has to refresh the catch-up clock"
+    )
+    assert stored["remote_restart"]["queued_at"], "the queue time is kept"
+
+    visible = manager.visible_operations(owner_id="user:7")
+    assert [operation["operation_id"] for operation in visible] == [record["id"]], (
+        "the resolved retry stays discoverable so the warning can clear"
+    )
+    projection = visible[0]
+    assert projection["remote"]["status"] == "restarted"
+    assert projection["remote"]["catch_up_at"] > 0, (
+        "a reader needs the catch-up clock to bound its own observation"
+    )
+    assert projection["remote"]["catch_up_at"] <= time.time() + 1
