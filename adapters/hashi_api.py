@@ -43,6 +43,7 @@ from adapters.openrouter_api import (
     _APIResult,
     _assistant_content_text,
     _backend_failure_response,
+    _decode_provider_json,
     _effective_protocol_parameters,
     _effect_recovery_summary,
     _iter_provider_stream_lines,
@@ -558,7 +559,7 @@ class HashiApiAdapter(OpenRouterAdapter):
         wire_evidence["transport_audit_refs"] = list(audit_refs)
         try:
             response.raise_for_status()
-            data = response.json()
+            data = _decode_provider_json(response)
         except BaseException as exc:
             self._attach_transport_refs(exc, audit_refs)
             raise

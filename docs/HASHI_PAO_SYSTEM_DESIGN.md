@@ -158,11 +158,11 @@ reasoning semantics.
 After the Engine finishes its short retries and returns a network failure,
 PAO can keep one in-memory recovery wait per Agent. The timer checks the HTTP
 address recorded on the failed model POST, using the transport evidence carried
-by the terminal failure. Adapters retain the request when a stream closes
-before its completion marker or returns malformed SSE data. Later route
-changes do not change the recorded address. If the failure has no usable HTTP
-address, PAO delivers the normal error and skips the wait. The check sends
-no model payload or credentials.
+by the terminal failure. Adapters retain that request when a stream ends
+early, a response body cannot be decoded, or the connection drops after
+successful HTTP headers. Later route changes do not change the recorded
+address. If the failure has no usable HTTP address, PAO delivers the normal
+error and skips the wait. The check sends no model payload or credentials.
 
 A reachable endpoint can trigger one recovery prompt in the original Session
 and context generation. The prompt asks the Agent to verify completed work

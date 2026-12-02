@@ -4654,10 +4654,11 @@ async def test_outage_wait_probes_the_failed_adapter_request(
     ("openai-compatible-api", "https://relay.invalid/v1/chat/completions"),
     ("deepseek-api", "https://api.deepseek.com/v1/chat/completions"),
     ("hashi-api", "https://relay.invalid/v1/chat/completions"),
+    ("ollama-api", "http://ollama.invalid/api/chat"),
 ])
-@pytest.mark.parametrize("tail", ["", "data: {invalid json}\n\n"], ids=["early-eof", "invalid-json"])
-async def test_incomplete_adapter_stream_arms_recovery_on_its_request(
-    monkeypatch, tmp_path, engine, endpoint, tail
+@pytest.mark.parametrize("failure", ["early-eof", "invalid-stream-json", "invalid-response-json", "read-error"])
+async def test_incomplete_adapter_response_arms_recovery_on_its_request(
+    monkeypatch, tmp_path, engine, endpoint, failure
 ):
     import httpx
 
@@ -4669,30 +4670,53 @@ async def test_incomplete_adapter_stream_arms_recovery_on_its_request(
     cfg = SimpleNamespace(
         name="test-provider", engine=engine, model="test-model",
         workspace_dir=tmp_path, system_md=None,
-        extra={"base_url": "https://relay.invalid/v1"},
+        extra={"base_url": "https://relay.invalid/v1", "ollama_url": "http://ollama.invalid/api/chat"},
     )
     adapter = get_backend_class(engine)(cfg, runtime.global_config, "test-key")
     posted = []
-    partial = {"choices": [{"index": 0, "delta": {"content": "partial answer"},
-                            "finish_reason": None}]}
+    native_ollama = engine == "ollama-api"
+    streaming = failure != "invalid-response-json"
+    if native_ollama:
+        chunk = '{"message":{"content":"partial answer"},"done":false}\n'
+        invalid_chunk = '{invalid json}\n'
+        media_type = "application/x-ndjson"
+    else:
+        partial = {"choices": [{"index": 0, "delta": {"content": "partial answer"},
+                                "finish_reason": None}]}
+        chunk = f"data: {json.dumps(partial)}\n\n"
+        invalid_chunk = "data: {invalid json}\n\n"
+        media_type = "text/event-stream"
 
-    def stream(http_request):
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield chunk.encode()
+            raise httpx.ReadError("connection lost after response headers")
+
+    def respond(http_request):
         assert http_request.method == "POST"
         posted.append(str(http_request.url))
-        return httpx.Response(
-            200, text=f"data: {json.dumps(partial)}\n\n{tail}",
-            headers={"content-type": "text/event-stream"},
-        )
+        if not streaming:
+            return httpx.Response(200, content=b'{"incomplete":', headers={"content-type": "application/json"})
+        if failure == "read-error":
+            return httpx.Response(200, stream=BrokenStream(), headers={"content-type": media_type})
+        body = chunk + (invalid_chunk if failure == "invalid-stream-json" else "")
+        return httpx.Response(200, text=body, headers={"content-type": media_type})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(stream)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         adapter.client = client
-        with pytest.raises(httpx.RemoteProtocolError) as caught:
-            await adapter._stream_api_once(
-                {"model": cfg.model, "messages": []}, {}, None,
-            )
+        call = adapter._stream_api_once if streaming else adapter._call_api_once
+        if failure == "read-error":
+            expected_error = httpx.ReadError
+        elif streaming or native_ollama:
+            expected_error = httpx.RemoteProtocolError
+        else:
+            expected_error = json.JSONDecodeError
+        with pytest.raises(expected_error) as caught:
+            await call({"model": cfg.model, "messages": [], "stream": streaming}, {}, None)
 
     response = _as_herv3_failure(caught.value)
-    assert response.error_code == "PROVIDER_INCOMPLETE_STREAM"
+    expected_code = "PROVIDER_CONNECTION_FAILED" if failure == "read-error" else "PROVIDER_INCOMPLETE_STREAM"
+    assert response.error_code == expected_code
     probed, enqueued = await _run_outage_wait(
         runtime, response, monkeypatch,
         ready=lambda url, attempt: url == endpoint and attempt == 2,

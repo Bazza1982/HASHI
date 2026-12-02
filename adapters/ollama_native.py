@@ -124,7 +124,8 @@ async def call_native_chat(
         if capacity_error is not None:
             raise capacity_error
         response.raise_for_status()
-        wire_evidence["request"] = _request_wire_evidence(payload, response.request)
+        stream_request = response.request
+        wire_evidence["request"] = _request_wire_evidence(payload, stream_request)
         state["transport_request_id"] = _provider_request_id(response)
         try:
             async for line in _iter_provider_stream_lines(
@@ -212,6 +213,8 @@ async def call_native_chat(
             if final_chunk is None:
                 raise httpx.RemoteProtocolError("Ollama response ended without done=true")
         except BaseException as exc:
+            if isinstance(exc, httpx.RemoteProtocolError):
+                exc.request = stream_request
             _annotate_stream_exception(exc, state)
             raise
 

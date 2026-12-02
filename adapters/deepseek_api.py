@@ -28,6 +28,7 @@ from adapters.openrouter_api import (
     _APIResult,
     _annotate_stream_exception,
     _assistant_content_text,
+    _decode_provider_json,
     _iter_provider_stream_lines,
     _message_structured_data,
     _presend_connect_timeout_s,
@@ -703,7 +704,7 @@ class DeepSeekAdapter(OpenRouterAdapter):
             "tool_call_fragments": [],
             "assembly_snapshots": [],
         }
-        data = response.json()
+        data = _decode_provider_json(response)
         choices = data.get("choices") or []
         if not choices:
             return _APIResult(

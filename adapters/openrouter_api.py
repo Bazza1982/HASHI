@@ -1511,6 +1511,18 @@ async def _trace_provider_response(response: httpx.Response) -> None:
         state["http_status"] = response.status_code
 
 
+def _decode_provider_json(response: httpx.Response) -> Any:
+    """Keep the request on decode errors without changing their classification."""
+    try:
+        return response.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        try:
+            exc.request = response.request
+        except (AttributeError, RuntimeError):
+            pass  # A client without request metadata cannot prove its endpoint.
+        raise
+
+
 def _provider_http_failure_diagnostics(error: Exception) -> dict[str, Any]:
     """Preserve the complete HTTP request/response evidence for local audit."""
 
@@ -1658,7 +1670,7 @@ def _backend_failure_response(
     elif isinstance(error, MultimodalContractError):
         code = error.code
         description = str(error)
-    elif status is not None:
+    elif status is not None and status >= 400:
         stable_code = _stable_provider_error_code(response)
         if stable_code == "CONTEXT_CAPACITY_REJECTED":
             code = stable_code
@@ -5120,7 +5132,7 @@ class OpenRouterAdapter(BaseBackend):
             "tool_call_fragments": [],
             "assembly_snapshots": [],
         }
-        data = response.json()
+        data = _decode_provider_json(response)
         choices = data.get("choices") or []
         if not choices:
             return _APIResult(
