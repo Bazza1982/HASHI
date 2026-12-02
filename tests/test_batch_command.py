@@ -1796,6 +1796,88 @@ async def test_batch_keeps_the_submitting_account_with_two_agent_rows(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("starts_on_fallback", [False, True])
+async def test_bound_batch_requires_the_original_secret_slot(
+    tmp_path, monkeypatch, starts_on_fallback
+):
+    from adapters import openrouter_batch
+    from orchestrator.flexible_backend_registry import get_secret_lookup_order
+
+    gate = _agent_row_gate(tmp_path)
+    target = SimpleNamespace(provider=ENGINE, model=GEMINI, provider_id=None)
+    monkeypatch.setattr(gate, "get_her_v3_target", lambda: target)
+    generic_slot = get_secret_lookup_order(ENGINE, gate.config.name)[-1]
+    original_slot, other_slot = (
+        (generic_slot, "agent-key") if starts_on_fallback else ("agent-key", generic_slot)
+    )
+    gate.secrets.pop("agent-key")
+    gate.secrets[original_slot] = "sk-original"
+    provider = Provider(statuses=["completed"], result_texts=["original answer"])
+    requests = []
+
+    def handle_request(request):
+        requests.append((request.method, request.url.path, request.headers["Authorization"]))
+        return provider(request)
+
+    real_client = openrouter_batch.OpenRouterBatchClient
+    transport = httpx.MockTransport(handle_request)
+    monkeypatch.setattr(
+        openrouter_batch, "OpenRouterBatchClient",
+        lambda **kwargs: real_client(**{**kwargs, "transport": transport}),
+    )
+    runtime, replies = _runtime(manager=gate, global_config=_config(tmp_path))
+    store = BatchJobStore(batch_entry.store_root(runtime))
+
+    async def command(action, job_id):
+        await batch_module.batch_command(
+            runtime, _update(f"/batch {action} {job_id}"), SimpleNamespace(args=[])
+        )
+
+    await _submit(runtime, "accepted task")
+    accepted = store.list_jobs()[0]
+    provider.reject_create = True
+    await _submit(runtime, "rejected task")
+    rejected = next(job for job in store.list_jobs() if job.job_id != accepted.job_id)
+    assert accepted.batch_id == "batch-1" and rejected.retryable
+    assert [header for _, _, header in requests] == ["Bearer sk-original"] * 2
+    provider.reject_create = False
+
+    del gate.secrets[original_slot]
+    gate.secrets[other_slot] = "sk-other"
+    requests.clear()
+    for action, job in (("status", accepted), ("results", accepted), ("retry", rejected)):
+        await command(action, job.job_id)
+    await _submit(runtime, "rejected task")
+    assert requests == []
+    assert all("original credential" in reply.lower() for reply in replies[-4:])
+    assert store.get(rejected.job_id).retryable
+
+    # Restore the same slot with a rotated key. Both slots now exist, and a
+    # new submission could prefer the other slot if the original was generic.
+    gate.secrets[original_slot] = "sk-rotated"
+    await command("status", accepted.job_id)
+    await command("results", accepted.job_id)
+    await command("retry", rejected.job_id)
+    assert any(path.endswith("/results") for _, path, _ in requests)
+    assert any(method == "POST" for method, _, _ in requests)
+    assert all(header == "Bearer sk-rotated" for _, _, header in requests)
+    assert store.get(rejected.job_id).batch_id == "batch-1"
+    assert "original answer" in "\n".join(replies)
+    assert "sk-rotated" not in json.dumps(store.get(rejected.job_id).to_dict())
+
+
+def test_an_old_config_binding_does_not_imply_a_credential_slot(tmp_path):
+    gate = _agent_row_gate(tmp_path)
+    row = gate.config.allowed_backends[1]
+    with pytest.raises(ValueError, match="original credential slot was not recorded"):
+        gate.create_batch_service(
+            ENGINE, target_model=f"{DEEPSEEK}:batch",
+            store_root=tmp_path / "jobs",
+            credential_route=gate._batch_credential_route("agent", row),
+        )
+
+
+@pytest.mark.asyncio
 async def test_an_unbound_old_batch_never_guesses_between_agent_accounts(tmp_path):
     gate = _agent_row_gate(tmp_path)
     gate.config.allowed_backends.append({

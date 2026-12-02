@@ -1763,8 +1763,9 @@ class FlexibleBackendManager:
         if not cfg:
             raise ValueError(f"Backend {engine} is not configured for {self.config.name}.")
         route = ""
-        if engine == "openrouter-api" and not named:
-            route = self._batch_credential_route("agent" if agent_cfg else "instance", cfg)
+        if engine == "openrouter-api":
+            source = "provider" if named else ("agent" if agent_cfg else "instance")
+            route = self._batch_credential_route(source, cfg)
         if credential_route and route != credential_route:
             raise ValueError("The Provider configuration used to submit this batch "
                              "is no longer available.")
@@ -1889,17 +1890,22 @@ class FlexibleBackendManager:
             require_herv3_provider_compatibility(engine, self.privacy_level)
         else:
             require_backend_compatibility(engine, self.privacy_level)
+        config_route, _, slot_id = (credential_route or "").partition("/")
+        if credential_route and not (config_route and slot_id):
+            raise ValueError("The original credential slot was not recorded for this batch.")
         backend_cfg_raw, route = self._provider_call_config(
             engine, target_model=target_model, provider_id=provider_id,
-            credential_route=credential_route,
+            credential_route=config_route if credential_route is not None else None,
         )
-        api_key = self._resolve_api_key(engine, backend_cfg_raw)
+        api_key, slot_id = self._resolve_api_key_and_slot(
+            engine, backend_cfg_raw, bound_slot_id=slot_id
+        )
         return batch_service_for_credential(
             api_key=api_key,
             chat_completions_url=self.global_config.openrouter_url,
             store_root=store_root,
             transport=transport,
-            credential_route=route,
+            credential_route=f"{route}/{slot_id}" if route and slot_id else "",
         )
 
     def create_herv3_provider_backend(
@@ -1966,10 +1972,10 @@ class FlexibleBackendManager:
         from adapters.registry import get_backend_class
 
         BackendClass = get_backend_class(engine)
-        api_key = self._resolve_api_key(engine, backend_cfg_raw)
+        api_key, slot_id = self._resolve_api_key_and_slot(engine, backend_cfg_raw)
         backend = BackendClass(adapter_cfg, self.global_config, api_key)
-        if route:
-            backend._batch_credential_route = route
+        if route and slot_id:
+            backend._batch_credential_route = f"{route}/{slot_id}"
         backend.privacy_level = self.privacy_level
         if herv3_provider:
             if not hasattr(backend, "_herv3_privacy_scope"):
@@ -2051,44 +2057,43 @@ class FlexibleBackendManager:
         engine: str,
         backend_cfg_raw: dict[str, Any] | None = None,
     ) -> Optional[Any]:
+        api_key, _ = self._resolve_api_key_and_slot(engine, backend_cfg_raw)
+        return api_key
+
+    def _resolve_api_key_and_slot(
+        self,
+        engine: str,
+        backend_cfg_raw: dict[str, Any] | None = None,
+        *,
+        bound_slot_id: str = "",
+    ) -> tuple[Any, str]:
         cfg = backend_cfg_raw or {}
         explicit_secret = str(
             cfg.get("api_key_secret") or cfg.get("secret") or ""
         ).strip()
         provider_id = str(cfg.get("provider_id") or "").strip()
-        if provider_id:
-            # A configured Provider owns its credential slot. Borrowing the
-            # adapter's generic key would silently authenticate the selected
-            # address with another Provider's credential.
-            if not explicit_secret:
-                return None
-            api_key = self.secrets.get(explicit_secret)
-            if not api_key:
-                raise ValueError(
-                    f"HERV3 Provider {provider_id!r} references secret "
-                    f"{explicit_secret!r}, which is not configured"
-                )
-            self.logger.info(
-                "Resolved API key for %s via configured secret '%s'",
-                provider_id,
-                explicit_secret,
+        slots = [explicit_secret] if explicit_secret else []
+        if not provider_id:
+            slots.extend(get_secret_lookup_order(engine, self.config.name))
+        for name in slots:
+            # The fingerprint is of the slot name. A new value in the same
+            # slot keeps the binding, and credential material stays in memory.
+            slot_id = hashlib.sha256(name.encode("utf-8")).hexdigest()
+            if bound_slot_id and slot_id != bound_slot_id:
+                continue
+            api_key = self.secrets.get(name)
+            if api_key:
+                self.logger.info("Resolved API key for %s via '%s'", provider_id or engine, name)
+                return api_key, slot_id
+        if bound_slot_id:
+            raise ValueError("The original credential for this batch is unavailable. "
+                             "Restore it to continue.")
+        if provider_id and explicit_secret:
+            raise ValueError(
+                f"HERV3 Provider {provider_id!r} references secret "
+                f"{explicit_secret!r}, which is not configured"
             )
-            return api_key
-        if explicit_secret:
-            api_key = self.secrets.get(explicit_secret)
-            if api_key:
-                self.logger.info(
-                    "Resolved API key for %s via configured secret '%s'",
-                    engine,
-                    explicit_secret,
-                )
-                return api_key
-        for secret_key in get_secret_lookup_order(engine, self.config.name):
-            api_key = self.secrets.get(secret_key)
-            if api_key:
-                self.logger.info(f"Resolved API key for {engine} via '{secret_key}'")
-                return api_key
-        return None
+        return None, ""
 
     async def initialize_active_backend(
         self,

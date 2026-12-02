@@ -59,13 +59,14 @@ ways a service is built, and they exist for opposite reasons:
   lookup, and a variant the Provider does not offer is still refused.
   A named Provider remains authoritative. On legacy engine-only configurations,
   submission selects the Agent's matching `allowed_backends` row before the
-  instance profile. The task stores an opaque selector for that configuration
-  and resolves its credential again for status, results and retry. The selector
-  contains no API key and is independent of which model is currently selected.
-  If the saved configuration is gone, remote access reports it unavailable.
-  Old records without a selector still work when the Agent configuration is
-  unambiguous. If several Agent rows could have submitted an old record, the
-  command reports that it cannot determine which account to use.
+  instance profile. The task stores opaque identifiers for that configuration
+  and the credential slot used for submission. Status, results and retry read
+  that slot only. If the slot or configuration is unavailable, the command stops
+  before contacting OpenRouter and reports the problem. Updating the key in the
+  same slot preserves the binding. The record contains no API key.
+  An old record with a configuration selector but no slot cannot prove which
+  credential it used. A record with no selector follows the legacy rule and
+  reports ambiguity when multiple Agent rows could have submitted it.
 
 ```
 /batch submit [--model <id>] [--effort <tier>] <prompt>
@@ -149,9 +150,9 @@ the record rather than in the directory:
   HERV3 Agent/Provider policy has to allow, so `submit` and `retry` both check
   it against the allowlist — before the record is written and before any HTTP
   call. Enabling the base model alone does not open its batch variant.
-* Each record stores its Provider and, for legacy engine-only configurations,
-  its credential selector. These fields route `status`, `results`, `retry`
-  and any continuation of a duplicate submission. Repeating an identical
+* Each new user task records its Provider, configuration and credential slot.
+  These fields route `status`, `results`, `retry` and any continuation of a
+  duplicate submission. Repeating an identical
   submission on the same engine keeps its existing job id and account.
 
 ## Job lifecycle
