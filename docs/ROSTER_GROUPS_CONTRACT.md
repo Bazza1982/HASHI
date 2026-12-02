@@ -12,8 +12,9 @@ broadcast or permission grouping, and nothing here grants authority.
 
 ## Endpoints
 
-Both routes sit behind the same authenticated owner check as the rest of the
-`/api/v1` surface. Workbench reaches them through the Remote gateway as
+Both routes require the authenticated owner context used by `/api/v1`.
+Writing additionally requires [instance administrator authority](#authorization).
+Workbench reaches the routes through the Remote gateway as
 `/workbench/v1/proxy/api/v1/roster/groups`.
 
 ### `GET /api/v1/roster/groups`
@@ -23,6 +24,7 @@ Both routes sit behind the same authenticated owner check as the rest of the
   "ok": true,
   "schema_version": 1,
   "revision": 3,
+  "can_write": true,
   "groups": [
     { "id": "g1", "name": "Research", "members": ["yun", "may"] },
     { "id": "g2", "name": "Ops", "members": ["kqs"] }

@@ -125,6 +125,8 @@ instance.
   opt-ins, permissions, and local extensions.
 - [Integrations](docs/INTEGRATIONS.md): engines, messaging, APIs, browser/device
   tools, and Remote.
+- [Shadow inbox](docs/SHADOW_INBOX.md): connect an external coding agent through
+  a local inbox without HASHI running the agent's model.
 - [HAL automation](docs/HAL_RUNTIME_v0.1.md): author a Canvas rule in Workbench,
   send prompts to trusted peers, or trigger from supported Whiteboard stage transitions.
 - [Troubleshooting](docs/TROUBLESHOOTING.md): installation, connection, logs,
