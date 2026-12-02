@@ -214,9 +214,14 @@ class RuntimeAppHost:
                             f"replacement failed to restore agents: {sorted(missing)}"
                         )
                 for name in handoff.get("services", []):
-                    if getattr(self.app, name, None) is None:
+                    svc = getattr(self.app, name, None)
+                    if svc is None:
                         raise RuntimeError(
                             f"replacement failed to restore service: {name}"
+                        )
+                    if name == "workbench_api" and not await svc.ensure_listener_alive():
+                        raise RuntimeError(
+                            "replacement failed to restore live workbench_api listener"
                         )
                 return {"pid": os.getpid(), "status": status["phase"]}
             await asyncio.sleep(0.1)
