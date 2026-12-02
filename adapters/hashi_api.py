@@ -734,7 +734,8 @@ class HashiApiAdapter(OpenRouterAdapter):
                     data = json.loads(data_str)
                 except json.JSONDecodeError as exc:
                     raise httpx.RemoteProtocolError(
-                        "provider stream contained invalid JSON data"
+                        "provider stream contained invalid JSON data",
+                        request=request,
                     ) from exc
                 if not isinstance(data, Mapping):
                     continue
@@ -856,7 +857,8 @@ class HashiApiAdapter(OpenRouterAdapter):
                     )
             if not saw_done and not finish_reason:
                 raise httpx.RemoteProtocolError(
-                    "provider stream ended without a completion marker"
+                    "provider stream ended without a completion marker",
+                    request=request,
                 )
         except BaseException as exc:
             tool_summaries, tool_calls_complete = _tool_call_protocol_summary(

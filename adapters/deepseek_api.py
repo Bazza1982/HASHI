@@ -889,7 +889,8 @@ class DeepSeekAdapter(OpenRouterAdapter):
                     data = json.loads(data_str)
                 except json.JSONDecodeError as exc:
                     error = httpx.RemoteProtocolError(
-                        "provider stream contained invalid JSON data"
+                        "provider stream contained invalid JSON data",
+                        request=stream_request,
                     )
                     raise _annotate_stream_exception(error, protocol_state) from exc
                 if not isinstance(data, Mapping):
@@ -1025,7 +1026,8 @@ class DeepSeekAdapter(OpenRouterAdapter):
 
         if not saw_done and not finish_reason:
             error = httpx.RemoteProtocolError(
-                "provider stream ended without a completion marker"
+                "provider stream ended without a completion marker",
+                request=stream_request,
             )
             raise _annotate_stream_exception(error, protocol_state)
         pending_visible_content = content_gate.finish()

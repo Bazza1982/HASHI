@@ -5287,9 +5287,10 @@ class OpenRouterAdapter(BaseBackend):
         )
         if presend_timeout is not None:
             request_kwargs["timeout"] = presend_timeout
+        endpoint = self._chat_completions_url()
         async with self.client.stream(
             "POST",
-            self._chat_completions_url(),
+            endpoint,
             json=payload,
             headers=headers,
             **request_kwargs,
@@ -5304,9 +5305,7 @@ class OpenRouterAdapter(BaseBackend):
                 # Minimal OpenAI-compatible clients and deterministic test
                 # doubles may omit httpx's response.request metadata.  Error
                 # events still need a concrete request for HTTPStatusError.
-                stream_request = httpx.Request(
-                    "POST", self._chat_completions_url()
-                )
+                stream_request = httpx.Request("POST", endpoint)
             wire_evidence["request"] = _request_wire_evidence(
                 payload, stream_request
             )
@@ -5335,7 +5334,8 @@ class OpenRouterAdapter(BaseBackend):
                     data = json.loads(data_str)
                 except json.JSONDecodeError as exc:
                     error = httpx.RemoteProtocolError(
-                        "provider stream contained invalid JSON data"
+                        "provider stream contained invalid JSON data",
+                        request=stream_request,
                     )
                     raise _annotate_stream_exception(error, protocol_state) from exc
                 if not isinstance(data, Mapping):
@@ -5537,7 +5537,8 @@ class OpenRouterAdapter(BaseBackend):
 
         if not saw_done and not finish_reason:
             error = httpx.RemoteProtocolError(
-                "provider stream ended without a completion marker"
+                "provider stream ended without a completion marker",
+                request=stream_request,
             )
             raise _annotate_stream_exception(error, protocol_state)
         full_text = audio_transcript or "".join(text_chunks)

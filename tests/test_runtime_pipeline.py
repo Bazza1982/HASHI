@@ -4610,8 +4610,6 @@ async def test_outage_wait_probes_the_failed_adapter_request(
 ):
     import httpx
 
-    from adapters.her_v2_provider import _backend_response_error
-    from adapters.openrouter_api import _backend_failure_response
     from adapters.registry import get_backend_class
     from orchestrator import network_auto_resume
 
@@ -4642,13 +4640,86 @@ async def test_outage_wait_probes_the_failed_adapter_request(
             )
 
     assert sent_urls == ["https://relay.invalid/v1/chat/completions"]
+    probed, enqueued = await _run_outage_wait(
+        runtime, _as_herv3_failure(captured.value), monkeypatch,
+        ready=lambda url, _attempt: url == other_endpoint,
+    )
+    assert set(probed) == set(sent_urls)
+    assert len(probed) == len(network_auto_resume.BACKOFF_MINUTES)
+    assert enqueued == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine,endpoint", [
+    ("openai-compatible-api", "https://relay.invalid/v1/chat/completions"),
+    ("deepseek-api", "https://api.deepseek.com/v1/chat/completions"),
+    ("hashi-api", "https://relay.invalid/v1/chat/completions"),
+])
+@pytest.mark.parametrize("tail", ["", "data: {invalid json}\n\n"], ids=["early-eof", "invalid-json"])
+async def test_incomplete_adapter_stream_arms_recovery_on_its_request(
+    monkeypatch, tmp_path, engine, endpoint, tail
+):
+    import httpx
+
+    from adapters.registry import get_backend_class
+    from orchestrator import network_auto_resume
+
+    runtime = _runtime()
+    runtime.config.active_backend = "her-v2"
+    cfg = SimpleNamespace(
+        name="test-provider", engine=engine, model="test-model",
+        workspace_dir=tmp_path, system_md=None,
+        extra={"base_url": "https://relay.invalid/v1"},
+    )
+    adapter = get_backend_class(engine)(cfg, runtime.global_config, "test-key")
+    posted = []
+    partial = {"choices": [{"index": 0, "delta": {"content": "partial answer"},
+                            "finish_reason": None}]}
+
+    def stream(http_request):
+        assert http_request.method == "POST"
+        posted.append(str(http_request.url))
+        return httpx.Response(
+            200, text=f"data: {json.dumps(partial)}\n\n{tail}",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stream)) as client:
+        adapter.client = client
+        with pytest.raises(httpx.RemoteProtocolError) as caught:
+            await adapter._stream_api_once(
+                {"model": cfg.model, "messages": []}, {}, None,
+            )
+
+    response = _as_herv3_failure(caught.value)
+    assert response.error_code == "PROVIDER_INCOMPLETE_STREAM"
+    probed, enqueued = await _run_outage_wait(
+        runtime, response, monkeypatch,
+        ready=lambda url, attempt: url == endpoint and attempt == 2,
+    )
+    assert posted == [endpoint]
+    assert probed == [endpoint, endpoint]
+    assert len(enqueued) == 1
+    assert enqueued[0]["source"] == network_auto_resume.RECOVERY_SOURCE
+    assert enqueued[0]["request_metadata"][network_auto_resume.RECOVERY_METADATA_KEY]
+
+
+def _as_herv3_failure(error):
+    from adapters.her_v2_provider import _backend_response_error
+    from adapters.openrouter_api import _backend_failure_response
+
     response = _backend_failure_response(
-        captured.value, duration_ms=1, tool_call_count=0, tool_loop_count=0,
+        error, duration_ms=1, tool_call_count=0, tool_loop_count=0,
     )
     failure = _backend_response_error(response, fallback="request failed")
     response.stream_metadata = {
         "her_v2": {"failure_chain": {"primary_failure": failure.audit_payload()}},
     }
+    return response
+
+
+async def _run_outage_wait(runtime, response, monkeypatch, *, ready):
+    from orchestrator import network_auto_resume
 
     waiting = asyncio.Event()
     probed = []
@@ -4659,13 +4730,14 @@ async def test_outage_wait_probes_the_failed_adapter_request(
 
     def probe(url):
         probed.append(url)
-        return url == other_endpoint
+        return ready(url, len(probed))
 
     async def enqueue(*args, **kwargs):
         enqueued.append(kwargs)
         return "recovery"
 
     send = runtime.send_long_message
+
     async def send_notice(chat_id, text, **kwargs):
         return await send(chat_id=chat_id, text=text, **kwargs)
 
@@ -4678,12 +4750,10 @@ async def test_outage_wait_probes_the_failed_adapter_request(
         queue_wait_s=0, backend_elapsed_s=0,
     )
     slot = network_auto_resume.current(runtime)
-    assert slot is not None
+    assert slot is not None, "the adapter failure did not arm a recovery wait"
     waiting.set()
     await asyncio.wait_for(slot.task, timeout=5)
-    assert set(probed) == set(sent_urls)
-    assert len(probed) == len(network_auto_resume.BACKOFF_MINUTES)
-    assert enqueued == []
+    return probed, enqueued
 
 
 @pytest.mark.asyncio
