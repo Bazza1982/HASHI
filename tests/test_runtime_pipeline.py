@@ -4590,6 +4590,103 @@ async def test_handle_backend_error_notifies_and_delivers_error():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("engine", "extra", "other_endpoint"),
+    [
+        ("openai-compatible-api",
+         {"chat_completions_url": "https://relay.invalid/v1/chat/completions/"},
+         "https://relay.invalid/v1/chat/completions/"),
+        ("hli-api",
+         {"hli_url": "https://relay.invalid/v1", "base_url": "https://other.invalid/v1"},
+         "https://other.invalid/v1/chat/completions"),
+        ("openai-compatible-api",
+         {"base_url": "https://relay.invalid/v1"},
+         "https://relay.invalid/v1"),
+    ],
+    ids=["explicit-trailing-slash", "hli-url-precedence", "base-url"],
+)
+async def test_outage_wait_probes_the_failed_adapter_request(
+    monkeypatch, tmp_path, engine, extra, other_endpoint
+):
+    import httpx
+
+    from adapters.her_v2_provider import _backend_response_error
+    from adapters.openrouter_api import _backend_failure_response
+    from adapters.registry import get_backend_class
+    from orchestrator import network_auto_resume
+
+    runtime = _runtime()
+    runtime.config.active_backend = "her-v2"
+    runtime.global_config.her_providers = {
+        "providers": {"relay": {"engine": engine, **extra}},
+    }
+    runtime.backend_manager.get_her_v3_target = lambda: SimpleNamespace(
+        provider=engine, provider_id="relay",
+    )
+    cfg = SimpleNamespace(
+        name="test-provider", engine=engine, model="vision-model",
+        workspace_dir=tmp_path, system_md=None, extra=extra,
+    )
+    adapter = get_backend_class(engine)(cfg, runtime.global_config, "test-key")
+    sent_urls = []
+
+    def offline(request):
+        sent_urls.append(str(request.url))
+        raise httpx.ConnectError("connection failed", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(offline)) as client:
+        adapter.client = client
+        with pytest.raises(httpx.ConnectError) as captured:
+            await adapter._call_api_once(
+                {"model": cfg.model, "messages": []}, {}, None
+            )
+
+    assert sent_urls == ["https://relay.invalid/v1/chat/completions"]
+    response = _backend_failure_response(
+        captured.value, duration_ms=1, tool_call_count=0, tool_loop_count=0,
+    )
+    failure = _backend_response_error(response, fallback="request failed")
+    response.stream_metadata = {
+        "her_v2": {"failure_chain": {"primary_failure": failure.audit_payload()}},
+    }
+
+    waiting = asyncio.Event()
+    probed = []
+    enqueued = []
+
+    async def pause_backoff(_seconds):
+        await waiting.wait()
+
+    def probe(url):
+        probed.append(url)
+        return url == other_endpoint
+
+    async def enqueue(*args, **kwargs):
+        enqueued.append(kwargs)
+        return "recovery"
+
+    send = runtime.send_long_message
+    async def send_notice(chat_id, text, **kwargs):
+        return await send(chat_id=chat_id, text=text, **kwargs)
+
+    runtime.send_long_message = send_notice
+    monkeypatch.setattr(network_auto_resume, "_sleep", pause_backoff)
+    monkeypatch.setattr(network_auto_resume, "_probe_target", probe)
+    runtime.enqueue_api_text = enqueue
+    await runtime_pipeline.handle_backend_error(
+        runtime, _item(), response, queued_at=datetime.now(),
+        queue_wait_s=0, backend_elapsed_s=0,
+    )
+    slot = network_auto_resume.current(runtime)
+    assert slot is not None
+    waiting.set()
+    await asyncio.wait_for(slot.task, timeout=5)
+    assert set(probed) == set(sent_urls)
+    assert len(probed) == len(network_auto_resume.BACKOFF_MINUTES)
+    assert enqueued == []
+
+
+@pytest.mark.asyncio
 async def test_handle_backend_error_exposes_typed_failure_metadata_to_listeners():
     runtime = _runtime()
     item = _item()

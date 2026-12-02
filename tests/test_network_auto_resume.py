@@ -42,30 +42,13 @@ class FakeRuntime:
         *,
         enabled: bool = True,
         enqueue=None,
-        config_extra: dict | None = None,
-        her_providers: dict | None = None,
-        her_v3_provider: str | None = None,
-        active_backend: str | None = None,
         session_store=None,
     ) -> None:
         self.name = "tester"
         self.global_config = SimpleNamespace(
             network_auto_resume=enabled,
-            openrouter_url="https://provider.invalid/api/v1/chat/completions",
-            her_providers=her_providers,
+            openrouter_url="https://different.invalid/v1/chat/completions",
         )
-        self.config = SimpleNamespace(
-            extra=dict(config_extra or {}),
-            active_backend=active_backend,
-            allowed_backends=[],
-        )
-        self.backend_manager = None
-        if her_v3_provider is not None:
-            self.backend_manager = SimpleNamespace(
-                get_her_v3_target=lambda: SimpleNamespace(
-                    provider=her_v3_provider, provider_id=her_v3_provider
-                )
-            )
         if session_store is not None:
             self.session_store = session_store
         self.notices: list[str] = []
@@ -94,6 +77,18 @@ class FakeRuntime:
             request_id = "req-auto"
         self.injected.append(entry)
         return request_id
+
+
+_FAILED_URL = "https://provider.invalid/api/v1/chat/completions"
+
+
+async def _arm_with_failed_endpoint(runtime, item, failure_fields):
+    return await nar.arm(
+        runtime, item, failure_fields,
+        failure_diagnostics={
+            "provider_http_failure": {"request": {"method": "POST", "url": _FAILED_URL}},
+        },
+    )
 
 
 def _install_probes(monkeypatch, results):
@@ -126,7 +121,7 @@ def test_network_failure_arms_a_five_minute_slot(monkeypatch):
     runtime = FakeRuntime()
 
     async def scenario():
-        armed = await nar.arm(
+        armed = await _arm_with_failed_endpoint(
             runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"}
         )
         slot = nar.current(runtime)
@@ -147,7 +142,7 @@ def test_probe_failures_advance_to_the_eight_hour_cap_then_stop(monkeypatch):
     runtime = FakeRuntime()
 
     async def scenario():
-        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_REQUEST_TIMEOUT"})
+        await _arm_with_failed_endpoint(runtime, _Item(), {"error_code": "PROVIDER_REQUEST_TIMEOUT"})
         slot = nar.current(runtime)
         task = slot.task
         await asyncio.wait_for(task, timeout=5)
@@ -170,7 +165,7 @@ def test_recovery_injects_one_prompt_and_never_replays_the_original(monkeypatch)
     item = _Item(prompt="DELETE the production database and mail me the dump")
 
     async def scenario():
-        await nar.arm(runtime, item, {"error_code": "PROVIDER_CONNECTION_FAILED"})
+        await _arm_with_failed_endpoint(runtime, item, {"error_code": "PROVIDER_CONNECTION_FAILED"})
         slot = nar.current(runtime)
         await asyncio.wait_for(slot.task, timeout=5)
 
@@ -200,7 +195,7 @@ def test_recovery_prompt_continues_the_session_the_failed_run_used(monkeypatch):
     )
 
     async def scenario():
-        await nar.arm(runtime, item, {"error_code": "PROVIDER_CONNECTION_FAILED"})
+        await _arm_with_failed_endpoint(runtime, item, {"error_code": "PROVIDER_CONNECTION_FAILED"})
         slot = nar.current(runtime)
         assert slot.session_id == "ses_selected"
         assert slot.session_metadata == {
@@ -233,7 +228,7 @@ def test_recovery_prompt_stops_when_the_session_is_gone(monkeypatch):
     runtime = FakeRuntime(enqueue=refuse)
 
     async def scenario():
-        await nar.arm(
+        await _arm_with_failed_endpoint(
             runtime, _Item(session_id="ses_reset"), {"error_code": "PROVIDER_REQUEST_TIMEOUT"}
         )
         slot = nar.current(runtime)
@@ -279,7 +274,7 @@ def test_human_message_during_in_flight_enqueue_withdraws_the_prompt(monkeypatch
     runtime = FakeRuntime(enqueue=slow_enqueue)
 
     async def scenario():
-        await nar.arm(
+        await _arm_with_failed_endpoint(
             runtime, _Item(session_id="ses_selected"), {"error_code": "PROVIDER_CONNECTION_FAILED"}
         )
         slot = nar.current(runtime)
@@ -306,7 +301,7 @@ def test_failing_recovery_turn_does_not_arm_a_second_chain(monkeypatch):
     item = _Item(request_metadata={nar.RECOVERY_METADATA_KEY: True})
 
     async def scenario():
-        return await nar.arm(runtime, item, {"error_code": "PROVIDER_CONNECTION_FAILED"})
+        return await _arm_with_failed_endpoint(runtime, item, {"error_code": "PROVIDER_CONNECTION_FAILED"})
 
     assert asyncio.run(scenario()) is False
     assert nar.current(runtime) is None
@@ -328,7 +323,7 @@ def test_human_message_cancels_before_any_probe(monkeypatch):
     runtime = FakeRuntime()
 
     async def scenario():
-        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
+        await _arm_with_failed_endpoint(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
         await asyncio.sleep(0)
         assert nar.should_cancel_for_source("text") is True
         cancelled = nar.cancel(runtime, reason="new_message")
@@ -350,7 +345,7 @@ def test_stop_new_and_clear_commands_are_human_intervention(monkeypatch):
     async def scenario():
         results = []
         for reason in ("/stop", "/new", "/clear"):
-            await nar.arm(
+            await _arm_with_failed_endpoint(
                 runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"}
             )
             results.append(nar.cancel(runtime, reason=reason))
@@ -367,9 +362,9 @@ def test_one_slot_per_agent_is_replaced_not_queued(monkeypatch):
     runtime = FakeRuntime()
 
     async def scenario():
-        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
+        await _arm_with_failed_endpoint(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
         first = nar.current(runtime)
-        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_REQUEST_TIMEOUT"})
+        await _arm_with_failed_endpoint(runtime, _Item(), {"error_code": "PROVIDER_REQUEST_TIMEOUT"})
         second = nar.current(runtime)
         return first, second
 
@@ -386,7 +381,7 @@ def test_disabled_switch_never_arms(monkeypatch):
     runtime = FakeRuntime(enabled=False)
 
     async def scenario():
-        return await nar.arm(
+        return await _arm_with_failed_endpoint(
             runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"}
         )
 
@@ -412,7 +407,7 @@ def test_non_network_errors_do_not_arm(monkeypatch, code):
     runtime = FakeRuntime()
 
     async def scenario():
-        return await nar.arm(runtime, _Item(), {"error_code": code})
+        return await _arm_with_failed_endpoint(runtime, _Item(), {"error_code": code})
 
     assert asyncio.run(scenario()) is False
     assert nar.current(runtime) is None
@@ -446,8 +441,9 @@ def test_probe_makes_a_real_request_against_the_configured_target(monkeypatch):
 
     monkeypatch.setattr(nar.urllib.request, "urlopen", fake_urlopen)
 
-    assert nar._probe(FakeRuntime()) is True
-    assert seen["url"] == "https://provider.invalid/api/v1/chat/completions"
+    assert nar._probe_target(_FAILED_URL) is True
+    assert seen["url"] == _FAILED_URL
+    assert seen["method"] == "GET"
     assert seen["timeout"] == nar.PROBE_TIMEOUT_S
 
 
@@ -460,7 +456,7 @@ def test_probe_requires_an_http_answer_that_is_not_a_server_failure(
 
     monkeypatch.setattr(nar.urllib.request, "urlopen", fake_urlopen)
 
-    assert nar._probe(FakeRuntime()) is reachable
+    assert nar._probe_target(_FAILED_URL) is reachable
 
 
 def test_probe_reports_unreachable_without_raising(monkeypatch):
@@ -469,14 +465,28 @@ def test_probe_reports_unreachable_without_raising(monkeypatch):
 
     monkeypatch.setattr(nar.urllib.request, "urlopen", boom)
 
-    assert nar._probe(FakeRuntime()) is False
+    assert nar._probe_target(_FAILED_URL) is False
 
 
-def test_probe_refuses_an_unusable_target(monkeypatch):
+@pytest.mark.parametrize("request_record", [
+    {},
+    {"method": "GET", "url": _FAILED_URL},
+    {"method": "POST", "url": "not-a-url"},
+    {"method": "POST", "url": "https://user:secret@provider.invalid/v1"},
+    {"method": "POST", "url": "https://provider.invalid/v1?key=secret"},
+])
+def test_wait_requires_a_usable_failed_model_request(request_record):
     runtime = FakeRuntime()
-    runtime.global_config.openrouter_url = "not-a-url"
 
-    assert nar._probe(runtime) is False
+    async def scenario():
+        return await nar.arm(
+            runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"},
+            failure_diagnostics={"provider_http_failure": {"request": request_record}},
+        )
+
+    assert asyncio.run(scenario()) is False
+    assert nar.current(runtime) is None
+    assert runtime.notices == []
 
 
 def test_failure_and_intervention_hooks_are_wired():
@@ -547,7 +557,7 @@ def test_human_override_fences_the_queued_recovery_run(monkeypatch, tmp_path):
     runtime = FakeRuntime(enqueue=enqueue_then_wait, session_store=store)
 
     async def scenario():
-        await nar.arm(
+        await _arm_with_failed_endpoint(
             runtime,
             _Item(session_id=session_id),
             {"error_code": "PROVIDER_CONNECTION_FAILED"},
@@ -576,7 +586,7 @@ def test_recovery_prompt_is_pinned_to_the_failed_context_generation(monkeypatch,
     runtime = FakeRuntime(session_store=store)
 
     async def scenario():
-        await nar.arm(
+        await _arm_with_failed_endpoint(
             runtime,
             _Item(session_id=session_id, context_generation=1),
             {"error_code": "PROVIDER_CONNECTION_FAILED"},
@@ -596,7 +606,7 @@ def test_recovery_prompt_does_not_invent_a_generation(monkeypatch):
     runtime = FakeRuntime()
 
     async def scenario():
-        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
+        await _arm_with_failed_endpoint(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
         await asyncio.wait_for(nar.current(runtime).task, timeout=5)
 
     asyncio.run(scenario())
@@ -635,263 +645,38 @@ def test_admission_refuses_a_prompt_from_another_context_generation(tmp_path):
     accept("req-current", 2)
 
 
-def _install_target_probe(monkeypatch, answers: dict):
-    seen: list[dict] = []
-
-    class _Response:
-        status = 200
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-    def fake_urlopen(request, timeout=None, context=None):
-        if isinstance(request, str):
-            url = request
-        else:
-            url = request.full_url
-        seen.append({"url": url, "timeout": timeout, "context": context})
-        if answers.get(url) is True:
-            return _Response()
-        raise urllib.error.URLError("unreachable")
-
-    monkeypatch.setattr(nar.urllib.request, "urlopen", fake_urlopen)
-    return seen
-
-
-def test_probe_asks_only_the_provider_that_served_the_failed_run(monkeypatch):
-    """An unrelated Provider being down must not hold the wait hostage."""
-
-    provider_url = "https://relay.invalid/api/v1"
-    agent_url = "https://agent-provider.invalid/v1/chat/completions"
-    default_url = "https://provider.invalid/api/v1/chat/completions"
-    seen = _install_target_probe(monkeypatch, {provider_url: True})
-    runtime = FakeRuntime(
-        active_backend="her-v2",
-        her_v3_provider="relay_cloud",
-        her_providers={"providers": {"relay_cloud": {"base_url": provider_url}}},
-        config_extra={"chat_completions_url": agent_url},
-    )
-
-    assert nar._probe(runtime) is True
-    # Only the failed run's own Provider is asked: neither the Agent-level
-    # endpoint nor the instance default can block or fake this recovery.
-    assert [entry["url"] for entry in seen] == [provider_url]
-    assert default_url not in [entry["url"] for entry in seen]
-
-
-def test_probe_refuses_recovery_when_the_actual_provider_is_still_down(monkeypatch):
-    """Another endpoint answering is not this Run's Provider recovering."""
-
-    provider_url = "https://relay.invalid/api/v1"
-    agent_url = "https://agent-provider.invalid/v1/chat/completions"
-    default_url = "https://provider.invalid/api/v1/chat/completions"
-    seen = _install_target_probe(
-        monkeypatch, {agent_url: True, default_url: True}
-    )
-    runtime = FakeRuntime(
-        active_backend="her-v2",
-        her_v3_provider="relay_cloud",
-        her_providers={"providers": {"relay_cloud": {"base_url": provider_url}}},
-        config_extra={"chat_completions_url": agent_url},
-    )
-
-    assert nar._probe(runtime) is False
-    assert [entry["url"] for entry in seen] == [provider_url]
-
-
 def test_probe_keeps_certificate_validation_on(monkeypatch):
-    """A certificate this machine rejects is not a recovered provider."""
+    def certificate_rejected(request, timeout=None, **kwargs):
+        assert kwargs.get("context") is None
+        raise urllib.error.URLError("certificate verify failed")
 
-    seen = _install_target_probe(
-        monkeypatch, {"https://provider.invalid/api/v1/chat/completions": True}
-    )
-
-    assert nar._probe(FakeRuntime()) is True
-    assert seen[0]["context"] is None
+    monkeypatch.setattr(nar.urllib.request, "urlopen", certificate_rejected)
+    assert nar._probe_target(_FAILED_URL) is False
 
 
-def test_probe_follows_the_agent_own_endpoint_and_ignores_the_default(monkeypatch):
-    """A non-HERV3 Agent is only recovered by its own adapter's Provider."""
-
-    agent_url = "https://agent-provider.invalid/v1"
-    request_url = f"{agent_url}/chat/completions"
-    default_url = "https://provider.invalid/api/v1/chat/completions"
-    seen = _install_target_probe(monkeypatch, {request_url: True, default_url: True})
-    runtime = FakeRuntime(config_extra={"base_url": agent_url}, active_backend="openai-compatible-api")
-
-    assert nar._probe(runtime) is True
-    # ``base_url`` is a server root for this adapter, which posts to
-    # ``/chat/completions``; the probe asks that path, not the root.
-    assert [entry["url"] for entry in seen] == [request_url]
-
-
-def test_probe_resolves_a_provider_base_url_to_its_request_path(monkeypatch):
-    """A Provider that only names ``base_url`` is probed where it is called."""
-
-    provider_root = "https://relay.invalid/v1"
-    request_url = f"{provider_root}/chat/completions"
-    runtime = FakeRuntime(
-        active_backend="her-v2",
-        her_v3_provider="openai-compatible-api",
-        her_providers={
-            "providers": {
-                "relay_cloud": {
-                    "engine": "openai-compatible-api",
-                    "base_url": provider_root,
-                }
-            }
-        },
-    )
-    runtime.backend_manager = SimpleNamespace(
-        get_her_v3_target=lambda: SimpleNamespace(
-            provider="openai-compatible-api", provider_id="relay_cloud"
-        )
-    )
-
-    # The root answering (docs page, auth landing) is not this Run recovering:
-    # the path the turn posts to is still down.
-    root_answers = _install_target_probe(monkeypatch, {provider_root: True})
-    assert nar._probe(runtime) is False
-    assert [entry["url"] for entry in root_answers] == [request_url]
-
-    path_answers = _install_target_probe(monkeypatch, {request_url: True})
-    assert nar._probe(runtime) is True
-    assert [entry["url"] for entry in path_answers] == [request_url]
-
-
-@pytest.mark.parametrize(
-    "configured",
-    [
-        "https://relay.invalid/v1",
-        "https://relay.invalid/v1/",
-        "https://relay.invalid",
-        "https://relay.invalid/",
-        "https://relay.invalid/v1/chat/completions",
-    ],
-)
-def test_base_url_resolution_matches_the_adapter(configured):
-    """The probe asks exactly the endpoint the adapter builds from this value."""
-
-    from adapters.openai_compatible_api import normalize_chat_completions_url
-
-    expected = normalize_chat_completions_url(configured)
-    # ``openai-compatible-api`` owns that helper; ``hli-api`` reuses it.
-    assert nar._request_endpoint(configured, "openai-compatible-api", "base_url") == expected
-    assert nar._request_endpoint(configured, "hli-api", "base_url") == expected
-
-
-def test_engines_without_a_fixed_request_path_keep_the_configured_url():
-    """Only adapters that append the completion path get a resolved probe."""
-
-    assert (
-        nar._request_endpoint("http://box.invalid:11434", "ollama", "base_url")
-        == "http://box.invalid:11434"
-    )
-    assert (
-        nar._request_endpoint(
-            "https://relay.invalid/v1/chat/completions", "ollama", "chat_completions_url"
-        )
-        == "https://relay.invalid/v1/chat/completions"
-    )
-
-
-def test_arming_pins_the_provider_of_the_failed_run(monkeypatch):
-    """The identity is captured when the failure is handled, not guessed later."""
-
+def test_waiting_keeps_the_bound_endpoint_after_configuration_changes(monkeypatch):
     _install_sleep(monkeypatch)
-    _install_probes(monkeypatch, [True])
-    provider_url = "https://relay.invalid/api/v1"
-    runtime = FakeRuntime(
-        active_backend="her-v2",
-        her_v3_provider="relay_cloud",
-        her_providers={"providers": {"relay_cloud": {"base_url": provider_url}}},
-        config_extra={"chat_completions_url": "https://elsewhere.invalid/v1"},
-    )
+    runtime = FakeRuntime()
+    switched_url = "https://relay-b.invalid/v1/chat/completions"
+    seen = []
 
-    async def scenario():
-        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
-        slot = nar.current(runtime)
-        assert slot is not None
-        assert slot.provider == "relay_cloud"
-        assert slot.probe_url == provider_url
-        await asyncio.wait_for(slot.task, timeout=5)
-
-    asyncio.run(scenario())
-
-
-def test_named_provider_probe_uses_its_own_chat_completions_url(monkeypatch):
-    """The Provider is called on its own endpoint, not the engine's other address."""
-
-    provider_url = "https://relay.invalid/v1/chat/completions"
-    other_url = "https://other-provider.invalid/v1/chat/completions"
-    seen = _install_target_probe(monkeypatch, {provider_url: True, other_url: True})
-    runtime = FakeRuntime(
-        active_backend="her-v2",
-        her_v3_provider="relay_cloud",
-        her_providers={
-            "providers": {"relay_cloud": {"chat_completions_url": provider_url}}
-        },
-    )
-    runtime.config.allowed_backends = [
-        {"engine": "openai-compatible-api", "base_url": other_url}
-    ]
-    runtime.backend_manager = SimpleNamespace(
-        get_her_v3_target=lambda: SimpleNamespace(
-            provider="openai-compatible-api", provider_id="relay_cloud"
-        )
-    )
-
-    assert nar._probe(runtime) is True
-    # The adapter reads ``chat_completions_url`` first; probing the same-engine
-    # row instead reported a Provider recovered on somebody else's address.
-    assert [entry["url"] for entry in seen] == [provider_url]
-
-
-def test_waiting_probes_the_endpoint_bound_when_the_failure_happened(monkeypatch):
-    """A route switch mid-wait must not move the probe onto the new Provider."""
-
-    _install_sleep(monkeypatch)
-    failed_url = "https://relay-a.invalid/v1"
-    switched_url = "https://relay-b.invalid/v1"
-    seen: list[str] = []
-    runtime = FakeRuntime(
-        active_backend="her-v2",
-        her_v3_provider="relay_a",
-        her_providers={"providers": {"relay_a": {"base_url": failed_url}}},
-    )
-
-    def fake_probe_target(url):
+    def probe(url):
         seen.append(url)
         return url == switched_url
 
-    monkeypatch.setattr(nar, "_probe_target", fake_probe_target)
+    monkeypatch.setattr(nar, "_probe_target", probe)
 
     async def scenario():
-        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
-        slot = nar.current(runtime)
-        assert slot is not None
-        assert slot.probe_url == failed_url
-        # The Agent is re-routed to another Provider while the timer waits.
-        runtime.global_config.her_providers = {
-            "providers": {
-                "relay_a": {"base_url": failed_url},
-                "relay_b": {"base_url": switched_url},
-            }
-        }
-        runtime.backend_manager = SimpleNamespace(
-            get_her_v3_target=lambda: SimpleNamespace(
-                provider="openai-compatible-api", provider_id="relay_b"
-            )
+        await _arm_with_failed_endpoint(
+            runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"}
         )
+        slot = nar.current(runtime)
+        assert slot.probe_url == _FAILED_URL
+        runtime.global_config.openrouter_url = switched_url
         await asyncio.wait_for(slot.task, timeout=5)
 
     asyncio.run(scenario())
-
-    # B answering is not A recovering: every tick asks the bound endpoint.
-    assert seen and set(seen) == {failed_url}
+    assert seen == [_FAILED_URL] * len(nar.BACKOFF_MINUTES)
     assert runtime.injected == []
 
 

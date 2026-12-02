@@ -11,7 +11,10 @@ Deliberately minimal (PIT red lines): pure in-memory timers, one slot per
 Agent, no database migration, no daemon, no state machine.  A process restart
 simply clears everything.  Any human intervention cancels the slot.
 
-Two boundaries keep the mechanism honest:
+The recovery wait uses the HTTP endpoint recorded on the failed model POST.
+It does not resolve the Agent's current Provider or replay the POST.
+
+Other boundaries keep the mechanism honest:
 
 * The recovery prompt continues the Session the failed Run belonged to, in the
   same context generation.  It is never routed back to the shared primary
@@ -38,11 +41,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orchestrator import ui_language
-from orchestrator.flexible_backend_registry import (
-    HER_V2_ENGINE,
-    canonical_backend_engine,
-)
-
 logger = logging.getLogger("BridgeU.Orchestrator")
 
 # 5m -> 8h; after the last tier we stop and stop retrying.
@@ -111,10 +109,7 @@ class _Slot:
     context_generation: int | None = None
     deliver_to_telegram: bool = True
     code: str = ""
-    # The Provider this Run was routed to and the endpoint its probe asks.
-    # Resolved once, when the failure is handled: recovery is only ever a
-    # statement about this one Provider.
-    provider: str = ""
+    # The URL from the failed model request, held in memory for this wait.
     probe_url: str = ""
     armed_at: float = 0.0
     tier: int = 0
@@ -245,187 +240,32 @@ def _is_recovery_request(item: Any) -> bool:
     return bool(metadata.get(RECOVERY_METADATA_KEY))
 
 
-def _usable_endpoint(value: Any) -> str | None:
-    url = str(value or "").strip()
-    if not url:
+def _failed_request_url(diagnostics: Mapping[str, Any]) -> str | None:
+    """Read the failed model POST from the existing transport evidence."""
+
+    primary = diagnostics.get("primary_failure")
+    details = primary.get("details") if isinstance(primary, Mapping) else diagnostics
+    failure = details.get("provider_http_failure") if isinstance(details, Mapping) else None
+    request = failure.get("request") if isinstance(failure, Mapping) else None
+    if not isinstance(request, Mapping) or request.get("method") != "POST":
+        return None
+    url = request.get("url")
+    if not isinstance(url, str) or not url:
         return None
     try:
         parsed = urllib.parse.urlsplit(url)
     except ValueError:
         return None
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
         return None
     return url
-
-
-_COMPLETIONS_SUFFIX = "/chat/completions"
-# Adapters that treat a configured ``base_url`` as a server root and append
-# the request path themselves: ``adapters/openai_compatible_api.py``
-# (``normalize_chat_completions_url``), ``adapters/hli_api.py`` (same helper)
-# and ``adapters/hashi_api.py`` (``/v1`` first, then ``/chat/completions``).
-_BASE_URL_ENGINES = frozenset({"openai-compatible-api", "hli-api", "hashi-api"})
-
-
-def _request_endpoint(url: str, engine: str, key: str) -> str:
-    """Resolve the endpoint the adapter would actually send the turn to.
-
-    A ``chat_completions_url`` already names the request endpoint.  A
-    ``base_url`` is a server root for the OpenAI-compatible adapters, which
-    append their own path before posting.  Probing the raw root let a Provider
-    answer on its index or auth page while the path this Run uses was still
-    failing, so recovery was reported for an endpoint that never worked.
-    """
-
-    if key != "base_url":
-        return url
-    canonical = canonical_backend_engine(engine)
-    if canonical not in _BASE_URL_ENGINES:
-        return url
-    parsed = urllib.parse.urlsplit(url)
-    path = parsed.path.rstrip("/")
-    if canonical == "hashi-api" and path in {"", "/"}:
-        path = "/v1"
-    if not path.endswith(_COMPLETIONS_SUFFIX):
-        path = f"{path}{_COMPLETIONS_SUFFIX}"
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
-
-
-def _endpoint_from(mapping: Mapping, engine: str) -> str | None:
-    """The request endpoint one configuration mapping resolves to."""
-
-    for key in ("chat_completions_url", "base_url"):
-        url = _usable_endpoint(mapping.get(key))
-        if url is not None:
-            return _request_endpoint(url, engine, key)
-    return None
-
-
-@dataclass(frozen=True)
-class _ProbeTarget:
-    """The one Provider the failed Run was talking to, and its endpoint."""
-
-    provider: str
-    url: str
-
-
-def _active_engine(runtime: Any) -> str:
-    config = getattr(runtime, "config", None)
-    return str(getattr(config, "active_backend", "") or "").strip()
-
-
-def _provider_profile_endpoint(
-    runtime: Any, provider: str, engine: str = ""
-) -> str | None:
-    """The endpoint one named instance Provider is actually called on.
-
-    The adapter reads ``chat_completions_url`` before ``base_url``
-    (``adapters/openai_compatible_api.py``), so the probe reads them in the
-    same order.  Reading only ``base_url`` let a Provider that names its own
-    completion endpoint look unreachable while it was serving fine — and let
-    another address of the same engine stand in for it.
-    """
-
-    raw = getattr(_config(runtime), "her_providers", None)
-    providers = raw.get("providers") if isinstance(raw, Mapping) else None
-    if not isinstance(providers, Mapping):
-        return None
-    wanted = str(provider or "").strip().casefold()
-    if not wanted:
-        return None
-    for name, profile in providers.items():
-        if str(name).strip().casefold() != wanted or not isinstance(profile, Mapping):
-            continue
-        profile_engine = str(profile.get("engine") or "").strip() or engine
-        return _endpoint_from(profile, profile_engine)
-    return None
-
-
-def _agent_engine(runtime: Any) -> str:
-    """The adapter engine this Agent's own configuration names."""
-
-    config = getattr(runtime, "config", None)
-    return str(
-        getattr(config, "engine", "") or getattr(config, "active_backend", "") or ""
-    ).strip()
-
-
-def _agent_endpoint(runtime: Any, engine: str = "") -> str | None:
-    """The endpoint the Agent's own adapter configuration carries."""
-
-    extra = getattr(getattr(runtime, "config", None), "extra", None)
-    if isinstance(extra, Mapping):
-        return _endpoint_from(extra, engine or _agent_engine(runtime))
-    return None
-
-
-def _engine_endpoint(runtime: Any, engine: str) -> str | None:
-    """The endpoint an adapter engine is configured with instance-wide."""
-
-    if not engine:
-        return None
-    config = getattr(runtime, "config", None)
-    for row in getattr(config, "allowed_backends", ()) or ():
-        if not isinstance(row, Mapping):
-            continue
-        if str(row.get("engine") or "").strip() != engine:
-            continue
-        return _endpoint_from(row, engine)
-    return None
-
-
-def _failed_provider(runtime: Any) -> _ProbeTarget | None:
-    """Locate the Provider the failed Run was actually talking to.
-
-    Recovery is a statement about one Provider.  Probing every configured
-    endpoint both let an unrelated Provider that happens to be down block the
-    wait, and let an outage of the Provider that served this Run count as
-    recovered because another one answered.  The identity is therefore
-    resolved once, from this run's own routing, and only that endpoint is
-    probed.
-    """
-
-    engine = _active_engine(runtime)
-    if engine == HER_V2_ENGINE:
-        manager = getattr(runtime, "backend_manager", None)
-        getter = getattr(manager, "get_her_v3_target", None)
-        target = None
-        if callable(getter):
-            try:
-                target = getter()
-            except Exception:  # not on HERV3, or not configured yet
-                target = None
-        if target is not None:
-            provider_id = str(getattr(target, "provider_id", "") or "").strip()
-            provider = provider_id or str(getattr(target, "provider", "") or "").strip()
-            target_engine = str(getattr(target, "provider", "") or "").strip()
-            if provider_id:
-                # A named Provider is called through its own profile.  Falling
-                # back to whichever address the same engine happens to carry
-                # would probe a different Provider and call this one recovered
-                # while it is still down.
-                url = _provider_profile_endpoint(
-                    runtime, provider_id, target_engine
-                ) or _agent_endpoint(runtime, target_engine)
-            else:
-                # A legacy engine-only selection runs on the Agent's adapter.
-                url = _agent_endpoint(runtime, target_engine) or _engine_endpoint(
-                    runtime, provider
-                )
-            if url is None:
-                return None
-            return _ProbeTarget(provider=provider or engine, url=url)
-    # Every other engine talks to exactly the endpoint its adapter carries.
-    agent_url = _agent_endpoint(runtime, engine)
-    if agent_url is not None:
-        return _ProbeTarget(provider=engine or "agent", url=agent_url)
-    url = _engine_endpoint(runtime, engine)
-    if url is None:
-        # The instance-level default belongs to the default Provider itself,
-        # so it is a fact about this run, not a stand-in for another one.
-        url = _usable_endpoint(getattr(_config(runtime), "openrouter_url", ""))
-    if url is None:
-        return None
-    return _ProbeTarget(provider=engine or "default", url=url)
 
 
 def _probe_target(url: str) -> bool:
@@ -452,44 +292,8 @@ def _probe_target(url: str) -> bool:
         return False
 
 
-def _probe(runtime: Any) -> bool:
-    """Report recovery only when the failed Run's own Provider answers."""
-
-    target = _failed_provider(runtime)
-    if target is None:
-        logger.warning(
-            "Network auto-resume cannot locate the failed Provider's endpoint "
-            "for %s; recovery stays unconfirmed",
-            str(getattr(runtime, "name", "") or "?"),
-        )
-        return False
-    return _probe_target(target.url)
-
-
-def _probe_slot(slot: _Slot) -> bool:
-    """Ask the endpoint this wait was armed against, not today's route.
-
-    Re-resolving at every tick let a route switch mid-wait silently move the
-    probe onto a different Provider: the new one answering was reported as the
-    failed one recovering.  The endpoint captured when the failure was handled
-    is the only honest target for this wait.
-    """
-
-    url = str(slot.probe_url or "").strip()
-    if not url:
-        logger.warning(
-            "Network auto-resume has no Provider endpoint bound for %s; "
-            "recovery stays unconfirmed",
-            slot.agent or "?",
-        )
-        return False
-    return _probe_target(url)
-
-
-async def _probe_async(target: Any) -> bool:
-    if isinstance(target, _Slot):
-        return await asyncio.to_thread(_probe_slot, target)
-    return await asyncio.to_thread(_probe, target)
+async def _probe_async(slot: _Slot) -> bool:
+    return await asyncio.to_thread(_probe_target, slot.probe_url)
 
 
 async def _notify_waiting(runtime: Any, slot: _Slot) -> None:
@@ -698,7 +502,13 @@ def _elapsed_minutes(slot: _Slot) -> int:
     return max(1, int((time.monotonic() - slot.armed_at) / 60))
 
 
-async def arm(runtime: Any, item: Any, failure_fields: Any) -> bool:
+async def arm(
+    runtime: Any,
+    item: Any,
+    failure_fields: Any,
+    *,
+    failure_diagnostics: Mapping[str, Any],
+) -> bool:
     """Arm the Agent's single slot after a genuine network failure."""
 
     if not is_enabled(runtime):
@@ -723,7 +533,13 @@ async def arm(runtime: Any, item: Any, failure_fields: Any) -> bool:
         )
         return False
     cancel(runtime, reason="replaced")
-    binding = _failed_provider(runtime)
+    probe_url = _failed_request_url(failure_diagnostics)
+    if probe_url is None:
+        logger.info(
+            "Network auto-resume skipped for %s: no usable failed request endpoint",
+            agent,
+        )
+        return False
     slot = _Slot(
         agent=agent,
         chat_id=chat_id,
@@ -734,25 +550,11 @@ async def arm(runtime: Any, item: Any, failure_fields: Any) -> bool:
         context_generation=_context_generation(item),
         deliver_to_telegram=bool(_item_field(item, "deliver_to_telegram")),
         code=str((failure_fields or {}).get("error_code") or ""),
-        provider=binding.provider if binding is not None else "",
-        probe_url=binding.url if binding is not None else "",
+        probe_url=probe_url,
         armed_at=time.monotonic(),
         session_metadata=_session_metadata(item),
     )
-    if binding is None:
-        logger.warning(
-            "Network auto-resume armed for %s without a resolvable Provider "
-            "endpoint; recovery will stay unconfirmed",
-            agent,
-        )
-    else:
-        logger.info(
-            "Network auto-resume armed for %s (provider=%s, endpoint=%s, code=%s)",
-            agent,
-            binding.provider,
-            binding.url,
-            slot.code,
-        )
+    logger.info("Network auto-resume armed for %s (code=%s)", agent, slot.code)
     setattr(runtime, SLOT_ATTR, slot)
     await _notify_waiting(runtime, slot)
     try:
