@@ -238,6 +238,15 @@ BACKEND_REGISTRY: dict[str, dict] = {
         "default_effort": "medium",
         "secret_keys": [],
     },
+    "shadow": {
+        "label": "shadow",
+        "privacy_levels": [0, 1, 2],
+        "models": ["inbox-bridge"],
+        "default_model": "inbox-bridge",
+        "efforts": [],
+        "default_effort": None,
+        "secret_keys": [],
+    },
 }
 
 CLAUDE_MODEL_ALIASES = {
