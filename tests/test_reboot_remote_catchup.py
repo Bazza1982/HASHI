@@ -1213,3 +1213,57 @@ async def test_a_hand_back_that_overruns_its_hold_does_not_restart_behind_a_read
     assert stored["remote_restart"]["status"] == "unconfirmed"
     assert stored["remote_restart"]["reason"] == "remote_restart_pending_expired"
 # HASHI-Fingerprint: hfp_5610e33fde284565bf7450f623e0c5a7
+
+
+
+def test_an_operator_retry_keeps_the_receipt_discoverable(tmp_path):
+    """A retry moves only the catch-up marker; discovery must follow it.
+
+    Without the marker's clock the operator's retry is invisible: the receipt's
+    last progress event is older than the discovery window, so a reload drops
+    the warning while the Remote is still behind.
+    """
+
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        origin={"surface": "workbench", "owner_id": "user:7"},
+        request_key="retry-discovery",
+    )
+    manager._finish(record, "succeeded")
+    finished = manager.receipts.get(record["id"])
+    old = time.time() - 900
+    manager.receipts.update(
+        record["id"],
+        finished_at=old,
+        progress=[
+            {**event, "created_at": old} for event in finished.get("progress") or ()
+        ],
+        remote_restart={
+            "status": "failed",
+            "reason": "remote_restart_pending_expired",
+            "target_commit": ADOPTED,
+            "verified": False,
+        },
+    )
+    assert manager.visible_operations(owner_id="user:7") == [], (
+        "an expired catch-up from long ago is not discovered"
+    )
+
+    # The operator presses the retry and the instance accepts it.
+    manager.receipts.update(
+        record["id"],
+        remote_restart={
+            "status": "pending",
+            "target_commit": ADOPTED,
+            "verified": False,
+            "queued_at": time.time(),
+        },
+    )
+
+    visible = manager.visible_operations(owner_id="user:7")
+    assert [operation["operation_id"] for operation in visible] == [record["id"]]
+    assert visible[0]["remote"]["status"] == "pending"

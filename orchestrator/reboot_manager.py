@@ -1963,6 +1963,15 @@ class RebootManager:
                 continue
             # Existing sessions can recover a recent completion after disconnect.
             timestamps = [float(event.get("created_at") or 0) for event in record.get("progress") or ()]
+            marker = record.get("remote_restart")
+            if isinstance(marker, Mapping):
+                # An operator retry moves only the catch-up marker. Without its
+                # clock the receipt would drop out of discovery while the Remote
+                # is still behind, and a page reload would lose the warning.
+                try:
+                    timestamps.append(_remote_restart_clock(marker))
+                except (TypeError, ValueError):
+                    pass
             if record.get("status") not in ACTIVE and max(timestamps, default=0) < time.time() - 60:
                 continue
             result.append(self._operation_projection(record))
