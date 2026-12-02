@@ -251,9 +251,13 @@ class BatchEntryService:
 
     def __init__(self, runtime: Any, *, caller: str | None = None) -> None:
         self.runtime = runtime
-        # The caller is whoever sent the command (a chat id, in Telegram).
-        # Two chats of one Agent are two parties and must not read each
-        # other's batches, so it is recorded and compared like the Agent name.
+        # The caller is the party the command speaks for, taken from the
+        # command's trusted Session attribution rather than from a transport
+        # address: Workbench hands every Session of one instance to the same
+        # configured actor, so a chat id would merge two sessions into one
+        # scope.  Two parties of one Agent must not read each other's batches,
+        # so it is recorded and compared like the Agent name.  An empty caller
+        # is not "everyone": it is "unattributable", and the service refuses.
         self.caller = str(caller or "").strip()
 
     # -- attribution ------------------------------------------------------
@@ -263,10 +267,23 @@ class BatchEntryService:
         return _agent_name(self.runtime)
 
     def _require_owner(self) -> str:
+        """The Agent and party this command acts for, or the refusal that fits.
+
+        Without a confirmed party there is nothing to scope a record to, so the
+        write *and* the reads are closed instead of being served from a guess.
+        """
+
         owner = self.owner
         if not owner or owner.casefold() == "unknown":
             raise BatchEntryError("no_owner")
+        if not self.caller:
+            raise BatchEntryError("no_caller")
         return owner
+
+    def require_attribution(self) -> str:
+        """Refuse early when this command has no confirmed party."""
+
+        return self._require_owner()
 
     def visible(self, job: BatchJob) -> bool:
         """True only when this record demonstrably belongs to this caller.

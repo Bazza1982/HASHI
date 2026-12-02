@@ -134,12 +134,41 @@ def _flags(raw: str) -> tuple[dict[str, str], str]:
     return options, rest
 
 
-def _caller(update) -> str:
-    """Who sent this command.  One Agent's chats are separate parties."""
+#: Surfaces whose transport address really is a party boundary.
+_TRANSPORT_SURFACES = {"telegram", "whatsapp"}
 
-    chat = getattr(update, "effective_chat", None) or getattr(update, "chat", None)
-    chat_id = getattr(chat, "id", None)
-    return "" if chat_id is None else str(chat_id)
+
+def _caller(update) -> str:
+    """The party this command speaks for, from the trusted Session attribution.
+
+    The authenticated command bridge binds every command to a Session
+    (``_hashi_session_id``) and, when it has one, to an authenticated owner
+    (``_hashi_owner_id``).  That pair is the party boundary here, because
+    Workbench hands every Session of an instance to the same configured actor
+    and generates the transport chat id: two sessions differ, their chat ids do
+    not.  On a chat surface the chat id remains the boundary, which is exactly
+    what it always meant.
+
+    Anything else is unattributable and returns "" and the service then refuses
+    the read or the write instead of scoping it to a guess.
+    """
+
+    session_id = str(getattr(update, "_hashi_session_id", None) or "").strip()
+    owner_id = str(getattr(update, "_hashi_owner_id", None) or "").strip()
+    if session_id:
+        return f"session:{owner_id or '-'}:{session_id}"
+    if owner_id:
+        return f"owner:{owner_id}"
+    surface = (
+        str(getattr(update, "_hashi_session_surface", None) or "telegram")
+        .strip()
+        .lower()
+    )
+    if surface in _TRANSPORT_SURFACES:
+        chat = getattr(update, "effective_chat", None) or getattr(update, "chat", None)
+        chat_id = getattr(chat, "id", None)
+        return "" if chat_id is None else f"chat:{chat_id}"
+    return ""
 
 
 def _chunks(text: str, limit: int) -> list[str]:
@@ -407,7 +436,8 @@ async def _dashboard(service: BatchEntryService) -> str:
     lines = [card_title("🗂", TITLE_JOBS), tr("scope"), "", tr("usage")]
     try:
         # Listing is a read of the local record: it needs no Provider, and it
-        # shows only this caller's jobs.
+        # shows only this caller's jobs - which requires knowing who that is.
+        service.require_attribution()
         handle = service.store()
         total = service.total(handle)
         jobs = service.recent(handle, DASHBOARD_JOBS)
@@ -431,6 +461,7 @@ async def _list(service: BatchEntryService, rest: str) -> str:
         count = max(1, min(LIST_MAX, int(text)))
     lines = [card_title("📚", TITLE_JOBS)]
     try:
+        service.require_attribution()
         handle = service.store()
         total = service.total(handle)
         jobs = service.recent(handle, count)

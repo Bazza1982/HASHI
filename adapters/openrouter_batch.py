@@ -266,17 +266,25 @@ def idempotency_key(
 ) -> str:
     """Deterministic identity of one intended batch submission.
 
-    ``scope`` names the owner the work belongs to.  Two parties submitting the
-    same content must not be folded into one record, so the owner is part of
-    the identity and not merely a field: a shared store still deduplicates
-    exactly one party's repeated submission, and nothing else.
+    ``scope`` names the party and the Provider the work belongs to.  Two
+    parties submitting the same content must not be folded into one record, and
+    neither may the same party's content when it is sent through a different
+    Provider: the scope is part of the identity, not merely a field.  A shared
+    store still deduplicates exactly one party's repeated submission through
+    one Provider, and nothing else.
+
+    An empty scope keeps the original identity byte for byte, so a caller that
+    does not name a party (the low-level adapter entry) deduplicates against
+    the records it wrote before scopes existed instead of duplicating them.
     """
 
     digest = hashlib.sha256()
     digest.update(base_model.casefold().encode("utf-8"))
     digest.update(b"\0")
-    digest.update(str(scope or "").casefold().encode("utf-8"))
-    digest.update(b"\0")
+    text = str(scope or "")
+    if text:
+        digest.update(text.casefold().encode("utf-8"))
+        digest.update(b"\0")
     digest.update(_canonical(list(items)).encode("utf-8"))
     return "batch-" + digest.hexdigest()
 
@@ -1090,6 +1098,16 @@ def _carries_this_submission(record: Mapping[str, Any], job: BatchJob) -> bool:
 
 
 def _summarise_result_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the whole successful answer.
+
+    Collection used to keep the first 2000 characters of each item.  That cap
+    is invisible downstream: the record said "completed", and the card, the
+    artifact and every later read agreed on a truncated answer with no notice
+    that anything was missing.  The answer is stored whole; the size of one
+    batch item is already bounded by the request's ``max_tokens``, and delivery
+    is what splits a long answer, not storage.
+    """
+
     custom_id = str(item.get("custom_id") or item.get("id") or "")
     error = item.get("error")
     response = item.get("response")
@@ -1107,7 +1125,7 @@ def _summarise_result_item(item: Mapping[str, Any]) -> dict[str, Any]:
             if isinstance(message, Mapping):
                 text = str(message.get("content") or "")
             summary["finish_reason"] = choices[0].get("finish_reason")
-        summary["text"] = text[:2000]
+        summary["text"] = text
         usage = body.get("usage")
         if isinstance(usage, Mapping):
             summary["usage"] = {
@@ -1171,8 +1189,10 @@ class OpenRouterBatchService:
         ``owner``/``caller`` are recorded on the new record and take part in the
         deduplication identity, so one shared store can hold every Agent's jobs
         without ever folding two parties' work together.  ``provider`` is the
-        Provider that will pay for the submission; queries and retries bind to
-        it instead of to whoever happens to be selected later.
+        Provider that will pay for the submission; it is part of the identity
+        too, and queries and retries bind to it instead of to whoever happens to
+        be selected later.  Sending the same content through a different
+        Provider is a different submission, not a repeat of the first one.
         """
 
         spec = resolve_batch_spec(model)
@@ -1194,9 +1214,12 @@ class OpenRouterBatchService:
         # back on a batch record, and that echo is the only thing that can tie
         # a remote batch to this submission.  Two different contents must never
         # share one id, which is exactly what a default ``item-1`` did.
-        key = submission_identity(
-            [item], base_model=spec.base_model_id, scope=f"{owner}\0{caller}"
-        )
+        # The party and the Provider that pays for it are one scope: the same
+        # words from the same person through another Provider must be a new
+        # submission, never a deduplication hit on the first Provider's record.
+        provider_key = str(provider_id or "").strip() or str(provider or "").strip()
+        scope = f"{owner}\0{caller}\0{provider_key}" if (owner or caller) else ""
+        key = submission_identity([item], base_model=spec.base_model_id, scope=scope)
         item["custom_id"] = submission_item_id(key, index=0, label=custom_id)
         job = BatchJob(
             job_id=uuid4().hex,

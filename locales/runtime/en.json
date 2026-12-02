@@ -3424,6 +3424,7 @@
     "batch.error.privacy_gate_unavailable": "Privacy level 2 has no qualified Provider for a batch submission.",
     "batch.error.service": "Batch failed: {detail}",
     "batch.error.no_owner": "This Agent has no identity, so a batch job cannot be attributed to it.",
+    "batch.error.no_caller": "This command could not be attributed to a Session or a chat, so its batch jobs cannot be scoped. Send it from an authenticated Session.",
     "batch.error.owner_unknown": "Batch job {job_id} has no recorded owner, so it stays isolated. Submit the work again to get an attributable job id.",
     "batch.error.variant_not_allowed": "The {model} batch variant is not enabled for this Agent's Provider ({detail}). Enable it in the model allowlist first, or pick a model from /batch models.",
     "batch.error.provider_unavailable": "The Provider {provider} this job was submitted through is not available here: {detail}",

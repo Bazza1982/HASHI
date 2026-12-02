@@ -64,7 +64,10 @@ store, no second client and no second credential resolution.
   `failed`, and `submission_unconfirmed`. The last one is an unknown outcome
   (the submission may or may not exist at the provider); folding it into
   "failed" would invite a duplicate submission and a duplicate bill.
-* **Results** print per-item text in full and write the whole job record to
+* **Results** keep the whole answer**: collection no longer truncates a
+  successful item, so what the provider returned is what the record, the
+  artifact and `results` all agree on. Per-item text is printed in full
+  and the whole job record is written to
   `<store>/results/<job id>.json`. A large answer set is split across several
   messages instead of being cut down to a preview, and if the record cannot be
   written the user is told so — the answer above it is then the only copy.
@@ -83,12 +86,23 @@ that cannot reach the provider keeps the stored record and says why.
 One instance shares one job store between every Agent, so ownership lives in
 the record rather than in the directory:
 
-* `owner` is the Agent that submitted it, `caller` is the chat that asked
-  (Telegram chat id). Lookups, listings and result reads are filtered on both,
-  and a rejected lookup answers exactly like an unknown id — no record, no hint
+* `owner` is the Agent that submitted it; `caller` is the party that asked,
+  taken from the command's **trusted Session attribution**
+  (`session:<owner>:<session id>`, or `owner:<owner>` when the authenticated
+  path knows the owner but no Session). The transport chat id is used only on
+  a chat surface (Telegram, WhatsApp), where it is a real party boundary: the
+  authenticated command bridge hands every Workbench Session of one instance
+  to the same configured actor and generates the chat id, so a chat id would
+  merge two Sessions into one scope. A command with no confirmable party is
+  refused (`no_caller`) instead of being scoped to a guess.
+* Lookups, listings and result reads are filtered on owner and caller, and a
+  rejected lookup answers exactly like an unknown id — no record, no hint
   that it exists.
-* The owner is part of the submission identity, so the store still folds one
-  party's repeated submission while never folding two parties' work together.
+* The owner, caller and Provider are part of the submission identity, so the
+  store still folds one party's repeated submission while never folding two
+  parties — or one party's two Providers — together. An empty scope keeps
+  the original identity, so a record written before scopes existed is still
+  recognised as the same submission by the low-level adapter entry.
 * Records written before attribution existed carry no owner. They are shown to
   nobody rather than to everybody: submit the work again to get a job id that
   belongs to someone.

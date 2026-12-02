@@ -3424,6 +3424,7 @@
     "batch.error.privacy_gate_unavailable": "隱私等級 2 沒有可用於批任務提交的合規服務商。",
     "batch.error.service": "批任務失敗：{detail}",
     "batch.error.no_owner": "這個 Agent 沒有可用身分，批任務無法歸屬給它。",
+    "batch.error.no_caller": "這條命令無法歸屬到具體的對話或聊天，批任務無法劃分作用域。請從已通過認證的對話裡發送。",
     "batch.error.owner_unknown": "批任務 {job_id} 沒有歸屬記錄，已保持隔離。請重新提交這份任務，以取得可歸屬的任務號。",
     "batch.error.variant_not_allowed": "{model} 批次變體未對該 Agent 的 Provider 開放（{detail}）。請先在模型允許清單裡啟用它，或改用 /batch models 列出的模型。",
     "batch.error.provider_unavailable": "這個任務提交時使用的 Provider {provider} 在本機不可用：{detail}",

@@ -225,13 +225,27 @@ def _config(base):
     return SimpleNamespace(bridge_home=str(base))
 
 
-def _update(text: str, *, chat_id=None):
+def _update(text: str, *, chat_id=4242, session_id=None, owner_id=None, surface=None):
+    """One command invocation, the way a front end delivers it.
+
+    A chat surface always carries a chat, so the default is a real Telegram
+    chat.  The Workbench path carries the trusted Session attribution instead,
+    which is what ``session_id`` / ``owner_id`` reproduce here.
+    """
+
     chat = None if chat_id is None else SimpleNamespace(id=chat_id)
-    return SimpleNamespace(
+    update = SimpleNamespace(
         effective_message=SimpleNamespace(text=text),
         message=SimpleNamespace(text=text),
         effective_chat=chat,
     )
+    if session_id is not None:
+        update._hashi_session_id = session_id
+    if owner_id is not None:
+        update._hashi_owner_id = owner_id
+    if surface is not None:
+        update._hashi_session_surface = surface
+    return update
 
 
 # ---------------------------------------------------------------------------
@@ -679,7 +693,7 @@ def test_user_state_maps_every_service_state_to_a_visible_bucket():
 # ---------------------------------------------------------------------------
 
 
-async def _submit(runtime, prompt: str, *, model: str = DEEPSEEK, chat_id=None) -> None:
+async def _submit(runtime, prompt: str, *, model: str = DEEPSEEK, chat_id=4242) -> None:
     await batch_module.batch_command(
         runtime,
         _update(f"/batch submit --model {model} {prompt}", chat_id=chat_id),
@@ -871,6 +885,7 @@ async def test_a_retry_re_checks_the_same_policy_and_the_recorded_provider(tmp_p
         [{"role": "user", "content": "x"}],
         model=DEEPSEEK,
         owner="may",
+        caller="chat:4242",
         provider="openrouter-api",
         provider_id="prov-a",
     )
@@ -894,10 +909,10 @@ async def test_a_retry_re_checks_the_same_policy_and_the_recorded_provider(tmp_p
 
 @pytest.mark.asyncio
 async def test_the_recorded_answer_is_delivered_whole_not_as_a_preview(tmp_path):
-    """The service stores up to 2000 characters per item; all of it must arrive."""
+    """A stored answer is delivered whole, not cut down to a preview."""
 
     recorded = "".join(f"line {index:04d} of the answer\n" for index in range(40))
-    recorded = (recorded * 8)[:2000]
+    recorded = (recorded * 8)[:3000]
     provider = Provider(statuses=["completed"], result_texts=[recorded])
     service = _service(tmp_path, provider)
     runtime, replies = _runtime(service=service)
@@ -959,6 +974,184 @@ async def test_a_failed_result_save_is_reported_and_the_answer_still_arrives(tmp
 
     assert "still delivered" in replies[-1], "the answer is not lost with the file"
     assert "FileExistsError" in replies[-1], "a failed save must be named"
+
+
+# ---------------------------------------------------------------------------
+# The party is the trusted Session, not the transport chat id
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_two_trusted_sessions_of_one_agent_do_not_share_a_batch(tmp_path):
+    """Workbench gives every Session the same actor and the same chat id."""
+
+    provider = Provider(statuses=["completed"])
+    service = _service(tmp_path, provider)
+    may, replies = _runtime(service=service, name="may")
+
+    def wb(text: str, session: str):
+        # Same Agent, same authenticated owner, same generated chat id.
+        return _update(text, session_id=session, owner_id="4242", surface="workbench")
+
+    await batch_module.batch_command(
+        may, wb(f"/batch submit --model {DEEPSEEK} session A work", "ses-a"), SimpleNamespace(args=[])
+    )
+    job_id = BatchJobStore(tmp_path).list_jobs()[0].job_id
+    assert job_id in replies[-1]
+
+    await batch_module.batch_command(may, wb(f"/batch status {job_id}", "ses-a"), SimpleNamespace(args=[]))
+    assert "state:" in replies[-1], "the submitting Session still sees its job"
+
+    not_found = batch_module.tr("error.not_found", job_id=job_id)
+    await batch_module.batch_command(may, wb(f"/batch status {job_id}", "ses-b"), SimpleNamespace(args=[]))
+    assert replies[-1] == not_found, "another Session is another party"
+
+    await batch_module.batch_command(
+        may, wb(f"/batch results {job_id}", "ses-b"), SimpleNamespace(args=[])
+    )
+    assert replies[-1] == not_found
+
+    await batch_module.batch_command(may, wb("/batch list", "ses-b"), SimpleNamespace(args=[]))
+    assert job_id not in replies[-1]
+
+    # The two Sessions therefore own separate scopes: the same words from the
+    # other Session are its own job, not a deduplication hit on session A's.
+    await batch_module.batch_command(
+        may, wb(f"/batch submit --model {DEEPSEEK} session A work", "ses-b"), SimpleNamespace(args=[])
+    )
+    assert len(BatchJobStore(tmp_path).list_jobs()) == 2
+    assert len([post for post in provider.posts()]) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_command_with_no_confirmable_party_is_refused(tmp_path):
+    """No Session and no authenticated owner: nothing to scope a record to."""
+
+    provider = Provider()
+    service = _service(tmp_path, provider)
+    runtime, replies = _runtime(service=service, name="may")
+    anonymous = _update("/batch submit --model " + DEEPSEEK + " x", chat_id=None, surface="workbench")
+
+    await batch_module.batch_command(runtime, anonymous, SimpleNamespace(args=[]))
+
+    assert replies[-1] == batch_module.tr("error.no_caller")
+    assert provider.calls == [], "nothing may be sent"
+    assert BatchJobStore(tmp_path).list_jobs() == [], "nothing may be written"
+
+    await batch_module.batch_command(
+        runtime, _update("/batch list", chat_id=None, surface="workbench"), SimpleNamespace(args=[])
+    )
+    assert batch_module.tr("error.no_caller") in replies[-1], "the reads close too"
+
+
+# ---------------------------------------------------------------------------
+# The Provider that pays is part of the identity
+# ---------------------------------------------------------------------------
+
+
+def provider_posts(*providers: Provider) -> list:
+    """Every POST the given providers received, across them."""
+
+    return [post for provider in providers for post in provider.posts()]
+
+
+@pytest.mark.asyncio
+async def test_the_same_content_through_another_provider_is_a_new_submission(tmp_path):
+    first, second = Provider(statuses=["completed"]), Provider(statuses=["completed"])
+    manager = Manager(
+        model=DEEPSEEK,
+        provider="openrouter-api",
+        provider_id="prov-first",
+        backends={
+            "prov-first": Backend(_service(tmp_path, first)),
+            "prov-second": Backend(_service(tmp_path, second)),
+        },
+    )
+    runtime, replies = _runtime(manager=manager, global_config=_config(tmp_path))
+
+    await _submit(runtime, "identical words")
+    first_job = BatchJobStore(batch_entry.store_root(runtime)).list_jobs()[0]
+    assert len(first.posts()) == 1
+
+    manager.select(provider="openrouter-api", provider_id="prov-second")
+    await _submit(runtime, "identical words")
+
+    jobs = BatchJobStore(batch_entry.store_root(runtime)).list_jobs()
+    assert len(jobs) == 2, "another Provider is another submission"
+    assert len(second.posts()) == 1, "the new Provider is the one that received it"
+    assert len(first.posts()) == 1, "the first Provider is not re-sent"
+    recorded = {job.job_id: job.provider_id for job in jobs}
+    assert recorded[first_job.job_id] == "prov-first", "the old record keeps its Provider"
+    assert sorted(recorded.values()) == ["prov-first", "prov-second"]
+    assert len(provider_posts(first, second)) == 2
+
+
+def test_the_low_level_entry_keeps_the_identity_it_wrote_before_scopes(tmp_path):
+    """A caller that names no party must still deduplicate its own records."""
+
+    import hashlib
+
+    item = {"body": {"messages": [{"role": "user", "content": "x"}]}, "custom_id": "wire-id"}
+    canonical = json.dumps(
+        [{"body": item["body"]}], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    digest = hashlib.sha256()
+    digest.update(DEEPSEEK.casefold().encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(canonical.encode("utf-8"))
+    expected = "batch-" + digest.hexdigest()
+
+    from adapters.openrouter_batch import submission_identity
+
+    assert submission_identity([item], base_model=DEEPSEEK) == expected
+
+    # Naming a party or a Provider is what makes it a different identity.
+    assert submission_identity([item], base_model=DEEPSEEK, scope="may\0chat:1\0") != expected
+    assert submission_identity(
+        [item], base_model=DEEPSEEK, scope="may\0chat:1\0prov-a"
+    ) != submission_identity([item], base_model=DEEPSEEK, scope="may\0chat:1\0prov-b")
+
+    # And the low-level service still folds its own repeated, unscoped submit.
+    client = OpenRouterBatchClient(
+        api_key="test-key",
+        chat_completions_url=CHAT_URL,
+        transport=httpx.MockTransport(Provider()),
+    )
+    service = OpenRouterBatchService(client, BatchJobStore(tmp_path))
+    one, created_one = service.prepare([{"role": "user", "content": "x"}], model=DEEPSEEK)
+    two, created_two = service.prepare([{"role": "user", "content": "x"}], model=DEEPSEEK)
+    assert created_one is True
+    assert created_two is False
+    assert one.job_id == two.job_id
+
+
+@pytest.mark.asyncio
+async def test_an_answer_longer_than_the_old_cap_is_stored_and_delivered_whole(tmp_path):
+    """A 2223-character answer used to be stored as its first 2000 characters."""
+
+    base = "".join(f"line {index:04d} of the answer\n" for index in range(200))
+    recorded = base[:2223]
+    assert len(recorded) == 2223 and not recorded.endswith("\n")
+    provider = Provider(statuses=["completed"], result_texts=[recorded])
+    runtime, replies = _runtime(service=_service(tmp_path, provider), name="may")
+
+    await _submit(runtime, "one long answer")
+    job = BatchJobStore(tmp_path).list_jobs()[0]
+    await batch_module.batch_command(
+        runtime, _update(f"/batch status {job.job_id}"), SimpleNamespace(args=[])
+    )
+
+    stored = BatchJobStore(tmp_path).get(job.job_id)
+    assert stored.results[0]["text"] == recorded, "collection must not truncate"
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+    delivered = "\n".join(replies)
+    assert recorded in delivered, "the whole answer must reach the user"
+    artifact = tmp_path / "results" / f"{job.job_id}.json"
+    written = json.loads(artifact.read_text(encoding="utf-8"))
+    assert written["results"][0]["text"] == recorded, "the artifact holds the whole answer"
 
 
 # HASHI-Fingerprint: hfp_ceaf7b2dcca74137acdd9c628cd9e1d9
