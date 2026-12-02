@@ -110,7 +110,10 @@ separately. Telegram is optional.
 Portable distributions have their own bundled capability profiles. The
 [Portable Windows builder](https://github.com/Bazza1982/HASHI/blob/main/packaging/portable_windows/README.md)
 creates verified USB installation media for quickly installing HASHI and its
-private runtime on another Windows PC. HASHI runs from the verified local
+private runtime on another Windows PC. The separate
+[Windows trial starter](packaging/trial_starter/README.md) is an online
+bootstrap that requires prepared trial configuration and pinned download
+assets. Its presence in source does not mean a trial installer is published. HASHI runs from the verified local
 installation; an npm tarball alone is not a self-contained offline installer.
 
 ## Using HASHI
