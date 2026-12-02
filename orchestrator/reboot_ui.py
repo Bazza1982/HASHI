@@ -7,9 +7,25 @@ from math import ceil
 
 from orchestrator import ui_language
 
+# Frontends that give the Remote catch-up its own status bar take the structured
+# projection (operation["remote"] plus the receipt warnings) instead of a
+# sentence glued onto the reboot answer. Everything else still gets the line:
+# a Telegram reader has no status bar to fall back on.
+STATUS_BAR_SURFACES = frozenset({"workbench"})
+
+
+def renders_own_status_bar(surface) -> bool:
+    return str(surface or "").strip().casefold() in STATUS_BAR_SURFACES
+
 
 def render_notice(
-    record, *, starting=False, sender=None, sender_display=None, locale=None
+    record,
+    *,
+    starting=False,
+    sender=None,
+    sender_display=None,
+    locale=None,
+    surface=None,
 ):
     language = locale or record.get("locale")
     mode = record.get("mode", "same")
@@ -200,10 +216,16 @@ def render_notice(
             text += "\n" + ui_language.tr(
                 "reboot.notice.remote_scope", locale=language
             )
-    if not starting and remote_status in {"failed", "unconfirmed"}:
+    if (
+        not starting
+        and remote_status in {"failed", "unconfirmed"}
+        and not renders_own_status_bar(surface)
+    ):
         # The reboot itself succeeded; the Remote not following it is a real
         # degradation of the same operation and must be readable, not buried in
-        # a warnings array the operator never opens.
+        # a warnings array the operator never opens. A surface that shows this
+        # in its own status bar gets it from the projection, not from prose that
+        # would land in the middle of the conversation.
         text += "\n" + ui_language.tr(
             "reboot.notice.remote_catch_up_" + remote_status, locale=language
         )
@@ -281,8 +303,12 @@ def operation_notice(record):
         record.get("status") in {"accepted", "running"}
         and record.get("lifecycle_state", "accepted") == "accepted"
     )
+    # API consumers read the receipt body next to the structured projection
+    # (operation["remote"] and the warnings). The Remote catch-up line stays out
+    # of this prose for the surfaces that render their own status bar.
     return transport_text_component(
-        render_notice(record, starting=starting), "telegram-html"
+        render_notice(record, starting=starting, surface="workbench"),
+        "telegram-html",
     )["text"]
 
 

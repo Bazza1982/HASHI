@@ -2085,7 +2085,11 @@ class RebootManager:
 
         def render(sender, display):
             text = render_notice(
-                record, starting=starting, sender=sender, sender_display=display
+                record,
+                starting=starting,
+                sender=sender,
+                sender_display=display,
+                surface=surface,
             )
             rendered["text"] = text
             return text

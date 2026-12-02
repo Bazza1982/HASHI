@@ -888,22 +888,18 @@ async def test_a_catch_up_nobody_can_read_never_restarts(tmp_path, monkeypatch):
     assert calls == []
 
 
-def test_the_notice_names_a_remote_that_did_not_follow(tmp_path):
-    """The operator's own reboot answer must carry the Remote problem."""
-
-    manager = _manager(tmp_path)
+def _failed_catch_up_notice(manager, *, request_key):
     record = manager.receipts.create(
         source="shirley",
         targets=["zelda"],
         display_names={"zelda": "Zelda"},
         mode="max",
-        request_key="catch-up-notice",
+        request_key=request_key,
     )
     _finish_with_catch_up(manager, record)
     settled_notice = manager._operation_projection(
         manager.receipts.get(record["id"])
     )["notice"]
-
     manager.receipts.update(
         record["id"],
         remote_restart={
@@ -914,14 +910,65 @@ def test_the_notice_names_a_remote_that_did_not_follow(tmp_path):
             "verified": False,
         },
     )
-    projected = manager._operation_projection(manager.receipts.get(record["id"]))
+    return manager._operation_projection(
+        manager.receipts.get(record["id"])
+    ), settled_notice
+
+
+def test_the_receipt_body_keeps_the_remote_problem_out_of_its_prose(tmp_path):
+    """The status-bar surface reads the projection, not a glued-on sentence."""
+
+    manager = _manager(tmp_path)
+    projected, settled_notice = _failed_catch_up_notice(
+        manager, request_key="catch-up-notice"
+    )
 
     # The reboot itself still succeeded; only the Remote fell behind.
     assert projected["status"] == "completed"
     assert "remote_restart_failed:remote_commit_mismatch" in projected["warnings"]
     assert projected["remote"]["status"] == "failed"
+    # ...and that is where a status-bar surface learns it from.
+    assert "remote_catch_up" not in projected["notice"]
+    assert "did not follow" not in projected["notice"]
+    # Neither does the prose keep claiming the Remote follows on its own.
+    assert "follows this reboot on its own" not in projected["notice"]
     assert projected["notice"] != settled_notice
-    assert "Remote" in projected["notice"]
+
+
+def test_a_transport_without_a_status_bar_still_names_the_remote(tmp_path):
+    """Telegram has nowhere else to say it, so its notice keeps the line."""
+
+    from orchestrator import reboot_ui
+
+    manager = _manager(tmp_path)
+    record = manager.receipts.create(
+        source="shirley",
+        targets=["zelda"],
+        display_names={"zelda": "Zelda"},
+        mode="max",
+        request_key="telegram-catch-up",
+    )
+    _finish_with_catch_up(manager, record)
+    manager.receipts.update(
+        record["id"],
+        remote_restart={
+            "status": "unconfirmed",
+            "reason": "remote_restart_pending_expired",
+            "target_commit": ADOPTED,
+            "verified": False,
+        },
+    )
+    settled = manager.receipts.get(record["id"])
+
+    telegram = reboot_ui.render_notice(settled, surface="telegram", locale="en")
+    workbench = reboot_ui.render_notice(settled, surface="workbench", locale="en")
+    default = reboot_ui.render_notice(settled, locale="en")
+
+    assert "Remote" in telegram and len(telegram) > len(workbench)
+    assert "did not" in telegram or "could not" in telegram
+    assert "remote_catch_up" not in workbench
+    # A caller that never names its surface keeps the old, complete text.
+    assert default == telegram
 
 
 def _pending_receipt(manager, tmp_path, *, key, queued_at):
