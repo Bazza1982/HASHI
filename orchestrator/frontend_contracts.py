@@ -226,6 +226,11 @@ def normalize_frontend_ingress_envelope(value: Any) -> dict[str, Any]:
         "connector_asserted",
         "runtime_observed",
         "exchange_verified",
+        # Remote ingress authenticates the network peer (shared token or
+        # pairing bearer) while that peer declares the sender identity. Both
+        # are transport facts Remote produces and admission must express.
+        "shared_network_member_declared",
+        "authenticated_client_declared",
         "unknown",
     }:
         raise ValueError("principal assurance is invalid")
