@@ -13,6 +13,7 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
     def test_shadow_engine_registered_and_preflight_available(self):
         self.assertIn("shadow", registered_backend_engines())
         self.assertIn("shadow", BACKEND_REGISTRY)
+        self.assertEqual(BACKEND_REGISTRY["shadow"]["privacy_levels"], [0, 1])
         self.assertIs(get_backend_class("shadow"), ShadowInboxAdapter)
 
         preflight = BackendPreflight()

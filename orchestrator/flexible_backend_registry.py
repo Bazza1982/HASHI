@@ -240,7 +240,7 @@ BACKEND_REGISTRY: dict[str, dict] = {
     },
     "shadow": {
         "label": "shadow",
-        "privacy_levels": [0, 1, 2],
+        "privacy_levels": [0, 1],
         "models": ["inbox-bridge"],
         "default_model": "inbox-bridge",
         "efforts": [],
