@@ -261,17 +261,37 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-def idempotency_key(items: Sequence[Mapping[str, Any]], *, base_model: str) -> str:
-    """Deterministic identity of one intended batch submission."""
+def idempotency_key(
+    items: Sequence[Mapping[str, Any]], *, base_model: str, scope: str = ""
+) -> str:
+    """Deterministic identity of one intended batch submission.
+
+    ``scope`` names the party and the Provider the work belongs to.  Two
+    parties submitting the same content must not be folded into one record, and
+    neither may the same party's content when it is sent through a different
+    Provider: the scope is part of the identity, not merely a field.  A shared
+    store still deduplicates exactly one party's repeated submission through
+    one Provider, and nothing else.
+
+    An empty scope keeps the original identity byte for byte, so a caller that
+    does not name a party (the low-level adapter entry) deduplicates against
+    the records it wrote before scopes existed instead of duplicating them.
+    """
 
     digest = hashlib.sha256()
     digest.update(base_model.casefold().encode("utf-8"))
     digest.update(b"\0")
+    text = str(scope or "")
+    if text:
+        digest.update(text.casefold().encode("utf-8"))
+        digest.update(b"\0")
     digest.update(_canonical(list(items)).encode("utf-8"))
     return "batch-" + digest.hexdigest()
 
 
-def submission_identity(items: Sequence[Mapping[str, Any]], *, base_model: str) -> str:
+def submission_identity(
+    items: Sequence[Mapping[str, Any]], *, base_model: str, scope: str = ""
+) -> str:
     """Content identity of one intended submission, ignoring wire item ids.
 
     The wire ids are derived from this value, so they must not take part in it.
@@ -281,7 +301,7 @@ def submission_identity(items: Sequence[Mapping[str, Any]], *, base_model: str) 
         {key: value for key, value in dict(item).items() if key != "custom_id"}
         for item in items
     ]
-    return idempotency_key(stripped, base_model=base_model)
+    return idempotency_key(stripped, base_model=base_model, scope=scope)
 
 
 ITEM_ID_PREFIX = "hashi-"
@@ -394,6 +414,15 @@ class BatchJob:
     # instance may still be talking to the provider; the claim is only taken
     # over once it is stale.
     claim_owner: str | None = None
+    # Who the work belongs to, and which Provider paid for it.  One store is
+    # shared by every Agent on the instance, so these fields — not the job id —
+    # are what decides who may see a record.  An empty ``owner`` means the
+    # record predates attribution and is visible to nobody.
+    owner: str = ""
+    caller: str = ""
+    provider: str = ""
+    provider_id: str = ""
+    credential_route: str = ""
 
     @property
     def is_terminal(self) -> bool:
@@ -421,6 +450,11 @@ class BatchJob:
             "result_counts": self.result_counts,
             "raw_status": self.raw_status,
             "claim_owner": self.claim_owner,
+            "owner": self.owner,
+            "caller": self.caller,
+            "provider": self.provider,
+            "provider_id": self.provider_id,
+            "credential_route": self.credential_route,
         }
 
     @classmethod
@@ -446,6 +480,11 @@ class BatchJob:
             result_counts=dict(data.get("result_counts") or {}),
             raw_status=dict(data.get("raw_status") or {}),
             claim_owner=data.get("claim_owner"),
+            owner=str(data.get("owner") or ""),
+            caller=str(data.get("caller") or ""),
+            provider=str(data.get("provider") or ""),
+            provider_id=str(data.get("provider_id") or ""),
+            credential_route=str(data.get("credential_route") or ""),
         )
 
 
@@ -534,6 +573,14 @@ def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
     merged.attempts = max(current.attempts, merged.attempts)
     if current.claim_owner and not merged.claim_owner:
         merged.claim_owner = current.claim_owner
+    # A later write describes the same work, so it may not drop the identity
+    # that decides who may read the record.  Only an empty incoming value is
+    # filled in; a recorded owner is never replaced.
+    for field_name in ("owner", "caller", "provider", "provider_id"):
+        if not getattr(merged, field_name) and getattr(current, field_name):
+            setattr(merged, field_name, getattr(current, field_name))
+    if current.credential_route:
+        merged.credential_route = current.credential_route
     return merged
 
 
@@ -1056,6 +1103,16 @@ def _carries_this_submission(record: Mapping[str, Any], job: BatchJob) -> bool:
 
 
 def _summarise_result_item(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the whole successful answer.
+
+    Collection used to keep the first 2000 characters of each item.  That cap
+    is invisible downstream: the record said "completed", and the card, the
+    artifact and every later read agreed on a truncated answer with no notice
+    that anything was missing.  The answer is stored whole; the size of one
+    batch item is already bounded by the request's ``max_tokens``, and delivery
+    is what splits a long answer, not storage.
+    """
+
     custom_id = str(item.get("custom_id") or item.get("id") or "")
     error = item.get("error")
     response = item.get("response")
@@ -1073,7 +1130,7 @@ def _summarise_result_item(item: Mapping[str, Any]) -> dict[str, Any]:
             if isinstance(message, Mapping):
                 text = str(message.get("content") or "")
             summary["finish_reason"] = choices[0].get("finish_reason")
-        summary["text"] = text[:2000]
+        summary["text"] = text
         usage = body.get("usage")
         if isinstance(usage, Mapping):
             summary["usage"] = {
@@ -1106,9 +1163,11 @@ class OpenRouterBatchService:
         store: BatchJobStore,
         *,
         logger: logging.Logger | None = None,
+        credential_route: str = "",
     ):
         self.client = client
         self.store = store
+        self.credential_route = credential_route
         self.logger = logger or logging.getLogger("Backend.OpenRouterBatch")
         # Recorded on a submission claim so a second instance sharing the job
         # directory can tell "someone else is mid-submit" from "that process
@@ -1127,8 +1186,21 @@ class OpenRouterBatchService:
         max_tokens: int | None = None,
         temperature: float | None = None,
         response_format: Mapping[str, Any] | None = None,
+        owner: str = "",
+        caller: str = "",
+        provider: str = "",
+        provider_id: str = "",
     ) -> tuple[BatchJob, bool]:
-        """Create (or find) the local job for one intended submission."""
+        """Create (or find) the local job for one intended submission.
+
+        ``owner``/``caller`` are recorded on the new record and take part in the
+        deduplication identity, so one shared store can hold every Agent's jobs
+        without ever folding two parties' work together.  ``provider`` is the
+        Provider that will pay for the submission; it is part of the identity
+        too, and queries and retries bind to it instead of to whoever happens to
+        be selected later.  Sending the same content through a different
+        Provider is a different submission, not a repeat of the first one.
+        """
 
         spec = resolve_batch_spec(model)
         # Resolve the tier once so the job record matches the wire body, even
@@ -1149,7 +1221,12 @@ class OpenRouterBatchService:
         # back on a batch record, and that echo is the only thing that can tie
         # a remote batch to this submission.  Two different contents must never
         # share one id, which is exactly what a default ``item-1`` did.
-        key = submission_identity([item], base_model=spec.base_model_id)
+        # The party and the Provider that pays for it are one scope: the same
+        # words from the same person through another Provider must be a new
+        # submission, never a deduplication hit on the first Provider's record.
+        provider_key = str(provider_id or "").strip() or str(provider or "").strip()
+        scope = f"{owner}\0{caller}\0{provider_key}" if (owner or caller) else ""
+        key = submission_identity([item], base_model=spec.base_model_id, scope=scope)
         item["custom_id"] = submission_item_id(key, index=0, label=custom_id)
         job = BatchJob(
             job_id=uuid4().hex,
@@ -1157,6 +1234,11 @@ class OpenRouterBatchService:
             base_model_id=spec.base_model_id,
             reasoning_effort=resolved_effort,
             items=[item],
+            owner=str(owner or ""),
+            caller=str(caller or ""),
+            provider=str(provider or ""),
+            provider_id=str(provider_id or ""),
+            credential_route=self.credential_route if owner or caller else "",
         )
         # Look-up and insert are one atomic step on the shared store: two
         # instances cannot both decide "no such job yet" and both submit.
@@ -1172,6 +1254,10 @@ class OpenRouterBatchService:
         max_tokens: int | None = None,
         temperature: float | None = None,
         response_format: Mapping[str, Any] | None = None,
+        owner: str = "",
+        caller: str = "",
+        provider: str = "",
+        provider_id: str = "",
     ) -> BatchJob:
         job, _ = self.prepare(
             messages,
@@ -1181,6 +1267,10 @@ class OpenRouterBatchService:
             max_tokens=max_tokens,
             temperature=temperature,
             response_format=response_format,
+            owner=owner,
+            caller=caller,
+            provider=provider,
+            provider_id=provider_id,
         )
         return await self.submit_job(job.job_id)
 
@@ -1518,6 +1608,35 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed
 
 
+def batch_service_for_credential(
+    *,
+    api_key: str | None,
+    chat_completions_url: str,
+    store_root: Path | str,
+    transport: httpx.AsyncBaseTransport | None = None,
+    credential_route: str = "",
+) -> OpenRouterBatchService:
+    """Build a batch service from a resolved Provider credential.
+
+    The batch path needs three things from a Provider: its key, its endpoint and
+    a job store.  It does not need a realtime adapter, and asking for one is what
+    used to fail: ``OpenRouterAdapter.__init__`` refuses a ``:batch`` variant by
+    design (that variant cannot serve a realtime turn), so a job admitted by a
+    card that authorises only the variant could not be read back.  The caller
+    resolves the credential through the same Provider profile and secret lookup
+    the adapter uses, so there is still exactly one credential path.
+    """
+
+    client = OpenRouterBatchClient(
+        api_key=api_key,
+        chat_completions_url=chat_completions_url,
+        transport=transport,
+    )
+    return OpenRouterBatchService(
+        client, BatchJobStore(store_root), credential_route=credential_route
+    )
+
+
 def batch_service_for_backend(
     backend: Any,
     *,
@@ -1544,7 +1663,10 @@ def batch_service_for_backend(
         transport=transport,
     )
     root = store_root or batch_store_root_from_global_config(backend.global_config)
-    return OpenRouterBatchService(client, BatchJobStore(root))
+    return OpenRouterBatchService(
+        client, BatchJobStore(root),
+        credential_route=getattr(backend, "_batch_credential_route", ""),
+    )
 
 
 __all__ = [
@@ -1580,6 +1702,7 @@ __all__ = [
     "base_model_id",
     "batch_api_root",
     "batch_service_for_backend",
+    "batch_service_for_credential",
     "batch_store_root_from_global_config",
     "build_batch_item",
     "idempotency_key",
