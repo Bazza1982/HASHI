@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from ctypes import wintypes as W
 
 from orchestrator.desktop_contract import DesktopError, MAX_FRAME_BYTES
+# Re-exported for the secure-desktop bridge, which maps keys the same way.
+from orchestrator.desktop_keys import key_code
 
 
 def fit_size(width, height, small=False):
@@ -226,7 +228,11 @@ class NativeDesktop:
                 if kind == "key_up" and key not in self.keys: return
                 vk, extended = key_code(key)
                 if kind == "key_down": self.keys.add(key)
-                w._send_inputs([w._keyboard_input(vk=vk, flags=(1 if extended else 0) | (2 if kind == "key_up" else 0))])
+                # A real keyboard message carries the scan code too. Input
+                # methods and layout translation read it, so a virtual key
+                # alone is not the same keystroke.
+                scan = w.user32.MapVirtualKeyW(vk, w.MAPVK_VK_TO_VSC)
+                w._send_inputs([w._keyboard_input(vk=vk, scan=scan, flags=(1 if extended else 0) | (2 if kind == "key_up" else 0))])
                 if kind == "key_up": self.keys.discard(key)
             elif kind == "text":
                 if not event["text"] or self._replace_richedit_text(event["text"]):
@@ -338,11 +344,3 @@ class NativeDesktop:
             w = self.win32
             w._send_inputs([w.INPUT(type=w.INPUT_MOUSE, mi=w.MOUSEINPUT(0, 0, 0, flag, 0, 0))])
             self.buttons.discard(button)
-
-
-def key_code(code):
-    if code.startswith("Key"): return ord(code[-1]), False
-    if code.startswith("Digit"): return ord(code[-1]), False
-    if code.startswith("F") and code[1:].isdigit(): return 111 + int(code[1:]), False
-    keys = {"Enter":13,"Tab":9,"Escape":27,"Backspace":8,"Delete":46,"Space":32,"ArrowUp":38,"ArrowDown":40,"ArrowLeft":37,"ArrowRight":39,"Home":36,"End":35,"PageUp":33,"PageDown":34,"Insert":45,"ShiftLeft":160,"ShiftRight":161,"ControlLeft":162,"ControlRight":163,"AltLeft":164,"AltRight":165,"MetaLeft":91,"MetaRight":92}
-    return keys[code], code in {"Delete","Insert","Home","End","PageUp","PageDown","ArrowUp","ArrowDown","ArrowLeft","ArrowRight","ControlRight","AltRight","MetaLeft","MetaRight"}
