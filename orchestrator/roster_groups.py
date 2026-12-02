@@ -86,12 +86,37 @@ def _list(value: Any, label: str) -> list[Any]:
     return value
 
 
-def _document(revision: int, groups: list[dict], ungrouped: list[str]) -> dict[str, Any]:
+def _identity(value: Any) -> str:
+    """One member's identity as its writer knows it. Opaque to this store.
+
+    HASHI keeps groups; it has no opinion about how a client distinguishes two
+    Agents that shared a name over time. The value is therefore stored, never
+    interpreted, and only validated far enough that it can round-trip.
+    """
+    if not isinstance(value, str):
+        raise _bad("roster_invalid_identity", "Member identities must be strings.")
+    if not value:
+        return ""  # explicit clear: this member goes back to a bare name
+    if len(value) > LIMITS["id"]:
+        raise _bad("roster_invalid_identity", "Invalid member identity.")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise _bad("roster_invalid_identity", "Invalid member identity.")
+    return value
+
+
+def _document(
+    revision: int, groups: list[dict], ungrouped: list[str],
+    identities: dict[str, str] | None = None,
+) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "revision": revision,
         "groups": groups,
         "ungrouped_members": ungrouped,
+        # Name -> the writer's identity for that member. Absent in documents
+        # written before it existed; readers must treat a missing entry as
+        # "bare name", which is exactly what those documents meant.
+        "member_identities": dict(identities or {}),
     }
 
 
@@ -100,11 +125,18 @@ def normalise(
     *,
     expected_revision: int,
     known_agents: Iterable[str] | None = None,
-) -> tuple[list[dict], list[str]]:
-    """Validate one full replacement document and return (groups, ungrouped)."""
+) -> tuple[list[dict], list[str], dict[str, str] | None]:
+    """Validate one full replacement document.
+
+    Returns (groups, ungrouped, identities). ``identities`` is ``None`` when the
+    writer did not send the map at all — a document from a client that predates
+    it — and callers must then keep whatever identities are already stored.
+    """
     if not isinstance(payload, dict):
         raise _bad("roster_invalid", "Expected an object.")
-    unknown_keys = set(payload) - {"expected_revision", "groups", "ungrouped_members"}
+    unknown_keys = set(payload) - {
+        "expected_revision", "groups", "ungrouped_members", "member_identities",
+    }
     if unknown_keys:
         raise _bad("roster_invalid", "Unexpected document field.")
     if payload.get("expected_revision") != expected_revision:
@@ -149,6 +181,26 @@ def normalise(
         })
     ungrouped = [take(item) for item in raw_ungrouped]
 
+    identities: dict[str, str] | None = None
+    if "member_identities" in payload:
+        raw_identities = payload.get("member_identities")
+        if not isinstance(raw_identities, dict):
+            raise _bad("roster_invalid", "member_identities must be an object.")
+        identities = {}
+        for raw_name, raw_identity in raw_identities.items():
+            owner = _member(raw_name)
+            # An identity without its member would outlive the membership and
+            # silently attach to a later Agent of the same name.
+            if owner not in seen_members:
+                raise _bad(
+                    "roster_invalid_member",
+                    "A member identity must belong to a member of this document.",
+                    unknown_members=[owner],
+                )
+            # An empty value is kept as "explicitly cleared" so the merge below
+            # can tell it apart from a name the writer simply did not mention.
+            identities[owner] = _identity(raw_identity)
+
     if unknown:
         raise _bad(
             "roster_unknown_member",
@@ -157,14 +209,15 @@ def normalise(
         )
     try:
         size = len(json.dumps(
-            {"groups": groups, "ungrouped_members": ungrouped},
+            {"groups": groups, "ungrouped_members": ungrouped,
+             "member_identities": identities or {}},
             ensure_ascii=False,
         ).encode("utf-8"))
     except (TypeError, ValueError):  # pragma: no cover - validated above
         raise _bad("roster_invalid", "Groups cannot be encoded.")
     if size > LIMITS["bytes"]:
         raise RosterGroupError("roster_limit", "Groups are too large.", 413)
-    return groups, ungrouped
+    return groups, ungrouped, identities
 
 
 class RosterGroupStore:
@@ -225,7 +278,16 @@ class RosterGroupStore:
                 raise RosterGroupError(
                     "roster_storage_unavailable", "Stored groups cannot be read.", 503,
                 )
-            return _document(revision, groups, ungrouped)
+            stored = raw.get("member_identities")
+            identities: dict[str, str] = {}
+            if isinstance(stored, dict):
+                # Documents written before this field existed simply have none;
+                # anything unusable is dropped rather than failing the read, so a
+                # small defect cannot make the groups unreadable.
+                for key, value in stored.items():
+                    if isinstance(key, str) and isinstance(value, str) and value:
+                        identities[key] = value
+            return _document(revision, groups, ungrouped, identities)
 
     def replace(self, payload: Any) -> dict[str, Any]:
         path = self._resolved_path()
@@ -241,10 +303,25 @@ class RosterGroupStore:
                     409,
                     revision=current["revision"],
                 )
-            groups, ungrouped = normalise(
+            groups, ungrouped, identities = normalise(
                 payload, expected_revision=expected, known_agents=self._agents(),
             )
-            document = _document(current["revision"] + 1, groups, ungrouped)
+            # Merge instead of replace: a writer that does not mention identities
+            # (an older client) must not erase what a newer one recorded, and a
+            # name that is no longer a member cannot keep an identity around.
+            previous = current.get("member_identities")
+            previous = previous if isinstance(previous, dict) else {}
+            members = [member for group in groups for member in group["members"]] + ungrouped
+            merged: dict[str, str] = {}
+            for member in members:
+                chosen = ""
+                if identities is not None and member in identities:
+                    chosen = identities[member]
+                elif isinstance(previous.get(member), str):
+                    chosen = previous[member]
+                if chosen:
+                    merged[member] = chosen
+            document = _document(current["revision"] + 1, groups, ungrouped, merged)
             self._write(path, document)
             return document
 

@@ -33,6 +33,7 @@ def test_empty_store_reads_as_revision_zero_and_writes_nothing(tmp_path):
     store = _store(tmp_path)
     assert store.read() == {
         "schema_version": 1, "revision": 0, "groups": [], "ungrouped_members": [],
+        "member_identities": {},
     }
     assert not (tmp_path / "state" / "roster_groups.json").exists()
 
@@ -182,7 +183,7 @@ async def test_handlers_read_and_write_groups(tmp_path):
     assert get_response.status == 200
     assert await _body(get_response) == {
         "ok": True, "schema_version": 1, "revision": 0, "groups": [], "ungrouped_members": [],
-        "can_write": True,
+        "member_identities": {}, "can_write": True,
     }
 
     put_response = await _StubApi.handle_v1_roster_groups_put(
@@ -222,6 +223,82 @@ async def test_handlers_keep_stable_error_codes(tmp_path):
     payload = await _body(unknown)
     assert payload["error_code"] == "roster_unknown_member"
     assert payload["unknown_members"] == ["ghost"]
+
+
+# ── member identities ────────────────────────────────────────────────────────
+
+
+def test_identities_persist_next_to_the_names(tmp_path):
+    store = _store(tmp_path)
+    groups = [{"id": "g", "name": "Research", "members": ["yun", "may"]}]
+    saved = store.replace({
+        **_payload(0, groups, []),
+        "member_identities": {"yun": "@lifecycle/" + "a" * 32},
+    })
+    assert saved["member_identities"] == {"yun": "@lifecycle/" + "a" * 32}
+    # Names stay exactly what the document says; the identity rides beside them.
+    assert saved["groups"][0]["members"] == ["yun", "may"]
+
+    reopened = RosterGroupStore(state_dir=tmp_path / "state")
+    assert reopened.read()["member_identities"] == {"yun": "@lifecycle/" + "a" * 32}
+
+
+def test_a_writer_that_does_not_know_identities_does_not_erase_them(tmp_path):
+    store = _store(tmp_path)
+    identity = "@lifecycle/" + "a" * 32
+    store.replace({
+        **_payload(0, [{"id": "g", "name": "Research", "members": ["yun"]}], []),
+        "member_identities": {"yun": identity},
+    })
+    # An older client sends the documented shape only.
+    after = store.replace(_payload(1, [{"id": "g", "name": "Renamed", "members": ["yun"]}], []))
+    assert after["member_identities"] == {"yun": identity}
+
+
+def test_an_explicit_identity_replaces_the_stored_one(tmp_path):
+    store = _store(tmp_path)
+    old = "@lifecycle/" + "a" * 32
+    new = "@lifecycle/" + "b" * 32
+    store.replace({
+        **_payload(0, [{"id": "g", "name": "Research", "members": ["yun"]}], []),
+        "member_identities": {"yun": old},
+    })
+    after = store.replace({
+        **_payload(1, [{"id": "g", "name": "Research", "members": ["yun"]}], []),
+        "member_identities": {"yun": new},
+    })
+    assert after["member_identities"] == {"yun": new}
+    # An explicit empty value clears it back to a bare name.
+    cleared = store.replace({
+        **_payload(2, [{"id": "g", "name": "Research", "members": ["yun"]}], []),
+        "member_identities": {"yun": ""},
+    })
+    assert cleared["member_identities"] == {}
+
+
+def test_an_identity_for_a_member_that_is_not_here_is_refused(tmp_path):
+    store = _store(tmp_path)
+    with pytest.raises(RosterGroupError) as caught:
+        store.replace({
+            **_payload(0, [{"id": "g", "name": "Research", "members": ["yun"]}], []),
+            "member_identities": {"may": "@lifecycle/" + "b" * 32},
+        })
+    assert caught.value.code == "roster_invalid_member"
+    # Refused means nothing written.
+    assert store.read()["revision"] == 0
+
+
+def test_a_document_without_the_field_reads_as_no_identities(tmp_path):
+    path = tmp_path / "state" / "roster_groups.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "schema_version": 1, "revision": 4,
+        "groups": [{"id": "g", "name": "Research", "members": ["yun"]}],
+        "ungrouped_members": [],
+    }), encoding="utf-8")
+    document = RosterGroupStore(state_dir=tmp_path / "state").read()
+    assert document["revision"] == 4
+    assert document["member_identities"] == {}
 
 
 @pytest.mark.asyncio

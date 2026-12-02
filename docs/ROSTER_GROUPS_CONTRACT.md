@@ -27,7 +27,8 @@ Both routes sit behind the same authenticated owner check as the rest of the
     { "id": "g1", "name": "Research", "members": ["yun", "may"] },
     { "id": "g2", "name": "Ops", "members": ["kqs"] }
   ],
-  "ungrouped_members": ["rika"]
+  "ungrouped_members": ["rika"],
+  "member_identities": { "yun": "@lifecycle/7c1d9f0a-..." }
 }
 ```
 
@@ -42,7 +43,8 @@ Full replacement, one atomic write:
 {
   "expected_revision": 3,
   "groups": [{ "id": "g1", "name": "Research", "members": ["yun"] }],
-  "ungrouped_members": ["may", "kqs"]
+  "ungrouped_members": ["may", "kqs"],
+  "member_identities": { "yun": "@lifecycle/7c1d9f0a-..." }
 }
 ```
 
@@ -58,7 +60,8 @@ preserved as sent.
 | 400 | `roster_invalid_revision` | `expected_revision` missing or not a non-negative integer |
 | 400 | `roster_invalid_id` | Group identifier invalid (empty, padded, too long, control characters) |
 | 400 | `roster_invalid_name` | Group name empty, padded, longer than 80 characters, or containing control characters |
-| 400 | `roster_invalid_member` | Member name invalid |
+| 400 | `roster_invalid_member` | Member name invalid, or an identity naming something that is not a member of the document |
+| 400 | `roster_invalid_identity` | A member identity is not a string, is longer than 512 bytes, or contains control characters |
 | 400 | `roster_duplicate_group` | Repeated group identifier, or the reserved `__ungrouped__` |
 | 400 | `roster_duplicate_member` | A member appears more than once across the whole document |
 | 400 | `roster_unknown_member` | A member is not an Agent of this instance; `unknown_members` lists them |
@@ -81,12 +84,38 @@ An Agent that is not (or no longer) an Agent of this instance is refused with
 `roster_unknown_member` rather than silently dropped: a silent drop would
 delete somebody's group assignment without telling either side.
 
+### Member identities
+
+A name alone cannot say *which* Agent holds a membership: an Agent can leave and
+another one can be created under the same name. `member_identities` carries, per
+member name, the requesting frontend's own identity for that member (Workbench
+sends `@lifecycle/<id>`, or `@unverified/<agent id>` when the instance reports
+no lifecycle).
+
+The instance stores the string and never interprets it. It is what makes two
+frontends agree on the same Agent: a member recorded with an identity belongs to
+that Agent only, so a later Agent created under the same name does not inherit
+the group.
+
+Rules, all of them backwards compatible with documents that predate the field:
+
+- The map is **merged over** the stored one, not replaced wholesale. A writer
+  that omits the field (an older client) keeps what is already recorded.
+- A name in the map must be a member of the submitted document; otherwise the
+  write is refused with `roster_invalid_member`.
+- An empty string clears that member's identity — it goes back to a bare name
+  reference, which is what a document without the field means.
+- Entries for names that are no longer members are dropped.
+- Values are opaque: at most 512 bytes, no control characters. Anything longer
+  or otherwise unusable is refused with `roster_invalid_identity`.
+
 ## Storage
 
 `state/roster_groups.json` under the instance root:
 
 ```json
-{ "schema_version": 1, "revision": 3, "groups": [], "ungrouped_members": [] }
+{ "schema_version": 1, "revision": 3, "groups": [], "ungrouped_members": [],
+  "member_identities": {} }
 ```
 
 One document per instance, guarded by one in-process lock. The document is
@@ -114,7 +143,7 @@ of discovering the refusal on save:
 
 ```json
 { "ok": true, "schema_version": 1, "revision": 3, "groups": [],
-  "ungrouped_members": [], "can_write": true }
+  "ungrouped_members": [], "member_identities": {}, "can_write": true }
 ```
 
 ## Compatibility
