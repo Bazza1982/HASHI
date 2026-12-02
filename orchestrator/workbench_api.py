@@ -17888,9 +17888,14 @@ class WorkbenchApiServer:
                     ),
                     content_format=content_format,
                     # Without an explicit format, a retry of an already
-                    # published notice keeps the format it was stored with;
-                    # new notices still default to Markdown.
-                    adopt_stored_content_format=not content_format_supplied,
+                    # published ordinary notice keeps the format it was
+                    # stored with; new notices still default to Markdown.
+                    # System receipts (message_key) are pinned to plain text
+                    # and must never inherit a stored Markdown format: that
+                    # stays a genuine conflict, exactly as before.
+                    adopt_stored_content_format=(
+                        not content_format_supplied and not message_key
+                    ),
                     presentation_channel="notification",
                     frozen_delivery_route=freeze_run_delivery_route(
                         message_source_id="workbench",

@@ -412,6 +412,95 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
         self.assertIn("content_format", body["error"])
         self.assertEqual(self.runtime.telegram_calls, [])
 
+    def _stored_message_text(self, message_id: str, session_id: str) -> str:
+        owner = SessionStore.owner_id_for(self.global_config)
+        msg = self.session_store.get_message(
+            message_id, session_id=session_id, owner_id=owner
+        )
+        for block in msg["content"]:
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                return text
+        self.fail("stored message has no text block")
+
+    async def test_system_receipt_does_not_adopt_stored_markdown_format(self):
+        # Learn the exact text a restart receipt renders to.
+        probe = await self._post_notify(
+            {
+                "agent": "agent7",
+                "message_key": "api.restart.completed",
+                "message_args": {"instance": "HASHI"},
+                "workbench_only": True,
+                "publication_id": "wb-receipt-probe-1",
+            }
+        )
+        self.assertEqual(probe.status, 200)
+        probe_body = await probe.json()
+        receipt_text = self._stored_message_text(
+            probe_body["message_id"], probe_body["session_id"]
+        )
+        self.assertTrue(receipt_text)
+        probe_context = self._stored_message_context(
+            probe_body["message_id"], probe_body["session_id"]
+        )
+        self.assertEqual(probe_context["content_format"], "plain-text")
+
+        # An ordinary Workbench notice already owns this publication id with
+        # byte-identical text, and was stored as Markdown.
+        shared_pub = "wb-receipt-vs-markdown-1"
+        published = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": receipt_text,
+                "workbench_only": True,
+                "publication_id": shared_pub,
+            }
+        )
+        self.assertEqual(published.status, 200)
+        published_body = await published.json()
+        published_context = self._stored_message_context(
+            published_body["message_id"], published_body["session_id"]
+        )
+        self.assertEqual(published_context["content_format"], "markdown")
+
+        # A system receipt that omits content_format must stay plain text: the
+        # stored Markdown row is a real format conflict, never a replay.
+        conflict = await self._post_notify(
+            {
+                "agent": "agent7",
+                "message_key": "api.restart.completed",
+                "message_args": {"instance": "HASHI"},
+                "workbench_only": True,
+                "publication_id": shared_pub,
+            }
+        )
+        self.assertEqual(conflict.status, 409)
+        self.assertFalse((await conflict.json())["ok"])
+
+        # Identical plain-text system receipts still retry safely.
+        retry_payload = {
+            "agent": "agent7",
+            "message_key": "api.restart.completed",
+            "message_args": {"instance": "HASHI"},
+            "workbench_only": True,
+            "publication_id": "wb-receipt-retry-1",
+        }
+        first = await self._post_notify(retry_payload)
+        self.assertEqual(first.status, 200)
+        first_body = await first.json()
+        again = await self._post_notify(retry_payload)
+        self.assertEqual(again.status, 200)
+        again_body = await again.json()
+        self.assertEqual(again_body["message_id"], first_body["message_id"])
+        again_context = self._stored_message_context(
+            again_body["message_id"], again_body["session_id"]
+        )
+        self.assertEqual(again_context["content_format"], "plain-text")
+        self.assertEqual(
+            again_context["frontend_presentation"]["content_blocks"][0]["format"],
+            "plain",
+        )
+
     async def test_invalid_audio_metadata_and_unauth_rejected_without_500(self):
         resp_unauth = await self.client.post(
             "/api/admin/notify",
