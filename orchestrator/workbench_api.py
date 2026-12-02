@@ -2992,7 +2992,14 @@ class WorkbenchApiServer:
             bind_host = getattr(self, "bind_host", None) or self._select_bind_host()
             port = int(getattr(self, "bound_port", 0) or self.global_config.workbench_port)
             new_site = web.TCPSite(runner, bind_host, port)
-            await new_site.start()
+            try:
+                await new_site.start()
+            except BaseException:
+                try:
+                    await new_site.stop()
+                except Exception:
+                    pass
+                raise
             self.site = new_site
             sockets = tuple(getattr(getattr(new_site, "_server", None), "sockets", ()) or ())
             if sockets:
