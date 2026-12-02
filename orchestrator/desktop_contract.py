@@ -5,6 +5,8 @@ import math
 import re
 from collections.abc import Mapping
 
+from orchestrator.desktop_keys import KEY_NAMES
+
 VERSION = 1
 ACTIONS = frozenset({"desktop_info", "desktop_frame", "desktop_view", "desktop_control", "desktop_input", "desktop_close"})
 # Optional extensions must not make older desktop Workers undiscoverable.
@@ -136,7 +138,9 @@ def validate_input(value) -> dict:
         raise DesktopError("desktop_invalid_button")
     if kind in {"key_down", "key_up"}:
         key = v.get("key")
-        if not isinstance(key, str) or not re.fullmatch(r"(?:Key[A-Z]|Digit[0-9]|F(?:[1-9]|1[0-2])|Enter|Tab|Escape|Backspace|Delete|Space|Arrow(?:Up|Down|Left|Right)|Home|End|PageUp|PageDown|Insert|ShiftLeft|ShiftRight|ControlLeft|ControlRight|AltLeft|AltRight|MetaLeft|MetaRight)", key):
+        # Physical windows keys only. One shared table keeps acceptance and
+        # injection in step; layout/IME characters travel as "text" instead.
+        if not isinstance(key, str) or key not in KEY_NAMES:
             raise DesktopError("desktop_invalid_key")
     if kind == "text":
         text = v.get("text")
@@ -151,3 +155,4 @@ def validate_input(value) -> dict:
         identifier(v.get("frame_id"), "frame")
         identifier(v.get("view_revision"), "view_revision")
     return v
+# HASHI-Fingerprint: hfp_40c7676608e5406991bded622208b0fc
