@@ -155,7 +155,74 @@ def test_default_receipt_archives_the_reply_without_a_turn(local_instance):
         }
     ]
     assert outcome["disposition"] == "local_reply_archived"
-    assert outcome["state"] == "archived"
+    assert outcome["state"] == "delivered"
+
+
+def test_archived_reply_receipt_is_stored_on_the_hchat_route(tmp_path, local_instance):
+    """The archived outcome must be storable as a delivery receipt.
+
+    Regression: every archive recorded
+    ``ValueError: unsupported assistant delivery outcome state`` and the
+    receipt was dropped, so the reply never showed up as delivered text.
+    """
+
+    from orchestrator import runtime_pipeline
+
+    peer = _PeerRuntime("yuhuan")
+    runtime = _reply_runtime(peer)
+    runtime.session_store = SessionStore(
+        tmp_path / "state" / "sessions.sqlite3", instance_id="HASHI1"
+    )
+    store = runtime.session_store
+    session = store.ensure_default_session(owner_id="user:7", agent_id="yun")
+    accepted = store.accept_run(
+        session_id=session["session_id"],
+        owner_id="user:7",
+        agent_id="yun",
+        request_id="req-reply-1",
+        text="[hchat from yuhuan@HASHI1] please merge the doc",
+        source="hchat",
+        idempotency_key="hchat-req-reply-1",
+    )
+    assert store.mark_request_running("req-reply-1", worker_id="test-worker") == 1
+    finished = store.finish_request(
+        "req-reply-1",
+        success=True,
+        assistant_text="done, merged at noon",
+        assistant_source="test-backend",
+    )
+    assert finished and finished["state"] == "completed"
+
+    item = SimpleNamespace(
+        prompt="[hchat from yuhuan@HASHI1] please merge the doc",
+        request_id="req-reply-1",
+        run_id=accepted.run_id,
+        request_metadata={},
+        session_surface="hchat",
+        session_channel_key="yuhuan@HASHI1",
+    )
+
+    routed = asyncio.run(
+        runtime_pipeline._route_hchat_reply_with_receipt(
+            runtime, item, "done, merged at noon"
+        )
+    )
+
+    assert routed is True
+    refusal = [
+        str(call)
+        for call in runtime.logger.warning.call_args_list
+        if "unsupported assistant delivery outcome state" in str(call)
+    ]
+    assert refusal == []
+    assert (
+        store.latest_delivered_assistant_text(
+            session["session_id"],
+            surface="hchat",
+            channel_key="yuhuan@HASHI1",
+        )
+        == "done, merged at noon"
+    )
 
 
 def test_act_on_reply_starts_exactly_one_turn_that_cannot_answer(local_instance):
@@ -345,7 +412,7 @@ def test_remote_reference_stores_the_reply_in_the_owner_worker(local_instance):
     ]
     # A coroutine must never be mistaken for a stored reply.
     assert outcome["disposition"] == "local_reply_archived"
-    assert outcome["state"] == "archived"
+    assert outcome["state"] == "delivered"
 
 
 def test_remote_reference_reports_a_refused_archive_instead_of_claiming_it(

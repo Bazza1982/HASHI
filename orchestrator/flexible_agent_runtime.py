@@ -4691,10 +4691,14 @@ class FlexibleAgentRuntime:
                                 "Hchat reply archived for local runtime '%s' without a turn",
                                 sender_name,
                             )
+                            # The receipt stores the delivery *outcome*, and
+                            # the archive is one: the answer reached the peer's
+                            # session.  The "no turn started" meaning stays in
+                            # the disposition, which the receipt keeps verbatim.
                             return outcome(
                                 True,
                                 "local_reply_archived",
-                                state="archived",
+                                state="delivered",
                             )
                         return outcome(False, "local_agent_not_admitted")
 
