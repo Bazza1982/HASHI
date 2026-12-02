@@ -39,6 +39,44 @@ The batch path reuses exactly what the realtime adapter already resolved:
 
 No second credential store, no separate key file.
 
+## User entry: `/batch`
+
+`orchestrator/commands/batch.py` is the only user-facing entry to this path.
+It is a renderer over `orchestrator/batch_entry.py`, which builds every service
+through `OpenRouterAdapter.create_batch_service()`. There is no second job
+store, no second client and no second credential resolution.
+
+```
+/batch submit [--model <id>] [--effort <tier>] <prompt>
+/batch status <job id>
+/batch results <job id>
+/batch retry <job id>
+/batch list [count]
+/batch models
+```
+
+* **Default model** is the model selected for HERV3. `--model` overrides it for
+  one submission; the value is checked against the catalogue *before* any HTTP
+  call, so a typo never costs a provider round trip.
+* **Submit returns a job id** immediately after the provider accepts the batch.
+  The provider's own batch id is shown by `status`, not used as the handle.
+* **Status shows five buckets, not four**: `queued`, `running`, `completed`,
+  `failed`, and `submission_unconfirmed`. The last one is an unknown outcome
+  (the submission may or may not exist at the provider); folding it into
+  "failed" would invite a duplicate submission and a duplicate bill.
+* **Results** print per-item text and write the whole job record to
+  `<store>/results/<job id>.json`. Nothing is thrown away by the bounded chat
+  reply.
+* **Retry** is offered only for a submission the provider *definitely*
+  rejected (`retryable`). An unconfirmed job is parked on purpose and refuses
+  to be resent.
+* **Cancel is not offered**: the Batch API path in this repository has no
+  cancel call, so the command does not pretend to have one.
+
+Provider failures, refusals and the reasons behind them are rendered, never
+swallowed: a rejected submission shows the provider's message, and a refresh
+that cannot reach the provider keeps the stored record and says why.
+
 ## Job lifecycle
 
 ```

@@ -389,6 +389,7 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
     "standby": _simple(SCOPE_AGENT, "workspace"),
     "wipe": _simple(SCOPE_AGENT, "workspace", danger=True, visible=False),
     "workzone": _simple(SCOPE_AGENT, "workspace"),
+    "batch": _simple(SCOPE_AGENT, "execution"),
     "bg": _simple(SCOPE_AGENT, "execution"),
     "delay": _simple(SCOPE_AGENT, "execution"),
     "queue": _simple(SCOPE_AGENT, "execution"),

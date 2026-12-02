@@ -1,0 +1,400 @@
+"""Native /batch command: submit, inspect and read HERV3 async batches.
+
+The command is a thin renderer over :mod:`orchestrator.batch_entry`, which in
+turn uses the asynchronous path merged in PR #307.  It adds no second job
+store, no second credential path and no second provider client.
+"""
+
+from __future__ import annotations
+
+import html
+
+from orchestrator import ui_language
+from orchestrator.batch_entry import (
+    STATE_COMPLETED,
+    STATE_FAILED,
+    STATE_QUEUED,
+    STATE_RUNNING,
+    BatchEntryError,
+    BatchEntryService,
+    catalogue,
+    is_partial,
+    result_error,
+    result_text,
+    user_state,
+)
+from orchestrator.command_registry import RuntimeCommand
+from orchestrator.command_ui import card_title
+
+RESERVED_SUBCOMMANDS = {
+    "submit",
+    "status",
+    "results",
+    "result",
+    "retry",
+    "list",
+    "ls",
+    "models",
+    "help",
+    "-h",
+    "--help",
+}
+
+#: How many jobs the bare /batch dashboard lists.
+DASHBOARD_JOBS = 8
+#: Default and maximum size of /batch list.
+LIST_DEFAULT = 10
+LIST_MAX = 30
+
+_MODEL_FLAGS = {"--model", "-m"}
+_EFFORT_FLAGS = {"--effort", "-e"}
+
+TITLE_JOBS = "Batch jobs"
+TITLE_MODELS = "Batch models"
+TITLE_JOB = "Batch job"
+TITLE_RESULTS = "Batch results"
+
+
+def tr(key: str, **values) -> str:
+    return ui_language.tr("batch." + key, **values)
+
+
+def _message_text(update) -> str:
+    message = getattr(update, "effective_message", None) or getattr(update, "message", None)
+    return str(getattr(message, "text", "") or "")
+
+
+def _raw_after(update, args) -> str:
+    """Typed text wins; a programmatic caller may only supply parsed args."""
+
+    text = _message_text(update).strip()
+    if text.startswith("/"):
+        head, _sep, tail = text.partition(" ")
+        if head.split("@", 1)[0].lower() == "/batch":
+            return tail.strip() or " ".join(args or []).strip()
+    return " ".join(args or []).strip()
+
+
+def _split(raw: str) -> tuple[str, str]:
+    if not raw:
+        return "dashboard", ""
+    head, _sep, rest = raw.partition(" ")
+    word = head.strip().lower()
+    if word in RESERVED_SUBCOMMANDS:
+        if word in {"-h", "--help"}:
+            return "help", ""
+        if word == "ls":
+            word = "list"
+        if word == "result":
+            word = "results"
+        return word, rest.strip()
+    return "dashboard", ""
+
+
+def _take_value(tail: str) -> tuple[str | None, str]:
+    text = tail.strip()
+    if not text:
+        return None, ""
+    head, _sep, rest = text.partition(" ")
+    return head.strip(), rest.strip()
+
+
+def _flags(raw: str) -> tuple[dict[str, str], str]:
+    """Take leading ``--model`` / ``--effort`` flags off a submit line.
+
+    Only flags ahead of the prompt are parsed, so a prompt that happens to
+    start with a dash after the first word is never silently eaten.
+    """
+
+    options: dict[str, str] = {}
+    rest = raw.strip()
+    while rest.startswith("-"):
+        head, _sep, _tail = rest.partition(" ")
+        word = head.strip()
+        if word in _MODEL_FLAGS:
+            value, rest = _take_value(_tail)
+            if value is None:
+                raise BatchEntryError("invalid_flags", word)
+            options["model"] = value
+        elif word in _EFFORT_FLAGS:
+            value, rest = _take_value(_tail)
+            if value is None:
+                raise BatchEntryError("invalid_flags", word)
+            options["effort"] = value
+        else:
+            break
+        rest = rest.strip()
+    return options, rest
+
+
+async def _send(runtime, update, text: str) -> None:
+    if hasattr(runtime, "_reply_text"):
+        await runtime._reply_text(update, text, parse_mode="HTML")
+        return
+    message = getattr(update, "effective_message", None) or getattr(update, "message", None)
+    if message is not None and hasattr(message, "reply_text"):
+        await message.reply_text(text, parse_mode="HTML")
+        return
+    chat = getattr(update, "effective_chat", None)
+    chat_id = getattr(chat, "id", None)
+    if chat_id is not None and hasattr(runtime, "send_long_message"):
+        await runtime.send_long_message(
+            chat_id, text, request_id="batch-command", purpose="command"
+        )
+
+
+# -- rendering ------------------------------------------------------------
+
+
+def _state_label(job) -> str:
+    bucket = user_state(job)
+    if bucket == STATE_COMPLETED and is_partial(job):
+        return tr("state.completed_partial")
+    return tr(f"state.{bucket}")
+
+
+def _state_icon(job) -> str:
+    bucket = user_state(job)
+    if bucket == STATE_QUEUED:
+        return "⏳"
+    if bucket == STATE_RUNNING:
+        return "🔄"
+    if bucket == STATE_COMPLETED:
+        return "✅"
+    if bucket == STATE_FAILED:
+        return "❌"
+    return "❔"
+
+
+def _when(value) -> str:
+    text = str(value or "").strip()
+    return text[:19].replace("T", " ") if text else "-"
+
+
+def _job_line(job) -> str:
+    return tr(
+        "list.line",
+        state=html.escape(str(_state_label(job))),
+        model=html.escape(str(job.base_model_id or "-")),
+        job_id=html.escape(str(job.job_id)),
+        created=html.escape(_when(job.created_at)),
+    )
+
+
+def _job_card(job, note: str) -> str:
+    lines = [
+        card_title("🧾", TITLE_JOB),
+        tr("job.state", state=html.escape(str(_state_label(job)))),
+        tr("job.model", model=html.escape(str(job.base_model_id or "-"))),
+        tr("job.created", created=html.escape(_when(job.created_at))),
+    ]
+    if job.reasoning_effort:
+        lines.append(tr("job.effort", effort=html.escape(str(job.reasoning_effort))))
+    if job.batch_id:
+        lines.append(tr("job.batch_id", batch_id=html.escape(str(job.batch_id))))
+    if job.error:
+        lines.append(tr("job.error", error=html.escape(str(job.error)[:500])))
+    if note:
+        lines.append(tr("job.note", note=html.escape(str(note)[:300])))
+    return "\n".join(lines)
+
+
+def _results_card(job, note: str, items: list[dict], path: str) -> str:
+    lines = [card_title("📄", TITLE_RESULTS)]
+    lines.append(tr("job.state", state=html.escape(str(_state_label(job)))))
+    if user_state(job) != STATE_COMPLETED:
+        lines.append(tr("results.not_ready", state=html.escape(str(_state_label(job)))))
+        if job.error:
+            lines.append(tr("job.error", error=html.escape(str(job.error)[:500])))
+        if note:
+            lines.append(tr("job.note", note=html.escape(str(note)[:300])))
+        if path:
+            lines.append(tr("results.saved", path=html.escape(path)))
+        return "\n".join(lines)
+    if not items:
+        lines.append(tr("results.none"))
+    for index, item in enumerate(items, 1):
+        failure = result_error(item)
+        if failure:
+            lines.append(
+                tr("results.error_item", index=index, error=html.escape(failure[:300]))
+            )
+            continue
+        text = result_text(item)
+        lines.append(tr("results.item", index=index, chars=len(text)))
+        if text:
+            lines.append(html.escape(text))
+        usage = item.get("usage") or {}
+        if isinstance(usage, dict) and usage:
+            parts = " · ".join(
+                f"{key}={usage[key]}"
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cost")
+                if usage.get(key) is not None
+            )
+            if parts:
+                lines.append(tr("results.usage", usage=html.escape(parts)))
+    if note:
+        lines.append(tr("job.note", note=html.escape(str(note)[:300])))
+    if path:
+        lines.append(tr("results.saved", path=html.escape(path)))
+    return "\n".join(lines)
+
+
+def _models_card() -> str:
+    lines = [card_title("🧠", TITLE_MODELS)]
+    entries = catalogue()
+    if not entries:
+        lines.append(tr("models.empty"))
+        return "\n".join(lines)
+    for entry in entries:
+        lines.append(
+            tr(
+                "models.line",
+                model=html.escape(entry["batch_model_id"]),
+                tiers=html.escape(", ".join(entry["reasoning_efforts"])),
+                default=html.escape(str(entry["default_reasoning_effort"] or "-")),
+            )
+        )
+    lines.extend(["", tr("models.realtime")])
+    return "\n".join(lines)
+
+
+def _error_text(error: BatchEntryError) -> str:
+    """One refusal, rendered.  Values are escaped here, so callers do not."""
+
+    code = error.code
+    detail = str(error.detail or "")
+    if code == "model_unsupported":
+        model, _sep, known = detail.partition("|")
+        return tr("error.model_unsupported", model=html.escape(model), known=html.escape(known))
+    if code == "not_retryable":
+        job_id, _sep, state = detail.partition("|")
+        return tr("error.not_retryable", job_id=html.escape(job_id), state=html.escape(state))
+    if code in {"not_found", "ambiguous"}:
+        return tr(f"error.{code}", job_id=html.escape(detail))
+    if code == "invalid_flags":
+        return tr("error.invalid_flags", flag=html.escape(detail))
+    if code == "provider_unsupported":
+        return tr("error.provider_unsupported", provider=html.escape(detail))
+    if code == "no_key":
+        return tr("error.no_key", provider=html.escape(detail))
+    if code == "effort":
+        return tr("error.effort", detail=html.escape(detail))
+    return tr(f"error.{code}")
+
+
+# -- entry point ----------------------------------------------------------
+
+
+async def batch_command(runtime, update, context) -> None:
+    service = BatchEntryService(runtime)
+    raw = _raw_after(update, getattr(context, "args", None))
+    action, rest = _split(raw)
+    try:
+        if action == "models":
+            await _send(runtime, update, _models_card())
+        elif action == "list":
+            await _send(runtime, update, await _list(service, rest))
+        elif action == "submit":
+            options, prompt = _flags(rest)
+            await _send(runtime, update, await _submit(service, prompt, options))
+        elif action == "status":
+            job, note = await service.refresh(rest)
+            await _send(runtime, update, _job_card(job, note))
+        elif action == "results":
+            job, note, items, path = await service.results(rest)
+            await _send(runtime, update, _results_card(job, note, items, path))
+        elif action == "retry":
+            job, note = await service.retry(rest)
+            head = tr("retried", job_id=html.escape(str(job.job_id)))
+            await _send(runtime, update, head + "\n" + _job_card(job, note))
+        else:
+            await _send(runtime, update, await _dashboard(service))
+    except BatchEntryError as error:
+        await _send(runtime, update, _error_text(error))
+    except Exception as error:  # noqa: BLE001 - the user must see the real reason
+        detail = f"{type(error).__name__}: {error}"[:400]
+        await _send(runtime, update, tr("error.service", detail=html.escape(detail)))
+
+
+async def _dashboard(service: BatchEntryService) -> str:
+    lines = [card_title("🗂", TITLE_JOBS), tr("scope"), "", tr("usage")]
+    try:
+        async with service.opened() as (handle, _target):
+            total = service.total(handle)
+            jobs = service.recent(handle, DASHBOARD_JOBS)
+    except BatchEntryError as error:
+        lines.extend(["", _error_text(error)])
+        return "\n".join(lines)
+    lines.extend(["", card_title("📚", TITLE_JOBS)])
+    if not jobs:
+        lines.append(tr("list.empty"))
+    for job in jobs:
+        lines.append(f"{_state_icon(job)} " + _job_line(job))
+    if total > len(jobs):
+        lines.append(tr("list.more", shown=len(jobs), total=total))
+    return "\n".join(lines)
+
+
+async def _list(service: BatchEntryService, rest: str) -> str:
+    count = LIST_DEFAULT
+    text = str(rest or "").strip()
+    if text.isdigit():
+        count = max(1, min(LIST_MAX, int(text)))
+    lines = [card_title("📚", TITLE_JOBS)]
+    try:
+        async with service.opened() as (handle, _target):
+            total = service.total(handle)
+            jobs = service.recent(handle, count)
+    except BatchEntryError as error:
+        lines.append(_error_text(error))
+        return "\n".join(lines)
+    if not jobs:
+        lines.append(tr("list.empty"))
+        return "\n".join(lines)
+    for job in jobs:
+        lines.append(f"{_state_icon(job)} " + _job_line(job))
+    if total > len(jobs):
+        lines.append(tr("list.more", shown=len(jobs), total=total))
+    return "\n".join(lines)
+
+
+async def _submit(service: BatchEntryService, prompt: str, options: dict[str, str]) -> str:
+    if not prompt.strip():
+        return tr("error.invalid_prompt")
+    job, note = await service.submit(
+        prompt, model=options.get("model"), effort=options.get("effort")
+    )
+    key = "submitted_unconfirmed" if note else "submitted"
+    lines = [
+        tr(
+            key,
+            job_id=html.escape(str(job.job_id)),
+            model=html.escape(str(job.base_model_id or "-")),
+            state=html.escape(str(_state_label(job))),
+        )
+    ]
+    if note:
+        lines.append(tr("unconfirmed_hint"))
+    if job.error:
+        lines.append(tr("job.error", error=html.escape(str(job.error)[:500])))
+    lines.append(tr("submit_hint", job_id=html.escape(str(job.job_id))))
+    return "\n".join(lines)
+
+
+def get_commands():
+    return [
+        RuntimeCommand(
+            "batch",
+            "Submit and read asynchronous batch jobs",
+            batch_command,
+        )
+    ]
+
+
+def get_callbacks():
+    return []
+
+
+__all__ = ["batch_command", "get_callbacks", "get_commands"]
+# HASHI-Fingerprint: hfp_a7b8fdd17468425398da732e43116ed4
