@@ -20,6 +20,23 @@ An agent has its own identity, memory, permissions, and workspace. A
 conversation has its own session and execution history. Switching an engine
 does not make all engines share one native conversation thread.
 
+### When a provider connection drops
+
+On current main, network auto-resume is enabled by default. After an eligible
+provider connection or timeout failure ends a turn, HASHI checks the provider
+starting after five minutes, backing off on repeated failures. The check makes
+an HTTP request without sending credentials, conversation text, or a model
+request. A response below HTTP 500 shows the connection is back; it does not
+prove that authentication or inference will succeed.
+
+When the check succeeds, HASHI gives the Agent one prompt in the affected
+session to inspect what already happened and decide whether to continue.
+It does not replay your original message. A new message, `/stop`, `/new`
+or `/clear` cancels the pending recovery; restarting HASHI also clears it.
+Authentication, quota and invalid-request errors do not start this recovery.
+Set `global.network_auto_resume` to `false` in the instance configuration to
+turn it off.
+
 ## Commands and task control
 
 | Intent | Entry point | Effect |
