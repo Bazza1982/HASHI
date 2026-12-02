@@ -1,0 +1,88 @@
+{
+  "global": {
+    "authorized_id": 0,
+    "instance_id": "HASHI-TRIAL",
+    "display_name": "HASHI Trial",
+    "ui_language": "zh",
+    "api_host": "127.0.0.1",
+    "remote_port": 18767,
+    "workbench_port": 18800,
+    "api_gateway_port": 18801,
+    "persistent_session_v1": true,
+    "native_audio_chat_v1": true,
+    "desktop_enabled": false,
+    "whatsapp": {
+      "enabled": false,
+      "allowed_numbers": []
+    },
+    "default_tools": {
+      "allowed": [
+        "*"
+      ]
+    },
+    "her_providers": {
+      "runtime_policy": "require-packaged",
+      "max_permission_mode": "danger-full-access",
+      "habit_meditation": {
+        "enabled": false
+      },
+      "providers": {
+        "deepseek": {
+          "base_url": "https://api.deepseek.com/v1",
+          "secret": "deepseek_api_key",
+          "models": [
+            "deepseek-flash"
+          ],
+          "fast_model": "deepseek-flash",
+          "status": "stable"
+        }
+      }
+    }
+  },
+  "groups": {
+    "all_active": {
+      "description": "All active trial agents",
+      "members": "@active",
+      "exclude_from_broadcast": []
+    }
+  },
+  "agents": [
+    {
+      "name": "trial",
+      "display_name": "Trial Assistant",
+      "emoji": "\ud83e\udd16",
+      "type": "flex",
+      "workspace_dir": "@home/workspaces/trial",
+      "telegram_token_key": "trial",
+      "is_active": true,
+      "active_backend": "her-v2",
+      "default_mode": "fixed",
+      "access_scope": "drive",
+      "allowed_backends": [
+        {
+          "engine": "her-v2",
+          "model": "deepseek-flash",
+          "effort": "off",
+          "permission_mode": "danger-full-access",
+          "access_scope": "drive",
+          "idle_timeout_sec": 300,
+          "tools": {
+            "allowed": [
+              "*"
+            ]
+          },
+          "her_v2": {
+            "shadow_mode": false,
+            "user_idle_timeout_s": 300,
+            "audit_failure_terminal": "ERROR",
+            "main": {
+              "provider": "deepseek-api",
+              "model": "deepseek-flash",
+              "reasoning": "off"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
