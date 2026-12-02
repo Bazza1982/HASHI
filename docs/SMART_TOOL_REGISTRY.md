@@ -138,8 +138,56 @@ SmartTools is on by default under the default configuration; the block above
 lists the tunable knobs and omitting it does not disable the feature.
 `foreground_timeout_seconds` is an explicit instance safety fuse for one
 foreground subprocess; it is deliberately generous and does not bound a HER
-Turn, stage, Tool loop, or managed background job. When absent, omission of a
-caller timeout retains the no-default-deadline behavior.
+Turn, stage, Tool loop, or managed background job. When it is absent the
+executor still applies its own built-in 300 s foreground fuse (see below); the
+configured value replaces that fuse in either direction.
+
+## Foreground shell deadline and drain receipts (2026-12-02)
+
+An omitted caller `timeout` never means "wait forever". `bash` and `shell`
+resolve their deadline like this, and the receipt records which branch applied:
+
+| Situation | Effective deadline | Receipt |
+| --- | --- | --- |
+| caller passes `timeout` | `min(timeout, timeout_max)` | `timeout_explicit: true`, `timeout_requested_s`, `timeout_effective_s`, `timeout_capped`, `timeout_max_s` |
+| caller omits `timeout` | `min(shell_default_timeout_seconds, timeout_max)` | `timeout_explicit: false`, `timeout_source: "instance_safety_default"`, `timeout_effective_s`, `timeout_max_s` |
+
+`shell_default_timeout_seconds` is `foreground_timeout_seconds` when the
+instance configures it, otherwise the built-in 300 s fuse
+(`_DEFAULT_FOREGROUND_TIMEOUT_SECONDS`). The fuse belongs to the executor, not
+to the Smart Registry policy switch, so switching `smart_registry.enabled` off
+cannot restore an unbounded wait. `timeout_max` caps a caller request and also
+caps the safety default. None of this bounds a HER Turn, an Agent, a Run, a
+stage, a Tool loop or a managed background job: it is one foreground
+subprocess.
+
+### Drain grace
+
+A grandchild that inherited the stdout/stderr handles keeps the pipes from
+reaching EOF after the direct child exits. The drain therefore gets a fixed
+grace of 2 s (`_PIPE_DRAIN_GRACE_SECONDS`); whatever was already read is kept
+and the drain is abandoned rather than holding the call open.
+
+### Receipt fields
+
+| Field | Meaning |
+| --- | --- |
+| `stop_reason` | `completed`, `timeout` or `cancelled`. A cancellation is recorded as `cancelled`, never as `timeout`, so it is never presented as a retryable timeout. |
+| `elapsed_ms` | Wall time from spawn to receipt. |
+| `stdout_bytes` / `stderr_bytes` | Bytes actually captured. |
+| `output_counters` | The executor's own counters for the same call. |
+| `pipe_drain_timed_out` + `pipe_drain_grace_s` | The grace expired before EOF. Present only when it happened. |
+| `pipe_drain_incomplete` + `pipe_read_errors` | A read ended in an error or a cancellation, so the captured text is a fragment, not the whole output. |
+| `deadline_expired_after_exit` | The direct child exited before the deadline and only the drain outlived it. The real exit code and the bytes already read are kept, and the call stays `completed` with incomplete output instead of being reported as a timeout for work that already ran. |
+| `partial_output` | Bounded tail captured whenever the drain did not complete: a timeout, a cancellation, **or a normal exit whose drain was incomplete** (`stop_reason=completed`). `null` when nothing was captured. This field is not a timeout marker; read it alongside `stop_reason`. |
+| `exit_code` | The reaped child's return code, `null` when no child code was observed. |
+
+A normal exit can still ship an incomplete drain: `pipe_drain_incomplete` and
+`deadline_expired_after_exit` exist so a truncated capture is never mistaken
+for the command's full output. That case is also why `partial_output` cannot
+be read as "the call timed out or was cancelled": it is filled for a
+`completed` call whose drain was cut short, and it is `null` when there was no
+tail to keep.
 
 ## Search execution budgets (2026-11-17)
 
