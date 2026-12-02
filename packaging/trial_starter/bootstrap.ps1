@@ -89,8 +89,25 @@ function Wait-Http { param([string]$Url, [int]$Seconds, [string]$Label)
     }
     Fail "$Label did not answer on $Url within ${Seconds}s (logs: $Logs)" 7
 }
+# Windows quotes nothing for us: Start-Process joins an array with spaces, so a
+# user folder with a space arrives split in two. Quote each argument the way
+# CommandLineToArgvW parses it, then hand the process one already-quoted line.
+function ConvertTo-QuotedArgument { param([string]$Value)
+    if ($Value -eq '') { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $sb = New-Object System.Text.StringBuilder; [void]$sb.Append('"'); $slashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '\') { $slashes++; continue }
+        if ($ch -eq '"') { [void]$sb.Append('\' * ($slashes * 2 + 1)); [void]$sb.Append('"'); $slashes = 0; continue }
+        if ($slashes -gt 0) { [void]$sb.Append('\' * $slashes); $slashes = 0 }
+        [void]$sb.Append($ch)
+    }
+    if ($slashes -gt 0) { [void]$sb.Append('\' * ($slashes * 2)) }
+    [void]$sb.Append('"'); $sb.ToString()
+}
 function Start-Hidden { param([string]$File, [string[]]$Arguments, [string]$Tag, [string]$WorkDir = '')
-    $splat = @{ FilePath = $File; PassThru = $true; WindowStyle = 'Hidden'; ArgumentList = $Arguments
+    $line = ($Arguments | ForEach-Object { ConvertTo-QuotedArgument ([string]$_) }) -join ' '
+    $splat = @{ FilePath = $File; PassThru = $true; WindowStyle = 'Hidden'; ArgumentList = $line
         RedirectStandardOutput = (Join-Path $Logs "$Tag.out.log"); RedirectStandardError = (Join-Path $Logs "$Tag.err.log") }
     if ($WorkDir) { $splat['WorkingDirectory'] = $WorkDir }
     $proc = Start-Process @splat
@@ -215,9 +232,17 @@ Say "      agent(s): $($names -join ', '); shared token written for Remote and W
 Step 8 'Starting Remote and waiting for health'
 Remove-Item Env:PYTHONHOME, Env:PYTHONPATH, Env:PYTHONSTARTUP -ErrorAction SilentlyContinue
 $core = Join-Path $Image 'runtime\core\python.exe'; $appRoot = Join-Path $Image 'app\hashi'
-$remote = Start-Hidden $core @('-B', '-m', 'remote', '--host', '127.0.0.1', '--port', "$RemotePort",
-    '--workbench-port', "$BackendPort", '--hashi-root', $Data, '--instance-id', 'HASHI-TRIAL',
-    '--no-tls', '--no-lan-mode') 'remote' $appRoot
+# Remote imports uvicorn, which the stdlib-only Core interpreter does not carry.
+# Launch it from the Functions runtime the way the product does: instance root as
+# cwd, code root on PYTHONPATH, -B so the sealed runtime gains no bytecode.
+$remotePython = Join-Path $Image 'runtime\functions\python.exe'
+if (-not (Test-Path -LiteralPath $remotePython)) { Fail 'the shipped Functions runtime is missing; Remote cannot start' 6 }
+$env:PYTHONPATH = $appRoot
+try {
+    $remote = Start-Hidden $remotePython @('-B', '-m', 'remote', '--host', '127.0.0.1', '--port', "$RemotePort",
+        '--workbench-port', "$BackendPort", '--hashi-root', $Data, '--instance-id', 'HASHI-TRIAL',
+        '--no-tls', '--no-lan-mode') 'remote' $Data
+} finally { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
 $null = Wait-Http "http://127.0.0.1:$RemotePort/health" 180 'remote health'
 Step 9 'Starting the backend and waiting for health'
 $env:BRIDGE_HOME = $Data; $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'; $env:HASHI_WINDOWS_NATIVE_ONLY = '1'

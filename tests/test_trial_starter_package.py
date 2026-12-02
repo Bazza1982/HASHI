@@ -9,8 +9,10 @@ assertable without a customer machine.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -77,9 +79,10 @@ def _run(script: Path, *extra: str) -> subprocess.CompletedProcess[str]:
 def test_package_stays_light() -> None:
     total = sum(path.stat().st_size for path in PACKAGE.iterdir() if path.is_file())
     assert total < 40_000, f"starter package grew to {total} bytes"
-    # Still a two-screen script; the Remote wiring (start + token pairing) is
-    # what moved the bound, not a configuration wizard.
-    assert len(_script().splitlines()) <= 260, "bootstrap must stay a two-screen script"
+    # Still a two-screen script. The Remote wiring (start + token pairing) and
+    # the Windows argument quoting it needs moved the bound; nothing here is a
+    # configuration wizard or an updater.
+    assert len(_script().splitlines()) <= 280, "bootstrap must stay a two-screen script"
 
 
 def test_script_is_ascii_so_a_chinese_console_cannot_garble_it() -> None:
@@ -154,6 +157,62 @@ def test_web_ui_reaches_the_instance_through_remote_with_a_paired_token() -> Non
     # One shared token, read by Remote from the instance and handed to Workbench.
     assert "hashi_remote_shared_token" in script
     assert "HASHI_REMOTE_SHARED_TOKEN" in script
+
+
+def test_remote_runs_from_the_functions_runtime_in_the_instance_root() -> None:
+    script = _script()
+    # Remote imports uvicorn; the stdlib-only Core interpreter does not carry it.
+    # Launch the way the product does: Functions runtime, cwd = instance root,
+    # code root on PYTHONPATH (cwd must equal --hashi-root or Remote refuses).
+    assert "runtime\\functions\\python.exe" in script
+    assert "the shipped Functions runtime is missing" in script
+    assert "$env:PYTHONPATH = $appRoot" in script
+    assert "'--hashi-root', $Data" in script
+    assert "'remote' $Data" in script
+    # The Core interpreter must never be the one that starts Remote.
+    assert "Start-Hidden $core @('-B', '-m', 'remote'" not in script
+
+
+def test_start_hidden_quotes_arguments_so_paths_with_spaces_survive() -> None:
+    script = _script()
+    # Start-Process joins an array with spaces and quotes nothing, so a user
+    # folder like "C:\\Users\\Ann Lee" arrives as two broken arguments.
+    assert "function ConvertTo-QuotedArgument" in script
+    assert "ConvertTo-QuotedArgument ([string]$_)" in script
+    assert "ArgumentList = $line" in script
+    assert "ArgumentList = $Arguments" not in script
+
+
+@WINDOWS_ONLY
+def test_start_hidden_reaches_the_child_with_a_path_that_has_a_space(tmp_path: Path) -> None:
+    script = _script()
+    quote = re.search(r"function ConvertTo-QuotedArgument \{.*?\n\}", script, re.S)
+    start = re.search(r"function Start-Hidden \{.*?\n\}", script, re.S)
+    assert quote and start, "launch helpers missing"
+    spaced = tmp_path / "My Trial Data"
+    spaced.mkdir()
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    probe = tmp_path / "probe.ps1"
+    probe.write_text(
+        quote.group(0)
+        + "\n"
+        + start.group(0)
+        + "\nfunction Say { param([string]$Text, [string]$Color = 'Gray') }\n"
+        + "$Logs = '" + str(logs) + "'\n"
+        + "$p = Start-Hidden '" + sys.executable + "' @('-c', "
+        + "'import sys;print(sys.argv[1])', '" + str(spaced) + "') 'probe'\n"
+        + "$p.WaitForExit()\n"
+        + "Write-Output (Get-Content -LiteralPath (Join-Path $Logs 'probe.out.log') -Raw)\n",
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert str(spaced) in done.stdout, f"child saw {done.stdout!r} / {done.stderr!r}"
 
 
 def test_agent_filter_comes_from_the_shipped_template() -> None:
