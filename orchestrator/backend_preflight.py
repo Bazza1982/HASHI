@@ -137,6 +137,11 @@ class BackendPreflight:
                     True,
                     "connection handled by the Ollama adapter; not gated at startup",
                 )
+            elif engine == "shadow":
+                result[engine] = (
+                    True,
+                    "local shadow inbox bridge; no external binary or API key required",
+                )
             elif canonical_backend_engine(engine) == "her-v2":
                 # ``her-v2`` is the stored identifier of the live HER runtime,
                 # not a removable engine. Every Agent row resolves its own

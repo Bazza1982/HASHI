@@ -27,6 +27,7 @@ _BACKEND_ADAPTER_TARGETS: dict[str, tuple[str, str]] = {
     "ollama-api": ("adapters.ollama_api", "OllamaAdapter"),
     "hli-api": ("adapters.hli_api", "HLIAdapter"),
     "hashi-api": ("adapters.hashi_api", "HashiApiAdapter"),
+    "shadow": ("adapters.shadow_inbox", "ShadowInboxAdapter"),
 }
 
 

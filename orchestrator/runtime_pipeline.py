@@ -1162,7 +1162,23 @@ def begin_queue_item(runtime, item) -> QueueItemStart:
     )
 
 
+def _is_shadow_backend(runtime) -> bool:
+    """Return True when the active backend is the zero-LLM shadow message relay."""
+    cfg = getattr(runtime, "config", None)
+    return str(getattr(cfg, "active_backend", "") or "").strip().lower() == "shadow"
+
+
 async def build_turn_prompt(runtime, item, *, is_bridge_request: bool) -> TurnPrompt:
+    if _is_shadow_backend(runtime):
+        raw_prompt = str(item.prompt or "")
+        return TurnPrompt(
+            effective_prompt=raw_prompt,
+            final_prompt=raw_prompt,
+            extra_sections=[],
+            incremental=False,
+            prompt_audit={"shadow_raw_relay": True},
+            context_warnings=(),
+        )
     effective_prompt = runtime._consume_session_primer(item)
     backend = runtime.backend_manager.current_backend
     request_meta = request_meta_for(runtime, item.request_id)
@@ -3760,10 +3776,13 @@ async def prepare_successful_response(runtime, item, response, *, completion_pat
         visible_text = terminal_text
     else:
         display_text = runtime._strip_transfer_accept_prefix(item, response.text)
-        visible_text = await runtime._apply_memory_plus_to_visible_text(
-            item,
-            display_text or response.text,
-        )
+        if _is_shadow_backend(runtime):
+            visible_text = display_text or response.text
+        else:
+            visible_text = await runtime._apply_memory_plus_to_visible_text(
+                item,
+                display_text or response.text,
+            )
         visible_text = normalize_user_visible_paths(visible_text)
     has_typed_audio = bool(audio_parts(getattr(response, "content", ())))
     diagnostic_fields = backend_diagnostic_fields(response)
@@ -3782,6 +3801,8 @@ async def prepare_successful_response(runtime, item, response, *, completion_pat
     safe_core_raw = (
         terminal_text
         if terminal_text is not None
+        else visible_text
+        if _is_shadow_backend(runtime)
         else extract_memory_plus_update_details(response.text).visible_text
     )
     if visible_text.strip():
@@ -4072,41 +4093,42 @@ def persist_success_memory(
             assistant_text=memory_assistant_text,
             assistant_source=runtime.config.active_backend,
         )
-        runtime._schedule_post_turn_observers(
-            item,
-            memory_user_text,
-            memory_assistant_text,
-            is_bridge_request=is_bridge_request,
-        )
-        try:
-            from orchestrator.context_compaction import (
-                estimate_tokens,
-                schedule_post_turn,
+        if not _is_shadow_backend(runtime):
+            runtime._schedule_post_turn_observers(
+                item,
+                memory_user_text,
+                memory_assistant_text,
+                is_bridge_request=is_bridge_request,
             )
-
-            request_tokens = getattr(runtime, "_context_compaction_prompt_tokens", {})
-            prompt_tokens = int(request_tokens.get(item.request_id) or 0)
-            if prompt_tokens > 0:
-                schedule_post_turn(
-                    runtime,
-                    request_ref=item.request_id,
-                    prompt_tokens=(
-                        prompt_tokens + estimate_tokens(memory_assistant_text)
-                    ),
-                    chat_id=item.chat_id,
-                    deliver_to_telegram=bool(item.deliver_to_telegram),
+            try:
+                from orchestrator.context_compaction import (
+                    estimate_tokens,
+                    schedule_post_turn,
                 )
-        except Exception as exc:
-            runtime.logger.warning(
-                "Post-turn context compaction scheduling failed safely for %s: %s: %s",
-                item.request_id,
-                type(exc).__name__,
-                exc,
-            )
-        finally:
-            request_tokens = getattr(runtime, "_context_compaction_prompt_tokens", None)
-            if isinstance(request_tokens, dict):
-                request_tokens.pop(item.request_id, None)
+
+                request_tokens = getattr(runtime, "_context_compaction_prompt_tokens", {})
+                prompt_tokens = int(request_tokens.get(item.request_id) or 0)
+                if prompt_tokens > 0:
+                    schedule_post_turn(
+                        runtime,
+                        request_ref=item.request_id,
+                        prompt_tokens=(
+                            prompt_tokens + estimate_tokens(memory_assistant_text)
+                        ),
+                        chat_id=item.chat_id,
+                        deliver_to_telegram=bool(item.deliver_to_telegram),
+                    )
+            except Exception as exc:
+                runtime.logger.warning(
+                    "Post-turn context compaction scheduling failed safely for %s: %s: %s",
+                    item.request_id,
+                    type(exc).__name__,
+                    exc,
+                )
+            finally:
+                request_tokens = getattr(runtime, "_context_compaction_prompt_tokens", None)
+                if isinstance(request_tokens, dict):
+                    request_tokens.pop(item.request_id, None)
     if not is_bridge_request:
         handoff_builder = runtime_session.session_handoff_builder(runtime, item=item)
         handoff_builder.append_transcript("user", item.prompt, item.source,

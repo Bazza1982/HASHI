@@ -248,6 +248,22 @@ class FlexibleAgentConfig:
 
         return canonical_agent_md(self.workspace_dir)
 
+def _is_pure_shadow_agent(active_backend: Any, allowed_backends: Any) -> bool:
+    """Return True when an agent is configured solely with the shadow relay backend."""
+    if str(active_backend or "").strip().lower() != "shadow":
+        return False
+    if not isinstance(allowed_backends, list) or not allowed_backends:
+        return False
+    for entry in allowed_backends:
+        if isinstance(entry, dict):
+            engine = str(entry.get("engine") or "").strip().lower()
+        else:
+            engine = str(entry or "").strip().lower()
+        if engine != "shadow":
+            return False
+    return True
+
+
 class ConfigManager:
     def __init__(self, config_path: Path, secrets_path: Path, bridge_home: Path | None = None, *, code_root: Path | None = None):
         module_path = Path(__file__).resolve()
@@ -428,6 +444,11 @@ class ConfigManager:
         for index, original in enumerate(raw_cfg.get("agents", [])):
             if not isinstance(original, dict):
                 raise ValueError(f"Agent row {index} must be an object.")
+            if _is_pure_shadow_agent(
+                original.get("active_backend"),
+                original.get("allowed_backends"),
+            ):
+                continue
             name = str(original.get("name") or f"agent-{index}")
             workspace_raw = original.get("workspace_dir")
             if not workspace_raw:
@@ -812,7 +833,6 @@ class ConfigManager:
             # to the canonical lower-case PCM path.
             a_raw.pop("system_md", None)
             system_md = canonical_agent_md(workspace_dir)
-            load_pcm_document(system_md, workspace_dir=workspace_dir)
             telegram_token_key = resolve_telegram_token_key(
                 a_raw.pop("telegram_token_key", None), name
             )
@@ -823,6 +843,8 @@ class ConfigManager:
             active_backend = registry.migrate_provider_only_active_backend(
                 a_raw.pop("active_backend"), allowed_backends
             )
+            if not _is_pure_shadow_agent(active_backend, allowed_backends):
+                load_pcm_document(system_md, workspace_dir=workspace_dir)
             is_active = a_raw.pop("is_active", True)
             configured_default = a_raw.pop("default_mode", None)
             default_mode = (
