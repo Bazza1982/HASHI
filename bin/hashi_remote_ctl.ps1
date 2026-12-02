@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Position = 0)]
     [ValidateSet("register", "enable", "disable", "unregister", "install", "uninstall", "start", "stop", "restart", "status", "logs", "command", "doctor")]
     [string]$Action = "status",
@@ -119,6 +119,12 @@ function Resolve-RemoteTaskPrincipal {
     $Candidate = $TaskUserId
     $Current = [System.Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $Candidate) {
+        $ExistingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($ExistingTask -and $ExistingTask.Principal -and $ExistingTask.Principal.UserId) {
+            $Candidate = [string]$ExistingTask.Principal.UserId
+        }
+    }
+    if (-not $Candidate) {
         $CurrentSid = [string]$Current.User.Value
         if ($CurrentSid -in @("S-1-5-18", "S-1-5-19", "S-1-5-20")) {
             throw "Remote setup is running as a Windows service account. Pass -TaskUserId for the intended Limited user."
@@ -126,10 +132,18 @@ function Resolve-RemoteTaskPrincipal {
         $Candidate = [string]$Current.Name
     }
     try {
-        $Account = New-Object System.Security.Principal.NTAccount($Candidate)
-        $Sid = [string]$Account.Translate(
-            [System.Security.Principal.SecurityIdentifier]
-        ).Value
+        if ($Candidate -match '^S-1-') {
+            $SidObj = New-Object System.Security.Principal.SecurityIdentifier($Candidate)
+            $Sid = [string]$SidObj.Value
+            $Candidate = [string]$SidObj.Translate(
+                [System.Security.Principal.NTAccount]
+            ).Value
+        } else {
+            $Account = New-Object System.Security.Principal.NTAccount($Candidate)
+            $Sid = [string]$Account.Translate(
+                [System.Security.Principal.SecurityIdentifier]
+            ).Value
+        }
     } catch {
         throw "Could not resolve Remote task principal '$Candidate' to a Windows SID: $($_.Exception.Message)"
     }
