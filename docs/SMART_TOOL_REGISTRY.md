@@ -179,12 +179,15 @@ and the drain is abandoned rather than holding the call open.
 | `pipe_drain_timed_out` + `pipe_drain_grace_s` | The grace expired before EOF. Present only when it happened. |
 | `pipe_drain_incomplete` + `pipe_read_errors` | A read ended in an error or a cancellation, so the captured text is a fragment, not the whole output. |
 | `deadline_expired_after_exit` | The direct child exited before the deadline and only the drain outlived it. The real exit code and the bytes already read are kept, and the call stays `completed` with incomplete output instead of being reported as a timeout for work that already ran. |
-| `partial_output` | Bounded tail captured on a timeout or a cancellation whose drain was incomplete. |
+| `partial_output` | Bounded tail captured whenever the drain did not complete: a timeout, a cancellation, **or a normal exit whose drain was incomplete** (`stop_reason=completed`). `null` when nothing was captured. This field is not a timeout marker; read it alongside `stop_reason`. |
 | `exit_code` | The reaped child's return code, `null` when no child code was observed. |
 
 A normal exit can still ship an incomplete drain: `pipe_drain_incomplete` and
 `deadline_expired_after_exit` exist so a truncated capture is never mistaken
-for the command's full output.
+for the command's full output. That case is also why `partial_output` cannot
+be read as "the call timed out or was cancelled": it is filled for a
+`completed` call whose drain was cut short, and it is `null` when there was no
+tail to keep.
 
 ## Search execution budgets (2026-11-17)
 
