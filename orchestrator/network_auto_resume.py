@@ -13,9 +13,13 @@ simply clears everything.  Any human intervention cancels the slot.
 
 Two boundaries keep the mechanism honest:
 
-* The recovery prompt continues the Session the failed Run belonged to.  It is
-  never routed back to the shared primary conversation, and it stops instead of
-  guessing when that Session is gone.
+* The recovery prompt continues the Session the failed Run belonged to, in the
+  same context generation.  It is never routed back to the shared primary
+  conversation, and it stops instead of guessing when that Session is gone or
+  was reset (``/clear``) while the timer waited.
+* A prompt a human overrode before it could run is fenced durably, not merely
+  withdrawn: the Worker claims straight off the queue, so a queued-then-removed
+  prompt could otherwise still reach the provider.
 * One failing episode buys at most one recovery prompt.  A recovery turn that
   fails again with the same network class does not arm a second chain, so a
   provider outage cannot buy a model turn every backoff tier.
@@ -29,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -96,6 +101,10 @@ class _Slot:
     session_surface: str | None = None
     session_channel_key: str | None = None
     owner_id: str | None = None
+    # Context generation of the failed Run: a ``/clear`` between the failure
+    # and the recovery must stop the prompt instead of landing in the new
+    # context (see ``_session_metadata``).
+    context_generation: int | None = None
     deliver_to_telegram: bool = True
     code: str = ""
     armed_at: float = 0.0
@@ -203,7 +212,21 @@ def _session_metadata(item: Any) -> dict[str, Any]:
     owner = _clean_text(_item_field(item, "owner_id"))
     if owner:
         metadata["owner_id"] = owner
+    generation = _context_generation(item)
+    if generation is not None:
+        # Admission refuses the prompt when the Session moved to another
+        # context (``/clear``), instead of delivering the old notice into a
+        # conversation that never saw the failed work.
+        metadata["session_context_generation"] = generation
     return metadata
+
+
+def _context_generation(item: Any) -> int | None:
+    value = _item_field(item, "context_generation")
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_recovery_request(item: Any) -> bool:
@@ -213,55 +236,95 @@ def _is_recovery_request(item: Any) -> bool:
     return bool(metadata.get(RECOVERY_METADATA_KEY))
 
 
-def _probe_url(runtime: Any) -> str | None:
-    url = str(getattr(_config(runtime), "openrouter_url", "") or "").strip()
+def _usable_endpoint(value: Any) -> str | None:
+    url = str(value or "").strip()
     if not url:
         return None
     try:
         parsed = urllib.parse.urlsplit(url)
     except ValueError:
         return None
-    if not parsed.scheme or not parsed.hostname:
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         return None
     return url
 
 
-def _probe_tls_context() -> Any:
-    """Ask "can this target answer over TLS", not "is its cert trusted".
+def _agent_endpoint(runtime: Any) -> str | None:
+    """The endpoint this Agent's own adapter was configured with."""
 
-    A certificate the machine does not trust never arms this timer (trust
-    failures are their own reported error), so the probe deliberately does not
-    let chain validation turn a reachable host into an outage.
+    extra = getattr(getattr(runtime, "config", None), "extra", None)
+    if not isinstance(extra, Mapping):
+        return None
+    for key in ("chat_completions_url", "base_url"):
+        url = _usable_endpoint(extra.get(key))
+        if url is not None:
+            return url
+    return None
+
+
+def _her_v3_endpoint(runtime: Any) -> str | None:
+    """The instance Provider the Agent is currently routed to, if any."""
+
+    manager = getattr(runtime, "backend_manager", None)
+    getter = getattr(manager, "get_her_v3_target", None)
+    if not callable(getter):
+        return None
+    try:
+        target = getter()
+    except Exception:  # not on HERV3, or not configured yet
+        return None
+    provider = str(
+        getattr(target, "provider_id", "") or getattr(target, "provider", "") or ""
+    ).strip()
+    if not provider:
+        return None
+    raw = getattr(_config(runtime), "her_providers", None)
+    providers = raw.get("providers") if isinstance(raw, Mapping) else None
+    if not isinstance(providers, Mapping):
+        return None
+    wanted = provider.casefold()
+    for name, profile in providers.items():
+        if str(name).strip().casefold() != wanted or not isinstance(profile, Mapping):
+            continue
+        return _usable_endpoint(profile.get("base_url"))
+    return None
+
+
+def _probe_urls(runtime: Any) -> list[str]:
+    """Every endpoint the failed turn could actually have been talking to.
+
+    The old probe only read the instance-wide ``openrouter_url``, so a failure
+    of an Agent whose adapter points at its own endpoint was "recovered" as
+    soon as *another* provider answered.
     """
 
-    try:
-        import ssl
+    candidates = (
+        _agent_endpoint(runtime),
+        _her_v3_endpoint(runtime),
+        _usable_endpoint(getattr(_config(runtime), "openrouter_url", "")),
+    )
+    urls: list[str] = []
+    for url in candidates:
+        if url is not None and url not in urls:
+            urls.append(url)
+    return urls
 
-        return ssl._create_unverified_context()
-    except Exception:  # pragma: no cover - ssl is always importable
-        return None
 
-
-def _probe(runtime: Any) -> bool:
-    """Zero-token reachability check against the configured provider target.
+def _probe_target(url: str) -> bool:
+    """Ask one target whether it answers right now.
 
     A bare TCP connect only proves the port accepts sockets: a stalled TLS
-    handshake or a dead HTTP layer still looks "up", which is what made the
-    old probe report recovery for a provider that was still broken.  The probe
-    therefore performs a real request and accepts any HTTP answer (including
-    4xx/5xx) as proof that the connection, TLS and response path are back.
+    handshake or a dead HTTP layer still looks "up".  The probe therefore
+    performs a real request and accepts any HTTP answer below 5xx as proof
+    that the connection, TLS and response path are back.  Chain validation
+    stays on: a certificate this machine rejects is not a recovered provider.
     """
 
-    url = _probe_url(runtime)
-    if url is None:
-        return False
     request = urllib.request.Request(
         url, method="GET", headers={"User-Agent": "HASHI-network-probe"}
     )
     try:
-        with urllib.request.urlopen(
-            request, timeout=PROBE_TIMEOUT_S, context=_probe_tls_context()
-        ):
+        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_S):
             return True
     except urllib.error.HTTPError as exc:
         # An answer proves the connection, TLS and HTTP layers are back.  A
@@ -269,6 +332,15 @@ def _probe(runtime: Any) -> bool:
         return int(getattr(exc, "code", 0) or 0) < 500
     except (urllib.error.URLError, OSError, ValueError):
         return False
+
+
+def _probe(runtime: Any) -> bool:
+    """Report recovery only when every candidate endpoint answers."""
+
+    urls = _probe_urls(runtime)
+    if not urls:
+        return False
+    return all([_probe_target(url) for url in urls])
 
 
 async def _probe_async(runtime: Any) -> bool:
@@ -368,24 +440,77 @@ async def _withdraw(runtime: Any, slot: _Slot, request_id: str) -> None:
     )
 
 
+async def _fence_recovery(runtime: Any, slot: _Slot, request_id: str) -> bool:
+    """Make a prompt a human already overrode impossible to execute.
+
+    Withdrawing from the ready queue alone loses the race: the Worker claims
+    items straight off the SessionQueue, so a prompt admitted after the cancel
+    could already be claimed.  Fencing the Run durably — the same exact
+    cancellation ``/stop`` uses — leaves the Run in a terminal state, and
+    ``mark_request_running`` refuses a Run that is no longer ``queued``.  So
+    the provider is never called, even when the executor got there first.
+    """
+
+    from orchestrator import runtime_cancel, runtime_session
+
+    try:
+        store = runtime_session.ensure_store(runtime)
+        run = store.get_run_by_request(
+            request_id, agent_id=str(getattr(runtime, "name", "") or "") or None
+        )
+        owner = runtime_session.owner_id(runtime, slot.owner_id)
+        outcome = await runtime_cancel.cancel_session_run(
+            runtime,
+            owner_id=owner,
+            session_id=str(run["session_id"]),
+            run_id=str(run["run_id"]),
+            request_id=str(request_id),
+            reason="network_auto_resume_cancelled",
+        )
+    except Exception as exc:  # never let the cleanup break the runtime
+        logger.warning(
+            "Network auto-resume could not fence its recovery prompt for %s "
+            "(%s): %s: %s",
+            slot.agent,
+            request_id,
+            type(exc).__name__,
+            exc,
+        )
+        return False
+    logger.info(
+        "Network auto-resume fenced recovery prompt %s for %s after human "
+        "intervention (status=%s, terminal=%s)",
+        request_id,
+        slot.agent,
+        (outcome or {}).get("status"),
+        (outcome or {}).get("terminal"),
+    )
+    return True
+
+
 async def _deliver_recovery(runtime: Any, slot: _Slot) -> None:
     """Queue the recovery prompt while staying cancellable the whole time.
 
     The slot is only released once the enqueue finished: a human message that
-    arrives during the asynchronous admission must still find it, and if it
-    did, the prompt that landed after that message is withdrawn.
+    arrives during the asynchronous admission must still find it, and the
+    prompt that landed after that message is fenced so it can never run.
     """
 
     slot.delivering = True
     request_id: str | None = None
     try:
+        if slot.cancelled:
+            # The human overrode the outage while the probe was still running:
+            # do not let the prompt become admissible in the first place.
+            return
         request_id = await _inject_recovery(runtime, slot)
     finally:
         slot.delivering = False
         if current(runtime) is slot:
             setattr(runtime, SLOT_ATTR, None)
     if request_id is not None and slot.cancelled:
-        await _withdraw(runtime, slot, request_id)
+        if not await _fence_recovery(runtime, slot, request_id):
+            await _withdraw(runtime, slot, request_id)
     elif request_id is not None:
         logger.info(
             "Network auto-resume queued recovery prompt for %s (%s, session=%s)",
@@ -460,6 +585,7 @@ async def arm(runtime: Any, item: Any, failure_fields: Any) -> bool:
         session_surface=_clean_text(_item_field(item, "session_surface")),
         session_channel_key=_clean_text(_item_field(item, "session_channel_key")),
         owner_id=_clean_text(_item_field(item, "owner_id")),
+        context_generation=_context_generation(item),
         deliver_to_telegram=bool(_item_field(item, "deliver_to_telegram")),
         code=str((failure_fields or {}).get("error_code") or ""),
         armed_at=time.monotonic(),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import urllib.error
 from types import SimpleNamespace
 
 import pytest
@@ -22,8 +23,10 @@ class _Item:
         owner_id: str = "user:123",
         request_metadata: dict | None = None,
         deliver_to_telegram: bool = False,
+        context_generation: int | None = None,
     ):
         self.chat_id = chat_id
+        self.context_generation = context_generation
         self.session_id = session_id
         self.prompt = prompt
         self.session_surface = session_surface
@@ -34,12 +37,32 @@ class _Item:
 
 
 class FakeRuntime:
-    def __init__(self, *, enabled: bool = True, enqueue=None) -> None:
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        enqueue=None,
+        config_extra: dict | None = None,
+        her_providers: dict | None = None,
+        her_v3_provider: str | None = None,
+        session_store=None,
+    ) -> None:
         self.name = "tester"
         self.global_config = SimpleNamespace(
             network_auto_resume=enabled,
             openrouter_url="https://provider.invalid/api/v1/chat/completions",
+            her_providers=her_providers,
         )
+        self.config = SimpleNamespace(extra=dict(config_extra or {}))
+        self.backend_manager = None
+        if her_v3_provider is not None:
+            self.backend_manager = SimpleNamespace(
+                get_her_v3_target=lambda: SimpleNamespace(
+                    provider=her_v3_provider, provider_id=her_v3_provider
+                )
+            )
+        if session_store is not None:
+            self.session_store = session_store
         self.notices: list[str] = []
         # ``attempts`` records every admission call, ``injected`` only the ones
         # the runtime actually accepted.
@@ -469,4 +492,215 @@ def test_failure_and_intervention_hooks_are_wired():
         assert "network_auto_resume.cancel(" in inspect.getsource(
             getattr(runtime_cls, name)
         )
+def _open_store(tmp_path):
+    from orchestrator.session_store import SessionStore
+
+    store = SessionStore(tmp_path / "state" / "sessions.sqlite3", instance_id="HASHI")
+    session = store.create_session(owner_id="user:123", agent_id="tester")
+    return store, str(session["session_id"])
+
+
+def test_human_override_fences_the_queued_recovery_run(monkeypatch, tmp_path):
+    """P1-1: a prompt admitted after the cancel can never reach the provider.
+
+    The Worker claims straight off the SessionQueue, so withdrawing from the
+    ready queue alone loses the race.  The fence is durable: the Run ends in a
+    terminal state and ``mark_request_running`` -- the claim the executor
+    performs -- refuses it, so the provider is never called.
+    """
+
+    _install_sleep(monkeypatch)
+    _install_probes(monkeypatch, [True])
+    store, session_id = _open_store(tmp_path)
+
+    async def already_taken(*args, **kwargs):
+        # The executor took the item off the queue itself: nothing is left to
+        # withdraw, so only the durable fence can still stop the prompt.
+        return None
+
+    monkeypatch.setattr(runtime_pending, "take_ready_exact", already_taken)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    entries: list[dict] = []
+
+    async def enqueue_then_wait(runtime, entry):
+        entries.append(entry)
+        store.accept_run(
+            session_id=session_id,
+            owner_id="user:123",
+            agent_id="tester",
+            request_id="req-late",
+            text=entry["text"],
+            source=entry["source"],
+            idempotency_key="req-late",
+        )
+        started.set()
+        await release.wait()
+        return "req-late"
+
+    runtime = FakeRuntime(enqueue=enqueue_then_wait, session_store=store)
+
+    async def scenario():
+        await nar.arm(
+            runtime,
+            _Item(session_id=session_id),
+            {"error_code": "PROVIDER_CONNECTION_FAILED"},
+        )
+        task = nar.current(runtime).task
+        await asyncio.wait_for(started.wait(), timeout=5)
+        assert nar.cancel(runtime, reason="new_message") is True
+        release.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    asyncio.run(scenario())
+
+    assert len(entries) == 1
+    run = store.get_run_by_request("req-late", agent_id="tester")
+    assert run["state"] == "stopped"
+    # The executor's claim is refused: no attempt starts, so no provider call.
+    assert store.mark_request_running("req-late", worker_id="worker-1") is None
+
+
+def test_recovery_prompt_is_pinned_to_the_failed_context_generation(monkeypatch, tmp_path):
+    """P2: the prompt carries the failed Run's context generation."""
+
+    _install_sleep(monkeypatch)
+    _install_probes(monkeypatch, [True])
+    store, session_id = _open_store(tmp_path)
+    runtime = FakeRuntime(session_store=store)
+
+    async def scenario():
+        await nar.arm(
+            runtime,
+            _Item(session_id=session_id, context_generation=1),
+            {"error_code": "PROVIDER_CONNECTION_FAILED"},
+        )
+        await asyncio.wait_for(nar.current(runtime).task, timeout=5)
+
+    asyncio.run(scenario())
+
+    assert runtime.injected[0]["metadata"]["session_context_generation"] == 1
+
+
+def test_recovery_prompt_does_not_invent_a_generation(monkeypatch):
+    """Without a known generation the prompt stays un-pinned, not guessed."""
+
+    _install_sleep(monkeypatch)
+    _install_probes(monkeypatch, [True])
+    runtime = FakeRuntime()
+
+    async def scenario():
+        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
+        await asyncio.wait_for(nar.current(runtime).task, timeout=5)
+
+    asyncio.run(scenario())
+
+    assert "session_context_generation" not in runtime.injected[0]["metadata"]
+
+
+def test_admission_refuses_a_prompt_from_another_context_generation(tmp_path):
+    """A cleared Session stops the prompt instead of reading it as new work."""
+
+    from orchestrator.session_store import SessionConflict
+
+    store, session_id = _open_store(tmp_path)
+
+    def accept(request_id: str, generation: int):
+        return store.accept_run(
+            session_id=session_id,
+            owner_id="user:123",
+            agent_id="tester",
+            request_id=request_id,
+            text="recovery",
+            source=nar.RECOVERY_SOURCE,
+            idempotency_key=request_id,
+            expected_context_generation=generation,
+        )
+
+    accept("req-same", 1)
+    # The Session is cleared while the timer waits: generation 1 -> 2.
+    with store._lock, store._connection() as connection:
+        connection.execute(
+            "UPDATE sessions SET context_generation=2 WHERE session_id=?",
+            (session_id,),
+        )
+    with pytest.raises(SessionConflict):
+        accept("req-stale", 1)
+    accept("req-current", 2)
+
+
+def _install_target_probe(monkeypatch, answers: dict):
+    seen: list[dict] = []
+
+    class _Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(request, timeout=None, context=None):
+        if isinstance(request, str):
+            url = request
+        else:
+            url = request.full_url
+        seen.append({"url": url, "timeout": timeout, "context": context})
+        if answers.get(url) is True:
+            return _Response()
+        raise urllib.error.URLError("unreachable")
+
+    monkeypatch.setattr(nar.urllib.request, "urlopen", fake_urlopen)
+    return seen
+
+
+def test_probe_follows_the_agent_own_provider_endpoint(monkeypatch):
+    """P1-2: a different provider answering is not this Agent recovering."""
+
+    agent_url = "https://agent-provider.invalid/v1/chat/completions"
+    default_url = "https://provider.invalid/api/v1/chat/completions"
+    seen = _install_target_probe(monkeypatch, {default_url: True})
+    runtime = FakeRuntime(config_extra={"chat_completions_url": agent_url})
+
+    assert nar._probe(runtime) is False
+    assert [entry["url"] for entry in seen] == [agent_url, default_url]
+
+
+def test_probe_covers_the_herv3_instance_provider(monkeypatch):
+    provider_url = "https://relay.invalid/api/v1"
+    default_url = "https://provider.invalid/api/v1/chat/completions"
+    seen = _install_target_probe(monkeypatch, {provider_url: True, default_url: True})
+    runtime = FakeRuntime(
+        her_v3_provider="relay_cloud",
+        her_providers={"providers": {"relay_cloud": {"base_url": provider_url}}},
+    )
+
+    assert nar._probe(runtime) is True
+    assert [entry["url"] for entry in seen] == [provider_url, default_url]
+
+
+def test_probe_keeps_certificate_validation_on(monkeypatch):
+    """A certificate this machine rejects is not a recovered provider."""
+
+    seen = _install_target_probe(
+        monkeypatch, {"https://provider.invalid/api/v1/chat/completions": True}
+    )
+
+    assert nar._probe(FakeRuntime()) is True
+    assert seen[0]["context"] is None
+
+
+def test_probe_requires_every_candidate_to_answer(monkeypatch):
+    agent_url = "https://agent-provider.invalid/v1"
+    default_url = "https://provider.invalid/api/v1/chat/completions"
+    seen = _install_target_probe(monkeypatch, {agent_url: True, default_url: True})
+    runtime = FakeRuntime(config_extra={"base_url": agent_url})
+
+    assert nar._probe(runtime) is True
+    assert [entry["url"] for entry in seen] == [agent_url, default_url]
+
+
+# HASHI-Fingerprint: hfp_955659a1f58749e293ae68407b867233
 # HASHI-Fingerprint: hfp_6e2c328c2c604d8489866fcce96c3e4f
