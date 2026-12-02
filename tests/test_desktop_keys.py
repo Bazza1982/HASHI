@@ -149,3 +149,41 @@ def test_an_extended_key_is_pressed_as_its_own_position():
         (0x47, 0x0008 | 0x0001),
         (0x47, 0x0008),
     ]
+
+
+def test_a_normal_release_and_a_reset_emit_the_same_key_identity():
+    """Reset must release what key_down pressed, not a fixed virtual key."""
+    via_up = _injector()
+    via_up.inject({"kind": "key_down", "key": "Semicolon", **FRAME})
+    via_up.inject({"kind": "key_up", "key": "Semicolon", **FRAME})
+
+    via_reset = _injector()
+    via_reset.inject({"kind": "key_down", "key": "Semicolon", **FRAME})
+    via_reset.reset()
+
+    assert via_up.win32.sent[-1] == via_reset.win32.sent[-1]
+    assert via_up.win32.sent[-1]["scan"] == 0x27 and via_up.win32.sent[-1]["vk"] == 0
+
+
+def test_blurring_while_a_key_is_held_releases_that_physical_key():
+    """Focus loss on a held letter stays on the pressed scan code."""
+    instance = _injector()
+    instance.inject({"kind": "key_down", "key": "KeyY", **FRAME})
+    pressed = instance.win32.sent[-1]
+
+    instance.reset()  # blur -> the surface sends one reset
+
+    released = instance.win32.sent[-1]
+    assert (released["scan"], released["vk"]) == (0x15, 0)
+    assert released["flags"] == pressed["flags"] | 0x0002
+    assert instance.keys == set()
+
+
+def test_reset_keeps_the_virtual_key_for_abstract_keys():
+    """A key with no physical position has nothing to scan: release by VK."""
+    instance = _injector()
+    instance.inject({"kind": "key_down", "key": "Process", **FRAME})
+    instance.reset()
+    released = instance.win32.sent[-1]
+    assert (released["vk"], released["scan"]) == (0xE5, 0)
+    assert released["flags"] == 0x0002

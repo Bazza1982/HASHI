@@ -198,6 +198,31 @@ class NativeDesktop:
         error.winerror = winerror
         return error
 
+    def _key_event(self, key, *, pressed):
+        """One key event; press, release and reset share this identity.
+
+        A physical keyboard reports a position, not a character: the adapter
+        forwards the scan code from ``KeyboardEvent.code`` so the remote layout
+        and its input method decide what the key means. Deriving the scan from a
+        fixed virtual key would make every layout behave like the one this host
+        happens to run. Reset must reuse this identity, otherwise focus loss
+        releases a different key than the one still held down and the eventual
+        ``key_up`` is dropped as unknown.
+        """
+        w = self.win32
+        keyup = 0 if pressed else w.KEYEVENTF_KEYUP
+        physical, extended = key_scan(key)
+        if physical:
+            flags = w.KEYEVENTF_SCANCODE | keyup
+            if extended:
+                flags |= w.KEYEVENTF_EXTENDEDKEY
+            return w._keyboard_input(scan=physical, flags=flags)
+        # Abstract keys (no physical position) keep the virtual key.
+        vk, extended = key_code(key)
+        if extended:
+            keyup |= w.KEYEVENTF_EXTENDEDKEY
+        return w._keyboard_input(vk=vk, flags=keyup)
+
     def inject(self, event):
         """Input is called under the controller lock; only its keys are released."""
         w, kind = self.win32, event["kind"]
@@ -226,21 +251,8 @@ class NativeDesktop:
             elif kind in {"key_down", "key_up"}:
                 key = event["key"]
                 if kind == "key_up" and key not in self.keys: return
-                vk, extended = key_code(key)
                 if kind == "key_down": self.keys.add(key)
-                # A physical keyboard reports a position, not a character: the
-                # adapter forwards the scan code from ``KeyboardEvent.code`` so
-                # the remote layout and its input method decide what the key
-                # means. Deriving the scan from a fixed virtual key would make
-                # every layout behave like the one this host happens to run.
-                physical, extended = key_scan(key)
-                keyup = w.KEYEVENTF_KEYUP if kind == "key_up" else 0
-                if physical:
-                    flags = w.KEYEVENTF_SCANCODE | keyup | (w.KEYEVENTF_EXTENDEDKEY if extended else 0)
-                    w._send_inputs([w._keyboard_input(scan=physical, flags=flags)])
-                else:
-                    # Abstract keys (no physical position) keep the virtual key.
-                    w._send_inputs([w._keyboard_input(vk=vk, flags=keyup | (1 if extended else 0))])
+                w._send_inputs([self._key_event(key, pressed=kind == "key_down")])
                 if kind == "key_up": self.keys.discard(key)
             elif kind == "text":
                 if not event["text"] or self._replace_richedit_text(event["text"]):
@@ -344,8 +356,9 @@ class NativeDesktop:
     def reset(self):
         # Never call legacy reset_input_state(), which releases unowned input.
         for key in tuple(self.keys):
-            vk, extended = key_code(key)
-            self.win32._send_inputs([self.win32._keyboard_input(vk=vk, flags=2 | (1 if extended else 0))])
+            # Same encoding as a normal key_up: a release must hit the key that
+            # is actually held, or a non-QWERTY remote layout stays stuck.
+            self.win32._send_inputs([self._key_event(key, pressed=False)])
             self.keys.discard(key)
         for button in tuple(self.buttons):
             flag = {"left": 4, "right": 16, "middle": 64}[button]
