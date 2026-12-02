@@ -45,6 +45,7 @@ class FakeRuntime:
         config_extra: dict | None = None,
         her_providers: dict | None = None,
         her_v3_provider: str | None = None,
+        active_backend: str | None = None,
         session_store=None,
     ) -> None:
         self.name = "tester"
@@ -53,7 +54,11 @@ class FakeRuntime:
             openrouter_url="https://provider.invalid/api/v1/chat/completions",
             her_providers=her_providers,
         )
-        self.config = SimpleNamespace(extra=dict(config_extra or {}))
+        self.config = SimpleNamespace(
+            extra=dict(config_extra or {}),
+            active_backend=active_backend,
+            allowed_backends=[],
+        )
         self.backend_manager = None
         if her_v3_provider is not None:
             self.backend_manager = SimpleNamespace(
@@ -656,29 +661,45 @@ def _install_target_probe(monkeypatch, answers: dict):
     return seen
 
 
-def test_probe_follows_the_agent_own_provider_endpoint(monkeypatch):
-    """P1-2: a different provider answering is not this Agent recovering."""
+def test_probe_asks_only_the_provider_that_served_the_failed_run(monkeypatch):
+    """An unrelated Provider being down must not hold the wait hostage."""
 
+    provider_url = "https://relay.invalid/api/v1"
     agent_url = "https://agent-provider.invalid/v1/chat/completions"
     default_url = "https://provider.invalid/api/v1/chat/completions"
-    seen = _install_target_probe(monkeypatch, {default_url: True})
-    runtime = FakeRuntime(config_extra={"chat_completions_url": agent_url})
-
-    assert nar._probe(runtime) is False
-    assert [entry["url"] for entry in seen] == [agent_url, default_url]
-
-
-def test_probe_covers_the_herv3_instance_provider(monkeypatch):
-    provider_url = "https://relay.invalid/api/v1"
-    default_url = "https://provider.invalid/api/v1/chat/completions"
-    seen = _install_target_probe(monkeypatch, {provider_url: True, default_url: True})
+    seen = _install_target_probe(monkeypatch, {provider_url: True})
     runtime = FakeRuntime(
+        active_backend="her-v2",
         her_v3_provider="relay_cloud",
         her_providers={"providers": {"relay_cloud": {"base_url": provider_url}}},
+        config_extra={"chat_completions_url": agent_url},
     )
 
     assert nar._probe(runtime) is True
-    assert [entry["url"] for entry in seen] == [provider_url, default_url]
+    # Only the failed run's own Provider is asked: neither the Agent-level
+    # endpoint nor the instance default can block or fake this recovery.
+    assert [entry["url"] for entry in seen] == [provider_url]
+    assert default_url not in [entry["url"] for entry in seen]
+
+
+def test_probe_refuses_recovery_when_the_actual_provider_is_still_down(monkeypatch):
+    """Another endpoint answering is not this Run's Provider recovering."""
+
+    provider_url = "https://relay.invalid/api/v1"
+    agent_url = "https://agent-provider.invalid/v1/chat/completions"
+    default_url = "https://provider.invalid/api/v1/chat/completions"
+    seen = _install_target_probe(
+        monkeypatch, {agent_url: True, default_url: True}
+    )
+    runtime = FakeRuntime(
+        active_backend="her-v2",
+        her_v3_provider="relay_cloud",
+        her_providers={"providers": {"relay_cloud": {"base_url": provider_url}}},
+        config_extra={"chat_completions_url": agent_url},
+    )
+
+    assert nar._probe(runtime) is False
+    assert [entry["url"] for entry in seen] == [provider_url]
 
 
 def test_probe_keeps_certificate_validation_on(monkeypatch):
@@ -692,14 +713,40 @@ def test_probe_keeps_certificate_validation_on(monkeypatch):
     assert seen[0]["context"] is None
 
 
-def test_probe_requires_every_candidate_to_answer(monkeypatch):
+def test_probe_follows_the_agent_own_endpoint_and_ignores_the_default(monkeypatch):
+    """A non-HERV3 Agent is only recovered by its own adapter's Provider."""
+
     agent_url = "https://agent-provider.invalid/v1"
     default_url = "https://provider.invalid/api/v1/chat/completions"
     seen = _install_target_probe(monkeypatch, {agent_url: True, default_url: True})
-    runtime = FakeRuntime(config_extra={"base_url": agent_url})
+    runtime = FakeRuntime(config_extra={"base_url": agent_url}, active_backend="openai-compatible-api")
 
     assert nar._probe(runtime) is True
-    assert [entry["url"] for entry in seen] == [agent_url, default_url]
+    assert [entry["url"] for entry in seen] == [agent_url]
+
+
+def test_arming_pins_the_provider_of_the_failed_run(monkeypatch):
+    """The identity is captured when the failure is handled, not guessed later."""
+
+    _install_sleep(monkeypatch)
+    _install_probes(monkeypatch, [True])
+    provider_url = "https://relay.invalid/api/v1"
+    runtime = FakeRuntime(
+        active_backend="her-v2",
+        her_v3_provider="relay_cloud",
+        her_providers={"providers": {"relay_cloud": {"base_url": provider_url}}},
+        config_extra={"chat_completions_url": "https://elsewhere.invalid/v1"},
+    )
+
+    async def scenario():
+        await nar.arm(runtime, _Item(), {"error_code": "PROVIDER_CONNECTION_FAILED"})
+        slot = nar.current(runtime)
+        assert slot is not None
+        assert slot.provider == "relay_cloud"
+        assert slot.probe_url == provider_url
+        await asyncio.wait_for(slot.task, timeout=5)
+
+    asyncio.run(scenario())
 
 
 # HASHI-Fingerprint: hfp_955659a1f58749e293ae68407b867233

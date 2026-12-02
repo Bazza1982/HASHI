@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orchestrator import ui_language
+from orchestrator.flexible_backend_registry import HER_V2_ENGINE
 
 logger = logging.getLogger("BridgeU.Orchestrator")
 
@@ -107,6 +108,11 @@ class _Slot:
     context_generation: int | None = None
     deliver_to_telegram: bool = True
     code: str = ""
+    # The Provider this Run was routed to and the endpoint its probe asks.
+    # Resolved once, when the failure is handled: recovery is only ever a
+    # statement about this one Provider.
+    provider: str = ""
+    probe_url: str = ""
     armed_at: float = 0.0
     tier: int = 0
     task: Any = None
@@ -249,40 +255,29 @@ def _usable_endpoint(value: Any) -> str | None:
     return url
 
 
-def _agent_endpoint(runtime: Any) -> str | None:
-    """The endpoint this Agent's own adapter was configured with."""
+@dataclass(frozen=True)
+class _ProbeTarget:
+    """The one Provider the failed Run was talking to, and its endpoint."""
 
-    extra = getattr(getattr(runtime, "config", None), "extra", None)
-    if not isinstance(extra, Mapping):
-        return None
-    for key in ("chat_completions_url", "base_url"):
-        url = _usable_endpoint(extra.get(key))
-        if url is not None:
-            return url
-    return None
+    provider: str
+    url: str
 
 
-def _her_v3_endpoint(runtime: Any) -> str | None:
-    """The instance Provider the Agent is currently routed to, if any."""
+def _active_engine(runtime: Any) -> str:
+    config = getattr(runtime, "config", None)
+    return str(getattr(config, "active_backend", "") or "").strip()
 
-    manager = getattr(runtime, "backend_manager", None)
-    getter = getattr(manager, "get_her_v3_target", None)
-    if not callable(getter):
-        return None
-    try:
-        target = getter()
-    except Exception:  # not on HERV3, or not configured yet
-        return None
-    provider = str(
-        getattr(target, "provider_id", "") or getattr(target, "provider", "") or ""
-    ).strip()
-    if not provider:
-        return None
+
+def _provider_profile_endpoint(runtime: Any, provider: str) -> str | None:
+    """The endpoint configured for one named instance Provider."""
+
     raw = getattr(_config(runtime), "her_providers", None)
     providers = raw.get("providers") if isinstance(raw, Mapping) else None
     if not isinstance(providers, Mapping):
         return None
-    wanted = provider.casefold()
+    wanted = str(provider or "").strip().casefold()
+    if not wanted:
+        return None
     for name, profile in providers.items():
         if str(name).strip().casefold() != wanted or not isinstance(profile, Mapping):
             continue
@@ -290,24 +285,72 @@ def _her_v3_endpoint(runtime: Any) -> str | None:
     return None
 
 
-def _probe_urls(runtime: Any) -> list[str]:
-    """Every endpoint the failed turn could actually have been talking to.
+def _engine_endpoint(runtime: Any, engine: str) -> str | None:
+    """The endpoint an adapter engine is configured with instance-wide."""
 
-    The old probe only read the instance-wide ``openrouter_url``, so a failure
-    of an Agent whose adapter points at its own endpoint was "recovered" as
-    soon as *another* provider answered.
+    if not engine:
+        return None
+    config = getattr(runtime, "config", None)
+    for row in getattr(config, "allowed_backends", ()) or ():
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("engine") or "").strip() != engine:
+            continue
+        for key in ("chat_completions_url", "base_url"):
+            url = _usable_endpoint(row.get(key))
+            if url is not None:
+                return url
+    return None
+
+
+def _failed_provider(runtime: Any) -> _ProbeTarget | None:
+    """Locate the Provider the failed Run was actually talking to.
+
+    Recovery is a statement about one Provider.  Probing every configured
+    endpoint both let an unrelated Provider that happens to be down block the
+    wait, and let an outage of the Provider that served this Run count as
+    recovered because another one answered.  The identity is therefore
+    resolved once, from this run's own routing, and only that endpoint is
+    probed.
     """
 
-    candidates = (
-        _agent_endpoint(runtime),
-        _her_v3_endpoint(runtime),
-        _usable_endpoint(getattr(_config(runtime), "openrouter_url", "")),
-    )
-    urls: list[str] = []
-    for url in candidates:
-        if url is not None and url not in urls:
-            urls.append(url)
-    return urls
+    engine = _active_engine(runtime)
+    if engine == HER_V2_ENGINE:
+        manager = getattr(runtime, "backend_manager", None)
+        getter = getattr(manager, "get_her_v3_target", None)
+        target = None
+        if callable(getter):
+            try:
+                target = getter()
+            except Exception:  # not on HERV3, or not configured yet
+                target = None
+        if target is not None:
+            provider = str(
+                getattr(target, "provider_id", "") or getattr(target, "provider", "")
+            ).strip()
+            # A named Provider's own base_url; without one it runs on its
+            # adapter's configured endpoint, which is still this Provider.
+            url = _provider_profile_endpoint(runtime, provider) or _engine_endpoint(
+                runtime, str(getattr(target, "provider", "") or "")
+            )
+            if url is None:
+                return None
+            return _ProbeTarget(provider=provider or engine, url=url)
+    # Every other engine talks to exactly the endpoint its adapter carries.
+    extra = getattr(getattr(runtime, "config", None), "extra", None)
+    if isinstance(extra, Mapping):
+        for key in ("chat_completions_url", "base_url"):
+            url = _usable_endpoint(extra.get(key))
+            if url is not None:
+                return _ProbeTarget(provider=engine or "agent", url=url)
+    url = _engine_endpoint(runtime, engine)
+    if url is None:
+        # The instance-level default belongs to the default Provider itself,
+        # so it is a fact about this run, not a stand-in for another one.
+        url = _usable_endpoint(getattr(_config(runtime), "openrouter_url", ""))
+    if url is None:
+        return None
+    return _ProbeTarget(provider=engine or "default", url=url)
 
 
 def _probe_target(url: str) -> bool:
@@ -335,12 +378,17 @@ def _probe_target(url: str) -> bool:
 
 
 def _probe(runtime: Any) -> bool:
-    """Report recovery only when every candidate endpoint answers."""
+    """Report recovery only when the failed Run's own Provider answers."""
 
-    urls = _probe_urls(runtime)
-    if not urls:
+    target = _failed_provider(runtime)
+    if target is None:
+        logger.warning(
+            "Network auto-resume cannot locate the failed Provider's endpoint "
+            "for %s; recovery stays unconfirmed",
+            str(getattr(runtime, "name", "") or "?"),
+        )
         return False
-    return all([_probe_target(url) for url in urls])
+    return _probe_target(target.url)
 
 
 async def _probe_async(runtime: Any) -> bool:
@@ -578,6 +626,7 @@ async def arm(runtime: Any, item: Any, failure_fields: Any) -> bool:
         )
         return False
     cancel(runtime, reason="replaced")
+    binding = _failed_provider(runtime)
     slot = _Slot(
         agent=agent,
         chat_id=chat_id,
@@ -588,9 +637,25 @@ async def arm(runtime: Any, item: Any, failure_fields: Any) -> bool:
         context_generation=_context_generation(item),
         deliver_to_telegram=bool(_item_field(item, "deliver_to_telegram")),
         code=str((failure_fields or {}).get("error_code") or ""),
+        provider=binding.provider if binding is not None else "",
+        probe_url=binding.url if binding is not None else "",
         armed_at=time.monotonic(),
         session_metadata=_session_metadata(item),
     )
+    if binding is None:
+        logger.warning(
+            "Network auto-resume armed for %s without a resolvable Provider "
+            "endpoint; recovery will stay unconfirmed",
+            agent,
+        )
+    else:
+        logger.info(
+            "Network auto-resume armed for %s (provider=%s, endpoint=%s, code=%s)",
+            agent,
+            binding.provider,
+            binding.url,
+            slot.code,
+        )
     setattr(runtime, SLOT_ATTR, slot)
     await _notify_waiting(runtime, slot)
     try:
