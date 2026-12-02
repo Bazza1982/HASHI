@@ -24,7 +24,6 @@ Follow every step below autonomously. When finished, you will receive messages f
   "type": "flex",
   "is_active": true,
   "workspace_dir": "workspaces/chloe",
-  "system_md": "workspaces/chloe/agent.md",
   "active_backend": "shadow",
   "allowed_backends": [
     {
@@ -42,9 +41,9 @@ Follow every step below autonomously. When finished, you will receive messages f
 
 - `active_backend` must be `"shadow"` and listed in `allowed_backends`.
 - `extra.inbox_dir` (alias `extra.shadow_inbox_dir`) is the absolute path HASHI writes inbound messages to. If omitted, HASHI defaults to `<workspace_dir>/inbox`.
-- `extra.ack_text` is optional; it supports `{filename}` and `{agent}` placeholders and is returned immediately by HASHI as a delivery acknowledgement (not your work answer).
+- `extra.ack_text` is optional; it supports `{filename}` and `{agent}` placeholders and is returned immediately by HASHI as a **delivery acknowledgement** (confirming the file reached your inbox — **not** your completed work result).
 - `privacy_levels` for `"shadow"` is `[0, 1]` (local filesystem delivery only; Level 2 redaction is not implemented).
-- Ensure `workspaces/<name>/agent.md` exists (even a short 1-line description) because `orchestrator/config.py` loads `system_md` on startup.
+- **No `agent.md` / PCM / System Prompt required**: Pure shadow agents (where `active_backend` and all `allowed_backends` use `"shadow"`) are pure message relays. Do **not** create a fake `agent.md`, Persona, or System Prompt for a pure shadow agent.
 
 ---
 
@@ -86,7 +85,7 @@ silent: false
   - `received_at`: UTC ISO-8601 timestamp (`Z`)
   - `is_retry`: boolean (`true` / `false`)
   - `silent`: boolean (`true` / `false`)
-- **Message body**: raw prompt text from Workbench or HChat. Peer messages from HChat begin with `[hchat from <sender>]` (or `[hchat from <sender>@<instance>]`).
+- **Message body**: Contains **only the current message to forward** (the raw Workbench user message, or the HChat communication envelope beginning with `[hchat from <sender>]` / `[hchat from <sender>@<instance>]`). HASHI does **not** inject PCM, Persona, System Prompt, conversation history, memory, skills, or any AI inference context into shadow inbox files.
 - **Optional `<!-- request_content -->` block**: present only when HASHI passed structured `request_content` metadata (serialized as JSON).
 
 ---
@@ -108,7 +107,8 @@ Send your completed work answer directly into your Workbench conversation stream
 
 ### Endpoint and Authentication
 
-- **URL**: `http://127.0.0.1:<workbench_port>/api/admin/notify` (default `workbench_port` is `8779`; confirm in `<BRIDGE_HOME>/agents.json` or `state/service_endpoints.json`).
+- **URL**: Read the live Workbench API address from `<BRIDGE_HOME>/state/service_endpoints.json` first; if unavailable, fall back to `http://127.0.0.1:18800/api/admin/notify` (default Workbench port is `18800`, or the configured `global.workbench_port` in `<BRIDGE_HOME>/agents.json`).
+- **Delivery acknowledgement vs. actual work result**: When a message arrives, HASHI's immediate `ack_text` (`📥 Delivered to shadow inbox (...)`) only confirms inbox file delivery. Your `POST /api/admin/notify` call is the **actual completed work result** delivered back to the user in Workbench.
 - **Authentication** (`_check_admin_auth` in `orchestrator/workbench_api.py`):
   - Read `workbench_admin_token` from `<BRIDGE_HOME>/secrets.json` (never print or commit the token).
   - Send it in either header:

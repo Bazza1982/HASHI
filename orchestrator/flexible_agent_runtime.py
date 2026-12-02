@@ -486,7 +486,9 @@ class FlexibleAgentRuntime:
             skill_catalog_provider=self._get_available_skill_catalogue,
             tool_catalog_provider=self._get_available_tool_catalogue,
         )
-        apply_memory_injection_preferences(self.context_assembler, self.workspace_dir)
+        is_shadow = str(getattr(self.config, "active_backend", "") or "").strip().lower() == "shadow"
+        if not is_shadow:
+            apply_memory_injection_preferences(self.context_assembler, self.workspace_dir)
         # Initialize FlexibleBackendManager
         self.backend_manager = FlexibleBackendManager(config, global_config, secrets)
         self.backend_manager.runtime = self
@@ -499,7 +501,8 @@ class FlexibleAgentRuntime:
         )
         self._post_turn_observers: list[PostTurnObserver] = []
         self._pre_turn_context_providers: list[PreTurnContextProvider] = []
-        self.reload_post_turn_observers()
+        if not is_shadow:
+            self.reload_post_turn_observers()
 
     def _record_active_chat(self, update) -> None:
         """Persist the latest authorized Telegram route as PAO Session state."""
