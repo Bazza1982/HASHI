@@ -2915,6 +2915,11 @@ class WorkbenchApiServer:
             name="hashi-hchat-status-recovery",
         )
         self._hchat_status_recovery_event.set()
+        self._listener_rebind_lock = asyncio.Lock()
+        self._listener_watchdog_task = asyncio.create_task(
+            self._listener_watchdog_loop(),
+            name="hashi-workbench-listener-watchdog",
+        )
         try:
             from orchestrator.exchange_config import load_exchange_config
 
@@ -2946,6 +2951,78 @@ class WorkbenchApiServer:
                 "HAL runtime unavailable at startup (%s)",
                 type(exc).__name__,
             )
+
+    def is_listener_alive(self) -> bool:
+        """Return True only while the TCP listening socket is actually open and serving."""
+        site = getattr(self, "site", None)
+        server = getattr(site, "_server", None)
+        if server is None or not server.is_serving():
+            return False
+        sockets = tuple(getattr(server, "sockets", ()) or ())
+        if not sockets:
+            return False
+        for sock in sockets:
+            try:
+                if sock.fileno() != -1:
+                    return True
+            except OSError:
+                continue
+        return False
+
+    async def ensure_listener_alive(self) -> bool:
+        """Rebind the Workbench API TCPSite if Windows ProactorEventLoop closed the listening socket."""
+        if self.is_listener_alive():
+            return True
+        runner = getattr(self, "runner", None)
+        if runner is None:
+            return False
+        lock = getattr(self, "_listener_rebind_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._listener_rebind_lock = lock
+        async with lock:
+            if self.is_listener_alive():
+                return True
+            old_site = getattr(self, "site", None)
+            if old_site is not None:
+                try:
+                    await old_site.stop()
+                except Exception:
+                    pass
+            bind_host = getattr(self, "bind_host", None) or self._select_bind_host()
+            port = int(getattr(self, "bound_port", 0) or self.global_config.workbench_port)
+            new_site = web.TCPSite(runner, bind_host, port)
+            await new_site.start()
+            self.site = new_site
+            sockets = tuple(getattr(getattr(new_site, "_server", None), "sockets", ()) or ())
+            if sockets:
+                self.bound_port = int(sockets[0].getsockname()[1])
+            logging.getLogger("HASHI.Workbench").warning(
+                "Workbench API listener dropped and was automatically rebound on http://%s:%s",
+                bind_host,
+                self.bound_port,
+            )
+            return self.is_listener_alive()
+
+    async def _listener_watchdog_loop(self) -> None:
+        """Guard against silent listening-socket closure (e.g. Windows AcceptEx OSError)."""
+        log = logging.getLogger("HASHI.Workbench")
+        try:
+            while True:
+                await asyncio.sleep(2.0)
+                if not self.is_listener_alive():
+                    try:
+                        await self.ensure_listener_alive()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log.warning(
+                            "Workbench API listener recovery attempt failed (%s: %s)",
+                            type(exc).__name__,
+                            exc,
+                        )
+        except asyncio.CancelledError:
+            return
 
     def _exchange_ingress_service(self):
         if self._exchange_ingress is None:
@@ -3320,6 +3397,11 @@ class WorkbenchApiServer:
                 self._exchange_recovery_task, return_exceptions=True
             )
             self._exchange_recovery_task = None
+        listener_watchdog = getattr(self, "_listener_watchdog_task", None)
+        if listener_watchdog is not None:
+            listener_watchdog.cancel()
+            await asyncio.gather(listener_watchdog, return_exceptions=True)
+            self._listener_watchdog_task = None
         if self._audio_cleanup_task is not None:
             self._audio_cleanup_task.cancel()
             await asyncio.gather(
