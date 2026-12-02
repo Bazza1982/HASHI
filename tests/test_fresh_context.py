@@ -614,6 +614,44 @@ def test_session_api_workbench_send_selects_owned_conversation_without_rebinding
             metadata={**metadata,"session_id":foreign["session_id"]})
 
 
+def test_network_auto_resume_prompt_continues_the_failed_workbench_session(tmp_path):
+    """The outage recovery prompt must not be re-routed to the primary chat."""
+
+    from orchestrator import network_auto_resume
+
+    runtime, primary, _replies, _resets = _session_command_runtime(tmp_path)
+    selected = runtime.session_store.create_session(
+        owner_id="user:123", agent_id="arale", title="Selected"
+    )
+    metadata = {
+        "owner_id": "user:123",
+        "session_id": selected["session_id"],
+        "session_surface": "workbench",
+        "session_channel_key": "window-a",
+        f"{network_auto_resume.RECOVERY_METADATA_KEY}": True,
+    }
+    result, owner, surface, _channel = runtime_session.resolve_request_session(
+        runtime,
+        source=network_auto_resume.RECOVERY_SOURCE,
+        chat_id=456,
+        metadata=metadata,
+    )
+    assert result["session_id"] == selected["session_id"]
+    assert surface == "workbench"
+    assert runtime.session_store.resolve_primary_session(
+        owner_id=owner, agent_id="arale"
+    )["session_id"] == primary["session_id"]
+
+    # A Session that vanished (reset or deleted) stops instead of falling back.
+    with pytest.raises(runtime_session.SessionNotFound):
+        runtime_session.resolve_request_session(
+            runtime,
+            source=network_auto_resume.RECOVERY_SOURCE,
+            chat_id=456,
+            metadata={**metadata, "session_id": "ses_missing"},
+        )
+
+
 @pytest.mark.asyncio
 async def test_queue_commands_only_show_and_clear_the_current_session(tmp_path):
     runtime, default, _replies, _resets = _session_command_runtime(tmp_path)
@@ -1069,3 +1107,4 @@ def test_fresh_auxiliary_and_habit_fences_resume_independently(tmp_path):
 
     assert resume_habit_context(runtime) is True
     assert habit_context_suppressed(runtime) is False
+# HASHI-Fingerprint: hfp_836f414e6cc34964828a3131fef1164b
