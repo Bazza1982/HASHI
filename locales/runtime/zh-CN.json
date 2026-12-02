@@ -2308,6 +2308,7 @@
     "remote.restart.queued": "🔄 正在重试 Remote 追赶。\n这次由 HASHI 自己重启受监管的 Remote 并核对结果，不依赖你的连接。请查看重启操作 <code>{operation}</code> 的最终结果。",
     "remote.restart.already_queued": "🔄 Remote 追赶已在操作 <code>{operation}</code> 的队列中，没有重复重启。",
     "remote.restart.nothing_to_catch_up": "⚪ 当前没有等待 Remote 追赶的重启操作，未做任何重启。",
+    "remote.restart.superseded": "🟠 没有重启 Remote：操作 <code>{operation}</code> 已被后来的重启取代，它描述的已经不是当前运行的版本。未做任何变更。",
     "remote.restart.refused": "🟠 没有重启 Remote：<code>{reason}</code>\n操作：<code>{operation}</code>",
     "remote.restart.unavailable": "🟠 这个 HASHI 无法从这里重启自己的 Remote，未做任何变更。",
     "remote.direct.unavailable": "不可用",

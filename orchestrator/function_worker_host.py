@@ -848,6 +848,25 @@ class WorkerKernelFacade:
     async def reboot_status(self, **origin):
         return await self.peer.request("core.reboot.status", origin)
 
+    async def request_remote_catch_up(
+        self,
+        *,
+        owner_id: str,
+        operation_id: str | None = None,
+    ) -> dict:
+        """Ask Core to bring this instance's Remote back onto the adopted code.
+
+        The Worker cannot do it here: the Remote manager belongs to the shared
+        runtime layer. /reboot already reaches it over this same audited
+        channel, so the catch-up does too and the owner binding stays on Core.
+        """
+
+        result = await self.peer.request(
+            "core.remote.catch_up",
+            {"owner_id": str(owner_id), "operation_id": operation_id or None},
+        )
+        return result if isinstance(result, dict) else {}
+
     async def start_whatsapp_transport(
         self,
         persist_enabled: bool = True,

@@ -2308,6 +2308,7 @@
     "remote.restart.queued": "🔄 Retrying the Remote catch-up.\nThis HASHI restarts its supervised Remote itself and verifies the result, so it does not depend on your connection. Watch reboot operation <code>{operation}</code> for the outcome.",
     "remote.restart.already_queued": "🔄 The Remote catch-up is already queued for operation <code>{operation}</code>. Nothing was restarted twice.",
     "remote.restart.nothing_to_catch_up": "⚪ No reboot operation is waiting for its Remote right now. Nothing was restarted.",
+    "remote.restart.superseded": "🟠 The Remote was not restarted: a later reboot replaced <code>{operation}</code>, so this receipt no longer describes what is running. Nothing was changed.",
     "remote.restart.refused": "🟠 The Remote was not restarted: <code>{reason}</code>\nOperation: <code>{operation}</code>",
     "remote.restart.unavailable": "🟠 This HASHI cannot restart its Remote from here. Nothing was changed.",
     "remote.direct.unavailable": "Unavailable",

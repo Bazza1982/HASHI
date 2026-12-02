@@ -1722,8 +1722,21 @@ async def cmd_remote(runtime: Any, update: Any, context: Any) -> None:
         # verified catch-up the automatic path uses -- the OS supervisor
         # replaces the process, and the outcome lands on the reboot receipt the
         # client is already reading. Refusals change nothing.
+        # A normal Agent runs this command inside a Function Worker, where the
+        # Remote manager is not present: it belongs to the instance's shared
+        # runtime layer. The Worker's orchestrator facade reaches Core over the
+        # same audited channel /reboot already uses, so both entry points end up
+        # at the one manager Core owns instead of a process-local copy.
         manager = getattr(runtime, "reboot_manager", None)
-        if manager is None or not hasattr(manager, "request_remote_catch_up"):
+        if manager is not None and hasattr(manager, "request_remote_catch_up"):
+            restart_remote = manager.request_remote_catch_up
+        else:
+            restart_remote = getattr(
+                getattr(runtime, "orchestrator", None),
+                "request_remote_catch_up",
+                None,
+            )
+        if restart_remote is None:
             await runtime._reply_text(update, ui_language.tr("remote.restart.unavailable"))
             return
         from orchestrator import runtime_session
@@ -1734,9 +1747,11 @@ async def cmd_remote(runtime: Any, update: Any, context: Any) -> None:
         owner_id = str(explicit_owner) if explicit_owner else runtime_session.owner_id(runtime)
         requested = str(context.args[1]).strip() if len(context.args) > 1 else ""
         try:
-            result = await manager.request_remote_catch_up(
+            result = await restart_remote(
                 owner_id=owner_id, operation_id=requested or None
             )
+            if not isinstance(result, dict):
+                result = {}
         except Exception as exc:
             await runtime._reply_text(
                 update,
@@ -1767,6 +1782,13 @@ async def cmd_remote(runtime: Any, update: Any, context: Any) -> None:
         reason = str(result.get("reason") or "refused")
         if reason == "nothing_to_catch_up":
             await runtime._reply_text(update, ui_language.tr("remote.restart.nothing_to_catch_up"))
+            return
+        if reason == "operation_superseded":
+            await runtime._reply_text(
+                update,
+                ui_language.tr("remote.restart.superseded", operation=operation_text),
+                parse_mode="HTML",
+            )
             return
         await runtime._reply_text(
             update,

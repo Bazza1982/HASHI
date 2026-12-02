@@ -1894,6 +1894,7 @@ class RebootManager:
                     "old_pid",
                     "new_pid",
                     "verified",
+                    "requested_by",
                 )
                 if remote_restart.get(key) is not None
             }
@@ -2043,6 +2044,16 @@ class RebootManager:
             return refuse("operation_not_settled", operation_id=operation)
         if not self._remote_catch_up_expected(record):
             return refuse("mode_does_not_restart_remote", operation_id=operation)
+        if not self._remote_catch_up_current(record):
+            # A later shared replacement has superseded this receipt. Its Remote
+            # target commit belongs to a generation that is no longer running, so
+            # retrying from it would restart a healthy Remote and then compare it
+            # against the wrong commit.
+            return refuse("operation_superseded", operation_id=operation)
+        if self._remote_catch_up_settled(record):
+            # Already proven caught up: nothing left to repair, and restarting
+            # anyway would cut a Remote that is demonstrably on the right code.
+            return refuse("nothing_to_catch_up", operation_id=operation)
         marker = record.get("remote_restart")
         if (
             isinstance(marker, Mapping)
@@ -2738,6 +2749,36 @@ class RebootManager:
 
         return str(record.get("mode") or "") in BROAD_REBOOT_MODES
 
+    def _remote_catch_up_current(self, record: Mapping[str, Any]) -> bool:
+        """Whether this receipt still describes the generation that is running.
+
+        A Remote target commit is only meaningful for the shared generation the
+        receipt was adopted from. Once a later replacement committed, an older
+        receipt points at a commit nothing is expected to adopt any more, so
+        restarting from it would interrupt a Remote that is already correct.
+        Unknown values on either side are not proof of supersession.
+        """
+
+        recorded = str(
+            (record.get("shared_replacement") or {}).get("generation_id") or ""
+        )
+        current = str(getattr(self.kernel, "shared_generation_id", "") or "")
+        if not recorded or not current:
+            return True
+        return recorded == current
+
+    @staticmethod
+    def _remote_catch_up_settled(record: Mapping[str, Any]) -> bool:
+        """Whether the Remote is already proven to be on the adopted commit."""
+
+        marker = record.get("remote_restart")
+        if not isinstance(marker, Mapping):
+            return False
+        return (
+            str(marker.get("status") or "") == "restarted"
+            and marker.get("verified") is True
+        )
+
     def _remote_restart_pending_marker(
         self, record: Mapping[str, Any]
     ) -> dict[str, Any]:
@@ -2954,6 +2995,12 @@ class RebootManager:
                 outcome.get("status"),
                 outcome.get("reason"),
             )
+        if isinstance(promised, Mapping) and promised.get("requested_by"):
+            # Carry the provenance into the result: a reader must be able to
+            # tell an operator-requested restart from the automatic one, and a
+            # refusal leaves no marker at all, so this is also the difference
+            # between "the instance accepted it" and "the instance said no".
+            outcome = {**outcome, "requested_by": promised.get("requested_by")}
         try:
             self.receipts.update(operation_id, remote_restart=outcome)
         except (OSError, ValueError):
