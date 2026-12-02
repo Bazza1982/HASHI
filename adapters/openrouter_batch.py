@@ -422,6 +422,7 @@ class BatchJob:
     caller: str = ""
     provider: str = ""
     provider_id: str = ""
+    credential_route: str = ""
 
     @property
     def is_terminal(self) -> bool:
@@ -453,6 +454,7 @@ class BatchJob:
             "caller": self.caller,
             "provider": self.provider,
             "provider_id": self.provider_id,
+            "credential_route": self.credential_route,
         }
 
     @classmethod
@@ -482,6 +484,7 @@ class BatchJob:
             caller=str(data.get("caller") or ""),
             provider=str(data.get("provider") or ""),
             provider_id=str(data.get("provider_id") or ""),
+            credential_route=str(data.get("credential_route") or ""),
         )
 
 
@@ -576,6 +579,8 @@ def _merge_jobs(current: BatchJob, incoming: BatchJob) -> BatchJob:
     for field_name in ("owner", "caller", "provider", "provider_id"):
         if not getattr(merged, field_name) and getattr(current, field_name):
             setattr(merged, field_name, getattr(current, field_name))
+    if current.credential_route:
+        merged.credential_route = current.credential_route
     return merged
 
 
@@ -1158,9 +1163,11 @@ class OpenRouterBatchService:
         store: BatchJobStore,
         *,
         logger: logging.Logger | None = None,
+        credential_route: str = "",
     ):
         self.client = client
         self.store = store
+        self.credential_route = credential_route
         self.logger = logger or logging.getLogger("Backend.OpenRouterBatch")
         # Recorded on a submission claim so a second instance sharing the job
         # directory can tell "someone else is mid-submit" from "that process
@@ -1231,6 +1238,7 @@ class OpenRouterBatchService:
             caller=str(caller or ""),
             provider=str(provider or ""),
             provider_id=str(provider_id or ""),
+            credential_route=self.credential_route if owner or caller else "",
         )
         # Look-up and insert are one atomic step on the shared store: two
         # instances cannot both decide "no such job yet" and both submit.
@@ -1606,6 +1614,7 @@ def batch_service_for_credential(
     chat_completions_url: str,
     store_root: Path | str,
     transport: httpx.AsyncBaseTransport | None = None,
+    credential_route: str = "",
 ) -> OpenRouterBatchService:
     """Build a batch service from a resolved Provider credential.
 
@@ -1623,7 +1632,9 @@ def batch_service_for_credential(
         chat_completions_url=chat_completions_url,
         transport=transport,
     )
-    return OpenRouterBatchService(client, BatchJobStore(store_root))
+    return OpenRouterBatchService(
+        client, BatchJobStore(store_root), credential_route=credential_route
+    )
 
 
 def batch_service_for_backend(
@@ -1652,7 +1663,10 @@ def batch_service_for_backend(
         transport=transport,
     )
     root = store_root or batch_store_root_from_global_config(backend.global_config)
-    return OpenRouterBatchService(client, BatchJobStore(root))
+    return OpenRouterBatchService(
+        client, BatchJobStore(root),
+        credential_route=getattr(backend, "_batch_credential_route", ""),
+    )
 
 
 __all__ = [

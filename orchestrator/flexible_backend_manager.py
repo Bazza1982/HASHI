@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -1698,12 +1699,7 @@ class FlexibleBackendManager:
         Provider-specific HER v2 routing is resolved by its dedicated runtime
         configuration before this generic backend selector is called.
         """
-        engine = canonical_backend_engine(engine)
-        candidates = [
-            backend
-            for backend in self.config.allowed_backends
-            if canonical_backend_engine(backend.get("engine")) == engine
-        ]
+        candidates = self._backend_cfg_candidates(engine)
         if not candidates:
             return None
         model = str(target_model or "").strip()
@@ -1716,6 +1712,63 @@ class FlexibleBackendManager:
                 return backend
 
         return candidates[0]
+
+    def _backend_cfg_candidates(self, engine: str) -> list[dict]:
+        engine = canonical_backend_engine(engine)
+        return [
+            backend
+            for backend in self.config.allowed_backends
+            if canonical_backend_engine(backend.get("engine")) == engine
+        ]
+
+    @staticmethod
+    def _batch_credential_route(source: str, cfg: dict[str, Any]) -> str:
+        # The selector identifies a config slot. Never persist the resolved key.
+        model = str(cfg.get("model") or "").strip() if source == "agent" else ""
+        secret_ref = str(cfg.get("api_key_secret") or cfg.get("secret") or "").strip()
+        slot = json.dumps([model, secret_ref]).encode("utf-8")
+        return f"{source}:{hashlib.sha256(slot).hexdigest()}"
+
+    def _provider_call_config(
+        self,
+        engine: str,
+        *,
+        target_model: str | None,
+        provider_id: str | None,
+        credential_route: str | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        named = bool(str(provider_id or "").strip())
+        agent_cfg = None
+        if not named:
+            if credential_route is None:
+                agent_cfg = self._select_backend_cfg(engine, target_model=target_model)
+            elif not credential_route:
+                candidates = self._backend_cfg_candidates(engine)
+                if len(candidates) > 1:
+                    raise ValueError("This batch predates account binding and has multiple "
+                                     "possible Agent configurations.")
+                agent_cfg = candidates[0] if candidates else None
+            elif credential_route.startswith("agent:"):
+                agent_cfg = next((
+                    cfg for cfg in self._backend_cfg_candidates(engine)
+                    if self._batch_credential_route("agent", cfg) == credential_route
+                ), None)
+                if agent_cfg is None:
+                    raise ValueError("The Agent configuration used to submit this batch "
+                                     "is no longer available.")
+
+        cfg = agent_cfg or self._instance_provider_backend_cfg(
+            engine, target_model=target_model, provider_id=provider_id
+        )
+        if not cfg:
+            raise ValueError(f"Backend {engine} is not configured for {self.config.name}.")
+        route = ""
+        if engine == "openrouter-api" and not named:
+            route = self._batch_credential_route("agent" if agent_cfg else "instance", cfg)
+        if credential_route and route != credential_route:
+            raise ValueError("The Provider configuration used to submit this batch "
+                             "is no longer available.")
+        return cfg, route
 
     def _instance_provider_backend_cfg(
         self,
@@ -1810,6 +1863,7 @@ class FlexibleBackendManager:
         provider_id: str | None = None,
         store_root: Path | str,
         transport: Any = None,
+        credential_route: str | None = None,
     ):
         """Build a Provider's asynchronous batch service from its own identity.
 
@@ -1835,32 +1889,17 @@ class FlexibleBackendManager:
             require_herv3_provider_compatibility(engine, self.privacy_level)
         else:
             require_backend_compatibility(engine, self.privacy_level)
-        # Same selection rule a submission uses (``_create_ephemeral_backend``):
-        # a named Provider is authoritative, and without one the Agent's own
-        # configured row is consulted before the instance-level Provider.  A
-        # read must never resolve the credential by a different rule than the
-        # submission that created the job, or an Agent holding a custom
-        # credential could submit successfully and then be unable to read its
-        # own job back.
-        backend_cfg_raw = (
-            None
-            if str(provider_id or "").strip()
-            else self._select_backend_cfg(engine, target_model=target_model)
+        backend_cfg_raw, route = self._provider_call_config(
+            engine, target_model=target_model, provider_id=provider_id,
+            credential_route=credential_route,
         )
-        if not backend_cfg_raw:
-            backend_cfg_raw = self._instance_provider_backend_cfg(
-                engine, target_model=target_model, provider_id=provider_id
-            )
-        if not backend_cfg_raw:
-            raise ValueError(
-                f"Backend {engine} is not configured for {self.config.name}."
-            )
         api_key = self._resolve_api_key(engine, backend_cfg_raw)
         return batch_service_for_credential(
             api_key=api_key,
             chat_completions_url=self.global_config.openrouter_url,
             store_root=store_root,
             transport=transport,
+            credential_route=route,
         )
 
     def create_herv3_provider_backend(
@@ -1897,23 +1936,9 @@ class FlexibleBackendManager:
             else require_backend_compatibility
         )
         compatibility(engine, self.privacy_level)
-        # An identified Provider is authoritative: an Agent-level row for the
-        # same adapter must not silently take over its endpoint or credential.
-        backend_cfg_raw = (
-            None
-            if str(provider_id or "").strip()
-            else self._select_backend_cfg(engine, target_model=target_model)
+        backend_cfg_raw, route = self._provider_call_config(
+            engine, target_model=target_model, provider_id=provider_id
         )
-        if not backend_cfg_raw:
-            backend_cfg_raw = self._instance_provider_backend_cfg(
-                engine,
-                target_model=target_model,
-                provider_id=provider_id,
-            )
-        if not backend_cfg_raw:
-            raise ValueError(
-                f"Backend {engine} is not configured for {self.config.name}."
-            )
 
         adapter_cfg = self._build_adapter_config(
             engine,
@@ -1943,6 +1968,8 @@ class FlexibleBackendManager:
         BackendClass = get_backend_class(engine)
         api_key = self._resolve_api_key(engine, backend_cfg_raw)
         backend = BackendClass(adapter_cfg, self.global_config, api_key)
+        if route:
+            backend._batch_credential_route = route
         backend.privacy_level = self.privacy_level
         if herv3_provider:
             if not hasattr(backend, "_herv3_privacy_scope"):

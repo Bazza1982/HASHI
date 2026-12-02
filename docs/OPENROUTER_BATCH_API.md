@@ -57,11 +57,15 @@ ways a service is built, and they exist for opposite reasons:
   Provider's own identity and secret is what makes a variant-only card readable
   at all; the credential still comes from the one Provider profile and secret
   lookup, and a variant the Provider does not offer is still refused.
-  The read applies **the same configuration selection as the submission**: a
-  named Provider is authoritative, and without one the Agent's own
-  `allowed_backends` row is consulted before the instance-level Provider. An
-  Agent carrying a custom `api_key_secret` on its own row could otherwise
-  submit successfully and then be answered "no credential" for its own job.
+  A named Provider remains authoritative. On legacy engine-only configurations,
+  submission selects the Agent's matching `allowed_backends` row before the
+  instance profile. The task stores an opaque selector for that configuration
+  and resolves its credential again for status, results and retry. The selector
+  contains no API key and is independent of which model is currently selected.
+  If the saved configuration is gone, remote access reports it unavailable.
+  Old records without a selector still work when the Agent configuration is
+  unambiguous. If several Agent rows could have submitted an old record, the
+  command reports that it cannot determine which account to use.
 
 ```
 /batch submit [--model <id>] [--effort <tier>] <prompt>
@@ -145,10 +149,10 @@ the record rather than in the directory:
   HERV3 Agent/Provider policy has to allow, so `submit` and `retry` both check
   it against the allowlist — before the record is written and before any HTTP
   call. Enabling the base model alone does not open its batch variant.
-* Every record stores the Provider (`provider`, `provider_id`) that was billed.
-  `status`, `results` and `retry` replay that Provider instead of the one
-  currently selected, so switching Providers cannot redirect a query to
-  another account's credential.
+* Each record stores its Provider and, for legacy engine-only configurations,
+  its credential selector. These fields route `status`, `results`, `retry`
+  and any continuation of a duplicate submission. Repeating an identical
+  submission on the same engine keeps its existing job id and account.
 
 ## Job lifecycle
 

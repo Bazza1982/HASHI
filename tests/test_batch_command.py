@@ -1448,7 +1448,8 @@ class TransportedManager:
         return getattr(self._manager, name)
 
     def create_batch_service(
-        self, engine, *, target_model=None, provider_id=None, store_root, transport=None
+        self, engine, *, target_model=None, provider_id=None, store_root,
+        transport=None, credential_route=None,
     ):
         return self._manager.create_batch_service(
             engine,
@@ -1456,6 +1457,7 @@ class TransportedManager:
             provider_id=provider_id,
             store_root=store_root,
             transport=self._transport,
+            credential_route=credential_route,
         )
 
 
@@ -1649,7 +1651,8 @@ class AgentRowManager:
         return self.create_ephemeral_backend(engine, target_model, provider_id)
 
     def create_batch_service(
-        self, engine, *, target_model=None, provider_id=None, store_root, transport=None
+        self, engine, *, target_model=None, provider_id=None, store_root,
+        transport=None, credential_route=None,
     ):
         return self._manager.create_batch_service(
             engine,
@@ -1657,6 +1660,7 @@ class AgentRowManager:
             provider_id=provider_id,
             store_root=store_root,
             transport=self._transport,
+            credential_route=credential_route,
         )
 
 
@@ -1703,6 +1707,105 @@ async def test_a_read_uses_the_same_agent_row_credential_as_the_submission(tmp_p
     assert provider.calls[-1].headers["Authorization"] == "Bearer sk-agent", (
         "the read authenticates with the Agent row's own credential"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resubmit", [None, "retry", "repeat"])
+async def test_batch_keeps_the_submitting_account_with_two_agent_rows(
+    tmp_path, monkeypatch, resubmit
+):
+    from adapters import openrouter_batch
+    from orchestrator.flexible_backend_registry import normalize_allowed_backends
+
+    gate = _agent_row_gate(tmp_path)
+    gate.config.allowed_backends = normalize_allowed_backends([
+        gate.config.allowed_backends[0],
+        {"engine": ENGINE, "model": f"{DEEPSEEK}:batch", "api_key_secret": "other-key"},
+        {"engine": ENGINE, "model": GEMINI, "api_key_secret": "agent-key"},
+    ])
+    monkeypatch.setitem(gate.secrets, "other-key", "sk-other")
+    target = SimpleNamespace(provider=ENGINE, model=GEMINI, provider_id=None)
+    monkeypatch.setattr(gate, "get_her_v3_target", lambda: target)
+    provider = Provider(statuses=["in_progress", "completed"], result_texts=["same account"],
+                        reject_create=resubmit is not None)
+    requests = []
+
+    def require_submitting_account(request):
+        requests.append(request)
+        if request.headers["Authorization"] != "Bearer sk-agent":
+            return httpx.Response(401, json={"error": {"message": "wrong account"}})
+        return provider(request)
+
+    # Both production service factories build the real client. Swap only its
+    # HTTP transport, so the real adapter and manager still choose credentials.
+    real_client = openrouter_batch.OpenRouterBatchClient
+    transport = httpx.MockTransport(require_submitting_account)
+    monkeypatch.setattr(
+        openrouter_batch, "OpenRouterBatchClient",
+        lambda **kwargs: real_client(**{**kwargs, "transport": transport}),
+    )
+    runtime, replies = _runtime(manager=gate, global_config=_config(tmp_path))
+    await _submit(runtime, "stay with the account that submitted this")
+    store = BatchJobStore(batch_entry.store_root(runtime))
+    job = store.list_jobs()[0]
+    assert requests[0].method == "POST"
+    assert requests[0].headers["Authorization"] == "Bearer sk-agent"
+
+    if resubmit:
+        assert job.retryable
+        provider.reject_create = False
+        target.model = f"{DEEPSEEK}:batch"
+        if resubmit == "retry":
+            await batch_module.batch_command(
+                runtime, _update(f"/batch retry {job.job_id}"), SimpleNamespace(args=[])
+            )
+        else:
+            await _submit(runtime, "stay with the account that submitted this")
+    else:
+        assert job.batch_id == "batch-1"
+    await batch_module.batch_command(
+        runtime, _update(f"/batch status {job.job_id}"), SimpleNamespace(args=[])
+    )
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+    assert all(req.headers["Authorization"] == "Bearer sk-agent" for req in requests)
+    assert any(req.url.path.endswith("/results") for req in requests)
+    assert "same account" in "\n".join(replies)
+    record = store.get(job.job_id)
+    assert record.batch_id == "batch-1"
+    assert record.credential_route.startswith("agent:")
+    assert all(key not in json.dumps(record.to_dict()) for key in ("sk-agent", "sk-other", "agent-key"))
+
+    # Repeating the same submission from the other row keeps the original
+    # handle and does not incur another bill.
+    target.model = f"{DEEPSEEK}:batch"
+    calls_before = len(requests)
+    await _submit(runtime, "stay with the account that submitted this")
+    assert len(requests) == calls_before
+    assert len(store.list_jobs()) == 1
+    assert job.job_id in replies[-1]
+
+    # A bound row that has since disappeared must not fall back to another.
+    gate.config.allowed_backends.pop()
+    await batch_module.batch_command(
+        runtime, _update(f"/batch status {job.job_id}"), SimpleNamespace(args=[])
+    )
+    assert len(requests) == calls_before
+    assert "no longer available" in replies[-1]
+
+
+@pytest.mark.asyncio
+async def test_an_unbound_old_batch_never_guesses_between_agent_accounts(tmp_path):
+    gate = _agent_row_gate(tmp_path)
+    gate.config.allowed_backends.append({
+        "engine": ENGINE, "model": GEMINI, "api_key_secret": "other-key",
+    })
+    with pytest.raises(ValueError, match="multiple possible Agent configurations"):
+        gate.create_batch_service(
+            ENGINE, target_model=f"{DEEPSEEK}:batch",
+            store_root=tmp_path / "jobs", credential_route="",
+        )
 
 
 @pytest.mark.asyncio

@@ -108,6 +108,7 @@ class BatchTarget:
     provider: str
     model: str
     provider_id: str | None = None
+    credential_route: str | None = None
 
 
 @dataclass(frozen=True)
@@ -352,7 +353,7 @@ class BatchEntryService:
             chosen = _current_target(self.runtime)
         if chosen is None:
             raise BatchEntryError("no_target" if need_model else "unavailable")
-        if is_batch_variant(chosen.model) and callable(
+        if (chosen.credential_route is not None or is_batch_variant(chosen.model)) and callable(
             getattr(manager, "create_batch_service", None)
         ):
             # A recorded job is read back under the ``:batch`` variant it was
@@ -367,6 +368,7 @@ class BatchEntryService:
                     chosen.provider,
                     target_model=chosen.model,
                     provider_id=chosen.provider_id,
+                    credential_route=chosen.credential_route,
                     store_root=self._store_root(),
                 )
             except BatchEntryError:
@@ -566,6 +568,7 @@ class BatchEntryService:
                 provider=provider,
                 model=model,
                 provider_id=str(getattr(job, "provider_id", "") or "").strip() or None,
+                credential_route=job.credential_route,
             )
         # No Provider was recorded: only the injected test seam can produce
         # that for a record this caller owns.  Anything unattributable was
@@ -609,7 +612,7 @@ class BatchEntryService:
             # local typo, not a provider failure.
             try:
                 messages = [{"role": "user", "content": text}]
-                job, _created = service.prepare(
+                job, created = service.prepare(
                     messages,
                     model=base_model,
                     reasoning_effort=effort,
@@ -627,15 +630,20 @@ class BatchEntryService:
                 # not handed over; the identity already scopes the key, so this
                 # only guards records written by an older build.
                 raise BatchEntryError("not_found", str(job.job_id))
-            note = ""
-            try:
-                job = await service.submit_job(job.job_id)
-            except BatchSubmissionUnconfirmed:
-                # The provider outcome is unknown.  The job id still exists and
-                # must reach the user: it is the only handle to the parked job.
-                job = service.store.get(job.job_id)
-                note = "unconfirmed"
-            return job, note
+            if not created and job.credential_route != getattr(service, "credential_route", ""):
+                # Keep the existing submission key. Resuming an existing job
+                # (including an unknown outcome) must use its original account.
+                async with self.opened(target=self._job_target(job)) as (original, _target):
+                    return await self._submit_prepared(original, job)
+            return await self._submit_prepared(service, job)
+
+    @staticmethod
+    async def _submit_prepared(service: Any, job: BatchJob) -> tuple[BatchJob, str]:
+        try:
+            return await service.submit_job(job.job_id), ""
+        except BatchSubmissionUnconfirmed:
+            # Return the only handle that can be used to reconcile the outcome.
+            return service.store.get(job.job_id), "unconfirmed"
 
     async def retry(self, token: str) -> tuple[BatchJob, str]:
         self._require_owner()
@@ -651,13 +659,7 @@ class BatchEntryService:
             current = self.lookup(service.store, token)
             if not current.retryable:
                 raise BatchEntryError("not_retryable", f"{current.job_id}|{current.state}")
-            note = ""
-            try:
-                current = await service.submit_job(current.job_id)
-            except BatchSubmissionUnconfirmed:
-                current = service.store.get(current.job_id)
-                note = "unconfirmed"
-            return current, note
+            return await self._submit_prepared(service, current)
 
     # -- status / results -------------------------------------------------
 
