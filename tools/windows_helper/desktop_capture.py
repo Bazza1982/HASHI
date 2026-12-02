@@ -12,7 +12,7 @@ from ctypes import wintypes as W
 
 from orchestrator.desktop_contract import DesktopError, MAX_FRAME_BYTES
 # Re-exported for the secure-desktop bridge, which maps keys the same way.
-from orchestrator.desktop_keys import key_code
+from orchestrator.desktop_keys import key_code, key_scan
 
 
 def fit_size(width, height, small=False):
@@ -228,11 +228,19 @@ class NativeDesktop:
                 if kind == "key_up" and key not in self.keys: return
                 vk, extended = key_code(key)
                 if kind == "key_down": self.keys.add(key)
-                # A real keyboard message carries the scan code too. Input
-                # methods and layout translation read it, so a virtual key
-                # alone is not the same keystroke.
-                scan = w.user32.MapVirtualKeyW(vk, w.MAPVK_VK_TO_VSC)
-                w._send_inputs([w._keyboard_input(vk=vk, scan=scan, flags=(1 if extended else 0) | (2 if kind == "key_up" else 0))])
+                # A physical keyboard reports a position, not a character: the
+                # adapter forwards the scan code from ``KeyboardEvent.code`` so
+                # the remote layout and its input method decide what the key
+                # means. Deriving the scan from a fixed virtual key would make
+                # every layout behave like the one this host happens to run.
+                physical, extended = key_scan(key)
+                keyup = w.KEYEVENTF_KEYUP if kind == "key_up" else 0
+                if physical:
+                    flags = w.KEYEVENTF_SCANCODE | keyup | (w.KEYEVENTF_EXTENDEDKEY if extended else 0)
+                    w._send_inputs([w._keyboard_input(scan=physical, flags=flags)])
+                else:
+                    # Abstract keys (no physical position) keep the virtual key.
+                    w._send_inputs([w._keyboard_input(vk=vk, flags=keyup | (1 if extended else 0))])
                 if kind == "key_up": self.keys.discard(key)
             elif kind == "text":
                 if not event["text"] or self._replace_richedit_text(event["text"]):
