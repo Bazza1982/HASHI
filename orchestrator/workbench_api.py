@@ -218,6 +218,8 @@ from orchestrator.voice_transcript_gate import state_after_transcription
 logger = logging.getLogger("BridgeU.WorkbenchAPI")
 _PRIMARY_SESSION_UNSET = object()
 _MAINTENANCE_FALLBACK_SECONDS = 300
+# Accepted `content_format` values for `/api/admin/notify` text replies.
+_ADMIN_NOTIFY_CONTENT_FORMATS = frozenset({"markdown", "plain-text"})
 
 
 def is_request_loopback(request) -> bool:
@@ -17708,6 +17710,25 @@ class WorkbenchApiServer:
                 locale=(normalize_locale(payload.get("ui_locale")) if origin else preferred_locale(runtime)),
                 **render_args,
             )
+        # Workbench renders Markdown for agent replies by default; callers may
+        # opt back into plain text explicitly. Rendered system notices
+        # (message_key receipts) stay plain text so machine-formatted restart
+        # and failure text is never reinterpreted as Markdown.
+        content_format = "markdown"
+        raw_content_format = payload.get("content_format")
+        if raw_content_format is not None:
+            requested_format = str(raw_content_format).strip().casefold()
+            if requested_format not in _ADMIN_NOTIFY_CONTENT_FORMATS:
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "content_format must be 'markdown' or 'plain-text'",
+                    },
+                    status=400,
+                )
+            content_format = requested_format
+        if message_key:
+            content_format = "plain-text"
         audio = payload.get("audio")
         surface = str(payload.get("surface") or "").strip().casefold()
         workbench_only = bool(payload.get("workbench_only")) or surface == "workbench"
@@ -17851,7 +17872,7 @@ class WorkbenchApiServer:
                     expected_context_generation=(
                         origin["context_generation"] if origin else None
                     ),
-                    content_format="plain-text",
+                    content_format=content_format,
                     presentation_channel="notification",
                     frozen_delivery_route=freeze_run_delivery_route(
                         message_source_id="workbench",

@@ -223,6 +223,96 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
         )
         self.assertEqual(resp_tg.status, 400)
 
+    def _stored_message_context(self, message_id: str, session_id: str) -> dict:
+        owner = SessionStore.owner_id_for(self.global_config)
+        msg = self.session_store.get_message(
+            message_id, session_id=session_id, owner_id=owner
+        )
+        return msg["message_context"]
+
+    async def _post_notify(self, payload: dict):
+        return await self.client.post(
+            "/api/admin/notify",
+            json=payload,
+            headers={"X-Admin-Token": "test-admin-secret"},
+        )
+
+    async def test_workbench_only_text_defaults_to_markdown(self):
+        markdown_text = (
+            "**已核对 MSI 三项服务**\n"
+            "- `gateway` 正常\n"
+            "- `simulmt` 正常\n"
+            "- `gallery` 正常"
+        )
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": markdown_text,
+                "workbench_only": True,
+                "publication_id": "wb-markdown-default-1",
+            }
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        context = self._stored_message_context(body["message_id"], body["session_id"])
+        self.assertEqual(context["content_format"], "markdown")
+        blocks = context["frontend_presentation"]["content_blocks"]
+        self.assertEqual(blocks[0]["format"], "markdown")
+        self.assertEqual(blocks[0]["text"], markdown_text)
+
+    async def test_workbench_only_text_can_opt_back_into_plain_text(self):
+        plain_text = "**原文保留**\n- 这一段要按纯文本显示"
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": plain_text,
+                "workbench_only": True,
+                "publication_id": "wb-plain-explicit-1",
+                "content_format": "plain-text",
+            }
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        context = self._stored_message_context(body["message_id"], body["session_id"])
+        self.assertEqual(context["content_format"], "plain-text")
+        blocks = context["frontend_presentation"]["content_blocks"]
+        self.assertEqual(blocks[0]["format"], "plain")
+        self.assertEqual(blocks[0]["text"], plain_text)
+
+    async def test_system_notice_stays_plain_text_even_when_markdown_requested(self):
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "message_key": "api.restart.completed",
+                "message_args": {"instance": "HASHI"},
+                "workbench_only": True,
+                "publication_id": "wb-restart-receipt-1",
+                "content_format": "markdown",
+            }
+        )
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        context = self._stored_message_context(body["message_id"], body["session_id"])
+        self.assertEqual(context["content_format"], "plain-text")
+        blocks = context["frontend_presentation"]["content_blocks"]
+        self.assertEqual(blocks[0]["format"], "plain")
+
+    async def test_invalid_content_format_is_rejected(self):
+        resp = await self._post_notify(
+            {
+                "agent": "agent7",
+                "text": "hi",
+                "workbench_only": True,
+                "publication_id": "wb-bad-format-1",
+                "content_format": "html",
+            }
+        )
+        self.assertEqual(resp.status, 400)
+        body = await resp.json()
+        self.assertFalse(body["ok"])
+        self.assertIn("content_format", body["error"])
+        self.assertEqual(self.runtime.telegram_calls, [])
+
     async def test_invalid_audio_metadata_and_unauth_rejected_without_500(self):
         resp_unauth = await self.client.post(
             "/api/admin/notify",
@@ -268,3 +358,4 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+# HASHI-Fingerprint: hfp_a81ac7b59a4647558d73decd51d9e98d

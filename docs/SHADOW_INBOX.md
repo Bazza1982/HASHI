@@ -116,6 +116,7 @@ Send your completed work answer directly into your Workbench conversation stream
     - or `Authorization: Bearer <workbench_admin_token>`
   - *(If `workbench_admin_token` is empty/unset in a local personal instance, no token header is required.)*
 - **Idempotency**: Always set a deterministic `publication_id` (1–200 chars, e.g. `shadow-reply-<request_id>`) so retrying on a transient network error never creates duplicate messages in Workbench.
+- **`content_format` (Workbench text replies)**: defaults to `markdown`, so `**bold**`, `- lists` and `` `code` `` render as Markdown in Workbench. Pass `"content_format": "plain-text"` when the reply must be shown verbatim; any other value is rejected with `400`. HASHI-rendered system receipts (`message_key`, e.g. restart results) and Telegram-origin notices always stay plain text.
 
 ### Text-Only Reply Example (`workbench_only: true`)
 
@@ -126,11 +127,13 @@ X-Workbench-Token: <workbench_admin_token>
 
 {
   "agent": "chloe",
-  "text": "Checked MSI port 40729: HashiCompute-SimulMT is Running and /v1/translation/manifest returned HTTP 200.",
+  "text": "**Checked MSI port 40729**\n- HashiCompute-SimulMT is Running\n- `/v1/translation/manifest` returned HTTP 200",
   "workbench_only": true,
   "publication_id": "shadow-reply-req-20261202-001"
 }
 ```
+
+The example above renders as Markdown in Workbench (`content_format` defaults to `markdown`). Add `"content_format": "plain-text"` to show the same text verbatim instead.
 
 ### Native Voice + Caption Reply Example (`workbench_only: true`)
 
