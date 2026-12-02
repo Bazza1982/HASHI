@@ -57,6 +57,11 @@ ways a service is built, and they exist for opposite reasons:
   Provider's own identity and secret is what makes a variant-only card readable
   at all; the credential still comes from the one Provider profile and secret
   lookup, and a variant the Provider does not offer is still refused.
+  The read applies **the same configuration selection as the submission**: a
+  named Provider is authoritative, and without one the Agent's own
+  `allowed_backends` row is consulted before the instance-level Provider. An
+  Agent carrying a custom `api_key_secret` on its own row could otherwise
+  submit successfully and then be answered "no credential" for its own job.
 
 ```
 /batch submit [--model <id>] [--effort <tier>] <prompt>
@@ -85,6 +90,12 @@ ways a service is built, and they exist for opposite reasons:
   up to 100 000 characters and the receipt names the next read:
   `/batch results <job id> --part N`. Every part re-applies the same ownership
   check as the first, so paging cannot be used to reach another party's job.
+  The paged text is the **answer alone**: a refresh warning or a save failure
+  describes *that* read rather than the job, so it is sent as its own message
+  instead of being folded in. Pages are cut by absolute offset of the stable
+  answer, so two parts always meet exactly — a line that appeared on one read
+  and not the next used to shift the boundary and drop the characters in
+  between.
   Naming the record file instead would be a pointer to nowhere: the store lives
   in the instance's shared state directory, which `/getfile` refuses for an
   Agent, so the tail could not be fetched that way even when the file had been

@@ -1835,9 +1835,22 @@ class FlexibleBackendManager:
             require_herv3_provider_compatibility(engine, self.privacy_level)
         else:
             require_backend_compatibility(engine, self.privacy_level)
-        backend_cfg_raw = self._instance_provider_backend_cfg(
-            engine, target_model=target_model, provider_id=provider_id
+        # Same selection rule a submission uses (``_create_ephemeral_backend``):
+        # a named Provider is authoritative, and without one the Agent's own
+        # configured row is consulted before the instance-level Provider.  A
+        # read must never resolve the credential by a different rule than the
+        # submission that created the job, or an Agent holding a custom
+        # credential could submit successfully and then be unable to read its
+        # own job back.
+        backend_cfg_raw = (
+            None
+            if str(provider_id or "").strip()
+            else self._select_backend_cfg(engine, target_model=target_model)
         )
+        if not backend_cfg_raw:
+            backend_cfg_raw = self._instance_provider_backend_cfg(
+                engine, target_model=target_model, provider_id=provider_id
+            )
         if not backend_cfg_raw:
             raise ValueError(
                 f"Backend {engine} is not configured for {self.config.name}."

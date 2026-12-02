@@ -238,6 +238,7 @@ async def _send_long(
     *,
     job_id: str = "",
     page: int = 1,
+    notices: str = "",
 ) -> None:
     """Deliver one part of the answer, in as many messages as it needs.
 
@@ -247,8 +248,16 @@ async def _send_long(
     route re-checks who is asking, which a saved path could not do — the record
     sits in the instance's shared state directory, outside what /getfile may
     open for this Agent.
+
+    ``text`` is the stable answer only: it is sliced by absolute offset, so
+    anything that can differ between two reads of the same finished job (a
+    refresh warning, a save failure this invocation happened to hit) is sent as
+    ``notices``, in its own message.  Folding those lines into the paged text
+    shifted every page boundary and silently skipped characters.
     """
 
+    if notices:
+        await _send(runtime, update, notices)
     start, end, pages, current = _page_span(text, page)
     chunks = _chunks(text[start:end], REPLY_CHUNK)
     total = len(chunks)
@@ -388,15 +397,11 @@ def _results_card(payload: BatchResultPayload) -> str:
                 tr("results.save_failed", detail=html.escape(payload.artifact_error[:300]))
             )
         return "\n".join(lines)
-    # Job-level facts come before the answer bodies.  A 100 000-character answer
-    # is read in parts, so anything appended after it would land on a later part
-    # and be invisible to the person reading the first one.
-    if note:
-        lines.append(tr("job.note", note=html.escape(str(note)[:300])))
-    if payload.artifact_error:
-        lines.append(
-            tr("results.save_failed", detail=html.escape(payload.artifact_error[:300]))
-        )
+    # A completed answer is the text that gets paged, so it must be the only
+    # thing in it: notes and save failures vary from one read to the next, and
+    # anything variable moves the page boundaries and makes the reader skip
+    # characters between two parts.  They are delivered by
+    # ``_results_notices`` instead, in their own message.
     if not items:
         lines.append(tr("results.none"))
     for index, item in enumerate(items, 1):
@@ -419,6 +424,29 @@ def _results_card(payload: BatchResultPayload) -> str:
             )
             if parts:
                 lines.append(tr("results.usage", usage=html.escape(parts)))
+    return "\n".join(lines)
+
+
+def _results_notices(payload: BatchResultPayload) -> str:
+    """The lines of one read that are not part of the answer.
+
+    A refresh that could not reach the provider, and a record file that this
+    invocation failed to write, both describe *this* read rather than the job.
+    They are therefore kept out of the paged text: two reads of one finished
+    job would otherwise disagree about where character 100 000 falls, and the
+    part after it would start past the boundary and drop the characters in
+    between.  An unfinished job keeps them inside its (short, unpaged) card.
+    """
+
+    if user_state(payload.job) != STATE_COMPLETED:
+        return ""
+    lines = []
+    if payload.note:
+        lines.append(tr("job.note", note=html.escape(str(payload.note)[:300])))
+    if payload.artifact_error:
+        lines.append(
+            tr("results.save_failed", detail=html.escape(payload.artifact_error[:300]))
+        )
     return "\n".join(lines)
 
 
@@ -508,6 +536,7 @@ async def batch_command(runtime, update, context) -> None:
                 _results_card(payload),
                 job_id=str(payload.job.job_id),
                 page=page,
+                notices=_results_notices(payload),
             )
         elif action == "retry":
             job, note = await service.retry(rest)

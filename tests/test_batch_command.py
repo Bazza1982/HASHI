@@ -978,8 +978,12 @@ async def test_a_failed_result_save_is_reported_and_the_answer_still_arrives(tmp
         runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
     )
 
-    assert "still delivered" in replies[-1], "the answer is not lost with the file"
-    assert "FileExistsError" in replies[-1], "a failed save must be named"
+    # The failure is named in its own message, not inside the answer: anything
+    # that varies between two reads of one finished job has to stay out of the
+    # text that gets paged by absolute offset.  Both facts are still asserted.
+    delivered = "\n".join(replies)
+    assert "still delivered" in delivered, "the answer is not lost with the file"
+    assert "FileExistsError" in delivered, "a failed save must be named"
 
 
 # ---------------------------------------------------------------------------
@@ -1544,3 +1548,234 @@ async def test_a_variant_the_provider_does_not_offer_is_still_refused(tmp_path):
             provider_id="relay",
             store_root=tmp_path / "jobs",
         )
+
+
+# ---------------------------------------------------------------------------
+# Round 6: the read resolves the credential by the same rule as the submission,
+# and the paged text is the answer alone so two parts always meet exactly.
+# ---------------------------------------------------------------------------
+
+
+def _agent_row_gate(tmp_path):
+    """A real manager whose Provider profile carries no usable credential.
+
+    This is the older configuration the review describes: the Agent's own
+    ``allowed_backends`` row holds the key, and the instance-level Provider is
+    only the profile that decides which models are open.  Its secret is
+    deliberately absent, so a read that consults only the instance profile
+    cannot authenticate.
+    """
+
+    from orchestrator.config import FlexibleAgentConfig, GlobalConfig
+    from orchestrator.flexible_backend_manager import FlexibleBackendManager
+
+    workspace = tmp_path / "row-agent"
+    workspace.mkdir(exist_ok=True)
+    config = FlexibleAgentConfig(
+        name="row-agent",
+        workspace_dir=workspace,
+        system_md=workspace / "agent.md",
+        telegram_token_key="row-agent",
+        active_backend="her-v2",
+        allowed_backends=[
+            {
+                "engine": "her-v2",
+                "model": "role-configured",
+                "effort": "high",
+                "her_v2": {
+                    # No Provider is named: the selection is the bare adapter.
+                    "main": {"engine": ENGINE, "model": GEMINI},
+                    "v3_provider_allowlist": [ENGINE],
+                },
+            },
+            {
+                "engine": ENGINE,
+                "model": f"{DEEPSEEK}:batch",
+                "api_key_secret": "agent-key",
+            },
+        ],
+        project_root=workspace,
+    )
+    global_config = GlobalConfig(
+        authorized_id=1,
+        base_logs_dir=workspace / "logs",
+        base_media_dir=workspace / "media",
+        project_root=workspace,
+        her_providers={
+            "providers": {
+                "relay": {
+                    "engine": ENGINE,
+                    "status": "stable",
+                    "models": [GEMINI, f"{DEEPSEEK}:batch"],
+                    "available_models": [GEMINI, f"{DEEPSEEK}:batch"],
+                    "base_url": CHAT_URL,
+                    "api_key_secret": "relay-key-not-configured",
+                }
+            }
+        },
+    )
+    return FlexibleBackendManager(
+        config, global_config, secrets={"agent-key": "sk-agent"}
+    )
+
+
+class AgentRowManager:
+    """The real manager, with only the adapter and its HTTP transport stubbed."""
+
+    def __init__(self, manager, backend, transport) -> None:
+        self._manager = manager
+        self._backend = backend
+        self._transport = transport
+        self.submit_cfg = None
+
+    def __getattr__(self, name):
+        return getattr(self._manager, name)
+
+    def get_her_v3_target(self):
+        # No named Provider is selected: the credential is the Agent's own row.
+        return SimpleNamespace(provider=ENGINE, model=GEMINI, provider_id=None)
+
+    def get_her_v3_provider_options(self):
+        return self._manager.get_her_v3_provider_options()
+
+    def create_ephemeral_backend(self, engine, target_model=None, provider_id=None):
+        # What a submission resolves, through the shipped selector.
+        self.submit_cfg = self._manager._select_backend_cfg(
+            engine, target_model=target_model
+        )
+        return self._backend
+
+    def create_herv3_provider_backend(self, engine, target_model=None, provider_id=None):
+        return self.create_ephemeral_backend(engine, target_model, provider_id)
+
+    def create_batch_service(
+        self, engine, *, target_model=None, provider_id=None, store_root, transport=None
+    ):
+        return self._manager.create_batch_service(
+            engine,
+            target_model=target_model,
+            provider_id=provider_id,
+            store_root=store_root,
+            transport=self._transport,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_read_uses_the_same_agent_row_credential_as_the_submission(tmp_path):
+    """An old Agent row credential must work for the read, not just the submit.
+
+    Submit resolves the Agent row (``_select_backend_cfg``) and authenticates
+    with its key.  The read used to consult only the instance-level Provider,
+    whose secret is not configured here, so a job that had just been accepted
+    answered "no credential" to both ``status`` and ``results`` without sending
+    a single query.
+    """
+
+    from adapters.openrouter_batch import RealtimeBatchModelError
+
+    provider = Provider(statuses=["completed"], result_texts=["kept"])
+    gate = _agent_row_gate(tmp_path)
+
+    # The realtime entry keeps its rule: the variant may not become a turn.
+    with pytest.raises(RealtimeBatchModelError):
+        gate.create_herv3_provider_backend(ENGINE, target_model=f"{DEEPSEEK}:batch")
+
+    backend = FreshBackend(provider, tmp_path / "jobs")
+    manager = AgentRowManager(gate, backend, httpx.MockTransport(provider))
+    runtime, replies = _runtime(manager=manager, global_config=_config(tmp_path))
+
+    await _submit(runtime, "one task")
+    job = BatchJobStore(batch_entry.store_root(runtime)).list_jobs()[0]
+    assert manager.submit_cfg and manager.submit_cfg.get("api_key_secret") == "agent-key"
+
+    calls_before = len(provider.calls)
+    await batch_module.batch_command(
+        runtime, _update(f"/batch status {job.job_id}"), SimpleNamespace(args=[])
+    )
+    status_text = replies[-1]
+    assert batch_module.tr("error.no_key", provider=ENGINE) not in status_text
+
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+    assert "kept" in "\n".join(replies), "the read must reach the Provider"
+    assert len(provider.calls) > calls_before, "the Provider really served the read"
+    assert provider.calls[-1].headers["Authorization"] == "Bearer sk-agent", (
+        "the read authenticates with the Agent row's own credential"
+    )
+
+
+@pytest.mark.asyncio
+async def test_two_parts_of_one_finished_job_meet_exactly(tmp_path, monkeypatch):
+    """A notice present on one read and absent on the next must not move a page.
+
+    The first part is read while the record cannot be written, so that read
+    carries a save-failure line; the second is read after the directory is
+    usable again and the line is gone.  While those lines sat inside the paged
+    text, the boundary moved and the characters between the two parts were
+    never delivered.
+    """
+
+    body = "q" * 108_022
+    provider = Provider(statuses=["completed"], result_texts=[body])
+    runtime, _replies = _runtime(service=_service(tmp_path, provider))
+
+    await _submit(runtime, "one long answer")
+    job = BatchJobStore(tmp_path).list_jobs()[0]
+
+    captured = []
+
+    async def capture(_runtime, _update, text, *, job_id="", page=1, notices=""):
+        captured.append((text, notices))
+
+    monkeypatch.setattr(batch_module, "_send_long", capture)
+
+    (tmp_path / "results").write_text("not a directory", encoding="utf-8")
+    await batch_module.batch_command(
+        runtime, _update(f"/batch results {job.job_id}"), SimpleNamespace(args=[])
+    )
+    (tmp_path / "results").unlink()
+    await batch_module.batch_command(
+        runtime,
+        _update(f"/batch results {job.job_id} --part 2"),
+        SimpleNamespace(args=[]),
+    )
+
+    first_text, first_notices = captured[0]
+    second_text, second_notices = captured[1]
+    assert "FileExistsError" in first_notices, "the first read really failed to save"
+    assert second_notices == "", "the second read saved fine"
+    assert first_text == second_text, "the paged text must not depend on the notice"
+
+    start1, end1, _pages, _part = batch_module._page_span(second_text, 1)
+    start2, end2, _pages, _part = batch_module._page_span(second_text, 2)
+    joined = second_text[start1:end1] + second_text[start2:end2]
+    assert body in joined, "the two parts meet with no character skipped"
+
+
+def test_the_answer_is_the_only_paged_text_and_notices_are_separate():
+    """Renderers: a finished job's card carries the answer, never the notices."""
+
+    job = SimpleNamespace(
+        job_id="job-1",
+        state="completed",
+        error=None,
+        reasoning_effort=None,
+        batch_id="batch-1",
+        base_model_id=DEEPSEEK,
+        created_at="2026-12-02T00:00:00",
+    )
+    payload = batch_entry.BatchResultPayload(
+        job=job,
+        note="refresh failed: no route",
+        items=[{"text": "hello"}],
+        path="",
+        artifact_error="OSError: disk full",
+    )
+
+    card = batch_module._results_card(payload)
+    notices = batch_module._results_notices(payload)
+
+    assert "hello" in card
+    assert "refresh failed" not in card and "disk full" not in card
+    assert "refresh failed" in notices and "disk full" in notices
