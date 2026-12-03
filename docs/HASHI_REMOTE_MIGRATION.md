@@ -47,13 +47,11 @@ control are unavailable.
 
 ## Rolling Upgrade Order
 
-Windows supervisors registered by `bin/hashi_remote_ctl.ps1` pass Python arguments
-as a Base64-encoded JSON array to the task runner. This preserves module flags,
-ports and instance paths containing spaces or non-ASCII characters. The runner
-also accepts older `-PythonArgs` registrations. Native stderr is logged without
-terminating a healthy Remote; the Python exit status is preserved. Updating a
-script alone does not replace an existing scheduled-task action: re-register it
-as part of an authorized Remote deployment.
+Windows service registrations pass Python arguments as a Base64-encoded JSON
+array. This preserves module flags, ports and instance paths containing spaces
+or non-ASCII characters. The legacy task runner also accepts older
+`-PythonArgs` registrations. Run the controller to adopt the service as part of
+an authorized Remote deployment.
 
 1. Upgrade one instance and start Remote.
 2. Check local status:
@@ -121,14 +119,37 @@ after proving which checkout it owns.
 Windows:
 
 ```powershell
-.\bin\hashi_remote_ctl.ps1 install
-.\bin\hashi_remote_ctl.ps1 start
+.\bin\hashi_remote_ctl.ps1 enable
 .\bin\hashi_remote_ctl.ps1 status
 .\bin\hashi_remote_ctl.ps1 doctor
 ```
 
-Windows uses the same isolation rule with scheduled-task names such as
-`HashiRemote-hashi1`. An explicit `-TaskName` still overrides the derived name.
+Windows uses the same isolation rule with one supervisor name per instance
+(such as `HashiRemote-hashi1`), installed as an
+`NT AUTHORITY\LocalService`/`Automatic` Windows service. The service account is
+deliberately not `LocalSystem`: generic terminal commands and the LAN control
+API inherit it, so they stay unprivileged, and only the instance-bound fixed
+tasks (`RunLevel Highest`) elevate. An explicit `-TaskName` still overrides the
+derived name. When a matching logon-triggered task exists, `register`,
+`install`, and `enable` verify the service's effective access to Python before
+stopping the task. They preserve the task registration and its credential grant
+until the new service passes instance-specific `/health` acceptance. A failed
+switch attempts to restart the task and reports whether it answered `/health`.
+For an already-running Windows service, the same commands check the interpreter
+before stopping the service. If the replacement fails after cutover begins,
+the controller restores the old service definition and verifies its running
+state in SCM.
+If the default Python uses a private user profile, see the
+[Windows installer instructions](INSTALL.md#windows-1) for the `-Python` option.
+
+Each service also carries its own SID (`NT SERVICE\<service name>`) and the fixed
+tasks delegate their trigger to that SID, so two instances on one host cannot
+start each other's tasks. Re-running `install` on a host registered by an older
+release withdraws the shared `LocalService` trigger grant it left on those tasks
+and keeps every other ACE. A host that still runs only the retired logon task
+has no instance SID and delegates nothing. If the SCM refuses a step while
+restoring the previous registration, the definition is left `Disabled` - it
+cannot start at boot - and the error names that state.
 
 Keep the default `security.max_terminal_level: "L2_WRITE"`. Authenticated fixed
 start/restart/reboot are independent of generic terminal permission levels.

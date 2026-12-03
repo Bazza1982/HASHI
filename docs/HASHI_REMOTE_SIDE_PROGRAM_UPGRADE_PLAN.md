@@ -329,7 +329,6 @@ Add templates:
 
 ```text
 packaging/systemd/hashi-remote.service
-packaging/windows/hashi-remote-task.xml
 ```
 
 The generated command should be equivalent to:

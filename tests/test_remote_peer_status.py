@@ -4568,3 +4568,50 @@ def test_protocol_manager_marks_nonterminal_inflight_abandoned_after_restart(tmp
     assert manager._inflight["reply"]["state"] == "reply_delivered_locally"
     saved = json.loads(inflight_path.read_text(encoding="utf-8"))
     assert saved["messages"]["active"]["state"] == "abandoned_after_restart"
+
+
+def test_registry_keeps_instances_view_quiet_when_its_identity_may_not_write_it(
+    tmp_path, monkeypatch, caplog
+):
+    """A service identity may hold read-only access to the instance root.
+
+    The live endpoint cache under state/ stays authoritative, so the failure to
+    rewrite the legacy compatibility view must be reported once - not as an
+    error on every peer change.
+    """
+
+    import logging
+
+    from remote.peer import registry as registry_module
+
+    hashi_root = tmp_path / "hashi read only"
+    hashi_root.mkdir()
+    (hashi_root / "instances.json").write_text(
+        json.dumps({"instances": {"unknown": {"instance_id": "UNKNOWN", "api_host": "10.0.0.1"}}}),
+        encoding="utf-8",
+    )
+    registry = PeerRegistry(hashi_root, "HASHI1")
+    attempts = []
+
+    def denied(path, payload):
+        attempts.append(path)
+        raise PermissionError(13, "Access is denied", str(path))
+
+    monkeypatch.setattr(registry_module, "_write_json_atomic", denied)
+    caplog.set_level(logging.INFO, logger=registry_module.__name__)
+
+    registry._sync_to_instances_json()
+
+    assert len(attempts) == 1
+    assert registry._instances_view_read_only is True
+    messages = [record.getMessage() for record in caplog.records]
+    assert len([text for text in messages if "stays read-only" in text]) == 1, messages
+    assert [text for text in messages if "failed to sync instances.json" in text] == []
+
+    # The second sync must not even attempt the write again.
+    registry._sync_to_instances_json()
+    assert len(attempts) == 1
+    assert len([text for text in messages if "stays read-only" in text]) == 1
+    assert len(
+        [record for record in caplog.records if "stays read-only" in record.getMessage()]
+    ) == 1

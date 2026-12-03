@@ -114,6 +114,7 @@ class PeerRegistry:
         self._root = hashi_root
         self._self_id = self_instance_id.upper()
         self._instances_path = hashi_root / "instances.json"
+        self._instances_view_read_only = False
         self._state_dir = Path.home() / ".hashi-remote"
         self._state_dir.mkdir(parents=True, exist_ok=True)
         self._state_path = self._state_dir / f"peers_state_{self._self_id.lower()}.json"
@@ -1476,6 +1477,8 @@ class PeerRegistry:
                 self._instances_path,
             )
             return
+        if self._instances_view_read_only:
+            return
 
         try:
             data = _load_json_object_with_salvage(self._instances_path) or {}
@@ -1687,5 +1690,15 @@ class PeerRegistry:
                     ) + 1
                 logger.info("Registry: instances.json updated (%d peers)", len(self._peers))
 
+        except PermissionError as e:
+            # A supervised service may be granted read-only access to the
+            # instance root on purpose; state/remote_live_endpoints.json stays
+            # the authoritative live cache. Say so once instead of failing
+            # every peer change.
+            self._instances_view_read_only = True
+            logger.info(
+                "Registry: instances.json compatibility view stays read-only for this identity: %s",
+                e,
+            )
         except Exception as e:
             logger.error("Registry: failed to sync instances.json: %s", e)

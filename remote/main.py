@@ -486,6 +486,9 @@ class HashiRemoteApplication:
         self._log_backup_count = max(1, int(log_backup_count))
 
         self._shutdown_event = threading.Event()
+        # Set once the HTTP listener actually accepts work. An installed Windows
+        # service must not report RUNNING earlier than that.
+        self._ready_event: Optional[threading.Event] = None
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._discoveries: list = []
         self._registry: Optional[PeerRegistry] = None
@@ -688,6 +691,34 @@ class HashiRemoteApplication:
         signal.signal(signal.SIGINT, handler)
         signal.signal(signal.SIGTERM, handler)
 
+    def _follow_stop_event(self, stop_event: threading.Event) -> None:
+        """Shut down when an external (service) host asks for a stop.
+
+        Signal handlers can only be installed on the main thread; a Windows
+        service starts on an SCM callback thread, so its STOP control reaches
+        this object through a shared event instead.
+        """
+        def follow() -> None:
+            stop_event.wait()
+            logger.info("Service stop requested — shutting down")
+            self.shutdown()
+
+        threading.Thread(
+            target=follow, name="remote-service-stop", daemon=True
+        ).start()
+
+    def _stop_requested_before_start(self) -> bool:
+        """Report whether a stop arrived before this instance owned the port.
+
+        A Windows service can receive STOP while Remote is still reading its
+        instance identity. Starting anyway would publish a runtime claim and
+        open the listener for a stop that was already requested.
+        """
+        if not self._shutdown_event.is_set():
+            return False
+        logger.info("Stop requested during startup — Remote will not claim or listen")
+        return True
+
     async def _run_async(self) -> None:
         instance_info = _load_instance_info(
             self._hashi_root,
@@ -695,6 +726,8 @@ class HashiRemoteApplication:
             display_name=self._display_name_override,
             workbench_port=self._workbench_port_override,
         )
+        if self._stop_requested_before_start():
+            return
         instance_id = instance_info["instance_id"]
         self._instance_id = str(instance_id or "").strip().upper()
         workbench_port = instance_info["workbench_port"]
@@ -808,6 +841,9 @@ class HashiRemoteApplication:
             token_snapshot.error,
         )
         await self._protocol_manager.start()
+        if self._stop_requested_before_start():
+            await self._withdraw_stopped_start()
+            return
 
         app = create_app(
             instance_info=instance_info,
@@ -849,6 +885,9 @@ class HashiRemoteApplication:
             local_capabilities=local_capabilities,
             hashi_state=str(initial_liveness.get("hashi_state") or "unknown"),
         )
+        if self._stop_requested_before_start():
+            await self._withdraw_stopped_start()
+            return
         write_live_endpoint(self._hashi_root, peer_self)
 
         # Start discovery/advertising
@@ -916,11 +955,62 @@ class HashiRemoteApplication:
         logger.info("Server starting on %s:%d %s",
                     self._host, self._port, "(TLS)" if ssl_certfile else "(plain HTTP)")
 
+        if self._stop_requested_before_start():
+            # A stop that arrived while components were built must not bind a
+            # fresh listener that ignores it.
+            await self._withdraw_stopped_start()
+            return
+        serve_task = asyncio.create_task(self._uvicorn_server.serve())
+        while not serve_task.done() and not self._uvicorn_server.started:
+            await asyncio.sleep(0.02)
+        if self._uvicorn_server.started and self._ready_event is not None:
+            self._ready_event.set()
         try:
-            await self._uvicorn_server.serve()
+            await serve_task
         finally:
             if self._exchange_transport is not None:
                 await self._exchange_transport.stop()
+            await self._withdraw_stopped_start()
+
+    async def _withdraw_stopped_start(self) -> None:
+        """Take back everything a cancelled start already published.
+
+        A STOP can arrive after ``shutdown()`` ran its own cleanup - for
+        example while the protocol layer or the TLS material was being
+        prepared - so the runtime claim, the live endpoint and any component
+        started afterwards have to be withdrawn here, in the application's own
+        event loop.
+        """
+        if not self._shutdown_event.is_set():
+            return
+        advertisement = self._advertisement_task
+        if advertisement is not None:
+            advertisement.cancel()
+            try:
+                await advertisement
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001 - a cancelled start must still finish
+                logger.debug("Advertisement failed while withdrawing a cancelled start: %s", exc)
+            self._advertisement_task = None
+        for discovery in self._discoveries:
+            try:
+                await discovery.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Discovery stop failed while withdrawing a cancelled start: %s", exc)
+        if self._protocol_manager is not None:
+            try:
+                await self._protocol_manager.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Protocol stop failed while withdrawing a cancelled start: %s", exc)
+        if self._exchange_transport is not None:
+            try:
+                await self._exchange_transport.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Exchange stop failed while withdrawing a cancelled start: %s", exc)
+        if self._instance_id:
+            remove_live_endpoint(self._hashi_root, self._instance_id)
+        remove_runtime_claim(self._hashi_root, os.getpid())
 
     async def _continuous_advertisement_loop(
         self,
@@ -1102,9 +1192,27 @@ class HashiRemoteApplication:
             "discovery": self._discovery_status(),
         }
 
-    def run(self) -> int:
+    def run(
+        self,
+        *,
+        stop_event: threading.Event | None = None,
+        ready_event: threading.Event | None = None,
+    ) -> int:
+        """Run until interrupted, or until ``stop_event`` is set.
+
+        ``run`` is decoupled from OS signals in two ways. An installed Windows
+        service starts on an SCM callback thread where signal handlers cannot
+        be installed, so it passes a ``stop_event`` that the service host sets
+        from its STOP control. It also passes ``ready_event``, which is set only
+        once the listener is up, so SCM reports RUNNING for a Remote that can
+        actually answer.
+        """
+        self._ready_event = ready_event
         self._setup_logging()
-        self._setup_signals()
+        if stop_event is None:
+            self._setup_signals()
+        else:
+            self._follow_stop_event(stop_event)
         try:
             asyncio.run(self._run_async())
             return 0
@@ -1118,12 +1226,14 @@ class HashiRemoteApplication:
             self.shutdown()
 
     def shutdown(self) -> None:
+        if self._uvicorn_server:
+            # A stop that arrived before the server object existed must still
+            # reach it once it does; otherwise the late listener runs on.
+            self._uvicorn_server.should_exit = True
         if self._shutdown_event.is_set():
             return
         self._shutdown_event.set()
         set_hashi_liveness_listener(None)
-        if self._uvicorn_server:
-            self._uvicorn_server.should_exit = True
         loop = None
         try:
             loop = asyncio.get_event_loop()
@@ -1159,7 +1269,7 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Hashi Remote — LAN peer communication for HASHI instances",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -1234,11 +1344,16 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Clear persisted Hashi Remote port assignment and exit",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(
+    argv: list[str] | None = None,
+    *,
+    stop_event: threading.Event | None = None,
+    ready_event: threading.Event | None = None,
+) -> int:
+    args = parse_args(argv)
     hashi_root = args.hashi_root
     if hashi_root is None:
         hashi_root = Path(__file__).resolve().parent.parent
@@ -1331,7 +1446,7 @@ def main() -> int:
         log_max_bytes=args.log_max_bytes,
         log_backup_count=args.log_backup_count,
     )
-    return app.run()
+    return app.run(stop_event=stop_event, ready_event=ready_event)
 
 
 if __name__ == "__main__":

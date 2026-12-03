@@ -241,6 +241,10 @@ scheduler root (`\HashiRemote-<instance-slug>`), matching the installer's
 registration. It reads the task through Task Scheduler COM instead of loading
 ScheduledTasks/CIM and enumerating the machine during cold startup. The task
 name remains process-environment data, never interpolated PowerShell code.
+An instance whose Remote now runs as the `HashiRemote-<slug>` Windows service
+has no task to query, so the lookup reports no additional consumer: the service
+account's access then comes from the `SY` ACE that private-file publication
+always writes, not from a per-instance entry.
 Only a missing exact task (`ERROR_FILE_NOT_FOUND`) means no registered Remote
 consumer. Scheduler/access failures, a mismatched task path, missing principal,
 invalid SID and the bounded 30-second cold-start query timeout abort before publication;

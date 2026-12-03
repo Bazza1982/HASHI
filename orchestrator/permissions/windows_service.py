@@ -210,7 +210,10 @@ class WindowsServiceAPI:
             raise self.ctypes.WinError(self.ctypes.get_last_error())
 
     def set_status(self, status):
-        accepted = 1 | 4 if status.state == RUNNING else 0  # STOP | SHUTDOWN
+        # STOP and SHUTDOWN stay accepted in every state: a start that is not
+        # serving yet must remain cancellable, and the SCM host translates the
+        # control into the stop event the service waits on.
+        accepted = 1 | 4
         native = self.status_type(
             0x10, status.state, accepted, status.win32_exit_code,
             status.service_exit_code, status.checkpoint, status.wait_hint_ms,

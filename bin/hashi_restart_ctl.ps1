@@ -7,6 +7,9 @@ param(
     [string]$CodeRoot,
     [string]$Python,
     [string]$TaskUserId,
+    # Optional principal (usually the Remote service account) that may start the
+    # fixed definitions without being able to edit them.
+    [string]$TriggerUserId,
     [string]$InstanceId,
     [string]$RuntimeDataRoot = $env:HASHI_DATA_ROOT,
     [string]$OperationId,
@@ -261,6 +264,105 @@ function Grant-FixedTaskReadAccess {
     throw "Read delegation verification failed for fixed task '$Name'"
 }
 
+# Read plus execute on the fixed task file: enough to start it, not enough
+# to rewrite its command line or point it at another home.
+$FixedTaskTriggerMask = 0x1200A9
+
+function Revoke-LegacySharedTriggerAccess {
+    param($Security, [string]$KeepSid)
+    # The previous release delegated every instance's fixed tasks to the shared
+    # LocalService account. On a host with two instances that ACE also matches
+    # the other one, so migrating has to withdraw it. Only that exact trigger
+    # grant is withdrawn: inherited ACEs, the operator read delegation and any
+    # other principal - including one an administrator granted the same mask -
+    # stay untouched.
+    if ($KeepSid.Equals('S-1-5-19', [StringComparison]::OrdinalIgnoreCase)) { return 0 }
+    $LegacySid = [Security.Principal.SecurityIdentifier]::new('S-1-5-19')
+    $Removed = 0
+    for ($Index = $Security.DiscretionaryAcl.Count - 1; $Index -ge 0; $Index--) {
+        $Ace = $Security.DiscretionaryAcl[$Index]
+        if ($Ace.IsInherited) { continue }
+        if ($Ace -isnot [Security.AccessControl.CommonAce]) { continue }
+        if ($Ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed) { continue }
+        if ($Ace.SecurityIdentifier -ne $LegacySid) { continue }
+        if ($Ace.AccessMask -ne $FixedTaskTriggerMask) { continue }
+        $Security.DiscretionaryAcl.RemoveAce($Index)
+        $Removed++
+    }
+    return $Removed
+}
+
+function Grant-FixedTaskTriggerAccess {
+    param([string]$Name, [string]$UserId)
+
+    if (-not $UserId) { return }
+    $UserSid = if ($UserId -match '^S-1-') {
+        [Security.Principal.SecurityIdentifier]::new($UserId)
+    } else {
+        [Security.Principal.NTAccount]::new($UserId).Translate(
+            [Security.Principal.SecurityIdentifier]
+        )
+    }
+    # Trigger, not edit: the delegated mask is read plus execute. A supervisor
+    # service account must be able to start the fixed definition while remaining
+    # unable to rewrite its command line or point it at another home.
+    $TriggerMask = $FixedTaskTriggerMask
+    $Scheduler = New-Object -ComObject 'Schedule.Service'
+    $Scheduler.Connect()
+    $Task = $Scheduler.GetFolder('\').GetTask($Name)
+    $Security = [Security.AccessControl.RawSecurityDescriptor]::new(
+        $Task.GetSecurityDescriptor(7)
+    )
+    if ($null -eq $Security.DiscretionaryAcl) {
+        throw "Missing access control list for fixed task '$Name'"
+    }
+    $Revoked = Revoke-LegacySharedTriggerAccess -Security $Security -KeepSid $UserSid.Value
+    $Delegated = $false
+    foreach ($Ace in $Security.DiscretionaryAcl) {
+        if ($Ace -is [Security.AccessControl.CommonAce] -and
+            $Ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
+            $Ace.SecurityIdentifier -eq $UserSid -and
+            ($Ace.AccessMask -band $TriggerMask) -eq $TriggerMask) {
+            $Delegated = $true
+        }
+    }
+    if ($Delegated -and $Revoked -eq 0) { return }
+    if (-not $Delegated) {
+        $TriggerAce = [Security.AccessControl.CommonAce]::new(
+            [Security.AccessControl.AceFlags]::None,
+            [Security.AccessControl.AceQualifier]::AccessAllowed,
+            $TriggerMask, $UserSid, $false, $null
+        )
+        $Index = 0
+        while ($Index -lt $Security.DiscretionaryAcl.Count -and
+               -not $Security.DiscretionaryAcl[$Index].IsInherited) { $Index++ }
+        $Security.DiscretionaryAcl.InsertAce($Index, $TriggerAce)
+    }
+    $Task.SetSecurityDescriptor(
+        $Security.GetSddlForm([Security.AccessControl.AccessControlSections]::Access),
+        16
+    )
+    $Verified = [Security.AccessControl.RawSecurityDescriptor]::new(
+        $Task.GetSecurityDescriptor(7)
+    )
+    $Present = $false
+    $SharedLeft = $false
+    $LegacySid = [Security.Principal.SecurityIdentifier]::new('S-1-5-19')
+    foreach ($Ace in $Verified.DiscretionaryAcl) {
+        if ($Ace -isnot [Security.AccessControl.CommonAce] -or
+            $Ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or
+            ($Ace.AccessMask -band $TriggerMask) -ne $TriggerMask) { continue }
+        if ($Ace.SecurityIdentifier -eq $UserSid) { $Present = $true }
+        elseif (-not $Ace.IsInherited -and $Ace.SecurityIdentifier -eq $LegacySid) { $SharedLeft = $true }
+    }
+    if (-not $Present) {
+        throw "Trigger delegation verification failed for fixed task '$Name'"
+    }
+    if ($SharedLeft) {
+        throw "Fixed task '$Name' still lets the shared account SID trigger it"
+    }
+}
+
 function Assert-FixedTaskHome {
     param($Task, [string]$Name)
     if ($null -eq $Task) { return }
@@ -356,6 +458,8 @@ switch ($Action) {
     "register" {
         Register-FixedRuntimeTask
         Register-FixedRestartTask
+        Grant-FixedTaskTriggerAccess -Name $RuntimeTaskName -UserId $TriggerUserId
+        Grant-FixedTaskTriggerAccess -Name $TaskName -UserId $TriggerUserId
     }
     "ensure" {
         $RuntimeTask = Get-ScheduledTask -TaskName $RuntimeTaskName -ErrorAction SilentlyContinue
@@ -380,6 +484,8 @@ switch ($Action) {
             }
             Grant-FixedTaskReadAccess -Name $TaskName -UserId $Task.Principal.UserId
         }
+        Grant-FixedTaskTriggerAccess -Name $RuntimeTaskName -UserId $TriggerUserId
+        Grant-FixedTaskTriggerAccess -Name $TaskName -UserId $TriggerUserId
     }
     "precheck" {
         $FixedTasks = Assert-FixedRestartConfiguration

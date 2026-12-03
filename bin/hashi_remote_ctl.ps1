@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Position = 0)]
     [ValidateSet("register", "enable", "disable", "unregister", "install", "uninstall", "start", "stop", "restart", "status", "logs", "command", "doctor")]
     [string]$Action = "status",
@@ -74,7 +74,16 @@ if (-not $TaskName) {
     $TaskName = $SupervisorIdentity.windows_task_name
 }
 if ($TaskName -match '[\\/]') {
-    throw "Invalid scheduled task name: $TaskName"
+    throw "Invalid Remote supervisor name: $TaskName"
+}
+# One name identifies this instance's Remote supervisor both as the installed
+# Windows service and as the legacy scheduled task it replaces.
+$ServiceName = $TaskName
+$ServiceEntry = Join-Path $CodeRoot "remote\service.py"
+if (-not [System.IO.Path]::IsPathRooted($Python)) {
+    # A Windows service starts with %SystemRoot%\System32 as its working
+    # directory, where a bare "python" would not resolve at boot.
+    $Python = (Get-Command $Python -ErrorAction Stop).Source
 }
 
 $LogDir = Join-Path $HashiRoot "logs"
@@ -153,91 +162,717 @@ function Resolve-RemoteTaskPrincipal {
     }
 }
 
+function Test-RemoteCredentialGrant {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Sid,
+        # Withdrawal may only act on a grant this helper wrote itself; an
+        # inherited ACE belongs to the parent and is not ours to remove.
+        [switch]$ExplicitOnly
+    )
+
+    try {
+        $Rules = (Get-Acl -LiteralPath $Path).GetAccessRules(
+            $true, (-not $ExplicitOnly), [System.Security.Principal.SecurityIdentifier]
+        )
+    } catch {
+        return $false
+    }
+    foreach ($Rule in $Rules) {
+        if ([string]$Rule.IdentityReference.Value -ne $Sid) { continue }
+        if ($Rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+        if (($Rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -eq
+            [System.Security.AccessControl.FileSystemRights]::FullControl) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Protect-RemoteCredentialAccess {
-    param([Parameter(Mandatory = $true)]$Principal)
+    param(
+        [Parameter(Mandatory = $true)]$Principal,
+        # A switch that keeps the previous supervisor has to leave that
+        # supervisor able to read the credential it is still running on: the
+        # rewrite below replaces the DACL, so its principal must be named here.
+        [string[]]$PreserveSid = @(),
+        # Once the previous supervisor is retired its grant is no longer needed.
+        [string[]]$WithdrawSid = @()
+    )
 
     $SecretsPath = Join-Path $HashiRoot "secrets.json"
     if (-not (Test-Path -LiteralPath $SecretsPath -PathType Leaf)) {
         return
     }
-    # An elevated process can read through Administrators even when its
-    # Limited task, with the same user SID, cannot. Check the intended user's
-    # actual grant instead of treating an elevated read as runtime evidence.
-    try {
-        $Acl = Get-Acl -LiteralPath $SecretsPath
-        $Rules = $Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-        foreach ($Rule in $Rules) {
-            if ([string]$Rule.IdentityReference.Value -eq [string]$Principal.Sid -and
-                $Rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
-                ($Rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -eq
-                    [System.Security.AccessControl.FileSystemRights]::FullControl) {
-                return
-            }
-        }
-    } catch {
-        # The canonical provisioning helper below reports any remaining error.
+    $Granted = @(@([string]$Principal.Sid) + @($PreserveSid | Where-Object { $_ }))
+    # An elevated process can read through Administrators even when its Limited
+    # task, with the same user SID, cannot, so only the ACL is evidence here.
+    $Rewrite = $false
+    foreach ($Sid in $Granted) {
+        if (-not (Test-RemoteCredentialGrant -Path $SecretsPath -Sid $Sid)) { $Rewrite = $true }
+    }
+    foreach ($Sid in @($WithdrawSid | Where-Object { $_ })) {
+        if (Test-RemoteCredentialGrant -Path $SecretsPath -Sid $Sid -ExplicitOnly) { $Rewrite = $true }
+    }
+    if (-not $Rewrite) {
+        return
     }
     $PrivateFileTool = Join-Path (Split-Path -Parent $PSScriptRoot) "tools\private_files.py"
     if (-not (Test-Path -LiteralPath $PrivateFileTool -PathType Leaf)) {
         throw "Missing private-file ACL helper: $PrivateFileTool"
     }
-    $ToolOutput = & $Python -B $PrivateFileTool `
-        --allow-full-control-sid $Principal.Sid `
-        $SecretsPath 2>&1
+    $ToolArguments = @()
+    foreach ($Sid in $Granted) {
+        $ToolArguments += @('--allow-full-control-sid', $Sid)
+    }
+    $ToolOutput = & $Python -B $PrivateFileTool @ToolArguments $SecretsPath 2>&1
     if ($LASTEXITCODE -ne 0) {
         $Details = ($ToolOutput | Out-String).Trim()
         throw "Could not grant Remote task principal '$($Principal.UserId)' access to secrets.json. $Details"
     }
 }
 
-function Register-HashiRemoteSupervisor {
-    Ensure-LogDir
-    $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
-    Protect-RemoteCredentialAccess -Principal $ResolvedPrincipal
-    if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
-        try {
-            & $RestartController ensure `
-                -HashiRoot $HashiRoot `
-                -CodeRoot $CodeRoot `
-                -Python $Python `
-                -TaskUserId $ResolvedPrincipal.UserId `
-                -InstanceId $SupervisorIdentity.instance_id
-        } catch {
-            throw "Fixed instance lifecycle setup failed: $($_.Exception.Message)"
+function Get-RemoteTaskPrincipalSid {
+    param($Task)
+
+    if ($null -eq $Task -or $null -eq $Task.Principal) { return $null }
+    $Candidate = [string]$Task.Principal.UserId
+    if ([string]::IsNullOrWhiteSpace($Candidate)) { return $null }
+    if ($Candidate -match '^S-1-') { return $Candidate }
+    try {
+        return [string](New-Object System.Security.Principal.NTAccount($Candidate)).Translate(
+            [System.Security.Principal.SecurityIdentifier]
+        ).Value
+    } catch {
+        # An unresolvable principal cannot be preserved, and guessing one would
+        # grant access to the wrong account.
+        return $null
+    }
+}
+
+function Get-RemoteService {
+    return Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+}
+
+function Get-RemoteServicePrincipal {
+    # Only a Windows service can start before somebody logs on. Its account must
+    # still stay below the operator's credentials: peer terminal commands and
+    # the LAN control API run as this account, so LocalSystem would hand them
+    # full machine authority. A built-in service account needs no stored
+    # password and is not a member of Administrators; the instance-bound fixed
+    # tasks keep RunLevel Highest as the only elevated path.
+    return [PSCustomObject]@{
+        UserId = "NT AUTHORITY\LocalService"
+        Sid = "S-1-5-19"
+    }
+}
+
+$ServicePrincipal = Get-RemoteServicePrincipal
+
+function New-RemoteServiceCommandLine {
+    if ((@($ArgsList | Select-Object -First 3) -join ' ') -ne '-B -m remote') {
+        throw "Unexpected Remote launch prefix in the supervisor argument list"
+    }
+    # $ArgsList begins with interpreter flags the legacy task runner needed; the
+    # SCM entrypoint selects the module itself, so only Remote's own argv is
+    # forwarded. Passing it as base64 JSON keeps nested paths and flags intact.
+    $RemoteArgs = @($ArgsList | Select-Object -Skip 3)
+    $Arguments = @(
+        "-B", $ServiceEntry,
+        "--service-name", $ServiceName,
+        "--hashi-root", $HashiRoot
+    )
+    if ($RemoteArgs.Count -gt 0) {
+        $ArgsJson = ConvertTo-Json -InputObject @($RemoteArgs) -Compress
+        $Arguments += @(
+            "--remote-args-base64",
+            [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ArgsJson))
+        )
+    }
+    $Quoted = @(foreach ($Argument in $Arguments) {
+        if ($Argument -match '[\s"]') {
+            '"' + ($Argument -replace '"', '\"') + '"'
+        } else {
+            $Argument
+        }
+    })
+    return ('"' + $Python + '" ' + ($Quoted -join ' '))
+}
+
+function Get-RemoteServiceDefinition {
+    # Preserve the installed definition and running state before replacement.
+    $Instance = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+    if ($null -eq $Instance) {
+        return $null
+    }
+    $StartupType = switch ([string]$Instance.StartMode) {
+        "Auto" { "Automatic" }
+        "Manual" { "Manual" }
+        default { "Disabled" }
+    }
+    return [PSCustomObject]@{
+        PathName = [string]$Instance.PathName
+        StartName = [string]$Instance.StartName
+        StartupType = $StartupType
+        WasRunning = [string]$Instance.State -eq "Running"
+    }
+}
+
+function Remove-RemoteServiceDefinition {
+    if ($null -eq (Get-RemoteService)) { return }
+    Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+    & sc.exe delete $ServiceName | Out-Null
+    for ($Attempt = 0; $Attempt -lt 40; $Attempt++) {
+        if ($null -eq (Get-RemoteService)) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "Could not replace Remote service '$ServiceName': the previous registration is still marked for deletion"
+}
+
+function Set-RemoteServiceAccount {
+    param([string]$UserId)
+    # New-Service only expresses LocalSystem, so the account is applied to the
+    # fresh registration and then read back: the identity peer terminal
+    # commands actually inherit must be the intended one.
+    & sc.exe config $ServiceName 'obj=' ('"' + $UserId + '"') 'password=' '""' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' rejected the account '$UserId'"
+    }
+    Assert-RemoteServiceAccount -UserId $UserId
+}
+
+function Assert-RemoteServiceAccount {
+    param([string]$UserId)
+    # The SCM record is the authority, not the request that produced it.
+    $Installed = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    $InstalledAccount = if ($null -ne $Installed) { [string]$Installed.StartName } else { "" }
+    if (-not $InstalledAccount.Equals($UserId, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Remote service '$ServiceName' runs as '$InstalledAccount' instead of '$UserId'"
+    }
+}
+
+function Set-RemoteServiceRecovery {
+    # Restart-on-failure parity with the retired task (one minute apart); SCM
+    # accepts at most three actions per service.
+    & sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' rejected its restart policy"
+    }
+    # The SCM host reports a failed start as SERVICE_STOPPED with a nonzero
+    # exit status. SCM only runs the actions above for that kind of exit when
+    # non-crash failures are enabled for the service.
+    & sc.exe failureflag $ServiceName 1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' rejected its non-crash failure policy"
+    }
+    $FailureFlag = Get-ItemProperty `
+        -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" `
+        -Name FailureActionsOnNonCrashFailures -ErrorAction SilentlyContinue
+    if ($null -eq $FailureFlag -or [int]$FailureFlag.FailureActionsOnNonCrashFailures -ne 1) {
+        throw "Remote service '$ServiceName' would not restart after a reported start failure"
+    }
+}
+
+function Set-RemoteServiceSidType {
+    # Every service carries its own SID (NT SERVICE\<name>), while all
+    # instances share the NT AUTHORITY\LocalService account. Delegating the
+    # fixed tasks to the service SID is what keeps two instances on one host
+    # unable to trigger each other's restart.
+    & sc.exe sidtype $ServiceName unrestricted | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' rejected its per-service SID"
+    }
+    $SidType = Get-ItemProperty `
+        -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" `
+        -Name ServiceSidType -ErrorAction SilentlyContinue
+    if ($null -eq $SidType -or [int]$SidType.ServiceSidType -ne 1) {
+        throw "Remote service '$ServiceName' has no per-service SID, so its fixed tasks cannot be delegated per instance"
+    }
+}
+
+function Get-RemoteServiceSid {
+    # The per-service SID (NT SERVICE\<name>) is the identity that actually runs
+    # the supervisor: credentials and runtime directories are granted to it, so
+    # two instances on one host never share a grant.
+    param([switch]$AllowMissing)
+
+    if ($null -eq (Get-RemoteService)) {
+        if ($AllowMissing) { return $null }
+        throw "Remote service '$ServiceName' is not registered"
+    }
+    $Output = (& sc.exe showsid $ServiceName 2>&1 | Out-String)
+    if ($Output -match '(S-1-5-80(?:-\d+){5})') {
+        return $Matches[1]
+    }
+    throw "Could not read the service SID of '$ServiceName': $($Output.Trim())"
+}
+
+function Get-RemoteTriggerSid {
+    # Only this instance's own service SID may start its fixed tasks: the
+    # shared account SID would also match a second instance on the same host.
+    # A host that still runs only the retired logon task has no instance SID to
+    # delegate to; handing out the shared account SID there would re-create the
+    # very widening this migration removes, so it delegates nothing and the
+    # existing task ACL is left exactly as it is.
+    return (Get-RemoteServiceSid -AllowMissing)
+}
+
+function Get-RemoteRuntimePrincipal {
+    # Whatever identity starts the supervisor owns its credential access: the
+    # per-instance service SID once the service exists, the operator while only
+    # the retired logon task does.
+    param($ResolvedPrincipal)
+
+    $Sid = Get-RemoteServiceSid -AllowMissing
+    if ($Sid) {
+        return [PSCustomObject]@{
+            UserId = "NT SERVICE\$ServiceName"
+            Sid = $Sid
         }
     }
-    $RunnerArgs = @(
-        "-NoProfile",
-        "-ExecutionPolicy", "Bypass",
-        "-WindowStyle", "Hidden",
-        "-File", "`"$TaskRunner`"",
-        "-Python", "`"$Python`"",
-        "-HashiRoot", "`"$HashiRoot`"",
-        "-CodeRoot", "`"$CodeRoot`"",
-        "-LogPath", "`"$LogPath`""
-    )
-    if ($ArgsList.Count -gt 0) {
-        # Pass argv as data; nested command-line quotes lose paths and flags.
-        $ArgsJson = ConvertTo-Json -InputObject @($ArgsList) -Compress
-        $ArgsBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ArgsJson))
-        $RunnerArgs += @("-PythonArgsBase64", $ArgsBase64)
+    return $ResolvedPrincipal
+}
+
+function Initialize-RemoteInterpreterAccessCheck {
+    if ("HashiRemoteInterpreterAccess" -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+public static class HashiRemoteInterpreterAccess {
+    [StructLayout(LayoutKind.Sequential)]
+    struct SidAndAttributes {
+        public IntPtr Sid;
+        public uint Attributes;
     }
-    $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ($RunnerArgs -join " ") -WorkingDirectory $HashiRoot
-    $Trigger = New-ScheduledTaskTrigger -AtLogOn
-    $Settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -DontStopOnIdleEnd `
-        -StartWhenAvailable `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -MultipleInstances IgnoreNew `
-        -RestartCount 999 `
-        -RestartInterval (New-TimeSpan -Minutes 1) `
-        -Priority 4
-    $Principal = New-ScheduledTaskPrincipal -UserId $ResolvedPrincipal.UserId -LogonType Interactive -RunLevel Limited
-    $Task = New-ScheduledTask -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal
-    Register-ScheduledTask -TaskName $TaskName -InputObject $Task -Force -ErrorAction Stop | Out-Null
-    Write-Host "Registered and enabled Remote supervisor task '$TaskName'"
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct AccessRequest {
+        public uint DesiredAccess;
+        public IntPtr PrincipalSelfSid;
+        public IntPtr ObjectTypeList;
+        public uint ObjectTypeListLength;
+        public IntPtr OptionalArguments;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct AccessReply {
+        public uint ResultListLength;
+        public IntPtr GrantedAccessMask;
+        public IntPtr SaclEvaluationResults;
+        public IntPtr Error;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool LogonUser(string user, string domain, string password,
+        int logonType, int provider, out IntPtr token);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("authz.dll", SetLastError = true)]
+    static extern bool AuthzInitializeResourceManager(uint flags, IntPtr accessCheck, IntPtr computeGroups,
+        IntPtr freeGroups, IntPtr name, out IntPtr manager);
+    [DllImport("authz.dll", SetLastError = true)]
+    static extern bool AuthzInitializeContextFromToken(uint flags, IntPtr token, IntPtr manager,
+        IntPtr expiration, long identifier, IntPtr arguments, out IntPtr context);
+    [DllImport("authz.dll", SetLastError = true)]
+    static extern bool AuthzAddSidsToContext(IntPtr context, ref SidAndAttributes sid, uint sidCount,
+        IntPtr restrictedSids, uint restrictedSidCount, out IntPtr serviceContext);
+    [DllImport("authz.dll", SetLastError = true)]
+    static extern bool AuthzAccessCheck(uint flags, IntPtr context, ref AccessRequest request,
+        IntPtr audit, byte[] descriptor, IntPtr optionalDescriptors, uint optionalCount,
+        ref AccessReply reply, IntPtr cachedResults);
+    [DllImport("authz.dll")]
+    static extern bool AuthzFreeContext(IntPtr context);
+    [DllImport("authz.dll")]
+    static extern bool AuthzFreeResourceManager(IntPtr manager);
+
+    public static bool[] Check(string serviceSid, byte[][] descriptors, bool[] readOnly) {
+        const uint NoAudit = 1;
+        const int ServiceLogon = 5;
+        const uint EnabledGroup = 4;
+        const int Read = 0x120089; // FILE_GENERIC_READ
+        const int ReadAndExecute = 0x1200A9; // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+
+        IntPtr token = IntPtr.Zero, manager = IntPtr.Zero, context = IntPtr.Zero;
+        IntPtr serviceContext = IntPtr.Zero, result = IntPtr.Zero;
+        GCHandle sidBuffer = default(GCHandle);
+        try {
+            // Use the actual service logon groups and add the instance SID the SCM enables.
+            if (!LogonUser("LOCAL SERVICE", "NT AUTHORITY", null, ServiceLogon, 0, out token) ||
+                !AuthzInitializeResourceManager(NoAudit, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out manager) ||
+                !AuthzInitializeContextFromToken(0, token, manager, IntPtr.Zero, 0, IntPtr.Zero, out context))
+                throw new Win32Exception();
+
+            var sid = new SecurityIdentifier(serviceSid);
+            var bytes = new byte[sid.BinaryLength];
+            sid.GetBinaryForm(bytes, 0);
+            sidBuffer = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+            var group = new SidAndAttributes { Sid = sidBuffer.AddrOfPinnedObject(), Attributes = EnabledGroup };
+            if (!AuthzAddSidsToContext(context, ref group, 1, IntPtr.Zero, 0, out serviceContext))
+                throw new Win32Exception();
+
+            result = Marshal.AllocHGlobal(2 * sizeof(int));
+            var request = new AccessRequest();
+            var reply = new AccessReply {
+                ResultListLength = 1, GrantedAccessMask = result, Error = IntPtr.Add(result, sizeof(int))
+            };
+            var allowed = new bool[descriptors.Length];
+            for (int i = 0; i < descriptors.Length; i++) {
+                request.DesiredAccess = (uint)(readOnly[i] ? Read : ReadAndExecute);
+                if (!AuthzAccessCheck(0, serviceContext, ref request, IntPtr.Zero, descriptors[i],
+                    IntPtr.Zero, 0, ref reply, IntPtr.Zero))
+                    throw new Win32Exception();
+                allowed[i] = Marshal.ReadInt32(reply.Error) == 0 &&
+                    (Marshal.ReadInt32(reply.GrantedAccessMask) & request.DesiredAccess) == request.DesiredAccess;
+            }
+            return allowed;
+        } finally {
+            if (result != IntPtr.Zero) Marshal.FreeHGlobal(result);
+            if (serviceContext != IntPtr.Zero) AuthzFreeContext(serviceContext);
+            if (sidBuffer.IsAllocated) sidBuffer.Free();
+            if (context != IntPtr.Zero) AuthzFreeContext(context);
+            if (manager != IntPtr.Zero) AuthzFreeResourceManager(manager);
+            if (token != IntPtr.Zero) CloseHandle(token);
+        }
+    }
+}
+'@
+}
+
+function Get-RemoteReadExecutePaths {
+    param([Parameter(Mandatory = $true)][string]$Interpreter)
+
+    # Everything the service opens before it can import a single module: the
+    # launcher, the virtual environment around it, and the runtime that
+    # environment was built on. A user-private base runtime is exactly what
+    # makes an otherwise healthy install unable to start at boot.
+    $Paths = New-Object System.Collections.Generic.List[string]
+    $Paths.Add($Interpreter)
+    $RuntimeDirectory = Split-Path -Parent $Interpreter
+    $VenvRoot = Split-Path -Parent $RuntimeDirectory
+    $Config = if ($VenvRoot) { Join-Path $VenvRoot "pyvenv.cfg" } else { $null }
+    if ($Config -and (Test-Path -LiteralPath $Config -PathType Leaf)) {
+        $Paths.Add($VenvRoot)
+        $Paths.Add($Config)
+        $BaseHome = $null
+        foreach ($Line in Get-Content -LiteralPath $Config) {
+            if ($Line -match '^\s*home\s*=\s*(.+?)\s*$') {
+                $BaseHome = $Matches[1]
+                break
+            }
+        }
+        if (-not $BaseHome) {
+            throw "Could not resolve the Python base runtime from '$Config'"
+        }
+        $RuntimeDirectory = $BaseHome
+        $Paths.Add((Join-Path $BaseHome "python.exe"))
+    }
+    $Paths.Add($RuntimeDirectory)
+    if (Test-Path -LiteralPath $RuntimeDirectory -PathType Container) {
+        foreach ($Dll in (Get-ChildItem -LiteralPath $RuntimeDirectory -File -Filter "*.dll")) {
+            if ($Dll.Name -like "python*.dll" -or $Dll.Name -like "vcruntime*.dll") {
+                $Paths.Add($Dll.FullName)
+            }
+        }
+    }
+    return $Paths
+}
+
+function Assert-RemoteServiceInterpreter {
+    param([Parameter(Mandatory = $true)][string]$Sid)
+
+    $PathsToCheck = [System.Collections.Generic.List[string]]::new()
+    $Descriptors = [System.Collections.Generic.List[byte[]]]::new()
+    $ReadOnly = [System.Collections.Generic.List[bool]]::new()
+    $Unreadable = [System.Collections.Generic.List[string]]::new()
+    foreach ($Path in (Get-RemoteReadExecutePaths -Interpreter $Python)) {
+        try {
+            $Descriptors.Add((Get-Acl -LiteralPath $Path).GetSecurityDescriptorBinaryForm())
+            $ReadOnly.Add((Split-Path -Leaf $Path) -eq "pyvenv.cfg")
+            $PathsToCheck.Add($Path)
+        } catch {
+            $Unreadable.Add("$Path ($($_.Exception.Message))")
+        }
+    }
+    if ($Descriptors.Count -gt 0) {
+        Initialize-RemoteInterpreterAccessCheck
+        $Allowed = [HashiRemoteInterpreterAccess]::Check($Sid, $Descriptors.ToArray(), $ReadOnly.ToArray())
+        for ($Index = 0; $Index -lt $Allowed.Length; $Index++) {
+            if (-not $Allowed[$Index]) { $Unreadable.Add($PathsToCheck[$Index]) }
+        }
+    }
+    if ($Unreadable.Count -eq 0) { return }
+    throw ("Remote service '$ServiceName' cannot read the interpreter it would run: " +
+        ($Unreadable -join '; ') +
+        ". Pass -Python with a runtime the service account can read before switching.")
+}
+
+function Grant-RemoteFileSystemAccess {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Sid,
+        [Parameter(Mandatory = $true)][string]$Rights,
+        [switch]$Inherit
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Cannot grant '$Rights' on '$Path': it does not exist"
+    }
+    $Acl = Get-Acl -LiteralPath $Path
+    # Replace this principal's explicit ACE instead of appending one, so a
+    # second registration cannot stack duplicate grants.
+    foreach ($Existing in @($Acl.GetAccessRules(
+        $true, $false, [System.Security.Principal.SecurityIdentifier]
+    ) | Where-Object {
+        [string]$_.IdentityReference.Value -eq $Sid -and
+        $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow
+    })) {
+        $Acl.RemoveAccessRule($Existing) | Out-Null
+    }
+    $Inheritance = if ($Inherit) {
+        [System.Security.AccessControl.InheritanceFlags]"ContainerInherit, ObjectInherit"
+    } else {
+        [System.Security.AccessControl.InheritanceFlags]::None
+    }
+    $Rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+        [System.Security.Principal.SecurityIdentifier]::new($Sid),
+        [System.Security.AccessControl.FileSystemRights]$Rights,
+        $Inheritance,
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AccessControlType]::Allow
+    )
+    $Acl.AddAccessRule($Rule) | Out-Null
+    Set-Acl -LiteralPath $Path -AclObject $Acl
+}
+
+function Set-RemoteRuntimeAccess {
+    param([Parameter(Mandatory = $true)][string]$Sid)
+
+    # Read + execute: a supervised start imports its package, its configuration
+    # and its interpreter straight out of the instance home and code root.
+    Grant-RemoteFileSystemAccess -Path $HashiRoot -Sid $Sid -Rights ReadAndExecute -Inherit
+    if (-not $CodeRoot.Equals($HashiRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        Grant-RemoteFileSystemAccess -Path $CodeRoot -Sid $Sid -Rights ReadAndExecute -Inherit
+    }
+    # Write: exactly the two trees the running supervisor writes. The instance
+    # root itself stays read-only for this identity - FILE_DELETE_CHILD there
+    # would let peer terminal commands delete agents.json or config.yaml.
+    $StateDir = Join-Path $HashiRoot "state"
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    Grant-RemoteFileSystemAccess -Path $StateDir -Sid $Sid -Rights Modify -Inherit
+    Ensure-LogDir
+    Grant-RemoteFileSystemAccess -Path $LogDir -Sid $Sid -Rights Modify -Inherit
+    if (Test-Path -LiteralPath $LogPath -PathType Leaf) {
+        # The supervisor log already exists on a host that ran the retired task;
+        # name it explicitly so the first append never depends on propagation.
+        Grant-RemoteFileSystemAccess -Path $LogPath -Sid $Sid -Rights Modify
+    }
+}
+
+function Set-RemoteServiceStartMode {
+    param([ValidateSet("auto", "manual", "disabled")][string]$Mode)
+    # sc.exe spells manual start 'demand'; a restored definition must come back
+    # with the mode it had, not with whichever mode is easiest to name.
+    $Requested = switch ($Mode) {
+        "auto" { "auto"; break }
+        "manual" { "demand"; break }
+        default { "disabled" }
+    }
+    $Expected = switch ($Mode) {
+        "auto" { "Auto"; break }
+        "manual" { "Manual"; break }
+        default { "Disabled" }
+    }
+    & sc.exe config $ServiceName start= $Requested | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' rejected the start mode '$Mode'"
+    }
+    $Installed = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    $Observed = if ($null -ne $Installed) { [string]$Installed.StartMode } else { "" }
+    if (-not $Observed.Equals($Expected, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Remote service '$ServiceName' is '$Observed' instead of '$Expected'"
+    }
+}
+
+function Install-RemoteServiceDefinition {
+    param([Parameter(Mandatory = $true)][string]$CommandLine)
+
+    Remove-RemoteServiceDefinition
+    # Created disabled on purpose: until the account, the recovery policy and
+    # the per-service SID are all verified, nothing may start this definition
+    # at the next boot - least of all as the default LocalSystem account.
+    New-Service `
+        -Name $ServiceName `
+        -BinaryPathName $CommandLine `
+        -StartupType Disabled `
+        -DisplayName "HASHI Remote ($($SupervisorIdentity.instance_id))" `
+        -Description "HASHI Remote LAN supervisor for instance $($SupervisorIdentity.instance_id). Starts at boot without an interactive logon." | Out-Null
+    Set-RemoteServiceAccount -UserId $ServicePrincipal.UserId
+    Set-RemoteServiceRecovery
+    Set-RemoteServiceSidType
+}
+
+function ConvertTo-RemoteStartMode {
+    param([string]$StartupType)
+    switch ($StartupType) {
+        "Automatic" { return "auto" }
+        "Manual" { return "manual" }
+        default { return "disabled" }
+    }
+}
+
+function Restore-RemoteServiceDefinition {
+    param($Previous)
+    # Best effort: a rejected replacement must not cost the host its previous
+    # supervisor, and it must never leave a bootable half-configured one.
+    Remove-RemoteServiceDefinition
+    if ($null -eq $Previous) { return }
+    # Rebuilt disabled for the same reason a fresh install is: the account and
+    # the recovery policy are verified before any start mode comes back. A
+    # rollback that SCM refuses halfway then leaves a definition it will not
+    # start at boot, instead of the default LocalSystem one that New-Service
+    # installs - the previous account is not restored by recreating the service.
+    New-Service `
+        -Name $ServiceName `
+        -BinaryPathName $Previous.PathName `
+        -StartupType Disabled `
+        -DisplayName "HASHI Remote ($($SupervisorIdentity.instance_id))" `
+        -Description "HASHI Remote LAN supervisor for instance $($SupervisorIdentity.instance_id). Starts at boot without an interactive logon." | Out-Null
+    # New-Service already installs the default LocalSystem account, so only a
+    # different previous account needs an explicit (and password-less) change.
+    if ($Previous.StartName -and -not $Previous.StartName.Equals(
+        "NT AUTHORITY\LocalSystem", [StringComparison]::OrdinalIgnoreCase
+    ) -and -not $Previous.StartName.Equals(
+        "LocalSystem", [StringComparison]::OrdinalIgnoreCase
+    )) {
+        Set-RemoteServiceAccount -UserId $Previous.StartName
+    } elseif ($Previous.StartName) {
+        # The account above is only what New-Service defaults to; the restored
+        # definition has to keep the identity the SCM reported before.
+        Assert-RemoteServiceAccount -UserId $Previous.StartName
+    }
+    Set-RemoteServiceRecovery
+    Set-RemoteServiceSidType
+    # Boot start comes last here too: nothing may start this definition until
+    # every setting above has been read back.
+    if ($Previous.WasRunning) {
+        Set-RemoteServiceStartMode -Mode manual
+        Start-Service -Name $ServiceName -ErrorAction Stop
+        # The Remote service host reports Running once its listener is ready.
+        if ([string](Get-RemoteService).Status -ne "Running") {
+            throw "The previous Remote service did not return to Running in SCM"
+        }
+    }
+    Set-RemoteServiceStartMode -Mode (ConvertTo-RemoteStartMode -StartupType $Previous.StartupType)
+}
+
+function Restore-RemoteServiceAfterFailure {
+    param($Previous)
+
+    try {
+        Restore-RemoteServiceDefinition -Previous $Previous
+    } catch {
+        $Failure = $_.Exception.Message
+        $Leftover = Get-RemoteService
+        if ($null -eq $Leftover) {
+            return " Restoring the previous registration also failed: $Failure. No Remote service definition is left behind."
+        }
+        return " Restoring the previous registration also failed: $Failure. Remote service '$ServiceName' is left '$($Leftover.StartType)' ($($Leftover.Status))."
+    }
+    if ($Previous.WasRunning) {
+        return " The previous service definition was restored and the service is running in SCM."
+    }
+    return ""
+}
+
+function Remove-RemoteLegacyTask {
+    $Existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -eq $Existing) {
+        return $false
+    }
+    # A surviving logon-triggered task would start a second supervisor for this
+    # instance as soon as someone logs on and compete for the same peer port.
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+    return $true
+}
+
+function Start-RemoteSupervisor {
+    if ($null -ne (Get-RemoteService)) {
+        Start-Service -Name $ServiceName -ErrorAction Stop
+        return
+    }
+    # A host that has not migrated yet still owns the logon-triggered task; the
+    # cmdlet itself reports an unregistered task, exactly as before.
+    Start-ScheduledTask -TaskName $TaskName
+}
+
+function Register-HashiRemoteSupervisor {
+    param($Previous, $LegacyTask, [switch]$Activate)
+
+    Ensure-LogDir
+    $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
+    # The Remote supervisor runs as LocalService so it can start before logon;
+    # the fixed actuator tasks keep the operator identity in $ResolvedPrincipal.
+    # A switch keeps the previous supervisor registered until the new one answers
+    # /health, so that supervisor's own principal has to keep reading the
+    # credential it is still running on.
+    $LegacyPrincipalSid = Get-RemoteTaskPrincipalSid $LegacyTask
+    if ($null -ne $LegacyTask -and -not $LegacyPrincipalSid -and
+        (Test-Path -LiteralPath (Join-Path $HashiRoot "secrets.json") -PathType Leaf)) {
+        throw "Could not preserve credential access for the logon-triggered Remote task '$TaskName'"
+    }
+    if (-not (Test-Path -LiteralPath $ServiceEntry -PathType Leaf)) {
+        throw "Missing Remote service entrypoint: $ServiceEntry"
+    }
+    $CommandLine = New-RemoteServiceCommandLine
+    $PreflightBeforeInstall = $Activate -and $null -ne $Previous
+    if ($PreflightBeforeInstall) {
+        # The SID is stable across replacement of a service with the same name.
+        # Grant the normal runtime access and check the interpreter while the
+        # old definition is still available to serve requests.
+        $ServiceSid = Get-RemoteServiceSid
+        Set-RemoteRuntimeAccess -Sid $ServiceSid
+        Assert-RemoteServiceInterpreter -Sid $ServiceSid
+    }
+
+    try {
+        Install-RemoteServiceDefinition -CommandLine $CommandLine
+        $InstancePrincipal = Get-RemoteRuntimePrincipal -ResolvedPrincipal $ResolvedPrincipal
+        if (-not $PreflightBeforeInstall) {
+            Set-RemoteRuntimeAccess -Sid $InstancePrincipal.Sid
+            if ($Activate) {
+                Assert-RemoteServiceInterpreter -Sid $InstancePrincipal.Sid
+            }
+        }
+        Protect-RemoteCredentialAccess -Principal $InstancePrincipal -PreserveSid @($LegacyPrincipalSid)
+        if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
+            try {
+                & $RestartController ensure `
+                    -HashiRoot $HashiRoot `
+                    -CodeRoot $CodeRoot `
+                    -Python $Python `
+                    -TaskUserId $ResolvedPrincipal.UserId `
+                    -TriggerUserId (Get-RemoteTriggerSid) `
+                    -InstanceId $SupervisorIdentity.instance_id
+            } catch {
+                throw "Fixed instance lifecycle setup failed: $($_.Exception.Message)"
+            }
+        }
+        # An activating service stays Manual until it passes /health. An untested
+        # definition must not compete with the retained task at boot.
+        $Mode = if ($Activate) { "manual" } else { "auto" }
+        Set-RemoteServiceStartMode -Mode $Mode
+    } catch {
+        $Failure = $_.Exception.Message
+        $Rollback = Restore-RemoteServiceAfterFailure -Previous $Previous
+        throw "Remote service '$ServiceName' was not registered: $Failure.$Rollback"
+    }
+    if (-not $Activate) {
+        Write-Host "Registered Remote service '$ServiceName' ($($ServicePrincipal.UserId), Automatic)"
+    }
     Write-Host $CommandPreview
 }
 
@@ -474,7 +1109,11 @@ function Stop-OwnedRemoteProcesses {
 }
 
 function Stop-RemoteSupervisor {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -ne (Get-RemoteService)) {
+        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+    } else {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    }
     if (-not (Stop-OwnedRemoteProcesses)) {
         throw "Remote processes for '$HashiRoot' did not stop"
     }
@@ -1302,24 +1941,96 @@ if ($Action -in @("register", "install", "enable", "disable", "unregister", "uni
 }
 
 switch ($Action) {
-    { $_ -in "register", "install" } {
-        Register-HashiRemoteSupervisor
-    }
-    "enable" {
-        Register-HashiRemoteSupervisor
-        Enable-ScheduledTask -TaskName $TaskName | Out-Null
-        Start-ScheduledTask -TaskName $TaskName
-        Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
-        Write-Host "Activated Remote supervisor task '$TaskName'"
+    { $_ -in "register", "install", "enable" } {
+        $LegacyTask = $ExistingTask
+        $Previous = Get-RemoteServiceDefinition
+        $Activate = $Action -eq "enable" -or $null -ne $LegacyTask -or $Previous.WasRunning
+        Register-HashiRemoteSupervisor -Previous $Previous -LegacyTask $LegacyTask -Activate:$Activate
+        if (-not $Activate) { break }
+
+        $StartRequested = $false
+        $Retired = $false
+        try {
+            if ($null -ne $LegacyTask) {
+                # Keep its registration and credentials until the new service
+                # has proved it can serve the same instance.
+                Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+                if (-not (Stop-OwnedRemoteProcesses)) {
+                    throw "The logon-triggered Remote supervisor did not stop, so the service cannot take the port"
+                }
+            }
+            $StartRequested = $true
+            Start-RemoteSupervisor
+            Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
+            Set-RemoteServiceStartMode -Mode auto
+            if ($null -ne $LegacyTask) { $Retired = Remove-RemoteLegacyTask }
+        } catch {
+            $Failure = $_.Exception.Message
+            if ($Previous.WasRunning) {
+                $Rollback = Restore-RemoteServiceAfterFailure -Previous $Previous
+                throw "Remote service '$ServiceName' failed acceptance: $Failure.$Rollback"
+            }
+            # A refused switch must not leave Remote down: stop the new
+            # definition, keep it from booting, and start the old supervisor.
+            try { Set-RemoteServiceStartMode -Mode manual } catch {
+                $Failure += ". Could not set Manual startup: $($_.Exception.Message)"
+            }
+            if ($StartRequested) {
+                try { Stop-RemoteSupervisor } catch {
+                    throw "Remote service '$ServiceName' failed acceptance: $Failure. Could not stop the new service: $($_.Exception.Message)"
+                }
+            }
+            if ($null -ne $LegacyTask) {
+                try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop } catch {
+                    throw "Remote service '$ServiceName' failed acceptance: $Failure. Could not restart the logon-triggered task: $($_.Exception.Message)"
+                }
+                # A restarted task is not a recovered supervisor: only its own
+                # /health receipt shows that Remote is reachable again.
+                $Restored = $null
+                $RestoreError = $null
+                try {
+                    $Restored = Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort)
+                } catch {
+                    $RestoreError = $_.Exception.Message
+                }
+                if ($null -ne $Restored) {
+                    throw "Remote service '$ServiceName' failed acceptance: $Failure. The logon-triggered task was restarted and answered /health ($($Restored.Mode))."
+                }
+                throw "Remote service '$ServiceName' failed acceptance: $Failure. The logon-triggered task was restarted but did not answer /health: $RestoreError"
+            }
+            throw "Remote service '$ServiceName' failed acceptance: $Failure"
+        }
+        if ($Retired) {
+            # The retired task's principal no longer needs the credential: drop the
+            # grant the switch kept for it, leaving this instance's service SID as
+            # the only runtime reader.
+            try {
+                Protect-RemoteCredentialAccess `
+                    -Principal (Get-RemoteRuntimePrincipal -ResolvedPrincipal $null) `
+                    -WithdrawSid @(Get-RemoteTaskPrincipalSid $LegacyTask)
+            } catch {
+                Write-Host "Could not withdraw the previous supervisor's credential grant: $($_.Exception.Message)"
+            }
+            Write-Host "Removed logon-triggered Remote task '$TaskName' after the service passed acceptance"
+        }
+        Write-Host "Activated Remote service '$ServiceName'"
     }
     "disable" {
         Stop-RemoteSupervisor
-        Disable-ScheduledTask -TaskName $TaskName | Out-Null
-        Write-Host "Disabled Remote supervisor task '$TaskName'"
+        if ($null -ne (Get-RemoteService)) {
+            Set-Service -Name $ServiceName -StartupType Disabled
+        }
+        if ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+            Disable-ScheduledTask -TaskName $TaskName | Out-Null
+        }
+        Write-Host "Disabled Remote service '$ServiceName'"
     }
     { $_ -in "unregister", "uninstall" } {
         Stop-RemoteSupervisor
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        if ($null -ne (Get-RemoteService)) {
+            & sc.exe delete $ServiceName | Out-Null
+        }
+        Remove-RemoteLegacyTask | Out-Null
         if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
             & $RestartController unregister `
                 -HashiRoot $HashiRoot `
@@ -1327,14 +2038,15 @@ switch ($Action) {
                 -Python $Python `
                 -InstanceId $SupervisorIdentity.instance_id
         }
-        Write-Host "Unregistered Remote supervisor task '$TaskName'"
+        Write-Host "Unregistered Remote service '$ServiceName'"
     }
     "start" {
         $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
-        Protect-RemoteCredentialAccess -Principal $ResolvedPrincipal
+        Protect-RemoteCredentialAccess -Principal (Get-RemoteRuntimePrincipal -ResolvedPrincipal $ResolvedPrincipal)
         & $RestartController ensure -HashiRoot $HashiRoot -CodeRoot $CodeRoot `
-            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -InstanceId $SupervisorIdentity.instance_id
-        Start-ScheduledTask -TaskName $TaskName
+            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -TriggerUserId (Get-RemoteTriggerSid) `
+            -InstanceId $SupervisorIdentity.instance_id
+        Start-RemoteSupervisor
         Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
     }
     "stop" {
@@ -1342,17 +2054,30 @@ switch ($Action) {
     }
     "restart" {
         $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
-        Protect-RemoteCredentialAccess -Principal $ResolvedPrincipal
+        Protect-RemoteCredentialAccess -Principal (Get-RemoteRuntimePrincipal -ResolvedPrincipal $ResolvedPrincipal)
         & $RestartController ensure -HashiRoot $HashiRoot -CodeRoot $CodeRoot `
-            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -InstanceId $SupervisorIdentity.instance_id
+            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -TriggerUserId (Get-RemoteTriggerSid) `
+            -InstanceId $SupervisorIdentity.instance_id
         Stop-RemoteSupervisor
-        Start-ScheduledTask -TaskName $TaskName
+        Start-RemoteSupervisor
         Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
     }
     "status" {
+        $Service = Get-RemoteService
+        if ($null -ne $Service) {
+            [PSCustomObject]@{
+                InstanceId = $SupervisorIdentity.instance_id
+                ServiceName = $Service.Name
+                State = [string]$Service.Status
+                StartType = [string]$Service.StartType
+                DisplayName = $Service.DisplayName
+                Command = $CommandPreview
+            } | Format-List
+            return
+        }
         $Task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         if ($null -eq $Task) {
-            Write-Host "Remote supervisor task '$TaskName' is not registered"
+            Write-Host "Remote service '$ServiceName' is not registered"
             exit 2
         }
         $Info = Get-ScheduledTaskInfo -TaskName $TaskName

@@ -317,7 +317,6 @@ Phase 2 adds optional OS supervisor helpers:
 bin/hashi-remote-ctl.sh
 bin/hashi_remote_ctl.ps1
 packaging/systemd/hashi-remote.service
-packaging/windows/hashi-remote-task.xml
 ```
 
 Linux/WSL:

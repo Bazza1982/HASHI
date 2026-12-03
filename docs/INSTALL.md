@@ -507,9 +507,87 @@ python -m remote --hashi-root "$(pwd)" --no-tls --discovery lan
 .\bin\hashi_remote_ctl.ps1 doctor
 ```
 
-The default scheduled-task name is also per instance (for example,
-`HashiRemote-hashi1`). Pass `-TaskName` only when an explicit override is
+`Hashi Remote` is installed as a Windows service
+(`NT AUTHORITY\LocalService`, `Automatic`), so the supervisor starts at boot
+and is reachable before anyone logs on. The account is the low-privilege service
+account on purpose: peer terminal commands and the LAN control API inherit it,
+while the instance-bound fixed tasks keep `RunLevel Highest` as the only
+elevated path. One name still identifies each instance (for example
+`HashiRemote-hashi1`); pass `-TaskName` only when an explicit override is
 required.
+
+`register`, `install`, and `enable` use the same migration when a matching
+logon-triggered task exists. The task and its credential access are retained
+until the new service passes instance-specific `/health` acceptance. During
+acceptance the new service starts on `Manual`. On success it switches to
+`Automatic` and the old task is retired. On failure the new service is stopped
+and the old task is restarted. With a running Windows service, all three
+commands keep it running through interpreter preflight, then require the new
+service to pass `/health`. If registration or acceptance fails after cutover
+begins, the controller restores the previous definition and start mode, starts
+it, and checks that SCM reports it running. With neither a running service nor
+a matching task, `register` and `install` prepare automatic startup. `enable`
+also starts the service and waits for acceptance.
+
+Registration is two-phase on purpose. The definition is created `Disabled` and
+only switched to `Automatic` once the account, the crash-recovery policy and the
+per-instance delegation have all been read back from the SCM. A rejected step
+therefore cannot leave a bootable registration behind, and on a host that already
+ran a supervisor the previous definition is restored instead of being lost.
+
+Before stopping an existing supervisor, Windows checks the interpreter's effective
+read and execute access using the `LocalService` service logon token and the
+instance service SID. The check covers the launcher, virtual environment
+configuration, base interpreter and runtime DLLs, including explicit deny
+rules. On hosts such as MSI where the instance `.venv` uses a user-private
+Python, pass the path to a machine-wide interpreter with Remote's installed
+dependencies:
+
+```powershell
+.\bin\hashi_remote_ctl.ps1 enable -Python "C:\Program Files\Python312\python.exe"
+```
+
+A runtime under the instance home or program root can use the service SID's
+inherited read and execute grant. The controller lists inaccessible paths and
+leaves the previous supervisor running when the preflight fails.
+
+The credential grant follows the switch. While the logon task is still the
+fallback it keeps its own access to `secrets.json`, so a restarted task can still
+read the shared token; once the service has passed `/health` and the task is
+retired, that grant is withdrawn and the instance's service SID remains the only
+runtime reader. A refused switch reports whether the restarted task answered
+`/health` itself rather than claiming recovery from a process that came up broken.
+
+Every instance delegates its fixed tasks to its own service SID
+(`NT SERVICE\HashiRemote-<instance-slug>`), never to the shared
+`NT AUTHORITY\LocalService` account: several instances on one host run under the
+same account, so only the service SID can express "this supervisor may start this
+instance's restart task". Check it with:
+
+```powershell
+sc.exe showsid HashiRemote-<instance-slug>
+sc.exe qsidtype HashiRemote-<instance-slug>   # SERVICE_SID_TYPE: UNRESTRICTED
+```
+
+Registration grants that SID the runtime scope it actually uses and nothing
+more: read + execute on the instance home and code root, `Modify` on `state\`
+and `logs\`, and `FullControl` on `secrets.json` (the shared account SID keeps
+no credential grant). The instance root itself stays read-only for the service,
+so the account cannot delete `agents.json` or `config.yaml`; `instances.json`
+therefore keeps being written by the instance owner, and the supervisor logs one
+informational line while `state\remote_live_endpoints.json` stays the live
+cache. Re-registration replaces those ACEs instead of stacking them.
+
+Verify a migration from the old logon task:
+
+```powershell
+Get-Service HashiRemote-<instance-slug> | Select-Object Status,StartType
+(Get-CimInstance Win32_Service -Filter "Name='HashiRemote-<instance-slug>'").StartName
+Get-ScheduledTask -TaskName HashiRemote-<instance-slug> -ErrorAction SilentlyContinue
+```
+
+The service must be `Running`/`Automatic` and the task lookup must return
+nothing. Creating a service requires an elevated shell.
 
 Keep the default `security.max_terminal_level: "L2_WRITE"`. The authenticated
 fixed start/restart/reboot endpoints are installed with normal lifecycle
