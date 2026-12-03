@@ -220,6 +220,9 @@ _PRIMARY_SESSION_UNSET = object()
 _MAINTENANCE_FALLBACK_SECONDS = 300
 # Accepted `content_format` values for `/api/admin/notify` text replies.
 _ADMIN_NOTIFY_CONTENT_FORMATS = frozenset({"markdown", "plain-text"})
+# HASHI's rendered receipts and the relayed agent's answers share one channel
+# and source on /api/admin/notify; the kind is the only durable category.
+_SYSTEM_RECEIPT_KIND = "system-receipt"
 
 
 def is_request_loopback(request) -> bool:
@@ -17986,6 +17989,11 @@ class WorkbenchApiServer:
                         not content_format_supplied and not message_key
                     ),
                     presentation_channel="notification",
+                    # A rendered receipt is HASHI's own status line, not the
+                    # relayed agent's answer; label it at the publisher.
+                    message_context=(
+                        {"kind": _SYSTEM_RECEIPT_KIND} if message_key else None
+                    ),
                     frozen_delivery_route=freeze_run_delivery_route(
                         message_source_id="workbench",
                         session_surface="workbench",
