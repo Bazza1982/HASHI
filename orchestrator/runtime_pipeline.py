@@ -3719,6 +3719,17 @@ def is_shadow_inbox_delivery(response: Any) -> bool:
 
 async def handle_shadow_inbox_delivery(runtime, item, response=None) -> None:
     """Settle a shadow-inbox hand-off silently: the inbox file is the receipt."""
+    from orchestrator import runtime_cancel
+
+    # The inbox file is already written before the ordered-settlement wait, so
+    # claim the final result up front: a stop accepted in that window could not
+    # undo the delivery and would let this path publish a completed Run after
+    # the caller was told the Run stopped.  An accepted exact stop still wins.
+    if not await runtime_cancel.claim_final_result(runtime, item):
+        await runtime_cancel.finish_queued_request(
+            runtime, item, error="Cancelled before final delivery"
+        )
+        return
     await runtime_delivery_order.wait_for_turn(runtime, item.request_id)
     runtime._mark_success()
     runtime._log_maintenance(item, "shadow_inbox_silent_delivery")

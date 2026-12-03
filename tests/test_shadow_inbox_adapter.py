@@ -173,6 +173,135 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([message["role"] for message in messages], ["user"])
             self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
 
+    async def test_cancel_during_ordered_wait_reports_finalizing(self):
+        # The inbox file is already written while the hand-off waits for the
+        # earlier direct turn in its chat.  A stop accepted in that window
+        # would be overwritten by a silent completed Run, so the existing
+        # final-result claim must refuse it instead.
+        import asyncio
+        from unittest.mock import patch
+
+        from orchestrator import (
+            runtime_cancel,
+            runtime_delivery_order,
+            runtime_pipeline,
+            runtime_session,
+        )
+        from orchestrator.session_store import SessionStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            database = root / "state" / "sessions.sqlite3"
+            store = SessionStore(database, instance_id="HASHI1")
+            owner = "user:7"
+            session = store.create_session(owner_id=owner, agent_id="chloe")
+            session_id = session["session_id"]
+            request_id = "req-shadow-ordered"
+            store.accept_run(
+                session_id=session_id,
+                owner_id=owner,
+                agent_id="chloe",
+                request_id=request_id,
+                text="帮我看下 5176 端口状态",
+                source="workbench",
+                idempotency_key=request_id,
+            )
+            store.mark_request_running(request_id, worker_id="test-worker")
+            run_id = store.get_run_by_request(request_id, owner_id=owner)["run_id"]
+
+            inbox = root / "chloe-inbox"
+            adapter = ShadowInboxAdapter(
+                SimpleNamespace(
+                    name="chloe",
+                    workspace_dir=root / "ws",
+                    extra={"inbox_dir": str(inbox)},
+                ),
+                SimpleNamespace(),
+            )
+            self.assertTrue(await adapter.initialize())
+            response = await adapter.generate_response(
+                "[hchat from boss] 帮我看下 5176 端口状态", request_id=request_id
+            )
+            self.assertEqual(response.stop_reason, "shadow_inbox_delivered")
+            self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
+
+            runtime = SimpleNamespace(
+                name="chloe",
+                config=SimpleNamespace(active_backend="shadow"),
+                backend_manager=SimpleNamespace(current_backend=None),
+                session_store=store,
+                _request_meta_by_id={},
+            )
+            payloads = []
+
+            async def _notify(request_id_, payload):
+                payloads.append(dict(payload))
+                runtime_session.finish_request_from_listener(
+                    runtime, request_id_, payload
+                )
+
+            runtime._notify_request_listeners = _notify
+            runtime._mark_success = lambda: None
+            runtime._log_maintenance = lambda *args, **kwargs: None
+            item = SimpleNamespace(
+                request_id=request_id,
+                run_id=run_id,
+                source="text",
+                summary="shadow relay",
+                chat_id="chat-1",
+            )
+
+            # An earlier direct turn still owns this chat's delivery lane.
+            earlier = SimpleNamespace(
+                request_id="req-earlier",
+                source="text",
+                summary="earlier",
+                chat_id="chat-1",
+            )
+            self.assertIsNotNone(
+                runtime_delivery_order.register_turn(runtime, earlier)
+            )
+            self.assertIsNotNone(
+                runtime_delivery_order.register_turn(runtime, item)
+            )
+
+            with patch.object(
+                runtime_session, "capture_backend_binding", lambda *a, **k: None
+            ):
+                settling = asyncio.create_task(
+                    runtime_pipeline.handle_shadow_inbox_delivery(
+                        runtime, item, response
+                    )
+                )
+                await asyncio.sleep(0.05)
+                self.assertFalse(settling.done())
+
+                rejected = await runtime_cancel.cancel_session_run(
+                    runtime,
+                    owner_id=owner,
+                    session_id=session_id,
+                    run_id=run_id,
+                    request_id=request_id,
+                )
+                await runtime_delivery_order.complete_turn(
+                    runtime, earlier.request_id
+                )
+                await settling
+
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(rejected["status"], "finalizing")
+            self.assertEqual(rejected["error_code"], "final_result_committed")
+            self.assertEqual(len(payloads), 1)
+            self.assertTrue(payloads[0]["success"])
+
+            reopened = SessionStore(database, instance_id="HASHI1")
+            run = reopened.get_run_by_request(request_id, owner_id=owner)
+            self.assertEqual(run["state"], "completed")
+            self.assertIsNone(run["final_message_id"])
+            messages = reopened.messages(session_id, owner_id=owner)
+            self.assertEqual([message["role"] for message in messages], ["user"])
+            self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
+
     def test_pure_shadow_config_loads_without_agent_md_while_ai_agent_requires_pcm(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
