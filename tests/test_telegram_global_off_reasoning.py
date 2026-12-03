@@ -8,29 +8,37 @@ answer ``True`` for that shape before reading any switch, so
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from pathlib import Path
-from types import SimpleNamespace as NS
+from types import MethodType, SimpleNamespace as NS
 
 import pytest
 
-from orchestrator import runtime_delivery, telegram_actor_scope
+from orchestrator import network_auto_resume, runtime_delivery, telegram_actor_scope
+from orchestrator.config import GlobalConfig
 from orchestrator.connector_delivery_preferences import (
     set_connector_preference,
     set_instance_preference,
 )
+from orchestrator.fingerprint.models import FingerprintPolicy
+from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
 from orchestrator.frontend_delivery import (
     RUN_DELIVERY_ROUTE_METADATA_KEY,
     freeze_run_delivery_route,
+    project_run_delivery_route,
     telegram_mirror_allowed_for_run,
 )
+from orchestrator.request_activity import RequestActivityStore
+from orchestrator.session_store import SessionStore
 
-OWNER = "user:8299708872"
-CHAT_ID = 8299708872
+OWNER = "user:555000111"
+CHAT_ID = 555000111
 QUIET = NS(info=lambda *_a, **_k: None, warning=lambda *_a, **_k: None)
 
 _CONFIG = """
 {
-  "global": {"authorized_id": 8299708872},
+  "global": {"authorized_id": 555000111},
   "agents": [
     {"name": "fixture-agent", "workspace_dir": "workspaces/fixture",
      "type": "flex", "is_active": true}
@@ -165,3 +173,143 @@ async def test_a_run_that_lost_its_owner_is_judged_by_the_resolved_owner(tmp_pat
         assert len(runtime.app.bot.messages) == 1
     finally:
         telegram_actor_scope._current_actor.reset(token)
+
+
+def _admission_runtime(root: Path) -> NS:
+    """A real PAO admission surface: real store and enqueue, fake transport."""
+
+    workspace = root / "fixture-workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    sequence = iter(range(1, 200))
+    logger = logging.getLogger("telegram-global-off-resume")
+    logger.setLevel(logging.CRITICAL)
+    runtime = NS(
+        name="fixture-agent",
+        workspace_dir=workspace,
+        global_config=GlobalConfig(
+            CHAT_ID,
+            instance_id="TELEGRAM_GLOBAL_OFF_REASONING",
+            bridge_home=root,
+            project_root=root,
+            fingerprint=FingerprintPolicy(enabled=False),
+        ),
+        session_store=SessionStore(
+            root / "sessions.sqlite3", instance_id="TELEGRAM_GLOBAL_OFF_REASONING"
+        ),
+        config=NS(workspace_dir=workspace),
+        backend_manager=NS(_read_state_dict=lambda: {}),
+        queue=asyncio.Queue(),
+        _execution_admissions={},
+        error_logger=logger,
+        message_logger=logger,
+        logger=logger,
+        request_activity=RequestActivityStore(),
+        next_request_id=lambda: f"resume-{next(sequence)}",
+        app=NS(bot=_Bot()),
+        telegram_logger=logger,
+        telegram_connected=True,
+        token="token-fixture-agent",
+        _notify_enabled=False,
+        _request_meta_by_id={},
+    )
+    for name in (
+        "enqueue_request",
+        "enqueue_api_text",
+        "_should_redirect_after_transfer",
+        "_primary_chat_id",
+    ):
+        setattr(runtime, name, MethodType(getattr(FlexibleAgentRuntime, name), runtime))
+    return runtime
+
+
+def _recovery_slot(session: dict):
+    """The slot ``arm`` builds for a failed Workbench Run."""
+
+    failed_run = NS(
+        session_id=session["session_id"],
+        session_surface="workbench",
+        session_channel_key="default",
+        owner_id=OWNER,
+        context_generation=session["context_generation"],
+    )
+    return network_auto_resume._Slot(
+        agent="fixture-agent",
+        chat_id=CHAT_ID,
+        session_id=session["session_id"],
+        session_surface="workbench",
+        session_channel_key="default",
+        owner_id=OWNER,
+        context_generation=session["context_generation"],
+        deliver_to_telegram=False,
+        session_metadata=network_auto_resume._session_metadata(failed_run),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_workbench_resume_keeps_its_route_and_only_mirrors(tmp_path):
+    """The recovery turn borrows a chat id; the Run still belongs to Workbench."""
+
+    runtime = _admission_runtime(tmp_path)
+    session = runtime.session_store.resolve_session(
+        owner_id=OWNER,
+        agent_id="fixture-agent",
+        surface="workbench",
+        channel_key="default",
+    )
+    set_instance_preference(tmp_path, "telegram", "mirror", False)
+    set_connector_preference(tmp_path, OWNER, "telegram", "mirror", False)
+
+    # 1. Queued while ``/telegram off global`` is in force.
+    request_id = await network_auto_resume._inject_recovery(
+        runtime, _recovery_slot(session)
+    )
+    assert request_id, "the recovery prompt must be admitted"
+    run = runtime.session_store.get_run(
+        runtime.queue.get_nowait().run_id, owner_id=OWNER
+    )
+    assert run["source"] == network_auto_resume.RECOVERY_SOURCE
+    assert project_run_delivery_route(run["delivery_route"]) == {
+        "surface": "workbench",
+        "mirrors": [],
+        "automatic": True,
+        "telegram_mirror": False,
+    }
+    assert run["message_context"]["message_source"]["id"] == "api"
+    assert telegram_mirror_allowed_for_run(runtime, request_id, owner_id=OWNER) is False
+
+    await _flush(runtime, request_id, "think", "plan the resumed work")
+    await _flush(runtime, request_id, "task_commentary", "still working on it")
+    assert runtime.app.bot.messages == []
+
+    # 2. Switched back on: the borrowed chat id is a mirror, never the primary.
+    set_instance_preference(tmp_path, "telegram", "mirror", True)
+    set_connector_preference(tmp_path, OWNER, "telegram", "mirror", True)
+    mirrored_id = await network_auto_resume._inject_recovery(
+        runtime, _recovery_slot(session)
+    )
+    assert mirrored_id, "the mirrored recovery prompt must be admitted"
+    mirrored = runtime.session_store.get_run(
+        runtime.queue.get_nowait().run_id, owner_id=OWNER
+    )
+    assert project_run_delivery_route(mirrored["delivery_route"]) == {
+        "surface": "workbench",
+        "mirrors": ["telegram"],
+        "automatic": True,
+        "telegram_mirror": True,
+    }
+    assert telegram_mirror_allowed_for_run(runtime, mirrored_id, owner_id=OWNER) is True
+
+    # 3. A message the user really sent from Telegram keeps its own reply.
+    set_instance_preference(tmp_path, "telegram", "mirror", False)
+    inbound_id = await runtime.enqueue_api_text(
+        "hello from telegram",
+        source="text",
+        chat_id=CHAT_ID,
+        request_metadata={"ingress_transport": "telegram"},
+    )
+    assert inbound_id
+    inbound = runtime.session_store.get_run(
+        runtime.queue.get_nowait().run_id, owner_id=OWNER
+    )
+    assert project_run_delivery_route(inbound["delivery_route"])["surface"] == "telegram"
+    assert telegram_mirror_allowed_for_run(runtime, inbound_id, owner_id=OWNER) is True
