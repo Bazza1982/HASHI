@@ -1755,6 +1755,18 @@ class RuntimeInvocationMixin:
     def _progress_callback(self, state: _TurnState):
         def _record(kind: str, content: str, meaningful: bool = True) -> None:
             state.progress.record(kind, content, meaningful=meaningful)
+            # A completed Tool call is where a scheduled task can hand control
+            # back. Count it against the task-layer budget supplied by the
+            # scheduler, and stop the loop once that budget is exhausted: an
+            # open-ended job would otherwise refresh its liveness forever.
+            # ``TurnControl.stop`` is the same boundary the user stop uses, so
+            # the runtime unwinds the Provider call and reports the reason.
+            if str(kind) != "tool_end":
+                return
+            state.progress.note_tool_call()
+            reason = state.progress.budget_exhausted()
+            if reason is not None:
+                state.control.stop(reason)
 
         return _record
 

@@ -80,6 +80,12 @@ from .strategy_playbook import (
     load_strategy_playbook,
 )
 from .task_state import HERTaskState
+from .turn_budget import (
+    TASK_BUDGET_REASONS,
+    TurnBudget,
+    TurnBudgetTracker,
+    budget_limited_message,
+)
 
 Validator = Callable[[StageResponse], Any]
 
@@ -312,6 +318,7 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
         turn_id: str | None = None,
         request_content: Mapping[str, Any] | None = None,
         request_mode: str = "text",
+        turn_budget: TurnBudget | None = None,
     ) -> TurnResult:
         prompt = str(request or "").strip()
         if not prompt:
@@ -342,6 +349,15 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
             ),
             request_content=normalized_request_content,
             attachment_manifest=manifest,
+            # A task-layer budget is honoured only when one is supplied; an
+            # ordinary turn keeps no ceiling of any kind.
+            progress=ProgressTracker(
+                budget=(
+                    TurnBudgetTracker(turn_budget)
+                    if turn_budget is not None
+                    else None
+                )
+            ),
         )
         self.ledger_store.save(ledger)
         self._controls[identity] = control
@@ -351,6 +367,10 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
         try:
             return await self._run_turn(state)
         except TurnStopped as exc:
+            if str(exc.reason) in TASK_BUDGET_REASONS and turn_budget is not None:
+                return await self._budget_limited_result(
+                    state, exc.reason, turn_budget
+                )
             return await self._stopped_result(state, exc.reason)
         except AuditPersistenceError as exc:
             if self.config.audit_failure_terminal is TerminalState.STOPPED:

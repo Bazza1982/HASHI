@@ -70,6 +70,7 @@ from orchestrator.her_v2.retry import (
     ProviderRetryPolicy,
 )
 from orchestrator.her_v2.session_store import HerSessionStoreError
+from orchestrator.her_v2.turn_budget import resolve_task_turn_budget
 from orchestrator.her_v2.runtime import HERv2Runtime
 from orchestrator.her_v2.v3_config import normalise_v3_config
 from orchestrator import final_style_policy
@@ -2779,6 +2780,9 @@ class HERv2Adapter(BaseBackend):
             if fixed_turn is not None:
                 self._canonical_active_turns[request_ref] = fixed_turn
             self._active_runtimes[request_id] = runtime
+            # A scheduled job carries a convergence budget from the task layer;
+            # an ordinary turn resolves to None and keeps no ceiling.
+            turn_budget = resolve_task_turn_budget(request_meta)
             try:
                 if permission_execution is not None:
                     result = await permission_execution.run(
@@ -2793,6 +2797,7 @@ class HERv2Adapter(BaseBackend):
                         effort=effort_resolution.effective,
                         request_content=request_content,
                         request_mode=str(request_meta.get("request_mode") or "text"),
+                        turn_budget=turn_budget,
                     )
             except asyncio.CancelledError:
                 try:
