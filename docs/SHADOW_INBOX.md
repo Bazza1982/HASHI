@@ -33,15 +33,14 @@ Follow every step below autonomously. When finished, you will receive messages f
   ],
   "telegram_mirror_policy": "always_off",
   "extra": {
-    "inbox_dir": "D:\\Projects\\my-agent\\inbox",
-    "ack_text": "Delivered to shadow inbox ({filename})."
+    "inbox_dir": "D:\\Projects\\my-agent\\inbox"
   }
 }
 ```
 
 - `active_backend` must be `"shadow"` and listed in `allowed_backends`.
 - `extra.inbox_dir` (alias `extra.shadow_inbox_dir`) is the absolute path HASHI writes inbound messages to. If omitted, HASHI defaults to `<workspace_dir>/inbox`.
-- `extra.ack_text` is optional; it supports `{filename}` and `{agent}` placeholders and is returned immediately by HASHI as a **delivery acknowledgement** (confirming the file reached your inbox — **not** your completed work result).
+- Delivery is **silent**: HASHI writes the inbox file and posts nothing back to the chat stream, so the inbox file itself is the only receipt. An `extra.ack_text` value is ignored.
 - `privacy_levels` for `"shadow"` is `[0, 1]` (local filesystem delivery only; Level 2 redaction is not implemented).
 - **No `agent.md` / PCM / System Prompt required**: Pure shadow agents (where `active_backend` and all `allowed_backends` use `"shadow"`) are pure message relays. Do **not** create a fake `agent.md`, Persona, or System Prompt for a pure shadow agent.
 
@@ -108,7 +107,7 @@ Send your completed work answer directly into your Workbench conversation stream
 ### Endpoint and Authentication
 
 - **URL**: Read the live Workbench API address from `<BRIDGE_HOME>/state/service_endpoints.json` first; if unavailable, fall back to `http://127.0.0.1:18800/api/admin/notify` (default Workbench port is `18800`, or the configured `global.workbench_port` in `<BRIDGE_HOME>/agents.json`).
-- **Delivery acknowledgement vs. actual work result**: When a message arrives, HASHI's immediate `ack_text` (`📥 Delivered to shadow inbox (...)`) only confirms inbox file delivery. Your `POST /api/admin/notify` call is the **actual completed work result** delivered back to the user in Workbench.
+- **Silent hand-off vs. actual work result**: When a message arrives, HASHI writes it to your inbox and posts nothing to the chat stream. Your `POST /api/admin/notify` call is the **actual completed work result** delivered back to the user in Workbench.
 - **Authentication** (`_check_admin_auth` in `orchestrator/workbench_api.py`):
   - Read `workbench_admin_token` from `<BRIDGE_HOME>/secrets.json` (never print or commit the token).
   - Send it in either header:
@@ -182,7 +181,7 @@ BRIDGE_HOME=/path/to/HASHI python -B /path/to/HASHI/tools/hchat_send.py \
 ```
 
 - `--reply-policy` options: `receipt` (default), `no-reply` (one-way notice; peer will not answer), `act-on-reply`.
-- **Important distinction**: When a peer sends `/hchat <your_shadow_agent>`, HASHI's immediate `ack_text` only confirms that the message was written to your inbox. Your **real completed work result** is the follow-up message you send back via `hchat_send.py` (to the peer) or `POST /api/admin/notify` (to Workbench) after finishing the task.
+- **Important distinction**: When a peer sends `/hchat <your_shadow_agent>`, HASHI writes the message to your inbox and sends no receipt back to the chat stream. Your **real completed work result** is the follow-up message you send back via `hchat_send.py` (to the peer) or `POST /api/admin/notify` (to Workbench) after finishing the task.
 
 ---
 

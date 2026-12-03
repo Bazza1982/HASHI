@@ -26,7 +26,7 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
         availability = preflight.check_backend_availability(global_cfg, [agent_cfg], {})
         self.assertTrue(availability["shadow"][0])
 
-    async def test_atomic_markdown_delivery_and_custom_ack(self):
+    async def test_atomic_markdown_delivery_is_silent(self):
         with tempfile.TemporaryDirectory() as tmp:
             inbox = Path(tmp) / "chloe-inbox"
             agent_cfg = SimpleNamespace(
@@ -34,6 +34,7 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
                 workspace_dir=Path(tmp) / "ws",
                 extra={
                     "inbox_dir": str(inbox),
+                    # Configured acks are ignored: delivery is silent.
                     "ack_text": "收到啦，已写入 {filename}",
                 },
             )
@@ -48,7 +49,7 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(resp.is_success)
             self.assertEqual(resp.stop_reason, "shadow_inbox_delivered")
-            self.assertIn("收到啦，已写入 message_", resp.text)
+            self.assertEqual(resp.text, "")
 
             files = list(inbox.glob("message_*.md"))
             self.assertEqual(len(files), 1)
@@ -61,6 +62,28 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(await adapter.handle_new_session())
             await adapter.shutdown()
+
+    async def test_default_delivery_writes_file_without_ack_bubble(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox = Path(tmp) / "chloe-inbox"
+            agent_cfg = SimpleNamespace(
+                name="chloe",
+                workspace_dir=Path(tmp) / "ws",
+                extra={"inbox_dir": str(inbox)},
+            )
+            adapter = ShadowInboxAdapter(agent_cfg, SimpleNamespace())
+            self.assertTrue(await adapter.initialize())
+
+            resp = await adapter.generate_response(
+                "[hchat from boss] 在吗", request_id="req-silent-1"
+            )
+
+            # Silent hand-off: the inbox file is the receipt, the chat
+            # stream must get no acknowledgement text at all.
+            self.assertTrue(resp.is_success)
+            self.assertEqual(resp.text, "")
+            self.assertEqual(resp.stop_reason, "shadow_inbox_delivered")
+            self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
 
     def test_pure_shadow_config_loads_without_agent_md_while_ai_agent_requires_pcm(self):
         with tempfile.TemporaryDirectory() as tmp:

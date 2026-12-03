@@ -3712,6 +3712,28 @@ async def handle_empty_success_response(runtime, item) -> None:
     )
 
 
+def is_shadow_inbox_delivery(response: Any) -> bool:
+    """Return whether a successful response is a silent shadow-inbox hand-off."""
+    return str(getattr(response, "stop_reason", "") or "") == "shadow_inbox_delivered"
+
+
+async def handle_shadow_inbox_delivery(runtime, item, response=None) -> None:
+    """Settle a shadow-inbox hand-off silently: the inbox file is the receipt."""
+    await runtime_delivery_order.wait_for_turn(runtime, item.request_id)
+    runtime._mark_success()
+    runtime._log_maintenance(item, "shadow_inbox_silent_delivery")
+    await runtime._notify_request_listeners(
+        item.request_id,
+        {
+            "request_id": item.request_id,
+            "success": True,
+            "text": None,
+            "source": item.source,
+            "summary": item.summary,
+        },
+    )
+
+
 def _terminal_exchange_verbatim_text(item) -> str | None:
     metadata = getattr(item, "request_metadata", None)
     if not isinstance(metadata, Mapping):

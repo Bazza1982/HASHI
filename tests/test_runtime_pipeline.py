@@ -4019,6 +4019,36 @@ async def test_handle_empty_success_response_uses_tool_failure_message():
 
 
 @pytest.mark.asyncio
+async def test_shadow_inbox_handoff_settles_without_ack_or_error_bubble():
+    from adapters.base import BackendResponse
+
+    runtime = _runtime()
+    item = _item()
+    response = BackendResponse(
+        text="", duration_ms=1, stop_reason="shadow_inbox_delivered"
+    )
+
+    assert runtime_pipeline.is_shadow_inbox_delivery(response) is True
+    assert runtime_pipeline.response_has_deliverable_content(response) is False
+    await runtime_pipeline.handle_shadow_inbox_delivery(runtime, item, response)
+
+    assert runtime.success_marked is True
+    assert runtime.maintenance_events[0][0] == "shadow_inbox_silent_delivery"
+    assert runtime.listener_payloads == [
+        {
+            "request_id": "req-1",
+            "success": True,
+            "text": None,
+            "source": "text",
+            "summary": "Test",
+        }
+    ]
+    # No user-visible text and no empty-success error bubble.
+    assert not hasattr(runtime, "last_error")
+    assert not hasattr(runtime, "sent_message")
+
+
+@pytest.mark.asyncio
 async def test_handle_empty_success_response_buffers_transfer():
     runtime = _runtime()
     runtime._should_buffer_during_transfer = lambda request_id: True
