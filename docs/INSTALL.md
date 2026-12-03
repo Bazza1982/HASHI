@@ -516,15 +516,14 @@ elevated path. One name still identifies each instance (for example
 `HashiRemote-hashi1`); pass `-TaskName` only when an explicit override is
 required.
 
-`register` retires a previously installed logon-triggered task of the same name,
-so an upgraded host cannot end up with two supervisors competing for the same
-peer port. `enable` keeps that task registered until the new service has passed
-`/health`: only a supervisor that actually answered is retired, and a refused
-switch stops the new definition, leaves it on `Manual` start and restarts the
-logon task instead of leaving the host without Remote. Both commands are
-idempotent: `register` replaces the exact service definition (for example after
-the runtime moved) and `enable` starts the service and waits for `/health`
-acceptance.
+`register`, `install`, and `enable` use the same migration when a matching
+logon-triggered task exists. The task and its credential access are retained
+until the new service passes instance-specific `/health` acceptance. During
+acceptance the new service starts on `Manual`. On success it switches to
+`Automatic` and the old task is retired. On failure the new service is stopped
+and the old task is restarted. With no matching task, `register` and `install`
+prepare the service for automatic startup. `enable` also starts it and waits
+for acceptance.
 
 Registration is two-phase on purpose. The definition is created `Disabled` and
 only switched to `Automatic` once the account, the crash-recovery policy and the
@@ -532,23 +531,21 @@ per-instance delegation have all been read back from the SCM. A rejected step
 therefore cannot leave a bootable registration behind, and on a host that already
 ran a supervisor the previous definition is restored instead of being lost.
 
-`enable` also refuses a switch it cannot complete. Before the logon task is
-stopped, registration verifies that the service account can read and execute the
-interpreter the service would run: the launcher, a virtual environment and the
-runtime that environment was built on. A `.venv` created from a per-user runtime
-(for example uv's Python under a user profile) fails that check, because
-`LocalService` can read neither the base interpreter nor its DLLs. Name a runtime
-the service can read instead:
+Before stopping the logon task, Windows checks the interpreter's effective
+read and execute access using the `LocalService` service logon token and the
+instance service SID. The check covers the launcher, virtual environment
+configuration, base interpreter and runtime DLLs, including explicit deny
+rules. On hosts such as MSI where the instance `.venv` uses a user-private
+Python, pass the path to a machine-wide interpreter with Remote's installed
+dependencies:
 
 ```powershell
 .\bin\hashi_remote_ctl.ps1 enable -Python "C:\Program Files\Python312\python.exe"
 ```
 
-A runtime copied under the instance home or the program root works without any
-extra grant, because registration already gives the service SID read + execute on
-those trees. The refusal lists every path it could not read and leaves the
-previous supervisor running: nothing is stopped, and no definition is left able to
-start at boot.
+A runtime under the instance home or program root can use the service SID's
+inherited read and execute grant. The controller lists inaccessible paths and
+leaves the previous supervisor running when the preflight fails.
 
 The credential grant follows the switch. While the logon task is still the
 fallback it keeps its own access to `secrets.json`, so a restarted task can still

@@ -47,13 +47,11 @@ control are unavailable.
 
 ## Rolling Upgrade Order
 
-Windows supervisors registered by `bin/hashi_remote_ctl.ps1` pass Python arguments
-as a Base64-encoded JSON array to the task runner. This preserves module flags,
-ports and instance paths containing spaces or non-ASCII characters. The runner
-also accepts older `-PythonArgs` registrations. Native stderr is logged without
-terminating a healthy Remote; the Python exit status is preserved. Updating a
-script alone does not replace an existing scheduled-task action: re-register it
-as part of an authorized Remote deployment.
+Windows service registrations pass Python arguments as a Base64-encoded JSON
+array. This preserves module flags, ports and instance paths containing spaces
+or non-ASCII characters. The legacy task runner also accepts older
+`-PythonArgs` registrations. Run the controller to adopt the service as part of
+an authorized Remote deployment.
 
 1. Upgrade one instance and start Remote.
 2. Check local status:
@@ -121,8 +119,7 @@ after proving which checkout it owns.
 Windows:
 
 ```powershell
-.\bin\hashi_remote_ctl.ps1 install
-.\bin\hashi_remote_ctl.ps1 start
+.\bin\hashi_remote_ctl.ps1 enable
 .\bin\hashi_remote_ctl.ps1 status
 .\bin\hashi_remote_ctl.ps1 doctor
 ```
@@ -133,8 +130,13 @@ Windows uses the same isolation rule with one supervisor name per instance
 deliberately not `LocalSystem`: generic terminal commands and the LAN control
 API inherit it, so they stay unprivileged, and only the instance-bound fixed
 tasks (`RunLevel Highest`) elevate. An explicit `-TaskName` still overrides the
-derived name, and `install`/`enable` retire a logon-triggered task left by an
-older installer.
+derived name. When a matching logon-triggered task exists, `register`,
+`install`, and `enable` verify the service's effective access to Python before
+stopping the task. They preserve the task registration and its credential grant
+until the new service passes instance-specific `/health` acceptance. A failed
+switch attempts to restart the task and reports whether it answered `/health`.
+If the default Python uses a private user profile, see the
+[Windows installer instructions](INSTALL.md#windows-1) for the `-Python` option.
 
 Each service also carries its own SID (`NT SERVICE\<service name>`) and the fixed
 tasks delegate their trigger to that SID, so two instances on one host cannot

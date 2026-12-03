@@ -241,8 +241,9 @@ function sc.exe {
 @pytest.mark.parametrize("separate_home", [False, True])
 @pytest.mark.parametrize("existing_home", ["missing", "same", "other"])
 def test_remote_registration_installs_a_service_account_service_and_retires_the_logon_task(
-    tmp_path, separate_home, existing_home,
+    tmp_path, separate_home, existing_home, service_readable_python,
 ):
+    python = service_readable_python if existing_home == "same" else sys.executable
     root = tmp_path / "hashi restart boundary"
     remote = root / "remote"
     remote.mkdir(parents=True)
@@ -309,7 +310,19 @@ function Register-ScheduledTask {{
         Principal=$InputObject.Principal
     }}
 }}
-& {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} register -HashiRoot {_ps_string(root)} -Python {_ps_string(sys.executable)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE'{code_arguments}
+function Invoke-RestMethod {{
+    param($Method, $Uri, $TimeoutSec)
+    [pscustomobject]@{{
+        status='ready';
+        instance=[pscustomobject]@{{instance_id='SUPERVISOR-CONTRACT'}};
+        discovery=[pscustomobject]@{{
+            state='ready_empty'; readiness='ready'; peer_count=0;
+            trusted_peer_count=0; trust_state='no_peers';
+            backends=@([pscustomobject]@{{advertising=$true; browsing=$true}})
+        }}
+    }}
+}}
+& {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} register -HashiRoot {_ps_string(root)} -Python {_ps_string(python)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -NoTls -Port 18999{code_arguments}
 [pscustomobject]@{{
     Tasks=$global:RegisteredTasks
     Created=$global:NewServiceCalls
@@ -342,7 +355,7 @@ function Register-ScheduledTask {{
     # It is created disabled: nothing may start it before the account, the
     # recovery policy and the per-instance delegation are verified.
     assert service["StartupType"] == "Disabled"
-    assert service["PathName"].startswith('"' + sys.executable + '" ')
+    assert service["PathName"].startswith(f'"{python}" ')
     assert "service.py" in service["PathName"]
     assert "--service-name HashiRemote-supervisor-contract" in service["PathName"]
     encoded = service["PathName"].split("--remote-args-base64 ", 1)[1].strip()
@@ -354,14 +367,14 @@ function Register-ScheduledTask {{
     # peer terminal commands inherit this identity.
     assert "-Credential" not in service["PathName"]
     config = [call for call in state["ScCalls"] if call.startswith("config ")]
-    assert len(config) == 2
+    assert len(config) == (3 if existing_home == "same" else 2)
     assert 'obj= "NT AUTHORITY\\LocalService"' in config[0]
     assert "password=" in config[0]
     registered = state["Registered"]["HashiRemote-supervisor-contract"]
     assert registered["StartName"] == "NT AUTHORITY\\LocalService"
     assert registered["PathName"] == service["PathName"]
     # Boot start is enabled last, after identity, recovery and delegation.
-    assert config[1].split()[-1] == "auto"
+    assert config[-1].split()[-1] == "auto"
     assert registered["StartMode"] == "Auto"
     assert registered["SidType"] == 1
 
@@ -2016,10 +2029,21 @@ Set-Acl -LiteralPath {_ps_string(root)} -AclObject $Old
     assert all("(I)(RX)" in line for line in view), view
 
 
-def test_enable_retires_the_logon_task_only_after_the_service_passes_acceptance(
-    tmp_path, service_readable_python,
+@pytest.mark.parametrize("action", ["register", "install", "enable"])
+def test_migration_retires_the_logon_task_only_after_the_service_passes_acceptance(
+    tmp_path, service_readable_python, action,
 ):
     root = _enable_fixture(tmp_path, "SUPERVISOR-ENABLE")
+    interpreter = service_readable_python
+    if action == "register":
+        # The instance SID grant alone must also pass preflight.
+        subprocess.run(
+            ["icacls.exe", str(root), "/inheritance:r", "/grant:r", f"*{_current_sid()}:(OI)(CI)(F)"],
+            capture_output=True, text=True, check=True,
+        )
+        runtime = root / "runtime"
+        shutil.copytree(service_readable_python.parent, runtime)
+        interpreter = runtime / "python.exe"
     captured = tmp_path / "enable.json"
     result = _powershell(f"""
 $ErrorActionPreference = 'Stop'
@@ -2043,7 +2067,7 @@ function Start-Sleep {{ param([int]$Milliseconds) }}
 function Start-Service {{ param($Name) $global:Events += 'start-service' }}
 function Invoke-RestMethod {{
     param($Method, $Uri, $TimeoutSec)
-    $global:Events += 'health'
+    $global:Events += "health:$($global:Services['HashiRemote-supervisor-enable'].StartMode)"
     [pscustomobject]@{{
         ok=$true; status='ready';
         instance=[pscustomobject]@{{instance_id='SUPERVISOR-ENABLE'}};
@@ -2054,7 +2078,7 @@ function Invoke-RestMethod {{
         }}
     }}
 }}
-& {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} enable -HashiRoot {_ps_string(root)} -Python {_ps_string(service_readable_python)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -NoTls -Port 18999
+& {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} {action} -HashiRoot {_ps_string(root)} -Python {_ps_string(interpreter)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -NoTls -Port 18999
 [pscustomobject]@{{ Events=$global:Events; Registered=$global:Services }} | ConvertTo-Json -Depth 8 |
     Set-Content -Encoding UTF8 -LiteralPath {_ps_string(captured)}
 """)
@@ -2064,10 +2088,10 @@ function Invoke-RestMethod {{
     events = state["Events"]
     assert "unregister-task" in events
     assert events.index("stop-task") < events.index("start-service")
-    assert events.index("start-service") < events.index("health")
+    assert events.index("start-service") < events.index("health:Manual")
     # Retirement comes last: the logon task survives until /health accepted the
     # service, so a failed switch still has a supervisor to fall back on.
-    assert events.index("health") < events.index("unregister-task")
+    assert events.index("health:Manual") < events.index("unregister-task")
     assert next(iter(state["Registered"].values()))["StartMode"] == "Auto"
 
 
@@ -2220,25 +2244,52 @@ def _seed_credential(root, *extra_sids):
     return secrets
 
 
-def test_enable_refuses_to_switch_when_the_service_cannot_read_the_interpreter(tmp_path):
+@pytest.mark.parametrize(
+    ("action", "denied"),
+    [("enable", False), ("register", False), ("install", False), ("enable", True)],
+)
+def test_migration_refuses_an_unusable_interpreter(tmp_path, service_readable_python, action, denied):
     root = _enable_fixture(tmp_path, "SUPERVISOR-NOPY")
-    # The shape MSI ships today: the instance .venv was built on a runtime under
-    # the operator's own profile, which LocalService can neither read nor execute.
+    secrets = _seed_credential(root, "S-1-5-20")
+    previous_acl = _icacls(secrets)
+    # Check both a private base runtime and an explicit deny overriding a group
+    # grant on the launcher. The latter used to pass the allow-only preflight.
+    base_python = service_readable_python
+    if not denied:
+        private_runtime = tmp_path / "private runtime"
+        shutil.copytree(service_readable_python.parent, private_runtime)
+        subprocess.run(
+            [
+                "icacls.exe", str(private_runtime), "/inheritance:r",
+                "/grant:r", f"*{_current_sid()}:(OI)(CI)(F)",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        base_python = private_runtime / "python.exe"
     private_venv = tmp_path / "operator private" / "venv"
     subprocess.run(
-        [sys.executable, "-m", "venv", "--without-pip", str(private_venv)],
+        [str(base_python), "-m", "venv", "--without-pip", str(private_venv)],
         capture_output=True,
         text=True,
         check=True,
     )
     interpreter = private_venv / "Scripts" / "python.exe"
     assert interpreter.exists()
+    if denied:
+        subprocess.run(
+            ["icacls.exe", str(private_venv), "/grant", "*S-1-1-0:(OI)(CI)(RX)"],
+            capture_output=True, text=True, check=True,
+        )
+        subprocess.run(
+            ["icacls.exe", str(interpreter), "/deny", "*S-1-5-19:(RX)"],
+            capture_output=True, text=True, check=True,
+        )
     captured = tmp_path / "enable-nopy.json"
     result = _powershell(f"""
-{_switch_harness(root, instance_id='SUPERVISOR-NOPY', principal='NT AUTHORITY\\LOCAL SERVICE', health='ready')}
+{_switch_harness(root, instance_id='SUPERVISOR-NOPY', principal='NT AUTHORITY\\NETWORK SERVICE', health='ready')}
 $Failure = ''
 try {{
-    & {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} enable -HashiRoot {_ps_string(root)} -Python {_ps_string(interpreter)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -NoTls -Port 18999
+    & {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} {action} -HashiRoot {_ps_string(root)} -Python {_ps_string(interpreter)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -NoTls -Port 18999
 }} catch {{
     $Failure = $_.Exception.Message
 }}
@@ -2251,13 +2302,13 @@ if ($Failure) {{ exit 3 }}
     state = json.loads(captured.read_text(encoding="utf-8-sig"))
     failure = state["Failure"]
     assert "cannot read the interpreter" in failure, failure
-    # The message has to name the private base runtime, not just fail vaguely.
-    base = str(sys.base_prefix).lower()
-    assert base in failure.lower(), (base, failure)
+    inaccessible = str(interpreter if denied else base_python.parent)
+    assert inaccessible.lower() in failure.lower(), failure
     # Nothing was switched: the supervisor that still works kept running and no
     # half-installed definition is left bootable.
     assert state["Events"] == [], state["Events"]
     assert not state["Registered"], state["Registered"]
+    assert _icacls(secrets) == previous_acl
 
 
 def test_a_refused_switch_keeps_the_previous_supervisor_credential_access(
