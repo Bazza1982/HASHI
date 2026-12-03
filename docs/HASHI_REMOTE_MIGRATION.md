@@ -127,8 +127,10 @@ Windows:
 .\bin\hashi_remote_ctl.ps1 doctor
 ```
 
-Windows uses the same isolation rule with scheduled-task names such as
-`HashiRemote-hashi1`. An explicit `-TaskName` still overrides the derived name.
+Windows uses the same isolation rule with one supervisor name per instance
+(such as `HashiRemote-hashi1`), installed as a `LocalSystem`/`Automatic`
+Windows service. An explicit `-TaskName` still overrides the derived name, and
+`install`/`enable` retire a logon-triggered task left by an older installer.
 
 Keep the default `security.max_terminal_level: "L2_WRITE"`. Authenticated fixed
 start/restart/reboot are independent of generic terminal permission levels.

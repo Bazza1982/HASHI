@@ -74,7 +74,16 @@ if (-not $TaskName) {
     $TaskName = $SupervisorIdentity.windows_task_name
 }
 if ($TaskName -match '[\\/]') {
-    throw "Invalid scheduled task name: $TaskName"
+    throw "Invalid Remote supervisor name: $TaskName"
+}
+# One name identifies this instance's Remote supervisor both as the installed
+# Windows service and as the legacy scheduled task it replaces.
+$ServiceName = $TaskName
+$ServiceEntry = Join-Path $CodeRoot "remote\service.py"
+if (-not [System.IO.Path]::IsPathRooted($Python)) {
+    # A Windows service starts with %SystemRoot%\System32 as its working
+    # directory, where a bare "python" would not resolve at boot.
+    $Python = (Get-Command $Python -ErrorAction Stop).Source
 }
 
 $LogDir = Join-Path $HashiRoot "logs"
@@ -190,10 +199,112 @@ function Protect-RemoteCredentialAccess {
     }
 }
 
+function Get-RemoteService {
+    return Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+}
+
+function Get-RemoteServicePrincipal {
+    # New-Service installs LocalSystem unless -Credential is supplied. Naming
+    # that account here keeps the credential check and the SCM registration in
+    # agreement, and LocalSystem is the only identity that can run Remote
+    # before anyone logs on.
+    return [PSCustomObject]@{
+        UserId = "NT AUTHORITY\SYSTEM"
+        Sid = "S-1-5-18"
+    }
+}
+
+function New-RemoteServiceCommandLine {
+    if ((@($ArgsList | Select-Object -First 3) -join ' ') -ne '-B -m remote') {
+        throw "Unexpected Remote launch prefix in the supervisor argument list"
+    }
+    # $ArgsList begins with interpreter flags the legacy task runner needed; the
+    # SCM entrypoint selects the module itself, so only Remote's own argv is
+    # forwarded. Passing it as base64 JSON keeps nested paths and flags intact.
+    $RemoteArgs = @($ArgsList | Select-Object -Skip 3)
+    $Arguments = @(
+        "-B", $ServiceEntry,
+        "--service-name", $ServiceName,
+        "--hashi-root", $HashiRoot
+    )
+    if ($RemoteArgs.Count -gt 0) {
+        $ArgsJson = ConvertTo-Json -InputObject @($RemoteArgs) -Compress
+        $Arguments += @(
+            "--remote-args-base64",
+            [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ArgsJson))
+        )
+    }
+    $Quoted = @(foreach ($Argument in $Arguments) {
+        if ($Argument -match '[\s"]') {
+            '"' + ($Argument -replace '"', '\"') + '"'
+        } else {
+            $Argument
+        }
+    })
+    return ('"' + $Python + '" ' + ($Quoted -join ' '))
+}
+
+function Register-HashiRemoteService {
+    if (-not (Test-Path -LiteralPath $ServiceEntry -PathType Leaf)) {
+        throw "Missing Remote service entrypoint: $ServiceEntry"
+    }
+    $CommandLine = New-RemoteServiceCommandLine
+    if ($null -ne (Get-RemoteService)) {
+        # SCM cannot change the image path of an installed service in place, and
+        # an upgrade moves the interpreter. Re-registration therefore replaces
+        # the registration instead of patching SCM registry state.
+        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+        & sc.exe delete $ServiceName | Out-Null
+        for ($Attempt = 0; $Attempt -lt 40; $Attempt++) {
+            if ($null -eq (Get-RemoteService)) { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if ($null -ne (Get-RemoteService)) {
+            throw "Could not replace Remote service '$ServiceName': the previous registration is still marked for deletion"
+        }
+    }
+    New-Service `
+        -Name $ServiceName `
+        -BinaryPathName $CommandLine `
+        -StartupType Automatic `
+        -DisplayName "HASHI Remote ($($SupervisorIdentity.instance_id))" `
+        -Description "HASHI Remote LAN supervisor for instance $($SupervisorIdentity.instance_id). Starts at boot without an interactive logon." | Out-Null
+    # Restart-on-failure parity with the retired task (one minute apart); SCM
+    # accepts at most three actions per service.
+    & sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' was installed but its restart policy was rejected"
+    }
+}
+
+function Remove-RemoteLegacyTask {
+    $Existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -eq $Existing) {
+        return $false
+    }
+    # A surviving logon-triggered task would start a second supervisor for this
+    # instance as soon as someone logs on and compete for the same peer port.
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+    return $true
+}
+
+function Start-RemoteSupervisor {
+    if ($null -ne (Get-RemoteService)) {
+        Start-Service -Name $ServiceName -ErrorAction Stop
+        return
+    }
+    # A host that has not migrated yet still owns the logon-triggered task; the
+    # cmdlet itself reports an unregistered task, exactly as before.
+    Start-ScheduledTask -TaskName $TaskName
+}
+
 function Register-HashiRemoteSupervisor {
     Ensure-LogDir
     $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
-    Protect-RemoteCredentialAccess -Principal $ResolvedPrincipal
+    # The Remote supervisor runs as LocalSystem so it can start before logon;
+    # the fixed actuator tasks keep the operator identity in $ResolvedPrincipal.
+    Protect-RemoteCredentialAccess -Principal (Get-RemoteServicePrincipal)
     if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
         try {
             & $RestartController ensure `
@@ -206,38 +317,14 @@ function Register-HashiRemoteSupervisor {
             throw "Fixed instance lifecycle setup failed: $($_.Exception.Message)"
         }
     }
-    $RunnerArgs = @(
-        "-NoProfile",
-        "-ExecutionPolicy", "Bypass",
-        "-WindowStyle", "Hidden",
-        "-File", "`"$TaskRunner`"",
-        "-Python", "`"$Python`"",
-        "-HashiRoot", "`"$HashiRoot`"",
-        "-CodeRoot", "`"$CodeRoot`"",
-        "-LogPath", "`"$LogPath`""
-    )
-    if ($ArgsList.Count -gt 0) {
-        # Pass argv as data; nested command-line quotes lose paths and flags.
-        $ArgsJson = ConvertTo-Json -InputObject @($ArgsList) -Compress
-        $ArgsBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ArgsJson))
-        $RunnerArgs += @("-PythonArgsBase64", $ArgsBase64)
+    # The service image path carries the interpreter, the SCM entrypoint and
+    # Remote's own argv, so re-registration replaces it instead of patching SCM
+    # registry state in place.
+    Register-HashiRemoteService
+    if (Remove-RemoteLegacyTask) {
+        Write-Host "Removed logon-triggered Remote task '$TaskName'"
     }
-    $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ($RunnerArgs -join " ") -WorkingDirectory $HashiRoot
-    $Trigger = New-ScheduledTaskTrigger -AtLogOn
-    $Settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -DontStopOnIdleEnd `
-        -StartWhenAvailable `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -MultipleInstances IgnoreNew `
-        -RestartCount 999 `
-        -RestartInterval (New-TimeSpan -Minutes 1) `
-        -Priority 4
-    $Principal = New-ScheduledTaskPrincipal -UserId $ResolvedPrincipal.UserId -LogonType Interactive -RunLevel Limited
-    $Task = New-ScheduledTask -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal
-    Register-ScheduledTask -TaskName $TaskName -InputObject $Task -Force -ErrorAction Stop | Out-Null
-    Write-Host "Registered and enabled Remote supervisor task '$TaskName'"
+    Write-Host "Registered Remote service '$ServiceName' (LocalSystem, Automatic)"
     Write-Host $CommandPreview
 }
 
@@ -474,7 +561,11 @@ function Stop-OwnedRemoteProcesses {
 }
 
 function Stop-RemoteSupervisor {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -ne (Get-RemoteService)) {
+        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+    } else {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    }
     if (-not (Stop-OwnedRemoteProcesses)) {
         throw "Remote processes for '$HashiRoot' did not stop"
     }
@@ -1307,19 +1398,26 @@ switch ($Action) {
     }
     "enable" {
         Register-HashiRemoteSupervisor
-        Enable-ScheduledTask -TaskName $TaskName | Out-Null
-        Start-ScheduledTask -TaskName $TaskName
+        Start-RemoteSupervisor
         Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
-        Write-Host "Activated Remote supervisor task '$TaskName'"
+        Write-Host "Activated Remote service '$ServiceName'"
     }
     "disable" {
         Stop-RemoteSupervisor
-        Disable-ScheduledTask -TaskName $TaskName | Out-Null
-        Write-Host "Disabled Remote supervisor task '$TaskName'"
+        if ($null -ne (Get-RemoteService)) {
+            Set-Service -Name $ServiceName -StartupType Disabled
+        }
+        if ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+            Disable-ScheduledTask -TaskName $TaskName | Out-Null
+        }
+        Write-Host "Disabled Remote service '$ServiceName'"
     }
     { $_ -in "unregister", "uninstall" } {
         Stop-RemoteSupervisor
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        if ($null -ne (Get-RemoteService)) {
+            & sc.exe delete $ServiceName | Out-Null
+        }
+        Remove-RemoteLegacyTask | Out-Null
         if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
             & $RestartController unregister `
                 -HashiRoot $HashiRoot `
@@ -1327,14 +1425,14 @@ switch ($Action) {
                 -Python $Python `
                 -InstanceId $SupervisorIdentity.instance_id
         }
-        Write-Host "Unregistered Remote supervisor task '$TaskName'"
+        Write-Host "Unregistered Remote service '$ServiceName'"
     }
     "start" {
         $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
-        Protect-RemoteCredentialAccess -Principal $ResolvedPrincipal
+        Protect-RemoteCredentialAccess -Principal (Get-RemoteServicePrincipal)
         & $RestartController ensure -HashiRoot $HashiRoot -CodeRoot $CodeRoot `
             -Python $Python -TaskUserId $ResolvedPrincipal.UserId -InstanceId $SupervisorIdentity.instance_id
-        Start-ScheduledTask -TaskName $TaskName
+        Start-RemoteSupervisor
         Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
     }
     "stop" {
@@ -1342,17 +1440,29 @@ switch ($Action) {
     }
     "restart" {
         $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
-        Protect-RemoteCredentialAccess -Principal $ResolvedPrincipal
+        Protect-RemoteCredentialAccess -Principal (Get-RemoteServicePrincipal)
         & $RestartController ensure -HashiRoot $HashiRoot -CodeRoot $CodeRoot `
             -Python $Python -TaskUserId $ResolvedPrincipal.UserId -InstanceId $SupervisorIdentity.instance_id
         Stop-RemoteSupervisor
-        Start-ScheduledTask -TaskName $TaskName
+        Start-RemoteSupervisor
         Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
     }
     "status" {
+        $Service = Get-RemoteService
+        if ($null -ne $Service) {
+            [PSCustomObject]@{
+                InstanceId = $SupervisorIdentity.instance_id
+                ServiceName = $Service.Name
+                State = [string]$Service.Status
+                StartType = [string]$Service.StartType
+                DisplayName = $Service.DisplayName
+                Command = $CommandPreview
+            } | Format-List
+            return
+        }
         $Task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         if ($null -eq $Task) {
-            Write-Host "Remote supervisor task '$TaskName' is not registered"
+            Write-Host "Remote service '$ServiceName' is not registered"
             exit 2
         }
         $Info = Get-ScheduledTaskInfo -TaskName $TaskName

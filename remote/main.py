@@ -688,6 +688,22 @@ class HashiRemoteApplication:
         signal.signal(signal.SIGINT, handler)
         signal.signal(signal.SIGTERM, handler)
 
+    def _follow_stop_event(self, stop_event: threading.Event) -> None:
+        """Shut down when an external (service) host asks for a stop.
+
+        Signal handlers can only be installed on the main thread; a Windows
+        service starts on an SCM callback thread, so its STOP control reaches
+        this object through a shared event instead.
+        """
+        def follow() -> None:
+            stop_event.wait()
+            logger.info("Service stop requested — shutting down")
+            self.shutdown()
+
+        threading.Thread(
+            target=follow, name="remote-service-stop", daemon=True
+        ).start()
+
     async def _run_async(self) -> None:
         instance_info = _load_instance_info(
             self._hashi_root,
@@ -1102,9 +1118,19 @@ class HashiRemoteApplication:
             "discovery": self._discovery_status(),
         }
 
-    def run(self) -> int:
+    def run(self, *, stop_event: threading.Event | None = None) -> int:
+        """Run until interrupted, or until ``stop_event`` is set.
+
+        ``run`` is decoupled from OS signals in two ways. An installed Windows
+        service starts on an SCM callback thread where signal handlers cannot
+        be installed, so it passes a ``stop_event`` that the service host sets
+        from its STOP control.
+        """
         self._setup_logging()
-        self._setup_signals()
+        if stop_event is None:
+            self._setup_signals()
+        else:
+            self._follow_stop_event(stop_event)
         try:
             asyncio.run(self._run_async())
             return 0
@@ -1159,7 +1185,7 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Hashi Remote — LAN peer communication for HASHI instances",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -1234,11 +1260,15 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Clear persisted Hashi Remote port assignment and exit",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(
+    argv: list[str] | None = None,
+    *,
+    stop_event: threading.Event | None = None,
+) -> int:
+    args = parse_args(argv)
     hashi_root = args.hashi_root
     if hashi_root is None:
         hashi_root = Path(__file__).resolve().parent.parent
@@ -1331,7 +1361,7 @@ def main() -> int:
         log_max_bytes=args.log_max_bytes,
         log_backup_count=args.log_backup_count,
     )
-    return app.run()
+    return app.run(stop_event=stop_event)
 
 
 if __name__ == "__main__":

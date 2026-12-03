@@ -507,9 +507,26 @@ python -m remote --hashi-root "$(pwd)" --no-tls --discovery lan
 .\bin\hashi_remote_ctl.ps1 doctor
 ```
 
-The default scheduled-task name is also per instance (for example,
-`HashiRemote-hashi1`). Pass `-TaskName` only when an explicit override is
-required.
+`Hashi Remote` is installed as a Windows service (`LocalSystem`, `Automatic`),
+so the supervisor starts at boot and is reachable before anyone logs on. One
+name still identifies each instance (for example `HashiRemote-hashi1`); pass
+`-TaskName` only when an explicit override is required.
+
+`register` and `enable` retire a previously installed logon-triggered task of
+the same name, so an upgraded host cannot end up with two supervisors competing
+for the same peer port. Both commands are idempotent: `register` replaces the
+exact service definition (for example after the runtime moved) and `enable`
+starts the service and waits for `/health` acceptance.
+
+Verify a migration from the old logon task:
+
+```powershell
+Get-Service HashiRemote-<instance-slug> | Select-Object Status,StartType
+Get-ScheduledTask -TaskName HashiRemote-<instance-slug> -ErrorAction SilentlyContinue
+```
+
+The service must be `Running`/`Automatic` and the task lookup must return
+nothing. Creating a service requires an elevated shell.
 
 Keep the default `security.max_terminal_level: "L2_WRITE"`. The authenticated
 fixed start/restart/reboot endpoints are installed with normal lifecycle

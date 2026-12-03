@@ -119,7 +119,7 @@ def _stub_fixed_lifecycle_setup(root):
 
 @pytest.mark.parametrize("separate_home", [False, True])
 @pytest.mark.parametrize("existing_home", ["missing", "same", "other"])
-def test_remote_registration_keeps_network_process_limited_and_actuator_highest(
+def test_remote_registration_installs_a_local_system_service_and_retires_the_logon_task(
     tmp_path, separate_home, existing_home,
 ):
     root = tmp_path / "hashi restart boundary"
@@ -133,23 +133,40 @@ def test_remote_registration_keeps_network_process_limited_and_actuator_highest(
         ROOT / "remote/supervisor_identity.py",
         remote / "supervisor_identity.py",
     )
+    # The service entrypoint is resolved next to the code root and must exist.
+    (remote / "service.py").write_text("# entrypoint\n", encoding="utf-8")
     if separate_home:
         (remote / "supervisor_identity.py").unlink()
     else:
         (root / "bin").mkdir()
         for filename in ("hashi_restart_ctl.ps1", "hashi_restart_task_runner.ps1", "bridge_ctl.ps1"):
             shutil.copyfile(ROOT / "bin" / filename, root / "bin" / filename)
+        (root / "remote" / "service.py").write_text("# entrypoint\n", encoding="utf-8")
     code_arguments = f" -CodeRoot {_ps_string(ROOT)}" if separate_home else ""
-    captured = tmp_path / "registered-tasks.json"
+    captured = tmp_path / "registered-state.json"
     result = _powershell(f"""
 $ErrorActionPreference = 'Stop'
 $global:RegisteredTasks = @()
+$global:CreatedServices = @()
+$global:ScCalls = @()
+$global:RetiredTasks = @()
+$global:ServiceExists = $false
 function Get-ScheduledTask {{
     param($TaskName, $ErrorAction)
     if ($TaskName -eq 'HashiRemote-supervisor-contract' -and '{existing_home}' -ne 'missing') {{
         $Directory = if ('{existing_home}' -eq 'same') {{ {_ps_string(root)} }} else {{ {_ps_string(tmp_path / 'other')} }}
-        [pscustomobject]@{{Actions=@([pscustomobject]@{{WorkingDirectory=$Directory}})}}
+        [pscustomobject]@{{
+            TaskName=$TaskName
+            State='Ready'
+            Actions=@([pscustomobject]@{{WorkingDirectory=$Directory}})
+            Principal=[pscustomobject]@{{UserId='CONTRACT\\operator'}}
+        }}
     }}
+}}
+function Stop-ScheduledTask {{ param($TaskName) $global:RetiredTasks += "stop:$TaskName" }}
+function Unregister-ScheduledTask {{
+    param($TaskName, [switch]$Confirm)
+    $global:RetiredTasks += "unregister:$TaskName"
 }}
 function New-ScheduledTaskAction {{
     param($Execute, $Argument, $WorkingDirectory)
@@ -173,8 +190,41 @@ function Register-ScheduledTask {{
         Principal=$InputObject.Principal
     }}
 }}
+function Get-Service {{
+    param($Name, $ErrorAction)
+    if ($global:ServiceExists) {{
+        [pscustomobject]@{{Name=$Name; Status='Stopped'; StartType='Automatic'; DisplayName='HASHI Remote'}}
+    }}
+}}
+function New-Service {{
+    param($Name, $BinaryPathName, $StartupType, $DisplayName, $Description)
+    $global:CreatedServices += [pscustomobject]@{{
+        Name=$Name
+        BinaryPathName=$BinaryPathName
+        StartupType=[string]$StartupType
+        DisplayName=$DisplayName
+        Description=$Description
+    }}
+    $global:ServiceExists = $true
+}}
+function Set-Service {{ param($Name, $StartupType) }}
+function Start-Service {{ param($Name) }}
+function Stop-Service {{ param($Name, [switch]$Force, $ErrorAction) }}
+function Start-Sleep {{ param([int]$Milliseconds) }}
+# SCM recovery is configured through sc.exe; the scenario double must not reach
+# the real service database.
+function sc.exe {{
+    param([Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    $global:ScCalls += ($Rest -join ' ')
+    $global:LASTEXITCODE = 0
+}}
 & {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} register -HashiRoot {_ps_string(root)} -Python {_ps_string(sys.executable)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE'{code_arguments}
-$global:RegisteredTasks | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(captured)}
+[pscustomobject]@{{
+    Tasks=$global:RegisteredTasks
+    Services=$global:CreatedServices
+    ScCalls=$global:ScCalls
+    Retired=$global:RetiredTasks
+}} | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(captured)}
 """)
 
     if existing_home == "other":
@@ -183,25 +233,55 @@ $global:RegisteredTasks | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -
         assert "does not match this instance home" in result.stderr
         return
     assert result.returncode == 0, result.stderr
-    tasks = json.loads(captured.read_text(encoding="utf-8-sig"))
+    state = json.loads(captured.read_text(encoding="utf-8-sig"))
+    tasks = state["Tasks"]
     if isinstance(tasks, dict):
         tasks = [tasks]
     by_name = {task["TaskName"]: task for task in tasks}
-    remote_task = by_name["HashiRemote-supervisor-contract"]
-    assert remote_task["Action"]["WorkingDirectory"] == str(root)
-    assert remote_task["Principal"]["RunLevel"] == "Limited"
+
+    # The supervisor itself is a real Windows service, not a logon task.
+    services = state["Services"]
+    if isinstance(services, dict):
+        services = [services]
+    assert len(services) == 1
+    service = services[0]
+    assert service["Name"] == "HashiRemote-supervisor-contract"
+    assert service["StartupType"] == "Automatic"
+    assert service["BinaryPathName"].startswith('"' + sys.executable + '" ')
+    assert "service.py" in service["BinaryPathName"]
+    assert "--service-name HashiRemote-supervisor-contract" in service["BinaryPathName"]
+    encoded = service["BinaryPathName"].split("--remote-args-base64 ", 1)[1].strip()
+    remote_args = json.loads(base64.b64decode(encoded).decode("utf-8"))
+    assert "--supervised" in remote_args
+    assert remote_args[remote_args.index("--instance-id") + 1] == "SUPERVISOR-CONTRACT"
+    assert remote_args[remote_args.index("--hashi-root") + 1] == str(root)
+    # New-Service installs LocalSystem by default; no -Credential is passed.
+    assert "-Credential" not in service["BinaryPathName"]
+
+    # Restart-on-failure parity with the retired task definition.
+    assert any(call.startswith("failure HashiRemote-supervisor-contract ") for call in state["ScCalls"])
+
+    # The logon-triggered task must be retired so a second supervisor cannot
+    # compete for the same port after somebody logs on.
+    retired = state["Retired"]
+    if existing_home == "missing":
+        # Nothing to retire on a host that never registered the logon task.
+        assert retired == []
+    else:
+        assert "stop:HashiRemote-supervisor-contract" in retired
+        assert "unregister:HashiRemote-supervisor-contract" in retired
+
+    # Fixed actuator tasks keep their Highest run level and named identity.
     assert set(by_name) == {
-        "HashiRemote-supervisor-contract", "HashiRestart-supervisor-contract",
+        "HashiRestart-supervisor-contract",
         "HashiRuntime-supervisor-contract",
     }
     if separate_home:
-        assert "-CodeRoot" in remote_task["Action"]["Arguments"]
-        assert str(ROOT) in remote_task["Action"]["Arguments"]
+        assert "service.py" in service["BinaryPathName"]
     restart = by_name["HashiRestart-supervisor-contract"]
     runtime = by_name["HashiRuntime-supervisor-contract"]
     assert restart["Principal"]["RunLevel"] == "Highest"
     assert runtime["Principal"]["RunLevel"] == "Highest"
-    assert remote_task["Principal"]["RunLevel"] == "Limited"
     assert "hashi_restart_task_runner.ps1" in restart["Action"]["Arguments"]
     assert "HashiRuntime-supervisor-contract" in restart["Action"]["Arguments"]
     assert "bridge_ctl.ps1" in runtime["Action"]["Arguments"]
@@ -643,8 +723,8 @@ $Dispatch = $Ast.EndBlock.Statements |
     assert launch["Stdout"] != launch["Stderr"]
 
 
-@pytest.mark.parametrize("root_name,exit_code", [("hashi", 0), ("hashi space 测试", 7)])
-def test_registered_task_preserves_module_arguments_stderr_and_exit(tmp_path, root_name, exit_code):
+@pytest.mark.parametrize("root_name", ["hashi", "hashi space 测试"])
+def test_registered_service_preserves_module_arguments_and_root_paths(tmp_path, root_name):
     root = tmp_path / root_name
     remote = root / "remote"
     remote.mkdir(parents=True)
@@ -666,62 +746,53 @@ def test_registered_task_preserves_module_arguments_stderr_and_exit(tmp_path, ro
         f"runpy.run_path({str(ROOT / 'remote/supervisor_identity.py')!r}, run_name='__main__')\n",
         encoding="utf-8",
     )
-    (remote / "__init__.py").write_text("", encoding="utf-8")
-    (remote / "__main__.py").write_text(
-        "import ctypes, json, os, sys\nfrom pathlib import Path\n"
-        "kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
-        "kernel32.GetCurrentProcess.restype = ctypes.c_void_p\n"
-        "kernel32.GetPriorityClass.argtypes = [ctypes.c_void_p]\n"
-        "Path('received.json').write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
-        "print('REMOTE_STDOUT_OK', flush=True)\n"
-        "print(f'REMOTE_BYTECODE_DISABLED={sys.dont_write_bytecode}', flush=True)\n"
-        "print('REMOTE_STDERR_OK', file=sys.stderr, flush=True)\n"
-        "print('REMOTE_AFTER_STDERR_OK', flush=True)\n"
-        "print('REMOTE_UTF8_🌸_测试', flush=True)\n"
-        "print(f'REMOTE_PRIORITY={kernel32.GetPriorityClass(kernel32.GetCurrentProcess())}', flush=True)\n"
-        "sys.exit(int(os.environ['REMOTE_TEST_EXIT']))\n", encoding="utf-8"
-    )
-    action_path = tmp_path / "action.json"
-    settings_path = tmp_path / "settings.json"
-    # Capture the real controller's action without registering an OS task.
+    (remote / "service.py").write_text("# entrypoint\n", encoding="utf-8")
+    captured = tmp_path / "service.json"
+    # Capture the real controller's SCM image path without registering a service.
     register = _powershell(f"""
 $ErrorActionPreference = 'Stop'
-function New-ScheduledTaskAction {{
-    param($Execute, $Argument, $WorkingDirectory)
-    [pscustomobject]@{{Execute=$Execute; Arguments=$Argument; WorkingDirectory=$WorkingDirectory}}
+function Get-Service {{ param($Name, $ErrorAction) }}
+function New-Service {{
+    param($Name, $BinaryPathName, $StartupType, $DisplayName, $Description)
+    [pscustomobject]@{{
+        Name=$Name
+        BinaryPathName=$BinaryPathName
+        StartupType=[string]$StartupType
+    }} | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(captured)}
 }}
-function New-ScheduledTaskTrigger {{ @{{}} }}
-function New-ScheduledTaskSettingsSet {{
-    param(
-        [switch]$AllowStartIfOnBatteries,
-        [switch]$DontStopIfGoingOnBatteries,
-        [int]$RestartCount,
-        $RestartInterval,
-        [int]$Priority
-    )
-    [pscustomobject]@{{Priority=$Priority}} |
-        ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(settings_path)}
-    @{{}}
-}}
-function New-ScheduledTaskPrincipal {{ @{{}} }}
-function New-ScheduledTask {{ param($Action, $Trigger, $Settings, $Principal) $Action }}
-function Register-ScheduledTask {{
-    param($TaskName, $InputObject, [switch]$Force)
-    $InputObject | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(action_path)}
+function Start-Sleep {{ param([int]$Milliseconds) }}
+function sc.exe {{
+    param([Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    $global:LASTEXITCODE = 0
 }}
 & {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} register -HashiRoot {_ps_string(root)} -Python {_ps_string(sys.executable)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -Port 18999 -NoTls
 """)
     assert register.returncode == 0, register.stderr
     assert not (remote / "__pycache__").exists()  # Identity preflight must preserve a sealed base too.
-    action = json.loads(action_path.read_text(encoding="utf-8-sig"))
-    result = subprocess.run(
-        subprocess.list2cmdline([action["Execute"]]) + " " + action["Arguments"],
-        cwd=root, env={**os.environ, "REMOTE_TEST_EXIT": str(exit_code)},
-        capture_output=True, text=True, timeout=30,
-        creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-    )
-    assert (root / "received.json").exists(), result.stderr
-    assert json.loads((root / "received.json").read_text(encoding="utf-8")) == [
+    service = json.loads(captured.read_text(encoding="utf-8-sig"))
+    assert service["Name"] == "HashiRemote-supervisor-test"
+    assert service["StartupType"] == "Automatic"
+
+    # Exercise native Windows argv parsing, including spaces and non-ASCII in
+    # the root: the SCM image path must survive intact.
+    import ctypes
+    argc = ctypes.c_int()
+    parser = ctypes.windll.shell32.CommandLineToArgvW
+    parser.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    parser.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    argv = parser(service["BinaryPathName"], ctypes.byref(argc))
+    try:
+        arguments = [argv[index] for index in range(argc.value)]
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
+    assert arguments[0] == sys.executable
+    assert arguments[1] == "-B"
+    assert arguments[2] == str(remote / "service.py")
+    assert arguments[3:7] == [
+        "--service-name", "HashiRemote-supervisor-test", "--hashi-root", str(root),
+    ]
+    assert arguments[7] == "--remote-args-base64"
+    assert json.loads(base64.b64decode(arguments[8]).decode("utf-8")) == [
         "--hashi-root", str(root), "--supervised",
         "--log-file", str(root / "logs" / "hashi-remote-supervisor.log"),
         "--instance-id", "SUPERVISOR-TEST",
@@ -729,22 +800,6 @@ function Register-ScheduledTask {{
         "--workbench-port", "18891",
         "--no-tls", "--port", "18999",
     ]
-    assert result.returncode == exit_code, result.stderr
-    log = (root / "logs/hashi-remote-launcher.log").read_bytes()
-    assert not log.startswith(b"\xff\xfe")
-    text = log.decode("utf-8-sig")
-    for marker in (
-        "REMOTE_STDOUT_OK",
-        "REMOTE_STDERR_OK",
-        "REMOTE_AFTER_STDERR_OK",
-        "REMOTE_UTF8_🌸_测试",
-        "REMOTE_PRIORITY=32",
-        "REMOTE_BYTECODE_DISABLED=True",
-    ):
-        assert marker in text
-    assert not (remote / "__pycache__").exists()
-    settings = json.loads(settings_path.read_text(encoding="utf-8-sig"))
-    assert settings["Priority"] == 4
 
 
 def test_legacy_task_runner_keeps_python_module_switch(tmp_path):
@@ -859,7 +914,7 @@ exit $LASTEXITCODE
     assert not primary.exists()
 
 
-def test_register_propagates_task_registration_failure(tmp_path):
+def test_register_propagates_service_registration_failure(tmp_path):
     root = tmp_path / "hashi denied"
     remote = root / "remote"
     remote.mkdir(parents=True)
@@ -870,25 +925,23 @@ def test_register_propagates_task_registration_failure(tmp_path):
     shutil.copyfile(
         ROOT / "remote/supervisor_identity.py", remote / "supervisor_identity.py"
     )
+    (remote / "service.py").write_text("# entrypoint\n", encoding="utf-8")
     result = _powershell(f"""
 $ErrorActionPreference = 'Stop'
-function New-ScheduledTaskAction {{ @{{}} }}
-function New-ScheduledTaskTrigger {{ @{{}} }}
-function New-ScheduledTaskSettingsSet {{ @{{}} }}
-function New-ScheduledTaskPrincipal {{ @{{}} }}
-function New-ScheduledTask {{ @{{}} }}
-function Register-ScheduledTask {{
-    param($TaskName, $InputObject, [switch]$Force, $ErrorAction)
-    if ([string]$ErrorAction -eq 'Stop') {{ throw 'REGISTRATION_DENIED' }}
+function Get-Service {{ param($Name, $ErrorAction) }}
+function New-Service {{ throw 'REGISTRATION_DENIED' }}
+function sc.exe {{
+    param([Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    $global:LASTEXITCODE = 0
 }}
 & {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} register -HashiRoot {_ps_string(root)} -Python {_ps_string(sys.executable)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE'
 """)
     assert result.returncode != 0
-    assert "Registered and enabled Remote supervisor" not in result.stdout
+    assert "Registered Remote service" not in result.stdout
     assert "REGISTRATION_DENIED" in result.stderr
 
 
-def test_register_grants_secrets_access_to_distinct_task_principal(tmp_path):
+def test_register_grants_secrets_access_to_the_service_principal(tmp_path):
     root = tmp_path / "hashi cross account"
     remote = root / "remote"
     remote.mkdir(parents=True)
@@ -899,39 +952,52 @@ def test_register_grants_secrets_access_to_distinct_task_principal(tmp_path):
     shutil.copyfile(
         ROOT / "remote/supervisor_identity.py", remote / "supervisor_identity.py"
     )
+    (remote / "service.py").write_text("# entrypoint\n", encoding="utf-8")
     secrets_path = root / "secrets.json"
     secrets_path.write_text('{"hashi_remote_shared_token":"test-only"}\n', encoding="utf-8")
-    principal_path = tmp_path / "principal.json"
+    # Start from an ACL that deliberately excludes LocalSystem: the Windows
+    # service account must be granted access by registration itself.
+    sid = subprocess.run(
+        ["whoami.exe", "/user", "/fo", "csv", "/nh"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip().split(",")[-1].strip().strip('"')
+    subprocess.run(
+        ["icacls.exe", str(secrets_path), "/inheritance:r", "/grant:r", f"*{sid}:(F)"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
 
+    captured = tmp_path / "service.json"
     result = _powershell(f"""
 $ErrorActionPreference = 'Stop'
-function Get-ScheduledTask {{ $null }}
-function New-ScheduledTaskAction {{ @{{}} }}
-function New-ScheduledTaskTrigger {{ @{{}} }}
-function New-ScheduledTaskSettingsSet {{ @{{}} }}
-function New-ScheduledTaskPrincipal {{
-    param($UserId, $LogonType, $RunLevel)
-    [pscustomobject]@{{UserId=$UserId; LogonType=$LogonType; RunLevel=$RunLevel}}
+function Get-Service {{ param($Name, $ErrorAction) }}
+function New-Service {{
+    param($Name, $BinaryPathName, $StartupType, $DisplayName, $Description)
+    [pscustomobject]@{{Name=$Name; StartupType=$StartupType}} |
+        ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(captured)}
 }}
-function New-ScheduledTask {{
-    param($Action, $Trigger, $Settings, $Principal)
-    $Principal | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(principal_path)}
-    @{{}}
+function Start-Sleep {{ param([int]$Milliseconds) }}
+function sc.exe {{
+    param([Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    $global:LASTEXITCODE = 0
 }}
-function Register-ScheduledTask {{ @{{}} }}
 & {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} register -HashiRoot {_ps_string(root)} -Python {_ps_string(sys.executable)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE'
 """)
 
     assert result.returncode == 0, result.stderr
-    principal = json.loads(principal_path.read_text(encoding="utf-8-sig"))
-    assert principal["UserId"] == "NT AUTHORITY\\LOCAL SERVICE"
+    service = json.loads(captured.read_text(encoding="utf-8-sig"))
+    # No -Credential is supplied: the SCM account is LocalSystem.
+    assert service["StartupType"] == "Automatic"
     acl = subprocess.run(
         ["icacls.exe", str(secrets_path)],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
-    assert "NT AUTHORITY\\LOCAL SERVICE:(F)" in acl
+    assert "NT AUTHORITY\\SYSTEM:(F)" in acl
     assert "Everyone:" not in acl and "BUILTIN\\Users:" not in acl
 
 
