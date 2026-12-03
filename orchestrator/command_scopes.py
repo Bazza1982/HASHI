@@ -22,6 +22,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable
 
+from orchestrator import autoupdate_window
+
 SCOPE_AGENT = "agent"
 SCOPE_GLOBAL = "global"
 SCOPE_BOTH = "both"
@@ -125,6 +127,24 @@ def _simple(scope: str, category: str, *, danger: bool = False, visible: bool = 
         panel_category=category,
         panel_visible=visible,
         danger_confirm=danger,
+    )
+
+
+def _autoupdate_presets() -> tuple[PanelActionSpec, ...]:
+    """One panel button per window in ``autoupdate_window.PRESET_WINDOWS``.
+
+    The Telegram keyboard reads that same list, so the two one-click surfaces
+    cannot offer different times and no times are spelled out here.
+    """
+
+    return tuple(
+        _a(
+            name,
+            f"/autoupdate {autoupdate_window.format_hhmm(start)}"
+            f" {autoupdate_window.format_hhmm(end)}",
+            label=f"panel.action.autoupdate.{name}",
+        )
+        for name, start, end in autoupdate_window.PRESET_WINDOWS
     )
 
 
@@ -318,16 +338,15 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
     "hashideploy": _simple(SCOPE_GLOBAL, "ops"),
     # The window upgrades the whole instance on its own, so it belongs to the
     # instance panel and never to a per-Agent one.  A free-text window needs two
-    # times, so the panel offers the three maintenance slots people actually
-    # pick (the same three ``PRESET_WINDOWS`` in the command module); any other
-    # window is still typed, and nothing here invents a default.
+    # times, so the panel offers the maintenance slots people actually pick,
+    # derived from ``autoupdate_window.PRESET_WINDOWS`` - the same list the
+    # Telegram keyboard reads.  Any other window is still typed, and nothing
+    # here invents a default.
     "autoupdate": CommandScopeSpec(
         scope=SCOPE_GLOBAL,
         panel_category="ops",
-        global_actions=(
-            _a("night", "/autoupdate 0010 0530", label="panel.action.autoupdate.night"),
-            _a("standard", "/autoupdate 0200 0500", label="panel.action.autoupdate.standard"),
-            _a("short", "/autoupdate 0330 0500", label="panel.action.autoupdate.short"),
+        global_actions=_autoupdate_presets()
+        + (
             _a("status", "/autoupdate", label="panel.action.autoupdate.global_status"),
             _a("off", "/autoupdate off", label="panel.action.autoupdate.global_off"),
         ),

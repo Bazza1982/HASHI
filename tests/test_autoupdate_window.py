@@ -24,6 +24,8 @@ import pytest
 from orchestrator import autoupdate_window as window
 from orchestrator import checkout_lease
 from orchestrator import ui_language
+from telegram.error import BadRequest
+
 from orchestrator.command_registry import load_runtime_commands
 from orchestrator.command_scopes import SCOPE_GLOBAL, build_command_catalog
 from orchestrator.commands import autoupdate as autoupdate_command
@@ -51,6 +53,10 @@ def test_parse_hhmm_accepts_real_times_only() -> None:
     assert window.parse_hhmm("23:59") == 23 * 60 + 59
     assert window.parse_hhmm("3:5") is None       # a colon spells the minutes out
     assert window.parse_hhmm("24:00") is None
+    # ``²`` passes str.isdigit() but not int(); it must be a usage hint, not a crash.
+    assert window.parse_hhmm("03:\u00b2\u00b2") is None
+    assert window.parse_hhmm("0\u00b2:00") is None
+    assert window.parse_hhmm("0\u00b200") is None
     assert window.parse_hhmm("") is None
     assert window.parse_hhmm(None) is None
 
@@ -1162,6 +1168,20 @@ class _FakeQuery:
         self.edits.append((str(text), kwargs.get("reply_markup")))
 
 
+class _UnchangedQuery(_FakeQuery):
+    """Telegram refuses to rewrite a card with the text it already shows."""
+
+    async def edit_message_text(self, text, **kwargs):  # noqa: ANN001
+        raise BadRequest("Message is not modified: specified new message content ...")
+
+
+class _UndeliverableQuery(_FakeQuery):
+    """Any other transport error must still surface."""
+
+    async def edit_message_text(self, text, **kwargs):  # noqa: ANN001
+        raise BadRequest("Forbidden: bot was blocked by the user")
+
+
 def _callback_update(data: str, *, user_id: int = AUTHORIZED_ID) -> SimpleNamespace:
     return SimpleNamespace(
         effective_user=SimpleNamespace(id=user_id),
@@ -1176,7 +1196,7 @@ def _labels(keyboard) -> list[list[str]]:  # noqa: ANN001
 def _preset_templates() -> list[str]:
     return [
         f"/autoupdate {window.format_hhmm(start)} {window.format_hhmm(end)}"
-        for _name, start, end in autoupdate_command.PRESET_WINDOWS
+        for _name, start, end in window.PRESET_WINDOWS
     ]
 
 
@@ -1219,6 +1239,8 @@ def test_the_instance_panel_offers_the_same_windows_as_the_card() -> None:
     row = {item["name"]: item for item in catalog["commands"]}["autoupdate"]
     templates = [action["command_template"] for action in row["actions"]["global"]]
     assert templates == _preset_templates() + ["/autoupdate", "/autoupdate off"]
+    # Not "the same values": the same object, so no second list can come back.
+    assert autoupdate_command.PRESET_WINDOWS is window.PRESET_WINDOWS
 
 
 @pytest.mark.asyncio
@@ -1248,6 +1270,27 @@ async def test_a_one_tap_window_sets_the_ledger_and_the_off_button_keeps_it(
 
 
 @pytest.mark.asyncio
+async def test_pressing_refresh_on_an_unchanged_card_is_not_an_error(home: Path) -> None:
+    """A card that already says the right thing is the answer, not a failure."""
+
+    runtime = _FakeRuntime(home=home)
+    unchanged = SimpleNamespace(
+        effective_user=SimpleNamespace(id=AUTHORIZED_ID),
+        callback_query=_UnchangedQuery("autoupdate:status"),
+    )
+    await autoupdate_command.autoupdate_callback(runtime, unchanged, SimpleNamespace())
+    assert len(unchanged.callback_query.alerts) == 1  # the press is acknowledged
+
+    # Every other transport error still escapes instead of being swallowed.
+    broken = SimpleNamespace(
+        effective_user=SimpleNamespace(id=AUTHORIZED_ID),
+        callback_query=_UndeliverableQuery("autoupdate:status"),
+    )
+    with pytest.raises(BadRequest):
+        await autoupdate_command.autoupdate_callback(runtime, broken, SimpleNamespace())
+
+
+@pytest.mark.asyncio
 async def test_only_the_owner_can_use_the_buttons(home: Path) -> None:
     runtime = _FakeRuntime(home=home)
     update = _callback_update("autoupdate:off", user_id=AUTHORIZED_ID + 1)
@@ -1269,6 +1312,17 @@ async def test_a_window_can_be_typed_with_colons_or_as_one_range(home: Path) -> 
         await autoupdate_command.autoupdate_command(runtime, _update(), _context(*args))
         settings = window.read_settings(window.state_path(home))
         assert (settings["start_text"], settings["end_text"]) == ("0200", "0500"), args
+
+    # A Unicode "digit" is a typo, not a crash: the usage hint comes back and
+    # nothing is written.  (``str.isdigit`` is true for ``\u00b2``.)
+    before = window.read_settings(window.state_path(home))
+    await autoupdate_command.autoupdate_command(
+        runtime, _update(), _context("03:\u00b2\u00b2", "05:00")
+    )
+    assert runtime.sent[-1] == ui_language.tr(
+        "autoupdate.error.bad_time", locale="en", value="03:\u00b2\u00b2 05:00"
+    )
+    assert window.read_settings(window.state_path(home)) == before
 
 
 def test_receipt_text_exists_in_every_locale() -> None:

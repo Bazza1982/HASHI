@@ -108,8 +108,29 @@ FINISHED_STATUSES = frozenset(
 SKIP_AGENTS_BUSY = "agents_busy"
 SKIP_NO_IDLE_WINDOW = "no_idle_window"
 
+#: The windows people actually pick, in minutes.  The Telegram keyboard
+#: (:mod:`orchestrator.commands.autoupdate`) and the Workbench instance panel
+#: (:mod:`orchestrator.command_scopes`) both read this one list, so the two
+#: one-click surfaces cannot offer different times.
+PRESET_WINDOWS: tuple[tuple[str, int, int], ...] = (
+    ("night", 10, 5 * 60 + 30),
+    ("standard", 2 * 60, 5 * 60),
+    ("short", 3 * 60 + 30, 5 * 60),
+)
+
 
 # ── window arithmetic ────────────────────────────────────────────────────────
+
+
+def _ascii_digits(text: str) -> bool:
+    """Is ``text`` made of digits ``int`` can actually read?
+
+    ``str.isdigit`` is true for ``²`` and other Unicode digits that ``int``
+    then refuses, which would turn a typo into a ``ValueError`` instead of the
+    usage hint.
+    """
+
+    return bool(text) and text.isascii() and text.isdigit()
 
 
 def parse_hhmm(value: Any) -> int | None:
@@ -125,10 +146,15 @@ def parse_hhmm(value: Any) -> int | None:
         # minutes are spelled out, so ``3:5`` stays invalid instead of quietly
         # becoming 00:35.
         head, _, tail = text.partition(":")
-        if not (1 <= len(head) <= 2 and head.isdigit() and len(tail) == 2 and tail.isdigit()):
+        if not (
+            1 <= len(head) <= 2
+            and _ascii_digits(head)
+            and len(tail) == 2
+            and _ascii_digits(tail)
+        ):
             return None
         text = head.zfill(2) + tail
-    if not text.isdigit() or not 3 <= len(text) <= 4:
+    if not _ascii_digits(text) or not 3 <= len(text) <= 4:
         return None
     hours = int(text[:-2])
     minutes = int(text[-2:])

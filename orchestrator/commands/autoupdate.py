@@ -32,6 +32,7 @@ from html import escape
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest
 
 from orchestrator import autoupdate_window as window
 from orchestrator import ui_language
@@ -62,14 +63,9 @@ _RESULT_KEYS = {
     window.STATUS_RUNNING: "autoupdate.result.running",
 }
 
-#: The windows people actually pick, in minutes.  The Telegram keyboard and the
-#: Workbench panel buttons (``orchestrator/command_scopes.py``) offer these same
-#: three, and a test pins both lists to this one, so neither can drift.
-PRESET_WINDOWS: tuple[tuple[str, int, int], ...] = (
-    ("night", 10, 5 * 60 + 30),
-    ("standard", 2 * 60, 5 * 60),
-    ("short", 3 * 60 + 30, 5 * 60),
-)
+#: The one list of one-tap windows, owned by the ledger module so the Telegram
+#: keyboard and the Workbench panel read the same times instead of copying them.
+PRESET_WINDOWS = window.PRESET_WINDOWS
 
 
 def _tr(key: str, **values: Any) -> str:
@@ -461,7 +457,13 @@ async def autoupdate_callback(runtime: Any, update: Any, context: Any) -> None:
     if card is None:  # pragma: no cover - the home check above already passed
         return
     _settings, text, keyboard = card
-    await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+    except BadRequest as exc:
+        # Pressing refresh on an unchanged card asks Telegram to write the text
+        # it already holds; that is the card the press wanted, not a failure.
+        if "message is not modified" not in str(exc).casefold():
+            raise
 
 
 COMMANDS = [
