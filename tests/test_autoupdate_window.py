@@ -53,6 +53,11 @@ def test_parse_hhmm_accepts_real_times_only() -> None:
     assert window.parse_hhmm("23:59") == 23 * 60 + 59
     assert window.parse_hhmm("3:5") is None       # a colon spells the minutes out
     assert window.parse_hhmm("24:00") is None
+    # Full-width and Arabic-Indic digits are what ``int`` reads, so hand-typed
+    # windows keep working; ``²`` is refused because ``int`` cannot read it.
+    assert window.parse_hhmm("０２００") == 2 * 60
+    assert window.parse_hhmm("٠٢٠٠") == 2 * 60
+    assert window.parse_hhmm("０３:３０") == 3 * 60 + 30
     # ``²`` passes str.isdigit() but not int(); it must be a usage hint, not a crash.
     assert window.parse_hhmm("03:\u00b2\u00b2") is None
     assert window.parse_hhmm("0\u00b2:00") is None
@@ -1304,6 +1309,9 @@ async def test_only_the_owner_can_use_the_buttons(home: Path) -> None:
 async def test_a_window_can_be_typed_with_colons_or_as_one_range(home: Path) -> None:
     runtime = _FakeRuntime(home=home)
     for args in (
+        # Full-width digits first: the ledger still has nothing, so a silently
+        # rejected window cannot pass by matching an earlier write.
+        ("０２００", "０５００"),
         ("02:00", "05:00"),
         ("2:00", "5:00"),
         ("0200", "0500"),

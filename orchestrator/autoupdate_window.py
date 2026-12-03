@@ -122,15 +122,16 @@ PRESET_WINDOWS: tuple[tuple[str, int, int], ...] = (
 # ── window arithmetic ────────────────────────────────────────────────────────
 
 
-def _ascii_digits(text: str) -> bool:
+def _decimal_digits(text: str) -> bool:
     """Is ``text`` made of digits ``int`` can actually read?
 
     ``str.isdigit`` is true for ``²`` and other Unicode digits that ``int``
     then refuses, which would turn a typo into a ``ValueError`` instead of the
-    usage hint.
+    usage hint.  ``str.isdecimal`` is true for exactly the digits ``int``
+    accepts, so a full-width ``０２００`` keeps working while ``²`` does not.
     """
 
-    return bool(text) and text.isascii() and text.isdigit()
+    return bool(text) and text.isdecimal()
 
 
 def parse_hhmm(value: Any) -> int | None:
@@ -148,13 +149,13 @@ def parse_hhmm(value: Any) -> int | None:
         head, _, tail = text.partition(":")
         if not (
             1 <= len(head) <= 2
-            and _ascii_digits(head)
+            and _decimal_digits(head)
             and len(tail) == 2
-            and _ascii_digits(tail)
+            and _decimal_digits(tail)
         ):
             return None
         text = head.zfill(2) + tail
-    if not _ascii_digits(text) or not 3 <= len(text) <= 4:
+    if not _decimal_digits(text) or not 3 <= len(text) <= 4:
         return None
     hours = int(text[:-2])
     minutes = int(text[-2:])
