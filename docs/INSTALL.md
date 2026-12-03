@@ -532,6 +532,31 @@ per-instance delegation have all been read back from the SCM. A rejected step
 therefore cannot leave a bootable registration behind, and on a host that already
 ran a supervisor the previous definition is restored instead of being lost.
 
+`enable` also refuses a switch it cannot complete. Before the logon task is
+stopped, registration verifies that the service account can read and execute the
+interpreter the service would run: the launcher, a virtual environment and the
+runtime that environment was built on. A `.venv` created from a per-user runtime
+(for example uv's Python under a user profile) fails that check, because
+`LocalService` can read neither the base interpreter nor its DLLs. Name a runtime
+the service can read instead:
+
+```powershell
+.\bin\hashi_remote_ctl.ps1 enable -Python "C:\Program Files\Python312\python.exe"
+```
+
+A runtime copied under the instance home or the program root works without any
+extra grant, because registration already gives the service SID read + execute on
+those trees. The refusal lists every path it could not read and leaves the
+previous supervisor running: nothing is stopped, and no definition is left able to
+start at boot.
+
+The credential grant follows the switch. While the logon task is still the
+fallback it keeps its own access to `secrets.json`, so a restarted task can still
+read the shared token; once the service has passed `/health` and the task is
+retired, that grant is withdrawn and the instance's service SID remains the only
+runtime reader. A refused switch reports whether the restarted task answered
+`/health` itself rather than claiming recovery from a process that came up broken.
+
 Every instance delegates its fixed tasks to its own service SID
 (`NT SERVICE\HashiRemote-<instance-slug>`), never to the shared
 `NT AUTHORITY\LocalService` account: several instances on one host run under the

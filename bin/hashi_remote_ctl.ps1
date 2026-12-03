@@ -162,40 +162,91 @@ function Resolve-RemoteTaskPrincipal {
     }
 }
 
+function Test-RemoteCredentialGrant {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Sid,
+        # Withdrawal may only act on a grant this helper wrote itself; an
+        # inherited ACE belongs to the parent and is not ours to remove.
+        [switch]$ExplicitOnly
+    )
+
+    try {
+        $Rules = (Get-Acl -LiteralPath $Path).GetAccessRules(
+            $true, (-not $ExplicitOnly), [System.Security.Principal.SecurityIdentifier]
+        )
+    } catch {
+        return $false
+    }
+    foreach ($Rule in $Rules) {
+        if ([string]$Rule.IdentityReference.Value -ne $Sid) { continue }
+        if ($Rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+        if (($Rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -eq
+            [System.Security.AccessControl.FileSystemRights]::FullControl) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Protect-RemoteCredentialAccess {
-    param([Parameter(Mandatory = $true)]$Principal)
+    param(
+        [Parameter(Mandatory = $true)]$Principal,
+        # A switch that keeps the previous supervisor has to leave that
+        # supervisor able to read the credential it is still running on: the
+        # rewrite below replaces the DACL, so its principal must be named here.
+        [string[]]$PreserveSid = @(),
+        # Once the previous supervisor is retired its grant is no longer needed.
+        [string[]]$WithdrawSid = @()
+    )
 
     $SecretsPath = Join-Path $HashiRoot "secrets.json"
     if (-not (Test-Path -LiteralPath $SecretsPath -PathType Leaf)) {
         return
     }
-    # An elevated process can read through Administrators even when its
-    # Limited task, with the same user SID, cannot. Check the intended user's
-    # actual grant instead of treating an elevated read as runtime evidence.
-    try {
-        $Acl = Get-Acl -LiteralPath $SecretsPath
-        $Rules = $Acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-        foreach ($Rule in $Rules) {
-            if ([string]$Rule.IdentityReference.Value -eq [string]$Principal.Sid -and
-                $Rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
-                ($Rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::FullControl) -eq
-                    [System.Security.AccessControl.FileSystemRights]::FullControl) {
-                return
-            }
-        }
-    } catch {
-        # The canonical provisioning helper below reports any remaining error.
+    $Granted = @(@([string]$Principal.Sid) + @($PreserveSid | Where-Object { $_ }))
+    # An elevated process can read through Administrators even when its Limited
+    # task, with the same user SID, cannot, so only the ACL is evidence here.
+    $Rewrite = $false
+    foreach ($Sid in $Granted) {
+        if (-not (Test-RemoteCredentialGrant -Path $SecretsPath -Sid $Sid)) { $Rewrite = $true }
+    }
+    foreach ($Sid in @($WithdrawSid | Where-Object { $_ })) {
+        if (Test-RemoteCredentialGrant -Path $SecretsPath -Sid $Sid -ExplicitOnly) { $Rewrite = $true }
+    }
+    if (-not $Rewrite) {
+        return
     }
     $PrivateFileTool = Join-Path (Split-Path -Parent $PSScriptRoot) "tools\private_files.py"
     if (-not (Test-Path -LiteralPath $PrivateFileTool -PathType Leaf)) {
         throw "Missing private-file ACL helper: $PrivateFileTool"
     }
-    $ToolOutput = & $Python -B $PrivateFileTool `
-        --allow-full-control-sid $Principal.Sid `
-        $SecretsPath 2>&1
+    $ToolArguments = @()
+    foreach ($Sid in $Granted) {
+        $ToolArguments += @('--allow-full-control-sid', $Sid)
+    }
+    $ToolOutput = & $Python -B $PrivateFileTool @ToolArguments $SecretsPath 2>&1
     if ($LASTEXITCODE -ne 0) {
         $Details = ($ToolOutput | Out-String).Trim()
         throw "Could not grant Remote task principal '$($Principal.UserId)' access to secrets.json. $Details"
+    }
+}
+
+function Get-RemoteTaskPrincipalSid {
+    param($Task)
+
+    if ($null -eq $Task -or $null -eq $Task.Principal) { return $null }
+    $Candidate = [string]$Task.Principal.UserId
+    if ([string]::IsNullOrWhiteSpace($Candidate)) { return $null }
+    if ($Candidate -match '^S-1-') { return $Candidate }
+    try {
+        return [string](New-Object System.Security.Principal.NTAccount($Candidate)).Translate(
+            [System.Security.Principal.SecurityIdentifier]
+        ).Value
+    } catch {
+        # An unresolvable principal cannot be preserved, and guessing one would
+        # grant access to the wrong account.
+        return $null
     }
 }
 
@@ -384,6 +435,98 @@ function Get-RemoteRuntimePrincipal {
     return $ResolvedPrincipal
 }
 
+function Get-RemoteServiceIdentitySids {
+    param([Parameter(Mandatory = $true)][string]$Sid)
+
+    # The installed supervisor runs as LocalService with its per-service SID
+    # enabled, so the access check below unions the ACEs of every principal that
+    # token carries. The ACL itself is the only evidence: a SID without a token
+    # cannot be impersonated, and Windows does not expand the groups of one.
+    return @($Sid, 'S-1-5-19', 'S-1-5-11', 'S-1-5-6', 'S-1-1-0', 'S-1-2-0')
+}
+
+function Get-RemoteReadExecutePaths {
+    param([Parameter(Mandatory = $true)][string]$Interpreter)
+
+    # Everything the service opens before it can import a single module: the
+    # launcher, the virtual environment around it, and the runtime that
+    # environment was built on. A user-private base runtime is exactly what
+    # makes an otherwise healthy install unable to start at boot.
+    $Paths = New-Object System.Collections.Generic.List[string]
+    $Paths.Add($Interpreter)
+    $VenvRoot = Split-Path -Parent (Split-Path -Parent $Interpreter)
+    $Config = if ($VenvRoot) { Join-Path $VenvRoot "pyvenv.cfg" } else { $null }
+    if ($Config -and (Test-Path -LiteralPath $Config -PathType Leaf)) {
+        $Paths.Add($VenvRoot)
+        $BaseHome = $null
+        foreach ($Line in Get-Content -LiteralPath $Config) {
+            if ($Line -match '^\s*home\s*=\s*(.+?)\s*$') {
+                $BaseHome = $Matches[1]
+                break
+            }
+        }
+        if ($BaseHome) {
+            $Paths.Add($BaseHome)
+            $BasePython = Join-Path $BaseHome "python.exe"
+            if (Test-Path -LiteralPath $BasePython -PathType Leaf) { $Paths.Add($BasePython) }
+        }
+    } else {
+        $Directory = Split-Path -Parent $Interpreter
+        if ($Directory) { $Paths.Add($Directory) }
+    }
+    return $Paths
+}
+
+function Test-RemoteReadExecuteAccess {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string[]]$Sid)
+
+    try {
+        $Rules = (Get-Acl -LiteralPath $Path).GetAccessRules(
+            $true, $true, [System.Security.Principal.SecurityIdentifier]
+        )
+    } catch {
+        return $false
+    }
+    $Rights = 0
+    foreach ($Rule in $Rules) {
+        if ($Rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+        if ($Sid -notcontains [string]$Rule.IdentityReference.Value) { continue }
+        $Rights = $Rights -bor [int]$Rule.FileSystemRights
+    }
+    # FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_EXECUTE - for a directory the
+    # same bits mean list, read attributes and traverse - or a grant that comes
+    # with all of them.
+    if (($Rights -band 0xA1) -eq 0xA1) { return $true }
+    foreach ($Broad in @(0x10000000, 0x80000000, 0x1F01FF)) {
+        if (($Rights -band $Broad) -eq $Broad) { return $true }
+    }
+    return $false
+}
+
+function Assert-RemoteServiceInterpreter {
+    param([Parameter(Mandatory = $true)][string]$Sid)
+
+    # /health can only be reached by a supervisor that got far enough to run,
+    # so a switch has to prove the interpreter is readable before it stops the
+    # supervisor that still works.
+    $Sids = Get-RemoteServiceIdentitySids -Sid $Sid
+    $Unreadable = New-Object System.Collections.Generic.List[string]
+    foreach ($Path in (Get-RemoteReadExecutePaths -Interpreter $Python)) {
+        if (-not (Test-Path -LiteralPath $Path)) {
+            $Unreadable.Add("$Path (missing)")
+            continue
+        }
+        if (-not (Test-RemoteReadExecuteAccess -Path $Path -Sid $Sids)) {
+            $Unreadable.Add($Path)
+        }
+    }
+    if ($Unreadable.Count -eq 0) { return }
+    throw ("Remote service '$ServiceName' cannot read the interpreter it would run: " +
+        ($Unreadable -join '; ') +
+        ". Pass -Python with a runtime the service account can read - for example " +
+        "one installed under the instance home or the program root - before switching.")
+}
+
 function Grant-RemoteFileSystemAccess {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -566,14 +709,29 @@ function Register-HashiRemoteSupervisor {
     # The Remote supervisor runs as LocalService so it can start before logon;
     # the fixed actuator tasks keep the operator identity in $ResolvedPrincipal.
     $Previous = Get-RemoteServiceDefinition
+    # A switch keeps the previous supervisor registered until the new one answers
+    # /health, so that supervisor's own principal has to keep reading the
+    # credential it is still running on.
+    $LegacyPrincipalSid = $null
+    if ($KeepLegacyTask) {
+        $LegacyPrincipalSid = Get-RemoteTaskPrincipalSid (
+            Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        )
+    }
     try {
         # The definition is installed before anything is granted: credentials and
         # the runtime directory scope belong to this instance's own service SID,
         # never to the account SID every instance on this host shares.
         Install-RemoteServiceDefinition
         $InstancePrincipal = Get-RemoteRuntimePrincipal -ResolvedPrincipal $ResolvedPrincipal
-        Protect-RemoteCredentialAccess -Principal $InstancePrincipal
         Set-RemoteRuntimeAccess -Sid $InstancePrincipal.Sid
+        if ($KeepLegacyTask) {
+            # Before anything is switched, and before the credential DACL is
+            # touched: a service that cannot read its interpreter never reaches
+            # /health, and the fallback must not pay for that discovery.
+            Assert-RemoteServiceInterpreter -Sid $InstancePrincipal.Sid
+        }
+        Protect-RemoteCredentialAccess -Principal $InstancePrincipal -PreserveSid @($LegacyPrincipalSid)
         if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
             try {
                 & $RestartController ensure `
@@ -1710,11 +1868,33 @@ switch ($Action) {
             try { Set-RemoteServiceStartMode -Mode manual } catch { }
             if ($null -ne $LegacyTask) {
                 Start-ScheduledTask -TaskName $TaskName
-                throw "Remote service '$ServiceName' failed acceptance: $Failure. The logon-triggered task was restarted."
+                # A restarted task is not a recovered supervisor: only its own
+                # /health receipt shows that Remote is reachable again.
+                $Restored = $null
+                $RestoreError = $null
+                try {
+                    $Restored = Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort)
+                } catch {
+                    $RestoreError = $_.Exception.Message
+                }
+                if ($null -ne $Restored) {
+                    throw "Remote service '$ServiceName' failed acceptance: $Failure. The logon-triggered task was restarted and answered /health ($($Restored.Mode))."
+                }
+                throw "Remote service '$ServiceName' failed acceptance: $Failure. The logon-triggered task was restarted but did not answer /health: $RestoreError"
             }
             throw "Remote service '$ServiceName' failed acceptance: $Failure"
         }
         if (Remove-RemoteLegacyTask) {
+            # The retired task's principal no longer needs the credential: drop the
+            # grant the switch kept for it, leaving this instance's service SID as
+            # the only runtime reader.
+            try {
+                Protect-RemoteCredentialAccess `
+                    -Principal (Get-RemoteRuntimePrincipal -ResolvedPrincipal $null) `
+                    -WithdrawSid @(Get-RemoteTaskPrincipalSid $LegacyTask)
+            } catch {
+                Write-Host "Could not withdraw the previous supervisor's credential grant: $($_.Exception.Message)"
+            }
             Write-Host "Removed logon-triggered Remote task '$TaskName' after the service passed acceptance"
         }
         Write-Host "Activated Remote service '$ServiceName'"
