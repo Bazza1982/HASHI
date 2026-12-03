@@ -1910,3 +1910,104 @@ def test_parallel_pin_claims_choose_one_owner_under_the_worktree_lock(tmp_path, 
 
 
 # HASHI-Fingerprint: hfp_91a87c4bd6a3469d8a81725fd004f28b
+
+# ── untracked litter before an upgrade ───────────────────────────────────────
+
+
+def _repo(root: Path) -> Path:
+    """A real checkout: what git says about litter is the whole point."""
+
+    root.mkdir(parents=True)
+
+    def run(*args: str) -> str:
+        result = subprocess.run(
+            ["git", *args], cwd=root, capture_output=True, text=True, check=True
+        )
+        return result.stdout.strip()
+
+    run("init", "-q", "-b", "main")
+    run("config", "user.email", "probe@example.invalid")
+    run("config", "user.name", "Probe")
+    (root / "orchestrator").mkdir()
+    (root / "orchestrator" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    run("add", ".")
+    run("commit", "-q", "-m", "source")
+    return root
+
+
+def _preflight_refusal(root: Path) -> str:
+    """Ask the release tool itself whether it would accept this checkout."""
+
+    from tools import release_update
+
+    try:
+        release_update._require_clean_checkout(root, phase="source_preflight")
+    except release_update.ReleaseUpdateError as exc:
+        return str(release_update.release_failure(exc).get("code") or "")
+    return ""
+
+
+def test_untracked_litter_is_parked_outside_the_checkout(home: Path) -> None:
+    root = _repo(home / "code")
+    (root / "backup-notes.md").write_text("keep me\n", encoding="utf-8")
+    # A file inside a *tracked* directory is listed on its own, so the parked
+    # location proves the relative path survived, not just the file name.
+    (root / "orchestrator" / "hotfix.log").write_text("log line\n", encoding="utf-8")
+    # Untracked litter is exactly what used to block the whole window.
+    assert _preflight_refusal(root) == "untracked_only"
+
+    parked = window.quarantine_untracked(root, home)
+
+    assert parked is not None and parked["count"] == 2
+    directory = Path(parked["directory"])
+    assert directory.parent == home.parent / window.QUARANTINE_DIRNAME
+    assert not directory.is_relative_to(root)  # outside the checkout
+    # Nothing is deleted: both files are intact under their relative paths.
+    assert (directory / "backup-notes.md").read_text(encoding="utf-8") == "keep me\n"
+    assert (
+        directory / "orchestrator" / "hotfix.log"
+    ).read_text(encoding="utf-8") == "log line\n"
+    assert not (root / "backup-notes.md").exists()
+    assert not (root / "orchestrator" / "hotfix.log").exists()
+    manifest = Path(parked["manifest"]).read_text(encoding="utf-8")
+    assert f"backup-notes.md -> {directory / 'backup-notes.md'}" in manifest
+    assert (
+        f"orchestrator/hotfix.log -> {directory / 'orchestrator' / 'hotfix.log'}"
+    ) in manifest
+    # The upgrade may now proceed: the release preflight accepts the checkout.
+    assert _preflight_refusal(root) == ""
+
+
+def test_a_tracked_edit_still_refuses_the_upgrade_and_nothing_moves(home: Path) -> None:
+    root = _repo(home / "code")
+    (root / "orchestrator" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (root / "backup-notes.md").write_text("keep me\n", encoding="utf-8")
+
+    assert window.quarantine_untracked(root, home) is None
+
+    # The red line: a tracked edit is never moved, overwritten or parked.
+    assert (root / "orchestrator" / "app.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+    assert (root / "backup-notes.md").read_text(encoding="utf-8") == "keep me\n"
+    assert not (home.parent / window.QUARANTINE_DIRNAME).exists()
+    assert _preflight_refusal(root) == "local_changes"
+
+
+@pytest.mark.asyncio
+async def test_an_upgrade_parks_litter_and_records_where_it_went(
+    home: Path, seams
+) -> None:
+    root = _repo(home / "code")
+    (root / "notes.txt").write_text("keep me\n", encoding="utf-8")
+    path = _enable(home)
+    kernel = _Kernel(home, next_start=None)
+
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+
+    # The window still upgrades instead of stalling on the litter.
+    assert detail["status"] == window.STATUS_REBOOT_PENDING
+    assert detail["quarantine"]["count"] == 1
+    assert not (root / "notes.txt").exists()
+    # And the ledger says where it went, so it can be found again.
+    recorded = window.read_settings(path)["last_run"]["quarantine"]
+    assert recorded["count"] == 1
+    assert Path(recorded["parked"][0]["parked_at"]).is_file()

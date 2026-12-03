@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -540,6 +541,83 @@ def read_head(root: Path | str) -> str:
     return result.stdout.strip()
 
 
+#: Untracked litter is parked here, outside the checkout and never deleted:
+#: a stray backup in the repository root must not stall every window.
+QUARANTINE_DIRNAME = "_hashi_autoupdate_quarantine"
+
+
+def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] | None:
+    """Park untracked litter outside the checkout; return what moved.
+
+    ``None`` means nothing moved: the checkout is clean, or it holds a
+    *tracked* edit.  Tracked edits are the red line - they still refuse the
+    upgrade where the release preparation enforces it, and this step never
+    touches them.  Everything parked keeps its relative path under one
+    timestamped directory beside the instance home, with a ``manifest.txt``
+    mapping every original path to its new one.
+    """
+
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return None
+    try:
+        status = _git(
+            root_path, "status", "--porcelain", "-z", "--untracked-files=normal"
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
+        _LOG.warning("Autoupdate could not read the checkout status: %s", exc)
+        return None
+    if status.returncode != 0 or not status.stdout.strip():
+        return None
+    untracked: list[str] = []
+    for entry in status.stdout.split("\0"):
+        if not entry.strip():
+            continue
+        if not entry.startswith("?? "):
+            return None  # a tracked edit: the upgrade is refused, nothing moves
+        untracked.append(entry[3:].strip().rstrip("/"))
+    destination = Path(home).expanduser().parent / QUARANTINE_DIRNAME
+    if destination.resolve().is_relative_to(root_path.resolve()):
+        # Never park inside the very checkout that has to end up clean.
+        destination = root_path.resolve().parent / QUARANTINE_DIRNAME
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    target_dir = destination / stamp
+    attempt = 1
+    while target_dir.exists():
+        attempt += 1
+        target_dir = destination / f"{stamp}_{attempt}"
+    moved: list[dict[str, str]] = []
+    for relative in untracked:
+        source = root_path / relative
+        parked = target_dir / relative
+        try:
+            if not source.exists():
+                continue
+            parked.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(parked))
+        except OSError as exc:
+            _LOG.warning("Autoupdate could not park %s: %s", relative, exc)
+            continue
+        moved.append({"path": relative, "parked_at": str(parked)})
+        _LOG.info("Autoupdate parked untracked %s -> %s", relative, parked)
+    if not moved:
+        return None
+    manifest = target_dir / "manifest.txt"
+    try:
+        manifest.write_text(
+            "".join(f"{item['path']} -> {item['parked_at']}\n" for item in moved),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        _LOG.warning("Autoupdate quarantine manifest unavailable: %s", exc)
+    return {
+        "directory": str(target_dir),
+        "manifest": str(manifest),
+        "count": len(moved),
+        "parked": moved[:10],
+    }
+
+
 def core_source_paths() -> tuple[str, ...]:
     """The files that only a Core cutover can adopt (the protected Core list)."""
 
@@ -934,6 +1012,11 @@ async def _perform(
             "running_commit": running_commit,
             "running_unconfirmed": False,
         }
+    # Litter nobody tracked must not stall every window: park it outside the
+    # checkout and carry on.  A tracked edit refuses the upgrade further
+    # down, exactly as before, and is never moved by this step.
+    quarantined = await asyncio.to_thread(quarantine_untracked, root_path, home_path)
+    quarantine_record = {"quarantine": quarantined} if quarantined else {}
     # Hold the checkout on the checked commit *before* the preparation: the
     # Kernel qualifies its candidate from whatever the checkout says when it
     # consumes the reboot request, so no other preparation may advance it in
@@ -986,6 +1069,7 @@ async def _perform(
             "to_commit": target,
             "reason": str(getattr(exc, "phase", "") or "") or "deploy_failed",
             "detail": str(exc),
+            **quarantine_record,
         }
     to_commit = str(prepared.get("target_commit") or "")
     if to_commit != target:
@@ -1062,6 +1146,7 @@ async def _perform(
         "operation_id": _operation_id(reboot),
         "accepted_at": float(now) if now is not None else time.time(),
         "reboot_waiting": bool(reboot.get("waiting")),
+        **quarantine_record,
     }
 
 
