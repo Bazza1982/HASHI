@@ -6688,3 +6688,57 @@ async def test_wipe_reports_unavailable_backend_when_rebuild_fails(tmp_path, mon
     assert len(replies) == 2
     assert "could not restart" in replies[1]
     assert "Wiped workspace for " not in replies[1]
+
+
+class _RecordingBudgetExecution:
+    """Managed execution that keeps the arguments the Adapter actually sent."""
+
+    recovery = None
+    resumed_unstarted = False
+
+    def __init__(self):
+        self.owner = _ParkOwner()
+        self.calls = []
+
+    def bind_provider(self, provider):
+        self.provider = provider
+
+    async def run(self, runtime, prompt, request_id, **arguments):
+        self.calls.append(dict(arguments))
+        return await runtime.run_turn(prompt, request_id, **arguments)
+
+
+@pytest.mark.asyncio
+async def test_managed_permission_turn_receives_the_task_budget(tmp_path):
+    """A scheduled job under PAO must get the same ceiling as a direct turn."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    execution = _RecordingBudgetExecution()
+    runtime.permission_runs = _PermissionRuns(execution)
+
+    transport, _key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-managed-budget",
+        message="Collect the overnight mail report",
+    )
+    from orchestrator.her_v2.request_policy import build_scheduler_request_context
+
+    runtime._request_meta_by_id["req-managed-budget"]["scheduler_context"] = (
+        build_scheduler_request_context(
+            {"id": "lulu-mail", "turn_budget": {"max_tool_calls": 2, "max_wall_seconds": 120}},
+            kind="cron",
+            trigger="scheduled",
+        )
+    )
+
+    response = await adapter.generate_response(transport, "req-managed-budget")
+
+    assert response.is_success is True
+    assert execution.calls, "the managed execution never ran"
+    budget = execution.calls[0]["turn_budget"]
+    assert budget is not None, "the managed path received no task budget"
+    assert budget.max_tool_calls == 2
+    assert budget.max_wall_seconds == 120.0
+    assert budget.task_id == "lulu-mail"

@@ -137,6 +137,22 @@ def resolve_task_turn_budget(
     return _budget_from_job(raw_context, defaults or configured_task_budget())
 
 
+def turn_budget_from_dict(payload: Any) -> TurnBudget | None:
+    """Rebuild a budget that crossed the private managed-host boundary."""
+
+    if not isinstance(payload, Mapping):
+        return None
+    return TurnBudget(
+        max_tool_calls=_positive_int(
+            payload.get("max_tool_calls"), DEFAULT_TASK_TOOL_BUDGET
+        ),
+        max_wall_seconds=_positive_float(
+            payload.get("max_wall_seconds"), DEFAULT_TASK_WALL_BUDGET_S
+        ),
+        task_id=str(payload.get("task_id") or "").strip(),
+    )
+
+
 class TurnBudgetTracker:
     """Per-turn accounting for a task-layer budget."""
 

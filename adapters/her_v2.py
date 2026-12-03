@@ -2789,6 +2789,7 @@ class HERv2Adapter(BaseBackend):
                         runtime, prompt, request_id, effort=effort_resolution.effective,
                         request_content=request_content,
                         request_mode=str(request_meta.get("request_mode") or "text"),
+                        turn_budget=turn_budget,
                     )
                 else:
                     result = await runtime.run_turn(

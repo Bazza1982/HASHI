@@ -627,27 +627,32 @@ class RuntimeSupportMixin:
             except AuditPersistenceError:
                 state.ledger.transition(LifecycleState.STOPPED, terminal_reason=reason)
                 self.ledger_store.save(state.ledger)
+        # The receipt decides: a rejected delivery must leave the terminal
+        # report to the existing caller path instead of claiming success.
+        accepted = False
         with suppress(Exception):
-            await self._deliver(
-                state,
-                kind="final",
-                text=message,
-                event_id=f"{state.ledger.turn_id}:final",
-                required=True,
-                provenance="task_turn_budget",
-                detail=(
-                    "terminal=turn_budget_exhausted; "
-                    f"task_id={budget.task_id or 'unknown'}; "
-                    f"max_tool_calls={budget.max_tool_calls}; "
-                    f"max_wall_seconds={int(budget.max_wall_seconds)}"
-                ),
+            accepted = bool(
+                await self._deliver(
+                    state,
+                    kind="final",
+                    text=message,
+                    event_id=f"{state.ledger.turn_id}:final",
+                    required=True,
+                    provenance="task_turn_budget",
+                    detail=(
+                        "terminal=turn_budget_exhausted; "
+                        f"task_id={budget.task_id or 'unknown'}; "
+                        f"max_tool_calls={budget.max_tool_calls}; "
+                        f"max_wall_seconds={int(budget.max_wall_seconds)}"
+                    ),
+                )
             )
         return self._result(
             state,
             terminal=TerminalState.STOPPED,
             text=message,
             error=reason,
-            final_already_delivered=True,
+            final_already_delivered=accepted,
         )
 
     async def _error_result(

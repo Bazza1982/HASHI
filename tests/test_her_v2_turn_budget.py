@@ -215,4 +215,214 @@ async def test_the_session_is_free_for_the_next_turn(tmp_path: pytest.TempPathFa
     # Nothing from the stopped turn still holds the runtime: the next request
     # runs to its own completion instead of waiting behind it.
     assert following.terminal_state is TerminalState.COMPLETED
+# --------------------------------------------------------------------------- #
+# Round 2: a wall budget must fire while a Tool is still running
+# --------------------------------------------------------------------------- #
+
+
+class _HangingToolProvider:
+    """A Tool call that never returns: only the wall clock can end the Turn."""
+
+    def __init__(self) -> None:
+        self.entered = False
+        self.cancelled = False
+
+    def tool_catalogue(self, *, allow_side_effects, delegated_tools=None):
+        return ()
+
+    async def invoke(self, profile, request):
+        self.entered = True
+        if request.progress_callback is not None:
+            request.progress_callback("tool_start", "shell: long command", True)
+        try:
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return StageResponse(
+            data={"message": "unreachable"},
+            provider=profile.engine,
+            model=profile.model,
+        )
+
+
+@pytest.mark.asyncio
+async def test_wall_budget_stops_a_turn_inside_a_running_tool(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """A Tool that is still waiting must not hold the session past the budget."""
+
+    provider = _HangingToolProvider()
+    runtime = _runtime(tmp_path, provider)
+    budget = TurnBudget(max_tool_calls=60, max_wall_seconds=0.2)
+
+    result = await asyncio.wait_for(
+        runtime.run_turn("Check the mail", "request-wall-clock", turn_budget=budget),
+        timeout=10,
+    )
+
+    assert provider.entered is True
+    assert provider.cancelled is True, "the in-flight Tool call was never cancelled"
+    assert result.terminal_state is TerminalState.STOPPED
+    assert result.error == REASON_WALL_BUDGET
+    assert result.ledger["terminal_reason"] == REASON_WALL_BUDGET
+    assert "incomplete" in result.text.casefold()
+
+
+@pytest.mark.asyncio
+async def test_an_unbudgeted_turn_keeps_no_wall_clock(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """The watchdog exists only for a supplied task-layer budget."""
+
+    provider = _AlwaysNewResultProvider(tool_calls=3)
+
+    result = await asyncio.wait_for(
+        _runtime(tmp_path, provider).run_turn("Answer normally", "request-no-clock"),
+        timeout=10,
+    )
+
+    assert result.terminal_state is TerminalState.COMPLETED
+
+
+# --------------------------------------------------------------------------- #
+# Round 2: the receipt of the budget message decides the delivery claim
+# --------------------------------------------------------------------------- #
+
+
+def _budget_runtime(tmp_path, delivery):
+    return HERv2Runtime(
+        config=HERv2Config.from_mapping(
+            {"main": {"provider": "fake-api", "model": "main-model"}}
+        ),
+        provider=_AlwaysNewResultProvider(tool_calls=5),
+        ledger_store=LedgerStore(tmp_path / "ledgers"),
+        audit_log=DurableAuditLog(
+            tmp_path / "audit.jsonl", tmp_path / "audit-fallback.jsonl"
+        ),
+        delivery=delivery,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_budget_message_is_not_reported_as_delivered(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """The transport refused it, so the caller's terminal path must still run."""
+
+    delivery = RecordingDelivery(fail_kinds={"final"})
+    runtime = _budget_runtime(tmp_path, delivery)
+
+    result = await runtime.run_turn(
+        "Check the mail",
+        "request-rejected",
+        turn_budget=TurnBudget(max_tool_calls=2, max_wall_seconds=600.0),
+    )
+
+    assert result.terminal_state is TerminalState.STOPPED
+    assert result.error == REASON_TOOL_BUDGET
+    assert result.final_already_delivered is False
+    assert [record.kind for record in delivery.records] == []
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_budget_message_is_reported_as_delivered(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    delivery = RecordingDelivery()
+    runtime = _budget_runtime(tmp_path, delivery)
+
+    result = await runtime.run_turn(
+        "Check the mail",
+        "request-accepted",
+        turn_budget=TurnBudget(max_tool_calls=2, max_wall_seconds=600.0),
+    )
+
+    assert result.terminal_state is TerminalState.STOPPED
+    assert result.final_already_delivered is True
+    assert [record.kind for record in delivery.records] == ["final"]
+
+
+# --------------------------------------------------------------------------- #
+# Round 2: the managed (PAO) path must carry the same budget
+# --------------------------------------------------------------------------- #
+
+
+class _RecordingExecutor:
+    """The managed executor, reduced to the one call the binding makes."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def run_her(self, runtime, prompt, request_id, **arguments):
+        self.calls.append(
+            {"runtime": runtime, "prompt": prompt, "request_id": request_id, **arguments}
+        )
+        return "managed-result"
+
+
+class _RecordingRuntime:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def run_turn(self, prompt, request_id, **arguments):
+        self.calls.append({"prompt": prompt, "request_id": request_id, **arguments})
+        return "runtime-result"
+
+
+def _binding(turn_id: str = "turn-managed"):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(context=SimpleNamespace(turn_id=turn_id))
+
+
+@pytest.mark.asyncio
+async def test_the_managed_turn_forwards_the_budget_to_its_executor() -> None:
+    from orchestrator.permissions.her_binding import ManagedHerTurn
+
+    executor = _RecordingExecutor()
+    turn = ManagedHerTurn(
+        owner=object(), binding=_binding(), executor=executor
+    )
+    budget = TurnBudget(max_tool_calls=9, max_wall_seconds=90.0)
+
+    result = await turn.run(
+        _RecordingRuntime(), "Check the mail", "request-managed", turn_budget=budget
+    )
+
+    assert result == "managed-result"
+    assert executor.calls[0]["turn_budget"] is budget
+
+
+@pytest.mark.asyncio
+async def test_the_managed_turn_forwards_the_budget_to_run_turn() -> None:
+    from orchestrator.permissions.her_binding import ManagedHerTurn
+
+    runtime = _RecordingRuntime()
+    turn = ManagedHerTurn(
+        owner=object(), binding=_binding(), executor=object()
+    )
+    budget = TurnBudget(max_tool_calls=9, max_wall_seconds=90.0)
+
+    result = await turn.run(runtime, "Check the mail", "request-l1", turn_budget=budget)
+
+    assert result == "runtime-result"
+    assert runtime.calls[0]["turn_budget"] is budget
+
+
+def test_the_host_command_budget_payload_round_trips() -> None:
+    """The L2 path sends data, not an object; the host must rebuild it."""
+
+    from orchestrator.her_v2.turn_budget import turn_budget_from_dict
+    from orchestrator.permissions.restricted_her_host import _FIELDS
+
+    budget = TurnBudget(max_tool_calls=7, max_wall_seconds=120.0, task_id="lulu-mail")
+    rebuilt = turn_budget_from_dict(budget.as_dict())
+
+    assert rebuilt == budget
+    assert turn_budget_from_dict(None) is None
+    # An ordinary turn sends no budget at all.
+    assert turn_budget_from_dict({"max_tool_calls": 7}) is not None
+    assert "turn_budget" in _FIELDS
+
 # HASHI-Fingerprint: hfp_9af53b6aecd34d4297e0ef695c0b0347

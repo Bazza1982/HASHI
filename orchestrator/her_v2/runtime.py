@@ -81,6 +81,7 @@ from .strategy_playbook import (
 )
 from .task_state import HERTaskState
 from .turn_budget import (
+    REASON_WALL_BUDGET,
     TASK_BUDGET_REASONS,
     TurnBudget,
     TurnBudgetTracker,
@@ -364,6 +365,13 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
         current = asyncio.current_task()
         if current is not None:
             self._turn_tasks[identity] = current
+        # A Tool (or Provider call) that is still running never reaches the
+        # tool-completion boundary, so a scheduled job could outlive its
+        # wall budget inside one call. Arm the clock on the loop and stop
+        # through the same control boundary the user stop uses.
+        wall_timer = (
+            self._arm_wall_budget(state) if turn_budget is not None else None
+        )
         try:
             return await self._run_turn(state)
         except TurnStopped as exc:
@@ -411,6 +419,8 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
                 ),
             )
         finally:
+            if wall_timer is not None:
+                wall_timer.cancel()
             self._controls.pop(identity, None)
             self._turn_tasks.pop(identity, None)
             cleanup = getattr(self.provider, "cleanup_text_audio", None)
@@ -419,6 +429,27 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
                     cleanup_result = cleanup()
                     if inspect.isawaitable(cleanup_result):
                         await cleanup_result
+
+    def _arm_wall_budget(self, state: _TurnState):
+        """Stop a budgeted Turn when its task-layer wall clock expires.
+
+        A loop timer, not a Task, so arming and disarming never add a
+        scheduling point to a Turn that finishes inside its budget.
+        """
+
+        tracker = state.progress.budget
+        if tracker is None:
+            return None
+        remaining_s = max(
+            0.0, float(tracker.budget.max_wall_seconds) - tracker.elapsed_s()
+        )
+
+        def _expire() -> None:
+            # A user stop keeps its own reason: never overwrite it.
+            if not state.control.stopped:
+                state.control.stop(REASON_WALL_BUDGET)
+
+        return asyncio.get_running_loop().call_later(remaining_s, _expire)
 
     async def stop_turn(self, turn_id: str, *, reason: str = "USER_STOP") -> bool:
         control = self._controls.get(str(turn_id))
