@@ -46,7 +46,11 @@ def test_parse_hhmm_accepts_real_times_only() -> None:
     assert window.parse_hhmm("010") == 10
     assert window.parse_hhmm("2400") is None
     assert window.parse_hhmm("0090") is None
-    assert window.parse_hhmm("12:30") is None
+    assert window.parse_hhmm("03:30") == 3 * 60 + 30
+    assert window.parse_hhmm("3:30") == 3 * 60 + 30
+    assert window.parse_hhmm("23:59") == 23 * 60 + 59
+    assert window.parse_hhmm("3:5") is None       # a colon spells the minutes out
+    assert window.parse_hhmm("24:00") is None
     assert window.parse_hhmm("") is None
     assert window.parse_hhmm(None) is None
 
@@ -961,9 +965,11 @@ class _FakeRuntime:
             timezone="UTC", bridge_home=str(home), instance_id="probe"
         )
         self.sent: list[str] = []
+        self.markups: list = []
 
-    async def _reply_text(self, update, text, **_kwargs):  # noqa: ANN001
+    async def _reply_text(self, update, text, **kwargs):  # noqa: ANN001
         self.sent.append(str(text))
+        self.markups.append(kwargs.get("reply_markup"))
 
     def _is_authorized_user(self, user_id) -> bool:  # noqa: ANN001
         return user_id == self.authorized_id
@@ -990,6 +996,9 @@ def test_autoupdate_is_an_instance_wide_command_with_panel_actions() -> None:
     row = {item["name"]: item for item in catalog["commands"]}["autoupdate"]
     assert row["scope"] == SCOPE_GLOBAL
     assert [action["command_template"] for action in row["actions"]["global"]] == [
+        "/autoupdate 0010 0530",
+        "/autoupdate 0200 0500",
+        "/autoupdate 0330 0500",
         "/autoupdate",
         "/autoupdate off",
     ]
@@ -1106,7 +1115,13 @@ async def test_the_off_view_keeps_the_last_result(home: Path) -> None:
 @pytest.mark.asyncio
 async def test_bad_arguments_change_nothing(home: Path) -> None:
     runtime = _FakeRuntime(home=home)
-    for args in (("0010",), ("0010", "9999"), ("0010", "0530", "extra"), ("zz",)):
+    for args in (
+        ("0010",),
+        ("0010", "9999"),
+        ("0010", "0530", "extra"),
+        ("zz",),
+        ("03:5", "05:00"),
+    ):
         await autoupdate_command.autoupdate_command(runtime, _update(), _context(*args))
     assert window.read_settings(window.state_path(home))["enabled"] is False
 
@@ -1132,10 +1147,137 @@ async def test_only_the_owner_may_schedule(home: Path) -> None:
     assert runtime.sent and "🔒" in runtime.sent[-1]
 
 
+class _FakeQuery:
+    """A callback query: records the alert and the edited card."""
+
+    def __init__(self, data: str) -> None:
+        self.data = data
+        self.alerts: list = []
+        self.edits: list = []
+
+    async def answer(self, text=None, show_alert: bool = False):  # noqa: ANN001
+        self.alerts.append(text if show_alert else None)
+
+    async def edit_message_text(self, text, **kwargs):  # noqa: ANN001
+        self.edits.append((str(text), kwargs.get("reply_markup")))
+
+
+def _callback_update(data: str, *, user_id: int = AUTHORIZED_ID) -> SimpleNamespace:
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        callback_query=_FakeQuery(data),
+    )
+
+
+def _labels(keyboard) -> list[list[str]]:  # noqa: ANN001
+    return [[button.text for button in row] for row in keyboard.inline_keyboard]
+
+
+def _preset_templates() -> list[str]:
+    return [
+        f"/autoupdate {window.format_hhmm(start)} {window.format_hhmm(end)}"
+        for _name, start, end in autoupdate_command.PRESET_WINDOWS
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_status_card_teaches_the_syntax_and_offers_one_tap_windows(
+    home: Path,
+) -> None:
+    """`/autoupdate` alone must answer "how do I use this", not just "nothing set"."""
+
+    runtime = _FakeRuntime(home=home)
+    await autoupdate_command.autoupdate_command(runtime, _update(), _context())
+    usage = ui_language.tr("autoupdate.usage.line", locale="en")
+    assert usage in runtime.sent[-1]
+    assert "/autoupdate 02:00 05:00" in usage
+    assert _labels(runtime.markups[-1]) == [
+        ["00:10–05:30"],
+        ["02:00–05:00"],
+        ["03:30–05:00"],
+        [
+            ui_language.tr("autoupdate.button.status", locale="en"),
+            ui_language.tr("autoupdate.button.off", locale="en"),
+        ],
+    ]
+
+    await autoupdate_command.autoupdate_command(
+        runtime, _update(), _context("02:00", "05:00")
+    )
+    runtime.sent.clear()
+    runtime.markups.clear()
+    await autoupdate_command.autoupdate_command(runtime, _update(), _context())
+    assert usage in runtime.sent[-1]  # the enabled card teaches it too
+    # The saved window is ticked, so "which window am I on" needs no memory.
+    assert _labels(runtime.markups[-1])[1] == ["✓ 02:00–05:00"]
+
+
+def test_the_instance_panel_offers_the_same_windows_as_the_card() -> None:
+    """Two one-click surfaces, one list: neither may drift from the other."""
+
+    catalog = build_command_catalog(runtime_commands=load_runtime_commands())
+    row = {item["name"]: item for item in catalog["commands"]}["autoupdate"]
+    templates = [action["command_template"] for action in row["actions"]["global"]]
+    assert templates == _preset_templates() + ["/autoupdate", "/autoupdate off"]
+
+
+@pytest.mark.asyncio
+async def test_a_one_tap_window_sets_the_ledger_and_the_off_button_keeps_it(
+    home: Path,
+) -> None:
+    runtime = _FakeRuntime(home=home)
+    update = _callback_update("autoupdate:set:120:300")
+    await autoupdate_command.autoupdate_callback(runtime, update, SimpleNamespace())
+
+    settings = window.read_settings(window.state_path(home))
+    assert (settings["enabled"], settings["start_text"], settings["end_text"]) == (
+        True,
+        "0200",
+        "0500",
+    )
+    text, keyboard = update.callback_query.edits[-1]
+    assert "0200" in text and keyboard is not None
+    assert _labels(keyboard)[1] == ["✓ 02:00–05:00"]
+
+    off = _callback_update("autoupdate:off")
+    await autoupdate_command.autoupdate_callback(runtime, off, SimpleNamespace())
+    settings = window.read_settings(window.state_path(home))
+    assert settings["enabled"] is False
+    assert (settings["start_text"], settings["end_text"]) == ("0200", "0500")
+    assert off.callback_query.edits  # the card is redrawn, not left half-stale
+
+
+@pytest.mark.asyncio
+async def test_only_the_owner_can_use_the_buttons(home: Path) -> None:
+    runtime = _FakeRuntime(home=home)
+    update = _callback_update("autoupdate:off", user_id=AUTHORIZED_ID + 1)
+    await autoupdate_command.autoupdate_callback(runtime, update, SimpleNamespace())
+    assert update.callback_query.alerts[-1]  # the press says why it was refused
+    assert update.callback_query.edits == []
+    assert window.read_settings(window.state_path(home))["enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_window_can_be_typed_with_colons_or_as_one_range(home: Path) -> None:
+    runtime = _FakeRuntime(home=home)
+    for args in (
+        ("02:00", "05:00"),
+        ("2:00", "5:00"),
+        ("0200", "0500"),
+        ("02:00-05:00",),
+    ):
+        await autoupdate_command.autoupdate_command(runtime, _update(), _context(*args))
+        settings = window.read_settings(window.state_path(home))
+        assert (settings["start_text"], settings["end_text"]) == ("0200", "0500"), args
+
+
 def test_receipt_text_exists_in_every_locale() -> None:
     keys = (
         "autoupdate.denied",
         "autoupdate.usage",
+        "autoupdate.usage.line",
+        "autoupdate.button.status",
+        "autoupdate.button.off",
         "autoupdate.boundary",
         "autoupdate.result.completed",
         "autoupdate.result.reboot_pending",
@@ -1148,6 +1290,9 @@ def test_receipt_text_exists_in_every_locale() -> None:
         "autoupdate.skip.no_idle_window",
         "panel.action.autoupdate.global_status",
         "panel.action.autoupdate.global_off",
+        "panel.action.autoupdate.night",
+        "panel.action.autoupdate.standard",
+        "panel.action.autoupdate.short",
     )
     for locale in ("en", "zh-CN", "zh-TW"):
         catalog = ui_language.load_catalog(locale)

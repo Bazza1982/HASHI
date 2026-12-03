@@ -113,13 +113,21 @@ SKIP_NO_IDLE_WINDOW = "no_idle_window"
 
 
 def parse_hhmm(value: Any) -> int | None:
-    """Parse ``HHMM`` (three or four digits, local wall clock) to a minute.
+    """Parse ``HHMM`` or ``HH:MM`` (local wall clock) to a minute.
 
-    ``0010`` and ``010`` both mean 00:10; anything that is not a real time of
-    day is rejected instead of being clamped into one.
+    ``0010``, ``010`` and ``00:10`` all mean 00:10; anything that is not a real
+    time of day is rejected instead of being clamped into one.
     """
 
     text = str(value or "").strip()
+    if ":" in text:
+        # ``03:30`` is the shape people type by hand.  A colon means the
+        # minutes are spelled out, so ``3:5`` stays invalid instead of quietly
+        # becoming 00:35.
+        head, _, tail = text.partition(":")
+        if not (1 <= len(head) <= 2 and head.isdigit() and len(tail) == 2 and tail.isdigit()):
+            return None
+        text = head.zfill(2) + tail
     if not text.isdigit() or not 3 <= len(text) <= 4:
         return None
     hours = int(text[:-2])

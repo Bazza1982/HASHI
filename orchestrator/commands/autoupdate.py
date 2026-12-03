@@ -2,10 +2,11 @@
 
 Three usages, nothing else:
 
-* ``/autoupdate 0010 0530`` - set the window (local wall clock, may cross
-  midnight: ``2330 0130``).
-* ``/autoupdate`` - show the window, the timezone, when it may next run and
-  what happened last time.
+* ``/autoupdate 0010 0530`` or ``/autoupdate 02:00 05:00`` - set the window
+  (local wall clock, may cross midnight: ``2330 0130``); one ``03:30-05:00``
+  token is accepted too.
+* ``/autoupdate`` - show the window, the timezone, when it may next run, what
+  happened last time, and one-click buttons for the common windows.
 * ``/autoupdate off`` - stop it.
 
 The command only reads and writes the instance ledger; the decisions, the idle
@@ -30,10 +31,12 @@ from datetime import datetime
 from html import escape
 from typing import Any
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
 from orchestrator import autoupdate_window as window
 from orchestrator import ui_language
-from orchestrator.command_registry import RuntimeCommand
-from orchestrator.command_ui import card_title
+from orchestrator.command_registry import RuntimeCallback, RuntimeCommand
+from orchestrator.command_ui import card_title, selected_label
 from orchestrator.timezone_policy import (
     UTC_TIMEZONE_NAME,
     canonical_timezone_name,
@@ -59,6 +62,15 @@ _RESULT_KEYS = {
     window.STATUS_RUNNING: "autoupdate.result.running",
 }
 
+#: The windows people actually pick, in minutes.  The Telegram keyboard and the
+#: Workbench panel buttons (``orchestrator/command_scopes.py``) offer these same
+#: three, and a test pins both lists to this one, so neither can drift.
+PRESET_WINDOWS: tuple[tuple[str, int, int], ...] = (
+    ("night", 10, 5 * 60 + 30),
+    ("standard", 2 * 60, 5 * 60),
+    ("short", 3 * 60 + 30, 5 * 60),
+)
+
 
 def _tr(key: str, **values: Any) -> str:
     return ui_language.tr(key, **values)
@@ -82,8 +94,13 @@ def _authorized(runtime: Any, update: Any) -> bool:
         return False
 
 
-async def _reply(runtime: Any, update: Any, text: str) -> None:
-    await runtime._reply_text(update, text, parse_mode="HTML")
+async def _reply(
+    runtime: Any, update: Any, text: str, *, reply_markup: Any = None
+) -> None:
+    if reply_markup is None:
+        await runtime._reply_text(update, text, parse_mode="HTML")
+        return
+    await runtime._reply_text(update, text, parse_mode="HTML", reply_markup=reply_markup)
 
 
 def _instance_timezone(runtime: Any) -> str:
@@ -167,6 +184,21 @@ def _reboot_progress_line(home: str, last_run: dict[str, Any]) -> str:
 def _status_text(
     settings: dict[str, Any], timezone_name: str, *, reboot_line: str = ""
 ) -> str:
+    """The status card, always followed by how to set or clear a window."""
+
+    return "\n\n".join(
+        part
+        for part in (
+            _status_body(settings, timezone_name, reboot_line=reboot_line),
+            _tr("autoupdate.usage.line"),
+        )
+        if part
+    )
+
+
+def _status_body(
+    settings: dict[str, Any], timezone_name: str, *, reboot_line: str = ""
+) -> str:
     if not settings["enabled"]:
         start = settings.get("start")
         text = card_title("⏸️", _tr("autoupdate.status.disabled"))
@@ -223,15 +255,57 @@ def _status_text(
     return "\n".join(lines)
 
 
-async def _show_status(runtime: Any, update: Any) -> dict[str, Any]:
+def _clock(minute: int) -> str:
+    text = window.format_hhmm(minute)
+    return f"{text[:2]}:{text[2:]}"
+
+
+def _preset_keyboard(settings: dict[str, Any]) -> InlineKeyboardMarkup:
+    """One tap per common window (the saved one ticked), plus refresh and off."""
+
+    current = (
+        (settings.get("start"), settings.get("end")) if settings.get("enabled") else None
+    )
+    rows = [
+        [
+            InlineKeyboardButton(
+                selected_label(f"{_clock(start)}–{_clock(end)}", current == (start, end)),
+                callback_data=f"autoupdate:set:{start}:{end}",
+            )
+        ]
+        for _name, start, end in PRESET_WINDOWS
+    ]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                _tr("autoupdate.button.status"), callback_data="autoupdate:status"
+            ),
+            InlineKeyboardButton(_tr("autoupdate.button.off"), callback_data="autoupdate:off"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def _status_card(runtime: Any) -> tuple[dict[str, Any], str, InlineKeyboardMarkup] | None:
+    """The status card and its buttons, or ``None`` when the state is unreadable."""
+
     home = _bridge_home(runtime)
     if not home:
-        await _reply(runtime, update, _tr("autoupdate.error.state_unavailable"))
-        return {"ok": False, "error_code": "autoupdate_state_unavailable"}
+        return None
     timezone_name = _instance_timezone(runtime)
     settings = window.read_settings(window.state_path(home))
     reboot_line = _reboot_progress_line(home, dict(settings.get("last_run") or {}))
-    await _reply(runtime, update, _status_text(settings, timezone_name, reboot_line=reboot_line))
+    text = _status_text(settings, timezone_name, reboot_line=reboot_line)
+    return settings, text, _preset_keyboard(settings)
+
+
+async def _show_status(runtime: Any, update: Any) -> dict[str, Any]:
+    card = _status_card(runtime)
+    if card is None:
+        await _reply(runtime, update, _tr("autoupdate.error.state_unavailable"))
+        return {"ok": False, "error_code": "autoupdate_state_unavailable"}
+    settings, text, keyboard = card
+    await _reply(runtime, update, text, reply_markup=keyboard)
     return {"ok": True, "enabled": settings["enabled"], "message": settings}
 
 
@@ -296,6 +370,21 @@ async def _turn_off(runtime: Any, update: Any) -> dict[str, Any]:
     return {"ok": True, "enabled": False}
 
 
+_RANGE_SEPARATORS = ("–", "—", "-", "~")
+
+
+def _expand_window_args(args: list[str]) -> list[str]:
+    """Accept ``03:30-05:00`` as one token, not only as two arguments."""
+
+    if len(args) != 1:
+        return args
+    for separator in _RANGE_SEPARATORS:
+        if separator in args[0]:
+            left, _, right = args[0].partition(separator)
+            return [left.strip(), right.strip()]
+    return args
+
+
 async def autoupdate_command(runtime: Any, update: Any, context: Any) -> dict[str, Any]:
     if not _authorized(runtime, update):
         await _reply(runtime, update, _tr("autoupdate.denied"))
@@ -309,14 +398,15 @@ async def autoupdate_command(runtime: Any, update: Any, context: Any) -> dict[st
         return await _show_status(runtime, update)
     if lowered in (["off"], ["disable"], ["stop"]):
         return await _turn_off(runtime, update)
-    if len(args) == 2:
-        start = window.parse_hhmm(args[0])
-        end = window.parse_hhmm(args[1])
+    window_args = _expand_window_args(args)
+    if len(window_args) == 2:
+        start = window.parse_hhmm(window_args[0])
+        end = window.parse_hhmm(window_args[1])
         if start is None or end is None:
             await _reply(
                 runtime,
                 update,
-                _tr("autoupdate.error.bad_time", value=escape(args[0] + " " + args[1])),
+                _tr("autoupdate.error.bad_time", value=escape(" ".join(window_args))),
             )
             return {"ok": False, "error_code": "autoupdate_bad_time"}
         if start == end:
@@ -332,11 +422,59 @@ async def autoupdate_command(runtime: Any, update: Any, context: Any) -> dict[st
     return {"ok": False, "error_code": "autoupdate_usage"}
 
 
+async def autoupdate_callback(runtime: Any, update: Any, context: Any) -> None:
+    """Buttons under the card: apply a preset, turn it off, or just redraw."""
+
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    if not _authorized(runtime, update):
+        await query.answer(_tr("autoupdate.denied"), show_alert=True)
+        return
+    parts = str(getattr(query, "data", "") or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    home = _bridge_home(runtime)
+    if not home:
+        await query.answer(_tr("autoupdate.error.state_unavailable"), show_alert=True)
+        return
+    actor = str(getattr(getattr(update, "effective_user", None), "id", "") or "")
+    try:
+        if action == "set" and len(parts) == 4:
+            window.configure(
+                window.state_path(home),
+                start=int(parts[2]),
+                end=int(parts[3]),
+                timezone_name=_instance_timezone(runtime),
+                actor=actor,
+            )
+        elif action == "off":
+            window.disable(window.state_path(home), actor=actor)
+    except Exception as exc:
+        # A button that could not be applied says so instead of redrawing as
+        # if the ledger had changed.
+        await query.answer(
+            _tr("autoupdate.error.save_failed", detail=escape(str(exc))), show_alert=True
+        )
+        return
+    card = _status_card(runtime)
+    await query.answer()
+    if card is None:  # pragma: no cover - the home check above already passed
+        return
+    _settings, text, keyboard = card
+    await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+
+
 COMMANDS = [
     RuntimeCommand(
         name="autoupdate",
         description="Schedule one automatic upgrade inside a daily window",
         callback=autoupdate_command,
+    ),
+]
+CALLBACKS = [
+    RuntimeCallback(
+        pattern=r"^autoupdate:(?:set:\d{1,4}:\d{1,4}|off|status)$",
+        callback=autoupdate_callback,
     ),
 ]
 # HASHI-Fingerprint: hfp_361737950ded435abb0531fb9f673a32

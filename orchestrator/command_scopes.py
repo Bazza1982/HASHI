@@ -317,13 +317,17 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
     "start": _simple(SCOPE_GLOBAL, "lifecycle"),
     "hashideploy": _simple(SCOPE_GLOBAL, "ops"),
     # The window upgrades the whole instance on its own, so it belongs to the
-    # instance panel and never to a per-Agent one.  ``offs`` is the only
-    # one-click form: setting a window needs two times, which the panel cannot
-    # guess, and inventing a default would schedule real upgrades.
+    # instance panel and never to a per-Agent one.  A free-text window needs two
+    # times, so the panel offers the three maintenance slots people actually
+    # pick (the same three ``PRESET_WINDOWS`` in the command module); any other
+    # window is still typed, and nothing here invents a default.
     "autoupdate": CommandScopeSpec(
         scope=SCOPE_GLOBAL,
         panel_category="ops",
         global_actions=(
+            _a("night", "/autoupdate 0010 0530", label="panel.action.autoupdate.night"),
+            _a("standard", "/autoupdate 0200 0500", label="panel.action.autoupdate.standard"),
+            _a("short", "/autoupdate 0330 0500", label="panel.action.autoupdate.short"),
             _a("status", "/autoupdate", label="panel.action.autoupdate.global_status"),
             _a("off", "/autoupdate off", label="panel.action.autoupdate.global_off"),
         ),
