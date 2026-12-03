@@ -3730,6 +3730,9 @@ async def handle_shadow_inbox_delivery(runtime, item, response=None) -> None:
             "text": None,
             "source": item.source,
             "summary": item.summary,
+            # Keep the Run terminal state successful without publishing a
+            # chat bubble; the inbox file is the receipt.
+            "shadow_inbox_delivered": True,
         },
     )
 

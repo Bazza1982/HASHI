@@ -40,7 +40,7 @@ Follow every step below autonomously. When finished, you will receive messages f
 
 - `active_backend` must be `"shadow"` and listed in `allowed_backends`.
 - `extra.inbox_dir` (alias `extra.shadow_inbox_dir`) is the absolute path HASHI writes inbound messages to. If omitted, HASHI defaults to `<workspace_dir>/inbox`.
-- Delivery is **silent**: HASHI writes the inbox file and posts nothing back to the chat stream, so the inbox file itself is the only receipt. An `extra.ack_text` value is ignored.
+- Delivery is **silent**: HASHI writes the inbox file and posts nothing back to the chat stream, so the inbox file itself is the only receipt. An `extra.ack_text` value is ignored. The Run still settles as **completed** in the session store (never `failed` for the missing reply); it simply publishes no assistant Message.
 - `privacy_levels` for `"shadow"` is `[0, 1]` (local filesystem delivery only; Level 2 redaction is not implemented).
 - **No `agent.md` / PCM / System Prompt required**: Pure shadow agents (where `active_backend` and all `allowed_backends` use `"shadow"`) are pure message relays. Do **not** create a fake `agent.md`, Persona, or System Prompt for a pure shadow agent.
 

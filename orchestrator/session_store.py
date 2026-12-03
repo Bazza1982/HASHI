@@ -5982,6 +5982,7 @@ class SessionStore:
         failure_state: str = "failed",
         termination_reason: str = "",
         fencing_token: int | None = None,
+        silent_terminal: bool = False,
         _unsubmitted_identity: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         reason = str(termination_reason or "")
@@ -6146,12 +6147,12 @@ class SessionStore:
                            WHERE run_id=? LIMIT 1""",
                         (str(run["run_id"]),),
                     ).fetchone() is not None
-                    if not incremental_only_complete:
+                    if not incremental_only_complete and not silent_terminal:
                         success = False
                         error_text = (
                             error_text or "backend returned no visible final response"
                         )
-                if success and not incremental_only_complete:
+                if success and not incremental_only_complete and not silent_terminal:
                     content = normalized_content
                     content_json = _json(content)
                     content_hash = hashlib.sha256(
@@ -6274,7 +6275,11 @@ class SessionStore:
                 # A first-ready native output Event already owns delivery of
                 # a reused Message.  The terminal Event remains in the feed,
                 # but must not enqueue the same text/audio a second time.
-                outbox=not (terminal_content_already_published or incremental_only_complete),
+                outbox=not (
+                    terminal_content_already_published
+                    or incremental_only_complete
+                    or silent_terminal
+                ),
             )
             if success and final_message_id:
                 self._queue_foreground_message(

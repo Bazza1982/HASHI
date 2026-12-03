@@ -4041,6 +4041,7 @@ async def test_shadow_inbox_handoff_settles_without_ack_or_error_bubble():
             "text": None,
             "source": "text",
             "summary": "Test",
+            "shadow_inbox_delivered": True,
         }
     ]
     # No user-visible text and no empty-success error bubble.

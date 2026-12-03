@@ -85,6 +85,94 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.stop_reason, "shadow_inbox_delivered")
             self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
 
+    async def test_silent_handoff_completes_run_without_chat_message(self):
+        # The receipt is the inbox file: the Run must still settle as
+        # completed in the real SessionStore (a silent success may not be
+        # downgraded to "backend returned no visible final response"), while
+        # no assistant Message reaches the chat stream.
+        from unittest.mock import patch
+
+        from orchestrator import runtime_pipeline, runtime_session
+        from orchestrator.session_store import SessionStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            database = root / "state" / "sessions.sqlite3"
+            store = SessionStore(database, instance_id="HASHI1")
+            owner = "user:7"
+            session = store.create_session(owner_id=owner, agent_id="chloe")
+            request_id = "req-shadow-silent"
+            store.accept_run(
+                session_id=session["session_id"],
+                owner_id=owner,
+                agent_id="chloe",
+                request_id=request_id,
+                text="帮我看下 5176 端口状态",
+                source="workbench",
+                idempotency_key=request_id,
+            )
+            store.mark_request_running(request_id, worker_id="test-worker")
+
+            inbox = root / "chloe-inbox"
+            adapter = ShadowInboxAdapter(
+                SimpleNamespace(
+                    name="chloe",
+                    workspace_dir=root / "ws",
+                    extra={"inbox_dir": str(inbox)},
+                ),
+                SimpleNamespace(),
+            )
+            self.assertTrue(await adapter.initialize())
+            response = await adapter.generate_response(
+                "[hchat from boss] 帮我看下 5176 端口状态", request_id=request_id
+            )
+            self.assertEqual(response.text, "")
+            self.assertEqual(response.stop_reason, "shadow_inbox_delivered")
+
+            runtime = SimpleNamespace(
+                name="chloe",
+                config=SimpleNamespace(active_backend="shadow"),
+                backend_manager=SimpleNamespace(current_backend=None),
+                session_store=store,
+                _request_meta_by_id={},
+            )
+            payloads = []
+
+            async def _notify(request_id_, payload):
+                payloads.append(dict(payload))
+                runtime_session.finish_request_from_listener(
+                    runtime, request_id_, payload
+                )
+
+            runtime._notify_request_listeners = _notify
+            runtime._mark_success = lambda: None
+            runtime._log_maintenance = lambda *args, **kwargs: None
+            item = SimpleNamespace(
+                request_id=request_id,
+                source="workbench",
+                summary="shadow relay",
+                chat_id="chat-1",
+            )
+
+            with patch.object(
+                runtime_session, "capture_backend_binding", lambda *a, **k: None
+            ):
+                await runtime_pipeline.handle_shadow_inbox_delivery(
+                    runtime, item, response
+                )
+
+            self.assertEqual(len(payloads), 1)
+            self.assertTrue(payloads[0]["success"])
+
+            reopened = SessionStore(database, instance_id="HASHI1")
+            run = reopened.get_run_by_request(request_id, owner_id=owner)
+            self.assertEqual(run["state"], "completed")
+            self.assertIsNone(run["error_text"])
+            self.assertIsNone(run["final_message_id"])
+            messages = reopened.messages(session["session_id"], owner_id=owner)
+            self.assertEqual([message["role"] for message in messages], ["user"])
+            self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
+
     def test_pure_shadow_config_loads_without_agent_md_while_ai_agent_requires_pcm(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
