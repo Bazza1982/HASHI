@@ -571,6 +571,19 @@ def _unused_name(path: Path) -> Path:
     raise FileExistsError(f"no free quarantine name for {path}")
 
 
+def _resolves_inside(path: Path, root: Path) -> bool:
+    """Follow every link: does *path* land on or beneath the checkout?
+
+    ``Path.resolve`` follows junctions on Windows too, which is the point: a
+    quarantine root that only looks external, because it is a link into the
+    checkout, must not be used either.
+    """
+
+    candidate = os.path.normcase(os.path.realpath(path))
+    base = os.path.normcase(os.path.realpath(root))
+    return candidate == base or candidate.startswith(base + os.sep)
+
+
 def _move_atomically(source: Path, parked: Path) -> None:
     """Rename within one volume: a user file is never copied and then deleted."""
 
@@ -592,8 +605,12 @@ def _drop_empty_parking(destination: Path, target_dir: Path) -> None:
         pass
 
 
-def _write_manifest(target_dir: Path, moved: list[dict[str, str]]) -> Path:
-    """Write the mapping beside the parked tree, never on top of a parked file."""
+def _write_manifest(target_dir: Path, moved: list[dict[str, str]]) -> Path | None:
+    """Write the mapping beside the parked tree; ``None`` if it could not be.
+
+    A receipt must never point at a manifest that is not on disk, so the caller
+    keeps every parked path in the record instead and stops the upgrade.
+    """
 
     manifest = target_dir / "manifest.txt"
     try:
@@ -603,20 +620,29 @@ def _write_manifest(target_dir: Path, moved: list[dict[str, str]]) -> Path:
         )
     except OSError as exc:
         _LOG.warning("Autoupdate quarantine manifest unavailable: %s", exc)
+        return None
     return manifest
 
 
 def _quarantine_record(
-    target_dir: Path, manifest: Path, moved: list[dict[str, str]]
+    target_dir: Path, manifest: Path | None, moved: list[dict[str, str]]
 ) -> dict[str, Any]:
-    """What the receipt and the ledger say about one parked batch."""
+    """What the receipt and the ledger say about one parked batch.
 
-    return {
+    Every parked file is listed: when the log could not be written this record
+    is the only map from a moved file back to where it came from.
+    """
+
+    record: dict[str, Any] = {
         "directory": str(target_dir),
-        "manifest": str(manifest),
         "count": len(moved),
-        "parked": moved[:10],
+        "parked": list(moved),
     }
+    if manifest is None:
+        record["manifest_error"] = "manifest could not be written"
+    else:
+        record["manifest"] = str(manifest)
+    return record
 
 
 def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] | None:
@@ -640,8 +666,9 @@ def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] |
     entirely: moving it would carry somebody else's tracked source away.
 
     Raises :class:`QuarantineUnavailable` when parking is impossible: the
-    destination is occupied, or it cannot take an atomic rename.  The source
-    stays exactly where it was in that case.
+    destination is occupied, resolves back into the checkout, cannot take an
+    atomic rename, or cannot hold a complete manifest.  Sources stay exactly
+    where they were unless the record of a move can be kept.
     """
 
     root_path = Path(root)
@@ -684,10 +711,26 @@ def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] |
             )
             return None
         untracked.append(relative)
-    destination = Path(home).expanduser().parent / QUARANTINE_DIRNAME
-    if destination.resolve().is_relative_to(root_path.resolve()):
-        # Never park inside the very checkout that has to end up clean.
-        destination = root_path.resolve().parent / QUARANTINE_DIRNAME
+    # The checkout has to end up clean, so the parking area must not resolve
+    # back into it - not as a path, and not through a link either.  The check
+    # follows links, and happens before anything is created or moved: a
+    # checkout that gets "clean" by hiding its own litter would be adopted.
+    home_root = Path(home).expanduser().parent / QUARANTINE_DIRNAME
+    destination = next(
+        (
+            candidate
+            for candidate in (
+                home_root,
+                root_path.resolve().parent / QUARANTINE_DIRNAME,
+            )
+            if not _resolves_inside(candidate, root_path)
+        ),
+        None,
+    )
+    if destination is None:
+        raise QuarantineUnavailable(
+            f"no quarantine directory outside the checkout: {home_root}"
+        )
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     try:
         destination.mkdir(parents=True, exist_ok=True)
@@ -697,6 +740,10 @@ def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] |
         raise QuarantineUnavailable(
             f"quarantine root unavailable: {destination}: {exc}"
         ) from exc
+    if _resolves_inside(destination, root_path):
+        raise QuarantineUnavailable(
+            f"quarantine root resolves inside the checkout: {destination}"
+        )
     target_dir = destination / stamp
     attempt = 1
     while True:
@@ -712,6 +759,10 @@ def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] |
             raise QuarantineUnavailable(
                 f"quarantine directory unavailable: {target_dir}: {exc}"
             ) from exc
+    if _resolves_inside(target_dir, root_path):
+        raise QuarantineUnavailable(
+            f"quarantine directory resolves inside the checkout: {target_dir}"
+        )
     # Parked trees live under ``files/`` so that the manifest beside it can
     # never land on top of a user file that is itself called manifest.txt.
     files_root = target_dir / "files"
@@ -747,7 +798,16 @@ def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] |
         _drop_empty_parking(destination, target_dir)
         return None
     manifest = _write_manifest(target_dir, moved)
+    if manifest is None:
+        # Without the map the parked files cannot be traced back, so the
+        # upgrade stops here with every moved path spelled out in the receipt.
+        raise QuarantineUnavailable(
+            f"quarantine manifest could not be written: {target_dir}",
+            _quarantine_record(target_dir, None, moved),
+        )
     return _quarantine_record(target_dir, manifest, moved)
+
+
 def core_source_paths() -> tuple[str, ...]:
     """The files that only a Core cutover can adopt (the protected Core list)."""
 

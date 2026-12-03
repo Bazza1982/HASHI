@@ -2212,3 +2212,120 @@ async def test_a_run_that_cannot_park_stands_down_and_frees_the_checkout(
     assert checkout_lease.read_checkout_pin(root) is None
     assert (root / "notes.txt").read_text(encoding="utf-8") == "keep me\n"
     assert window.read_settings(path)["last_run"]["status"] == window.STATUS_DEPLOY_FAILED
+
+
+def _junction(link: Path, target: Path) -> None:
+    """The one directory link Windows hands out without elevation."""
+
+    made = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        text=True,
+    )
+    if made.returncode != 0:
+        pytest.skip(f"junction unavailable: {made.stdout or made.stderr}")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a junction is a Windows link")
+def test_a_quarantine_root_linked_into_the_checkout_parks_nothing(
+    tmp_path: Path,
+) -> None:
+    """The destination is checked as it really is, links included.
+
+    The checkout and the state directory are siblings, so both candidate
+    parking names are the same path - and that path is a link back into the
+    checkout.  Parking there would make git report clean while the litter is
+    still inside, and the upgrade would adopt a tree it was told was clean.
+    """
+
+    root = _repo(tmp_path / "repo")
+    home = tmp_path / "home"
+    home.mkdir()
+    (root / "notes.txt").write_text("keep me\n", encoding="utf-8")
+    inside = root / "ignored-local"
+    inside.mkdir()
+    _junction(tmp_path / window.QUARANTINE_DIRNAME, inside)
+
+    with pytest.raises(window.QuarantineUnavailable) as raised:
+        window.quarantine_untracked(root, home)
+
+    assert "outside the checkout" in str(raised.value)
+    # Not one file was parked inside the checkout, and none left it either.
+    assert list(inside.iterdir()) == []
+    assert (root / "notes.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert _preflight_refusal(root) == "untracked_only"
+
+
+def _refuse_the_log(monkeypatch) -> None:
+    """Fault injection: only ``manifest.txt`` cannot be written."""
+
+    real_write_text = Path.write_text
+
+    def _write(self, *args, **kwargs):  # noqa: ANN001
+        if self.name == "manifest.txt":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _write)
+
+
+def test_a_manifest_that_cannot_be_written_keeps_every_path_and_stops(
+    home: Path, monkeypatch
+) -> None:
+    """No receipt names a log that is not there, and no moved file goes missing."""
+
+    root = _repo(home / "code")
+    strays = [f"stray-{index:02d}.txt" for index in range(12)]
+    for name in strays:
+        (root / name).write_text(f"{name}\n", encoding="utf-8")
+    _refuse_the_log(monkeypatch)
+
+    with pytest.raises(window.QuarantineUnavailable) as raised:
+        window.quarantine_untracked(root, home)
+
+    record = raised.value.record
+    assert record is not None
+    # The receipt does not point at a manifest that could not be written ...
+    assert "manifest" not in record
+    assert record["manifest_error"]
+    # ... because the record itself is now the only way back to every file.
+    assert record["count"] == len(strays)
+    assert [item["path"] for item in record["parked"]] == strays
+    for item in record["parked"]:
+        assert Path(item["parked_at"]).is_file()
+    assert not (Path(record["directory"]) / "manifest.txt").exists()
+    # Parked, never deleted: the checkout is empty of strays, nothing is lost.
+    assert [name for name in strays if (root / name).exists()] == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_map_cannot_be_written_stands_down(
+    home: Path, seams, monkeypatch
+) -> None:
+    """An untraceable batch stops the upgrade; the receipt lists all of it."""
+
+    path = _enable(home)
+    root = _repo(_checkout(home))
+    (root / "notes.txt").write_text("keep me\n", encoding="utf-8")
+    (root / "orchestrator" / "hotfix.log").write_text("log line\n", encoding="utf-8")
+    kernel = _Kernel(home, next_start=None)
+    _refuse_the_log(monkeypatch)
+
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "quarantine_unavailable"
+    parked = detail["quarantine"]
+    assert "manifest" not in parked and parked["count"] == 2
+    assert all(Path(item["parked_at"]).is_file() for item in parked["parked"])
+    # Nothing was prepared, nothing rebooted, and the checkout is free again.
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    assert checkout_lease.read_checkout_pin(root) is None
+    # The ledger carries the same complete map back to the parked files.
+    recorded = window.read_settings(path)["last_run"]["quarantine"]
+    assert {item["path"] for item in recorded["parked"]} == {
+        "notes.txt",
+        "orchestrator/hotfix.log",
+    }
+    assert "manifest" not in recorded
