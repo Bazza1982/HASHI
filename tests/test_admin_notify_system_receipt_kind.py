@@ -51,11 +51,12 @@ class AdminNotifySystemReceiptKindTest(AioHTTPTestCase):
         await super().tearDownAsync()
         self._tmp.cleanup()
 
-    def _notice_rows(self):
+    def _notice_rows(self, session=None):
         owner = SessionStore.owner_id_for(self.global_config)
-        session = self.session_store.resolve_primary_session(
-            owner_id=owner, agent_id="agent7", establish=True,
-        )
+        if session is None:
+            session = self.session_store.resolve_primary_session(
+                owner_id=owner, agent_id="agent7", establish=True,
+            )
         projection = build_chat_projection(
             self.session_store, session=session, owner_id=owner,
         )
@@ -63,6 +64,76 @@ class AdminNotifySystemReceiptKindTest(AioHTTPTestCase):
             row for row in projection["messages"]
             if row.get("canonical") and row.get("channel") == "notification"
         ]
+
+    async def test_remote_origin_receipt_is_labelled_and_a_relayed_answer_is_not(self):
+        # Remote's _notify_restart_result sends message_key plus the Workbench
+        # origin it was asked from; that reaches the handler's origin branch.
+        owner = SessionStore.owner_id_for(self.global_config)
+        primary = self.session_store.resolve_primary_session(
+            owner_id=owner, agent_id="agent7", establish=True,
+        )
+        local = self.session_store.resolve_session(
+            owner_id=owner, agent_id="agent7", surface="workbench",
+            channel_key="workbench",
+        )
+        session = self.session_store.get_session(
+            local["session_id"], owner_id=owner, agent_id="agent7",
+        )
+        origin = {
+            "surface": "workbench",
+            "owner_id": owner,
+            "session_id": session["session_id"],
+            "context_generation": session["context_generation"],
+            "session_channel_key": "workbench",
+            "chat_id": "workbench",
+        }
+        headers = {"X-Admin-Token": "test-admin-secret"}
+        receipt = await self.client.post(
+            "/api/admin/notify",
+            headers=headers,
+            json={
+                "agent": "agent7",
+                "message_key": "api.restart.completed",
+                "message_args": {"instance": "MSI"},
+                "origin": origin,
+                "publication_id": "remote-reboot-receipt-1",
+                "ui_locale": "en-US",
+            },
+        )
+        self.assertEqual(receipt.status, 200, await receipt.text())
+        answer = await self.client.post(
+            "/api/admin/notify",
+            headers=headers,
+            json={
+                "agent": "agent7",
+                "text": "\u2705 Port 40729 is listening.",
+                "content_format": "plain-text",
+                "origin": origin,
+                "publication_id": "remote-reboot-answer-1",
+                "ui_locale": "en-US",
+            },
+        )
+        self.assertEqual(answer.status, 200, await answer.text())
+
+        notices = self._notice_rows(session=session)
+        print(json.dumps([
+            {key: row.get(key) for key in
+             ("role", "kind", "channel", "content_format", "source", "text")}
+            for row in notices
+        ], ensure_ascii=False, indent=2))
+        self.assertEqual(len(notices), 2, notices)
+        receipt_row, answer_row = notices
+        self.assertEqual(receipt_row.get("kind"), "system-receipt")
+        self.assertEqual(receipt_row["channel"], "notification")
+        self.assertEqual(receipt_row["source"], "frontend.runtime_notice")
+        # The answer is the same shape as the receipt apart from text and the
+        # publisher's category: the origin branch normalises both to the same
+        # channel, source and format, so nothing else can separate them.
+        self.assertIsNone(answer_row.get("kind"))
+        self.assertEqual(answer_row["content_format"], receipt_row["content_format"])
+        self.assertEqual(answer_row["channel"], receipt_row["channel"])
+        self.assertEqual(answer_row["source"], receipt_row["source"])
+        self.assertTrue(answer_row["text"].startswith("\u2705"))
 
     async def test_rendered_receipt_is_labelled_and_a_relayed_answer_is_not(self):
         headers = {"X-Admin-Token": "test-admin-secret"}
