@@ -409,3 +409,22 @@ async def test_a_stop_after_the_runtime_claim_never_leaves_a_live_endpoint(
         assert endpoints == ["STOPPED-ON-START"]  # written, then withdrawn again
         assert application._uvicorn_server is not None
         assert application._uvicorn_server.started is (stop_at == "while_serving")
+
+
+def test_the_service_entrypoint_can_hand_readiness_to_the_real_remote_main():
+    """The SCM host must not report RUNNING before Remote listens.
+
+    ``remote/service.py`` passes ``stop_event`` and ``ready_event`` into
+    ``remote.main.main``. Nothing in a stub-remote test notices when the real
+    entry point stops accepting that keyword - the service then starts, raises
+    ``TypeError`` inside the SCM callback thread, and is reported as a failed
+    start with no log line explaining it.
+    """
+
+    import inspect
+
+    parameters = inspect.signature(service.remote_main).parameters
+    assert "ready_event" in parameters, sorted(parameters)
+    assert parameters["ready_event"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["ready_event"].default is None
+    assert "stop_event" in parameters

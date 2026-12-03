@@ -516,11 +516,15 @@ elevated path. One name still identifies each instance (for example
 `HashiRemote-hashi1`); pass `-TaskName` only when an explicit override is
 required.
 
-`register` and `enable` retire a previously installed logon-triggered task of
-the same name, so an upgraded host cannot end up with two supervisors competing
-for the same peer port. Both commands are idempotent: `register` replaces the
-exact service definition (for example after the runtime moved) and `enable`
-starts the service and waits for `/health` acceptance.
+`register` retires a previously installed logon-triggered task of the same name,
+so an upgraded host cannot end up with two supervisors competing for the same
+peer port. `enable` keeps that task registered until the new service has passed
+`/health`: only a supervisor that actually answered is retired, and a refused
+switch stops the new definition, leaves it on `Manual` start and restarts the
+logon task instead of leaving the host without Remote. Both commands are
+idempotent: `register` replaces the exact service definition (for example after
+the runtime moved) and `enable` starts the service and waits for `/health`
+acceptance.
 
 Registration is two-phase on purpose. The definition is created `Disabled` and
 only switched to `Automatic` once the account, the crash-recovery policy and the
@@ -538,6 +542,15 @@ instance's restart task". Check it with:
 sc.exe showsid HashiRemote-<instance-slug>
 sc.exe qsidtype HashiRemote-<instance-slug>   # SERVICE_SID_TYPE: UNRESTRICTED
 ```
+
+Registration grants that SID the runtime scope it actually uses and nothing
+more: read + execute on the instance home and code root, `Modify` on `state\`
+and `logs\`, and `FullControl` on `secrets.json` (the shared account SID keeps
+no credential grant). The instance root itself stays read-only for the service,
+so the account cannot delete `agents.json` or `config.yaml`; `instances.json`
+therefore keeps being written by the instance owner, and the supervisor logs one
+informational line while `state\remote_live_endpoints.json` stays the live
+cache. Re-registration replaces those ACEs instead of stacking them.
 
 Verify a migration from the old logon task:
 

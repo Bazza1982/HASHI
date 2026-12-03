@@ -1351,6 +1351,7 @@ def main(
     argv: list[str] | None = None,
     *,
     stop_event: threading.Event | None = None,
+    ready_event: threading.Event | None = None,
 ) -> int:
     args = parse_args(argv)
     hashi_root = args.hashi_root
@@ -1445,7 +1446,7 @@ def main(
         log_max_bytes=args.log_max_bytes,
         log_backup_count=args.log_backup_count,
     )
-    return app.run(stop_event=stop_event)
+    return app.run(stop_event=stop_event, ready_event=ready_event)
 
 
 if __name__ == "__main__":
