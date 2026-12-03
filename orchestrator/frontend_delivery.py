@@ -899,7 +899,30 @@ def telegram_mirror_allowed_for_run(
         if isinstance(stored_run, Mapping):
             route_value = stored_run.get("delivery_route")
     if not route_value:
-        return True
+        # A Run with no frozen route has no destination of its own: a thinking
+        # or commentary flush and the synthesized recovery turn arrive with
+        # neither a primary nor a mirror.  Only the switches can answer, and the
+        # blind ``True`` that stood here is how ``/telegram off global`` leaked
+        # reasoning and commentary to Telegram.
+        if instance_mirror_globally_off(state_root):
+            return False
+        if state_root is None:
+            return True
+        owner = str(
+            owner_id
+            or (run.get("owner_id") if isinstance(run, Mapping) else None)
+            or metadata.get("owner_id")
+            or ""
+        ).strip()
+        if not owner:
+            return True
+        from orchestrator.connector_delivery_preferences import (
+            get_connector_preference,
+        )
+
+        return get_connector_preference(
+            state_root, owner, "telegram", "mirror", default=True,
+        )
     try:
         route = normalize_run_delivery_route(route_value)
     except ValueError:
