@@ -358,6 +358,13 @@ class RuntimeSupportMixin:
         detail: str = "",
         content: tuple[Mapping[str, Any], ...] = (),
     ) -> bool:
+        """Deliver one message and report whether it actually reached the user.
+
+        Acceptance is not delivery: the HASHI transport defers the final lane
+        to the final-response boundary, and callers that claim a terminal
+        message was already delivered must not skip that boundary.
+        """
+
         if kind in {"commentary", "draft"}:
             raise ValueError(
                 "raw commentary cannot use the workflow delivery boundary"
@@ -451,7 +458,7 @@ class RuntimeSupportMixin:
             if kind in {"acknowledgement", "draft", "clarification", "final"}:
                 progress_kind = "delivery" if delivered else "delivery_deferred"
                 state.progress.record(f"{progress_kind}:{kind}", text)
-        return accepted
+        return delivered
 
     async def _resolve_initial(
         self,
@@ -627,11 +634,11 @@ class RuntimeSupportMixin:
             except AuditPersistenceError:
                 state.ledger.transition(LifecycleState.STOPPED, terminal_reason=reason)
                 self.ledger_store.save(state.ledger)
-        # The receipt decides: a rejected delivery must leave the terminal
-        # report to the existing caller path instead of claiming success.
-        accepted = False
+        # The receipt decides: a rejected or deferred delivery must leave the
+        # terminal report to the existing caller path instead of claiming it.
+        delivered = False
         with suppress(Exception):
-            accepted = bool(
+            delivered = bool(
                 await self._deliver(
                     state,
                     kind="final",
@@ -652,7 +659,7 @@ class RuntimeSupportMixin:
             terminal=TerminalState.STOPPED,
             text=message,
             error=reason,
-            final_already_delivered=accepted,
+            final_already_delivered=delivered,
         )
 
     async def _error_result(

@@ -410,6 +410,12 @@ class NullDreamMaintainer:
         return ()
 
 
+# Cancellation still has to unwind its Provider or Tool teardown. The Turn
+# ends when this grace is spent: an unfinished teardown keeps its execution
+# ownership slot in ``_active_tasks`` instead of holding the Turn open.
+CANCELLED_STAGE_TEARDOWN_GRACE_S = 5.0
+
+
 @dataclass
 class TurnControl:
     turn_id: str
@@ -465,6 +471,26 @@ class TurnControl:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def _reap_stage(self, task: asyncio.Task[StageResponse]) -> None:
+        """Release ownership of a finished stage without leaking its outcome."""
+
+        self._active_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    async def _cancel_stage(self, task: asyncio.Task[StageResponse]) -> None:
+        """Cancel a running stage and bound the wait for its teardown.
+
+        A cancelled Provider or Tool may await cleanup of its own. The Turn
+        still has to end, so that wait is bounded; a teardown that outlives the
+        grace keeps its ownership slot and is reaped when it really finishes.
+        """
+
+        task.cancel()
+        await asyncio.wait(
+            {task}, timeout=float(CANCELLED_STAGE_TEARDOWN_GRACE_S)
+        )
+
     async def run_cancellable(self, operation: Awaitable[StageResponse]) -> StageResponse:
         loop = asyncio.get_running_loop()
         with self._thread_lock:
@@ -475,19 +501,18 @@ class TurnControl:
             raise TurnStopped(self.reason)
         task = asyncio.create_task(operation)
         self._active_tasks.add(task)
+        task.add_done_callback(self._reap_stage)
         stop_wait = asyncio.create_task(self.stop_event.wait())
         try:
             done, _pending = await asyncio.wait(
                 {task, stop_wait}, return_when=asyncio.FIRST_COMPLETED
             )
             if stop_wait in done and self.stopped:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                await self._cancel_stage(task)
                 raise TurnStopped(self.reason)
             return await task
         except asyncio.CancelledError:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await self._cancel_stage(task)
             raise
         finally:
             stop_wait.cancel()

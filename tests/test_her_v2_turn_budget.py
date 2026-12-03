@@ -11,6 +11,8 @@ import asyncio
 
 import pytest
 
+from adapters.her_v2_provider import _AdapterDelivery
+from orchestrator.her_v2 import interfaces as her_interfaces
 from orchestrator.her_v2.audit import DurableAuditLog
 from orchestrator.her_v2.config import HERv2Config
 from orchestrator.her_v2.interfaces import RecordingDelivery
@@ -424,5 +426,111 @@ def test_the_host_command_budget_payload_round_trips() -> None:
     # An ordinary turn sends no budget at all.
     assert turn_budget_from_dict({"max_tool_calls": 7}) is not None
     assert "turn_budget" in _FIELDS
+
+
+# --------------------------------------------------------------------------- #
+# Round 3: an unfinished teardown must not hold the Turn
+# --------------------------------------------------------------------------- #
+
+
+class _HangingCleanupProvider:
+    """A cancelled call whose own cleanup does not return on its own."""
+
+    def __init__(self) -> None:
+        self.entered = False
+        self.cancelled = False
+        self.cleanup_finished = False
+        self.cleanup_cancels = 0
+        self.release = asyncio.Event()
+
+    def tool_catalogue(self, *, allow_side_effects, delegated_tools=None):
+        return ()
+
+    async def invoke(self, profile, request):
+        self.entered = True
+        if request.progress_callback is not None:
+            request.progress_callback("tool_start", "shell: long command", True)
+        try:
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            # Cleanup of its own that keeps waiting through further
+            # cancellation, exactly like a Provider still tearing its call
+            # down: only this test's release lets it return.
+            while not self.release.is_set():
+                try:
+                    await asyncio.shield(self.release.wait())
+                except asyncio.CancelledError:
+                    self.cleanup_cancels += 1
+                    continue
+            self.cleanup_finished = True
+            raise
+        return StageResponse(
+            data={"message": "unreachable"},
+            provider=profile.engine,
+            model=profile.model,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_that_never_returns_cannot_hold_the_turn(
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wall clock ends the Turn even when cancellation cleanup hangs."""
+
+    monkeypatch.setattr(
+        her_interfaces, "CANCELLED_STAGE_TEARDOWN_GRACE_S", 0.2, raising=False
+    )
+    provider = _HangingCleanupProvider()
+    runtime = _runtime(tmp_path, provider)
+
+    result = await asyncio.wait_for(
+        runtime.run_turn(
+            "Check the mail",
+            "request-hanging-cleanup",
+            turn_budget=TurnBudget(max_tool_calls=60, max_wall_seconds=0.2),
+        ),
+        timeout=5,
+    )
+
+    assert provider.cancelled is True
+    assert provider.cleanup_finished is False, "this test is about unfinished cleanup"
+    assert result.terminal_state is TerminalState.STOPPED
+    assert result.error == REASON_WALL_BUDGET
+    assert result.ledger["terminal_reason"] == REASON_WALL_BUDGET
+
+    # Releasing the leftover cleanup only keeps the test loop tidy.
+    provider.release.set()
+    await asyncio.sleep(0.05)
+
+
+# --------------------------------------------------------------------------- #
+# Round 3: a deferred final receipt is not a delivery
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_budget_message_is_not_reported_as_delivered(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """The HASHI transport defers the final lane, so the caller still sends it."""
+
+    async def router_accepts(event) -> bool:
+        del event
+        return True
+
+    delivery = _AdapterDelivery(router_accepts, allow_immediate_response=False)
+    runtime = _budget_runtime(tmp_path, delivery)
+
+    result = await runtime.run_turn(
+        "Check the mail",
+        "request-deferred",
+        turn_budget=TurnBudget(max_tool_calls=2, max_wall_seconds=600.0),
+    )
+
+    assert result.terminal_state is TerminalState.STOPPED
+    assert result.error == REASON_TOOL_BUDGET
+    assert result.final_already_delivered is False
 
 # HASHI-Fingerprint: hfp_9af53b6aecd34d4297e0ef695c0b0347
