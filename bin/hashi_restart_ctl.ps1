@@ -7,6 +7,9 @@ param(
     [string]$CodeRoot,
     [string]$Python,
     [string]$TaskUserId,
+    # Optional principal (usually the Remote service account) that may start the
+    # fixed definitions without being able to edit them.
+    [string]$TriggerUserId,
     [string]$InstanceId,
     [string]$RuntimeDataRoot = $env:HASHI_DATA_ROOT,
     [string]$OperationId,
@@ -261,6 +264,63 @@ function Grant-FixedTaskReadAccess {
     throw "Read delegation verification failed for fixed task '$Name'"
 }
 
+function Grant-FixedTaskTriggerAccess {
+    param([string]$Name, [string]$UserId)
+
+    if (-not $UserId) { return }
+    $UserSid = if ($UserId -match '^S-1-') {
+        [Security.Principal.SecurityIdentifier]::new($UserId)
+    } else {
+        [Security.Principal.NTAccount]::new($UserId).Translate(
+            [Security.Principal.SecurityIdentifier]
+        )
+    }
+    # Trigger, not edit: the delegated mask is read plus execute. A supervisor
+    # service account must be able to start the fixed definition while remaining
+    # unable to rewrite its command line or point it at another home.
+    $TriggerMask = 0x1200A9
+    $Scheduler = New-Object -ComObject 'Schedule.Service'
+    $Scheduler.Connect()
+    $Task = $Scheduler.GetFolder('\').GetTask($Name)
+    $Security = [Security.AccessControl.RawSecurityDescriptor]::new(
+        $Task.GetSecurityDescriptor(7)
+    )
+    foreach ($Ace in $Security.DiscretionaryAcl) {
+        if ($Ace -is [Security.AccessControl.CommonAce] -and
+            $Ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
+            $Ace.SecurityIdentifier -eq $UserSid -and
+            ($Ace.AccessMask -band $TriggerMask) -eq $TriggerMask) {
+            return
+        }
+    }
+    if ($null -eq $Security.DiscretionaryAcl) {
+        throw "Missing access control list for fixed task '$Name'"
+    }
+    $TriggerAce = [Security.AccessControl.CommonAce]::new(
+        [Security.AccessControl.AceFlags]::None,
+        [Security.AccessControl.AceQualifier]::AccessAllowed,
+        $TriggerMask, $UserSid, $false, $null
+    )
+    $Index = 0
+    while ($Index -lt $Security.DiscretionaryAcl.Count -and
+           -not $Security.DiscretionaryAcl[$Index].IsInherited) { $Index++ }
+    $Security.DiscretionaryAcl.InsertAce($Index, $TriggerAce)
+    $Task.SetSecurityDescriptor(
+        $Security.GetSddlForm([Security.AccessControl.AccessControlSections]::Access),
+        16
+    )
+    $Verified = [Security.AccessControl.RawSecurityDescriptor]::new(
+        $Task.GetSecurityDescriptor(7)
+    )
+    foreach ($Ace in $Verified.DiscretionaryAcl) {
+        if ($Ace -is [Security.AccessControl.CommonAce] -and
+            $Ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed -and
+            $Ace.SecurityIdentifier -eq $UserSid -and
+            ($Ace.AccessMask -band $TriggerMask) -eq $TriggerMask) { return }
+    }
+    throw "Trigger delegation verification failed for fixed task '$Name'"
+}
+
 function Assert-FixedTaskHome {
     param($Task, [string]$Name)
     if ($null -eq $Task) { return }
@@ -356,6 +416,8 @@ switch ($Action) {
     "register" {
         Register-FixedRuntimeTask
         Register-FixedRestartTask
+        Grant-FixedTaskTriggerAccess -Name $RuntimeTaskName -UserId $TriggerUserId
+        Grant-FixedTaskTriggerAccess -Name $TaskName -UserId $TriggerUserId
     }
     "ensure" {
         $RuntimeTask = Get-ScheduledTask -TaskName $RuntimeTaskName -ErrorAction SilentlyContinue
@@ -380,6 +442,8 @@ switch ($Action) {
             }
             Grant-FixedTaskReadAccess -Name $TaskName -UserId $Task.Principal.UserId
         }
+        Grant-FixedTaskTriggerAccess -Name $RuntimeTaskName -UserId $TriggerUserId
+        Grant-FixedTaskTriggerAccess -Name $TaskName -UserId $TriggerUserId
     }
     "precheck" {
         $FixedTasks = Assert-FixedRestartConfiguration

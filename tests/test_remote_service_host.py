@@ -2,7 +2,8 @@
 
 The installer registers ``remote/service.py`` with the Service Control Manager.
 These tests cover the pieces that do not need a real service database: argument
-transport, the ready/stop handshake and the failure a silent exit must report.
+transport, the ready/stop handshake, the pre-ready stop that must cancel a
+start, and the failure a silent exit must report.
 """
 from __future__ import annotations
 
@@ -13,12 +14,24 @@ import threading
 
 import pytest
 
+import remote.main as main_module
 from remote import service
 from remote.main import HashiRemoteApplication
 
 
 def _encoded(arguments: list[str]) -> str:
     return base64.b64encode(json.dumps(arguments).encode("utf-8")).decode("ascii")
+
+
+def _wait_until(predicate, timeout=5.0) -> None:
+    async def _poll():
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not predicate():
+            if asyncio.get_running_loop().time() > deadline:
+                raise AssertionError("condition did not settle in time")
+            await asyncio.sleep(0.02)
+
+    return _poll()
 
 
 def test_service_entrypoint_requires_an_installed_name_and_home():
@@ -60,11 +73,12 @@ async def test_serve_reports_ready_and_stops_the_application(monkeypatch):
     seen: dict[str, object] = {}
     exited = threading.Event()
 
-    def fake_remote(arguments, *, stop_event=None):
+    def fake_remote(arguments, *, stop_event=None, ready_event=None):
         seen["arguments"] = arguments
         seen["stop_event"] = stop_event
         # A real Remote keeps running until the service host asks it to stop.
-        assert stop_event is not None
+        assert stop_event is not None and ready_event is not None
+        ready_event.set()  # the listener is up
         while not stop_event.wait(0.01):
             pass
         exited.set()
@@ -79,8 +93,7 @@ async def test_serve_reports_ready_and_stops_the_application(monkeypatch):
         task = asyncio.ensure_future(
             serve(r"C:\hashi-test", stopped=stopped, on_ready=ready.set)
         )
-        await asyncio.sleep(0.05)
-        assert ready.is_set()
+        await _wait_until(ready.is_set)
         stopped.set()
         await task
 
@@ -91,8 +104,100 @@ async def test_serve_reports_ready_and_stops_the_application(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_ready_is_published_only_once_the_application_listens(monkeypatch):
+    # An installed service that reports RUNNING while Remote is still loading
+    # hides a start that never accepts a peer.
+    listening = threading.Event()
+
+    def fake_remote(arguments, *, stop_event=None, ready_event=None):
+        assert listening.wait(10)
+        ready_event.set()
+        while not stop_event.wait(0.01):
+            pass
+        return 0
+
+    monkeypatch.setattr(service, "remote_main", fake_remote)
+    ready = threading.Event()
+    stopped = asyncio.Event()
+
+    async def drive():
+        serve = service.build_serve(["--hashi-root", r"C:\hashi-test"])
+        task = asyncio.ensure_future(
+            serve(r"C:\hashi-test", stopped=stopped, on_ready=ready.set)
+        )
+        await asyncio.sleep(0.3)
+        assert not ready.is_set()  # still initialising: SCM stays in START_PENDING
+        listening.set()
+        await _wait_until(ready.is_set)
+        stopped.set()
+        await task
+
+    await asyncio.wait_for(drive(), timeout=15)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_before_ready_cancels_the_start(monkeypatch):
+    # SCM can send STOP while the application is still reading its instance.
+    # The start must be cancelled inside the application instead of publishing
+    # a listener for a stop that was already requested.
+    arrived = threading.Event()
+    seen: dict[str, object] = {}
+
+    def fake_remote(arguments, *, stop_event=None, ready_event=None):
+        seen["stop_event"] = stop_event
+        arrived.set()
+        while not stop_event.wait(0.01):
+            pass  # initialising; never reports listening
+        return 0
+
+    monkeypatch.setattr(service, "remote_main", fake_remote)
+    stopped = asyncio.Event()
+    published: list[str] = []
+
+    async def drive():
+        serve = service.build_serve(["--hashi-root", r"C:\hashi-test"])
+        task = asyncio.ensure_future(
+            serve(r"C:\hashi-test", stopped=stopped, on_ready=lambda: published.append("ready"))
+        )
+        await _wait_until(arrived.is_set)
+        stopped.set()
+        await task
+
+    await asyncio.wait_for(drive(), timeout=10)
+    assert published == []
+    assert seen["stop_event"].is_set()
+
+
+@pytest.mark.asyncio
+async def test_initialisation_is_cancelled_before_the_runtime_claim(tmp_path, monkeypatch):
+    application = HashiRemoteApplication(hashi_root=tmp_path, use_tls=False)
+    claims: list[dict] = []
+    monkeypatch.setattr(
+        main_module,
+        "_load_instance_info",
+        lambda *args, **kwargs: {
+            "instance_id": "STOPPED-EARLY",
+            "workbench_port": 1,
+            "platform": "test",
+        },
+    )
+    monkeypatch.setattr(
+        main_module, "write_runtime_claim", lambda **kwargs: claims.append(kwargs)
+    )
+    # The stop lands exactly where the service test pauses: after the instance
+    # read, before anything is claimed or bound.
+    application._shutdown_event.set()
+    await asyncio.wait_for(application._run_async(), timeout=10)
+    assert claims == []
+    assert application._uvicorn_server is None
+
+
+@pytest.mark.asyncio
 async def test_serve_reports_an_unrequested_exit(monkeypatch):
-    monkeypatch.setattr(service, "remote_main", lambda arguments, *, stop_event=None: 7)
+    def fake_remote(arguments, *, stop_event=None, ready_event=None):
+        return 7
+
+    monkeypatch.setattr(service, "remote_main", fake_remote)
     stopped = asyncio.Event()
 
     async def drive():
@@ -102,6 +207,49 @@ async def test_serve_reports_an_unrequested_exit(monkeypatch):
     # SCM must see a failure, and the message must carry Remote's own status.
     with pytest.raises(RuntimeError, match="status 7"):
         await asyncio.wait_for(drive(), timeout=10)
+
+
+def test_a_starting_service_still_accepts_a_stop_control():
+    # SCM may cancel a start that is not serving yet. Advertising STOP only once
+    # RUNNING made that control invalid (error 1052), so startup could not be
+    # cancelled at all.
+    import ctypes
+    from ctypes import wintypes
+
+    from orchestrator.permissions import windows_service as host_module
+
+    class NativeStatus(ctypes.Structure):
+        _fields_ = [
+            (name, wintypes.DWORD)
+            for name in (
+                "service_type",
+                "state",
+                "accepted",
+                "win32_exit_code",
+                "service_exit_code",
+                "checkpoint",
+                "wait_hint_ms",
+            )
+        ]
+
+    class Native:
+        def __init__(self):
+            self.reported = []
+
+        def SetServiceStatus(self, handle, pointer):
+            self.reported.append(pointer._obj)
+            return 1
+
+    api = object.__new__(host_module.WindowsServiceAPI)
+    api.native = Native()
+    api.status_type = NativeStatus
+    api.ctypes = ctypes
+    api.handle = 1
+
+    api.set_status(host_module.ServiceStatus(host_module.START_PENDING, 1, 30000))
+    assert api.native.reported[-1].accepted & 1  # SERVICE_ACCEPT_STOP
+    api.set_status(host_module.ServiceStatus(host_module.RUNNING))
+    assert api.native.reported[-1].accepted & 1
 
 
 def test_application_run_follows_an_external_stop_without_signal_handlers(

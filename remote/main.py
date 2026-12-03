@@ -486,6 +486,9 @@ class HashiRemoteApplication:
         self._log_backup_count = max(1, int(log_backup_count))
 
         self._shutdown_event = threading.Event()
+        # Set once the HTTP listener actually accepts work. An installed Windows
+        # service must not report RUNNING earlier than that.
+        self._ready_event: Optional[threading.Event] = None
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._discoveries: list = []
         self._registry: Optional[PeerRegistry] = None
@@ -704,6 +707,18 @@ class HashiRemoteApplication:
             target=follow, name="remote-service-stop", daemon=True
         ).start()
 
+    def _stop_requested_before_start(self) -> bool:
+        """Report whether a stop arrived before this instance owned the port.
+
+        A Windows service can receive STOP while Remote is still reading its
+        instance identity. Starting anyway would publish a runtime claim and
+        open the listener for a stop that was already requested.
+        """
+        if not self._shutdown_event.is_set():
+            return False
+        logger.info("Stop requested during startup — Remote will not claim or listen")
+        return True
+
     async def _run_async(self) -> None:
         instance_info = _load_instance_info(
             self._hashi_root,
@@ -711,6 +726,8 @@ class HashiRemoteApplication:
             display_name=self._display_name_override,
             workbench_port=self._workbench_port_override,
         )
+        if self._stop_requested_before_start():
+            return
         instance_id = instance_info["instance_id"]
         self._instance_id = str(instance_id or "").strip().upper()
         workbench_port = instance_info["workbench_port"]
@@ -932,8 +949,17 @@ class HashiRemoteApplication:
         logger.info("Server starting on %s:%d %s",
                     self._host, self._port, "(TLS)" if ssl_certfile else "(plain HTTP)")
 
+        if self._shutdown_event.is_set():
+            # A stop that arrived while components were built must not be able
+            # to start a fresh listener that ignores it.
+            self._uvicorn_server.should_exit = True
+        serve_task = asyncio.create_task(self._uvicorn_server.serve())
+        while not serve_task.done() and not self._uvicorn_server.started:
+            await asyncio.sleep(0.02)
+        if self._uvicorn_server.started and self._ready_event is not None:
+            self._ready_event.set()
         try:
-            await self._uvicorn_server.serve()
+            await serve_task
         finally:
             if self._exchange_transport is not None:
                 await self._exchange_transport.stop()
@@ -1118,14 +1144,22 @@ class HashiRemoteApplication:
             "discovery": self._discovery_status(),
         }
 
-    def run(self, *, stop_event: threading.Event | None = None) -> int:
+    def run(
+        self,
+        *,
+        stop_event: threading.Event | None = None,
+        ready_event: threading.Event | None = None,
+    ) -> int:
         """Run until interrupted, or until ``stop_event`` is set.
 
         ``run`` is decoupled from OS signals in two ways. An installed Windows
         service starts on an SCM callback thread where signal handlers cannot
         be installed, so it passes a ``stop_event`` that the service host sets
-        from its STOP control.
+        from its STOP control. It also passes ``ready_event``, which is set only
+        once the listener is up, so SCM reports RUNNING for a Remote that can
+        actually answer.
         """
+        self._ready_event = ready_event
         self._setup_logging()
         if stop_event is None:
             self._setup_signals()
@@ -1144,12 +1178,14 @@ class HashiRemoteApplication:
             self.shutdown()
 
     def shutdown(self) -> None:
+        if self._uvicorn_server:
+            # A stop that arrived before the server object existed must still
+            # reach it once it does; otherwise the late listener runs on.
+            self._uvicorn_server.should_exit = True
         if self._shutdown_event.is_set():
             return
         self._shutdown_event.set()
         set_hashi_liveness_listener(None)
-        if self._uvicorn_server:
-            self._uvicorn_server.should_exit = True
         loop = None
         try:
             loop = asyncio.get_event_loop()

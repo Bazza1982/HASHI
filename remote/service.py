@@ -1,8 +1,11 @@
 """Run an installed Hashi Remote supervisor as a Windows service.
 
 ``bin/hashi_remote_ctl.ps1`` registers this entrypoint with the Service
-Control Manager (``LocalSystem``, ``Automatic``) so the supervisor starts at
-boot instead of waiting for an interactive logon.
+Control Manager (``NT AUTHORITY\\LocalService``, ``Automatic``) so the
+supervisor starts at boot instead of waiting for an interactive logon. The
+service account is deliberately not ``LocalSystem``: peer terminal commands and
+the LAN control API run under this account, so they must stay unprivileged and
+only the instance-bound fixed tasks (``RunLevel Highest``) elevate.
 
 The SCM plumbing is the repository's existing scheduler-independent host in
 ``orchestrator.permissions.windows_service``; no new service framework, binary
@@ -68,20 +71,38 @@ def build_serve(remote_args: list[str]):
         # Remote runs its own asyncio loop on a worker thread; the SCM host
         # owns this loop and translates its STOP control into ``stopped``.
         stop_event = threading.Event()
+        ready_event = threading.Event()
         running = asyncio.get_running_loop().run_in_executor(
-            None, lambda: remote_main(remote_args, stop_event=stop_event)
+            None,
+            lambda: remote_main(remote_args, stop_event=stop_event, ready_event=ready_event),
         )
-        on_ready()
         stopping = asyncio.ensure_future(stopped.wait())
-        await asyncio.wait({running, stopping}, return_when=asyncio.FIRST_COMPLETED)
-        if running.done():
+        try:
+            # SCM must not see RUNNING until Remote actually listens: an
+            # installed service that reports ready during model/socket setup
+            # hides a start that never accepts a peer. A STOP that arrives
+            # during this window cancels the start instead of letting it claim
+            # the runtime and open the listener behind a stop request.
+            while not (running.done() or stopped.is_set() or ready_event.is_set()):
+                await asyncio.sleep(0.02)
+            if ready_event.is_set() and not stopped.is_set():
+                on_ready()
+            if not running.done():
+                await asyncio.wait({running, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
             stopping.cancel()
+            # Startup is cancelled from here on: Remote polls this flag between
+            # initialisation steps and stops inside its own event loop.
+            stop_event.set()
+        try:
+            status = await running
+        except Exception as error:  # noqa: BLE001 - reported as an SCM failure
+            raise RuntimeError(f"Hashi Remote failed to start: {error}") from error
+        if not stopped.is_set():
             raise RuntimeError(
                 "Hashi Remote exited without a service stop request "
-                f"(status {running.result()})"
+                f"(status {status})"
             )
-        stop_event.set()
-        status = await running
         if status:
             raise RuntimeError(f"Hashi Remote stopped with status {status}")
 

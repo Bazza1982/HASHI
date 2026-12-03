@@ -507,10 +507,14 @@ python -m remote --hashi-root "$(pwd)" --no-tls --discovery lan
 .\bin\hashi_remote_ctl.ps1 doctor
 ```
 
-`Hashi Remote` is installed as a Windows service (`LocalSystem`, `Automatic`),
-so the supervisor starts at boot and is reachable before anyone logs on. One
-name still identifies each instance (for example `HashiRemote-hashi1`); pass
-`-TaskName` only when an explicit override is required.
+`Hashi Remote` is installed as a Windows service
+(`NT AUTHORITY\LocalService`, `Automatic`), so the supervisor starts at boot
+and is reachable before anyone logs on. The account is the low-privilege service
+account on purpose: peer terminal commands and the LAN control API inherit it,
+while the instance-bound fixed tasks keep `RunLevel Highest` as the only
+elevated path. One name still identifies each instance (for example
+`HashiRemote-hashi1`); pass `-TaskName` only when an explicit override is
+required.
 
 `register` and `enable` retire a previously installed logon-triggered task of
 the same name, so an upgraded host cannot end up with two supervisors competing
@@ -522,6 +526,7 @@ Verify a migration from the old logon task:
 
 ```powershell
 Get-Service HashiRemote-<instance-slug> | Select-Object Status,StartType
+(Get-CimInstance Win32_Service -Filter "Name='HashiRemote-<instance-slug>'").StartName
 Get-ScheduledTask -TaskName HashiRemote-<instance-slug> -ErrorAction SilentlyContinue
 ```
 

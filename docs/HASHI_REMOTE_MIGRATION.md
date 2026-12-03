@@ -128,9 +128,13 @@ Windows:
 ```
 
 Windows uses the same isolation rule with one supervisor name per instance
-(such as `HashiRemote-hashi1`), installed as a `LocalSystem`/`Automatic`
-Windows service. An explicit `-TaskName` still overrides the derived name, and
-`install`/`enable` retire a logon-triggered task left by an older installer.
+(such as `HashiRemote-hashi1`), installed as an
+`NT AUTHORITY\LocalService`/`Automatic` Windows service. The service account is
+deliberately not `LocalSystem`: generic terminal commands and the LAN control
+API inherit it, so they stay unprivileged, and only the instance-bound fixed
+tasks (`RunLevel Highest`) elevate. An explicit `-TaskName` still overrides the
+derived name, and `install`/`enable` retire a logon-triggered task left by an
+older installer.
 
 Keep the default `security.max_terminal_level: "L2_WRITE"`. Authenticated fixed
 start/restart/reboot are independent of generic terminal permission levels.

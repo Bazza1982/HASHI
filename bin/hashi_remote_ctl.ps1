@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Position = 0)]
     [ValidateSet("register", "enable", "disable", "unregister", "install", "uninstall", "start", "stop", "restart", "status", "logs", "command", "doctor")]
     [string]$Action = "status",
@@ -204,15 +204,19 @@ function Get-RemoteService {
 }
 
 function Get-RemoteServicePrincipal {
-    # New-Service installs LocalSystem unless -Credential is supplied. Naming
-    # that account here keeps the credential check and the SCM registration in
-    # agreement, and LocalSystem is the only identity that can run Remote
-    # before anyone logs on.
+    # Only a Windows service can start before somebody logs on. Its account must
+    # still stay below the operator's credentials: peer terminal commands and
+    # the LAN control API run as this account, so LocalSystem would hand them
+    # full machine authority. A built-in service account needs no stored
+    # password and is not a member of Administrators; the instance-bound fixed
+    # tasks keep RunLevel Highest as the only elevated path.
     return [PSCustomObject]@{
-        UserId = "NT AUTHORITY\SYSTEM"
-        Sid = "S-1-5-18"
+        UserId = "NT AUTHORITY\LocalService"
+        Sid = "S-1-5-19"
     }
 }
+
+$ServicePrincipal = Get-RemoteServicePrincipal
 
 function New-RemoteServiceCommandLine {
     if ((@($ArgsList | Select-Object -First 3) -join ' ') -ne '-B -m remote') {
@@ -269,11 +273,36 @@ function Register-HashiRemoteService {
         -StartupType Automatic `
         -DisplayName "HASHI Remote ($($SupervisorIdentity.instance_id))" `
         -Description "HASHI Remote LAN supervisor for instance $($SupervisorIdentity.instance_id). Starts at boot without an interactive logon." | Out-Null
+    # New-Service only expresses LocalSystem through -Credential, so the
+    # account is applied to the fresh registration and then read back: the
+    # identity peer commands actually inherit must be the intended one.
+    & sc.exe config $ServiceName 'obj=' ('"' + $ServicePrincipal.UserId + '"') 'password=' '""' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' was installed but its account change to '$($ServicePrincipal.UserId)' was rejected"
+    }
+    $Installed = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    $InstalledAccount = if ($null -ne $Installed) { [string]$Installed.StartName } else { "" }
+    if (-not $InstalledAccount.Equals($ServicePrincipal.UserId, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Remote service '$ServiceName' runs as '$InstalledAccount' instead of '$($ServicePrincipal.UserId)'"
+    }
     # Restart-on-failure parity with the retired task (one minute apart); SCM
     # accepts at most three actions per service.
     & sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Remote service '$ServiceName' was installed but its restart policy was rejected"
+    }
+    # The SCM host reports a failed start as SERVICE_STOPPED with a nonzero exit
+    # status. SCM only runs the actions above for that kind of exit when
+    # non-crash failures are enabled for the service.
+    & sc.exe failureflag $ServiceName 1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' was installed but its non-crash failure policy was rejected"
+    }
+    $FailureFlag = Get-ItemProperty `
+        -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" `
+        -Name FailureActionsOnNonCrashFailures -ErrorAction SilentlyContinue
+    if ($null -eq $FailureFlag -or [int]$FailureFlag.FailureActionsOnNonCrashFailures -ne 1) {
+        throw "Remote service '$ServiceName' would not restart after a reported start failure"
     }
 }
 
@@ -304,7 +333,7 @@ function Register-HashiRemoteSupervisor {
     $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
     # The Remote supervisor runs as LocalSystem so it can start before logon;
     # the fixed actuator tasks keep the operator identity in $ResolvedPrincipal.
-    Protect-RemoteCredentialAccess -Principal (Get-RemoteServicePrincipal)
+    Protect-RemoteCredentialAccess -Principal $ServicePrincipal
     if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
         try {
             & $RestartController ensure `
@@ -312,6 +341,7 @@ function Register-HashiRemoteSupervisor {
                 -CodeRoot $CodeRoot `
                 -Python $Python `
                 -TaskUserId $ResolvedPrincipal.UserId `
+                -TriggerUserId $ServicePrincipal.Sid `
                 -InstanceId $SupervisorIdentity.instance_id
         } catch {
             throw "Fixed instance lifecycle setup failed: $($_.Exception.Message)"
@@ -324,7 +354,7 @@ function Register-HashiRemoteSupervisor {
     if (Remove-RemoteLegacyTask) {
         Write-Host "Removed logon-triggered Remote task '$TaskName'"
     }
-    Write-Host "Registered Remote service '$ServiceName' (LocalSystem, Automatic)"
+    Write-Host "Registered Remote service '$ServiceName' ($($ServicePrincipal.UserId), Automatic)"
     Write-Host $CommandPreview
 }
 
@@ -1429,9 +1459,10 @@ switch ($Action) {
     }
     "start" {
         $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
-        Protect-RemoteCredentialAccess -Principal (Get-RemoteServicePrincipal)
+        Protect-RemoteCredentialAccess -Principal $ServicePrincipal
         & $RestartController ensure -HashiRoot $HashiRoot -CodeRoot $CodeRoot `
-            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -InstanceId $SupervisorIdentity.instance_id
+            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -TriggerUserId $ServicePrincipal.Sid `
+            -InstanceId $SupervisorIdentity.instance_id
         Start-RemoteSupervisor
         Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
     }
@@ -1440,9 +1471,10 @@ switch ($Action) {
     }
     "restart" {
         $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
-        Protect-RemoteCredentialAccess -Principal (Get-RemoteServicePrincipal)
+        Protect-RemoteCredentialAccess -Principal $ServicePrincipal
         & $RestartController ensure -HashiRoot $HashiRoot -CodeRoot $CodeRoot `
-            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -InstanceId $SupervisorIdentity.instance_id
+            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -TriggerUserId $ServicePrincipal.Sid `
+            -InstanceId $SupervisorIdentity.instance_id
         Stop-RemoteSupervisor
         Start-RemoteSupervisor
         Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
