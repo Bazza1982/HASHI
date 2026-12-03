@@ -6688,3 +6688,175 @@ async def test_wipe_reports_unavailable_backend_when_rebuild_fails(tmp_path, mon
     assert len(replies) == 2
     assert "could not restart" in replies[1]
     assert "Wiped workspace for " not in replies[1]
+
+
+class _RecordingBudgetExecution:
+    """Managed execution that keeps the arguments the Adapter actually sent."""
+
+    recovery = None
+    resumed_unstarted = False
+
+    def __init__(self):
+        self.owner = _ParkOwner()
+        self.calls = []
+
+    def bind_provider(self, provider):
+        self.provider = provider
+
+    async def run(self, runtime, prompt, request_id, **arguments):
+        self.calls.append(dict(arguments))
+        return await runtime.run_turn(prompt, request_id, **arguments)
+
+
+@pytest.mark.asyncio
+async def test_managed_permission_turn_receives_the_task_budget(tmp_path):
+    """A scheduled job under PAO must get the same ceiling as a direct turn."""
+
+    adapter, runtime, sections = await _fixed_closeout_adapter(tmp_path)
+    execution = _RecordingBudgetExecution()
+    runtime.permission_runs = _PermissionRuns(execution)
+
+    transport, _key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id="req-managed-budget",
+        message="Collect the overnight mail report",
+    )
+    from orchestrator.her_v2.request_policy import build_scheduler_request_context
+
+    runtime._request_meta_by_id["req-managed-budget"]["scheduler_context"] = (
+        build_scheduler_request_context(
+            {"id": "lulu-mail", "turn_budget": {"max_tool_calls": 2, "max_wall_seconds": 120}},
+            kind="cron",
+            trigger="scheduled",
+        )
+    )
+
+    response = await adapter.generate_response(transport, "req-managed-budget")
+
+    assert response.is_success is True
+    assert execution.calls, "the managed execution never ran"
+    budget = execution.calls[0]["turn_budget"]
+    assert budget is not None, "the managed path received no task budget"
+    assert budget.max_tool_calls == 2
+    assert budget.max_wall_seconds == 120.0
+    assert budget.task_id == "lulu-mail"
+
+
+class _HangingTeardownProvider(_DirectProvider):
+    """A stage call that never returns, and whose teardown outlives the grace."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = False
+        self.cancelled = False
+        self.cleanup_finished = False
+        self.cleanup_cancels = 0
+        self.release = asyncio.Event()
+
+    def bind_commentary_port(self, port):
+        self.commentary_port = port
+
+    def bind_turn_services(self, services):
+        self.turn_services = services
+
+    def bind_provider_context(self, **_kwargs):
+        return None
+
+    async def invoke(self, profile, request):
+        self.entered = True
+        try:
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            # Cleanup of its own that keeps waiting through further
+            # cancellation: only this test's release lets it return.
+            while not self.release.is_set():
+                try:
+                    await asyncio.shield(self.release.wait())
+                except asyncio.CancelledError:
+                    self.cleanup_cancels += 1
+                    continue
+            self.cleanup_finished = True
+            raise
+        raise AssertionError(f"unexpected stage: {request.stage}")
+
+
+@pytest.mark.asyncio
+async def test_a_budget_turn_stays_reachable_until_its_teardown_exits(
+    tmp_path, monkeypatch
+):
+    """A budget terminal must not hide a still-cancelling stage from the adapter."""
+
+    from orchestrator.her_v2 import interfaces as her_interfaces
+    from orchestrator.her_v2.request_policy import build_scheduler_request_context
+
+    monkeypatch.setattr(
+        her_interfaces, "CANCELLED_STAGE_TEARDOWN_GRACE_S", 0.2, raising=False
+    )
+    provider = _HangingTeardownProvider()
+    adapter, runtime, sections = await _fixed_closeout_adapter(
+        tmp_path, provider=provider
+    )
+    request_id = "req-budget-teardown"
+    transport, _key = _fixed_closeout_transport(
+        adapter,
+        runtime,
+        sections,
+        request_id=request_id,
+        message="Collect the overnight mail report",
+    )
+    runtime._request_meta_by_id[request_id]["scheduler_context"] = (
+        build_scheduler_request_context(
+            {
+                "id": "lulu-mail",
+                "turn_budget": {"max_tool_calls": 60, "max_wall_seconds": 0.2},
+            },
+            kind="cron",
+            trigger="scheduled",
+        )
+    )
+
+    # Shielded so a budget-path hang reports a timeout instead of wedging the
+    # loop; the release below then lets the leftover teardown exit.
+    turn = asyncio.create_task(adapter.generate_response(transport, request_id))
+    try:
+        response = await asyncio.wait_for(asyncio.shield(turn), timeout=10)
+
+        # The Run ends on its budget while the Provider teardown keeps
+        # unwinding: exactly the gap the ordinary entries must survive.
+        assert provider.entered is True
+        assert provider.cancelled is True
+        assert provider.cleanup_finished is False, "teardown exited too early"
+        assert response.stop_reason == "stopped"
+        assert request_id in adapter._active_runtimes, (
+            "the adapter dropped the only handle to the still-cancelling stage"
+        )
+
+        # The ordinary stop entry must still reach that stage.
+        assert adapter.interrupt_nowait("USER_STOP") >= 1
+        for _ in range(100):
+            if provider.cleanup_cancels:
+                break
+            await asyncio.sleep(0.01)
+        assert provider.cleanup_cancels >= 1, "the stop never reached the teardown"
+
+        # Shutdown stays bounded and must not lose the handle either.
+        await asyncio.wait_for(adapter.shutdown(), timeout=5)
+        assert provider.cleanup_finished is False
+        assert request_id in adapter._active_runtimes
+    finally:
+        # Never leave a teardown running, even when an assertion fails.
+        provider.release.set()
+        if not turn.done():
+            turn.cancel()
+        await asyncio.gather(turn, return_exceptions=True)
+
+    for _ in range(100):
+        if request_id not in adapter._active_runtimes:
+            break
+        await asyncio.sleep(0.01)
+    assert provider.cleanup_finished is True
+    assert request_id not in adapter._active_runtimes
+    assert adapter.interrupt_nowait("USER_STOP") == 0

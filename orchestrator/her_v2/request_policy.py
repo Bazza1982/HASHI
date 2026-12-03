@@ -64,11 +64,24 @@ def build_scheduler_request_context(
     task_id = str(job.get("id") or "").strip()
     if not task_id:
         raise ValueError("scheduled job id is required")
-    return {
+    context = {
         "kind": normalized_kind,
         "task_id": task_id,
         "trigger": normalized_trigger,
     }
+    # The task layer owns the convergence budget for an open-ended job: a job
+    # record may narrow or widen the defaults, and the engine only sees the
+    # resolved numbers for this request.
+    job_budget = job.get("turn_budget")
+    if isinstance(job_budget, Mapping):
+        for source_key, context_key in (
+            ("max_tool_calls", "turn_tool_budget"),
+            ("max_wall_seconds", "turn_wall_budget_s"),
+        ):
+            value = job_budget.get(source_key)
+            if value is not None:
+                context[context_key] = str(value)
+    return context
 
 
 def job_effort_policy(job: Mapping[str, Any]) -> dict[str, str]:
@@ -152,3 +165,4 @@ def resolve_request_effort(
         scheduler_task_id=task_id,
         scheduler_trigger=trigger,
     )
+# HASHI-Fingerprint: hfp_dfad392b752b40ddae8e90263a90bc40

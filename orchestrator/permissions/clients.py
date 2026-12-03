@@ -221,6 +221,10 @@ class RemoteRunExecutor:
         from orchestrator.permissions.host_protocol import unpack
         from orchestrator.permissions.continuation import PermissionPark
         from orchestrator.permissions.wire import decode
+        turn_budget = arguments.get("turn_budget")
+        budget_payload = (
+            turn_budget.as_dict() if hasattr(turn_budget, "as_dict") else None
+        )
         command = {
             "config": pack(runtime.config), "prompt": prompt, "request_id": request_id,
             "turn_id": binding.context.turn_id,
@@ -229,6 +233,7 @@ class RemoteRunExecutor:
             "request_mode": arguments.get("request_mode", "text"),
             "pcm_input": runtime.pcm_input, "skills_catalogue": list(runtime.skills_catalogue),
             "recovery": recovery,
+            "turn_budget": budget_payload,
         }
         try:
             response = await self._owner._client.call_async(

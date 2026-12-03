@@ -7,12 +7,17 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
+from .turn_budget import TurnBudgetTracker
+
 
 @dataclass
 class ProgressTracker:
     clock: Callable[[], float] = time.monotonic
     last_progress_at: float = field(init=False)
     _fingerprints: set[str] = field(default_factory=set, init=False)
+    # Task-layer budget, supplied per request by the scheduler. A turn without
+    # one keeps no ceiling at all.
+    budget: TurnBudgetTracker | None = None
 
     def __post_init__(self) -> None:
         self.last_progress_at = float(self.clock())
@@ -35,6 +40,19 @@ class ProgressTracker:
 
     def expired(self, timeout_s: float) -> bool:
         return self.idle_for() >= float(timeout_s)
+
+    def note_tool_call(self) -> None:
+        """Count one completed Tool call against the task-layer budget."""
+
+        if self.budget is not None:
+            self.budget.note_tool_call()
+
+    def budget_exhausted(self) -> str | None:
+        """Return the task-budget terminal reason, or ``None`` when unbudgeted."""
+
+        if self.budget is None:
+            return None
+        return self.budget.exhausted_reason()
 
 
 @dataclass
@@ -176,3 +194,4 @@ class ProviderActivityTracker:
             "foreground_cleanup": dict(self.foreground_cleanup) or None,
             "last_event_kind": self.last_event_kind or None,
         }
+# HASHI-Fingerprint: hfp_ddbb2d42fca44af1ad4e7cf0e2c4c246

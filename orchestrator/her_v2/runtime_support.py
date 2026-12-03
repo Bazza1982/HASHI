@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Mapping
 
 from orchestrator.flexible_backend_registry import HER_V3_ENGINE
@@ -29,6 +30,7 @@ from .presentation import (
     RequiredMessageValidationError,
     RequiredUserMessage,
 )
+from .turn_budget import TurnBudget, budget_limited_message
 
 if TYPE_CHECKING:
     from .runtime import _TurnState
@@ -356,6 +358,13 @@ class RuntimeSupportMixin:
         detail: str = "",
         content: tuple[Mapping[str, Any], ...] = (),
     ) -> bool:
+        """Deliver one message and report whether it actually reached the user.
+
+        Acceptance is not delivery: the HASHI transport defers the final lane
+        to the final-response boundary, and callers that claim a terminal
+        message was already delivered must not skip that boundary.
+        """
+
         if kind in {"commentary", "draft"}:
             raise ValueError(
                 "raw commentary cannot use the workflow delivery boundary"
@@ -449,7 +458,7 @@ class RuntimeSupportMixin:
             if kind in {"acknowledgement", "draft", "clarification", "final"}:
                 progress_kind = "delivery" if delivered else "delivery_deferred"
                 state.progress.record(f"{progress_kind}:{kind}", text)
-        return accepted
+        return delivered
 
     async def _resolve_initial(
         self,
@@ -598,6 +607,59 @@ class RuntimeSupportMixin:
             terminal=TerminalState.STOPPED,
             text="",
             error=reason,
+        )
+
+    async def _budget_limited_result(
+        self,
+        state: _TurnState,
+        reason: str,
+        budget: TurnBudget,
+    ) -> TurnResult:
+        """Report an honestly incomplete turn that stopped at its task budget.
+
+        The Turn is *not* successful: it carries ``TerminalState.STOPPED``, the
+        budget reason as its terminal reason, and the same reason in the audit
+        log. The message states that the work is incomplete so nobody reads the
+        stop as completion.
+        """
+
+        message = budget_limited_message(budget, reason)
+        if not state.ledger.is_terminal:
+            try:
+                await self._transition(
+                    state,
+                    LifecycleState.STOPPED,
+                    terminal_reason=reason,
+                )
+            except AuditPersistenceError:
+                state.ledger.transition(LifecycleState.STOPPED, terminal_reason=reason)
+                self.ledger_store.save(state.ledger)
+        # The receipt decides: a rejected or deferred delivery must leave the
+        # terminal report to the existing caller path instead of claiming it.
+        delivered = False
+        with suppress(Exception):
+            delivered = bool(
+                await self._deliver(
+                    state,
+                    kind="final",
+                    text=message,
+                    event_id=f"{state.ledger.turn_id}:final",
+                    required=True,
+                    provenance="task_turn_budget",
+                    detail=(
+                        "terminal=turn_budget_exhausted; "
+                        f"task_id={budget.task_id or 'unknown'}; "
+                        f"max_tool_calls={budget.max_tool_calls}; "
+                        f"max_wall_seconds={int(budget.max_wall_seconds)}"
+                    ),
+                )
+            )
+        return self._result(
+            state,
+            terminal=TerminalState.STOPPED,
+            text=message,
+            error=reason,
+            final_already_delivered=delivered,
         )
 
     async def _error_result(

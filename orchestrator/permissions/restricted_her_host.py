@@ -24,6 +24,7 @@ from orchestrator.her_v2.audit import DurableAuditLog
 from orchestrator.her_v2.config import HERv2Config
 from orchestrator.her_v2.ledger import LedgerStore
 from orchestrator.her_v2.runtime import HERv2Runtime
+from orchestrator.her_v2.turn_budget import turn_budget_from_dict
 from orchestrator.permissions.continuation import PermissionPark
 from orchestrator.permissions.host_protocol import pack, unpack
 from orchestrator.permissions.host_provider import BrokeredProviderFactory
@@ -32,7 +33,7 @@ from orchestrator.permissions.remote_registry import BrokeredToolRegistry
 _FIELDS = frozenset({
     "config", "profiles", "tool_definitions", "privacy_level", "prompt", "request_id",
     "turn_id", "effort", "request_content", "request_mode", "pcm_input", "recovery",
-    "skills_catalogue",
+    "skills_catalogue", "turn_budget",
 })
 
 
@@ -155,6 +156,7 @@ async def run_command(command, *, client, scratch_root, emit, brokered_forensics
             command["prompt"], command["request_id"], turn_id=command["turn_id"],
             effort=command["effort"], request_content=command["request_content"],
             request_mode=command["request_mode"],
+            turn_budget=turn_budget_from_dict(command["turn_budget"]),
         )
         # The existing runtime schedules only a durable Meditation enqueue.
         # Let that enqueue reach its original owner before the disposable host

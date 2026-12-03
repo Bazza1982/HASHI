@@ -80,6 +80,13 @@ from .strategy_playbook import (
     load_strategy_playbook,
 )
 from .task_state import HERTaskState
+from .turn_budget import (
+    REASON_WALL_BUDGET,
+    TASK_BUDGET_REASONS,
+    TurnBudget,
+    TurnBudgetTracker,
+    budget_limited_message,
+)
 
 Validator = Callable[[StageResponse], Any]
 
@@ -312,6 +319,7 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
         turn_id: str | None = None,
         request_content: Mapping[str, Any] | None = None,
         request_mode: str = "text",
+        turn_budget: TurnBudget | None = None,
     ) -> TurnResult:
         prompt = str(request or "").strip()
         if not prompt:
@@ -342,15 +350,35 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
             ),
             request_content=normalized_request_content,
             attachment_manifest=manifest,
+            # A task-layer budget is honoured only when one is supplied; an
+            # ordinary turn keeps no ceiling of any kind.
+            progress=ProgressTracker(
+                budget=(
+                    TurnBudgetTracker(turn_budget)
+                    if turn_budget is not None
+                    else None
+                )
+            ),
         )
         self.ledger_store.save(ledger)
         self._controls[identity] = control
         current = asyncio.current_task()
         if current is not None:
             self._turn_tasks[identity] = current
+        # A Tool (or Provider call) that is still running never reaches the
+        # tool-completion boundary, so a scheduled job could outlive its
+        # wall budget inside one call. Arm the clock on the loop and stop
+        # through the same control boundary the user stop uses.
+        wall_timer = (
+            self._arm_wall_budget(state) if turn_budget is not None else None
+        )
         try:
             return await self._run_turn(state)
         except TurnStopped as exc:
+            if str(exc.reason) in TASK_BUDGET_REASONS and turn_budget is not None:
+                return await self._budget_limited_result(
+                    state, exc.reason, turn_budget
+                )
             return await self._stopped_result(state, exc.reason)
         except AuditPersistenceError as exc:
             if self.config.audit_failure_terminal is TerminalState.STOPPED:
@@ -391,7 +419,13 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
                 ),
             )
         finally:
-            self._controls.pop(identity, None)
+            if wall_timer is not None:
+                wall_timer.cancel()
+            # A cancelled teardown may still be unwinding: the control keeps
+            # its slot so stop_turn can still reach that stage.
+            control.retire_when_idle(
+                lambda: self._release_control(identity, control)
+            )
             self._turn_tasks.pop(identity, None)
             cleanup = getattr(self.provider, "cleanup_text_audio", None)
             if callable(cleanup):
@@ -400,12 +434,62 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
                     if inspect.isawaitable(cleanup_result):
                         await cleanup_result
 
+    def _arm_wall_budget(self, state: _TurnState):
+        """Stop a budgeted Turn when its task-layer wall clock expires.
+
+        A loop timer, not a Task, so arming and disarming never add a
+        scheduling point to a Turn that finishes inside its budget.
+        """
+
+        tracker = state.progress.budget
+        if tracker is None:
+            return None
+        remaining_s = max(
+            0.0, float(tracker.budget.max_wall_seconds) - tracker.elapsed_s()
+        )
+
+        def _expire() -> None:
+            # A user stop keeps its own reason: never overwrite it.
+            if not state.control.stopped:
+                state.control.stop(REASON_WALL_BUDGET)
+
+        return asyncio.get_running_loop().call_later(remaining_s, _expire)
+
     async def stop_turn(self, turn_id: str, *, reason: str = "USER_STOP") -> bool:
         control = self._controls.get(str(turn_id))
         if control is None:
             return False
         control.stop(reason)
         return True
+
+    def _release_control(self, identity: str, control: TurnControl) -> None:
+        """Drop a finished Turn's slot unless a newer Turn took it over."""
+
+        if self._controls.get(identity) is control:
+            self._controls.pop(identity, None)
+
+    def retire_when_idle(self, release: Callable[[], None]) -> None:
+        """Hand an external slot back now, or once nothing is unwinding.
+
+        A Turn that ended on its budget may still have a stage cancelling in
+        the background. A caller that reaches executions only through its own
+        live-handle map must keep that handle exactly as long as such a stage
+        lives, so the existing stop and shutdown paths still reach it.
+        """
+
+        pending = tuple(self._controls.values())
+        if not pending:
+            release()
+            return
+        waiting = [len(pending)]
+
+        def _released() -> None:
+            waiting[0] -= 1
+            if waiting[0] == 0:
+                release()
+
+        for control in pending:
+            control.retire_when_idle(_released)
 
     def interrupt_nowait(self, reason: str = "USER_STOP") -> int:
         """Signal live turns and provider children from the control lane."""
