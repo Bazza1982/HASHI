@@ -73,7 +73,7 @@ checkout to `main`; `/hashideploy force` is human-owner-only, preserves local
 work in a stash and a backup ref, and still runs every gate. See
 [source preparation and adoption](HASHI_SOURCE_RELEASE_CLOSURE.md).
 
-Owner-only `/autoupdate [HHMM HHMM|off]` (instance-wide) lets the instance
+Owner-only `/autoupdate [HHMM|HH:MM HHMM|HH:MM|off]` (instance-wide) lets the instance
 upgrade itself inside a daily window, reusing those same entry points rather
 than adding a second upgrade path: inside the window, when the scheduler's own
 next start leaves at least 15 minutes free and no Agent is working, it runs the

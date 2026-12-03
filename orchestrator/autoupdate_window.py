@@ -108,19 +108,54 @@ FINISHED_STATUSES = frozenset(
 SKIP_AGENTS_BUSY = "agents_busy"
 SKIP_NO_IDLE_WINDOW = "no_idle_window"
 
+#: The windows people actually pick, in minutes.  The Telegram keyboard
+#: (:mod:`orchestrator.commands.autoupdate`) and the Workbench instance panel
+#: (:mod:`orchestrator.command_scopes`) both read this one list, so the two
+#: one-click surfaces cannot offer different times.
+PRESET_WINDOWS: tuple[tuple[str, int, int], ...] = (
+    ("night", 10, 5 * 60 + 30),
+    ("standard", 2 * 60, 5 * 60),
+    ("short", 3 * 60 + 30, 5 * 60),
+)
+
 
 # ── window arithmetic ────────────────────────────────────────────────────────
 
 
-def parse_hhmm(value: Any) -> int | None:
-    """Parse ``HHMM`` (three or four digits, local wall clock) to a minute.
+def _decimal_digits(text: str) -> bool:
+    """Is ``text`` made of digits ``int`` can actually read?
 
-    ``0010`` and ``010`` both mean 00:10; anything that is not a real time of
-    day is rejected instead of being clamped into one.
+    ``str.isdigit`` is true for ``²`` and other Unicode digits that ``int``
+    then refuses, which would turn a typo into a ``ValueError`` instead of the
+    usage hint.  ``str.isdecimal`` is true for exactly the digits ``int``
+    accepts, so a full-width ``０２００`` keeps working while ``²`` does not.
+    """
+
+    return bool(text) and text.isdecimal()
+
+
+def parse_hhmm(value: Any) -> int | None:
+    """Parse ``HHMM`` or ``HH:MM`` (local wall clock) to a minute.
+
+    ``0010``, ``010`` and ``00:10`` all mean 00:10; anything that is not a real
+    time of day is rejected instead of being clamped into one.
     """
 
     text = str(value or "").strip()
-    if not text.isdigit() or not 3 <= len(text) <= 4:
+    if ":" in text:
+        # ``03:30`` is the shape people type by hand.  A colon means the
+        # minutes are spelled out, so ``3:5`` stays invalid instead of quietly
+        # becoming 00:35.
+        head, _, tail = text.partition(":")
+        if not (
+            1 <= len(head) <= 2
+            and _decimal_digits(head)
+            and len(tail) == 2
+            and _decimal_digits(tail)
+        ):
+            return None
+        text = head.zfill(2) + tail
+    if not _decimal_digits(text) or not 3 <= len(text) <= 4:
         return None
     hours = int(text[:-2])
     minutes = int(text[-2:])
