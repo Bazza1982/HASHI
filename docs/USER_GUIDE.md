@@ -277,6 +277,19 @@ local Git checkout. It records the stash and recovery refs for local work.
 See [reboot receipts](HASHI_REBOOT_RECEIPTS.md) and
 [source preparation](HASHI_SOURCE_RELEASE_CLOSURE.md).
 
+### Set or inspect the automatic update window
+
+`/autoupdate` shows the current window, examples and the latest outcome. To
+save a window in the instance's configured timezone, enter
+`/autoupdate 02:00 05:00` (or `/autoupdate 0200 0500`). Telegram's status
+card and the Workbench instance command panel also offer presets.
+`/autoupdate off` turns off future automatic attempts.
+
+Before an automatic update, HASHI can move untracked checkout files outside
+the repository to a timestamped `_hashi_autoupdate_quarantine` directory.
+The batch's `manifest.txt` maps the original paths to their new locations.
+Tracked local changes still block the update, and nothing is moved in that case.
+
 For identity and recovery use `/version full` and the receipt for the exact
 instance. Package installation, source preparation and running-instance
 adoption are separate. See [upgrade and data preservation](INSTALL.md#stop-remove-upgrade-and-uninstall-safety).
