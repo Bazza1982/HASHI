@@ -18025,6 +18025,10 @@ class WorkbenchApiServer:
             result = await deliver_notice(
                 self.orchestrator or self, agent_id=agent_name, origin=origin,
                 text=escape(text), publication_id=publication_id, send_notice=send_runtime_notice,
+                # A Remote restart receipt arrives with a message_key through
+                # this origin branch; it is HASHI's own status line, not the
+                # relayed agent's answer, so it keeps the same category.
+                message_kind=_SYSTEM_RECEIPT_KIND if message_key else None,
             )
             return web.json_response({"ok": bool(result.get("sent")), "agent": agent_name,
                 "message_id": result.get("message_id"), "delivery": result},

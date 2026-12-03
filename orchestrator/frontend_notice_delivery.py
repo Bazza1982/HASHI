@@ -10,6 +10,7 @@ from orchestrator.frontend_projection import transport_text_component
 async def deliver_notice(
     kernel, *, agent_id, origin, text, publication_id, send_notice,
     recovery_category="command_result", recovery=False, original_at=None,
+    message_kind=None,
 ):
     """Retry publication/transport only, never the operation that produced it."""
     message = runtime_session.record_kernel_presentation_notice(
@@ -20,6 +21,7 @@ async def deliver_notice(
         origin=origin,
         recovery_category=recovery_category,
         original_at=original_at,
+        message_kind=message_kind,
     )
     if not message:
         return {"sent": False}
