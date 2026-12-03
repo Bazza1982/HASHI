@@ -841,6 +841,9 @@ class HashiRemoteApplication:
             token_snapshot.error,
         )
         await self._protocol_manager.start()
+        if self._stop_requested_before_start():
+            await self._withdraw_stopped_start()
+            return
 
         app = create_app(
             instance_info=instance_info,
@@ -882,6 +885,9 @@ class HashiRemoteApplication:
             local_capabilities=local_capabilities,
             hashi_state=str(initial_liveness.get("hashi_state") or "unknown"),
         )
+        if self._stop_requested_before_start():
+            await self._withdraw_stopped_start()
+            return
         write_live_endpoint(self._hashi_root, peer_self)
 
         # Start discovery/advertising
@@ -949,10 +955,11 @@ class HashiRemoteApplication:
         logger.info("Server starting on %s:%d %s",
                     self._host, self._port, "(TLS)" if ssl_certfile else "(plain HTTP)")
 
-        if self._shutdown_event.is_set():
-            # A stop that arrived while components were built must not be able
-            # to start a fresh listener that ignores it.
-            self._uvicorn_server.should_exit = True
+        if self._stop_requested_before_start():
+            # A stop that arrived while components were built must not bind a
+            # fresh listener that ignores it.
+            await self._withdraw_stopped_start()
+            return
         serve_task = asyncio.create_task(self._uvicorn_server.serve())
         while not serve_task.done() and not self._uvicorn_server.started:
             await asyncio.sleep(0.02)
@@ -963,6 +970,47 @@ class HashiRemoteApplication:
         finally:
             if self._exchange_transport is not None:
                 await self._exchange_transport.stop()
+            await self._withdraw_stopped_start()
+
+    async def _withdraw_stopped_start(self) -> None:
+        """Take back everything a cancelled start already published.
+
+        A STOP can arrive after ``shutdown()`` ran its own cleanup - for
+        example while the protocol layer or the TLS material was being
+        prepared - so the runtime claim, the live endpoint and any component
+        started afterwards have to be withdrawn here, in the application's own
+        event loop.
+        """
+        if not self._shutdown_event.is_set():
+            return
+        advertisement = self._advertisement_task
+        if advertisement is not None:
+            advertisement.cancel()
+            try:
+                await advertisement
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001 - a cancelled start must still finish
+                logger.debug("Advertisement failed while withdrawing a cancelled start: %s", exc)
+            self._advertisement_task = None
+        for discovery in self._discoveries:
+            try:
+                await discovery.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Discovery stop failed while withdrawing a cancelled start: %s", exc)
+        if self._protocol_manager is not None:
+            try:
+                await self._protocol_manager.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Protocol stop failed while withdrawing a cancelled start: %s", exc)
+        if self._exchange_transport is not None:
+            try:
+                await self._exchange_transport.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Exchange stop failed while withdrawing a cancelled start: %s", exc)
+        if self._instance_id:
+            remove_live_endpoint(self._hashi_root, self._instance_id)
+        remove_runtime_claim(self._hashi_root, os.getpid())
 
     async def _continuous_advertisement_loop(
         self,

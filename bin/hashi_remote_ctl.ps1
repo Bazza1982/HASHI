@@ -248,55 +248,67 @@ function New-RemoteServiceCommandLine {
     return ('"' + $Python + '" ' + ($Quoted -join ' '))
 }
 
-function Register-HashiRemoteService {
-    if (-not (Test-Path -LiteralPath $ServiceEntry -PathType Leaf)) {
-        throw "Missing Remote service entrypoint: $ServiceEntry"
+function Get-RemoteServiceDefinition {
+    # Snapshot the registration that is about to be replaced. SCM cannot patch
+    # the image path of an installed service in place, so a failed
+    # re-registration must be able to put the previous, working definition
+    # back instead of leaving the host without a supervisor.
+    $Instance = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    if ($null -eq $Instance) {
+        return $null
     }
-    $CommandLine = New-RemoteServiceCommandLine
-    if ($null -ne (Get-RemoteService)) {
-        # SCM cannot change the image path of an installed service in place, and
-        # an upgrade moves the interpreter. Re-registration therefore replaces
-        # the registration instead of patching SCM registry state.
-        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-        & sc.exe delete $ServiceName | Out-Null
-        for ($Attempt = 0; $Attempt -lt 40; $Attempt++) {
-            if ($null -eq (Get-RemoteService)) { break }
-            Start-Sleep -Milliseconds 250
-        }
-        if ($null -ne (Get-RemoteService)) {
-            throw "Could not replace Remote service '$ServiceName': the previous registration is still marked for deletion"
-        }
+    $StartupType = switch ([string]$Instance.StartMode) {
+        "Auto" { "Automatic" }
+        "Manual" { "Manual" }
+        default { "Disabled" }
     }
-    New-Service `
-        -Name $ServiceName `
-        -BinaryPathName $CommandLine `
-        -StartupType Automatic `
-        -DisplayName "HASHI Remote ($($SupervisorIdentity.instance_id))" `
-        -Description "HASHI Remote LAN supervisor for instance $($SupervisorIdentity.instance_id). Starts at boot without an interactive logon." | Out-Null
-    # New-Service only expresses LocalSystem through -Credential, so the
-    # account is applied to the fresh registration and then read back: the
-    # identity peer commands actually inherit must be the intended one.
-    & sc.exe config $ServiceName 'obj=' ('"' + $ServicePrincipal.UserId + '"') 'password=' '""' | Out-Null
+    return [PSCustomObject]@{
+        PathName = [string]$Instance.PathName
+        StartName = [string]$Instance.StartName
+        StartupType = $StartupType
+    }
+}
+
+function Remove-RemoteServiceDefinition {
+    if ($null -eq (Get-RemoteService)) { return }
+    Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+    & sc.exe delete $ServiceName | Out-Null
+    for ($Attempt = 0; $Attempt -lt 40; $Attempt++) {
+        if ($null -eq (Get-RemoteService)) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "Could not replace Remote service '$ServiceName': the previous registration is still marked for deletion"
+}
+
+function Set-RemoteServiceAccount {
+    param([string]$UserId)
+    # New-Service only expresses LocalSystem, so the account is applied to the
+    # fresh registration and then read back: the identity peer terminal
+    # commands actually inherit must be the intended one.
+    & sc.exe config $ServiceName 'obj=' ('"' + $UserId + '"') 'password=' '""' | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "Remote service '$ServiceName' was installed but its account change to '$($ServicePrincipal.UserId)' was rejected"
+        throw "Remote service '$ServiceName' rejected the account '$UserId'"
     }
     $Installed = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
     $InstalledAccount = if ($null -ne $Installed) { [string]$Installed.StartName } else { "" }
-    if (-not $InstalledAccount.Equals($ServicePrincipal.UserId, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Remote service '$ServiceName' runs as '$InstalledAccount' instead of '$($ServicePrincipal.UserId)'"
+    if (-not $InstalledAccount.Equals($UserId, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Remote service '$ServiceName' runs as '$InstalledAccount' instead of '$UserId'"
     }
+}
+
+function Set-RemoteServiceRecovery {
     # Restart-on-failure parity with the retired task (one minute apart); SCM
     # accepts at most three actions per service.
     & sc.exe failure $ServiceName reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "Remote service '$ServiceName' was installed but its restart policy was rejected"
+        throw "Remote service '$ServiceName' rejected its restart policy"
     }
-    # The SCM host reports a failed start as SERVICE_STOPPED with a nonzero exit
-    # status. SCM only runs the actions above for that kind of exit when
+    # The SCM host reports a failed start as SERVICE_STOPPED with a nonzero
+    # exit status. SCM only runs the actions above for that kind of exit when
     # non-crash failures are enabled for the service.
     & sc.exe failureflag $ServiceName 1 | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "Remote service '$ServiceName' was installed but its non-crash failure policy was rejected"
+        throw "Remote service '$ServiceName' rejected its non-crash failure policy"
     }
     $FailureFlag = Get-ItemProperty `
         -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" `
@@ -304,6 +316,92 @@ function Register-HashiRemoteService {
     if ($null -eq $FailureFlag -or [int]$FailureFlag.FailureActionsOnNonCrashFailures -ne 1) {
         throw "Remote service '$ServiceName' would not restart after a reported start failure"
     }
+}
+
+function Set-RemoteServiceSidType {
+    # Every service carries its own SID (NT SERVICE\<name>), while all
+    # instances share the NT AUTHORITY\LocalService account. Delegating the
+    # fixed tasks to the service SID is what keeps two instances on one host
+    # unable to trigger each other's restart.
+    & sc.exe sidtype $ServiceName unrestricted | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' rejected its per-service SID"
+    }
+    $SidType = Get-ItemProperty `
+        -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" `
+        -Name ServiceSidType -ErrorAction SilentlyContinue
+    if ($null -eq $SidType -or [int]$SidType.ServiceSidType -ne 1) {
+        throw "Remote service '$ServiceName' has no per-service SID, so its fixed tasks cannot be delegated per instance"
+    }
+}
+
+function Get-RemoteTriggerSid {
+    # Only this instance's own service SID may start its fixed tasks: the
+    # shared account SID would also match a second instance on the same host.
+    if ($null -eq (Get-RemoteService)) {
+        return $ServicePrincipal.Sid
+    }
+    $Output = (& sc.exe showsid $ServiceName 2>&1 | Out-String)
+    if ($Output -match '(S-1-5-80(?:-\d+){5})') {
+        return $Matches[1]
+    }
+    throw "Could not read the service SID of '$ServiceName': $($Output.Trim())"
+}
+
+function Set-RemoteServiceStartMode {
+    param([ValidateSet("auto", "disabled")][string]$Mode)
+    $Expected = if ($Mode -eq "auto") { "Auto" } else { "Disabled" }
+    & sc.exe config $ServiceName start= $Mode | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Remote service '$ServiceName' rejected the start mode '$Mode'"
+    }
+    $Installed = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    $Observed = if ($null -ne $Installed) { [string]$Installed.StartMode } else { "" }
+    if (-not $Observed.Equals($Expected, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Remote service '$ServiceName' is '$Observed' instead of '$Expected'"
+    }
+}
+
+function Install-RemoteServiceDefinition {
+    if (-not (Test-Path -LiteralPath $ServiceEntry -PathType Leaf)) {
+        throw "Missing Remote service entrypoint: $ServiceEntry"
+    }
+    Remove-RemoteServiceDefinition
+    # Created disabled on purpose: until the account, the recovery policy and
+    # the per-service SID are all verified, nothing may start this definition
+    # at the next boot - least of all as the default LocalSystem account.
+    New-Service `
+        -Name $ServiceName `
+        -BinaryPathName (New-RemoteServiceCommandLine) `
+        -StartupType Disabled `
+        -DisplayName "HASHI Remote ($($SupervisorIdentity.instance_id))" `
+        -Description "HASHI Remote LAN supervisor for instance $($SupervisorIdentity.instance_id). Starts at boot without an interactive logon." | Out-Null
+    Set-RemoteServiceAccount -UserId $ServicePrincipal.UserId
+    Set-RemoteServiceRecovery
+    Set-RemoteServiceSidType
+}
+
+function Restore-RemoteServiceDefinition {
+    param($Previous)
+    # Best effort: a rejected replacement must not cost the host its previous
+    # supervisor, and it must never leave a bootable half-configured one.
+    Remove-RemoteServiceDefinition
+    if ($null -eq $Previous) { return }
+    New-Service `
+        -Name $ServiceName `
+        -BinaryPathName $Previous.PathName `
+        -StartupType $Previous.StartupType `
+        -DisplayName "HASHI Remote ($($SupervisorIdentity.instance_id))" `
+        -Description "HASHI Remote LAN supervisor for instance $($SupervisorIdentity.instance_id). Starts at boot without an interactive logon." | Out-Null
+    # New-Service already installs the default LocalSystem account, so only a
+    # different previous account needs an explicit (and password-less) change.
+    if ($Previous.StartName -and -not $Previous.StartName.Equals(
+        "NT AUTHORITY\LocalSystem", [StringComparison]::OrdinalIgnoreCase
+    )) {
+        Set-RemoteServiceAccount -UserId $Previous.StartName
+    }
+    Set-RemoteServiceRecovery
+    Set-RemoteServiceSidType
 }
 
 function Remove-RemoteLegacyTask {
@@ -331,26 +429,37 @@ function Start-RemoteSupervisor {
 function Register-HashiRemoteSupervisor {
     Ensure-LogDir
     $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
-    # The Remote supervisor runs as LocalSystem so it can start before logon;
+    # The Remote supervisor runs as LocalService so it can start before logon;
     # the fixed actuator tasks keep the operator identity in $ResolvedPrincipal.
     Protect-RemoteCredentialAccess -Principal $ServicePrincipal
-    if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
-        try {
-            & $RestartController ensure `
-                -HashiRoot $HashiRoot `
-                -CodeRoot $CodeRoot `
-                -Python $Python `
-                -TaskUserId $ResolvedPrincipal.UserId `
-                -TriggerUserId $ServicePrincipal.Sid `
-                -InstanceId $SupervisorIdentity.instance_id
-        } catch {
-            throw "Fixed instance lifecycle setup failed: $($_.Exception.Message)"
+    $Previous = Get-RemoteServiceDefinition
+    try {
+        Install-RemoteServiceDefinition
+        if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
+            try {
+                & $RestartController ensure `
+                    -HashiRoot $HashiRoot `
+                    -CodeRoot $CodeRoot `
+                    -Python $Python `
+                    -TaskUserId $ResolvedPrincipal.UserId `
+                    -TriggerUserId (Get-RemoteTriggerSid) `
+                    -InstanceId $SupervisorIdentity.instance_id
+            } catch {
+                throw "Fixed instance lifecycle setup failed: $($_.Exception.Message)"
+            }
         }
+        # Boot start is the last step: only a definition whose identity, crash
+        # recovery and per-instance delegation are all verified may come up.
+        Set-RemoteServiceStartMode -Mode auto
+    } catch {
+        $Failure = $_.Exception.Message
+        try {
+            Restore-RemoteServiceDefinition -Previous $Previous
+        } catch {
+            $Failure = "$Failure. Restoring the previous registration also failed: $($_.Exception.Message)"
+        }
+        throw "Remote service '$ServiceName' was not registered: $Failure"
     }
-    # The service image path carries the interpreter, the SCM entrypoint and
-    # Remote's own argv, so re-registration replaces it instead of patching SCM
-    # registry state in place.
-    Register-HashiRemoteService
     if (Remove-RemoteLegacyTask) {
         Write-Host "Removed logon-triggered Remote task '$TaskName'"
     }
@@ -1461,7 +1570,7 @@ switch ($Action) {
         $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
         Protect-RemoteCredentialAccess -Principal $ServicePrincipal
         & $RestartController ensure -HashiRoot $HashiRoot -CodeRoot $CodeRoot `
-            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -TriggerUserId $ServicePrincipal.Sid `
+            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -TriggerUserId (Get-RemoteTriggerSid) `
             -InstanceId $SupervisorIdentity.instance_id
         Start-RemoteSupervisor
         Wait-RemoteHealthAcceptance -EffectivePort (Get-RemotePort) | Out-Null
@@ -1473,7 +1582,7 @@ switch ($Action) {
         $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
         Protect-RemoteCredentialAccess -Principal $ServicePrincipal
         & $RestartController ensure -HashiRoot $HashiRoot -CodeRoot $CodeRoot `
-            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -TriggerUserId $ServicePrincipal.Sid `
+            -Python $Python -TaskUserId $ResolvedPrincipal.UserId -TriggerUserId (Get-RemoteTriggerSid) `
             -InstanceId $SupervisorIdentity.instance_id
         Stop-RemoteSupervisor
         Start-RemoteSupervisor

@@ -281,3 +281,131 @@ def test_application_run_follows_an_external_stop_without_signal_handlers(
         timer.cancel()
     assert handlers == []
     assert application._shutdown_event.is_set()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_at", ["protocol_start", "live_endpoint", "while_serving"])
+async def test_a_stop_after_the_runtime_claim_never_leaves_a_live_endpoint(
+    tmp_path, monkeypatch, stop_at,
+):
+    # A STOP can land after the runtime claim exists but before the listener
+    # accepts a peer. shutdown() has already run its own cleanup at that point,
+    # so a start that keeps going would republish the endpoint after it was
+    # removed - and then bind a listener for a stop that was already requested.
+    application = HashiRemoteApplication(hashi_root=tmp_path, use_tls=False)
+    claims: list[dict] = []
+    endpoints: list[str] = []
+    withdrawn: list[str] = []
+    component_stops: list[str] = []
+
+    class FakeTokenSnapshot:
+        state = "valid"
+        error = None
+        token = None
+        revision = "fixture"
+
+        def require_valid(self, _root):
+            return None
+
+    class FakeDiscovery:
+        backend_name = "test"
+
+        def __init__(self, **_kwargs):
+            pass
+
+        async def advertise(self, _peer):
+            return False
+
+        async def stop(self):
+            component_stops.append("discovery")
+
+        def get_status(self):
+            return {
+                "backend": "test",
+                "readiness": "degraded",
+                "advertising": False,
+                "browsing": False,
+            }
+
+    class FakeProtocolManager:
+        def __init__(self, **_kwargs):
+            pass
+
+        def record_shared_token_config_state(self, _state, _error):
+            return None
+
+        def get_local_agent_directory_state(self):
+            return {"version": "fixture", "directory_state": "fresh"}
+
+        def reload_shared_token(self, _token):
+            return True
+
+        async def start(self):
+            if stop_at == "protocol_start":
+                application._shutdown_event.set()
+
+        async def stop(self):
+            component_stops.append("protocol")
+
+    monkeypatch.setattr(
+        main_module,
+        "_load_instance_info",
+        lambda *args, **kwargs: {
+            "instance_id": "STOPPED-ON-START",
+            "display_name": "Stopped On Start",
+            "hashi_version": "test",
+            "workbench_port": 1,
+            "platform": "test",
+        },
+    )
+    monkeypatch.setattr(
+        main_module,
+        "write_runtime_claim",
+        lambda **kwargs: claims.append(kwargs) or {"instance_id": "STOPPED-ON-START"},
+    )
+    monkeypatch.setattr(
+        main_module,
+        "remove_runtime_claim",
+        lambda *args, **kwargs: withdrawn.append("claim"),
+    )
+    monkeypatch.setattr(main_module, "remove_live_endpoint", lambda _root, iid: withdrawn.append(iid))
+    monkeypatch.setattr(main_module, "load_shared_token_snapshot", lambda *args, **kwargs: FakeTokenSnapshot())
+    class FakeServer:
+        started = False
+
+        def __init__(self, _config):
+            pass
+
+        async def serve(self):
+            self.started = True
+            if stop_at == "while_serving":
+                # The stop arrives once the listener accepts work, so no start
+                # barrier can see it: the exit path itself has to withdraw the
+                # endpoint and the claim the start published.
+                application._shutdown_event.set()
+
+    monkeypatch.setattr(main_module, "LanDiscovery", FakeDiscovery)
+    monkeypatch.setattr(main_module, "ProtocolManager", FakeProtocolManager)
+    monkeypatch.setattr(main_module.uvicorn, "Server", FakeServer)
+
+    def publish_endpoint(_root, peer):
+        endpoints.append(peer.instance_id)
+        if stop_at == "live_endpoint":
+            # The stop arrives once the endpoint is on disk, exactly the window
+            # between the claim and the listener.
+            application._shutdown_event.set()
+
+    monkeypatch.setattr(main_module, "write_live_endpoint", publish_endpoint)
+
+    await asyncio.wait_for(application._run_async(), timeout=30)
+
+    assert claims  # the claim existed before the stop landed
+    assert withdrawn == ["claim", "STOPPED-ON-START"] or withdrawn == ["STOPPED-ON-START", "claim"]
+    assert component_stops == ["discovery", "protocol"]
+    if stop_at == "protocol_start":
+        # Nothing was published, and no listener was even built.
+        assert endpoints == []
+        assert application._uvicorn_server is None
+    else:
+        assert endpoints == ["STOPPED-ON-START"]  # written, then withdrawn again
+        assert application._uvicorn_server is not None
+        assert application._uvicorn_server.started is (stop_at == "while_serving")

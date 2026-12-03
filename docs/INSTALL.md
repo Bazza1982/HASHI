@@ -522,6 +522,23 @@ for the same peer port. Both commands are idempotent: `register` replaces the
 exact service definition (for example after the runtime moved) and `enable`
 starts the service and waits for `/health` acceptance.
 
+Registration is two-phase on purpose. The definition is created `Disabled` and
+only switched to `Automatic` once the account, the crash-recovery policy and the
+per-instance delegation have all been read back from the SCM. A rejected step
+therefore cannot leave a bootable registration behind, and on a host that already
+ran a supervisor the previous definition is restored instead of being lost.
+
+Every instance delegates its fixed tasks to its own service SID
+(`NT SERVICE\HashiRemote-<instance-slug>`), never to the shared
+`NT AUTHORITY\LocalService` account: several instances on one host run under the
+same account, so only the service SID can express "this supervisor may start this
+instance's restart task". Check it with:
+
+```powershell
+sc.exe showsid HashiRemote-<instance-slug>
+sc.exe qsidtype HashiRemote-<instance-slug>   # SERVICE_SID_TYPE: UNRESTRICTED
+```
+
 Verify a migration from the old logon task:
 
 ```powershell
