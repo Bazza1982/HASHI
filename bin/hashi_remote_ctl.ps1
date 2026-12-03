@@ -300,11 +300,8 @@ function New-RemoteServiceCommandLine {
 }
 
 function Get-RemoteServiceDefinition {
-    # Snapshot the registration that is about to be replaced. SCM cannot patch
-    # the image path of an installed service in place, so a failed
-    # re-registration must be able to put the previous, working definition
-    # back instead of leaving the host without a supervisor.
-    $Instance = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+    # Preserve the installed definition and running state before replacement.
+    $Instance = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
     if ($null -eq $Instance) {
         return $null
     }
@@ -317,6 +314,7 @@ function Get-RemoteServiceDefinition {
         PathName = [string]$Instance.PathName
         StartName = [string]$Instance.StartName
         StartupType = $StartupType
+        WasRunning = [string]$Instance.State -eq "Running"
     }
 }
 
@@ -699,16 +697,15 @@ function Set-RemoteServiceStartMode {
 }
 
 function Install-RemoteServiceDefinition {
-    if (-not (Test-Path -LiteralPath $ServiceEntry -PathType Leaf)) {
-        throw "Missing Remote service entrypoint: $ServiceEntry"
-    }
+    param([Parameter(Mandatory = $true)][string]$CommandLine)
+
     Remove-RemoteServiceDefinition
     # Created disabled on purpose: until the account, the recovery policy and
     # the per-service SID are all verified, nothing may start this definition
     # at the next boot - least of all as the default LocalSystem account.
     New-Service `
         -Name $ServiceName `
-        -BinaryPathName (New-RemoteServiceCommandLine) `
+        -BinaryPathName $CommandLine `
         -StartupType Disabled `
         -DisplayName "HASHI Remote ($($SupervisorIdentity.instance_id))" `
         -Description "HASHI Remote LAN supervisor for instance $($SupervisorIdentity.instance_id). Starts at boot without an interactive logon." | Out-Null
@@ -760,7 +757,34 @@ function Restore-RemoteServiceDefinition {
     Set-RemoteServiceSidType
     # Boot start comes last here too: nothing may start this definition until
     # every setting above has been read back.
+    if ($Previous.WasRunning) {
+        Set-RemoteServiceStartMode -Mode manual
+        Start-Service -Name $ServiceName -ErrorAction Stop
+        # The Remote service host reports Running once its listener is ready.
+        if ([string](Get-RemoteService).Status -ne "Running") {
+            throw "The previous Remote service did not return to Running in SCM"
+        }
+    }
     Set-RemoteServiceStartMode -Mode (ConvertTo-RemoteStartMode -StartupType $Previous.StartupType)
+}
+
+function Restore-RemoteServiceAfterFailure {
+    param($Previous)
+
+    try {
+        Restore-RemoteServiceDefinition -Previous $Previous
+    } catch {
+        $Failure = $_.Exception.Message
+        $Leftover = Get-RemoteService
+        if ($null -eq $Leftover) {
+            return " Restoring the previous registration also failed: $Failure. No Remote service definition is left behind."
+        }
+        return " Restoring the previous registration also failed: $Failure. Remote service '$ServiceName' is left '$($Leftover.StartType)' ($($Leftover.Status))."
+    }
+    if ($Previous.WasRunning) {
+        return " The previous service definition was restored and the service is running in SCM."
+    }
+    return ""
 }
 
 function Remove-RemoteLegacyTask {
@@ -786,13 +810,12 @@ function Start-RemoteSupervisor {
 }
 
 function Register-HashiRemoteSupervisor {
-    param($LegacyTask, [switch]$Activate)
+    param($Previous, $LegacyTask, [switch]$Activate)
 
     Ensure-LogDir
     $ResolvedPrincipal = Resolve-RemoteTaskPrincipal
     # The Remote supervisor runs as LocalService so it can start before logon;
     # the fixed actuator tasks keep the operator identity in $ResolvedPrincipal.
-    $Previous = Get-RemoteServiceDefinition
     # A switch keeps the previous supervisor registered until the new one answers
     # /health, so that supervisor's own principal has to keep reading the
     # credential it is still running on.
@@ -801,18 +824,28 @@ function Register-HashiRemoteSupervisor {
         (Test-Path -LiteralPath (Join-Path $HashiRoot "secrets.json") -PathType Leaf)) {
         throw "Could not preserve credential access for the logon-triggered Remote task '$TaskName'"
     }
+    if (-not (Test-Path -LiteralPath $ServiceEntry -PathType Leaf)) {
+        throw "Missing Remote service entrypoint: $ServiceEntry"
+    }
+    $CommandLine = New-RemoteServiceCommandLine
+    $PreflightBeforeInstall = $Activate -and $null -ne $Previous
+    if ($PreflightBeforeInstall) {
+        # The SID is stable across replacement of a service with the same name.
+        # Grant the normal runtime access and check the interpreter while the
+        # old definition is still available to serve requests.
+        $ServiceSid = Get-RemoteServiceSid
+        Set-RemoteRuntimeAccess -Sid $ServiceSid
+        Assert-RemoteServiceInterpreter -Sid $ServiceSid
+    }
+
     try {
-        # The definition is installed before anything is granted: credentials and
-        # the runtime directory scope belong to this instance's own service SID,
-        # never to the account SID every instance on this host shares.
-        Install-RemoteServiceDefinition
+        Install-RemoteServiceDefinition -CommandLine $CommandLine
         $InstancePrincipal = Get-RemoteRuntimePrincipal -ResolvedPrincipal $ResolvedPrincipal
-        Set-RemoteRuntimeAccess -Sid $InstancePrincipal.Sid
-        if ($Activate) {
-            # Before anything is switched, and before the credential DACL is
-            # touched: a service that cannot read its interpreter never reaches
-            # /health, and the fallback must not pay for that discovery.
-            Assert-RemoteServiceInterpreter -Sid $InstancePrincipal.Sid
+        if (-not $PreflightBeforeInstall) {
+            Set-RemoteRuntimeAccess -Sid $InstancePrincipal.Sid
+            if ($Activate) {
+                Assert-RemoteServiceInterpreter -Sid $InstancePrincipal.Sid
+            }
         }
         Protect-RemoteCredentialAccess -Principal $InstancePrincipal -PreserveSid @($LegacyPrincipalSid)
         if (Test-Path -LiteralPath $RestartController -PathType Leaf) {
@@ -834,20 +867,8 @@ function Register-HashiRemoteSupervisor {
         Set-RemoteServiceStartMode -Mode $Mode
     } catch {
         $Failure = $_.Exception.Message
-        try {
-            Restore-RemoteServiceDefinition -Previous $Previous
-        } catch {
-            $Failure = "$Failure. Restoring the previous registration also failed: $($_.Exception.Message)"
-            # Report what the SCM was left with: a definition that can still
-            # start at boot needs a person, one that cannot does not.
-            $Leftover = Get-RemoteServiceDefinition
-            $Failure = if ($null -eq $Leftover) {
-                "$Failure No Remote service definition is left behind."
-            } else {
-                "$Failure Remote service '$ServiceName' is left '$($Leftover.StartupType)'."
-            }
-        }
-        throw "Remote service '$ServiceName' was not registered: $Failure"
+        $Rollback = Restore-RemoteServiceAfterFailure -Previous $Previous
+        throw "Remote service '$ServiceName' was not registered: $Failure.$Rollback"
     }
     if (-not $Activate) {
         Write-Host "Registered Remote service '$ServiceName' ($($ServicePrincipal.UserId), Automatic)"
@@ -1922,8 +1943,9 @@ if ($Action -in @("register", "install", "enable", "disable", "unregister", "uni
 switch ($Action) {
     { $_ -in "register", "install", "enable" } {
         $LegacyTask = $ExistingTask
-        $Activate = $Action -eq "enable" -or $null -ne $LegacyTask
-        Register-HashiRemoteSupervisor -LegacyTask $LegacyTask -Activate:$Activate
+        $Previous = Get-RemoteServiceDefinition
+        $Activate = $Action -eq "enable" -or $null -ne $LegacyTask -or $Previous.WasRunning
+        Register-HashiRemoteSupervisor -Previous $Previous -LegacyTask $LegacyTask -Activate:$Activate
         if (-not $Activate) { break }
 
         $StartRequested = $false
@@ -1944,6 +1966,10 @@ switch ($Action) {
             if ($null -ne $LegacyTask) { $Retired = Remove-RemoteLegacyTask }
         } catch {
             $Failure = $_.Exception.Message
+            if ($Previous.WasRunning) {
+                $Rollback = Restore-RemoteServiceAfterFailure -Previous $Previous
+                throw "Remote service '$ServiceName' failed acceptance: $Failure.$Rollback"
+            }
             # A refused switch must not leave Remote down: stop the new
             # definition, keep it from booting, and start the old supervisor.
             try { Set-RemoteServiceStartMode -Mode manual } catch {

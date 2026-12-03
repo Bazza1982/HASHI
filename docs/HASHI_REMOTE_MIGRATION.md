@@ -135,6 +135,10 @@ derived name. When a matching logon-triggered task exists, `register`,
 stopping the task. They preserve the task registration and its credential grant
 until the new service passes instance-specific `/health` acceptance. A failed
 switch attempts to restart the task and reports whether it answered `/health`.
+For an already-running Windows service, the same commands check the interpreter
+before stopping the service. If the replacement fails after cutover begins,
+the controller restores the old service definition and verifies its running
+state in SCM.
 If the default Python uses a private user profile, see the
 [Windows installer instructions](INSTALL.md#windows-1) for the `-Python` option.
 

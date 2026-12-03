@@ -132,6 +132,7 @@ def _scm_doubles(*, reject_account=False, reject_account_calls=(), existing=None
             f"StartupType={_ps_string(state['startup_type'])};"
             f"StartMode={_ps_string(state['start_mode'])};"
             f"StartName={_ps_string(state['start_name'])};"
+            f"Status={_ps_string(state.get('status', 'Stopped'))};"
             "SidType=0;NonCrash=0;Sid="
             + _ps_string(state.get("sid", "S-1-5-80-1-1-1-1-1"))
             + "}"
@@ -144,13 +145,14 @@ def _scm_doubles(*, reject_account=False, reject_account_calls=(), existing=None
 $global:ScCalls = @()
 $global:NewServiceCalls = @()
 $global:RejectAccount = __REJECT__
+$global:ServiceEvents = @()
 $global:RejectAccountCalls = @(__REJECT_CALLS__)
 $global:AccountSetCalls = 0
 function Get-Service {
     param($Name, $ErrorAction)
     $State = $global:Services[$Name]
     if ($null -ne $State) {
-        [pscustomobject]@{ Name=$Name; Status='Stopped'; StartType=$State.StartupType; DisplayName='HASHI Remote' }
+        [pscustomobject]@{ Name=$Name; Status=$State.Status; StartType=$State.StartupType; DisplayName='HASHI Remote' }
     }
 }
 function New-Service {
@@ -163,6 +165,7 @@ function New-Service {
         StartupType = [string]$StartupType
         StartMode = $Mode
         StartName = 'NT AUTHORITY\\LocalSystem'
+        Status = 'Stopped'
         SidType = 0
         NonCrash = 0
         Sid = "S-1-5-80-$Sum-1111-2222-3333-4444"
@@ -174,8 +177,16 @@ function New-Service {
     }
 }
 function Set-Service { param($Name, $StartupType) }
-function Start-Service { param($Name) }
-function Stop-Service { param($Name, [switch]$Force, $ErrorAction) }
+function Start-Service {
+    param($Name, $ErrorAction)
+    $global:ServiceEvents += "start:$Name"
+    $global:Services[$Name].Status = 'Running'
+}
+function Stop-Service {
+    param($Name, [switch]$Force, $ErrorAction)
+    $global:ServiceEvents += "stop:$Name"
+    $global:Services[$Name].Status = 'Stopped'
+}
 function Start-Sleep { param([int]$Milliseconds) }
 function Get-CimInstance {
     param($ClassName, $Filter, $ErrorAction)
@@ -191,6 +202,7 @@ function Get-CimInstance {
         PathName = $State.PathName
         StartMode = $State.StartMode
         StartName = $State.StartName
+        State = $State.Status
     }
 }
 function Get-ItemProperty {
@@ -2244,11 +2256,29 @@ def _seed_credential(root, *extra_sids):
     return secrets
 
 
+def _running_remote_service(name):
+    return {
+        name: {
+            "path": r'"C:\old\python.exe" -B C:\old\remote\service.py',
+            "startup_type": "Automatic",
+            "start_mode": "Auto",
+            "start_name": r"NT AUTHORITY\LocalService",
+            "status": "Running",
+        }
+    }
+
+
 @pytest.mark.parametrize(
-    ("action", "denied"),
-    [("enable", False), ("register", False), ("install", False), ("enable", True)],
+    ("action", "denied", "running_service"),
+    [
+        ("enable", False, False), ("register", False, False),
+        ("install", False, False), ("enable", True, False),
+        ("enable", False, True), ("register", False, True), ("install", False, True),
+    ],
 )
-def test_migration_refuses_an_unusable_interpreter(tmp_path, service_readable_python, action, denied):
+def test_migration_refuses_an_unusable_interpreter(
+    tmp_path, service_readable_python, action, denied, running_service,
+):
     root = _enable_fixture(tmp_path, "SUPERVISOR-NOPY")
     secrets = _seed_credential(root, "S-1-5-20")
     previous_acl = _icacls(secrets)
@@ -2285,15 +2315,29 @@ def test_migration_refuses_an_unusable_interpreter(tmp_path, service_readable_py
             capture_output=True, text=True, check=True,
         )
     captured = tmp_path / "enable-nopy.json"
+    name = "HashiRemote-supervisor-nopy"
+    previous = _running_remote_service(name) if running_service else None
+    harness = (
+        _scm_doubles(existing=previous)
+        + "\nfunction Invoke-RestMethod { throw 'Health must not be requested before preflight' }\n"
+        if running_service
+        else _switch_harness(
+            root, instance_id="SUPERVISOR-NOPY",
+            principal=r"NT AUTHORITY\NETWORK SERVICE", health="ready",
+        )
+    )
     result = _powershell(f"""
-{_switch_harness(root, instance_id='SUPERVISOR-NOPY', principal='NT AUTHORITY\\NETWORK SERVICE', health='ready')}
+{harness}
 $Failure = ''
 try {{
     & {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} {action} -HashiRoot {_ps_string(root)} -Python {_ps_string(interpreter)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -NoTls -Port 18999
 }} catch {{
     $Failure = $_.Exception.Message
 }}
-[pscustomobject]@{{ Failure=$Failure; Events=$global:Events; Registered=$global:Services }} |
+[pscustomobject]@{{
+    Failure=$Failure; Events=$global:Events; Registered=$global:Services
+    Created=$global:NewServiceCalls; ServiceEvents=$global:ServiceEvents
+}} |
     ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(captured)}
 if ($Failure) {{ exit 3 }}
 """)
@@ -2306,9 +2350,52 @@ if ($Failure) {{ exit 3 }}
     assert inaccessible.lower() in failure.lower(), failure
     # Nothing was switched: the supervisor that still works kept running and no
     # half-installed definition is left bootable.
-    assert state["Events"] == [], state["Events"]
-    assert not state["Registered"], state["Registered"]
+    assert not state["Events"], state["Events"]
+    if running_service:
+        assert state["ServiceEvents"] == []
+        assert state["Created"] == []
+        restored = state["Registered"][name]
+        assert restored["PathName"] == previous[name]["path"]
+        assert restored["StartMode"] == "Auto"
+        assert restored["Status"] == "Running"
+    else:
+        assert not state["Registered"], state["Registered"]
     assert _icacls(secrets) == previous_acl
+
+
+@pytest.mark.parametrize("rejected_at", ["account", "health"])
+def test_refused_upgrade_restores_a_running_service(tmp_path, service_readable_python, rejected_at):
+    root = _enable_fixture(tmp_path, "SUPERVISOR-RUNNING")
+    name = "HashiRemote-supervisor-running"
+    previous = _running_remote_service(name)
+    captured = tmp_path / "running-rollback.json"
+    rejected_calls = (1,) if rejected_at == "account" else ()
+    result = _powershell(f"""
+$ErrorActionPreference = 'Stop'
+{_scm_doubles(existing=previous, reject_account_calls=rejected_calls)}
+function Invoke-RestMethod {{ throw 'candidate health refused' }}
+$Failure = ''
+try {{
+    & {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} enable -HashiRoot {_ps_string(root)} -Python {_ps_string(service_readable_python)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -NoTls -Port 18999
+}} catch {{
+    $Failure = $_.Exception.Message
+}}
+[pscustomobject]@{{ Failure=$Failure; Registered=$global:Services; Events=$global:ServiceEvents }} |
+    ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(captured)}
+if ($Failure) {{ exit 3 }}
+""")
+
+    assert result.returncode == 3, (result.returncode, result.stderr)
+    state = json.loads(captured.read_text(encoding="utf-8-sig"))
+    reason = "rejected the account" if rejected_at == "account" else "candidate health refused"
+    assert reason in state["Failure"], state["Failure"]
+    restored = state["Registered"][name]
+    assert restored["PathName"] == previous[name]["path"]
+    assert restored["StartName"] == previous[name]["start_name"]
+    assert restored["StartMode"] == previous[name]["start_mode"]
+    assert restored["Status"] == "Running"
+    assert state["Events"][-1] == f"start:{name}"
+    assert "running in SCM" in state["Failure"]
 
 
 def test_a_refused_switch_keeps_the_previous_supervisor_credential_access(

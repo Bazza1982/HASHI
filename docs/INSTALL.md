@@ -521,9 +521,13 @@ logon-triggered task exists. The task and its credential access are retained
 until the new service passes instance-specific `/health` acceptance. During
 acceptance the new service starts on `Manual`. On success it switches to
 `Automatic` and the old task is retired. On failure the new service is stopped
-and the old task is restarted. With no matching task, `register` and `install`
-prepare the service for automatic startup. `enable` also starts it and waits
-for acceptance.
+and the old task is restarted. With a running Windows service, all three
+commands keep it running through interpreter preflight, then require the new
+service to pass `/health`. If registration or acceptance fails after cutover
+begins, the controller restores the previous definition and start mode, starts
+it, and checks that SCM reports it running. With neither a running service nor
+a matching task, `register` and `install` prepare automatic startup. `enable`
+also starts the service and waits for acceptance.
 
 Registration is two-phase on purpose. The definition is created `Disabled` and
 only switched to `Automatic` once the account, the crash-recovery policy and the
@@ -531,7 +535,7 @@ per-instance delegation have all been read back from the SCM. A rejected step
 therefore cannot leave a bootable registration behind, and on a host that already
 ran a supervisor the previous definition is restored instead of being lost.
 
-Before stopping the logon task, Windows checks the interpreter's effective
+Before stopping an existing supervisor, Windows checks the interpreter's effective
 read and execute access using the `LocalService` service logon token and the
 instance service SID. The check covers the launcher, virtual environment
 configuration, base interpreter and runtime DLLs, including explicit deny
