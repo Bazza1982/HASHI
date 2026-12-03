@@ -136,6 +136,15 @@ tasks (`RunLevel Highest`) elevate. An explicit `-TaskName` still overrides the
 derived name, and `install`/`enable` retire a logon-triggered task left by an
 older installer.
 
+Each service also carries its own SID (`NT SERVICE\<service name>`) and the fixed
+tasks delegate their trigger to that SID, so two instances on one host cannot
+start each other's tasks. Re-running `install` on a host registered by an older
+release withdraws the shared `LocalService` trigger grant it left on those tasks
+and keeps every other ACE. A host that still runs only the retired logon task
+has no instance SID and delegates nothing. If the SCM refuses a step while
+restoring the previous registration, the definition is left `Disabled` - it
+cannot start at boot - and the error names that state.
+
 Keep the default `security.max_terminal_level: "L2_WRITE"`. Authenticated fixed
 start/restart/reboot are independent of generic terminal permission levels.
 Windows setup prepares the fixed actuator during installation. For separate

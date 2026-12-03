@@ -117,7 +117,7 @@ def _stub_fixed_lifecycle_setup(root):
     )
 
 
-def _scm_doubles(*, reject_account=False, existing=None):
+def _scm_doubles(*, reject_account=False, reject_account_calls=(), existing=None):
     """PowerShell doubles for the SCM, CIM and service-key surface.
 
     The doubles keep one state record per service name so the tests can assert
@@ -144,6 +144,8 @@ def _scm_doubles(*, reject_account=False, existing=None):
 $global:ScCalls = @()
 $global:NewServiceCalls = @()
 $global:RejectAccount = __REJECT__
+$global:RejectAccountCalls = @(__REJECT_CALLS__)
+$global:AccountSetCalls = 0
 function Get-Service {
     param($Name, $ErrorAction)
     $State = $global:Services[$Name]
@@ -209,7 +211,11 @@ function sc.exe {
         'config' {
             $Index = [array]::IndexOf($Rest, 'obj=')
             if ($Index -ge 0) {
-                if ($global:RejectAccount) { $global:LASTEXITCODE = 5; return }
+                $global:AccountSetCalls += 1
+                if ($global:RejectAccount -or
+                    $global:RejectAccountCalls -contains $global:AccountSetCalls) {
+                    $global:LASTEXITCODE = 5; return
+                }
                 if ($null -ne $State) { $State.StartName = ([string]$Rest[$Index + 1]).Trim('"') }
             }
             $StartIndex = [array]::IndexOf($Rest, 'start=')
@@ -227,6 +233,8 @@ function sc.exe {
     $global:LASTEXITCODE = 0
 }
 """
+    ).replace(
+        "__REJECT_CALLS__", ",".join(str(call) for call in reject_account_calls)
     ).replace("__REJECT__", "$true" if reject_account else "$false")
 
 
@@ -1624,15 +1632,28 @@ try {{
     assert created[0]["StartupType"] == "Disabled"
     if had_previous:
         # Only the restored previous definition follows, and it is the one that
-        # was already working before the attempt.
-        assert [entry["StartupType"] for entry in created[1:]] == ["Automatic"]
+        # was already working before the attempt - rebuilt disabled first, then
+        # put back on its previous start mode (asserted through the SCM record
+        # below), so a refused rollback cannot leave it bootable.
+        assert [entry["StartupType"] for entry in created[1:]] == ["Disabled"]
         assert created[1]["PathName"] == previous_path
     else:
         assert len(created) == 1
-    assert not any(
-        call.startswith("config ") and call.split()[-1] == "auto"
-        for call in state["ScCalls"]
-    )
+    boot_calls = [
+        index
+        for index, call in enumerate(state["ScCalls"])
+        if call.startswith("config ") and call.split()[-1] == "auto"
+    ]
+    if had_previous:
+        # Exactly one boot-start switch, made by the rollback after it rebuilt
+        # the definition disabled and verified its account.
+        account_calls = [
+            index for index, call in enumerate(state["ScCalls"]) if "obj=" in call
+        ]
+        assert len(boot_calls) == 1
+        assert account_calls and boot_calls[0] > account_calls[-1]
+    else:
+        assert boot_calls == []
     registered = state["Registered"]
     if had_previous:
         # The previous working registration is back, untouched.
@@ -1643,6 +1664,204 @@ try {{
     else:
         # Nothing bootable is left behind on a fresh install.
         assert registered in ({}, None)
+
+
+@pytest.mark.parametrize(
+    "reject_calls, restored",
+    [
+        # Only the replacement is refused, so the previous LocalService/Auto
+        # registration has to come back exactly as it was.
+        ((1,), True),
+        # The account is refused during the rollback too. Whatever is left must
+        # not be able to start at boot.
+        ((1, 2), False),
+    ],
+)
+def test_a_refused_rollback_never_restores_a_bootable_local_system_registration(
+    tmp_path, reject_calls, restored,
+):
+    previous_path = '"C:\\old\\python.exe" -B C:\\old\\remote\\service.py'
+    root = _seed_supervisor_root(
+        tmp_path / "hashi rollback account", "SUPERVISOR-ROLLBACK"
+    )
+    previous = {
+        "HashiRemote-supervisor-rollback": {
+            "path": previous_path,
+            "startup_type": "Automatic",
+            "start_mode": "Auto",
+            "start_name": "NT AUTHORITY\\LocalService",
+            "sid": "S-1-5-80-11-22-33-44-55",
+        }
+    }
+    captured = tmp_path / "rollback.json"
+    result = _powershell(f"""
+$ErrorActionPreference = 'Stop'
+{_TASK_DOUBLES}
+{_scm_doubles(reject_account_calls={",".join(str(call) for call in reject_calls)}, existing=previous)}
+try {{
+    & {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} register -HashiRoot {_ps_string(root)} -Python {_ps_string(sys.executable)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE'
+}} catch {{
+    Write-Host "REGISTER-FAILED: $($_.Exception.Message)"
+}}
+[pscustomobject]@{{ Created=$global:NewServiceCalls; Registered=$global:Services; ScCalls=$global:ScCalls }} |
+    ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(captured)}
+""")
+
+    assert "REGISTER-FAILED" in result.stdout, result.stdout + result.stderr
+    state = json.loads(captured.read_text(encoding="utf-8-sig"))
+    created = state["Created"]
+    if isinstance(created, dict):
+        created = [created]
+    registered = state["Registered"]["HashiRemote-supervisor-rollback"]
+    assert created[0]["StartupType"] == "Disabled"
+    # The rollback rebuilds the previous definition disabled as well: recreating
+    # it with its old start mode would install it as LocalSystem until the
+    # account is applied, which is exactly the leftover this guards against.
+    assert [entry["StartupType"] for entry in created[1:]] == ["Disabled"]
+    assert created[1]["PathName"] == previous_path
+    if restored:
+        assert registered["StartName"] == "NT AUTHORITY\\LocalService"
+        assert registered["StartMode"] == "Auto"
+        assert any("start= auto" in call for call in state["ScCalls"])
+    else:
+        assert "left 'Disabled'" in result.stdout, result.stdout
+        assert registered["StartMode"] == "Disabled"
+        assert not any("start= auto" in call for call in state["ScCalls"])
+
+
+def test_a_migrated_host_withdraws_the_shared_trigger_grant(tmp_path):
+    # Hosts that ran the previous registration delegated every instance's fixed
+    # tasks to the shared LocalService account, so two instances on one host
+    # matched the same principal. The migration has to withdraw that ACE - and
+    # nothing else: other principals keep exactly the access they had.
+    root = _seed_supervisor_root(tmp_path / "hashi legacy grant", "LEGACY-GRANT")
+    other_principal = "S-1-5-21-1111-2222-3333-1001"
+    captured = tmp_path / "legacy-grant.json"
+    result = _powershell(f"""
+$ErrorActionPreference = 'Stop'
+{_TASK_DOUBLES}
+{_scm_doubles()}
+$Legacy = 'O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200A9;;;LS)(A;;0x1200A9;;;{other_principal})'
+$global:TaskSecurity['HashiRestart-legacy-grant'] = $Legacy
+$global:TaskSecurity['HashiRuntime-legacy-grant'] = $Legacy
+# The fixed tasks keep the operator identity, exactly as Resolve-RemoteTaskPrincipal
+# resolves it on a real host.
+$Operator = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+& {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} register -HashiRoot {_ps_string(root)} -Python {_ps_string(sys.executable)} -TaskUserId $Operator
+[pscustomobject]@{{
+    Registered=$global:Services;
+    TaskSecurity=$global:TaskSecurity;
+    Operator=$Operator
+}} |
+    ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(captured)}
+""")
+
+    assert result.returncode == 0, result.stderr
+    state = json.loads(captured.read_text(encoding="utf-8-sig"))
+    instance_sid = state["Registered"]["HashiRemote-legacy-grant"]["Sid"].lower()
+    security = {
+        name.lower(): descriptor.lower()
+        for name, descriptor in state["TaskSecurity"].items()
+    }
+    for task in ("hashirestart-legacy-grant", "hashiruntime-legacy-grant"):
+        descriptor = security[task]
+        assert f"0x1200a9;;;{instance_sid}" in descriptor
+        # The shared account SID may no longer trigger this instance's tasks.
+        assert "0x1200a9;;;ls" not in descriptor
+        # Everything else survives the migration untouched.
+        assert "fa;;;sy" in descriptor and "fa;;;ba" in descriptor
+        # One ACE withdrawn, one added: nothing else was rewritten.
+        assert descriptor.count("(a;;") == 4
+        assert f"0x1200a9;;;{other_principal.lower()}" in descriptor
+
+
+def test_a_legacy_task_host_passes_no_trigger_principal(tmp_path):
+    # A host that still runs only the retired logon task has no instance SID to
+    # delegate to. Re-granting the shared account there would restore exactly
+    # the widening the service migration removes, so nothing is delegated and
+    # the existing task ACL is left alone.
+    root = tmp_path / "hashi legacy trigger"
+    remote = root / "remote"
+    remote.mkdir(parents=True)
+    (root / "agents.json").write_text(
+        json.dumps({"global": {"instance_id": "SUPERVISOR-LEGACY-TRIGGER"}}),
+        encoding="utf-8",
+    )
+    shutil.copyfile(
+        ROOT / "remote/supervisor_identity.py", remote / "supervisor_identity.py"
+    )
+    (root / "bin").mkdir()
+    recorded = tmp_path / "trigger-arg.txt"
+    (root / "bin/hashi_restart_ctl.ps1").write_text(
+        "param($Action, $HashiRoot, $CodeRoot, $Python, $TaskUserId, $TriggerUserId)" + chr(10)
+        + "if ($Action -ne 'ensure') { throw 'Unexpected lifecycle operation' }" + chr(10)
+        + "Set-Content -LiteralPath '" + str(recorded) + "' -Value ([string]$TriggerUserId)" + chr(10),
+        encoding="utf-8",
+    )
+
+    def run(supervisor_service):
+        doubles = _scm_doubles(
+            existing=(
+                {
+                    "HashiRemote-supervisor-legacy-trigger": {
+                        "path": '"C:\\old\\python.exe" -B C:\\old\\remote\\service.py',
+                        "startup_type": "Automatic",
+                        "start_mode": "Auto",
+                        "start_name": "NT AUTHORITY\\LocalService",
+                        "sid": "S-1-5-80-77-88-99-11-22",
+                    }
+                }
+                if supervisor_service
+                else None
+            )
+        )
+        result = _powershell(f"""
+$ErrorActionPreference = 'Stop'
+{doubles}
+function Start-ScheduledTask {{ param($TaskName) }}
+function Start-Sleep {{ param([int]$Milliseconds) }}
+function Invoke-RestMethod {{
+    param($Method, $Uri, $TimeoutSec)
+    [pscustomobject]@{{
+        ok=$true; status='ready';
+        instance=[pscustomobject]@{{instance_id='SUPERVISOR-LEGACY-TRIGGER'}};
+        discovery=[pscustomobject]@{{
+            state='ready'; readiness='ready'; peer_count=1;
+            trusted_peer_count=1; trust_state='accepted';
+            backends=@([pscustomobject]@{{advertising=$true; browsing=$true}})
+        }}
+    }}
+}}
+& {_ps_string(ROOT / 'bin/hashi_remote_ctl.ps1')} start -HashiRoot {_ps_string(root)} -Python {_ps_string(sys.executable)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -NoTls
+""")
+        assert result.returncode == 0, result.stderr
+        return recorded.read_text(encoding="utf-8").strip()
+
+    assert run(supervisor_service=False) == ""
+    assert run(supervisor_service=True) == "S-1-5-80-77-88-99-11-22"
+
+    # And the delegated-nothing path really writes nothing: an empty trigger
+    # principal must leave the task ACL byte for byte as it was.
+    untouched_state = tmp_path / "untouched.json"
+    untouched = _powershell(f"""
+$ErrorActionPreference = 'Stop'
+{_TASK_DOUBLES}
+$global:TaskSecurity = @{{}}
+$global:TaskSecurityWrites = @()
+$Preset = 'O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;BA)'
+$global:TaskSecurity['HashiRestart-supervisor-legacy-trigger'] = $Preset
+$global:TaskSecurity['HashiRuntime-supervisor-legacy-trigger'] = $Preset
+& {_ps_string(ROOT / 'bin/hashi_restart_ctl.ps1')} register -HashiRoot {_ps_string(root)} -Python {_ps_string(sys.executable)} -TaskUserId 'NT AUTHORITY\\LOCAL SERVICE' -TriggerUserId ''
+[pscustomobject]@{{ TaskSecurity=$global:TaskSecurity; Writes=$global:TaskSecurityWrites.Count }} |
+    ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath {_ps_string(untouched_state)}
+""")
+    assert untouched.returncode == 0, untouched.stderr
+    observed = json.loads(untouched_state.read_text(encoding="utf-8-sig"))
+    # One write per task: the operator read delegation. A trigger grant would
+    # add a second write for each of them.
+    assert observed["Writes"] == 2
+    for descriptor in observed["TaskSecurity"].values():
+        assert "0x1200a9;;;ls" not in descriptor.lower()
 
 
 def test_two_instances_delegate_the_restart_to_their_own_service(tmp_path):

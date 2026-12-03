@@ -289,6 +289,12 @@ function Set-RemoteServiceAccount {
     if ($LASTEXITCODE -ne 0) {
         throw "Remote service '$ServiceName' rejected the account '$UserId'"
     }
+    Assert-RemoteServiceAccount -UserId $UserId
+}
+
+function Assert-RemoteServiceAccount {
+    param([string]$UserId)
+    # The SCM record is the authority, not the request that produced it.
     $Installed = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
     $InstalledAccount = if ($null -ne $Installed) { [string]$Installed.StartName } else { "" }
     if (-not $InstalledAccount.Equals($UserId, [StringComparison]::OrdinalIgnoreCase)) {
@@ -338,8 +344,12 @@ function Set-RemoteServiceSidType {
 function Get-RemoteTriggerSid {
     # Only this instance's own service SID may start its fixed tasks: the
     # shared account SID would also match a second instance on the same host.
+    # A host that still runs only the retired logon task has no instance SID to
+    # delegate to; handing out the shared account SID there would re-create the
+    # very widening this migration removes, so it delegates nothing and the
+    # existing task ACL is left exactly as it is.
     if ($null -eq (Get-RemoteService)) {
-        return $ServicePrincipal.Sid
+        return $null
     }
     $Output = (& sc.exe showsid $ServiceName 2>&1 | Out-String)
     if ($Output -match '(S-1-5-80(?:-\d+){5})') {
@@ -349,9 +359,20 @@ function Get-RemoteTriggerSid {
 }
 
 function Set-RemoteServiceStartMode {
-    param([ValidateSet("auto", "disabled")][string]$Mode)
-    $Expected = if ($Mode -eq "auto") { "Auto" } else { "Disabled" }
-    & sc.exe config $ServiceName start= $Mode | Out-Null
+    param([ValidateSet("auto", "manual", "disabled")][string]$Mode)
+    # sc.exe spells manual start 'demand'; a restored definition must come back
+    # with the mode it had, not with whichever mode is easiest to name.
+    $Requested = switch ($Mode) {
+        "auto" { "auto"; break }
+        "manual" { "demand"; break }
+        default { "disabled" }
+    }
+    $Expected = switch ($Mode) {
+        "auto" { "Auto"; break }
+        "manual" { "Manual"; break }
+        default { "Disabled" }
+    }
+    & sc.exe config $ServiceName start= $Requested | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "Remote service '$ServiceName' rejected the start mode '$Mode'"
     }
@@ -381,27 +402,50 @@ function Install-RemoteServiceDefinition {
     Set-RemoteServiceSidType
 }
 
+function ConvertTo-RemoteStartMode {
+    param([string]$StartupType)
+    switch ($StartupType) {
+        "Automatic" { return "auto" }
+        "Manual" { return "manual" }
+        default { return "disabled" }
+    }
+}
+
 function Restore-RemoteServiceDefinition {
     param($Previous)
     # Best effort: a rejected replacement must not cost the host its previous
     # supervisor, and it must never leave a bootable half-configured one.
     Remove-RemoteServiceDefinition
     if ($null -eq $Previous) { return }
+    # Rebuilt disabled for the same reason a fresh install is: the account and
+    # the recovery policy are verified before any start mode comes back. A
+    # rollback that SCM refuses halfway then leaves a definition it will not
+    # start at boot, instead of the default LocalSystem one that New-Service
+    # installs - the previous account is not restored by recreating the service.
     New-Service `
         -Name $ServiceName `
         -BinaryPathName $Previous.PathName `
-        -StartupType $Previous.StartupType `
+        -StartupType Disabled `
         -DisplayName "HASHI Remote ($($SupervisorIdentity.instance_id))" `
         -Description "HASHI Remote LAN supervisor for instance $($SupervisorIdentity.instance_id). Starts at boot without an interactive logon." | Out-Null
     # New-Service already installs the default LocalSystem account, so only a
     # different previous account needs an explicit (and password-less) change.
     if ($Previous.StartName -and -not $Previous.StartName.Equals(
         "NT AUTHORITY\LocalSystem", [StringComparison]::OrdinalIgnoreCase
+    ) -and -not $Previous.StartName.Equals(
+        "LocalSystem", [StringComparison]::OrdinalIgnoreCase
     )) {
         Set-RemoteServiceAccount -UserId $Previous.StartName
+    } elseif ($Previous.StartName) {
+        # The account above is only what New-Service defaults to; the restored
+        # definition has to keep the identity the SCM reported before.
+        Assert-RemoteServiceAccount -UserId $Previous.StartName
     }
     Set-RemoteServiceRecovery
     Set-RemoteServiceSidType
+    # Boot start comes last here too: nothing may start this definition until
+    # every setting above has been read back.
+    Set-RemoteServiceStartMode -Mode (ConvertTo-RemoteStartMode -StartupType $Previous.StartupType)
 }
 
 function Remove-RemoteLegacyTask {
@@ -457,6 +501,14 @@ function Register-HashiRemoteSupervisor {
             Restore-RemoteServiceDefinition -Previous $Previous
         } catch {
             $Failure = "$Failure. Restoring the previous registration also failed: $($_.Exception.Message)"
+            # Report what the SCM was left with: a definition that can still
+            # start at boot needs a person, one that cannot does not.
+            $Leftover = Get-RemoteServiceDefinition
+            $Failure = if ($null -eq $Leftover) {
+                "$Failure No Remote service definition is left behind."
+            } else {
+                "$Failure Remote service '$ServiceName' is left '$($Leftover.StartupType)'."
+            }
         }
         throw "Remote service '$ServiceName' was not registered: $Failure"
     }
