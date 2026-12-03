@@ -5,11 +5,14 @@ writing a provider-specific backend adapter: inbound messages are atomically
 written as ``message_<timestamp>_<id>.md`` files into a configured inbox
 directory, and the external agent replies asynchronously via Workbench Admin
 Notify (``POST /api/admin/notify`` with ``workbench_only: true``) or HChat.
+Delivery is silent: the inbox file is the receipt, so no acknowledgement
+bubble is posted back into the chat stream.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -23,7 +26,6 @@ from adapters.base import BackendCapabilities, BackendResponse, BaseBackend, Tok
 from adapters.stream_events import StreamCallback
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-_DEFAULT_ACK_TEMPLATE = "📥 Delivered to shadow inbox ({filename})."
 
 
 def _safe_id(value: str) -> str:
@@ -48,8 +50,7 @@ class ShadowInboxAdapter(BaseBackend):
     def __init__(self, agent_config, global_config, api_key: str = None):
         super().__init__(agent_config, global_config, api_key=api_key)
         self.inbox_dir = _resolve_inbox_dir(agent_config)
-        extra = dict(getattr(agent_config, "extra", {}) or {})
-        self.ack_template = str(extra.get("ack_text") or _DEFAULT_ACK_TEMPLATE)
+        self.logger = logging.getLogger(f"Backend.Shadow.{self.config.name}")
 
     def _define_capabilities(self) -> BackendCapabilities:
         return BackendCapabilities(
@@ -133,13 +134,12 @@ class ShadowInboxAdapter(BaseBackend):
                 pass
             raise
 
-        try:
-            ack_text = self.ack_template.format(filename=filename, agent=agent_name)
-        except Exception:
-            ack_text = _DEFAULT_ACK_TEMPLATE.format(filename=filename)
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        self.logger.info(
+            "Shadow inbox delivered %s for agent=%s", filename, agent_name
+        )
         return BackendResponse(
-            text=ack_text,
+            text="",
             duration_ms=duration_ms,
             is_success=True,
             stop_reason="shadow_inbox_delivered",

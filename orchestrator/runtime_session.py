@@ -2052,6 +2052,9 @@ def finish_request_from_listener(
             failure_state=failure_state,
             termination_reason=interrupt_reason if normal_discard else "",
             fencing_token=fencing_token,
+            # A shadow inbox hand-off is a silent file side effect: the Run
+            # still completes successfully, but publishes no chat Message.
+            silent_terminal=payload.get("shadow_inbox_delivered") is True,
         )
     except Exception as exc:
         # Validation and stale-writer failures occur before a new terminal can

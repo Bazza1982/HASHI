@@ -765,6 +765,14 @@ async def _process_single_item(runtime: Any, item: Any) -> None:
             await runtime_pipeline.handle_safe_voice_discard(
                 runtime, item, reason=response.stop_reason
             )
+        elif response.is_success and runtime_pipeline.is_shadow_inbox_delivery(
+            response
+        ):
+            # A shadow inbox hand-off is a file side effect, not a chat reply:
+            # settle it without an ack bubble or an empty-success error bubble.
+            await runtime_pipeline.handle_shadow_inbox_delivery(
+                runtime, item, response
+            )
         elif response.is_success and not has_deliverable_content:
             runtime._notify_right_brain_interrupted(
                 item,
