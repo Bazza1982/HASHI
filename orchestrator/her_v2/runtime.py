@@ -421,7 +421,11 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
         finally:
             if wall_timer is not None:
                 wall_timer.cancel()
-            self._controls.pop(identity, None)
+            # A cancelled teardown may still be unwinding: the control keeps
+            # its slot so stop_turn can still reach that stage.
+            control.retire_when_idle(
+                lambda: self._release_control(identity, control)
+            )
             self._turn_tasks.pop(identity, None)
             cleanup = getattr(self.provider, "cleanup_text_audio", None)
             if callable(cleanup):
@@ -457,6 +461,12 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
             return False
         control.stop(reason)
         return True
+
+    def _release_control(self, identity: str, control: TurnControl) -> None:
+        """Drop a finished Turn's slot unless a newer Turn took it over."""
+
+        if self._controls.get(identity) is control:
+            self._controls.pop(identity, None)
 
     def interrupt_nowait(self, reason: str = "USER_STOP") -> int:
         """Signal live turns and provider children from the control lane."""

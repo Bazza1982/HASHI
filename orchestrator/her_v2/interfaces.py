@@ -422,6 +422,9 @@ class TurnControl:
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     reason: str = ""
     _active_tasks: set[asyncio.Task] = field(default_factory=set)
+    _retire_callbacks: list[Callable[[], None]] = field(
+        default_factory=list, repr=False
+    )
     _thread_stop_event: threading.Event = field(
         default_factory=threading.Event,
         repr=False,
@@ -469,7 +472,22 @@ class TurnControl:
     async def wait_stopped(self) -> None:
         tasks = tuple(self._active_tasks)
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.wait(
+                tasks, timeout=float(CANCELLED_STAGE_TEARDOWN_GRACE_S)
+            )
+
+    def retire_when_idle(self, release: Callable[[], None]) -> None:
+        """Hand the Turn's slot back now, or once nothing is unwinding.
+
+        A cancelled stage that outlives the grace keeps its ownership slot, so
+        the existing stop path can still reach it; the slot is released when
+        that stage really finishes.
+        """
+
+        if not self._active_tasks:
+            release()
+            return
+        self._retire_callbacks.append(release)
 
     def _reap_stage(self, task: asyncio.Task[StageResponse]) -> None:
         """Release ownership of a finished stage without leaking its outcome."""
@@ -477,6 +495,11 @@ class TurnControl:
         self._active_tasks.discard(task)
         if not task.cancelled():
             task.exception()
+        if self._active_tasks:
+            return
+        pending, self._retire_callbacks = self._retire_callbacks, []
+        for release in pending:
+            release()
 
     async def _cancel_stage(self, task: asyncio.Task[StageResponse]) -> None:
         """Cancel a running stage and bound the wait for its teardown.
@@ -517,7 +540,10 @@ class TurnControl:
         finally:
             stop_wait.cancel()
             await asyncio.gather(stop_wait, return_exceptions=True)
-            self._active_tasks.discard(task)
+            # A teardown that outlives the grace keeps its ownership slot:
+            # dropping it here would discard the only handle able to stop it.
+            if task.done():
+                self._active_tasks.discard(task)
 
 
 StageValidator = Callable[[StageResponse], object]

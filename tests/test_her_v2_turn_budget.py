@@ -533,4 +533,64 @@ async def test_a_deferred_budget_message_is_not_reported_as_delivered(
     assert result.error == REASON_TOOL_BUDGET
     assert result.final_already_delivered is False
 
+# --------------------------------------------------------------------------- #
+# Round 4: a teardown that outlives the grace keeps its owner
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_a_lingering_teardown_stays_reachable_until_it_returns(
+    tmp_path: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Turn ends, yet the still-cancelling stage keeps a stop handle."""
+
+    monkeypatch.setattr(
+        her_interfaces, "CANCELLED_STAGE_TEARDOWN_GRACE_S", 0.2, raising=False
+    )
+    provider = _HangingCleanupProvider()
+    runtime = _runtime(tmp_path, provider)
+    turn_id = "turn-lingering-teardown"
+
+    result = await asyncio.wait_for(
+        runtime.run_turn(
+            "Check the mail",
+            "request-lingering-teardown",
+            turn_id=turn_id,
+            turn_budget=TurnBudget(max_tool_calls=60, max_wall_seconds=0.2),
+        ),
+        timeout=5,
+    )
+
+    # The Run ends on its budget even though its cleanup is still unwinding.
+    assert result.terminal_state is TerminalState.STOPPED
+    assert result.error == REASON_WALL_BUDGET
+    assert provider.cleanup_finished is False
+
+    # That unwinding stage keeps its owner: the existing stop path still
+    # reaches it instead of reporting an unknown Turn.
+    stop_reached_the_teardown = await runtime.stop_turn(
+        turn_id, reason="USER_STOP"
+    )
+    try:
+        assert stop_reached_the_teardown is True, "the Turn reported itself gone"
+        for _ in range(100):
+            if provider.cleanup_cancels:
+                break
+            await asyncio.sleep(0.01)
+        assert provider.cleanup_cancels >= 1, "the stop never reached the teardown"
+    finally:
+        # Never leave a teardown running, even when an assertion fails.
+        provider.release.set()
+
+    # Once it really returns, the Turn's slot is released.
+    for _ in range(100):
+        if turn_id not in runtime._controls:
+            break
+        await asyncio.sleep(0.01)
+    assert provider.cleanup_finished is True
+    assert turn_id not in runtime._controls
+    assert await runtime.stop_turn(turn_id) is False
+
+
 # HASHI-Fingerprint: hfp_9af53b6aecd34d4297e0ef695c0b0347
