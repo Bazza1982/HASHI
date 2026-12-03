@@ -1086,7 +1086,9 @@ async def _send_long_message_transport(
             not explicit_telegram_purpose(purpose)
             and not telegram_mirror_allowed_for_run(
                 runtime, request_id, frozen_route=frozen_route,
-                owner_id=frontend_owner_id,
+                # The owner resolved above also covers a Run whose metadata is
+                # gone: a thinking flush passes no frontend owner of its own.
+                owner_id=effective_owner,
             )
         ):
             await record_delivery("skipped", disposition="telegram_mirror_disabled")

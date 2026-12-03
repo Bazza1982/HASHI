@@ -326,10 +326,6 @@ def _legacy_source_id(source: str, chat_id: Any, metadata: Mapping[str, Any]) ->
         return "telegram"
     if surface == "tui":
         return "tui"
-    if chat_id not in (None, 0, "0", ""):
-        # Telegram command/media handlers retain many legacy source labels.
-        # Explicit API/HChat/internal cases above take precedence.
-        return "telegram"
     if surface in {
         "workbench",
         "backend-api",
@@ -338,7 +334,17 @@ def _legacy_source_id(source: str, chat_id: Any, metadata: Mapping[str, Any]) ->
         "session-api",
         "session_api",
     }:
+        # An explicit frontend Session keeps its own identity when the turn
+        # only borrows a Telegram chat id as a notification target (the
+        # synthesized network-auto-resume prompt does exactly that).  Letting
+        # the chat-id fallback below answer "telegram" froze a Telegram
+        # primary for a Workbench Run, which then stepped around
+        # ``/telegram off global``.
         return "api"
+    if chat_id not in (None, 0, "0", ""):
+        # Telegram command/media handlers retain many legacy source labels.
+        # Explicit API/HChat/internal cases above take precedence.
+        return "telegram"
     return "unknown"
 
 
