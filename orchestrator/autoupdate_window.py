@@ -33,7 +33,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -546,6 +545,20 @@ def read_head(root: Path | str) -> str:
 QUARANTINE_DIRNAME = "_hashi_autoupdate_quarantine"
 
 
+class QuarantineUnavailable(RuntimeError):
+    """Untracked litter could not be parked outside the checkout.
+
+    Parking is a prerequisite, not a best effort: an occupied destination, a
+    directory git will not enumerate, or a destination that cannot take an
+    atomic rename all leave the checkout dirty, so the run must stand down
+    with a receipt instead of upgrading over it.
+    """
+
+    def __init__(self, detail: str, record: dict[str, Any] | None = None) -> None:
+        super().__init__(detail)
+        self.record = record
+
+
 def _unused_name(path: Path) -> Path:
     """A sibling that does not exist yet: parking never overwrites."""
 
@@ -558,15 +571,63 @@ def _unused_name(path: Path) -> Path:
     raise FileExistsError(f"no free quarantine name for {path}")
 
 
+def _move_atomically(source: Path, parked: Path) -> None:
+    """Rename within one volume: a user file is never copied and then deleted."""
+
+    os.rename(source, parked)
+
+
+def _drop_empty_parking(destination: Path, target_dir: Path) -> None:
+    """Leave nothing behind when not one file could be parked."""
+
+    for base, _dirs, _files in os.walk(target_dir, topdown=False):
+        try:
+            Path(base).rmdir()
+        except OSError:
+            pass
+    try:
+        # Only an empty root is removed: another run's parked files stay.
+        destination.rmdir()
+    except OSError:
+        pass
+
+
+def _write_manifest(target_dir: Path, moved: list[dict[str, str]]) -> Path:
+    """Write the mapping beside the parked tree, never on top of a parked file."""
+
+    manifest = target_dir / "manifest.txt"
+    try:
+        manifest.write_text(
+            "".join(f"{item['path']} -> {item['parked_at']}\n" for item in moved),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        _LOG.warning("Autoupdate quarantine manifest unavailable: %s", exc)
+    return manifest
+
+
+def _quarantine_record(
+    target_dir: Path, manifest: Path, moved: list[dict[str, str]]
+) -> dict[str, Any]:
+    """What the receipt and the ledger say about one parked batch."""
+
+    return {
+        "directory": str(target_dir),
+        "manifest": str(manifest),
+        "count": len(moved),
+        "parked": moved[:10],
+    }
+
+
 def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] | None:
     """Park untracked litter outside the checkout; return what moved.
 
-    ``None`` means nothing moved: the checkout is clean, or it holds a
-    *tracked* edit.  Tracked edits are the red line - they still refuse the
-    upgrade where the release preparation enforces it, and this step never
-    touches them.  Everything parked keeps its relative path under one
-    timestamped directory beside the instance home, with a ``manifest.txt``
-    mapping every original path to its new one.
+    ``None`` means nothing moved: the checkout is clean, it holds a *tracked*
+    edit, or it holds something parking must not touch.  A tracked edit is the
+    red line - it still refuses the upgrade where the release preparation
+    enforces it, and this step never touches it.  Everything parked keeps its
+    relative path under one timestamped directory beside the instance home,
+    with a ``manifest.txt`` mapping every original path to its new one.
 
     Git is asked for every untracked *file* (``--untracked-files=all``) and
     for no ignored entry, so a directory holding one real stray plus an
@@ -575,6 +636,12 @@ def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] |
     them, never stripped.  Parking is laid out as ``<stamp>/files/<original
     path>`` with ``<stamp>/manifest.txt`` beside it, so a user file that
     happens to be called ``manifest.txt`` can never be overwritten by the log.
+    A directory git could not enumerate - a nested checkout - is left alone
+    entirely: moving it would carry somebody else's tracked source away.
+
+    Raises :class:`QuarantineUnavailable` when parking is impossible: the
+    destination is occupied, or it cannot take an atomic rename.  The source
+    stays exactly where it was in that case.
     """
 
     root_path = Path(root)
@@ -604,14 +671,32 @@ def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] |
         # stripping it would name a different - possibly tracked - file and
         # move the wrong thing out of the checkout.
         relative = entry[3:]
-        if relative:
-            untracked.append(relative)
+        if not relative:
+            continue
+        if relative.endswith("/"):
+            # Even ``-uall`` reports one directory when git refuses to descend
+            # into it - a nested checkout, whose own tracked source and
+            # ``.git`` are not ours to move.  Park nothing and let the
+            # dirty-checkout gate refuse this upgrade.
+            _LOG.warning(
+                "Autoupdate will not park a directory git could not enumerate: %s",
+                relative,
+            )
+            return None
+        untracked.append(relative)
     destination = Path(home).expanduser().parent / QUARANTINE_DIRNAME
     if destination.resolve().is_relative_to(root_path.resolve()):
         # Never park inside the very checkout that has to end up clean.
         destination = root_path.resolve().parent / QUARANTINE_DIRNAME
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    destination.mkdir(parents=True, exist_ok=True)
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # The quarantine root is taken by something that is not a directory:
+        # nothing can be parked, so the checkout stays dirty on purpose.
+        raise QuarantineUnavailable(
+            f"quarantine root unavailable: {destination}: {exc}"
+        ) from exc
     target_dir = destination / stamp
     attempt = 1
     while True:
@@ -623,46 +708,46 @@ def quarantine_untracked(root: Path | str, home: Path | str) -> dict[str, Any] |
         except FileExistsError:
             attempt += 1
             target_dir = destination / f"{stamp}_{attempt}"
+        except OSError as exc:
+            raise QuarantineUnavailable(
+                f"quarantine directory unavailable: {target_dir}: {exc}"
+            ) from exc
     # Parked trees live under ``files/`` so that the manifest beside it can
     # never land on top of a user file that is itself called manifest.txt.
     files_root = target_dir / "files"
     moved: list[dict[str, str]] = []
     for relative in untracked:
         source = root_path / relative
+        if not (source.exists() or source.is_symlink()):
+            continue
         try:
-            if not (source.exists() or source.is_symlink()):
-                continue
             parked = _unused_name(files_root / relative)
             parked.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(source), str(parked))
+            _move_atomically(source, parked)
         except OSError as exc:
-            _LOG.warning("Autoupdate could not park %s: %s", relative, exc)
-            continue
+            # The source is untouched: parking renames within the volume, it
+            # never copies and deletes, so a destination elsewhere blocks the
+            # run rather than handing back a half-moved file.
+            _LOG.warning("Autoupdate could not park %s atomically: %s", relative, exc)
+            if not moved:
+                _drop_empty_parking(destination, target_dir)
+                raise QuarantineUnavailable(
+                    f"could not park {relative} atomically: {exc}"
+                ) from exc
+            raise QuarantineUnavailable(
+                f"could not park {relative} atomically: {exc}",
+                _quarantine_record(
+                    target_dir, _write_manifest(target_dir, moved), moved
+                ),
+            ) from exc
         moved.append({"path": relative, "parked_at": str(parked)})
         _LOG.info("Autoupdate parked untracked %s -> %s", relative, parked)
     if not moved:
         # Nothing could be parked: leave no empty directory behind.
-        try:
-            target_dir.rmdir()
-        except OSError:
-            pass
+        _drop_empty_parking(destination, target_dir)
         return None
-    manifest = target_dir / "manifest.txt"
-    try:
-        manifest.write_text(
-            "".join(f"{item['path']} -> {item['parked_at']}\n" for item in moved),
-            encoding="utf-8",
-        )
-    except OSError as exc:
-        _LOG.warning("Autoupdate quarantine manifest unavailable: %s", exc)
-    return {
-        "directory": str(target_dir),
-        "manifest": str(manifest),
-        "count": len(moved),
-        "parked": moved[:10],
-    }
-
-
+    manifest = _write_manifest(target_dir, moved)
+    return _quarantine_record(target_dir, manifest, moved)
 def core_source_paths() -> tuple[str, ...]:
     """The files that only a Core cutover can adopt (the protected Core list)."""
 
@@ -1093,8 +1178,24 @@ async def _perform(
     # Only now, with the checkout held by this run, is litter parked: a run
     # that stands down at the pin must never leave files moved for an upgrade
     # that did not happen.  A tracked edit refuses the upgrade further down,
-    # exactly as before, and is never moved by this step.
-    quarantined = await asyncio.to_thread(quarantine_untracked, root_path, home_path)
+    # exactly as before, and is never moved by this step.  When parking itself
+    # is impossible the checkout is still dirty, so the pin goes back and the
+    # run says why instead of upgrading over it.
+    try:
+        quarantined = await asyncio.to_thread(quarantine_untracked, root_path, home_path)
+    except QuarantineUnavailable as exc:
+        await asyncio.to_thread(
+            _release_checkout, root_path, instance=instance, window=window, pin_id=pin_id
+        )
+        return {
+            "checkout_pin_id": pin_id,
+            "status": STATUS_DEPLOY_FAILED,
+            "from_commit": from_commit,
+            "to_commit": target,
+            "reason": "quarantine_unavailable",
+            "detail": str(exc),
+            **({"quarantine": exc.record} if exc.record else {}),
+        }
     quarantine_record = {"quarantine": quarantined} if quarantined else {}
     try:
         prepared = await asyncio.to_thread(

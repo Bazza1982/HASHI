@@ -12,6 +12,7 @@ real one, so those assertions are not simulations.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import subprocess
@@ -2108,3 +2109,106 @@ async def test_a_run_that_stands_down_at_the_pin_moves_nothing(
     assert litter.read_text(encoding="utf-8") == "hands off\n"
     assert "quarantine" not in declined
     assert not (tmp_path / window.QUARANTINE_DIRNAME).exists()
+
+def _nested_checkout(root: Path, name: str = "local-checkout") -> Path:
+    """A checkout inside the checkout: git reports it as one directory."""
+
+    inner = root / name
+    inner.mkdir()
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "probe@example.invalid"],
+        ["config", "user.name", "Probe"],
+    ):
+        subprocess.run(["git", *args], cwd=inner, check=True, capture_output=True)
+    (inner / "tracked.py").write_text("INNER = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=inner, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "inner"],
+        cwd=inner,
+        check=True,
+        capture_output=True,
+    )
+    return inner
+
+
+def test_a_nested_checkout_is_never_parked(home: Path) -> None:
+    """Git reports one directory; moving it would carry tracked source away."""
+
+    root = _repo(home / "code")
+    inner = _nested_checkout(root)
+    (root / "notes.txt").write_text("keep me\n", encoding="utf-8")
+
+    assert window.quarantine_untracked(root, home) is None
+
+    # The inner repository keeps its source, its ``.git`` and its local config.
+    assert (inner / "tracked.py").read_text(encoding="utf-8") == "INNER = 1\n"
+    assert (inner / ".git" / "config").is_file()
+    # Nothing else was parked either: the whole batch stands down, not half.
+    assert (root / "notes.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert not (home.parent / window.QUARANTINE_DIRNAME).exists()
+    # And the checkout still reads dirty, so the upgrade is refused as before.
+    assert _preflight_refusal(root) == "untracked_only"
+
+
+def test_an_occupied_quarantine_root_blocks_without_moving_anything(home: Path) -> None:
+    root = _repo(home / "code")
+    (root / "notes.txt").write_text("keep me\n", encoding="utf-8")
+    occupied = home.parent / window.QUARANTINE_DIRNAME
+    occupied.write_text("not a directory\n", encoding="utf-8")
+
+    with pytest.raises(window.QuarantineUnavailable) as raised:
+        window.quarantine_untracked(root, home)
+
+    assert "quarantine root unavailable" in str(raised.value)
+    assert (root / "notes.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert occupied.read_text(encoding="utf-8") == "not a directory\n"
+    assert _preflight_refusal(root) == "untracked_only"
+
+
+def test_a_rename_across_volumes_keeps_the_source(home: Path, monkeypatch) -> None:
+    """No copy-then-delete: another volume blocks the run, it does not move files."""
+
+    root = _repo(home / "code")
+    (root / "notes.txt").write_text("keep me\n", encoding="utf-8")
+
+    def _cross_volume(source, dst_dir) -> None:  # noqa: ANN001
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    # The rename primitive itself fails: a copy-then-delete fallback would
+    # still report success and hand back a half-moved user file.
+    monkeypatch.setattr(window.os, "rename", _cross_volume)
+
+    with pytest.raises(window.QuarantineUnavailable) as raised:
+        window.quarantine_untracked(root, home)
+
+    assert "notes.txt" in str(raised.value)
+    assert (root / "notes.txt").read_text(encoding="utf-8") == "keep me\n"
+    # No half-empty stamp directory and no quarantine root left behind.
+    assert not (home.parent / window.QUARANTINE_DIRNAME).exists()
+    assert _preflight_refusal(root) == "untracked_only"
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_cannot_park_stands_down_and_frees_the_checkout(
+    home: Path, seams
+) -> None:
+    """Parking is a prerequisite: failing it releases the pin with a receipt."""
+
+    path = _enable(home)
+    root = _repo(_checkout(home))
+    (root / "notes.txt").write_text("keep me\n", encoding="utf-8")
+    (home.parent / window.QUARANTINE_DIRNAME).write_text("busy\n", encoding="utf-8")
+    kernel = _Kernel(home, next_start=None)
+
+    detail = await _tick(kernel, home, _epoch(2026, 12, 2, 1, 0))
+
+    assert detail["status"] == window.STATUS_DEPLOY_FAILED
+    assert detail["reason"] == "quarantine_unavailable"
+    assert "quarantine root unavailable" in detail["detail"]
+    # Nothing was prepared, nothing rebooted, and the checkout is free again.
+    assert seams.calls["prepare"] == []
+    assert kernel.reboots == []
+    assert checkout_lease.read_checkout_pin(root) is None
+    assert (root / "notes.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert window.read_settings(path)["last_run"]["status"] == window.STATUS_DEPLOY_FAILED
