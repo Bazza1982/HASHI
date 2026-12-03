@@ -2864,7 +2864,7 @@ class HERv2Adapter(BaseBackend):
                     if turn_services is not None:
                         await turn_services.close()
                 finally:
-                    self._active_runtimes.pop(request_id, None)
+                    self._retire_runtime(request_id)
                     self._wip_active_journals.pop(request_ref, None)
                     self._canonical_active_turns.pop(request_ref, None)
             ledger_status = str(result.ledger.get("status") or "").upper()
@@ -3390,6 +3390,25 @@ class HERv2Adapter(BaseBackend):
             self._session_id,
             turn_id=turn_id,
         )
+
+    def _retire_runtime(self, request_id: str) -> None:
+        """Drop a request's live runtime, but never while it still unwinds.
+
+        A budget-limited Turn returns inside its grace while its Provider
+        teardown is still cancelling. ``interrupt_nowait`` and ``shutdown``
+        reach executions only through this map, so the entry is handed back
+        when the last unwinding stage really finishes.
+        """
+
+        runtime = self._active_runtimes.get(request_id)
+        if runtime is None:
+            return
+
+        def _release() -> None:
+            if self._active_runtimes.get(request_id) is runtime:
+                self._active_runtimes.pop(request_id, None)
+
+        runtime.retire_when_idle(_release)
 
     def interrupt_nowait(self, reason: str = "USER_STOP") -> int:
         """Interrupt active HER turns without depending on their asyncio loop."""

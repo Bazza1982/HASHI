@@ -468,6 +468,29 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
         if self._controls.get(identity) is control:
             self._controls.pop(identity, None)
 
+    def retire_when_idle(self, release: Callable[[], None]) -> None:
+        """Hand an external slot back now, or once nothing is unwinding.
+
+        A Turn that ended on its budget may still have a stage cancelling in
+        the background. A caller that reaches executions only through its own
+        live-handle map must keep that handle exactly as long as such a stage
+        lives, so the existing stop and shutdown paths still reach it.
+        """
+
+        pending = tuple(self._controls.values())
+        if not pending:
+            release()
+            return
+        waiting = [len(pending)]
+
+        def _released() -> None:
+            waiting[0] -= 1
+            if waiting[0] == 0:
+                release()
+
+        for control in pending:
+            control.retire_when_idle(_released)
+
     def interrupt_nowait(self, reason: str = "USER_STOP") -> int:
         """Signal live turns and provider children from the control lane."""
 
