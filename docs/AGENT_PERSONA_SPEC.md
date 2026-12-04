@@ -82,10 +82,16 @@ only as one-time migration input and is removed after successful validation.
 
 `agents.json` is validated on every start. Entries with `is_active: false` are
 not validated at all (a retired `type: fixed` row without an engine is skipped
-with them), and an enabled Agent whose `agent.md` is missing, unreadable, not
-valid PCM, or unwritable during migration is isolated: startup records it as
-failed (status issue `agent_config_isolated`, with the reason) and every other
-Agent still starts. A canonical `agent.md` that already validates is
+with them). A defect that belongs to one enabled Agent alone - no explicit
+`type`, an unsupported `type` or `default_mode`, a missing `workspace_dir`, an
+`active_backend` outside that row's `allowed_backends`, a retired `fixed` row
+with no engine, or an `agent.md` that is missing, unreadable, not valid PCM or
+unwritable during migration - is isolated instead of raised: startup records
+that Agent as failed (status issue `agent_config_isolated`, with the reason) and
+every other Agent still starts. Global configuration keeps its own loud
+validation: an invalid profile context, a malformed `agents` list, and a
+`global.canonical_audit.root` inside an Agent workspace still fail the whole
+instance, as do shared writes. A canonical `agent.md` that already validates is
 authoritative exactly as written — startup never repairs its trailing newline,
 so a read-only document cannot fail its own Agent. A legacy `system_md` that
 conflicts with an existing canonical `agent.md` leaves both documents on disk

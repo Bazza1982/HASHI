@@ -105,6 +105,29 @@ def test_missing_agent_md_of_an_enabled_agent_is_reported_not_fatal(tmp_path):
     assert reason.startswith("pcm_migration_source_unreadable")
 
 
+def test_one_agent_with_a_disallowed_backend_is_isolated(tmp_path):
+    """A backend outside the row's own allow-list refuses only that Agent."""
+
+    _workspace(tmp_path, "healthy", _pcm_document())
+    _workspace(tmp_path, "misconfigured", _pcm_document())
+    misconfigured = _agent_row("misconfigured")
+    misconfigured["active_backend"] = "codex-cli"
+    config_path, secrets_path = _write_config(
+        tmp_path, [_agent_row("healthy"), misconfigured]
+    )
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert [config.name for config in agents] == ["healthy"]
+    reason = dict(manager.isolated_agents)["misconfigured"]
+    assert reason.startswith("agent_config_invalid")
+    assert "active_backend 'codex-cli' is not allowed" in reason
+    # The refused row is left exactly as written for the operator to repair.
+    persisted = json.loads(config_path.read_text(encoding="utf-8"))["agents"]
+    assert persisted[1]["active_backend"] == "codex-cli"
+
+
 def test_startup_still_starts_healthy_agents_when_one_is_isolated(monkeypatch):
     from orchestrator.startup_manager import StartupManager
 
@@ -253,25 +276,24 @@ def test_a_disabled_legacy_fixed_row_cannot_abort_startup(tmp_path):
     assert manager.isolated_agents == []
 
 
-def test_one_unwritable_legacy_document_does_not_stop_the_other_agents(tmp_path):
-    import os
-    import stat
-
+def test_one_unwritable_legacy_document_does_not_stop_the_other_agents(
+    tmp_path, monkeypatch
+):
+    from orchestrator import config as config_module
     from orchestrator.pcm import convert_legacy_pcm_text, load_pcm_document
 
     healthy = _workspace(tmp_path, "healthy", None)
     (healthy / "AGENT.md").write_text("Healthy legacy persona", encoding="utf-8")
     blocked = _workspace(tmp_path, "blocked", None)
     (blocked / "legacy.md").write_text("Blocked legacy persona", encoding="utf-8")
-    # The canonical target already holds the converted text but is read-only
-    # and differs by its trailing newline, so migration must write and fails.
+    # The canonical target already holds the converted text but differs by its
+    # trailing newline, so migration has to write there.
     document = blocked / "agent.md"
     document.write_text(
         convert_legacy_pcm_text("Blocked legacy persona").rstrip("\n"),
         encoding="utf-8",
     )
     before = document.read_bytes()
-    os.chmod(document, stat.S_IREAD)
     config_path, secrets_path = _write_config(
         tmp_path,
         [
@@ -280,16 +302,26 @@ def test_one_unwritable_legacy_document_does_not_stop_the_other_agents(tmp_path)
         ],
     )
 
-    try:
-        manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
-        _, agents, _ = manager.load()
-        persisted = {
-            row["name"]: row
-            for row in json.loads(config_path.read_text(encoding="utf-8"))["agents"]
-        }
-        reasons = dict(manager.isolated_agents)
-    finally:
-        os.chmod(document, stat.S_IWRITE)
+    real_atomic_write = config_module.atomic_write_pcm
+
+    def _write_document(target, text):
+        # The failure is injected at the write boundary rather than reproduced
+        # with file attributes: a read-only file only blocks replacement on
+        # Windows, while POSIX replaces it whenever the parent directory is
+        # writable, so the chmod fixture could never fire there.
+        if target == document:
+            raise PermissionError(13, "Permission denied", str(target))
+        return real_atomic_write(target, text)
+
+    monkeypatch.setattr(config_module, "atomic_write_pcm", _write_document)
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+    persisted = {
+        row["name"]: row
+        for row in json.loads(config_path.read_text(encoding="utf-8"))["agents"]
+    }
+    reasons = dict(manager.isolated_agents)
 
     assert [config.name for config in agents] == ["healthy"]
     assert reasons["blocked"].startswith("pcm_migration_write_failed")

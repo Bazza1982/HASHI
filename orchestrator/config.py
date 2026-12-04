@@ -289,6 +289,9 @@ class ConfigManager:
         self.isolated_agents.append((str(name), str(reason)))
         config_logger.error("Agent '%s' was isolated during startup: %s", name, reason)
 
+    def _isolated_names(self) -> set[str]:
+        return {name for name, _reason in self.isolated_agents}
+
     def _migrate_legacy_fixed_agents(self, raw_cfg: dict) -> list[str]:
         """Convert explicit legacy fixed rows to the sole Flex runtime shape.
 
@@ -312,11 +315,17 @@ class ConfigManager:
                 row.pop("engine", None)
             )
             if not engine:
-                raise ValueError(
-                    f"Agent '{name}' uses legacy type='fixed' but has no engine to migrate."
+                # The defect belongs to this retired row alone: report it and
+                # start the healthy Agents instead of rejecting the instance.
+                self._isolate_agent(
+                    name,
+                    "agent_config_invalid: Agent "
+                    f"'{name}' uses legacy type='fixed' but has no engine to migrate.",
                 )
+                continue
             if reason := _backend_registry().removed_backend_reason(engine):
-                raise ValueError(reason)
+                self._isolate_agent(name, f"agent_config_invalid: {reason}")
+                continue
             model = row.pop("model", "default")
             row.pop("resume_policy", None)
             row["type"] = "flex"
@@ -352,7 +361,12 @@ class ConfigManager:
         write_config_json(self.config_path, raw_cfg)
 
     def _validate_pcm_migration_preconditions(self, raw_cfg: dict) -> None:
-        """Reject invalid configuration before any one-time PCM write."""
+        """Validate configuration before any one-time PCM write.
+
+        Defects confined to one Agent are isolated (see
+        ``_validate_active_agent_row``) so a single bad row cannot abort the
+        healthy Agents; global configuration and shared writes stay fatal.
+        """
 
         g_raw = raw_cfg.get("global")
         if not isinstance(g_raw, dict):
@@ -392,56 +406,78 @@ class ConfigManager:
                 # be able to reject startup for the enabled ones.
                 continue
             name = str(row.get("name") or f"agent-{index}")
-            project_lifecycle_identity(name, row, row.get("extra"))
-            agent_type = row.get("type")
-            if agent_type is None:
-                raise ValueError(
-                    f"Agent '{name}' has no explicit type. Set type='flex' for active agents; "
-                    "legacy fixed runtime no longer accepts accidental fallback."
-                )
-            if agent_type not in {"flex", "limited"}:
-                raise ValueError(
-                    f"Agent '{name}' has unsupported type '{agent_type}'. Expected 'flex' or 'limited'."
-                )
-            if not row.get("workspace_dir"):
-                raise ValueError(f"Agent '{name}' has no workspace_dir.")
-            workspace = resolve_path_value(
-                row["workspace_dir"],
-                config_dir=self.config_path.parent,
-                bridge_home=self.bridge_home,
-            ).resolve(strict=False)
+            if name in self._isolated_names():
+                # Already isolated by the legacy fixed migration above.
+                continue
+            try:
+                workspace = self._validate_active_agent_row(name, row)
+            except ValueError as exc:
+                # A defect confined to this Agent is reported and skipped: one
+                # bad row must never take the healthy Agents down with it.
+                self._isolate_agent(name, f"agent_config_invalid: {exc}")
+                continue
             try:
                 audit_root.relative_to(workspace)
             except ValueError:
                 pass
             else:
+                # ``global.canonical_audit.root`` belongs to the whole instance,
+                # so a misplaced audit root still fails startup for everyone.
                 raise ValueError(
                     "global.canonical_audit.root must be outside every mutable "
                     f"Agent workspace; it is inside Agent '{name}'."
                 )
-            registry = _backend_registry()
-            allowed = registry.normalize_allowed_backends(row.get("allowed_backends"))
-            active = registry.migrate_provider_only_active_backend(
-                row.get("active_backend"), allowed
+
+    def _validate_active_agent_row(self, name: str, row: dict) -> Path:
+        """Validate one enabled Agent's own row and return its workspace.
+
+        Raises ``ValueError`` for defects that belong to this Agent alone; the
+        caller isolates it and keeps loading the healthy ones.  Constraints
+        that belong to the whole instance are checked outside this method.
+        """
+
+        project_lifecycle_identity(name, row, row.get("extra"))
+        agent_type = row.get("type")
+        if agent_type is None:
+            raise ValueError(
+                f"Agent '{name}' has no explicit type. Set type='flex' for active agents; "
+                "legacy fixed runtime no longer accepts accidental fallback."
             )
-            if active not in {item.get("engine") for item in allowed}:
-                raise ValueError(
-                    f"Agent '{name}' active_backend '{active}' is not allowed."
-                )
-            configured_default = row.get("default_mode")
-            default_mode = (
-                str(configured_default).strip().lower()
-                if configured_default
-                else default_agent_mode_for_backend(active)
+        if agent_type not in {"flex", "limited"}:
+            raise ValueError(
+                f"Agent '{name}' has unsupported type '{agent_type}'. Expected 'flex' or 'limited'."
             )
-            if default_mode not in SUPPORTED_AGENT_MODES:
-                raise ValueError(
-                    f"Agent '{name}' has unsupported default_mode '{default_mode}'."
-                )
-            if default_mode == "fixed" and active not in SESSION_MODE_BACKENDS:
-                raise ValueError(
-                    f"Agent '{name}' requests fixed mode with stateless backend '{active}'."
-                )
+        if not row.get("workspace_dir"):
+            raise ValueError(f"Agent '{name}' has no workspace_dir.")
+        workspace = resolve_path_value(
+            row["workspace_dir"],
+            config_dir=self.config_path.parent,
+            bridge_home=self.bridge_home,
+        ).resolve(strict=False)
+        registry = _backend_registry()
+        allowed = registry.normalize_allowed_backends(row.get("allowed_backends"))
+        active = registry.migrate_provider_only_active_backend(
+            row.get("active_backend"), allowed
+        )
+        if active not in {item.get("engine") for item in allowed}:
+            raise ValueError(
+                f"Agent '{name}' active_backend '{active}' is not allowed."
+            )
+        configured_default = row.get("default_mode")
+        default_mode = (
+            str(configured_default).strip().lower()
+            if configured_default
+            else default_agent_mode_for_backend(active)
+        )
+        if default_mode not in SUPPORTED_AGENT_MODES:
+            raise ValueError(
+                f"Agent '{name}' has unsupported default_mode '{default_mode}'."
+            )
+        if default_mode == "fixed" and active not in SESSION_MODE_BACKENDS:
+            raise ValueError(
+                f"Agent '{name}' requests fixed mode with stateless backend '{active}'."
+            )
+        return workspace
 
     def _write_config_atomic(self, raw_cfg: dict, *, label: str) -> None:
         # Keep the compatibility method name for migration tests and callers;
@@ -468,12 +504,15 @@ class ConfigManager:
                 raise ValueError(f"Agent row {index} must be an object.")
             if not original.get("is_active", True):
                 continue
+            name = str(original.get("name") or f"agent-{index}")
+            if name in self._isolated_names():
+                # An isolated Agent's document must not be migrated either.
+                continue
             if _is_pure_shadow_agent(
                 original.get("active_backend"),
                 original.get("allowed_backends"),
             ):
                 continue
-            name = str(original.get("name") or f"agent-{index}")
             workspace_raw = original.get("workspace_dir")
             if not workspace_raw:
                 raise ValueError(f"Agent '{name}' has no workspace_dir.")
@@ -866,9 +905,12 @@ class ConfigManager:
         )
 
         agents = []
-        isolated_names = {name for name, _reason in self.isolated_agents}
-        for agent_raw in raw_cfg.get("agents", []):
+        isolated_names = self._isolated_names()
+        for index, agent_raw in enumerate(raw_cfg.get("agents", [])):
             if not agent_raw.get("is_active", True):
+                continue
+            if str(agent_raw.get("name") or f"agent-{index}") in isolated_names:
+                # Isolated rows never reach a Worker, whatever their shape.
                 continue
 
             a_raw = dict(agent_raw)
@@ -885,8 +927,6 @@ class ConfigManager:
                     % (a_raw.get("name", "<unnamed>"), agent_type)
                 )
             name = a_raw.pop("name")
-            if name in isolated_names:
-                continue
             workspace_dir = resolve_path_value(
                 a_raw.pop("workspace_dir"),
                 config_dir=config_dir,
