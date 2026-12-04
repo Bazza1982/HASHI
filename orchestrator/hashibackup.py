@@ -917,6 +917,8 @@ def _plan_landing(
     entries: Iterable[Mapping[str, Any]],
     existing_config: Mapping[str, Any] | None,
     home: Path,
+    *,
+    settings_only: frozenset[str],
 ) -> dict[str, tuple[str, str | None]]:
     """Where each package Agent lands here, decided before anything is written.
 
@@ -930,7 +932,7 @@ def _plan_landing(
     entries = [entry for entry in entries if isinstance(entry, Mapping)]
     incoming = {
         str(entry.get("name") or "").strip().casefold() for entry in entries
-    }
+    } - settings_only
     occupied: dict[str, str] = {}
     records = existing_config.get("agents") if isinstance(existing_config, Mapping) else None
     for record in records or []:
@@ -938,7 +940,7 @@ def _plan_landing(
             continue
         name = str(record.get("name") or "").strip()
         if not name or name.casefold() in incoming:
-            # An Agent being restored may keep (or repoint) its own directory.
+            # Only Agents receiving a workspace can release their current claim.
             continue
         occupied.setdefault(resolve_agent_workspace(record, home)[1].casefold(), name)
 
@@ -964,6 +966,8 @@ def _landing_drift(
     landing: Mapping[str, tuple[str, str | None]],
     existing: Mapping[str, Any] | None,
     home: Path,
+    *,
+    settings_only: frozenset[str],
 ) -> tuple[str, str] | None:
     """The planned folder the instance no longer hands over, and its successor.
 
@@ -973,7 +977,7 @@ def _landing_drift(
     refusal instead of one Agent silently landing on another.
     """
 
-    fresh = _plan_landing(entries, existing, home)
+    fresh = _plan_landing(entries, existing, home, settings_only=settings_only)
     for key, (label, _owner) in landing.items():
         current = fresh.get(key, (label, None))[0]
         if current.casefold() != label.casefold():
@@ -1041,10 +1045,15 @@ def restore_package(
             )
 
     entries = [entry for entry in manifest["agents"] if isinstance(entry, Mapping)]
-    # Decided before the first write: a restore never lands one Agent on another
-    # Agent's workspace, and two Agents never share a directory by accident.
-    landing = _plan_landing(entries, existing_config, home)
     unpackaged = unpackaged_scope(manifest)
+    missing_workspaces = frozenset(name for name, scope in unpackaged.items() if scope.whole)
+    settings_only = missing_workspaces.intersection(
+        str(entry.get("name") or "").strip().casefold()
+        for entry in entries
+        if not entry.get("files")
+    )
+    # Agents with settings only keep their current workspace claim.
+    landing = _plan_landing(entries, existing_config, home, settings_only=settings_only)
 
     staging_root = backup_dir(home)
     staging_root.mkdir(parents=True, exist_ok=True)
@@ -1068,7 +1077,8 @@ def restore_package(
             record = entry.get("config") if isinstance(entry.get("config"), Mapping) else {}
             requested = _package_workspace_label(entry, home)
             workspace_name, displaced = landing[requested.casefold()]
-            if displaced:
+            keep_workspace = name.casefold() in settings_only
+            if displaced and not keep_workspace:
                 notes.append(
                     f"Agent {name} lands in workspaces/{workspace_name}: "
                     f"workspaces/{requested} belongs to {displaced} on this instance."
@@ -1124,7 +1134,7 @@ def restore_package(
                 )
                 if canonical
             }
-            left = [
+            left = [] if keep_workspace else [
                 relative
                 for relative in _memory_entries(workspace)
                 if relative not in packaged_files
@@ -1138,24 +1148,20 @@ def restore_package(
                 if _is_unpackaged(relative, agent_scope)
             ]
             stale = [relative for relative in left if relative not in uncarried]
-            if uncarried:
-                if agent_scope is not None and agent_scope.whole:
-                    # The packager could not read this Agent's workspace, so the
-                    # package has no evidence about it at all: nothing here is
-                    # stale, and none of it is moved out of the workspace.
-                    notes.append(
-                        f"{name}: the package could not read this Agent's workspace "
-                        f"when it was made; this instance's memory was left in place."
-                    )
-                else:
-                    listed = ", ".join(uncarried[:3])
-                    if len(uncarried) > 3:
-                        listed += ", ..."
-                    notes.append(
-                        f"{name}: the package could not carry {len(uncarried)} memory "
-                        f"file(s) ({listed}); this instance's copy at those paths was "
-                        f"left in place."
-                    )
+            if keep_workspace:
+                notes.append(
+                    f"{name}: the package could not read this Agent's workspace "
+                    "when it was made. Any existing workspace and memory were kept."
+                )
+            elif uncarried:
+                listed = ", ".join(uncarried[:3])
+                if len(uncarried) > 3:
+                    listed += ", ..."
+                notes.append(
+                    f"{name}: the package could not carry {len(uncarried)} memory "
+                    f"file(s) ({listed}); this instance's copy at those paths was "
+                    f"left in place."
+                )
             if stale:
                 if stale_root is None:
                     stale_root = Path(
@@ -1174,8 +1180,8 @@ def restore_package(
 
             if record:
                 packaged = dict(record)
-                # The restored copy lives in *this* instance's workspaces/, so the
-                # record has to point there, not at the machine it came from.
+                # Use the portable landing path for a new record or a restored
+                # workspace. A settings-only update keeps the live path at publish.
                 packaged["workspace_dir"] = f"{WORKSPACES_DIR_NAME}/{workspace_name}"
                 pending.append((name, packaged))
             report_agents.append(
@@ -1190,10 +1196,17 @@ def restore_package(
         if pending:
             config_path.parent.mkdir(parents=True, exist_ok=True)
             added, repointed = _publish_restored_records(
-                config_path, pending, entries=entries, landing=landing, home=home
+                config_path,
+                pending,
+                entries=entries,
+                landing=landing,
+                home=home,
+                settings_only=settings_only,
             )
             for row in report_agents:
                 row["config"] = "added" if row["name"] in added else "updated"
+                if row["config"] == "updated" and row["name"].casefold() in settings_only:
+                    row["workspace"] = None
             for agent_name in added:
                 notes.append(f"Agent {agent_name} was added to {AGENT_CONFIG_NAME}.")
             for agent_name in repointed:
@@ -1304,6 +1317,7 @@ def _publish_restored_records(
     entries: Iterable[Mapping[str, Any]] = (),
     landing: Mapping[str, tuple[str, str | None]] | None = None,
     home: Path | None = None,
+    settings_only: frozenset[str] = frozenset(),
     attempts: int = 5,
 ) -> tuple[list[str], list[str]]:
     """Merge restored records into ``agents.json`` through the PAO publisher.
@@ -1323,7 +1337,9 @@ def _publish_restored_records(
             payload = {"global": {}, "agents": []}
             expected = None
         if landing and home is not None:
-            drift = _landing_drift(entries, landing, payload, home)
+            drift = _landing_drift(
+                entries, landing, payload, home, settings_only=settings_only
+            )
             if drift is not None:
                 planned, current = drift
                 owner = _folder_owner(payload, planned, home)
@@ -1348,18 +1364,12 @@ def _publish_restored_records(
                 added.append(name)
                 continue
             target = merged_records[existing]
-            if (
-                str((target or {}).get("workspace_dir") or "").strip()
-                != packaged["workspace_dir"]
-            ):
+            if name.casefold() in settings_only:
+                packaged = dict(packaged)
+                packaged.pop("workspace_dir")
+            elif str(target.get("workspace_dir") or "").strip() != packaged["workspace_dir"]:
                 repointed.append(name)
-            merged = (
-                _merge_record(target, packaged)
-                if isinstance(target, Mapping)
-                else dict(packaged)
-            )
-            merged["workspace_dir"] = packaged["workspace_dir"]
-            merged_records[existing] = merged
+            merged_records[existing] = _merge_record(target, packaged)
         payload["agents"] = merged_records
         try:
             write_agent_config_json(config_path, payload, expected_revision=expected)

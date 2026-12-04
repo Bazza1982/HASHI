@@ -27,6 +27,7 @@ from orchestrator.commands import hashibackup as command
 from orchestrator.command_registry import load_runtime_commands
 from orchestrator.command_scopes import SCOPE_GLOBAL, scope_spec
 from orchestrator.config_json import ConfigDurabilityError, read_config_json
+from orchestrator.pathing import resolve_path_value
 from orchestrator.slash_command_audit import redact_args
 
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
@@ -1320,8 +1321,9 @@ def test_a_rollback_move_never_replaces_a_file_that_appears_at_the_last_moment(
     ).read_text(encoding="utf-8") == "# before the backup\n"
 
 
+@pytest.mark.parametrize("custom_workspace", [False, True])
 def test_a_package_that_could_not_read_a_workspace_leaves_this_instances_memory(
-    tmp_path,
+    tmp_path, custom_workspace
 ):
     """'The package has no copy' is not evidence that the memory is stale."""
 
@@ -1334,22 +1336,59 @@ def test_a_package_that_could_not_read_a_workspace_leaves_this_instances_memory(
     )
 
     home = tmp_path / "target"
-    workspace = home / "workspaces" / "alpha"
-    own = workspace / "memory" / "memory_plus_wiki" / "later.md"
-    _write(own, "# this instance's own copy\n")
+    workspace_setting = (
+        "@home/local-memory/alpha-live" if custom_workspace else "workspaces/alpha"
+    )
+    workspace = resolve_path_value(workspace_setting, config_dir=home, bridge_home=home)
+    relative = Path("memory/memory_plus_wiki/later.md")
+    _write(workspace / relative, "# this instance's own copy\n")
+    config_path = home / "agents.json"
+    if custom_workspace:
+        _write(config_path, json.dumps({
+            "global": {},
+            "agents": [{"name": "alpha", "workspace_dir": workspace_setting, "model": "target-model"}],
+        }))
     package = _copy_into(home, Path(report["path"]))
 
     restored = hashibackup.restore_package(home, package)
 
-    assert own.read_text(encoding="utf-8") == "# this instance's own copy\n"
-    assert any(
-        "could not read this Agent's workspace" in note for note in restored["notes"]
-    )
+    record = read_config_json(config_path)["agents"][0]
+    assert record["model"] == "gpt-6.1-sol"
+    assert record["workspace_dir"] == workspace_setting
+    active_workspace = resolve_path_value(record["workspace_dir"], config_dir=home, bridge_home=home)
+    assert (active_workspace / relative).read_text(encoding="utf-8") == "# this instance's own copy\n"
+    assert restored["agents"][0]["files"] == 0
+    receipt = command._restore_report_text(restored)
+    assert "could not read this Agent" in receipt
+    assert "Any existing workspace and memory were kept." in receipt
+    assert "now uses its restored workspace" not in receipt
     assert not [
         path
         for path in hashibackup.backup_dir(home).iterdir()
         if path.name.startswith("replaced-")
     ], "nothing is taken out of a workspace the package never saw"
+
+
+def test_a_settings_only_restore_keeps_its_workspace_reserved_for_its_agent(tmp_path):
+    source = make_instance(tmp_path / "origin")
+    shutil.rmtree(source / "workspaces" / "alpha")
+    report = hashibackup.build_package(source, code_root=None)
+    home = tmp_path / "target"
+    config = home / "agents.json"
+    _write(config, json.dumps({
+        "global": {},
+        "agents": [{"name": "alpha", "workspace_dir": "workspaces/beta"}],
+    }))
+    existing_memory = home / "workspaces/beta/bridge_memory.sqlite"
+    _make_database(existing_memory, "alpha's local memory")
+
+    hashibackup.restore_package(home, _copy_into(home, Path(report["path"])))
+
+    records = {row["name"]: row for row in read_config_json(config)["agents"]}
+    assert records["alpha"]["workspace_dir"] == "workspaces/beta"
+    assert _notes(existing_memory) == ["alpha's local memory"]
+    assert records["beta"]["workspace_dir"] == "workspaces/beta-2"
+    assert _notes(home / "workspaces/beta-2/bridge_memory.sqlite") == ["beta remembers this"]
 
 
 def test_a_package_that_had_to_leave_files_behind_is_not_evidence_of_stale():

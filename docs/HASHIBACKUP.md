@@ -107,18 +107,17 @@ Consequences worth knowing before pressing the button:
   memory: the instance's own copy is the only one that still exists, so it stays
   where the Agent reads it and the receipt names how many files were left in
   place and why;
-* an Agent whose workspace the packager could not read at all
-  (`workspace_missing`) is a blank, not a difference: the package holds no
-  evidence about that workspace, so **nothing** in it is treated as stale and
-  the instance's memory stays exactly where the Agent reads it. The receipt says
-  so, and the settings are still restored - only the memory is left alone;
+* when the package records `workspace_missing`, the restore merges the Agent's
+  settings and keeps its current workspace path, including a custom directory.
+  Its existing memory stays available at that path, which stays reserved for
+  that Agent. The receipt explains why the package supplied no workspace files;
 * the *configuration* merge is a merge: package settings win, but a field only
   this machine has (a local credential, a local flag) survives, and a save that
   lands while the restore runs keeps its own writes instead of being overwritten
   by a copy read minutes earlier;
-* the record's `workspace_dir` is rewritten to where the copy actually landed on
-  this instance (by default `workspaces/<name>`), so a restored Agent never keeps
-  pointing at the machine it came from;
+* when workspace files are restored, the record's `workspace_dir` points to the
+  local landing directory, by default `workspaces/<name>`. New Agent records
+  also receive a local workspace path;
 * landing folders are decided **before** the first write, and they are unique: two
   Agents whose custom directories happen to end in the same folder name get
   `memory-home` and `memory-home-2` in the package, and an Agent being restored
