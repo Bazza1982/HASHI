@@ -82,8 +82,9 @@ only as one-time migration input and is removed after successful validation.
 
 `agents.json` is validated on every start. Entries with `is_active: false` are
 not validated at all (a retired `type: fixed` row without an engine is skipped
-with them). A defect that belongs to one enabled Agent alone - no explicit
-`type`, an unsupported `type` or `default_mode`, a missing `workspace_dir`, an
+with them). A defect that belongs to one enabled Agent alone - a missing or
+non-string `name`, no explicit `type`, an unsupported `type` (including a
+non-string one such as a list) or `default_mode`, a missing `workspace_dir`, an
 `active_backend` outside that row's `allowed_backends`, a retired `fixed` row
 with no engine, or an `agent.md` that is missing, unreadable, not valid PCM or
 unwritable during migration - is isolated instead of raised: startup records
@@ -96,5 +97,8 @@ authoritative exactly as written — startup never repairs its trailing newline,
 so a read-only document cannot fail its own Agent. A legacy `system_md` that
 conflicts with an existing canonical `agent.md` leaves both documents on disk
 and isolates that Agent only, because choosing between them needs a human
-decision. A malformed entry inside `agent_capabilities.json` is skipped instead
-of costing the whole directory.
+decision. A row without a usable `name` is isolated under the placeholder the
+loading loop derives (`agent-<index>`), and the directory skips it instead of
+raising, so the healthy Agents keep their directory view. A malformed entry
+inside `agent_capabilities.json` is skipped instead of costing the whole
+directory.

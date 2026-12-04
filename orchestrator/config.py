@@ -406,6 +406,18 @@ class ConfigManager:
                 # be able to reject startup for the enabled ones.
                 continue
             name = str(row.get("name") or f"agent-{index}")
+            raw_name = row.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                # A row whose name is missing (or not a usable string) cannot be
+                # built, reported or looked up by name: isolate it under the same
+                # placeholder the loading loop derives, so it is skipped there
+                # instead of raising KeyError/TypeError for every healthy Agent.
+                self._isolate_agent(
+                    name,
+                    f"agent_config_invalid: Agent row {index} has no usable name "
+                    f"({type(raw_name).__name__}).",
+                )
+                continue
             if name in self._isolated_names():
                 # Already isolated by the legacy fixed migration above.
                 continue
@@ -443,7 +455,9 @@ class ConfigManager:
                 f"Agent '{name}' has no explicit type. Set type='flex' for active agents; "
                 "legacy fixed runtime no longer accepts accidental fallback."
             )
-        if agent_type not in {"flex", "limited"}:
+        if not isinstance(agent_type, str) or agent_type not in {"flex", "limited"}:
+            # Check the value's type before testing membership: a list or object
+            # raises TypeError there, which would escape the per-Agent isolation.
             raise ValueError(
                 f"Agent '{name}' has unsupported type '{agent_type}'. Expected 'flex' or 'limited'."
             )

@@ -333,6 +333,62 @@ def test_one_unwritable_legacy_document_does_not_stop_the_other_agents(
     assert load_pcm_document(healthy / "agent.md").persona == "Healthy legacy persona"
 
 
+def test_a_row_without_a_usable_name_is_isolated_and_the_directory_survives(tmp_path):
+    """A nameless enabled row must not take the healthy Agents down with it.
+
+    Pre-validation used to fall back to a temporary name and continue, so
+    loading reached ``row.pop("name")`` and raised KeyError; the directory build
+    raised KeyError too.  Both documents here are valid, only the name is gone.
+    """
+
+    _workspace(tmp_path, "healthy", _pcm_document())
+    _workspace(tmp_path, "nameless", _pcm_document())
+    nameless = _agent_row("nameless")
+    del nameless["name"]
+    config_path, secrets_path = _write_config(
+        tmp_path, [_agent_row("healthy"), nameless]
+    )
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert [config.name for config in agents] == ["healthy"]
+    # The row is reported under the same placeholder the loading loop derives.
+    assert [name for name, _reason in manager.isolated_agents] == ["agent-1"]
+    reason = dict(manager.isolated_agents)["agent-1"]
+    assert reason.startswith("agent_config_invalid")
+    assert "no usable name" in reason
+
+    directory = AgentDirectory(
+        config_path, tmp_path / "agent_capabilities.json", []
+    )
+    assert directory.agent_exists("healthy") is True
+    assert directory.agent_exists("agent-1") is False
+
+
+def test_a_non_string_type_is_isolated_instead_of_escaping_as_typeerror(tmp_path):
+    """``type`` must be checked for its type before set membership."""
+
+    _workspace(tmp_path, "healthy", _pcm_document())
+    _workspace(tmp_path, "bad_type", _pcm_document())
+    bad_type = _agent_row("bad_type")
+    bad_type["type"] = ["flex"]
+    config_path, secrets_path = _write_config(
+        tmp_path, [_agent_row("healthy"), bad_type]
+    )
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert [config.name for config in agents] == ["healthy"]
+    reason = dict(manager.isolated_agents)["bad_type"]
+    assert reason.startswith("agent_config_invalid")
+    assert "unsupported type" in reason
+    # The refused row is left exactly as written for the operator to repair.
+    persisted = json.loads(config_path.read_text(encoding="utf-8"))["agents"]
+    assert persisted[1]["type"] == ["flex"]
+
+
 def test_a_malformed_capability_entry_keeps_the_directory_usable(tmp_path, caplog):
     config_path = tmp_path / "agents.json"
     config_path.write_text(
