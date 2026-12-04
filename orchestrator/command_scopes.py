@@ -351,6 +351,23 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
             _a("off", "/autoupdate off", label="panel.action.autoupdate.global_off"),
         ),
     ),
+    # One package covers every Agent's settings and memory, so this belongs to
+    # the control panel rather than to one Agent's panel.  The panel carries the
+    # two one-tap forms only: a password and a restore target are typed, and the
+    # interactive menu owns that conversation.
+    "hashibackup": CommandScopeSpec(
+        scope=SCOPE_GLOBAL,
+        panel_category="ops",
+        global_actions=(
+            _a("pack", "/hashibackup plain", label="panel.action.hashibackup.global_pack"),
+            _a(
+                "restore",
+                "/hashibackup restore",
+                label="panel.action.hashibackup.global_restore",
+                needs_input=True,
+            ),
+        ),
+    ),
     "hibernate": _simple(SCOPE_GLOBAL, "host", danger=True),
     # Host power: restart/shut down the *machine*, never HASHI itself.  These
     # are instance-wide only, and they deliberately carry no confirm dialog:

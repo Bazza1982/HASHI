@@ -17,7 +17,9 @@ from orchestrator.sys_command_contract import parse_sys_command_arguments
 
 # `pswd` is provided by an optional local command extension rather than the
 # built-in registry, so it remains an explicit external sensitivity rule.
-_SENSITIVE_COMMANDS = SENSITIVE_COMMAND_NAMES | {"pswd"}
+# ``/hashibackup`` accepts an optional backup password on its own command
+# line, so it takes the same rule: arguments are redacted before recording.
+_SENSITIVE_COMMANDS = SENSITIVE_COMMAND_NAMES | {"pswd", "hashibackup"}
 _SECRET_PATTERN = re.compile(
     r"(?i)(api[_-]?key|token|password|passwd|secret|bearer)\s*[:=]\s*\S+"
 )

@@ -241,3 +241,10 @@ into `feature-permission-sys`; owning decisions remain authoritative. The
 integration keeps source-bound Agent Move departures/returns and revision-guarded
 recovery together with permission-aware `agents.json` publication. Source and
 review checks do not establish service adoption or complete Windows WAC.
+
+`/hashibackup` 按实例打一个包：agent.md、agents.json 里的 Agent 记录、记忆库与索引、
+Memory+ 状态/笔记/wiki、habits；不含代码、会话记录、Workbench 数据、依赖或凭据（secrets.json 从不读取）。
+密码用传统 ZipCrypto：7-Zip/WinRAR/资源管理器都能开，但**不是**强加密，别拿它当密钥保险箱。
+恢复全有或全无：先快照、临时名替换、最后合并 agents.json，任一步失败整批回滚；
+被占用的记忆库不替换，指名文件后原样不动。恢复后重启实例或 `/reboot` 才会载入新记忆。
+[详情](HASHIBACKUP.md)
