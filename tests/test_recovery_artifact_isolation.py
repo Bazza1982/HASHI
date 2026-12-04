@@ -154,3 +154,30 @@ def test_an_artifact_outside_the_instance_still_fails_closed(tmp_path, monkeypat
 
     with pytest.raises(ValueError, match="outside"):
         runtime_handoff.agent_artifacts(_app(home), handoff)
+
+
+def test_a_missing_generation_mapping_only_drops_that_agent(tmp_path, monkeypatch):
+    import orchestrator.function_worker_supervisor as supervisor
+
+    home = tmp_path / "instance"
+    handoff = _handoff(
+        home,
+        [("good", "a", "3.12.13"), ("unmapped", "b", "3.12.13")],
+    )
+    for marker in ("a", "b"):
+        (home / "state" / "function_generations" / (marker * 64)).mkdir(
+            parents=True
+        )
+    del handoff["agent_generations"]["unmapped"]
+    monkeypatch.setattr(supervisor, "generation_from_dict", _generation)
+    monkeypatch.setattr(supervisor, "verify_generation_artifact", lambda *_: None)
+
+    restored = runtime_handoff.agent_artifacts(_app(home), handoff)
+
+    # The healthy Agent keeps its pinned artifact; the unmapped one falls back
+    # to the current generation instead of aborting shared recovery.
+    assert set(restored) == {"good"}
+    assert restored["good"][0].manifest.generation_id == "sha256:" + "a" * 64
+    assert restored["good"][1] == (
+        home / "state" / "function_generations" / ("a" * 64)
+    ).resolve()

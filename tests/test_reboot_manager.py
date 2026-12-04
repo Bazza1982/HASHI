@@ -2556,3 +2556,47 @@ async def test_unreadable_activity_retains_worker_and_actionable_receipt(tmp_pat
     assert "Agent activity is unavailable; retry later." in rendered
     assert "/reboot status" not in rendered
 # HASHI-Fingerprint: hfp_a74a4a95ffee457da410f5e4af23a34c
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_that_will_not_shut_down_never_closes_the_committed_route():
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("x", activation_error_for="sunny")
+
+    async def stubborn_shutdown(*, force=True):
+        candidates["sunny"].shutdown_calls += 1
+        raise OSError("candidate process already gone")
+
+    candidates["sunny"].shutdown = stubborn_shutdown
+    manager = RebootManager(kernel, None)
+
+    result = await manager.hot_restart(
+        {"mode": "group", "targets": ["zelda", "sunny"]}
+    )
+
+    # The route exchange already committed zelda. A failed teardown of the
+    # candidate that never activated must not roll that commit back.
+    assert result is True
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert candidates["zelda"].shutdown_calls == 0
+    assert candidates["zelda"].process.is_alive()
+    assert old["zelda"].shutdown_calls == 1
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+    record = manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record["status"] == "succeeded"
+    assert record["lifecycle_state"] == "online"
+    assert record["outcome"] == "succeeded_with_warning"
+    assert record["kept"] == {
+        "sunny": "activate: RuntimeError: activation failed; "
+        "cleanup: OSError: candidate process already gone"
+    }
+    assert "candidate_cleanup_failed" in record["warnings"]
+    assert "targets_kept" in record["warnings"]
+    # The receipt reports the route that is serving now, not a restored one.
+    assert record["workers"]["zelda"]["state"] == "online_new"
+    assert record["workers"]["zelda"]["online"] is True
+    assert candidates["sunny"].shutdown_calls == 1

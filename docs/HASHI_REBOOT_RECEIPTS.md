@@ -152,6 +152,12 @@ is `partial` only when no healthy target could be switched at all; a
 whole-receipt `rolled_back` is reserved for a generation-level failure (source
 changed, verification failed) that affects every target equally.
 
+Teardown of a candidate that never took over is also local. Route commit is the
+transaction point: a leftover candidate that refuses to shut down is recorded on
+its own `kept` entry as `cleanup: <exception>: <message>` and summed up by the
+`candidate_cleanup_failed` warning, while every committed route keeps serving
+and the receipt reports the Worker that route points at now.
+
 Readiness is a Worker lifecycle check, not a provider/model conversation probe.
 A failure publishing diagnostics after route commit must not destroy the new
 Workers or report a rollback. Gate waiting is bounded by the existing Worker

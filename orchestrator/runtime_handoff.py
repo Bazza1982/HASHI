@@ -146,8 +146,11 @@ def agent_artifacts(app, handoff: dict) -> dict:
 
     result = {}
     for name in handoff["agents"]:
-        generation_id = handoff["agent_generations"][name]
         try:
+            # A missing per-Agent mapping is as local as a missing artifact:
+            # this Agent starts from the current generation instead of aborting
+            # recovery for every other Agent.
+            generation_id = handoff["agent_generations"][name]
             stored = handoff["generations"][generation_id]
             generation = generation_from_dict(stored["generation"])
             root = Path(stored["root"]).resolve()

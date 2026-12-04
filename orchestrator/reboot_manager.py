@@ -4288,9 +4288,27 @@ class RebootManager:
                 }
             )
             self._record_stage(record, "cutover", cutover_started)
+            # Routes now belong to `active`. A leftover candidate that refuses
+            # to go away is reported on its own disposition; it must never drag
+            # the committed routes into the rollback branch below.
+            cleanup_failures: dict[str, str] = {}
             for name, candidate in list(candidates.items()):
-                if name not in activation:
+                if name in activation:
+                    continue
+                try:
                     await candidate.shutdown(force=True)
+                except Exception as exc:
+                    reason = f"cleanup: {type(exc).__name__}: {exc}"
+                    cleanup_failures[name] = reason
+                    kept[name] = (
+                        f"{kept[name]}; {reason}" if name in kept else reason
+                    )
+                    main_logger.warning(
+                        "Candidate Worker cleanup failed for %s: %s", name, exc
+                    )
+                    bridge_logger.warning(
+                        "Candidate Worker cleanup failed for %s: %s", name, exc
+                    )
         except (Exception, asyncio.CancelledError) as exc:
             self._record_stage(record, "cutover", cutover_started)
             main_logger.error("Function Worker cutover rolled back: %s", exc)
@@ -4424,6 +4442,8 @@ class RebootManager:
             for name in active
         ):
             warnings.append("connectors_unavailable")
+        if cleanup_failures:
+            warnings.append("candidate_cleanup_failed")
         if kept:
             warnings.append("targets_kept")
         worker_summary = ", ".join(
