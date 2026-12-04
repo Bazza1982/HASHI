@@ -176,7 +176,7 @@ outcome, status state, and error text when available.
 4. start HASHI again with the fixed launcher
 5. verify Backend API health
 6. verify the old PID exited, the new PID differs and is alive, Backend API
-   health is ready, instance identity matches, runtime matches the qualified
+   health is serving, instance identity matches, runtime matches the qualified
    destination contract, and the process publishes a Function generation
 7. update the restart record to `completed` or a failed phase
 8. append a structured audit event to `logs/remote_rescue_audit.jsonl`
@@ -186,6 +186,16 @@ Workbench health probes run outside that loop so the newly started Core can
 query Remote `/health` while the original restart request is still waiting.
 This liveness rule does not relax any PID, identity, runtime, generation, or
 Backend health evidence required for a completed receipt.
+
+Backend health evidence is the startup *terminal* state, not a fully healthy
+Agent roster. A `ready` startup completes the restart immediately. A `degraded`
+terminal startup - Backend API and local services serving, some configured
+Agents failed to start - also completes it instead of polling to the
+verification deadline, because those Agents cannot recover by waiting. Such a
+receipt carries `degraded: {ready, total, failed}` and the completion notice
+names the Agents that stayed down. The readiness wording ("the Backend API and
+services did not become ready") is reserved for a Backend API that never
+served.
 
 On Linux, Remote's systemd user unit manages only the Remote main process.
 HASHI started through the rescue endpoint is a separately controlled runtime

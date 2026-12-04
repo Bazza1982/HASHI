@@ -2622,6 +2622,7 @@
     "api.restart.failed_notice": "❌ {instance} 重啟失敗，請稍後再試。",
     "api.restart.failed_detail": "❌ {instance} 在{stage}階段重啟失敗：{reason}",
     "api.restart.completed": "✅ {instance} 已重啟並復原線上。",
+    "api.restart.completed_degraded": "✅ {instance} 已重啟（降級：{ready}/{total} Agent 就緒，失敗：{failed}）。",
     "api.control_unknown": "未知的 API 控制操作。",
     "compact.code": "程式碼",
     "compact.tokens": "個 Token",

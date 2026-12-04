@@ -89,3 +89,23 @@ def test_fc_plain_projection_preserves_safe_display_names():
     assert "&lt;A &amp; B&gt;" in render_notice(record)
     assert "<A & B>" in RebootManager._operation_projection(record)["notice"]
 # HASHI-Fingerprint: hfp_25969d2dce8b4dd7911e30fc798d7993
+
+
+def test_cold_receipt_names_the_agents_that_stayed_down():
+    record = complete(cold_record())
+    record["degraded"] = {"ready": "1", "total": "2", "failed": "hashiko"}
+    record["notify_locale"] = "zh-CN"
+
+    projection = project_restart(record, instance_id="HASHI3", owner_id="user:7")
+
+    assert projection["status"] == "succeeded"
+    assert "降级" in projection["notice"]
+    assert "hashiko" in projection["notice"]
+    assert projection["notice"] == ui_language.tr(
+        "api.restart.completed_degraded",
+        locale="zh-CN",
+        instance="HASHI3",
+        ready="1",
+        total="2",
+        failed="hashiko",
+    )
