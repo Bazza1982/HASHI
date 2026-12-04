@@ -132,6 +132,10 @@ instance.
   a local inbox without HASHI running the agent's model.
 - [HAL automation](docs/HAL_RUNTIME_v0.1.md): author a Canvas rule in Workbench,
   send prompts to trusted peers, or trigger from supported Whiteboard stage transitions.
+- [Instance backup and restore](docs/HASHIBACKUP.md): use `/hashibackup` to
+  package Agent settings and memory. It does not include credentials or chat
+  transcripts and is not a full instance backup. The optional ZIP password
+  is not strong encryption.
 - [Troubleshooting](docs/TROUBLESHOOTING.md): installation, connection, logs,
   and recovery.
 
