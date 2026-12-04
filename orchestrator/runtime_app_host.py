@@ -13,6 +13,7 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from orchestrator.function_generation import (
     FUNCTION_GENERATION_ENTRYPOINTS,
@@ -60,6 +61,8 @@ class RuntimeAppHost:
         self.bootstrapped_agents = set()
         self.onboarding_paths = None
         self.onboarding_done = False
+        # What the exit path could still settle of a committed cutover.
+        self.committed_finish_settlement = None
 
     @timed("shared.prepare")
     async def prepare(self):
@@ -523,7 +526,35 @@ class RuntimeAppHost:
             await self.commit()
         return {"resumed": not failures, "errors": failures}
 
+    async def settle_committed_reboots(self) -> dict[str, Any]:
+        """Let a committed cutover finish before this host closes the loop.
+
+        The reboot tail runs on its own task so a caller cancellation cannot
+        drop it, but closing the event loop would cancel it anyway: the new
+        generation is already published while the connector hand-over and the
+        Worker retirement are still owed. The exit path settles it here, while
+        the loop and the IPC pipe are still up, and reports a bounded miss.
+        """
+        manager = getattr(self.app, "reboot_manager", None) if self.app else None
+        drain = getattr(manager, "drain_committed_finishes", None)
+        if not callable(drain):
+            return {"pending": 0, "finished": 0, "timed_out": False}
+        try:
+            return await drain()
+        except Exception as exc:  # noqa: BLE001 - exit must not hang on a bad tail
+            LOGGER.exception("Committed cutover tail could not be settled")
+            return {
+                "pending": 0,
+                "finished": 0,
+                "timed_out": True,
+                "error": type(exc).__name__,
+            }
+
     async def stop(self):
+        # A committed cutover still owes the connector hand-over and the Worker
+        # retirement; settle it while the loop, the IPC pipe and the connectors
+        # are still up rather than letting loop shutdown cancel it half done.
+        self.committed_finish_settlement = await self.settle_committed_reboots()
         if self.connector_task is not None:
             self.connector_task.cancel()
             await asyncio.gather(self.connector_task, return_exceptions=True)

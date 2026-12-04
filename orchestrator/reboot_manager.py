@@ -45,6 +45,10 @@ REBOOT_START_NOTICE_TIMEOUT_SECONDS = 2.0
 # Core must quiesce. Let that single control request leave admission tracking
 # before publishing the handoff; unrelated work remains a fail-fast blocker.
 WORKBENCH_CONTROL_RELEASE_TIMEOUT_SECONDS = 2.0
+# A committed cutover still owes the connector hand-over and the retirement of
+# the swapped-in Workers. The host gives that tail this bounded window while it
+# still owns a running loop, instead of letting loop shutdown cancel it midway.
+COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS = 30.0
 
 TARGETED_REBOOT_MODES = frozenset({"min", "same", "number"})
 BROAD_REBOOT_MODES = frozenset({"max"})
@@ -4272,6 +4276,37 @@ class RebootManager:
                 "connector hand-over and Worker retirement continue"
             )
             raise
+
+    async def drain_committed_finishes(
+        self,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Settle every committed cutover tail before this process exits.
+
+        The tail owns its own task so a caller cancellation cannot drop it, but
+        a host that closes the event loop cancels it anyway: the recovery
+        snapshot keeps the new generation while the connector hand-over and the
+        Worker retirement never happen. The exit path awaits the tail here,
+        while the loop and IPC are still up, and reports what it could not
+        settle instead of pretending the cutover completed.
+        """
+        if timeout is None:
+            timeout = COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS
+        pending = tuple(getattr(self, "_committed_finish_tasks", ()) or ())
+        if not pending:
+            return {"pending": 0, "finished": 0, "timed_out": False}
+        done, still = await asyncio.wait(pending, timeout=timeout)
+        if still:
+            bridge_logger.error(
+                "Committed cutover tail did not finish before exit: %s pending",
+                len(still),
+            )
+            return {"pending": len(still), "finished": len(done), "timed_out": True}
+        bridge_logger.info(
+            "Committed cutover tail settled before exit: %s task(s)", len(done)
+        )
+        return {"pending": 0, "finished": len(done), "timed_out": False}
 
     async def _observe_committed_workers(self, active, handles, old_clients):
         return dict(

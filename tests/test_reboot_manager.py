@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -12,8 +13,10 @@ from orchestrator.function_worker_supervisor import (
     FunctionWorkerError,
     FunctionWorkerSupervisor,
 )
+from orchestrator import reboot_manager as reboot_manager_module
 from orchestrator.function_generation import UncommittedFunctionSourceError
 from orchestrator.reboot_manager import RebootManager, _resolve_restart_targets
+from orchestrator.runtime_app_host import RuntimeAppHost
 from orchestrator.reboot_receipts import RebootReceipts
 from orchestrator.reboot_ui import render_notice
 
@@ -2822,3 +2825,152 @@ async def test_cancelling_inside_the_connector_hand_over_still_finishes_the_cuto
     assert record["generations"] == {"zelda": served_generation}
     assert record["workers"]["zelda"]["online"] is True
     assert record["workers"]["zelda"]["state"] == "online_new"
+
+def _release_after(seconds: float, event: asyncio.Event) -> None:
+    """Finish the hand-over from the running loop, not from the test body."""
+
+    asyncio.get_running_loop().call_later(seconds, event.set)
+
+
+def _cutover_fixture(*, never_releases: bool = False):
+    kernel = _Kernel(names=("zelda",))
+    old = kernel.runtimes[0].client
+    candidates = kernel.queue_generation("x", names=("zelda",))
+    served_generation = candidates["zelda"].generation.manifest.generation_id
+
+    hand_over_started = asyncio.Event()
+    hand_over_done = asyncio.Event()
+    release = asyncio.Event()
+    never = asyncio.Event()
+
+    async def activate_committed_connectors(
+        agent_name=None, *, refresh_configuration=False
+    ):
+        hand_over_started.set()
+        if never_releases:
+            await never.wait()
+        else:
+            _release_after(0.2, release)
+            await release.wait()
+        hand_over_done.set()
+
+    kernel.function_workers.activate_committed_connectors = (
+        activate_committed_connectors
+    )
+
+    retired: list[str] = []
+
+    async def retiring_shutdown(*, force=True):
+        assert force is True
+        old.shutdown_calls += 1
+        old.process.alive = False
+        retired.append(old.agent_name)
+
+    old.shutdown = retiring_shutdown
+
+    manager = RebootManager(kernel, None)
+    host = RuntimeAppHost(None, {})
+    host.app = SimpleNamespace(reboot_manager=manager)
+    return SimpleNamespace(
+        kernel=kernel,
+        old=old,
+        candidates=candidates,
+        served_generation=served_generation,
+        hand_over_started=hand_over_started,
+        hand_over_done=hand_over_done,
+        retired=retired,
+        manager=manager,
+        host=host,
+    )
+
+
+def test_the_functions_exit_path_settles_a_committed_cutover_before_the_loop_closes():
+    fixture = _cutover_fixture()
+    async def scenario():
+        # The shared application task carries the reboot, exactly as serve does.
+        fixture.host.task = asyncio.create_task(
+            fixture.manager.hot_restart({"mode": "min", "agent_name": "zelda"})
+        )
+        await asyncio.wait_for(fixture.hand_over_started.wait(), timeout=5)
+        current = {
+            name: handle.client
+            for name, handle in fixture.kernel._runtime_map().items()
+        }
+        assert current["zelda"] is fixture.candidates["zelda"]
+        assert fixture.hand_over_done.is_set() is False
+        assert fixture.retired == []
+        fixture.host.task.cancel()
+        await asyncio.gather(fixture.host.task, return_exceptions=True)
+        # The exit path settles the tail while the loop, IPC and connectors are
+        # still up: closing the loop here would otherwise cancel it midway.
+        await fixture.host.stop()
+
+    # asyncio.run closes the loop afterwards, exactly like the Functions host.
+    asyncio.run(scenario())
+
+    current = {
+        name: handle.client for name, handle in fixture.kernel._runtime_map().items()
+    }
+    assert current["zelda"] is fixture.candidates["zelda"]
+    assert fixture.candidates["zelda"].shutdown_calls == 0
+    assert fixture.candidates["zelda"].process.is_alive()
+    # The hand-over and the retirement happened before the loop closed.
+    assert fixture.hand_over_done.is_set() is True
+    assert fixture.retired == ["zelda"]
+    assert fixture.old.process.alive is False
+    assert fixture.host.committed_finish_settlement == {
+        "pending": 0,
+        "finished": 1,
+        "timed_out": False,
+    }
+
+    record = fixture.manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record.get("restored") is not True
+    assert record["status"] == "succeeded"
+    assert record["lifecycle_state"] == "online"
+    assert "cutover_interrupted_after_commit" in record["warnings"]
+    assert record["generations"] == {"zelda": fixture.served_generation}
+
+
+@pytest.mark.asyncio
+async def test_the_exit_path_gives_up_on_a_cutover_tail_that_never_finishes(
+    monkeypatch,
+):
+    fixture = _cutover_fixture(never_releases=True)
+    monkeypatch.setattr(
+        reboot_manager_module,
+        "COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS",
+        0.2,
+        raising=False,
+    )
+    task = asyncio.create_task(
+        fixture.manager.hot_restart({"mode": "min", "agent_name": "zelda"})
+    )
+    try:
+        await asyncio.wait_for(fixture.hand_over_started.wait(), timeout=5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        started = time.perf_counter()
+        await asyncio.wait_for(fixture.host.stop(), timeout=5)
+        elapsed = time.perf_counter() - started
+        settled = fixture.host.committed_finish_settlement
+
+        # The bound is honoured instead of hanging the shutdown forever.
+        assert elapsed < 5
+        assert settled["timed_out"] is True
+        assert settled["pending"] == 1
+        assert fixture.retired == []
+        # The receipt keeps saying it could not be confirmed rather than
+        # pretending the cutover finished.
+        record = fixture.manager.receipts.records()[-1]
+        assert record["status"] == "unconfirmed"
+        assert record["reason"] == "interrupted"
+    finally:
+        for tail in tuple(getattr(fixture.manager, "_committed_finish_tasks", ())):
+            tail.cancel()
+        await asyncio.gather(
+            *tuple(getattr(fixture.manager, "_committed_finish_tasks", ())),
+            return_exceptions=True,
+        )
