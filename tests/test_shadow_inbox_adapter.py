@@ -1,15 +1,48 @@
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 from adapters.registry import get_backend_class, registered_backend_engines
-from adapters.shadow_inbox import ShadowInboxAdapter
+from adapters.shadow_inbox import ShadowInboxAdapter, _pid_alive
 from orchestrator.backend_preflight import BackendPreflight
 from orchestrator.config import ConfigManager
 from orchestrator.flexible_backend_registry import BACKEND_REGISTRY
 from orchestrator.runtime_pipeline import build_turn_prompt
+
+
+def _presence_payload(state="listening", *, pid=None, ttl=None, age_s=0.0):
+    moment = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+    return {
+        "state": state,
+        "pid": pid,
+        "updated_at": moment.isoformat().replace("+00:00", "Z"),
+        "ttl_seconds": ttl if ttl is not None else (45 if state == "listening" else 120),
+    }
+
+
+def _write_presence(inbox: Path, payload=None, **kwargs) -> Path:
+    inbox.mkdir(parents=True, exist_ok=True)
+    path = inbox / ".presence.json"
+    body = payload if payload is not None else _presence_payload(**kwargs)
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def _live_presence(inbox: Path) -> Path:
+    return _write_presence(inbox, state="listening", pid=os.getpid())
+
+
+def _dead_pid() -> int:
+    proc = subprocess.Popen([sys.executable, "-B", "-c", "pass"])
+    proc.wait(timeout=60)
+    return proc.pid
+
 
 
 class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
@@ -40,6 +73,7 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
             adapter = ShadowInboxAdapter(agent_cfg, SimpleNamespace())
             self.assertTrue(await adapter.initialize())
             self.assertTrue(inbox.is_dir())
+            _live_presence(inbox)
 
             resp = await adapter.generate_response(
                 "[hchat from boss] 帮我看下 5176 端口状态",
@@ -72,6 +106,7 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
             )
             adapter = ShadowInboxAdapter(agent_cfg, SimpleNamespace())
             self.assertTrue(await adapter.initialize())
+            _live_presence(inbox)
 
             resp = await adapter.generate_response(
                 "[hchat from boss] 在吗", request_id="req-silent-1"
@@ -122,6 +157,7 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(),
             )
             self.assertTrue(await adapter.initialize())
+            _live_presence(inbox)
             response = await adapter.generate_response(
                 "[hchat from boss] 帮我看下 5176 端口状态", request_id=request_id
             )
@@ -218,6 +254,7 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(),
             )
             self.assertTrue(await adapter.initialize())
+            _live_presence(inbox)
             response = await adapter.generate_response(
                 "[hchat from boss] 帮我看下 5176 端口状态", request_id=request_id
             )
@@ -370,6 +407,142 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(turn_prompt.extra_sections, [])
         self.assertFalse(turn_prompt.incremental)
         self.assertTrue(turn_prompt.prompt_audit.get("shadow_raw_relay"))
+
+
+
+class ShadowInboxPresenceTest(unittest.IsolatedAsyncioTestCase):
+    """A message is only handed off while the watcher proves it is listening."""
+
+    def _adapter(self, root: Path):
+        inbox = root / "angie-inbox"
+        adapter = ShadowInboxAdapter(
+            SimpleNamespace(
+                name="angie",
+                workspace_dir=root / "ws",
+                extra={"inbox_dir": str(inbox)},
+            ),
+            SimpleNamespace(),
+        )
+        return inbox, adapter
+
+    def test_pid_liveness_matches_this_host(self):
+        self.assertTrue(_pid_alive(os.getpid()))
+        self.assertFalse(_pid_alive(0))
+        proc = subprocess.Popen([sys.executable, "-B", "-c", "pass"])
+        try:
+            self.assertTrue(_pid_alive(proc.pid))
+            proc.wait(timeout=60)
+            self.assertFalse(_pid_alive(proc.pid))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    async def test_missing_presence_refuses_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+
+            resp = await adapter.generate_response("在吗", request_id="req-no-presence")
+
+            self.assertFalse(resp.is_success)
+            self.assertEqual(resp.stop_reason, "shadow_offline")
+            self.assertEqual(resp.error, "Shadow agent is offline (no active background listener).")
+            self.assertEqual(resp.error_code, "shadow_offline")
+            self.assertTrue(resp.error_retryable)
+            self.assertEqual(resp.text, "")
+            # A refusal must never settle like a silent hand-off.
+            from orchestrator import runtime_pipeline
+
+            self.assertFalse(runtime_pipeline.is_shadow_inbox_delivery(resp))
+            # Nothing was handed to nobody: no inbox file was created.
+            self.assertEqual(list(inbox.glob("message_*.md")), [])
+
+    async def test_invalid_presence_json_refuses_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+            (inbox / ".presence.json").write_text('{"state": "listening"', encoding="utf-8")
+
+            resp = await adapter.generate_response("在吗", request_id="req-bad-presence")
+
+            self.assertFalse(resp.is_success)
+            self.assertEqual(resp.stop_reason, "shadow_offline")
+            self.assertEqual(list(inbox.glob("message_*.md")), [])
+
+    async def test_listening_presence_from_a_live_process_delivers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+            _live_presence(inbox)
+
+            resp = await adapter.generate_response("帮我看看端口", request_id="req-live")
+
+            self.assertTrue(resp.is_success)
+            self.assertEqual(resp.stop_reason, "shadow_inbox_delivered")
+            self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
+
+    async def test_dead_listener_refuses_immediately_even_with_a_fresh_heartbeat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+            _write_presence(inbox, state="listening", pid=_dead_pid())
+
+            resp = await adapter.generate_response("在吗", request_id="req-dead-pid")
+
+            self.assertFalse(resp.is_success)
+            self.assertEqual(resp.stop_reason, "shadow_offline")
+            self.assertIn("is gone", resp.structured_data["shadow_presence"])
+            self.assertEqual(list(inbox.glob("message_*.md")), [])
+
+    async def test_stale_heartbeat_refuses_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+            _write_presence(inbox, state="listening", pid=os.getpid(), ttl=5, age_s=60)
+
+            resp = await adapter.generate_response("在吗", request_id="req-stale")
+
+            self.assertFalse(resp.is_success)
+            self.assertEqual(resp.stop_reason, "shadow_offline")
+            self.assertIn("stale", resp.structured_data["shadow_presence"])
+
+    async def test_processing_presence_keeps_the_agent_online_until_its_ttl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+            _write_presence(inbox, state="processing", age_s=30)
+
+            accepted = await adapter.generate_response("继续", request_id="req-processing")
+            self.assertTrue(accepted.is_success)
+            self.assertEqual(accepted.stop_reason, "shadow_inbox_delivered")
+
+            _write_presence(inbox, state="processing", ttl=120, age_s=300)
+            refused = await adapter.generate_response("还在吗", request_id="req-processing-old")
+            self.assertFalse(refused.is_success)
+            self.assertEqual(refused.stop_reason, "shadow_offline")
+
+    async def test_listening_without_pid_refuses_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+            _write_presence(inbox, state="listening", pid=None)
+
+            resp = await adapter.generate_response("在吗", request_id="req-no-pid")
+
+            self.assertFalse(resp.is_success)
+            self.assertEqual(resp.stop_reason, "shadow_offline")
+            self.assertIn("no pid", resp.structured_data["shadow_presence"])
+
+    async def test_unknown_presence_state_refuses_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+            _write_presence(inbox, state="offline")
+
+            resp = await adapter.generate_response("在吗", request_id="req-unknown-state")
+
+            self.assertFalse(resp.is_success)
+            self.assertEqual(resp.stop_reason, "shadow_offline")
 
 
 if __name__ == "__main__":
