@@ -1762,6 +1762,32 @@ def _restart_runtime_contract_mismatches(
     ]
 
 
+def _restart_skipped_agent_names(startup: dict[str, Any]) -> list[str]:
+    """Agents the backend preflight excluded from this startup round.
+
+    StartupManager records them under ``skipped_agents`` and leaves them out of
+    ``agent_states``, ``failed_agents`` and ``total``, so a restart that skipped
+    an Agent would otherwise be reported as a complete roster.  They stay
+    unavailable after the restart, so they count as degraded residue.
+    """
+
+    entries = startup.get("skipped_agents")
+    names: list[str] = []
+    if isinstance(entries, (list, tuple)):
+        for entry in entries:
+            if isinstance(entry, (list, tuple)) and entry:
+                name = str(entry[0] or "").strip()
+            elif isinstance(entry, dict):
+                name = str(entry.get("name") or "").strip()
+            elif isinstance(entry, str):
+                name = entry.strip()
+            else:
+                name = ""
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
 def _restart_backend_health(status: dict[str, Any]) -> tuple[bool, str]:
     health = status.get("workbench_health") or {}
     if not status.get("hashi_running") or not isinstance(health, dict):
@@ -1779,9 +1805,15 @@ def _restart_backend_health(status: dict[str, Any]) -> tuple[bool, str]:
     # services did not become ready" would contradict a 200 OK from
     # /api/health.
     if startup.get("services_ready") is True:
+        # Agents rejected by the backend preflight never reach `failed_agents`,
+        # yet they remain unavailable after the restart: count them so their
+        # absence is not mistaken for connector-only warnings.
+        degraded_agents = int(startup.get("failed_agents") or 0) or len(
+            _restart_skipped_agent_names(startup)
+        )
         return True, (
             "degraded_agents_failed"
-            if int(startup.get("failed_agents") or 0)
+            if degraded_agents
             else "degraded_local_services_ready"
         )
     return False, "local_services_not_ready"
@@ -1810,10 +1842,23 @@ def _restart_degraded_summary(record: dict[str, Any]) -> dict[str, str] | None:
         if isinstance(states, dict)
         else []
     )
-    failed_agents = int(startup.get("failed_agents") or len(failed_names))
+    # Backend-preflight skips are unavailable too and are excluded from
+    # `agent_states`/`failed_agents`/`total`: name them and count them in the
+    # roster, otherwise a restart that skipped an Agent reads as fully ready.
+    skipped_names = _restart_skipped_agent_names(startup)
+    unavailable_names = sorted(set(failed_names) | set(skipped_names))
+    failed_agents = max(
+        int(startup.get("failed_agents") or 0), len(unavailable_names)
+    )
     if failed_agents <= 0:
         return None
-    total = int(startup.get("total") or 0)
+    total = int(startup.get("total") or 0) + len(
+        [
+            name
+            for name in skipped_names
+            if not (isinstance(states, dict) and name in states)
+        ]
+    )
     ready_value = startup.get("ready_agents")
     ready_agents = int(
         ready_value if ready_value is not None else max(total - failed_agents, 0)
@@ -1821,7 +1866,7 @@ def _restart_degraded_summary(record: dict[str, Any]) -> dict[str, str] | None:
     return {
         "ready": str(ready_agents),
         "total": str(total),
-        "failed": ", ".join(failed_names) or str(failed_agents),
+        "failed": ", ".join(unavailable_names) or str(failed_agents),
     }
 
 
