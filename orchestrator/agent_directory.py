@@ -59,6 +59,15 @@ class AgentDirectory:
         self._capabilities = {}
         if isinstance(entries, list):
             for entry in entries:
+                if not isinstance(entry, dict):
+                    # One malformed entry must not cost every other Agent its
+                    # capability view: skip it and keep the directory usable.
+                    logger.warning(
+                        "Ignoring malformed agent capability entry in %s: %s",
+                        self.capabilities_path,
+                        type(entry).__name__,
+                    )
+                    continue
                 name = str(entry.get("name") or "").strip()
                 if name:
                     self._capabilities[name] = entry

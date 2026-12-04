@@ -103,7 +103,8 @@ families. Parameterisation must not be replaced by duplicated test bodies.
    arbitrary custom paths do not become alternative PCM sources.
 4. Legacy `system_md` migration is validated, atomic and idempotent. Ambiguous,
    conflicting or invalid input leaves the old configuration recoverable and
-   never commits a partial migration.
+   never commits a partial migration; a single Agent's defect isolates that
+   Agent instead of aborting every other Agent's start.
 
 ### 4.2 Assembly, history and time — 7 tests
 

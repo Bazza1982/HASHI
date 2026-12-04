@@ -302,6 +302,10 @@ class ConfigManager:
         for index, original in enumerate(raw_cfg.get("agents", [])):
             if not isinstance(original, dict) or original.get("type") != "fixed":
                 continue
+            if not original.get("is_active", True):
+                # A disabled Agent cannot start, so its retired row must not
+                # be able to raise and take the enabled Agents down with it.
+                continue
             row = dict(original)
             name = str(row.get("name") or f"agent-{index}")
             engine = _backend_registry().canonical_backend_engine(
@@ -456,6 +460,7 @@ class ConfigManager:
 
         config_dir = self.config_path.parent
         staged: list[tuple[str, Path, str]] = []
+        legacy_pending: list[tuple[str, dict]] = []
         migrated_names: list[str] = []
 
         for index, original in enumerate(raw_cfg.get("agents", [])):
@@ -511,7 +516,10 @@ class ConfigManager:
                 except PCMValidationError as exc:
                     self._isolate_agent(name, f"{exc.code}: {exc}")
                     continue
-                converted = source_text if source_text.endswith("\n") else source_text + "\n"
+                # A canonical document that already validates is authoritative
+                # exactly as written: startup never repairs its trailing
+                # newline, so a read-only file cannot fail a good Agent.
+                converted = source_text
             else:
                 converted = convert_legacy_pcm_text(source_text)
             if target.exists() and source.resolve(strict=False) != target.resolve(strict=False):
@@ -529,11 +537,14 @@ class ConfigManager:
                     )
                     continue
                 if existing.rstrip("\n") != converted.rstrip("\n"):
-                    raise PCMValidationError(
-                        "pcm_migration_conflict",
-                        f"Agent '{name}' legacy source conflicts with canonical agent.md",
-                        path=target,
+                    # Both documents stay on disk untouched: choosing between
+                    # them is a human decision, so only this Agent is isolated.
+                    self._isolate_agent(
+                        name,
+                        "pcm_migration_conflict: Agent "
+                        f"'{name}' legacy source conflicts with canonical agent.md",
                     )
+                    continue
 
             # Validates the converted target and its required blocks now.
             try:
@@ -545,10 +556,13 @@ class ConfigManager:
             if needs_write:
                 staged.append((name, target, converted))
             if legacy_raw is not None:
-                original.pop("system_md", None)
-                migrated_names.append(name)
+                # The retired field is dropped only once the document is
+                # written, so a failed write keeps the legacy source declared.
+                legacy_pending.append((name, original))
 
-        config_changed = bool(migrated_names)
+        # A pending legacy migration still has to retire its config field
+        # even when the canonical document is already byte-identical.
+        config_changed = bool(legacy_pending)
         if not staged and not config_changed:
             return []
 
@@ -557,18 +571,36 @@ class ConfigManager:
         )
         original_config = self.config_path.read_bytes()
         originals: dict[Path, tuple[bool, bytes, int]] = {}
+        written: list[str] = []
         try:
             if not backup_path.exists():
                 backup_path.write_bytes(original_config)
-            for _name, target, converted in staged:
+            for name, target, converted in staged:
                 existed = target.exists()
                 originals[target] = (
                     existed,
                     target.read_bytes() if existed else b"",
                     target.stat().st_mode if existed else 0,
                 )
-                atomic_write_pcm(target, converted)
-            self._write_config_atomic(raw_cfg, label="pcm-migration")
+                try:
+                    atomic_write_pcm(target, converted)
+                except OSError as exc:
+                    # One Agent's unwritable document keeps its file and is
+                    # isolated; the remaining Agents still migrate.
+                    originals.pop(target, None)
+                    self._isolate_agent(name, f"pcm_migration_write_failed: {exc}")
+                    continue
+                written.append(name)
+            # A legacy row whose document was already byte-identical needs no
+            # write, but its retired field is still retired.
+            unwritten = {name for name, _target, _converted in staged}
+            for name, original in legacy_pending:
+                if name in unwritten and name not in written:
+                    continue
+                original.pop("system_md", None)
+                migrated_names.append(name)
+            if written or migrated_names:
+                self._write_config_atomic(raw_cfg, label="pcm-migration")
         except ConfigDurabilityError:
             # The configuration replacement is already committed.  Retaining
             # the matching PCM files is the only non-destructive outcome.
@@ -582,7 +614,7 @@ class ConfigManager:
                     target.unlink(missing_ok=True)
             raise
 
-        for name, _target, _converted in staged:
+        for name in written:
             if name not in migrated_names:
                 migrated_names.append(name)
         return migrated_names

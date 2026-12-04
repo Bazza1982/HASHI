@@ -202,3 +202,129 @@ def test_optional_services_degrade_instead_of_blocking_startup(tmp_path, monkeyp
     ]
     assert all(issue["severity"] == "warning" for issue in status["issues"])
     assert status["degraded"] is True
+
+
+def test_a_read_only_canonical_document_is_used_exactly_as_written(tmp_path):
+    import os
+    import stat
+
+    _workspace(tmp_path, "healthy", _pcm_document())
+    read_only = _workspace(tmp_path, "read_only", None)
+    document = read_only / "agent.md"
+    # A canonical document that validates but lacks the trailing newline: it is
+    # authoritative as written, so startup must not try to repair it.
+    document.write_text(_pcm_document().rstrip("\n"), encoding="utf-8")
+    before = document.read_bytes()
+    os.chmod(document, stat.S_IREAD)
+    config_path, secrets_path = _write_config(
+        tmp_path, [_agent_row("healthy"), _agent_row("read_only")]
+    )
+
+    try:
+        manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+        _, agents, _ = manager.load()
+    finally:
+        os.chmod(document, stat.S_IWRITE)
+
+    assert [config.name for config in agents] == ["healthy", "read_only"]
+    assert manager.isolated_agents == []
+    assert document.read_bytes() == before
+
+
+def test_a_disabled_legacy_fixed_row_cannot_abort_startup(tmp_path):
+    _workspace(tmp_path, "healthy", _pcm_document())
+    config_path, secrets_path = _write_config(
+        tmp_path,
+        [
+            _agent_row("healthy"),
+            {
+                "name": "retired",
+                "type": "fixed",
+                "workspace_dir": "workspaces/retired",
+                "is_active": False,
+            },
+        ],
+    )
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert [config.name for config in agents] == ["healthy"]
+    assert manager.isolated_agents == []
+
+
+def test_one_unwritable_legacy_document_does_not_stop_the_other_agents(tmp_path):
+    import os
+    import stat
+
+    from orchestrator.pcm import convert_legacy_pcm_text, load_pcm_document
+
+    healthy = _workspace(tmp_path, "healthy", None)
+    (healthy / "AGENT.md").write_text("Healthy legacy persona", encoding="utf-8")
+    blocked = _workspace(tmp_path, "blocked", None)
+    (blocked / "legacy.md").write_text("Blocked legacy persona", encoding="utf-8")
+    # The canonical target already holds the converted text but is read-only
+    # and differs by its trailing newline, so migration must write and fails.
+    document = blocked / "agent.md"
+    document.write_text(
+        convert_legacy_pcm_text("Blocked legacy persona").rstrip("\n"),
+        encoding="utf-8",
+    )
+    before = document.read_bytes()
+    os.chmod(document, stat.S_IREAD)
+    config_path, secrets_path = _write_config(
+        tmp_path,
+        [
+            dict(_agent_row("healthy"), system_md="workspaces/healthy/AGENT.md"),
+            dict(_agent_row("blocked"), system_md="workspaces/blocked/legacy.md"),
+        ],
+    )
+
+    try:
+        manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+        _, agents, _ = manager.load()
+        persisted = {
+            row["name"]: row
+            for row in json.loads(config_path.read_text(encoding="utf-8"))["agents"]
+        }
+        reasons = dict(manager.isolated_agents)
+    finally:
+        os.chmod(document, stat.S_IWRITE)
+
+    assert [config.name for config in agents] == ["healthy"]
+    assert reasons["blocked"].startswith("pcm_migration_write_failed")
+    # The blocked Agent keeps its document and its legacy declaration; the
+    # healthy Agent still migrated to the canonical document.
+    assert document.read_bytes() == before
+    assert persisted["blocked"]["system_md"] == "workspaces/blocked/legacy.md"
+    assert "system_md" not in persisted["healthy"]
+    assert load_pcm_document(healthy / "agent.md").persona == "Healthy legacy persona"
+
+
+def test_a_malformed_capability_entry_keeps_the_directory_usable(tmp_path, caplog):
+    config_path = tmp_path / "agents.json"
+    config_path.write_text(
+        json.dumps({"agents": [{"name": "healthy", "is_active": True}]}),
+        encoding="utf-8",
+    )
+    capabilities_path = tmp_path / "agent_capabilities.json"
+    capabilities_path.write_text(
+        json.dumps(
+            {
+                "agents": [
+                    None,
+                    42,
+                    "not-an-object",
+                    {"name": "healthy", "can_talk_to": ["luna"]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="BridgeU.AgentDirectory"):
+        directory = AgentDirectory(config_path, capabilities_path, [])
+
+    assert directory.agent_exists("healthy") is True
+    assert directory.get_capability("healthy")["can_talk_to"] == ["luna"]
+    assert "Ignoring malformed agent capability entry" in caplog.text
