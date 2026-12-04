@@ -1,10 +1,12 @@
 """The shipped heartbeat helper, and a real watcher adopting it end to end."""
 
+import asyncio
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -405,3 +407,223 @@ class ShadowWatcherUpgradeTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(_read_presence(inbox)["state"], "processing")
             finally:
                 self._stop(watcher)
+
+    @unittest.skipUnless(os.name == "nt", "sharing conflicts are a Windows behaviour")
+    async def test_a_transient_sharing_conflict_does_not_drop_the_hand_off(self):
+        """Round 4: a held handle made the watcher exit 1 with the file unread."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            adapter = self._adapter(root, inbox)
+            self.assertTrue(await adapter.initialize())
+
+            watcher = self._start_watcher(
+                inbox, refresh="15", extra=("--ttl-seconds", "30")
+            )
+            try:
+                self._wait_for_listener(inbox, watcher.pid)
+
+                # The overlap HASHI's own read creates, held open deliberately so
+                # the hand-off publish has to ride it out instead of dying on it.
+                held = open(inbox / PRESENCE_FILENAME, "rb")
+                try:
+                    delivered = await adapter.generate_response(
+                        "hi", request_id="req-sharing-conflict"
+                    )
+                    self.assertTrue(delivered.is_success, delivered.structured_data)
+                    self.assertEqual(delivered.stop_reason, "shadow_inbox_delivered")
+                    await asyncio.sleep(0.5)
+                    self.assertIsNone(
+                        watcher.poll(),
+                        "a transient sharing conflict must not end the watcher",
+                    )
+                finally:
+                    held.close()
+
+                stdout, stderr = watcher.communicate(timeout=60)
+                self.assertEqual(watcher.returncode, 0, stderr)
+                self.assertIn("INBOX_BATCH: 1", stdout, stderr)
+                # The claim the conflict nearly swallowed did land.
+                self.assertEqual(_read_presence(inbox)["state"], "processing")
+                self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
+                _archive(inbox)
+            finally:
+                self._stop(watcher)
+
+    @unittest.skipUnless(os.name == "nt", "sharing conflicts are a Windows behaviour")
+    async def test_a_transient_sharing_conflict_during_a_refresh_keeps_the_watcher_waiting(self):
+        """Round 4: the refreshing path exited on the same conflict."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            adapter = self._adapter(root, inbox)
+            self.assertTrue(await adapter.initialize())
+
+            watcher = self._start_watcher(
+                inbox, refresh="0.3", extra=("--ttl-seconds", "20")
+            )
+            try:
+                first = self._wait_for_listener(inbox, watcher.pid)
+
+                held = open(inbox / PRESENCE_FILENAME, "rb")
+                try:
+                    # Several refresh attempts land inside this window.
+                    await asyncio.sleep(1.2)
+                    self.assertIsNone(
+                        watcher.poll(), "a failed refresh must not end the wait"
+                    )
+                finally:
+                    held.close()
+
+                await asyncio.sleep(1.0)
+                current = _read_presence(inbox)
+                self.assertGreater(
+                    _parsed(current["updated_at"]), _parsed(first["updated_at"])
+                )
+
+                delivered = await adapter.generate_response(
+                    "hi", request_id="req-refresh-conflict"
+                )
+                self.assertTrue(delivered.is_success, delivered.structured_data)
+                stdout, stderr = watcher.communicate(timeout=60)
+                self.assertEqual(watcher.returncode, 0, stderr)
+                self.assertIn("INBOX_BATCH: 1", stdout, stderr)
+                self.assertEqual(_read_presence(inbox)["state"], "processing")
+            finally:
+                self._stop(watcher)
+
+    @unittest.skipUnless(os.name == "nt", "sharing conflicts are a Windows behaviour")
+    async def test_the_watcher_outlasts_a_conflict_longer_than_one_helper_attempt(self):
+        """The helper's own retry is ~1.5 s; the watcher must retry past it."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            adapter = self._adapter(root, inbox)
+            self.assertTrue(await adapter.initialize())
+
+            watcher = self._start_watcher(
+                inbox, refresh="15", extra=("--ttl-seconds", "30")
+            )
+            try:
+                self._wait_for_listener(inbox, watcher.pid)
+
+                held = open(inbox / PRESENCE_FILENAME, "rb")
+                try:
+                    delivered = await adapter.generate_response(
+                        "hi", request_id="req-long-conflict"
+                    )
+                    self.assertTrue(delivered.is_success, delivered.structured_data)
+                    # Past the helper's bounded retry (~1.5 s), inside the
+                    # watcher's second attempt: still waiting, not dead.
+                    await asyncio.sleep(1.9)
+                    self.assertIsNone(
+                        watcher.poll(),
+                        "the watcher must retry past the helper's own window",
+                    )
+                finally:
+                    held.close()
+
+                stdout, stderr = watcher.communicate(timeout=60)
+                self.assertEqual(watcher.returncode, 0, stderr)
+                self.assertIn("INBOX_BATCH: 1", stdout, stderr)
+                self.assertEqual(_read_presence(inbox)["state"], "processing")
+            finally:
+                self._stop(watcher)
+
+    @unittest.skipUnless(os.name == "nt", "sharing conflicts are a Windows behaviour")
+    async def test_a_claim_that_cannot_be_published_still_hands_the_message_over(self):
+        """A stale claim is recoverable; a message nobody picked up is not."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            adapter = self._adapter(root, inbox)
+            self.assertTrue(await adapter.initialize())
+
+            watcher = self._start_watcher(
+                inbox, refresh="15", extra=("--ttl-seconds", "30")
+            )
+            try:
+                self._wait_for_listener(inbox, watcher.pid)
+
+                # Held through every attempt (helper ~1.5 s, watcher retry ~1.7 s,
+                # helper again ~3.2 s) so the hand-off claim really fails.
+                held = open(inbox / PRESENCE_FILENAME, "rb")
+                try:
+                    delivered = await adapter.generate_response(
+                        "hi", request_id="req-unpublishable-claim"
+                    )
+                    self.assertTrue(delivered.is_success, delivered.structured_data)
+                    stdout, stderr = watcher.communicate(timeout=90)
+                finally:
+                    held.close()
+
+                self.assertEqual(watcher.returncode, 0, stderr)
+                self.assertIn("INBOX_BATCH: 1", stdout, stderr)
+                self.assertIn("could not publish", stderr)
+                # The claim is stale (still "listening"), yet the file is handed over.
+                self.assertEqual(_read_presence(inbox)["state"], "listening")
+                self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
+                _archive(inbox)
+            finally:
+                self._stop(watcher)
+
+
+class ShadowPresenceSharingConflictTest(unittest.TestCase):
+    """Round 4: a Windows sharing conflict must be ridden out, bounded."""
+
+    @unittest.skipUnless(os.name == "nt", "sharing conflicts are a Windows behaviour")
+    def test_a_held_heartbeat_file_is_retried_instead_of_abandoned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox = Path(tmp) / "inbox"
+            target = write_presence(inbox, "listening")
+            held = open(target, "rb")
+            outcome = {}
+
+            def publish_processing():
+                try:
+                    write_presence(inbox, "processing")
+                    outcome["written"] = True
+                except OSError as exc:
+                    outcome["error"] = exc
+
+            writer = threading.Thread(target=publish_processing)
+            writer.start()
+            try:
+                # The replace cannot succeed while this handle is open. Half a
+                # second in, the writer must still be retrying: giving up at
+                # once is exactly the round-4 regression.
+                time.sleep(0.3)
+                self.assertTrue(
+                    writer.is_alive(), "the heartbeat write gave up instead of retrying"
+                )
+            finally:
+                held.close()
+            writer.join(20)
+
+            self.assertNotIn("error", outcome, outcome.get("error"))
+            self.assertTrue(outcome.get("written"))
+            self.assertEqual(_read_presence(inbox)["state"], "processing")
+            self.assertEqual(list(inbox.glob(".presence.json.tmp*")), [])
+
+    @unittest.skipUnless(os.name == "nt", "sharing conflicts are a Windows behaviour")
+    def test_the_retry_is_bounded_when_the_conflict_never_clears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox = Path(tmp) / "inbox"
+            target = write_presence(inbox, "listening")
+
+            with open(target, "rb"):
+                started = time.perf_counter()
+                with self.assertRaises(PermissionError):
+                    write_presence(inbox, "processing")
+                elapsed = time.perf_counter() - started
+
+            # Bounded: the watcher's loop must never block forever on this.
+            self.assertLess(elapsed, 15.0)
+            # And nothing is lost: the previous heartbeat stays readable, and no
+            # staging file is left behind by the failed attempts.
+            self.assertEqual(_read_presence(inbox)["state"], "listening")
+            self.assertEqual(list(inbox.glob(".presence.json.tmp*")), [])

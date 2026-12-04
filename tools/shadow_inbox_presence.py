@@ -16,6 +16,9 @@ inside the 45 s TTL) or use :class:`Heartbeat`: a single publish before the loop
 expires and a watcher that is still waiting is then reported offline.
 ``tools/shadow_inbox_watcher.py`` is the reference watcher.
 
+A publish that loses a Windows sharing race with a reader is retried for about
+1.5 s instead of failing at once: see :func:`write_presence`.
+
 Watchers in another language, or without HASHI on ``sys.path``, can call the CLI
 instead::
 
@@ -33,6 +36,7 @@ import argparse
 import json
 import os
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,6 +45,17 @@ DEFAULT_TTL_SECONDS = {"listening": 45.0, "processing": 120.0}
 MIN_TTL_SECONDS = 1.0
 MAX_TTL_SECONDS = 3600.0
 PREFERRED_REFRESH_SECONDS = 15.0
+
+# Windows refuses ``os.replace`` onto a file another process holds open without
+# delete sharing, and HASHI itself reads ``.presence.json`` on every send. A
+# heartbeat write can therefore lose a race that lasts milliseconds and fail with
+# WinError 5/32 instead of queueing. That is not cosmetic: a ``processing``
+# publish that fails is a message the watcher already accepted and nobody picked
+# up. Retry for about 1.5 s, then fail loudly - never loop forever.
+REPLACE_RETRY_ATTEMPTS = 10
+REPLACE_RETRY_FIRST_DELAY_SECONDS = 0.02
+REPLACE_RETRY_MAX_DELAY_SECONDS = 0.25
+TRANSIENT_WINERRORS = frozenset({5, 32, 33})
 
 
 def _utc_text(moment: datetime | None = None) -> str:
@@ -69,6 +84,26 @@ def _normalize_state(state: str) -> str:
     return cleaned
 
 
+def _is_transient_replace_error(exc: OSError) -> bool:
+    """True for the sharing/access races Windows reports as a plain OSError."""
+    if getattr(exc, "winerror", None) in TRANSIENT_WINERRORS:
+        return True
+    return os.name == "nt" and isinstance(exc, PermissionError)
+
+
+def _replace_with_retry(staging: Path, target: Path) -> None:
+    delay = REPLACE_RETRY_FIRST_DELAY_SECONDS
+    for attempt in range(1, REPLACE_RETRY_ATTEMPTS + 1):
+        try:
+            os.replace(staging, target)
+            return
+        except OSError as exc:
+            if attempt == REPLACE_RETRY_ATTEMPTS or not _is_transient_replace_error(exc):
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, REPLACE_RETRY_MAX_DELAY_SECONDS)
+
+
 def write_presence(
     inbox_dir,
     state: str = "listening",
@@ -91,7 +126,15 @@ def write_presence(
     staging = inbox / f"{PRESENCE_FILENAME}.tmp{os.getpid()}-{threading.get_ident()}"
     staging.write_text(json.dumps(payload), encoding="utf-8")
     target = inbox / PRESENCE_FILENAME
-    os.replace(staging, target)
+    try:
+        _replace_with_retry(staging, target)
+    except OSError:
+        # Never leave staging litter behind when the replace gives up.
+        try:
+            staging.unlink()
+        except OSError:
+            pass
+        raise
     return target
 
 

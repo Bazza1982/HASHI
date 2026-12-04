@@ -80,6 +80,10 @@ Rules:
   again when you resume watching. **A fresh `processing` still accepts delivery** — it is the
   hand-off state, not a stop signal, so a message that arrives while you are working on the
   previous one is written as usual instead of being refused.
+- Retry briefly when an `os.replace` loses a race with a reader: Windows reports
+  `WinError 5/32` while HASHI has the file open for the instant it reads it, and treating
+  that as fatal drops a message the watcher had already accepted.
+  `tools/shadow_inbox_presence.py` retries for about 1.5 s, then fails loudly.
 - Write the file atomically (staging file + `os.replace`). HASHI retries once on unreadable
   JSON; a missing, invalid or expired heartbeat — or a `state` HASHI does not trust — means
   **offline**. A fresh `processing` is *not* offline: it is the hand-off state above.
@@ -159,13 +163,20 @@ agent) ships with HASHI as `tools/shadow_inbox_watcher.py`. Copy it next to
 HASHI on `sys.path` — cannot import it:
 
 ```python
-def publish(state: str) -> None:
-    subprocess.run(
-        [sys.executable, "-B", str(HASHI_PRESENCE),
-         "--inbox", str(INBOX_DIR), "--state", state,
-         "--pid", str(os.getpid())],          # --pid is required for "listening"
-        check=True,
-    )
+def publish(state: str) -> bool:
+    # Never raise: a heartbeat write that loses a Windows sharing race must not
+    # end the wait, and must never drop a message already handed over.
+    try:
+        subprocess.run(
+            [sys.executable, "-B", str(HASHI_PRESENCE),
+             "--inbox", str(INBOX_DIR), "--state", state,
+             "--pid", str(os.getpid())],      # --pid is required for "listening"
+            check=True, timeout=30,
+        )
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        print(f"warning: could not publish {state!r} heartbeat: {exc}", file=sys.stderr)
+        return False
 ```
 
 **One publish before the loop is not enough.** The `listening` heartbeat expires after 45 s, and a
@@ -184,6 +195,9 @@ Verify the upgrade before leaving it in place:
 - Leave the watcher waiting longer than one TTL → send: still delivered (the loop republishes
   `listening`; run the reference watcher with `--ttl-seconds 2 --refresh-seconds 0.4` to
   compress the wait instead of sitting through 45 s).
+- Hold `.presence.json` open for a second (a stand-in for HASHI reading it) - send: the
+  watcher survives and still hands the file over once the handle is released (transient
+  conflicts are retried, not fatal).
 - Restart the watcher → send again: delivery resumes.
 
 ### Exact Inbound Message Format
