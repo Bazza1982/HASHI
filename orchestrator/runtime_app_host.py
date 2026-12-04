@@ -222,8 +222,13 @@ class RuntimeAppHost:
                 if "agents" in handoff:
                     previous = set(handoff["agents"])
                     # A retained runtime object is not proof of a served Agent:
-                    # only a Worker that still answers counts as restored.
-                    serving = set(runtime_handoff.live_agent_names(self.app))
+                    # only a Worker the startup readiness rule still accepts
+                    # (alive, ACTIVE, accepting, backend ready) counts.
+                    serving = set(
+                        runtime_handoff.live_agent_names(
+                            self.app, status.get("agent_states")
+                        )
+                    )
                     missing = previous - serving
                     if previous and not (previous & serving):
                         # Nothing from the pre-replacement baseline came back:
@@ -532,15 +537,28 @@ class RuntimeAppHost:
             # Side-effecting requests and background jobs are an admission
             # condition, not work to wait on after external intake is closed.
             self._require_shared_drain_idle(app)
+            # Record what served BEFORE draining. Draining leaves every Worker
+            # DRAINING/QUIESCED on purpose, so probing readiness afterwards
+            # could not tell an Agent that never served from one we just paused.
+            baseline = runtime_handoff.live_agent_names(
+                app, self._startup_agent_states(app)
+            )
             await self._quiesce_runtimes(app)
             self._require_shared_drain_idle(app)
             # The replacement baseline is what actually served: an Agent whose
-            # Worker already exited keeps a handle and route but must not decide
-            # whether the candidate came back.
-            return runtime_handoff.snapshot(app, serving_only=True)
+            # Worker already exited or was paused keeps a handle and route but
+            # must not decide whether the candidate came back.
+            return runtime_handoff.snapshot(app, serving_names=baseline)
         except BaseException:
             await self.resume()
             raise
+
+    @staticmethod
+    def _startup_agent_states(app) -> dict:
+        """The last startup verdict per Agent, as a readiness input."""
+
+        status = getattr(app, "startup_status", None) or {}
+        return dict(status.get("agent_states") or {})
 
     @staticmethod
     async def _pause_ingress(ingress):

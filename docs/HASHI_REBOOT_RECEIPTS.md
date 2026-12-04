@@ -161,12 +161,15 @@ and the receipt reports the Worker that route points at now.
 The restore baseline is the set of Agents that were actually serving before the
 handover, never the full configured list and never the runtimes table either: a
 handle whose Worker already exited keeps its route so calls fail explicitly, but
-it was not serving and is not part of the baseline. Both ends use that same
-liveness test — the baseline built when the old Workers are quiesced and the
-check of what the candidate really serves — so a retained-but-dead handle can
-neither enter the baseline nor pass the candidate for ready. A crash-recovery
-checkpoint still lists every retained handle, so an Agent that had already failed
-before a crash is retried when the instance comes back.
+it was not serving and is not part of the baseline. Serving means the startup
+readiness rule says so — alive, phase `ACTIVE`, accepting work and a ready
+backend — so a Worker that is still running but paused, draining or refusing work
+has not restored its Agent either. The baseline is recorded *before* the old
+Workers are drained, because draining deliberately leaves every Worker
+`DRAINING`/`QUIESCED`: probing readiness afterwards could not tell an Agent that
+never served from one this cutover just paused. A crash-recovery checkpoint still
+lists every retained handle, so an Agent that had already failed before a crash
+is retried when the instance comes back.
 
 A candidate that restores part of that set keeps every restored Agent serving and
 reports the rest through the `agent_restore_partial` warning issue, so one Agent

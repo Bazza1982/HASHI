@@ -99,7 +99,51 @@ class _Process:
         return self._alive
 
 
-def _client(name: str, *, alive: bool = True, closed: bool = False):
+class _ServingClient:
+    """Stand-in Worker client that can publish how it is willing to serve."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        alive: bool = True,
+        phase: str | None = None,
+        accepting: bool | None = None,
+        backend_ready: bool | None = None,
+    ) -> None:
+        self.agent_name = name
+        self.pid = 4242
+        self.generation_id = f"sha256:{name}"
+        self.generation = SimpleNamespace(to_dict=lambda: {"generation_id": f"sha256:{name}"})
+        self.generation_root = f"/generations/{name}"
+        self.closed = False
+        self.process = _Process(alive)
+        self.phase = phase
+        self.accepting = accepting
+        self.backend_ready = backend_ready
+        self.handle = None
+        self.calls: list[str] = []
+
+    async def call(self, method, payload=None, timeout=None):
+        self.calls.append(method)
+        if method == "worker.quiesce":
+            # A drained Worker really does stop taking work; the baseline must
+            # already have been recorded by then.
+            self.phase, self.accepting = "QUIESCED", False
+            self.handle.metadata["worker_phase"] = "QUIESCED"
+            self.handle.metadata["worker_accepting"] = False
+        return {"phase": self.phase}
+
+
+def _client(
+    name: str,
+    *,
+    alive: bool = True,
+    closed: bool = False,
+    phase: str | None = None,
+    accepting: bool | None = None,
+    backend_ready: bool | None = None,
+):
     return SimpleNamespace(
         agent_name=name,
         pid=4242,
@@ -111,12 +155,50 @@ def _client(name: str, *, alive: bool = True, closed: bool = False):
     )
 
 
-def _runtime(name: str, *, alive: bool = True, closed: bool = False):
+def _runtime(
+    name: str,
+    *,
+    alive: bool = True,
+    closed: bool = False,
+    phase: str | None = None,
+    accepting: bool | None = None,
+    backend_ready: bool | None = None,
+):
     """A real handle whose Worker may be gone while its handle and route stay."""
 
+    metadata: dict = {}
+    if phase is not None:
+        metadata["worker_phase"] = phase
+    if accepting is not None:
+        metadata["worker_accepting"] = accepting
+    if backend_ready is not None:
+        metadata["backend_ready"] = backend_ready
     return AgentRuntimeHandle(
-        SimpleNamespace(), _client(name, alive=alive, closed=closed), {}
+        SimpleNamespace(),
+        _client(name, alive=alive, closed=closed),
+        metadata,
     )
+
+
+def _worker(
+    name: str,
+    *,
+    phase: str = "ACTIVE",
+    accepting: bool = True,
+    alive: bool = True,
+    backend_ready: bool = True,
+):
+    """A real handle over a Worker that can be drained by the real quiesce."""
+
+    client = _ServingClient(name, alive=alive, phase=phase, accepting=accepting)
+    metadata = {
+        "worker_phase": phase,
+        "worker_accepting": accepting,
+        "backend_ready": backend_ready,
+    }
+    handle = AgentRuntimeHandle(SimpleNamespace(), client, metadata)
+    client.handle = handle
+    return handle
 
 
 def _host(*, runtimes, status=None):
@@ -267,3 +349,102 @@ async def test_a_candidate_that_restores_nobody_still_fails():
 
     with pytest.raises(RuntimeError, match="replacement failed to restore agents"):
         await _activate(host, {"agents": ["alpha", "beta"]})
+
+
+@pytest.mark.parametrize(
+    ("phase", "accepting", "backend_ready"),
+    [
+        ("ACTIVE", True, True),
+        ("ACTIVE", False, True),
+        ("ACTIVE", True, False),
+        ("QUIESCED", False, True),
+        ("DRAINING", True, True),
+        ("FAILED", False, False),
+    ],
+)
+def test_the_serving_rule_is_the_startup_readiness_rule(
+    phase, accepting, backend_ready
+):
+    """Alive is not enough: one rule decides, so the two cannot drift apart."""
+
+    from orchestrator.startup_manager import StartupManager
+
+    handle = _runtime(
+        "alpha", phase=phase, accepting=accepting, backend_ready=backend_ready
+    )
+    assert runtime_handoff.worker_is_serviceable(handle) is (
+        StartupManager._runtime_is_online(handle, "")
+    )
+    assert runtime_handoff.worker_is_serviceable(handle) is (
+        phase == "ACTIVE" and accepting and backend_ready
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_baseline_is_recorded_before_draining_pauses_every_worker():
+    """The real quiesce entry: one serving Agent, one paused before the swap."""
+
+    alpha = _worker("alpha")
+    beta = _worker("beta", phase="QUIESCED", accepting=False)
+    app = SimpleNamespace(
+        _restart_request=None,
+        _startup_tasks={},
+        _handoff_draining=False,
+        reboot_manager=None,
+        whatsapp=None,
+        api_gateway=None,
+        connector_task=None,
+        runtimes=[alpha, beta],
+        function_workers=SimpleNamespace(_telegram_ingress={}),
+        agent_lifecycle=SimpleNamespace(manually_stopped_agents=set()),
+        startup_status={
+            "services_ready": True,
+            "agent_states": {"alpha": "online", "beta": "failed"},
+        },
+    )
+    host = RuntimeAppHost(None, {})
+    host.app = app
+    # quiesce only runs while the shared Functions task is still serving.
+    stopped = asyncio.Event()
+    host.task = asyncio.get_running_loop().create_task(stopped.wait())
+    try:
+        handoff = await host.quiesce()
+    finally:
+        stopped.set()
+        await asyncio.gather(host.task, return_exceptions=True)
+
+    # Only the Agent that served before the drain is required back...
+    assert handoff["agents"] == ["alpha"]
+    # ...even though the ordinary drain really did pause both Workers.
+    assert alpha.metadata["worker_phase"] == "QUIESCED"
+    assert beta.client.calls == ["worker.quiesce"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "worker",
+    [
+        {"phase": "QUIESCED", "accepting": False},
+        {"phase": "ACTIVE", "accepting": False},
+        {"phase": "ACTIVE", "accepting": True, "backend_ready": False},
+    ],
+    ids=["quiesced-refusing-work", "active-not-accepting", "backend-not-ready"],
+)
+async def test_a_candidate_worker_that_cannot_serve_has_not_restored_its_agent(worker):
+    """A live process that will not take work must not satisfy the candidate."""
+
+    host, _app = _host(runtimes=[_runtime("alpha", **worker)])
+
+    with pytest.raises(RuntimeError, match="replacement failed to restore agents"):
+        await _activate(host, {"agents": ["alpha"]})
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_worker_that_serves_counts_as_restored():
+    host, _app = _host(
+        runtimes=[_runtime("alpha", phase="ACTIVE", accepting=True, backend_ready=True)]
+    )
+
+    result = await _activate(host, {"agents": ["alpha"]})
+
+    assert result["status"] == "ready"

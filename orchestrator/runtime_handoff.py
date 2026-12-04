@@ -13,15 +13,22 @@ from orchestrator.telegram_delivery_state import telegram_bot_fingerprint
 LOGGER = logging.getLogger("BridgeU.Orchestrator")
 
 
-def worker_is_serviceable(handle) -> bool:
+def worker_is_serviceable(handle, startup_state: str | None = None) -> bool:
     """Whether this handle's Worker can still serve a request right now.
 
     A handle outlives its Worker: when one exits the supervisor keeps the handle
     and its route so in-flight calls fail explicitly. The runtimes table alone
     therefore proves nothing about what was running, and a replacement must only
     require what could actually serve before it started.
+
+    Being alive is not the same as serving either: a Worker that is paused,
+    refusing work or whose backend never became ready still has a live process.
+    The startup readiness rule already draws that line, so the Worker's own
+    phase/accepting/backend verdict is delegated to it instead of restated here.
     """
 
+    if handle is None:
+        return False
     client = getattr(handle, "client", None)
     if client is None:
         # Non-Worker runtimes (standalone flexible Agents) keep today's answer.
@@ -38,37 +45,60 @@ def worker_is_serviceable(handle) -> bool:
             return False
     if getattr(handle, "_offline_error", None):
         return False
+    metadata = dict(getattr(handle, "metadata", {}) or {})
+    phase = str(metadata.get("worker_phase") or "").upper()
+    if phase or metadata.get("worker_accepting") is not None:
+        # Imported here so module import order cannot make a cycle.
+        from orchestrator.startup_manager import StartupManager
+
+        return StartupManager._runtime_is_online(handle, startup_state or "")
+    if startup_state is not None:
+        return startup_state in {"online", "local"}
     return True
 
 
-def live_agent_names(app) -> list[str]:
+def live_agent_names(app, startup_states=None) -> list[str]:
     """Names of the Agents whose Worker actually serves right now."""
 
+    states = startup_states or {}
     return [
         handle.name
         for handle in getattr(app, "runtimes", ())
-        if worker_is_serviceable(handle)
+        if worker_is_serviceable(handle, states.get(handle.name))
     ]
 
 
-def snapshot(app, *, serving_only: bool = False) -> dict:
+def snapshot(app, *, serving_only: bool = False, serving_names=None) -> dict:
     """Handoff metadata for this shared process.
 
     ``serving_only`` builds the hot-replacement baseline: only Agents whose
-    Worker still answered before the handover. A crash-recovery checkpoint keeps
-    every retained handle instead, so an Agent that had already failed before the
-    crash is still retried when the instance comes back.
+    Worker still answers. A crash-recovery checkpoint keeps every retained handle
+    instead, so an Agent that had already failed before the crash is still
+    retried when the instance comes back.
+
+    ``serving_names`` is that same baseline recorded *before* the Workers were
+    drained. Draining deliberately leaves every Worker DRAINING/QUIESCED, so a
+    readiness probe taken afterwards could not tell an Agent that never served
+    from one this cutover just paused.
     """
 
+    recorded = None if serving_names is None else set(serving_names)
     generations = {}
     agents = {}
     for handle in app.runtimes:
-        if serving_only and not worker_is_serviceable(handle):
-            # An offline Worker keeps its handle and route, but it was not
-            # serving: requiring the candidate to restore it would let one
+        if recorded is not None:
+            serving = handle.name in recorded
+        elif serving_only:
+            serving = worker_is_serviceable(handle)
+        else:
+            serving = True
+        if not serving:
+            # An offline or paused Worker keeps its handle and route, but it was
+            # not serving: requiring the candidate to restore it would let one
             # already-failed Agent decide the whole replacement.
             LOGGER.warning(
-                "Agent %s has no live Worker; leaving it out of the replacement baseline",
+                "Agent %s was not serving before the handover; leaving it out "
+                "of the replacement baseline",
                 getattr(handle, "name", "?"),
             )
             continue
