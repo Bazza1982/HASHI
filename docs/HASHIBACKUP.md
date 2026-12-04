@@ -107,6 +107,11 @@ Consequences worth knowing before pressing the button:
   memory: the instance's own copy is the only one that still exists, so it stays
   where the Agent reads it and the receipt names how many files were left in
   place and why;
+* an Agent whose workspace the packager could not read at all
+  (`workspace_missing`) is a blank, not a difference: the package holds no
+  evidence about that workspace, so **nothing** in it is treated as stale and
+  the instance's memory stays exactly where the Agent reads it. The receipt says
+  so, and the settings are still restored - only the memory is left alone;
 * the *configuration* merge is a merge: package settings win, but a field only
   this machine has (a local credential, a local flag) survives, and a save that
   lands while the restore runs keeps its own writes instead of being overwritten
@@ -142,7 +147,10 @@ Consequences worth knowing before pressing the button:
 * the memory taken out of the workspace is not slammed back over a file the Agent
   wrote again while the restore was running. That path keeps the Agent's newer
   copy, the older copy stays under `backups/hashibackup/replaced-*`, and the
-  receipt names the path as not put back.
+  receipt names the path as not put back. The move back is a *single* atomic
+  operation that refuses to replace an existing file (`os.link`, falling back to
+  an exclusive create), so a save that lands between "is it there?" and "put it
+  back" cannot be overwritten either.
 
 Restart the instance, or `/reboot` the Agent, afterwards: the restore writes
 files, and the running runtime already has the previous memory open.

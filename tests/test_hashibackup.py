@@ -1268,6 +1268,90 @@ def test_an_incomplete_package_leaves_the_memory_it_could_not_carry(
     assert any("could not carry" in note for note in restored["notes"])
 
 
+def test_a_rollback_move_never_replaces_a_file_that_appears_at_the_last_moment(
+    tmp_path, monkeypatch
+):
+    """Checking the path and putting the file back is one operation, not two."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    workspace = home / "workspaces" / "alpha"
+    later = workspace / "memory" / "memory_plus_wiki" / "later.md"
+    _write(later, "# before the backup\n")
+    package = _copy_into(home, Path(report["path"]))
+
+    real_link = os.link
+    real_replace = os.replace
+
+    def racing(move):
+        def wrapper(origin, target, *args, **kwargs):
+            # The live Agent saves at the very instant the rollback puts the
+            # older copy back: after any check, before the swap lands.
+            if Path(target) == later and not later.exists():
+                _write(later, "# written during the restore\n")
+            return move(origin, target, *args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(hashibackup.os, "link", racing(real_link))
+    monkeypatch.setattr(hashibackup.os, "replace", racing(real_replace))
+
+    def fail_publish(*args, **kwargs):
+        raise hashibackup.BackupError("hashibackup_restore_failed", "publish went away")
+
+    monkeypatch.setattr(hashibackup, "_publish_restored_records", fail_publish)
+
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, package)
+
+    assert later.read_text(encoding="utf-8") == "# written during the restore\n"
+    assert caught.value.code == "hashibackup_restore_partial"
+    assert "later.md" in str(caught.value)
+    kept = [
+        path
+        for path in hashibackup.backup_dir(home).iterdir()
+        if path.name.startswith("replaced-")
+    ]
+    assert kept, "the older copy is kept rather than thrown away"
+    assert (
+        kept[0] / "alpha" / "memory" / "memory_plus_wiki" / "later.md"
+    ).read_text(encoding="utf-8") == "# before the backup\n"
+
+
+def test_a_package_that_could_not_read_a_workspace_leaves_this_instances_memory(
+    tmp_path,
+):
+    """'The package has no copy' is not evidence that the memory is stale."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    shutil.rmtree(source / "workspaces" / "alpha")
+    report = hashibackup.build_package(source, code_root=None)
+    assert any(
+        row["reason"] == "workspace_missing" and row["agent"] == "alpha"
+        for row in report["skipped"]
+    )
+
+    home = tmp_path / "target"
+    workspace = home / "workspaces" / "alpha"
+    own = workspace / "memory" / "memory_plus_wiki" / "later.md"
+    _write(own, "# this instance's own copy\n")
+    package = _copy_into(home, Path(report["path"]))
+
+    restored = hashibackup.restore_package(home, package)
+
+    assert own.read_text(encoding="utf-8") == "# this instance's own copy\n"
+    assert any(
+        "could not read this Agent's workspace" in note for note in restored["notes"]
+    )
+    assert not [
+        path
+        for path in hashibackup.backup_dir(home).iterdir()
+        if path.name.startswith("replaced-")
+    ], "nothing is taken out of a workspace the package never saw"
+
+
 def test_a_package_that_had_to_leave_files_behind_is_not_evidence_of_stale():
     """Skipped paths are per Agent, and a truncated folder covers its files."""
 
@@ -1275,7 +1359,7 @@ def test_a_package_that_had_to_leave_files_behind_is_not_evidence_of_stale():
         "skipped": [
             {"agent": "Alpha", "path": "memory/memory_plus_wiki/big.md", "reason": "too_large"},
             {"agent": "alpha", "path": "habits", "reason": "too_many_habits"},
-            {"agent": "alpha", "path": "workspaces/alpha", "reason": "workspace_missing"},
+            {"agent": "gamma", "path": "workspaces/gamma", "reason": "workspace_missing"},
             {"agent": "beta", "path": "memory/memory_plus_state.json", "reason": "too_large"},
         ]
     }
@@ -1289,6 +1373,9 @@ def test_a_package_that_had_to_leave_files_behind_is_not_evidence_of_stale():
     assert not hashibackup._is_unpackaged("memory/memory_plus_state.json", alpha)
     assert hashibackup._is_unpackaged("memory/memory_plus_state.json", scope["beta"])
     assert not hashibackup._is_unpackaged("memory/memory_plus_wiki/later.md", None)
+    # A workspace the packager could not read is unknown in every direction.
+    assert hashibackup._is_unpackaged("memory/memory_plus_wiki/later.md", scope["gamma"])
+    assert hashibackup._is_unpackaged("habits/h7.json", scope["gamma"])
 
 
 # --------------------------------------------------------------------------- #

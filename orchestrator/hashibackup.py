@@ -31,6 +31,7 @@ Two durability rules hold the design together:
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -43,7 +44,7 @@ import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, NamedTuple
 
 from orchestrator import hashibackup_zip
 from orchestrator.agent_config_json import write_agent_config_json
@@ -105,6 +106,20 @@ UNPACKED_FOLDER_REASONS = {
     "too_many_habits": HABITS_PREFIX,
     "too_many_wiki_files": MEMORY_WIKI_PREFIX,
 }
+
+#: ``manifest["skipped"]`` reasons that say nothing at all about a workspace: the
+#: packager could not read it, so the package carries no evidence either way.
+#: Every path in that workspace is "unknown", never "stale".
+UNPACKED_WHOLE_REASONS = frozenset({"workspace_missing"})
+
+
+class UnpackagedScope(NamedTuple):
+    """What one Agent's package says it could not carry."""
+
+    exact: set[str]
+    folders: set[str]
+    whole: bool = False
+
 
 #: Agent record fields that hold a credential *value*.  Names such as
 #: ``telegram_token_key`` or ``api_key_secret`` are references into
@@ -351,10 +366,10 @@ def _memory_entries(workspace: Path) -> Iterable[str]:
 
 def unpackaged_scope(
     manifest: Mapping[str, Any],
-) -> dict[str, tuple[set[str], set[str]]]:
+) -> dict[str, UnpackagedScope]:
     """What each Agent's package says it could not carry, exact and by folder."""
 
-    scope: dict[str, tuple[set[str], set[str]]] = {}
+    scope: dict[str, UnpackagedScope] = {}
     for row in manifest.get("skipped") or []:
         if not isinstance(row, Mapping):
             continue
@@ -362,28 +377,34 @@ def unpackaged_scope(
         if not agent:
             continue
         reason = str(row.get("reason") or "")
-        exact, folders = scope.setdefault(agent, (set(), set()))
+        current = scope.get(agent) or UnpackagedScope(set(), set())
+        if reason in UNPACKED_WHOLE_REASONS:
+            scope[agent] = current._replace(whole=True)
+            continue
         folder = UNPACKED_FOLDER_REASONS.get(reason)
         if folder is not None:
-            folders.add(folder)
+            current.folders.add(folder)
+            scope[agent] = current
             continue
         if reason not in UNPACKED_FILE_REASONS and not reason.startswith("unreadable:"):
             continue
         canonical = allowed_relative_path(str(row.get("path") or ""))
         if canonical:
-            exact.add(canonical)
+            current.exact.add(canonical)
+        scope[agent] = current
     return scope
 
 
-def _is_unpackaged(relative: str, scope: tuple[set[str], set[str]] | None) -> bool:
+def _is_unpackaged(relative: str, scope: UnpackagedScope | None) -> bool:
     """Was this path one the package explicitly could not carry?"""
 
     if not scope:
         return False
-    exact, folders = scope
-    if relative in exact:
+    if scope.whole:
         return True
-    return any(relative == folder or relative.startswith(folder + "/") for folder in folders)
+    if relative in scope.exact:
+        return True
+    return any(relative == folder or relative.startswith(folder + "/") for folder in scope.folders)
 
 
 def _displace(target: Path, kept: Path) -> bool:
@@ -1110,21 +1131,31 @@ def restore_package(
             ]
             # "The package does not carry this file" and "the package could not
             # carry it" are different facts: only the first is stale memory.
+            agent_scope = unpackaged.get(name.casefold())
             uncarried = [
                 relative
                 for relative in left
-                if _is_unpackaged(relative, unpackaged.get(name.casefold()))
+                if _is_unpackaged(relative, agent_scope)
             ]
             stale = [relative for relative in left if relative not in uncarried]
             if uncarried:
-                listed = ", ".join(uncarried[:3])
-                if len(uncarried) > 3:
-                    listed += ", ..."
-                notes.append(
-                    f"{name}: the package could not carry {len(uncarried)} memory "
-                    f"file(s) ({listed}); this instance's copy at those paths was "
-                    f"left in place."
-                )
+                if agent_scope is not None and agent_scope.whole:
+                    # The packager could not read this Agent's workspace, so the
+                    # package has no evidence about it at all: nothing here is
+                    # stale, and none of it is moved out of the workspace.
+                    notes.append(
+                        f"{name}: the package could not read this Agent's workspace "
+                        f"when it was made; this instance's memory was left in place."
+                    )
+                else:
+                    listed = ", ".join(uncarried[:3])
+                    if len(uncarried) > 3:
+                        listed += ", ..."
+                    notes.append(
+                        f"{name}: the package could not carry {len(uncarried)} memory "
+                        f"file(s) ({listed}); this instance's copy at those paths was "
+                        f"left in place."
+                    )
             if stale:
                 if stale_root is None:
                     stale_root = Path(
@@ -1372,6 +1403,49 @@ def _replace_with_retry(
     return False
 
 
+def _move_without_overwrite(origin: Path, target: Path) -> bool:
+    """Put a kept copy back without ever replacing whatever is at ``target``.
+
+    Asking ``target.exists()`` and then calling ``os.replace`` leaves a window:
+    a file written in between is silently overwritten.  Linking fails atomically
+    when the target exists, so the decision and the move are a single operation.
+    """
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(25):
+        try:
+            os.link(origin, target)
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            if getattr(exc, "errno", None) in (errno.EXDEV, errno.EPERM, errno.ENOTSUP):
+                break  # not linkable here; fall back to an exclusive create
+            if attempt == 24:
+                return False
+            time.sleep(0.04)
+            continue
+        _unlink_quietly(origin)
+        return True
+    try:
+        handle = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(origin.read_bytes())
+    except OSError:
+        return False
+    _unlink_quietly(origin)
+    return True
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def _partial_restore_error(
     unrecovered: list[str], staging: Path, kept: Path | None = None
 ) -> BackupError:
@@ -1423,16 +1497,14 @@ def _rollback(
     for original, kept in displaced:
         if not kept.exists():
             continue
-        if original.exists():
-            # The Agent wrote there again while the restore was running.  Its
-            # file stays where it is; the older copy stays kept and the path is
-            # named as not put back.
-            if _same_bytes(original, kept):
-                kept.unlink(missing_ok=True)
-                continue
-            unrecovered.append(str(original))
+        if _same_bytes(original, kept):
+            # Already in place again, or somebody wrote the very same bytes.
+            _unlink_quietly(kept)
             continue
-        if not _replace_with_retry(kept, original):
+        if not _move_without_overwrite(kept, original):
+            # An Agent wrote there while the restore was running, or the path
+            # could not be recreated: its file stays where it is, the older copy
+            # stays kept, and the path is named as not put back.
             unrecovered.append(str(original))
     return unrecovered
 
