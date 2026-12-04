@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from orchestrator.kernel_process import instance_runtime_dir, write_record
 from orchestrator.runtime_contract import compare_runtime_fingerprints
 from orchestrator.telegram_delivery_state import telegram_bot_fingerprint
+
+LOGGER = logging.getLogger("BridgeU.Orchestrator")
 
 
 def snapshot(app) -> dict:
@@ -66,7 +69,7 @@ def checkpoint_offset(
     bridge_home, agent: str, offset: int | None, *, bot_fingerprint: str | None = None
 ) -> None:
     path = instance_runtime_dir(bridge_home) / "telegram-offsets.json"
-    offsets = json.loads(path.read_text()) if path.exists() else {}
+    offsets = _read_cursor_file(path)
     offsets[agent] = offset
     write_record(path, offsets)
     if bot_fingerprint:
@@ -74,7 +77,7 @@ def checkpoint_offset(
         # New generations restore this atomic identity/offset pair instead of
         # interpreting a cursor from a different Bot as an acknowledgement.
         identities_path = path.with_name("telegram-bot-offsets.json")
-        identities = json.loads(identities_path.read_text()) if identities_path.exists() else {}
+        identities = _read_cursor_file(identities_path)
         identities[agent] = {"offset": offset, "bot_fingerprint": bot_fingerprint}
         write_record(identities_path, identities)
 
@@ -82,6 +85,29 @@ def checkpoint_offset(
 def _later_offset(left, right):
     values = [value for value in (left, right) if type(value) is int]
     return max(values) if values else None
+
+
+def _read_cursor_file(path: Path) -> dict:
+    """A resume cursor is a hint: a torn file must never block recovery."""
+
+    if not path.exists():
+        return {}
+    try:
+        saved = json.loads(path.read_text())
+    except (OSError, ValueError):
+        LOGGER.warning(
+            "Telegram cursor %s is unreadable; continuing without it",
+            path.name,
+            exc_info=True,
+        )
+        return {}
+    if not isinstance(saved, dict):
+        LOGGER.warning(
+            "Telegram cursor %s is not an object; continuing without it",
+            path.name,
+        )
+        return {}
+    return saved
 
 
 def load(app) -> dict:
@@ -95,20 +121,20 @@ def load(app) -> dict:
             "shared recovery checkpoint does not match the committed generation"
         )
     handoff = record["handoff"]
-    offset_path = root / "telegram-offsets.json"
-    if offset_path.exists():
-        for name, offset in json.loads(offset_path.read_text()).items():
-            prior = handoff["telegram_offsets"].get(name)
-            handoff["telegram_offsets"][name] = _later_offset(prior, offset)
-    identities_path = root / "telegram-bot-offsets.json"
-    if identities_path.exists():
+    offsets = handoff.setdefault("telegram_offsets", {})
+    for name, offset in _read_cursor_file(root / "telegram-offsets.json").items():
+        offsets[name] = _later_offset(offsets.get(name), offset)
+    saved_bots = _read_cursor_file(root / "telegram-bot-offsets.json")
+    if saved_bots:
         pairs = handoff.setdefault("telegram_bot_offsets", {})
-        for name, saved in json.loads(identities_path.read_text()).items():
+        for name, saved in saved_bots.items():
+            if not isinstance(saved, dict):
+                continue
             prior = pairs.get(name) or {}
             if prior.get("bot_fingerprint") == saved.get("bot_fingerprint"):
                 saved = {**saved, "offset": _later_offset(prior.get("offset"), saved.get("offset"))}
             pairs[name] = saved
-            handoff["telegram_offsets"][name] = saved.get("offset")
+            offsets[name] = saved.get("offset")
     return handoff
 
 
@@ -120,23 +146,48 @@ def agent_artifacts(app, handoff: dict) -> dict:
 
     result = {}
     for name in handoff["agents"]:
-        generation_id = handoff["agent_generations"][name]
-        stored = handoff["generations"][generation_id]
-        generation = generation_from_dict(stored["generation"])
-        root = Path(stored["root"]).resolve()
+        try:
+            # A missing per-Agent mapping is as local as a missing artifact:
+            # this Agent starts from the current generation instead of aborting
+            # recovery for every other Agent.
+            generation_id = handoff["agent_generations"][name]
+            stored = handoff["generations"][generation_id]
+            generation = generation_from_dict(stored["generation"])
+            root = Path(stored["root"]).resolve()
+            artifact_generation_id = generation.manifest.generation_id
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            LOGGER.warning(
+                "Agent %s has no usable recovery artifact (%s); starting it "
+                "from the current generation",
+                name,
+                type(exc).__name__,
+            )
+            continue
         expected_root = (
             app.paths.bridge_home
             / "state"
             / "function_generations"
             / generation_id.removeprefix("sha256:")
         ).resolve()
-        if root != expected_root or generation.manifest.generation_id != generation_id:
+        if root != expected_root or artifact_generation_id != generation_id:
             raise ValueError(
                 "Agent recovery artifact is outside its instance or generation"
             )
-        compare_runtime_fingerprints(
-            app.runtime_fingerprint, generation.receipt.runtime
-        )
-        verify_generation_artifact(root, generation)
+        try:
+            compare_runtime_fingerprints(
+                app.runtime_fingerprint, generation.receipt.runtime
+            )
+            verify_generation_artifact(root, generation)
+        except Exception as exc:
+            # A deleted, torn or stale artifact is local to this Agent: start
+            # it from the current generation instead of blocking recovery.
+            LOGGER.warning(
+                "Agent %s recovery artifact is unusable (%s: %s); starting "
+                "it from the current generation",
+                name,
+                type(exc).__name__,
+                exc,
+            )
+            continue
         result[name] = (generation, root)
     return result

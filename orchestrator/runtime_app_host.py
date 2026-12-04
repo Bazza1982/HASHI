@@ -9,9 +9,11 @@ from __future__ import annotations
 import asyncio
 import argparse
 import importlib
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from orchestrator.function_generation import (
     FUNCTION_GENERATION_ENTRYPOINTS,
@@ -23,6 +25,15 @@ from orchestrator.kernel_artifact import validate_artifact_identity
 from orchestrator.runtime_contract import CORE_HOST_ROLE, RuntimeContractError, RuntimeFingerprint
 from orchestrator import runtime_handoff
 from orchestrator.lifecycle_timing import timed
+
+LOGGER = logging.getLogger("BridgeU.Orchestrator")
+# One stalled transport, ingress or Worker is a local defect. Each local
+# stop is bounded and logged instead of vetoing the whole replacement.
+INGRESS_PAUSE_TIMEOUT_SECONDS = 45.0
+# Leave time for the reply on Core's existing 45-second stop RPC.
+FUNCTIONS_STOP_TIMEOUT_SECONDS = 40.0
+WORKER_QUIESCE_CALL_TIMEOUT_SECONDS = 130.0
+WORKER_QUIESCE_DEADLINE_SECONDS = 170.0
 
 
 def import_function_contract_modules() -> None:
@@ -43,6 +54,7 @@ class RuntimeAppHost:
         self.peer, self.bootstrap = peer, bootstrap
         self.app = None
         self.task = None
+        self._stop_task: asyncio.Task | None = None
         self.stopping = asyncio.Event()
         self.quiesced = []
         self.ingress = []
@@ -52,6 +64,8 @@ class RuntimeAppHost:
         self.bootstrapped_agents = set()
         self.onboarding_paths = None
         self.onboarding_done = False
+        # What the exit path could still settle of a committed cutover.
+        self.committed_finish_settlement = None
 
     @timed("shared.prepare")
     async def prepare(self):
@@ -357,11 +371,23 @@ class RuntimeAppHost:
             {},
         )
         api = getattr(app, "workbench_api", None)
-        media_calls = sum(
-            service.active_call_count() for service in (
-                getattr(api, "call_service", None), getattr(api, "live_voice_manager", None)
-            ) if service is not None
-        )  # A failed activity read fails quiescence closed.
+        media_calls = 0
+        for service in (
+            getattr(api, "call_service", None),
+            getattr(api, "live_voice_manager", None),
+        ):
+            if service is None:
+                continue
+            try:
+                media_calls += int(service.active_call_count() or 0)
+            except Exception:
+                # An optional service that cannot report its calls is a local
+                # defect. The retired process tears it down with the rest of
+                # its work, so this must not veto the replacement.
+                LOGGER.warning(
+                    "Optional media service could not report active calls",
+                    exc_info=True,
+                )
         return {
             "media_calls": media_calls,
             "backend_requests": max(
@@ -402,33 +428,82 @@ class RuntimeAppHost:
         try:
             # Stop new external intake, retain in-flight work until it completes.
             if app.whatsapp is not None:
-                ok, message = await app.stop_whatsapp_transport(persist_enabled=False)
+                try:
+                    ok, message = await app.stop_whatsapp_transport(
+                        persist_enabled=False
+                    )
+                except Exception as exc:
+                    ok, message = False, f"{type(exc).__name__}: {exc}"
                 if not ok:
-                    raise RuntimeError(message)
+                    LOGGER.warning(
+                        "Optional WhatsApp transport did not stop during "
+                        "quiesce: %s",
+                        message,
+                    )
                 self.whatsapp_paused = True
             gateway = app.api_gateway
             if gateway:
                 gateway._accepting_requests = False
-            self.ingress = list(app.function_workers._telegram_ingress.values())
+            self.ingress = []
+            ingresses = list(app.function_workers._telegram_ingress.values())
             pauses = await asyncio.gather(
-                *(ingress.pause() for ingress in self.ingress), return_exceptions=True
+                *(self._pause_ingress(ingress) for ingress in ingresses),
+                return_exceptions=True,
             )
-            failures = [item for item in pauses if isinstance(item, BaseException)]
-            if failures:
-                raise RuntimeError(f"Telegram intake did not drain: {failures[0]}")
+            for ingress, result in zip(ingresses, pauses, strict=True):
+                if isinstance(result, BaseException):
+                    LOGGER.warning(
+                        "Telegram intake did not drain; continuing: %s",
+                        result,
+                    )
+                else:
+                    self.ingress.append(ingress)
             # Side-effecting requests and background jobs are an admission
             # condition, not work to wait on after external intake is closed.
             self._require_shared_drain_idle(app)
-            async with asyncio.timeout(120):
-                for handle in app.runtimes:
-                    old = await handle.begin_cutover()
-                    self.quiesced.append((handle, old))
-                    await old.call("worker.quiesce", {"timeout": 120}, timeout=130)
-                self._require_shared_drain_idle(app)
+            await self._quiesce_runtimes(app)
+            self._require_shared_drain_idle(app)
             return runtime_handoff.snapshot(app)
         except BaseException:
             await self.resume()
             raise
+
+    @staticmethod
+    async def _pause_ingress(ingress):
+        return await asyncio.wait_for(
+            ingress.pause(), timeout=INGRESS_PAUSE_TIMEOUT_SECONDS
+        )
+
+    async def _quiesce_runtimes(self, app):
+        """Drain every Worker concurrently; one stalled Worker only warns."""
+
+        async def quiesce_one(handle):
+            old = await handle.begin_cutover()
+            self.quiesced.append((handle, old))
+            await old.call(
+                "worker.quiesce",
+                {"timeout": 120},
+                timeout=WORKER_QUIESCE_CALL_TIMEOUT_SECONDS,
+            )
+
+        handles = list(app.runtimes)
+        results = await asyncio.gather(
+            *(
+                asyncio.wait_for(
+                    quiesce_one(handle), timeout=WORKER_QUIESCE_DEADLINE_SECONDS
+                )
+                for handle in handles
+            ),
+            return_exceptions=True,
+        )
+        for handle, result in zip(handles, results, strict=True):
+            if isinstance(result, BaseException):
+                LOGGER.warning(
+                    "Worker %s did not quiesce; replacement continues "
+                    "without it: %s",
+                    getattr(handle, "name", "?"),
+                    result,
+                )
 
     async def resume(self):
         failures = []
@@ -454,15 +529,62 @@ class RuntimeAppHost:
             await self.commit()
         return {"resumed": not failures, "errors": failures}
 
+    async def settle_committed_reboots(self, *, timeout: float) -> dict[str, Any]:
+        """Let a committed cutover finish before this host closes the loop.
+
+        The reboot tail runs on its own task so a caller cancellation cannot
+        drop it, but closing the event loop would cancel it anyway: the new
+        generation is already published while the connector hand-over and the
+        Worker retirement are still owed. The exit path settles it here, while
+        the loop and the IPC pipe are still up, and reports a bounded miss.
+        """
+        manager = getattr(self.app, "reboot_manager", None) if self.app else None
+        drain = getattr(manager, "drain_committed_finishes", None)
+        if not callable(drain):
+            return {"pending": 0, "finished": 0, "timed_out": False}
+        try:
+            return await drain(timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 - exit must not hang on a bad tail
+            LOGGER.exception("Committed cutover tail could not be settled")
+            return {
+                "pending": 0,
+                "finished": 0,
+                "timed_out": True,
+                "error": type(exc).__name__,
+            }
+
     async def stop(self):
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._stop_within_budget())
+        return await asyncio.shield(self._stop_task)
+
+    async def _stop_within_budget(self):
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + FUNCTIONS_STOP_TIMEOUT_SECONDS
+
+        def remaining():
+            return max(0.0, deadline - clock())
+
+        self.committed_finish_settlement = await self.settle_committed_reboots(
+            timeout=remaining()
+        )
         if self.connector_task is not None:
             self.connector_task.cancel()
-            await asyncio.gather(self.connector_task, return_exceptions=True)
+            await asyncio.wait((self.connector_task,), timeout=remaining())
+            if self.connector_task.done() and not self.connector_task.cancelled():
+                self.connector_task.exception()
         if self.task is not None and not self.task.done():
             self.app.request_shutdown(reason="shared-functions-stop", source="kernel")
-            await asyncio.wait_for(asyncio.shield(self.task), timeout=40)
+            done, _ = await asyncio.wait((self.task,), timeout=remaining())
+            if done and not self.task.cancelled():
+                self.task.result()
+        pending = [name for name, task in (
+            ("connector", self.connector_task), ("application", self.task)
+        ) if task is not None and not task.done()]
+        if pending:
+            LOGGER.warning("Shared Functions shutdown deadline reached: %s", ", ".join(pending))
         self.stopping.set()
-        return {"stopped": True}
+        return {"stopped": not pending}
 
     async def request(self, method, params):
         if method == "prepare":
@@ -486,13 +608,22 @@ async def serve(connection, bootstrap):
     peer.request_handler = host.request
     peer.start()
     try:
-        while not host.stopping.is_set() and not peer.is_closed:
+        while not peer.is_closed:
+            if host._stop_task is not None:
+                # Core closes the pipe after it receives the stop reply. Keep
+                # the dispatch task alive until that handoff is complete.
+                await peer.wait_closed()
+                break
+            if host.stopping.is_set():
+                break
             if host.task is not None and host.task.done():
                 await host.task
                 await peer.emit("application.stopped", {})
                 break
             await asyncio.sleep(0.1)
     finally:
-        await host.stop()
-        await peer.close()
+        try:
+            await host.stop()
+        finally:
+            await peer.close()
 # HASHI-Fingerprint: hfp_b54b525a9fcd48a6ac589aace91654ac

@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -12,8 +13,10 @@ from orchestrator.function_worker_supervisor import (
     FunctionWorkerError,
     FunctionWorkerSupervisor,
 )
+from orchestrator import reboot_manager as reboot_manager_module
 from orchestrator.function_generation import UncommittedFunctionSourceError
 from orchestrator.reboot_manager import RebootManager, _resolve_restart_targets
+from orchestrator.runtime_app_host import RuntimeAppHost
 from orchestrator.reboot_receipts import RebootReceipts
 from orchestrator.reboot_ui import render_notice
 
@@ -1264,10 +1267,99 @@ async def test_candidate_local_ready_commits_while_telegram_reconnects():
 
 
 @pytest.mark.asyncio
-async def test_explicit_group_activation_failure_rolls_back_every_route():
+async def test_explicit_group_activation_failure_upgrades_every_healthy_route():
     kernel = _Kernel()
     old = {name: handle.client for name, handle in kernel._runtime_map().items()}
     candidates = kernel.queue_generation("b", activation_error_for="sunny")
+    manager = RebootManager(kernel, None)
+
+    result = await manager.hot_restart(
+        {"mode": "group", "targets": ["zelda", "sunny"]}
+    )
+
+    # One Agent's local activation failure must not cancel the healthy targets.
+    assert result is True
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+    assert candidates["sunny"].shutdown_calls == 1
+    assert candidates["zelda"].shutdown_calls == 0
+    assert old["zelda"].shutdown_calls == 1
+    assert sum(event.endswith("worker.resume") for event in kernel.events) == 1
+    record = manager.receipts.records()[-1]
+    assert record["outcome"] == "succeeded_with_warning"
+    assert "targets_kept" in record["warnings"]
+    assert record["kept"] == {"sunny": "activate: RuntimeError: activation failed"}
+    assert record["generations"] == {"zelda": candidates["zelda"].generation_id}
+
+
+@pytest.mark.asyncio
+async def test_one_agent_drain_failure_leaves_only_that_agent_behind():
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("d", quiesce_error_for="sunny")
+    manager = RebootManager(kernel, None)
+
+    result = await manager.hot_restart(
+        {"mode": "group", "targets": ["zelda", "sunny"]}
+    )
+
+    # A single undrainable Worker no longer aborts the healthy target.
+    assert result is True
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+    assert candidates["sunny"].shutdown_calls == 1
+    assert candidates["zelda"].shutdown_calls == 0
+    record = manager.receipts.records()[-1]
+    assert record["kept"] == {"sunny": "drain: TimeoutError: old Worker still busy"}
+    assert set(record["generations"]) == {"zelda"}
+    assert record["outcome"] == "succeeded_with_warning"
+    assert "targets_kept" in record["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_one_candidate_that_will_not_start_keeps_the_rest_upgrading(monkeypatch):
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("p")
+    original = kernel.function_workers.prepare_worker
+
+    async def prepare_worker(name, generation):
+        if name == "sunny":
+            raise RuntimeError("candidate worker would not start")
+        return await original(name, generation)
+
+    monkeypatch.setattr(kernel.function_workers, "prepare_worker", prepare_worker)
+    manager = RebootManager(kernel, None)
+
+    result = await manager.hot_restart(
+        {"mode": "group", "targets": ["zelda", "sunny"]}
+    )
+
+    assert result is True
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+    record = manager.receipts.records()[-1]
+    assert record["kept"] == {
+        "sunny": "prepare: RuntimeError: candidate worker would not start"
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_scope_with_no_startable_candidate_is_still_rejected(monkeypatch):
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("q")
+
+    async def prepare_worker(name, generation):
+        raise RuntimeError("candidate worker would not start")
+
+    monkeypatch.setattr(kernel.function_workers, "prepare_worker", prepare_worker)
     manager = RebootManager(kernel, None)
 
     result = await manager.hot_restart(
@@ -1279,8 +1371,11 @@ async def test_explicit_group_activation_failure_rolls_back_every_route():
         name: handle.client for name, handle in kernel._runtime_map().items()
     } == old
     assert all(client.process.is_alive() for client in old.values())
-    assert all(client.shutdown_calls == 1 for client in candidates.values())
-    assert sum(event.endswith("worker.resume") for event in kernel.events) == 2
+    assert all(client.shutdown_calls == 0 for client in candidates.values())
+    record = manager.receipts.records()[-1]
+    assert record["status"] == "rejected"
+    assert record["lifecycle_state"] == "candidate_rejected"
+    assert set(record["kept"]) == {"zelda", "sunny"}
 
 
 @pytest.mark.asyncio
@@ -2464,3 +2559,490 @@ async def test_unreadable_activity_retains_worker_and_actionable_receipt(tmp_pat
     assert "Agent activity is unavailable; retry later." in rendered
     assert "/reboot status" not in rendered
 # HASHI-Fingerprint: hfp_a74a4a95ffee457da410f5e4af23a34c
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_that_will_not_shut_down_never_closes_the_committed_route():
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("x", activation_error_for="sunny")
+
+    async def stubborn_shutdown(*, force=True):
+        candidates["sunny"].shutdown_calls += 1
+        raise OSError("candidate process already gone")
+
+    candidates["sunny"].shutdown = stubborn_shutdown
+    manager = RebootManager(kernel, None)
+
+    result = await manager.hot_restart(
+        {"mode": "group", "targets": ["zelda", "sunny"]}
+    )
+
+    # The route exchange already committed zelda. A failed teardown of the
+    # candidate that never activated must not roll that commit back.
+    assert result is True
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert candidates["zelda"].shutdown_calls == 0
+    assert candidates["zelda"].process.is_alive()
+    assert old["zelda"].shutdown_calls == 1
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+    record = manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record["status"] == "succeeded"
+    assert record["lifecycle_state"] == "online"
+    assert record["outcome"] == "succeeded_with_warning"
+    assert record["kept"] == {
+        "sunny": "activate: RuntimeError: activation failed; "
+        "cleanup: OSError: candidate process already gone"
+    }
+    assert "candidate_cleanup_failed" in record["warnings"]
+    assert "targets_kept" in record["warnings"]
+    # The receipt reports the route that is serving now, not a restored one.
+    assert record["workers"]["zelda"]["state"] == "online_new"
+    assert record["workers"]["zelda"]["online"] is True
+    assert candidates["sunny"].shutdown_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelling_after_the_route_swap_keeps_the_committed_routes():
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("x", activation_error_for="sunny")
+    cleanup_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hanging_shutdown(*, force=True):
+        candidates["sunny"].shutdown_calls += 1
+        candidates["sunny"].process.alive = False
+        cleanup_started.set()
+        # A teardown that never returns is exactly what strands the reboot task.
+        await release.wait()
+
+    candidates["sunny"].shutdown = hanging_shutdown
+    manager = RebootManager(kernel, None)
+    task = asyncio.create_task(
+        manager.hot_restart({"mode": "group", "targets": ["zelda", "sunny"]})
+    )
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+        # zelda's route was swapped to the new Worker before cleanup began.
+        current = {
+            name: handle.client for name, handle in kernel._runtime_map().items()
+        }
+        assert current["zelda"] is candidates["zelda"]
+        task.cancel()
+        # The interrupted teardown may hang (that is the defect under test), so
+        # never await the reboot task unbounded here.
+        done, _pending = await asyncio.wait({task}, timeout=5)
+        if task in done:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    # The cancellation cannot reach the Worker that already owns a route.
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert candidates["zelda"].shutdown_calls == 0
+    assert candidates["zelda"].process.is_alive()
+    assert old["zelda"].shutdown_calls == 1
+    # The Agent whose candidate never activated still serves on its own Worker.
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+
+    record = manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record.get("restored") is not True
+    assert record["status"] == "succeeded"
+    assert record["lifecycle_state"] == "online"
+    assert record["outcome"] == "succeeded_with_warning"
+    assert "cutover_interrupted_after_commit" in record["warnings"]
+    assert record["workers"]["zelda"]["online"] is True
+    assert record["workers"]["zelda"]["state"] == "online_new"
+    assert record["workers"]["zelda"]["new_pid"] == candidates["zelda"].pid
+
+
+@pytest.mark.asyncio
+async def test_a_committed_cancellation_still_publishes_the_served_generation():
+    kernel = _Kernel(names=("zelda", "sunny"))
+    candidates = kernel.queue_generation("x", activation_error_for="sunny")
+    cleanup_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hanging_shutdown(*, force=True):
+        candidates["sunny"].shutdown_calls += 1
+        candidates["sunny"].process.alive = False
+        cleanup_started.set()
+        await release.wait()
+
+    candidates["sunny"].shutdown = hanging_shutdown
+
+    served_generation = candidates["zelda"].generation.manifest.generation_id
+    published: list[dict] = []
+
+    def publish_generation_state():
+        # The real supervisor persists the recovery snapshot with the generation
+        # the routes serve; the test keeps that entry point and records it.
+        kernel.function_generation = {"generation_id": served_generation}
+        published.append(dict(kernel.function_generation))
+
+    kernel.function_workers.publish_generation_state = publish_generation_state
+
+    adoptions: list[tuple[list[str], bool]] = []
+
+    async def activate_committed_connectors(
+        agent_name=None, *, refresh_configuration=False
+    ):
+        adoptions.append((list(agent_name or []), refresh_configuration))
+
+    kernel.function_workers.activate_committed_connectors = (
+        activate_committed_connectors
+    )
+
+    manager = RebootManager(kernel, None)
+    task = asyncio.create_task(
+        manager.hot_restart({"mode": "group", "targets": ["zelda", "sunny"]})
+    )
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+        task.cancel()
+        done, _pending = await asyncio.wait({task}, timeout=5)
+        if task in done:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    # The cancellation landed after the route exchange, so the cutover is
+    # committed: the recovery snapshot must carry the generation the routes
+    # serve, otherwise the next crash recovery starts from a stale artifact.
+    assert published == [{"generation_id": served_generation}]
+    assert kernel.function_generation["generation_id"] == served_generation
+    # The committed Worker also gets its connector hand-over exactly once.
+    assert adoptions == [(["zelda"], True)]
+
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert candidates["zelda"].shutdown_calls == 0
+    # The interrupted teardown was retried in the background; it never blocks.
+    assert candidates["sunny"].shutdown_calls >= 1
+
+    record = manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record.get("restored") is not True
+    assert record["status"] == "succeeded"
+    assert record["generations"] == {"zelda": served_generation}
+    assert "cutover_interrupted_after_commit" in record["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_inside_the_connector_hand_over_still_finishes_the_cutover():
+    kernel = _Kernel(names=("zelda",))
+    old = kernel.runtimes[0].client
+    candidates = kernel.queue_generation("x", names=("zelda",))
+    served_generation = candidates["zelda"].generation.manifest.generation_id
+
+    hand_over_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def activate_committed_connectors(
+        agent_name=None, *, refresh_configuration=False
+    ):
+        hand_over_started.set()
+        # The hand-over is where a cancellation lands in this scenario.
+        await release.wait()
+
+    kernel.function_workers.activate_committed_connectors = (
+        activate_committed_connectors
+    )
+
+    retired: list[str] = []
+
+    async def retiring_shutdown(*, force=True):
+        assert force is True
+        old.shutdown_calls += 1
+        old.process.alive = False
+        retired.append(old.agent_name)
+
+    old.shutdown = retiring_shutdown
+
+    manager = RebootManager(kernel, None)
+    task = asyncio.create_task(
+        manager.hot_restart({"mode": "min", "agent_name": "zelda"})
+    )
+    try:
+        await asyncio.wait_for(hand_over_started.wait(), timeout=5)
+        current = {
+            name: handle.client for name, handle in kernel._runtime_map().items()
+        }
+        assert current["zelda"] is candidates["zelda"]
+        # The committed Worker is not retired while its hand-over is pending.
+        assert retired == []
+        task.cancel()
+        done, _pending = await asyncio.wait({task}, timeout=5)
+        assert task in done
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    # The committed tail owns the rest of the cutover. It runs on its own task
+    # so the caller's cancellation cannot drop the hand-over or the retirement.
+    tails = tuple(getattr(manager, "_committed_finish_tasks", ()))
+    if tails:
+        await asyncio.wait_for(
+            asyncio.gather(*tails, return_exceptions=True), timeout=5
+        )
+
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert candidates["zelda"].shutdown_calls == 0
+    assert candidates["zelda"].process.is_alive()
+    # The swapped-in Worker keeps its route and the old Worker goes to
+    # retirement even though the caller was cancelled mid hand-over.
+    assert retired == ["zelda"]
+    assert old.process.alive is False
+
+    record = manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record.get("restored") is not True
+    assert record["status"] == "succeeded"
+    assert record["lifecycle_state"] == "online"
+    assert "cutover_interrupted_after_commit" in record["warnings"]
+    assert record["generations"] == {"zelda": served_generation}
+    assert record["workers"]["zelda"]["online"] is True
+    assert record["workers"]["zelda"]["state"] == "online_new"
+
+def _release_after(seconds: float, event: asyncio.Event) -> None:
+    """Finish the hand-over from the running loop, not from the test body."""
+
+    asyncio.get_running_loop().call_later(seconds, event.set)
+
+
+def _cutover_fixture(*, never_releases: bool = False):
+    kernel = _Kernel(names=("zelda",))
+    old = kernel.runtimes[0].client
+    candidates = kernel.queue_generation("x", names=("zelda",))
+    served_generation = candidates["zelda"].generation.manifest.generation_id
+
+    hand_over_started = asyncio.Event()
+    hand_over_done = asyncio.Event()
+    release = asyncio.Event()
+    never = asyncio.Event()
+
+    async def activate_committed_connectors(
+        agent_name=None, *, refresh_configuration=False
+    ):
+        hand_over_started.set()
+        if never_releases:
+            await never.wait()
+        else:
+            _release_after(0.2, release)
+            await release.wait()
+        hand_over_done.set()
+
+    kernel.function_workers.activate_committed_connectors = (
+        activate_committed_connectors
+    )
+
+    retired: list[str] = []
+
+    async def retiring_shutdown(*, force=True):
+        assert force is True
+        old.shutdown_calls += 1
+        old.process.alive = False
+        retired.append(old.agent_name)
+
+    old.shutdown = retiring_shutdown
+
+    manager = RebootManager(kernel, None)
+    host = RuntimeAppHost(None, {})
+    host.app = SimpleNamespace(reboot_manager=manager)
+    return SimpleNamespace(
+        kernel=kernel,
+        old=old,
+        candidates=candidates,
+        served_generation=served_generation,
+        hand_over_started=hand_over_started,
+        hand_over_done=hand_over_done,
+        retired=retired,
+        manager=manager,
+        host=host,
+    )
+
+
+def test_the_functions_exit_path_settles_a_committed_cutover_before_the_loop_closes():
+    fixture = _cutover_fixture()
+    async def scenario():
+        # The shared application task carries the reboot, exactly as serve does.
+        fixture.host.task = asyncio.create_task(
+            fixture.manager.hot_restart({"mode": "min", "agent_name": "zelda"})
+        )
+        await asyncio.wait_for(fixture.hand_over_started.wait(), timeout=5)
+        current = {
+            name: handle.client
+            for name, handle in fixture.kernel._runtime_map().items()
+        }
+        assert current["zelda"] is fixture.candidates["zelda"]
+        assert fixture.hand_over_done.is_set() is False
+        assert fixture.retired == []
+        fixture.host.task.cancel()
+        await asyncio.gather(fixture.host.task, return_exceptions=True)
+        # The exit path settles the tail while the loop, IPC and connectors are
+        # still up: closing the loop here would otherwise cancel it midway.
+        await fixture.host.stop()
+
+    # asyncio.run closes the loop afterwards, exactly like the Functions host.
+    asyncio.run(scenario())
+
+    current = {
+        name: handle.client for name, handle in fixture.kernel._runtime_map().items()
+    }
+    assert current["zelda"] is fixture.candidates["zelda"]
+    assert fixture.candidates["zelda"].shutdown_calls == 0
+    assert fixture.candidates["zelda"].process.is_alive()
+    # The hand-over and the retirement happened before the loop closed.
+    assert fixture.hand_over_done.is_set() is True
+    assert fixture.retired == ["zelda"]
+    assert fixture.old.process.alive is False
+    assert fixture.host.committed_finish_settlement == {
+        "pending": 0,
+        "finished": 1,
+        "timed_out": False,
+    }
+
+    record = fixture.manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record.get("restored") is not True
+    assert record["status"] == "succeeded"
+    assert record["lifecycle_state"] == "online"
+    assert "cutover_interrupted_after_commit" in record["warnings"]
+    assert record["generations"] == {"zelda": fixture.served_generation}
+
+
+@pytest.mark.asyncio
+async def test_the_exit_path_gives_up_on_a_cutover_tail_that_never_finishes(
+    monkeypatch,
+):
+    fixture = _cutover_fixture(never_releases=True)
+    monkeypatch.setattr(
+        reboot_manager_module,
+        "COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS",
+        0.2,
+        raising=False,
+    )
+    task = asyncio.create_task(
+        fixture.manager.hot_restart({"mode": "min", "agent_name": "zelda"})
+    )
+    try:
+        await asyncio.wait_for(fixture.hand_over_started.wait(), timeout=5)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        started = time.perf_counter()
+        await asyncio.wait_for(fixture.host.stop(), timeout=5)
+        elapsed = time.perf_counter() - started
+        settled = fixture.host.committed_finish_settlement
+
+        # The bound is honoured instead of hanging the shutdown forever.
+        assert elapsed < 5
+        assert settled["timed_out"] is True
+        assert settled["pending"] == 1
+        assert fixture.retired == []
+        # The receipt keeps saying it could not be confirmed rather than
+        # pretending the cutover finished.
+        record = fixture.manager.receipts.records()[-1]
+        assert record["status"] == "unconfirmed"
+        assert record["reason"] == "interrupted"
+    finally:
+        for tail in tuple(getattr(fixture.manager, "_committed_finish_tasks", ())):
+            tail.cancel()
+        await asyncio.gather(
+            *tuple(getattr(fixture.manager, "_committed_finish_tasks", ())),
+            return_exceptions=True,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_committed_tail", [False, True])
+async def test_core_stop_rpc_respects_one_functions_shutdown_budget(
+    monkeypatch, with_committed_tail
+):
+    from multiprocessing import Pipe
+
+    from orchestrator import runtime_app_host as host_module
+    from orchestrator.kernel_process import ProcessClient
+
+    # Keep the production proportions while testing the real request and reply.
+    scale = 20
+    monkeypatch.setattr(host_module, "FUNCTIONS_STOP_TIMEOUT_SECONDS", 40 / scale, raising=False)
+    monkeypatch.setattr(reboot_manager_module, "COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS", 30 / scale)
+    fixture = _cutover_fixture()
+    shutdown_requested = asyncio.Event()
+    application_closed = asyncio.Event()
+    shutdown_calls = []
+    stop_replies = []
+
+    def request_shutdown(**kwargs):
+        shutdown_calls.append(kwargs)
+        shutdown_requested.set()
+
+    async def application():
+        await shutdown_requested.wait()
+        await asyncio.sleep(28 / scale)
+        application_closed.set()
+
+    fixture.host.app.request_shutdown = request_shutdown
+    fixture.host.task = asyncio.create_task(application())
+
+    def use_host(peer, _bootstrap):
+        fixture.host.peer = peer
+        return fixture.host
+
+    monkeypatch.setattr(host_module, "RuntimeAppHost", use_host)
+    parent, child = Pipe()
+    process = _Process(12345)
+    process.join = lambda _timeout: setattr(process, "alive", False)
+    process.close = lambda: None
+    client = ProcessClient(process, parent)
+    request = client.peer.request
+
+    async def record_stop_reply(method, *, timeout):
+        result = await request(method, timeout=timeout / scale)
+        stop_replies.append((method, timeout, result, application_closed.is_set()))
+        return result
+
+    monkeypatch.setattr(client.peer, "request", record_stop_reply)
+    if with_committed_tail:
+        fixture.manager._own_committed_finish(asyncio.sleep(27 / scale))
+    serving = asyncio.create_task(host_module.serve(child, {}))
+    try:
+        await client.close()
+        await asyncio.wait_for(serving, timeout=5)
+        assert stop_replies == [
+            ("stop", 45, {"stopped": not with_committed_tail}, not with_committed_tail)
+        ], "Core must receive the Functions reply before closing IPC"
+        assert shutdown_calls == [{"reason": "shared-functions-stop", "source": "kernel"}]
+        assert fixture.host.committed_finish_settlement == {
+            "pending": 0,
+            "finished": int(with_committed_tail),
+            "timed_out": False,
+        }
+    finally:
+        await client.peer.close()
+        fixture.host.task.cancel()
+        serving.cancel()
+        await asyncio.gather(fixture.host.task, serving, return_exceptions=True)

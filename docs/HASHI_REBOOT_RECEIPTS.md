@@ -143,6 +143,56 @@ Receipts also store exact stage timings and work counts for qualification,
 materialization, candidate startup, cutover and final observation. These fields
 are diagnostic and never enter ordinary user messages.
 
+A batch reboot advances each target independently. A candidate that cannot be
+prepared, a Worker that will not quiesce and a candidate that will not activate
+each leave only that Agent on its current Worker, reported in the receipt
+`kept` map as `{agent: "<stage>: <exception>: <message>"}` and summarised by
+the `targets_kept` warning. Every healthy target still commits, so the receipt
+is `partial` only when no healthy target could be switched at all; a
+whole-receipt `rolled_back` is reserved for a generation-level failure (source
+changed, verification failed) that affects every target equally.
+
+Teardown of a candidate that never took over is also local. Route commit is the
+transaction point: a leftover candidate that refuses to shut down is recorded on
+its own `kept` entry as `cleanup: <exception>: <message>` and summed up by the
+`candidate_cleanup_failed` warning, while every committed route keeps serving
+and the receipt reports the Worker that route points at now.
+
+Cancellation follows the same boundary. Once the route exchange has happened, a
+cancelled reboot keeps the new Workers alive, disposes only the candidates that
+never took a route, and stores the committed receipt with the
+`cutover_interrupted_after_commit` warning instead of claiming a rollback.
+
+A committed cancellation also finishes the post-commit steps the uninterrupted
+path performs: the generation publication that writes the recovery snapshot
+(`function-topology.json`) carries the generation the routes now serve, the
+topology is scheduled, and the committed Workers are handed their connectors.
+Cancelling the leftover teardown therefore never leaves crash recovery pointing
+at a stale artifact reference. A failed publication is reported as
+`generation_state_publish_failed`, a deferred connector hand-over as
+`connector_activation_deferred`; neither can roll the commit back.
+
+That post-commit tail (snapshot publication, connector hand-over, retirement
+of the swapped-in Workers and the final observation) runs on a task of its
+own, so a cancellation that lands in the middle of it cannot drop the rest.
+Cancelling while the connector hand-over is still waiting keeps the committed
+routes, lets the hand-over finish, schedules the old Workers for retirement
+and stores the receipt for the generation the routes serve, with
+`cutover_interrupted_after_commit` recorded on it.
+
+A task of its own outlives the caller's cancellation, not the process: closing
+the event loop would cancel the tail midway, leaving the new generation
+published while the connector hand-over and the retirement never happen. The
+host therefore settles the tail on its exit path, while the loop, the IPC pipe
+and the connectors are still up. Committed tails, connector cancellation and
+application shutdown share a 40-second Functions deadline within the existing
+45-second Core stop RPC. Tail settlement can use up to 30 seconds of that
+deadline. Pending tails are logged and retain their `unconfirmed`/`interrupted`
+receipts. If connector or application shutdown exceeds the remaining time,
+Functions returns `stopped: false` and logs the unfinished phase. The host
+keeps IPC open for Core to receive the reply and reuses the same stop result
+when it exits.
+
 Readiness is a Worker lifecycle check, not a provider/model conversation probe.
 A failure publishing diagnostics after route commit must not destroy the new
 Workers or report a rollback. Gate waiting is bounded by the existing Worker

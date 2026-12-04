@@ -209,8 +209,9 @@ async def test_prepare_candidates_prefers_qualified_generation_cache():
     workers = _CachedWorkers()
     manager = _cache_manager(workers)
 
-    candidates = await manager._prepare_candidates(("zelda",))
+    candidates, kept = await manager._prepare_candidates(("zelda",))
 
+    assert kept == {}
     assert workers.qualified_calls == 1
     assert workers.qualify_calls == 0
     assert workers.prepare_generation_calls == [(workers.generation, True)]
@@ -224,8 +225,9 @@ async def test_prepare_candidates_falls_back_without_cache_entrypoint():
     workers.qualified_generation = None
     manager = _cache_manager(workers)
 
-    candidates = await manager._prepare_candidates(("zelda",))
+    candidates, kept = await manager._prepare_candidates(("zelda",))
 
+    assert kept == {}
     assert workers.qualified_calls == 0
     assert workers.qualify_calls == 1
     assert candidates == {"zelda": "client-zelda"}

@@ -45,6 +45,10 @@ REBOOT_START_NOTICE_TIMEOUT_SECONDS = 2.0
 # Core must quiesce. Let that single control request leave admission tracking
 # before publishing the handoff; unrelated work remains a fail-fast blocker.
 WORKBENCH_CONTROL_RELEASE_TIMEOUT_SECONDS = 2.0
+# A committed cutover still owes the connector hand-over and the retirement of
+# the swapped-in Workers. The host gives that tail this bounded window while it
+# still owns a running loop, instead of letting loop shutdown cancel it midway.
+COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS = 30.0
 
 TARGETED_REBOOT_MODES = frozenset({"min", "same", "number"})
 BROAD_REBOOT_MODES = frozenset({"max"})
@@ -3819,7 +3823,7 @@ class RebootManager:
         targets: tuple[str, ...],
         *,
         record: Mapping[str, Any] | None = None,
-    ) -> dict[str, FunctionWorkerClient]:
+    ) -> tuple[dict[str, FunctionWorkerClient], dict[str, str]]:
         qualification_started = time.perf_counter()
         qualified_generation = getattr(
             self.kernel.function_workers, "qualified_generation", None
@@ -3921,18 +3925,19 @@ class RebootManager:
             )
             raise
         candidates: dict[str, FunctionWorkerClient] = {}
-        failures: list[str] = []
+        failed: dict[str, str] = {}
         for name, result in zip(tasks, results, strict=True):
             if isinstance(result, BaseException):
-                failures.append(f"{name}: {type(result).__name__}: {result}")
+                failed[name] = f"prepare: {type(result).__name__}: {result}"
             else:
                 candidates[name] = result
-        if failures:
-            await asyncio.gather(
-                *(candidate.shutdown(force=True) for candidate in candidates.values()),
-                return_exceptions=True,
+        if failed:
+            # A per-Agent candidate failure is local: it is reported in the
+            # receipt while every healthy target still upgrades.
+            bridge_logger.error(
+                "Function Worker candidates failed to prepare: %s",
+                "; ".join(f"{name}: {reason}" for name, reason in failed.items()),
             )
-            raise FunctionWorkerError("; ".join(failures))
         if record is not None:
             self._record_stage(record, "candidate_start", candidate_started)
             counts = self._metrics_for(record)["work_counts"]
@@ -3942,7 +3947,7 @@ class RebootManager:
             counts["manifest_hash_count"] = int(
                 counts.get("manifest_hash_count", 0)
             )
-        return candidates
+        return candidates, failed
 
     @staticmethod
     async def _resume_old_workers(
@@ -4097,191 +4102,12 @@ class RebootManager:
                 record.get("id"),
             )
 
-    async def _perform_restart(self, restart, record) -> bool:
-        mode = str(restart.get("mode") or "same")
-        try:
-            selected_targets = tuple(record["targets"])
-            if not selected_targets:
-                raise ValueError("reboot selected no running agents")
-            handles = self._target_handles(selected_targets)
-        except ValueError as exc:
-            main_logger.error("Function Worker reboot scope rejected: %s", exc)
-            bridge_logger.error("Function Worker reboot scope rejected: %s", exc)
-            print(
-                "\033[38;5;203m  ✗ reboot rejected — invalid target scope; "
-                "no Worker was touched\033[0m\n",
-                flush=True,
-            )
-            self._finish(record, "rejected", reason="invalid_scope")
-            return False
-
-        if not await self._preflight_target_activity(
-            selected_targets, handles, record
-        ):
-            return False
-
-        try:
-            candidates = await self._prepare_candidates(
-                selected_targets,
-                record=record,
-            )
-        except Exception as exc:
-            main_logger.error("Function Worker generation rejected: %s", exc)
-            bridge_logger.error(
-                "Function Worker generation rejected before cutover: %s", exc
-            )
-            print(
-                "\033[38;5;203m  ✗ reboot rejected — candidate Workers "
-                "failed verification; active Workers were not touched\033[0m\n",
-                flush=True,
-            )
-            self._finish(
-                record,
-                "rejected",
-                lifecycle_state="candidate_rejected",
-                reason=(
-                    "source_update_incomplete"
-                    if isinstance(exc, UncommittedFunctionSourceError)
-                    else "candidate_rejected"
-                ),
-            )
-            await self._hand_back_stopped_work(restart, record)
-            return False
-
-        if not await self._preflight_target_activity(
-            selected_targets,
-            handles,
-            record,
-            busy_reason="target_became_busy",
-            unavailable_reason="activity_became_unavailable",
-        ):
-            await asyncio.gather(
-                *(candidate.shutdown(force=True) for candidate in candidates.values()),
-                return_exceptions=True,
-            )
-            await self._hand_back_stopped_work(restart, record)
-            return False
-
-        old_clients: dict[str, FunctionWorkerClient] = {}
-        quiesced: set[str] = set()
-        failure_reason = "route_busy"
-        cutover_started = time.perf_counter()
-        try:
-            self._fence_reboot_routes(record)
-            self.receipts.update(record["id"], phase="switching")
-            for name in selected_targets:
-                old_clients[name] = await asyncio.wait_for(
-                    handles[name].begin_cutover(),
-                    timeout=REBOOT_DRAIN_TIMEOUT_SECONDS,
-                )
-
-            failure_reason = "drain_failed"
-            drain_results = await asyncio.gather(
-                *(
-                    old_clients[name].call(
-                        "worker.quiesce",
-                        {"timeout": REBOOT_DRAIN_TIMEOUT_SECONDS},
-                        timeout=REBOOT_DRAIN_TIMEOUT_SECONDS + 10.0,
-                    )
-                    for name in selected_targets
-                ),
-                return_exceptions=True,
-            )
-            drain_failures = []
-            for name, result in zip(selected_targets, drain_results, strict=True):
-                if isinstance(result, BaseException):
-                    drain_failures.append(f"{name}: {type(result).__name__}: {result}")
-                else:
-                    quiesced.add(name)
-            if drain_failures:
-                raise FunctionWorkerError(
-                    "old Worker drain failed: " + "; ".join(drain_failures)
-                )
-
-            # The source and Core contract are checked after every old Worker
-            # is quiescent and immediately before candidates can receive work.
-            failure_reason = "source_changed"
-            generation = next(iter(candidates.values())).generation
-            verify = getattr(
-                generation,
-                "verify_qualification_seal",
-                getattr(generation, "verify_qualified_source", generation.verify),
-            )
-            await asyncio.to_thread(verify, self.kernel.runtime_fingerprint)
-
-            failure_reason = "activation_failed"
-            activation_results = await asyncio.gather(
-                *(
-                    self.kernel.function_workers.activate_new_worker(candidates[name])
-                    for name in selected_targets
-                ),
-                return_exceptions=True,
-            )
-            activation: dict[str, dict[str, Any]] = {}
-            activation_failures = []
-            for name, result in zip(selected_targets, activation_results, strict=True):
-                if isinstance(result, BaseException):
-                    activation_failures.append(
-                        f"{name}: {type(result).__name__}: {result}"
-                    )
-                else:
-                    activation[name] = dict(result)
-            if activation_failures:
-                raise FunctionWorkerError(
-                    "candidate Worker activation failed: "
-                    + "; ".join(activation_failures)
-                )
-
-            await self.kernel.function_workers.commit_handles_atomically(
-                {
-                    handles[name]: (candidates[name], activation[name])
-                    for name in selected_targets
-                }
-            )
-            self._record_stage(record, "cutover", cutover_started)
-        except (Exception, asyncio.CancelledError) as exc:
-            self._record_stage(record, "cutover", cutover_started)
-            main_logger.error("Function Worker cutover rolled back: %s", exc)
-            bridge_logger.error("Function Worker cutover rolled back: %s", exc)
-            await asyncio.gather(
-                *(candidate.shutdown(force=True) for candidate in candidates.values()),
-                return_exceptions=True,
-            )
-            restored_states = await self._resume_old_workers(
-                handles, old_clients, quiesced
-            )
-            untouched = {
-                name: await self._online(handle.client)
-                for name, handle in handles.items()
-                if name not in old_clients
-            }
-            restored_states.update(untouched)
-            restored = bool(restored_states) and all(restored_states.values())
-            self._finish(
-                record,
-                "failed",
-                lifecycle_state="rolled_back" if restored else "unconfirmed",
-                restored=restored,
-                online=restored_states,
-                reason=failure_reason,
-            )
-            if restored:
-                # The previous generation serves again, so give its stopped work
-                # back instead of leaving it only on disk.
-                await self._hand_back_stopped_work(restart, record)
-            print(
-                "\033[38;5;203m  ✗ reboot failed — candidate Workers were "
-                f"discarded; previous Workers restored={restored}\033[0m\n",
-                flush=True,
-            )
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            return False
-
-        committed = {
+    def _commit_receipt(self, active, handles, old_clients, kept) -> dict[str, Any]:
+        """The committed-route facts exactly as the receipt reports them."""
+        return {
             "committed": True,
             "generations": {
-                name: handles[name].generation_id for name in selected_targets
+                name: handles[name].generation_id for name in active
             },
             "workers": {
                 name: {
@@ -4298,25 +4124,67 @@ class RebootManager:
                     )
                     or None,
                 }
-                for name in selected_targets
+                for name in active
             },
+            "kept": kept,
         }
-        try:
-            self.receipts.update(
-                record["id"],
-                phase="committed",
-                lifecycle_state="committed",
-                **committed,
-            )
-        except (OSError, ValueError):
-            # Routes have changed. Continue retirement/readiness; this is never
-            # a reason to destroy the new Workers or claim a rollback.
-            bridge_logger.exception("Reboot commit receipt write failed")
 
-        # The route-pointer exchange above is the transaction commit point.
-        # Diagnostic publication cannot turn a completed commit into a false
-        # rollback after active handles already reference the new Workers.
-        warnings: list[str] = []
+    @staticmethod
+    def _routes_are_committed(handles, candidates, active) -> bool:
+        """True once the live routes already point at the new Workers."""
+        return bool(active) and all(
+            handles[name].client is candidates[name] for name in active
+        )
+
+    async def _shutdown_unadopted_candidates(
+        self, candidates, activation, kept
+    ) -> dict[str, str]:
+        """Dispose only the candidates that never took a route."""
+        cleanup_failures: dict[str, str] = {}
+        for name, candidate in list(candidates.items()):
+            if name in activation:
+                continue
+            try:
+                await candidate.shutdown(force=True)
+            except Exception as exc:
+                reason = f"cleanup: {type(exc).__name__}: {exc}"
+                cleanup_failures[name] = reason
+                recorded = str(kept.get(name, ""))
+                if reason not in recorded:
+                    kept[name] = f"{recorded}; {reason}" if recorded else reason
+                main_logger.warning(
+                    "Candidate Worker cleanup failed for %s: %s", name, exc
+                )
+                bridge_logger.warning(
+                    "Candidate Worker cleanup failed for %s: %s", name, exc
+                )
+        return cleanup_failures
+
+    def _dispose_unadopted_candidates(self, candidates, activation, kept) -> None:
+        """Teardown that must not hold a cancelled reboot on a hung shutdown."""
+        if not any(name not in activation for name in candidates):
+            return
+        task = asyncio.create_task(
+            self._shutdown_unadopted_candidates(candidates, activation, kept),
+            name="reboot-candidate-cleanup",
+        )
+        pending = getattr(self, "_candidate_cleanup_tasks", None)
+        if pending is None:
+            pending = self._candidate_cleanup_tasks = set()
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+
+    async def _complete_committed_cutover(
+        self, active, activation, warnings: list[str]
+    ) -> None:
+        """Publish what the committed routes serve and hand connectors over.
+
+        Shared by the uninterrupted path and by a cancellation that lands after
+        the route exchange. A committed cutover must leave the recovery snapshot
+        on the generation the routes actually serve; skipping it would make the
+        next crash recovery start from a stale artifact reference, and the
+        connectors would never be granted the committed Workers.
+        """
         try:
             self._publish_generation_state()
         except Exception as exc:
@@ -4349,50 +4217,102 @@ class RebootManager:
             )
             if callable(activate_committed):
                 await activate_committed(
-                    selected_targets,
+                    active,
                     refresh_configuration=True,
                 )
             elif callable(activate_workers):
-                activate_workers(selected_targets)
+                activate_workers(active)
         except Exception:
             warnings.append("connector_activation_deferred")
             bridge_logger.exception(
                 "Worker connector activation was deferred after reboot commit"
             )
-        # All old routes are fenced and every old Worker is QUIESCED. Their
-        # bounded teardown is owned by the supervisor, outside local readiness.
-        self.kernel.function_workers.retire_workers(old_clients.values())
         if any(
             bool(activation[name].get("telegram_bot_fingerprint"))
             and not bool(activation[name].get("telegram_connected"))
-            for name in selected_targets
+            for name in active
         ):
             warnings.append("connectors_unavailable")
-        worker_summary = ", ".join(
-            f"{name}=pid:{handles[name].worker_pid}/{handles[name].generation_id[7:19]}"
-            for name in selected_targets
+
+    def _own_committed_finish(self, work) -> asyncio.Task:
+        """Run the post-commit tail on a task of its own.
+
+        A committed cutover still owes the recovery snapshot, the connector
+        hand-over and the retirement of the swapped-in Workers. A caller
+        cancellation can land inside the connector hand-over, so those steps get
+        an execution path that outlives the caller instead of dying with it.
+        """
+        task = asyncio.ensure_future(work)
+        pending = getattr(self, "_committed_finish_tasks", None)
+        if pending is None:
+            pending = self._committed_finish_tasks = set()
+        pending.add(task)
+
+        def _settled(done) -> None:
+            pending.discard(done)
+            if done.cancelled():
+                return
+            error = done.exception()
+            if error is not None:
+                bridge_logger.error(
+                    "Committed reboot cutover tail failed: %s", error
+                )
+
+        task.add_done_callback(_settled)
+        return task
+
+    async def _settle_committed_reboot(self, work, warnings: list[str]):
+        """Await the committed tail without letting the caller cancel it."""
+        task = self._own_committed_finish(work)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The routes are committed: the tail keeps finishing on its own
+            # task, so the connector hand-over and the retirement still happen.
+            if "cutover_interrupted_after_commit" not in warnings:
+                warnings.append("cutover_interrupted_after_commit")
+            bridge_logger.warning(
+                "Reboot cancelled while finishing a committed cutover; "
+                "connector hand-over and Worker retirement continue"
+            )
+            raise
+
+    async def drain_committed_finishes(
+        self,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Settle every committed cutover tail before this process exits.
+
+        The tail owns its own task so a caller cancellation cannot drop it, but
+        a host that closes the event loop cancels it anyway: the recovery
+        snapshot keeps the new generation while the connector hand-over and the
+        Worker retirement never happen. The exit path awaits the tail here,
+        while the loop and IPC are still up, and reports what it could not
+        settle instead of pretending the cutover completed.
+        """
+        timeout = COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS if timeout is None else min(
+            timeout, COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS
         )
-        main_logger.info(
-            "Function Worker reboot complete: mode=%s targets=%s %s",
-            mode,
-            selected_targets,
-            worker_summary,
-        )
+        pending = tuple(getattr(self, "_committed_finish_tasks", ()) or ())
+        if not pending:
+            return {"pending": 0, "finished": 0, "timed_out": False}
+        done, still = await asyncio.wait(pending, timeout=timeout)
+        if still:
+            bridge_logger.error(
+                "Committed cutover tail did not finish before exit: %s pending",
+                len(still),
+            )
+            return {"pending": len(still), "finished": len(done), "timed_out": True}
         bridge_logger.info(
-            "Function Worker reboot committed: mode=%s targets=%s %s",
-            mode,
-            selected_targets,
-            worker_summary,
+            "Committed cutover tail settled before exit: %s task(s)", len(done)
         )
-        print(
-            "\033[38;5;108m  ✓ reboot complete — "
-            f"{len(selected_targets)} isolated Worker(s) switched\033[0m\n",
-            flush=True,
-        )
-        observation_started = time.perf_counter()
-        evidence = dict(
+        return {"pending": 0, "finished": len(done), "timed_out": False}
+
+    async def _observe_committed_workers(self, active, handles, old_clients):
+        return dict(
             zip(
-                selected_targets,
+                active,
                 await asyncio.gather(
                     *(
                         self._online_evidence(
@@ -4400,17 +4320,102 @@ class RebootManager:
                             old_client=old_clients[name],
                             route_client=handles[name].client,
                         )
-                        for name in selected_targets
+                        for name in active
                     )
                 ),
                 strict=True,
             )
         )
+
+    async def _finish_committed_reboot(
+        self,
+        record,
+        active,
+        handles,
+        old_clients,
+        activation,
+        kept,
+        committed: dict[str, Any],
+        warnings: list[str],
+        *,
+        cleanup_failures: dict[str, str] | None = None,
+        interrupted: bool = False,
+        mode: str = "",
+        selected_targets: tuple[str, ...] = (),
+    ) -> bool:
+        """Everything a committed cutover still owes, in execution order.
+
+        Shared by the uninterrupted path and by a cancellation that lands after
+        the route exchange, so the two can never drift apart again.
+        """
+        await self._complete_committed_cutover(active, activation, warnings)
+        if cleanup_failures:
+            warnings.append("candidate_cleanup_failed")
+        if kept:
+            warnings.append("targets_kept")
+        if interrupted:
+            # Observe before the bounded teardown is scheduled, so the receipt
+            # reports the state the cancellation interrupted.
+            evidence = await self._observe_committed_workers(
+                active, handles, old_clients
+            )
+            self.kernel.function_workers.retire_workers(
+                [old_clients[name] for name in active]
+            )
+        else:
+            worker_summary = ", ".join(
+                f"{name}=pid:{handles[name].worker_pid}"
+                f"/{handles[name].generation_id[7:19]}"
+                for name in active
+            )
+            main_logger.info(
+                "Function Worker reboot complete: mode=%s targets=%s %s",
+                mode,
+                selected_targets,
+                worker_summary,
+            )
+            bridge_logger.info(
+                "Function Worker reboot committed: mode=%s targets=%s %s",
+                mode,
+                selected_targets,
+                worker_summary,
+            )
+            print(
+                "\033[38;5;108m  ✓ reboot complete — "
+                f"{len(active)} isolated Worker(s) switched"
+                + (f", kept: {sorted(kept)}" if kept else "")
+                + "\033[0m\n",
+                flush=True,
+            )
+            # All old routes are fenced and every old Worker is QUIESCED. Their
+            # bounded teardown is owned by the supervisor, outside readiness.
+            self.kernel.function_workers.retire_workers(
+                [old_clients[name] for name in active]
+            )
+            evidence = await self._observe_committed_workers(
+                active, handles, old_clients
+            )
         states = {name: bool(item["online"]) for name, item in evidence.items()}
-        self._record_stage(record, "final_observation", observation_started)
+        if not interrupted:
+            self._record_stage(record, "final_observation", time.perf_counter())
         if any(item.get("old_exited") is False for item in evidence.values()):
             warnings.append("old_worker_exit_pending")
         warnings = list(dict.fromkeys(warnings))
+        online = all(states.values())
+        committed["workers"] = evidence
+        if interrupted:
+            if not online:
+                warnings.append("targets_unconfirmed")
+            self._finish(
+                record,
+                "succeeded" if online else "unconfirmed",
+                lifecycle_state="online" if online else "committed",
+                outcome="succeeded_with_warning" if online else "partial",
+                warnings=warnings,
+                online=states,
+                **committed,
+            )
+            return online
         observation_confidence = (
             "confirmed"
             if all(
@@ -4432,7 +4437,6 @@ class RebootManager:
             legacy_status = "unconfirmed"
             lifecycle_state = "unconfirmed"
             outcome = "failed"
-        committed["workers"] = evidence
         self._finish(
             record,
             legacy_status,
@@ -4443,6 +4447,333 @@ class RebootManager:
             online=states,
             **committed,
             reason="" if online_count == len(states) else "readiness",
+        )
+        return True
+
+    async def _perform_restart(self, restart, record) -> bool:
+        mode = str(restart.get("mode") or "same")
+        try:
+            selected_targets = tuple(record["targets"])
+            if not selected_targets:
+                raise ValueError("reboot selected no running agents")
+            handles = self._target_handles(selected_targets)
+        except ValueError as exc:
+            main_logger.error("Function Worker reboot scope rejected: %s", exc)
+            bridge_logger.error("Function Worker reboot scope rejected: %s", exc)
+            print(
+                "\033[38;5;203m  ✗ reboot rejected — invalid target scope; "
+                "no Worker was touched\033[0m\n",
+                flush=True,
+            )
+            self._finish(record, "rejected", reason="invalid_scope")
+            return False
+
+        if not await self._preflight_target_activity(
+            selected_targets, handles, record
+        ):
+            return False
+
+        try:
+            candidates, kept = await self._prepare_candidates(
+                selected_targets,
+                record=record,
+            )
+        except Exception as exc:
+            main_logger.error("Function Worker generation rejected: %s", exc)
+            bridge_logger.error(
+                "Function Worker generation rejected before cutover: %s", exc
+            )
+            print(
+                "\033[38;5;203m  ✗ reboot rejected — candidate Workers "
+                "failed verification; active Workers were not touched\033[0m\n",
+                flush=True,
+            )
+            self._finish(
+                record,
+                "rejected",
+                lifecycle_state="candidate_rejected",
+                reason=(
+                    "source_update_incomplete"
+                    if isinstance(exc, UncommittedFunctionSourceError)
+                    else "candidate_rejected"
+                ),
+            )
+            await self._hand_back_stopped_work(restart, record)
+            return False
+
+        if not candidates:
+            main_logger.error(
+                "Function Worker reboot prepared no candidates: %s", kept
+            )
+            bridge_logger.error(
+                "Function Worker reboot prepared no candidates: %s", kept
+            )
+            self._finish(
+                record,
+                "rejected",
+                lifecycle_state="candidate_rejected",
+                reason="candidate_rejected",
+                kept=kept,
+            )
+            await self._hand_back_stopped_work(restart, record)
+            return False
+
+        if not await self._preflight_target_activity(
+            selected_targets,
+            handles,
+            record,
+            busy_reason="target_became_busy",
+            unavailable_reason="activity_became_unavailable",
+        ):
+            await asyncio.gather(
+                *(candidate.shutdown(force=True) for candidate in candidates.values()),
+                return_exceptions=True,
+            )
+            await self._hand_back_stopped_work(restart, record)
+            return False
+
+        old_clients: dict[str, FunctionWorkerClient] = {}
+        quiesced: set[str] = set()
+        active: list[str] = [
+            name for name in selected_targets if name in candidates
+        ]
+        failure_reason = "route_busy"
+        cutover_started = time.perf_counter()
+        # The route-pointer exchange below is the transaction commit point.
+        # Anything after it is reported as a committed cutover, never rolled
+        # back, even when the reboot task is cancelled while disposing leftovers.
+        route_committed = False
+        try:
+            self._fence_reboot_routes(record)
+            self.receipts.update(record["id"], phase="switching")
+            for name in list(active):
+                try:
+                    old_clients[name] = await asyncio.wait_for(
+                        handles[name].begin_cutover(),
+                        timeout=REBOOT_DRAIN_TIMEOUT_SECONDS,
+                    )
+                except Exception as exc:
+                    kept[name] = f"cutover: {type(exc).__name__}: {exc}"
+                    active.remove(name)
+
+            failure_reason = "drain_failed"
+            drain_results = await asyncio.gather(
+                *(
+                    old_clients[name].call(
+                        "worker.quiesce",
+                        {"timeout": REBOOT_DRAIN_TIMEOUT_SECONDS},
+                        timeout=REBOOT_DRAIN_TIMEOUT_SECONDS + 10.0,
+                    )
+                    for name in active
+                ),
+                return_exceptions=True,
+            )
+            drain_failures: dict[str, str] = {}
+            for name, result in zip(active, drain_results, strict=True):
+                if isinstance(result, BaseException):
+                    drain_failures[name] = f"drain: {type(result).__name__}: {result}"
+                else:
+                    quiesced.add(name)
+            for name, reason in drain_failures.items():
+                kept[name] = reason
+                active.remove(name)
+            if not drain_failures:
+                # Every remaining target was still waiting on its route fence.
+                failure_reason = "route_busy"
+            if not active:
+                raise FunctionWorkerError(
+                    "old Worker drain failed: "
+                    + "; ".join(
+                        f"{name}: {reason}" for name, reason in kept.items()
+                    )
+                )
+            for name in drain_failures:
+                # Each left-behind Agent returns to service on its own Worker.
+                await self._resume_old_workers(
+                    {name: handles[name]}, {name: old_clients[name]}, set()
+                )
+
+            # The source and Core contract are checked after every old Worker
+            # is quiescent and immediately before candidates can receive work.
+            failure_reason = "source_changed"
+            generation = next(iter(candidates.values())).generation
+            verify = getattr(
+                generation,
+                "verify_qualification_seal",
+                getattr(generation, "verify_qualified_source", generation.verify),
+            )
+            await asyncio.to_thread(verify, self.kernel.runtime_fingerprint)
+
+            failure_reason = "activation_failed"
+            activation_results = await asyncio.gather(
+                *(
+                    self.kernel.function_workers.activate_new_worker(candidates[name])
+                    for name in active
+                ),
+                return_exceptions=True,
+            )
+            activation: dict[str, dict[str, Any]] = {}
+            activation_failures: dict[str, str] = {}
+            for name, result in zip(active, activation_results, strict=True):
+                if isinstance(result, BaseException):
+                    activation_failures[name] = (
+                        f"activate: {type(result).__name__}: {result}"
+                    )
+                else:
+                    activation[name] = dict(result)
+            for name, reason in activation_failures.items():
+                kept[name] = reason
+                active.remove(name)
+            if not active:
+                raise FunctionWorkerError(
+                    "candidate Worker activation failed: "
+                    + "; ".join(
+                        f"{name}: {reason}" for name, reason in kept.items()
+                    )
+                )
+            for name in activation_failures:
+                # The Agent keeps its current Worker; only it is left behind.
+                await self._resume_old_workers(
+                    {name: handles[name]}, {name: old_clients[name]}, set()
+                )
+
+            await self.kernel.function_workers.commit_handles_atomically(
+                {
+                    handles[name]: (candidates[name], activation[name])
+                    for name in active
+                }
+            )
+            route_committed = True
+            self._record_stage(record, "cutover", cutover_started)
+            # Routes now belong to `active`. A leftover candidate that refuses
+            # to go away is reported on its own disposition; it must never drag
+            # the committed routes into the rollback branch below.
+            cleanup_failures = await self._shutdown_unadopted_candidates(
+                candidates, activation, kept
+            )
+        except (Exception, asyncio.CancelledError) as exc:
+            self._record_stage(record, "cutover", cutover_started)
+            if route_committed or self._routes_are_committed(
+                handles, candidates, active
+            ):
+                # Routes already point at the new Workers, so this cutover is
+                # committed. A late failure or a cancellation (for example while
+                # a leftover candidate is being disposed) must never shut down a
+                # Worker that owns a route, and must never be reported as a
+                # rollback. Record what the current routes actually serve.
+                main_logger.warning(
+                    "Function Worker cutover interrupted after commit: %s", exc
+                )
+                bridge_logger.warning(
+                    "Function Worker cutover interrupted after commit: %s", exc
+                )
+                committed = self._commit_receipt(active, handles, old_clients, kept)
+                try:
+                    self.receipts.update(
+                        record["id"],
+                        phase="committed",
+                        lifecycle_state="committed",
+                        **committed,
+                    )
+                except (OSError, ValueError):
+                    bridge_logger.exception(
+                        "Reboot commit receipt write failed after interruption"
+                    )
+                # A cancelled teardown must not block on the hung call that was
+                # interrupted; leftover candidates are disposed in the background.
+                self._dispose_unadopted_candidates(candidates, activation, kept)
+                warnings = ["cutover_interrupted_after_commit"]
+                # The routes are committed, so the cancelled cutover still owes
+                # the recovery snapshot, the connector hand-over and the
+                # retirement of the swapped-in Workers. That tail runs on its own
+                # task, so a cancellation inside the hand-over cannot drop it.
+                online = await self._settle_committed_reboot(
+                    self._finish_committed_reboot(
+                        record,
+                        active,
+                        handles,
+                        old_clients,
+                        activation,
+                        kept,
+                        committed,
+                        warnings,
+                        interrupted=True,
+                    ),
+                    warnings,
+                )
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return online
+            main_logger.error("Function Worker cutover rolled back: %s", exc)
+            bridge_logger.error("Function Worker cutover rolled back: %s", exc)
+            await asyncio.gather(
+                *(candidate.shutdown(force=True) for candidate in candidates.values()),
+                return_exceptions=True,
+            )
+            restored_states = await self._resume_old_workers(
+                handles, old_clients, quiesced
+            )
+            untouched = {
+                name: await self._online(handle.client)
+                for name, handle in handles.items()
+                if name not in old_clients
+            }
+            restored_states.update(untouched)
+            restored = bool(restored_states) and all(restored_states.values())
+            self._finish(
+                record,
+                "failed",
+                lifecycle_state="rolled_back" if restored else "unconfirmed",
+                restored=restored,
+                online=restored_states,
+                reason=failure_reason,
+                kept=kept,
+            )
+            if restored:
+                # The previous generation serves again, so give its stopped work
+                # back instead of leaving it only on disk.
+                await self._hand_back_stopped_work(restart, record)
+            print(
+                "\033[38;5;203m  ✗ reboot failed — candidate Workers were "
+                f"discarded; previous Workers restored={restored}\033[0m\n",
+                flush=True,
+            )
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            return False
+
+        committed = self._commit_receipt(active, handles, old_clients, kept)
+        try:
+            self.receipts.update(
+                record["id"],
+                phase="committed",
+                lifecycle_state="committed",
+                **committed,
+            )
+        except (OSError, ValueError):
+            # Routes have changed. Continue retirement/readiness; this is never
+            # a reason to destroy the new Workers or claim a rollback.
+            bridge_logger.exception("Reboot commit receipt write failed")
+
+        # The route-pointer exchange above is the transaction commit point.
+        # Publication cannot turn a completed commit into a false rollback
+        # after active handles already reference the new Workers.
+        warnings: list[str] = []
+        await self._settle_committed_reboot(
+            self._finish_committed_reboot(
+                record,
+                active,
+                handles,
+                old_clients,
+                activation,
+                kept,
+                committed,
+                warnings,
+                cleanup_failures=cleanup_failures,
+                mode=mode,
+                selected_targets=selected_targets,
+            ),
+            warnings,
         )
         return True
 # HASHI-Fingerprint: hfp_deb15dd9a31148b8b6fe122cb48e95bd
