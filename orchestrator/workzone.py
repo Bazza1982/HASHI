@@ -40,6 +40,34 @@ def workzone_execution_platform() -> str:
     return "windows" if os.name == "nt" else ("wsl" if is_wsl() else "linux")
 
 
+_UNAVAILABLE_LOGGED: set[str] = set()
+
+
+def workzone_path_available(path: Path) -> bool:
+    """Report whether one Workzone is reachable right now.
+
+    A historical Workzone record may point at a share that is offline today: a
+    WSL UNC path raises ``OSError [WinError 1326]`` while WSL is stopped.
+    Probing it must degrade to "unavailable" instead of raising -- the record is
+    kept, and the Agent still starts in its own workspace.
+    """
+
+    try:
+        return path.is_dir()
+    except OSError as exc:
+        key = str(path)
+        if key not in _UNAVAILABLE_LOGGED:
+            _UNAVAILABLE_LOGGED.add(key)
+            logger.warning(
+                "Workzone %s is not reachable (%s: %s); keeping the record and "
+                "treating it as unavailable",
+                key,
+                type(exc).__name__,
+                exc,
+            )
+        return False
+
+
 def state_path(workspace_dir: Path) -> Path:
     return workspace_dir / STATE_FILENAME
 
@@ -160,7 +188,7 @@ def normalize_workzone_state(value: Mapping[str, Any] | None) -> dict[str, Any]:
             except (OSError, RuntimeError):
                 pass
             normalized_path = str(path)
-            available = path.is_dir()
+            available = workzone_path_available(path)
         else:
             normalized_path, available = path_text, False
         seen.add(slot_id)

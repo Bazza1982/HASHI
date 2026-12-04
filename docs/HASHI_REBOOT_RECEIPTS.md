@@ -158,6 +158,13 @@ its own `kept` entry as `cleanup: <exception>: <message>` and summed up by the
 `candidate_cleanup_failed` warning, while every committed route keeps serving
 and the receipt reports the Worker that route points at now.
 
+The restore baseline is the set of Agents that were actually running before the
+handover, never the full configured list. A candidate that restores part of that
+set keeps every restored Agent serving and reports the rest through the
+`agent_restore_partial` warning issue, so one Agent that cannot come back is a
+local defect instead of a rollback onto the same defect. Only a candidate that
+restores none of the baseline is a failed replacement.
+
 Cancellation follows the same boundary. Once the route exchange has happened, a
 cancelled reboot keeps the new Workers alive, disposes only the candidates that
 never took a route, and stores the committed receipt with the

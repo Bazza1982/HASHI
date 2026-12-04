@@ -70,6 +70,11 @@ The agent's own workspace contains identity and continuity data; a project
 Workzone is where the requested project work belongs. Available filesystem
 actions also depend on engine and tool permissions.
 
+A Workzone that is not reachable right now - a stopped WSL distribution, an
+offline network share - is kept in the configuration but treated as unavailable.
+The Agent still starts in its own workspace, and the zone applies again once the
+path is reachable.
+
 Use `/workzone copy <agent> [slot]` to send configuration to a sibling Agent
 or `/workzone import <agent> [slot]` to pull it. The transfer stays within the
 current instance. Omit the slot to transfer all configured entries. The

@@ -220,13 +220,16 @@ class RuntimeAppHost:
             status = self.app.startup_status
             if status.get("services_ready"):
                 if "agents" in handoff:
-                    missing = set(handoff["agents"]) - {
-                        rt.name for rt in self.app.runtimes
-                    }
-                    if missing:
+                    previous = set(handoff["agents"])
+                    missing = previous - {rt.name for rt in self.app.runtimes}
+                    if missing and not previous - missing:
+                        # Nothing from the pre-replacement baseline came back:
+                        # the candidate really failed and must be rolled back.
                         raise RuntimeError(
                             f"replacement failed to restore agents: {sorted(missing)}"
                         )
+                    if missing:
+                        self._record_partial_restore(status, sorted(missing))
                 for name in handoff.get("services", []):
                     svc = getattr(self.app, name, None)
                     if svc is None:
@@ -241,6 +244,55 @@ class RuntimeAppHost:
             await asyncio.sleep(0.1)
         await self.task
         raise RuntimeError("shared Functions stopped before services became ready")
+
+    @staticmethod
+    def _record_partial_restore(status, missing):
+        """Report Agents that were live before the replacement but not after.
+
+        The restore baseline is the set that actually ran before the handover.
+        One Agent that cannot come back is a local defect: it is reported, the
+        restored Agents keep serving, and the instance is never rolled back.
+        """
+
+        message = (
+            "replacement restored only part of the previous Agents; "
+            f"unavailable: {missing}"
+        )
+        LOGGER.warning(message)
+        # Count them so the replacement receipt reports a degraded outcome
+        # instead of claiming the instance is fully online.
+        status["failed_agents"] = int(status.get("failed_agents") or 0) + len(missing)
+        issues = status.get("issues")
+        if isinstance(issues, list) and not any(
+            isinstance(issue, dict) and issue.get("code") == "agent_restore_partial"
+            for issue in issues
+        ):
+            issues.append(
+                {
+                    "code": "agent_restore_partial",
+                    "component": "function_workers",
+                    "severity": "warning",
+                    "summary": (
+                        f"{len(missing)} Agent(s) did not come back after the "
+                        "Functions replacement."
+                    ),
+                    "cause": (
+                        "A Worker that was running before the replacement could "
+                        "not be restored in the candidate."
+                    ),
+                    "impact": (
+                        "The affected Agents are unavailable; every restored "
+                        "Agent and service keeps running."
+                    ),
+                    "automatic_retry": False,
+                    "actions": [
+                        "Review the per-Agent startup errors, then start the "
+                        "affected Agent again."
+                    ],
+                    "details": {"agents": list(missing)},
+                }
+            )
+        return message
 
     @timed("shared.activate_connectors")
     async def _activate_connectors(self):
