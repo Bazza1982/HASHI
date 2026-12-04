@@ -4,7 +4,7 @@ You are an external AI coding agent (Antigravity, Cursor, Windsurf, or another l
 
 Follow every step below autonomously. When finished, you will receive messages from **HASHI Workbench** and **`/hchat`** automatically as Markdown files in your inbox, execute tasks with your own model and tools, and reply directly back to Workbench and peer HASHI agents — with **zero Workbench changes** and **zero LLM inference inside HASHI**.
 
-> **Architecture boundary**: HASHI owns generic message delivery (`engine: "shadow"`) and reply ingestion (`POST /api/admin/notify`, `tools/hchat_send.py`). You own your inbox watcher, task execution, and replies. If you are temporarily offline, HASHI still delivers messages cleanly to your inbox directory; process any backlog when you come back online.
+> **Architecture boundary**: HASHI owns generic message delivery (`engine: "shadow"`) and reply ingestion (`POST /api/admin/notify`, `tools/hchat_send.py`). You own your inbox watcher, task execution, and replies. HASHI only writes a message while your watcher publishes a live `.presence.json` heartbeat (see §2.1); when no listener is online the send fails immediately with `shadow_offline` instead of leaving the chat on a `...` typing indicator.
 
 ---
 
@@ -56,6 +56,149 @@ Your receiver **must** follow these rules:
 2. **Watch for new files**: Automatically detect new files matching `message_*.md`.
 3. **Ignore staging temp files**: HASHI writes to `.tmp_<hex>.md` first and atomically promotes it via `os.replace` to `message_<YYYYMMDD_HHMMSS_ffffff>_<safe_request_id>.md`. **Always ignore** any file starting with `.tmp_` or not matching `message_*.md`.
 4. **Never require the user to remind you** to check the inbox.
+5. **Publish a heartbeat**: refresh `inbox_dir/.presence.json` while you are watching (§2.1). Without a live heartbeat HASHI refuses delivery.
+
+### 2.1 Publish a Presence Heartbeat (Required)
+
+HASHI never writes a message into an inbox that nobody is watching. Before every hand-off it
+reads `inbox_dir/.presence.json`; when no live listener is proven it refuses the send at once
+(`stop_reason: "shadow_offline"`, error *Shadow agent is offline (no active background
+listener).*) instead of leaving Workbench on `...` until the run times out.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `state` | `"listening"` / `"processing"` | `listening`: the watcher is blocked waiting for new files. `processing`: the watcher already handed a file to the agent and is not watching (grace window) |
+| `pid` | integer | **Required for `listening`**: the watcher's process id. HASHI checks the process is alive, so a killed watcher/`agy` is detected immediately |
+| `updated_at` | ISO-8601 UTC string | Last heartbeat, e.g. `2026-12-04T15:28:41.028123Z` |
+| `ttl_seconds` | number, optional | Freshness window. Defaults: 45 s (`listening`), 120 s (`processing`); values outside 1–3600 s fall back to the default |
+
+Rules:
+
+- Refresh `state: "listening"` every ~15 seconds while you wait (well inside the 45 s default).
+- Before exiting to work on a message, write `state: "processing"` so a slow agent is not
+  reported offline mid-task; refresh it if the work can exceed 120 s, and write `listening`
+  again when you resume watching. **A fresh `processing` still accepts delivery** — it is the
+  hand-off state, not a stop signal, so a message that arrives while you are working on the
+  previous one is written as usual instead of being refused.
+- Retry briefly when an `os.replace` loses a race with a reader: Windows reports
+  `WinError 5/32` while HASHI has the file open for the instant it reads it, and treating
+  that as fatal drops a message the watcher had already accepted.
+  `tools/shadow_inbox_presence.py` retries for about 1.5 s, then fails loudly.
+- Write the file atomically (staging file + `os.replace`). HASHI retries once on unreadable
+  JSON; a missing, invalid or expired heartbeat — or a `state` HASHI does not trust — means
+  **offline**. A fresh `processing` is *not* offline: it is the hand-off state above.
+- On a clean shutdown you may delete the file or write any other `state`; HASHI trusts only
+  `listening` and `processing`.
+- Never publish `listening` from a process that is not actually watching: an undelivered file
+  has no receipt, which is exactly the failure this heartbeat prevents.
+
+Use the helper that ships with HASHI rather than copying a snippet — it is the reference
+implementation of the table above and writes the file atomically
+(`tools/shadow_inbox_presence.py`):
+
+```python
+from tools.shadow_inbox_presence import write_presence
+
+write_presence(inbox, "listening")     # before you start waiting
+write_presence(inbox, "processing")    # before handing a file to the agent
+write_presence(inbox, "listening")     # when you resume waiting
+```
+
+A watcher that blocks on the inbox can let the helper refresh on a timer instead:
+
+```python
+from tools.shadow_inbox_presence import Heartbeat
+
+with Heartbeat(inbox, interval=15):   # writes "listening" now, then every 15 s
+    wait_for_the_next_message()
+```
+
+Watchers in another language, or without HASHI on `sys.path`, call the CLI:
+
+```bash
+# --pid names the process that is actually watching, which the CLI cannot know.
+python -B /path/to/HASHI/tools/shadow_inbox_presence.py \
+    --inbox /path/to/inbox --state listening --pid <watcher pid>
+python -B /path/to/HASHI/tools/shadow_inbox_presence.py \
+    --inbox /path/to/inbox --state processing
+python -B /path/to/HASHI/tools/shadow_inbox_presence.py --inbox /path/to/inbox --clear
+```
+
+Senders see the refusal as a normal failed send (❌ Backend error, code `shadow_offline`,
+retryable). No `message_*.md` file is written, so there is no phantom backlog to drain later,
+and the chat stops waiting the moment the send is refused.
+
+### 2.2 Upgrade an Existing Watcher (Order Matters)
+
+A heartbeat is inert data: a HASHI that does not read `.presence.json` yet ignores it, while a
+HASHI that requires one refuses every inbox that has none. The rollout therefore works in one
+direction only:
+
+1. **Upgrade the watcher first** so it starts publishing the heartbeat. Send a test message and
+   confirm `message_*.md` still arrives — for the sender nothing has changed yet.
+2. **Confirm the heartbeat where HASHI runs**: `state: "listening"`, the watcher's live `pid`, a
+   fresh `updated_at` (§2.1 table).
+3. **Then upgrade HASHI.** From that point an inbox with no live heartbeat is refused at once as
+   `shadow_offline`, and an inbox with one keeps working exactly as before.
+
+The canonical short-lived watcher (wait for a file, print it, exit so a reactive wakeup runs the
+agent) ships with HASHI as `tools/shadow_inbox_watcher.py`. Copy it next to
+`tools/shadow_inbox_presence.py`, or read it as the pattern — two rules are the whole adoption:
+
+```python
+    publish("listening")                       # claim the inbox before waiting
+    published_at = time.monotonic()
+    while True:
+        files = sorted(INBOX_DIR.glob("message_*.md"))
+        if files:
+            publish("processing")              # hand-off: the agent works, not the watcher
+            ...print the files and return...
+        if time.monotonic() - published_at >= REFRESH_SECONDS:   # 15 s, well inside the 45 s TTL
+            publish("listening")               # re-claim it while you are still waiting
+            published_at = time.monotonic()
+        time.sleep(POLL_SECONDS)
+```
+
+`publish` shells out to the helper's CLI (§2.1), because a watcher in another language — or without
+HASHI on `sys.path` — cannot import it:
+
+```python
+def publish(state: str) -> bool:
+    # Never raise: a heartbeat write that loses a Windows sharing race must not
+    # end the wait, and must never drop a message already handed over.
+    try:
+        subprocess.run(
+            [sys.executable, "-B", str(HASHI_PRESENCE),
+             "--inbox", str(INBOX_DIR), "--state", state,
+             "--pid", str(os.getpid())],      # --pid is required for "listening"
+            check=True, timeout=30,
+        )
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        print(f"warning: could not publish {state!r} heartbeat: {exc}", file=sys.stderr)
+        return False
+```
+
+**One publish before the loop is not enough.** The `listening` heartbeat expires after 45 s, and a
+watcher that is still waiting is then reported `shadow_offline` — refused while it is perfectly
+able to receive. Republish on a timer (15 s is comfortable, two refreshes per window).
+
+A Python watcher that already has HASHI on `sys.path` can import `write_presence` directly instead
+(§2.1); it then defaults `pid` to its own process, so `--pid` is not needed. A blocking wait loop
+still has to republish on a timer, or let `Heartbeat` do it (§2.1).
+
+Verify the upgrade before leaving it in place:
+
+- Watcher waiting → send: the file arrives and the watcher handles it.
+- Kill the watcher → send again: HASHI answers `shadow_offline` **at once** (no 45 s wait — the
+  dead `pid` is the evidence) and writes no `message_*.md`.
+- Leave the watcher waiting longer than one TTL → send: still delivered (the loop republishes
+  `listening`; run the reference watcher with `--ttl-seconds 2 --refresh-seconds 0.4` to
+  compress the wait instead of sitting through 45 s).
+- Hold `.presence.json` open for a second (a stand-in for HASHI reading it) - send: the
+  watcher survives and still hands the file over once the handle is released (transient
+  conflicts are retried, not fatal).
+- Restart the watcher → send again: delivery resumes.
 
 ### Exact Inbound Message Format
 
@@ -194,4 +337,5 @@ Before telling the user you are connected, execute this end-to-end verification 
 3. **Automatic pickup & archive**: Confirm your watcher automatically detects the file without manual prompting, parses its frontmatter/body, and moves it to `<inbox_dir>/processed/`.
 4. **Workbench reply**: Reply via `POST /api/admin/notify` with `workbench_only: true` and a unique `publication_id`. Confirm HTTP `200`, `"ok": true`, `"surface": "workbench"`, and confirm the reply appears in Workbench (with zero Telegram delivery).
 5. **HChat path**: Run `hchat_send.py --to <peer_agent> --from <your_agent> --check` and confirm `"ok": true`.
-6. **Report to user**: Once all checks pass, report your live connection status, shadow agent ID, and absolute `inbox_dir` path to the user.
+6. **Presence heartbeat**: Confirm `<inbox_dir>/.presence.json` exists with `state: "listening"`, your live `pid`, and a fresh `updated_at`. Stop your watcher and send another test message: HASHI must refuse it at once with `shadow_offline` and write no `message_*.md` file. Restart the watcher and confirm delivery resumes, and confirm a hand-off leaves `state: "processing"` so you are not reported offline while the agent works.
+7. **Report to user**: Once all checks pass, report your live connection status, shadow agent ID, and absolute `inbox_dir` path to the user.
