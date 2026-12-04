@@ -157,6 +157,13 @@ class StartupManager:
             cfg.name for cfg in agent_configs
             if cfg.name not in [selected.name for selected in selected_configs]
         ]
+        # Agents load() had to isolate: they are already absent from
+        # ``agent_configs``, so report them explicitly instead of letting their
+        # absence read as a clean start.
+        isolated_agents = [
+            (str(name), str(reason))
+            for name, reason in (getattr(self.kernel, "isolated_agents", ()) or ())
+        ]
 
         if not selected_configs and getattr(self.kernel, "_allow_empty_start", False):
             return True, {}
@@ -167,13 +174,25 @@ class StartupManager:
             print("  Please ensure at least one agent is set to 'is_active: true'")
             print("  in your 'agents.json' file.")
             print("!" * 64 + "\n")
-            main_logger.critical("Aborting launch: No active agents configured.")
+            if isolated_agents:
+                main_logger.critical(
+                    "Aborting launch: every configured agent is isolated: %s",
+                    "; ".join(f"{name} ({reason})" for name, reason in isolated_agents),
+                )
+            else:
+                main_logger.critical("Aborting launch: No active agents configured.")
             return False, {}
 
         engine_status = self.kernel._check_backend_availability(global_cfg, selected_configs, secrets)
         startable_configs, skipped = self.kernel._partition_agents_by_availability(selected_configs, engine_status)
+        # Only Agents that passed the configuration and backend checks get a
+        # Worker task.  Isolated rows are reported alongside, never merged
+        # in: their diagnostic labels are not Agent identities, and a label
+        # that happens to equal a real Agent name would suppress it.
         initial_agent_names = [cfg.name for cfg in startable_configs]
         bridge_logger.info("Agents to start: %s", initial_agent_names)
+        for label, reason in isolated_agents:
+            bridge_logger.warning("Configured row '%s' isolated: %s", label, reason)
         if skipped:
             for name, reason in skipped:
                 bridge_logger.warning("Skipping agent '%s': %s", name, reason)
@@ -200,6 +219,7 @@ class StartupManager:
             wa_cfg,
             skipped,
             inactive_agent_names,
+            isolated_agents,
         )
 
         if not self.kernel.runtimes:
@@ -497,9 +517,22 @@ class StartupManager:
         bridge_logger.info(message)
 
     @timed("startup.agents_and_services")
-    async def _run_startup_banner(self, initial_agent_names, global_cfg, wa_cfg, skipped, inactive_agent_names):
+    async def _run_startup_banner(self, initial_agent_names, global_cfg, wa_cfg, skipped, inactive_agent_names, isolated=()):
         boot_state = {name: "pending" for name in initial_agent_names}
         boot_reason = {}
+        isolated = [(str(name), str(reason)) for name, reason in isolated]
+        # An isolated row failed before a Worker was ever asked to start, so
+        # it is reported as failed.  Its label is a diagnostic, not an
+        # Agent identity: report it only when no real Agent carries the
+        # same name, otherwise the label would overwrite a healthy
+        # Agent's state and hide its Worker task.
+        isolated_names = {
+            name for name, _reason in isolated if name not in boot_state
+        }
+        for name, reason in isolated:
+            if name in isolated_names:
+                boot_state[name] = "failed"
+                boot_reason[name] = reason
         previous_status = dict(getattr(self.kernel, "startup_status", {}) or {})
         startup_progress = {
             "phase": "qualifying_generation",
@@ -510,13 +543,13 @@ class StartupManager:
             "issues": list(previous_status.get("issues") or ()),
             "notices": list(previous_status.get("notices") or ()),
             "remote": previous_status.get("remote"),
-            "agent_order": list(initial_agent_names),
+            "agent_order": list(boot_state),
             "agent_states": dict(boot_state),
             "agent_reasons": {},
             "skipped_agents": list(skipped),
         }
         started = getattr(self.kernel, "_startup_started_monotonic", time.monotonic())
-        total = len(initial_agent_names)
+        total = len(boot_state)
         last_progress_signature: tuple[Any, ...] | None = None
         last_progress_at = started
         reported_stall_signature: tuple[Any, ...] | None = None
@@ -714,7 +747,7 @@ class StartupManager:
 
         def _run_banner() -> StartupAnimationResult:
             return show_startup_banner(
-                agent_names=initial_agent_names,
+                agent_names=list(boot_state),
                 boot_state=boot_state,
                 workbench_port=global_cfg.workbench_port,
                 wa_enabled=bool(wa_cfg.get("enabled")),
@@ -774,8 +807,28 @@ class StartupManager:
                 issues.append(issue)
 
         failed_names = sorted(
-            name for name, state in boot_state.items() if state == "failed"
+            name for name, state in boot_state.items()
+            if state == "failed" and name not in isolated_names
         )
+        if isolated:
+            _add_issue(
+                {
+                    "code": "agent_config_isolated",
+                    "component": "config",
+                    "severity": "warning",
+                    "summary": f"{len(isolated)} configured agent(s) were isolated before startup.",
+                    "cause": "Their agent.md or workspace could not be read or validated.",
+                    "impact": "The affected agents are unavailable; every other Agent and service still starts.",
+                    "automatic_retry": False,
+                    "actions": [
+                        "Repair the reported agent.md or workspace path, then restart the instance or start that Agent again."
+                    ],
+                    "details": {
+                        "agents": [name for name, _reason in isolated],
+                        "reasons": {name: reason for name, reason in isolated},
+                    },
+                }
+            )
         if failed_names:
             _add_issue(
                 {

@@ -169,7 +169,10 @@ def test_legacy_pcm_migration_is_atomic_idempotent_and_removes_system_md(tmp_pat
     assert config_path.read_bytes() == migrated_once
 
 
-def test_legacy_pcm_conflict_fails_before_any_write(tmp_path):
+def test_legacy_pcm_conflict_isolates_only_that_agent(tmp_path):
+    healthy = tmp_path / "workspaces" / "link"
+    healthy.mkdir(parents=True)
+    _write_pcm(healthy / "agent.md", persona="Link")
     workspace = tmp_path / "workspaces" / "zelda"
     workspace.mkdir(parents=True)
     canonical = workspace / "agent.md"
@@ -180,13 +183,20 @@ def test_legacy_pcm_conflict_fails_before_any_write(tmp_path):
         "global": {"authorized_id": 0},
         "agents": [
             {
+                "name": "link",
+                "type": "flex",
+                "workspace_dir": "workspaces/link",
+                "allowed_backends": ["codex-cli"],
+                "active_backend": "codex-cli",
+            },
+            {
                 "name": "zelda",
                 "type": "flex",
                 "workspace_dir": "workspaces/zelda",
                 "system_md": "workspaces/zelda/legacy.md",
                 "allowed_backends": ["codex-cli"],
                 "active_backend": "codex-cli",
-            }
+            },
         ],
     }
     config_path = tmp_path / "agents.json"
@@ -195,12 +205,18 @@ def test_legacy_pcm_conflict_fails_before_any_write(tmp_path):
     secrets_path.write_text("{}", encoding="utf-8")
     before_config = config_path.read_bytes()
     before_pcm = canonical.read_bytes()
+    before_legacy = legacy.read_bytes()
 
-    with pytest.raises(PCMValidationError, match="conflicts"):
-        ConfigManager(config_path, secrets_path, bridge_home=tmp_path).load()
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _global, agents, _secrets = manager.load()
 
+    # Both documents stay byte-identical, the conflict is only that Agent's
+    # failure reason, and the healthy Agent still starts.
+    assert [config_item.name for config_item in agents] == ["link"]
+    assert dict(manager.isolated_agents)["zelda"].startswith("pcm_migration_conflict")
     assert config_path.read_bytes() == before_config
     assert canonical.read_bytes() == before_pcm
+    assert legacy.read_bytes() == before_legacy
 
 
 def test_canonical_audit_root_inside_workspace_is_rejected_before_migration(tmp_path):

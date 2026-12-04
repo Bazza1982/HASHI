@@ -161,7 +161,9 @@ def test_load_preserves_lifecycle_identity_and_delivery_owner(tmp_path, layout):
     ("outer", "nested"),
     [("a" * 32, "b" * 32), ("invalid", None), ("a" * 32, "invalid"), (None, "invalid")],
 )
-def test_load_rejects_conflicting_or_malformed_lifecycle_identity(tmp_path, outer, nested):
+def test_load_isolates_conflicting_or_malformed_lifecycle_identity(
+    tmp_path, outer, nested
+):
     agent = _minimal_flex_agent()
     if outer is not None:
         agent["agent_lifecycle_id"] = outer
@@ -170,8 +172,12 @@ def test_load_rejects_conflicting_or_malformed_lifecycle_identity(tmp_path, oute
         agent["extra"]["agent_lifecycle_id"] = nested
     config_path, secrets_path = _write_base_files(tmp_path, agent)
     before = config_path.read_bytes()
-    with pytest.raises(ValueError, match="lifecycle identity"):
-        ConfigManager(config_path, secrets_path, bridge_home=tmp_path).load()
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+    # The row is still refused - no Worker starts for it - but the refusal is
+    # reported as isolation instead of aborting every other Agent.
+    assert agents == []
+    assert "lifecycle identity" in dict(manager.isolated_agents)["flexy"]
     assert config_path.read_bytes() == before
 
 
@@ -273,7 +279,7 @@ def test_invalid_global_timezone_is_rejected(tmp_path):
         ).load()
 
 
-def test_missing_agent_type_is_rejected(tmp_path):
+def test_missing_agent_type_isolates_only_that_agent(tmp_path):
     config_path, secrets_path = _write_base_files(
         tmp_path,
         {
@@ -285,8 +291,16 @@ def test_missing_agent_type_is_rejected(tmp_path):
         },
     )
 
-    with pytest.raises(ValueError, match="no explicit type"):
-        ConfigManager(config_path, secrets_path, bridge_home=tmp_path).load()
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    # The row is still refused - no Worker starts for an Agent without an
+    # explicit type - but that refusal now stays inside the row instead of
+    # aborting every other Agent's startup.
+    assert agents == []
+    reason = dict(manager.isolated_agents)["legacy"]
+    assert reason.startswith("agent_config_invalid")
+    assert "no explicit type" in reason
 
 
 def test_explicit_fixed_stateless_agent_is_migrated_to_flex(tmp_path, caplog):
@@ -496,7 +510,7 @@ def test_invalid_agent_telegram_mirror_policy_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("default_mode", ["wrapper", "audit", "dual-brain"])
-def test_retired_default_mode_is_rejected(tmp_path, default_mode):
+def test_retired_default_mode_isolates_its_agent(tmp_path, default_mode):
     config_path, secrets_path = _write_base_files(
         tmp_path,
         {
@@ -509,11 +523,16 @@ def test_retired_default_mode_is_rejected(tmp_path, default_mode):
         },
     )
 
-    with pytest.raises(ValueError, match="unsupported default_mode"):
-        ConfigManager(config_path, secrets_path, bridge_home=tmp_path).load()
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert agents == []
+    assert "unsupported default_mode" in dict(manager.isolated_agents)[
+        "retired-mode"
+    ]
 
 
-def test_fixed_default_mode_is_rejected_for_stateless_backend(tmp_path):
+def test_fixed_default_mode_isolates_its_stateless_agent(tmp_path):
     config_path, secrets_path = _write_base_files(
         tmp_path,
         {
@@ -528,8 +547,13 @@ def test_fixed_default_mode_is_rejected_for_stateless_backend(tmp_path):
         },
     )
 
-    with pytest.raises(ValueError, match="stateless backend 'ollama-api'"):
-        ConfigManager(config_path, secrets_path, bridge_home=tmp_path).load()
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert agents == []
+    assert "stateless backend 'ollama-api'" in dict(manager.isolated_agents)[
+        "stateless-fixed"
+    ]
 
 
 def test_public_her_configuration_id_resolves_forward_to_v2(tmp_path):
@@ -688,7 +712,7 @@ def test_direct_provider_active_backend_migrates_to_her_v2(tmp_path, provider):
     )
 
 
-def test_direct_provider_without_her_v2_grant_is_rejected(tmp_path):
+def test_direct_provider_without_her_v2_grant_isolates_its_agent(tmp_path):
     config_path, secrets_path = _write_base_files(
         tmp_path,
         {
@@ -703,8 +727,15 @@ def test_direct_provider_without_her_v2_grant_is_rejected(tmp_path):
         },
     )
 
-    with pytest.raises(ValueError, match="provider-only.*her-v2"):
-        ConfigManager(config_path, secrets_path, bridge_home=tmp_path).load()
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    # The unauthorised provider backend is still refused; only the blast
+    # radius changed, so the other Agents keep starting.
+    assert agents == []
+    reason = dict(manager.isolated_agents)["legacy-provider"]
+    assert "provider-only" in reason
+    assert "her-v2" in reason
 
 
 @pytest.mark.parametrize(
@@ -734,8 +765,17 @@ def test_removed_claw_configuration_is_rejected(tmp_path, legacy_fragment):
     payload["agents"][0].update(legacy_fragment.get("agent", {}))
     config_path.write_text(json.dumps(payload), encoding="utf-8")
 
-    with pytest.raises(ValueError, match="claw"):
-        ConfigManager(config_path, secrets_path, bridge_home=tmp_path).load()
+    if "global" in legacy_fragment:
+        # ``global.claw_providers`` is shared configuration: still fatal.
+        with pytest.raises(ValueError, match="claw"):
+            ConfigManager(config_path, secrets_path, bridge_home=tmp_path).load()
+        return
+
+    # A removed backend inside one Agent's row refuses only that Agent.
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+    assert agents == []
+    assert "claw" in dict(manager.isolated_agents)["legacy"]
 
 
 def test_flex_agent_does_not_receive_an_implicit_her_backend(tmp_path):

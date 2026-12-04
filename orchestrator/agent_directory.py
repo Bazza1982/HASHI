@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
@@ -11,6 +12,8 @@ from orchestrator.agent_config_json import write_agent_config_json
 from orchestrator.config_json import ConfigDurabilityError, read_config_json, write_config_json
 from orchestrator.pathing import resolve_bridge_home, resolve_path_value
 from orchestrator.process_resources import path_lock
+
+logger = logging.getLogger("BridgeU.AgentDirectory")
 
 
 class AgentDirectory:
@@ -24,22 +27,57 @@ class AgentDirectory:
 
     def refresh(self) -> None:
         raw_cfg = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
-        self._agent_rows = {
-            row["name"]: row
-            for row in raw_cfg.get("agents", [])
-            if row.get("is_active", True)
-        }
+        agent_rows: dict[str, dict[str, Any]] = {}
+        for row in raw_cfg.get("agents", []) or []:
+            if not isinstance(row, dict) or not row.get("is_active", True):
+                continue
+            name = row.get("name")
+            if not isinstance(name, str) or not name.strip():
+                # One unusable row must not cost the healthy Agents their
+                # directory: skip it here exactly like startup isolates it.
+                logger.warning(
+                    "Ignoring agent row without a usable name in %s",
+                    self.config_path,
+                )
+                continue
+            agent_rows[name] = row
+        self._agent_rows = agent_rows
         self._groups: dict[str, dict] = raw_cfg.get("groups", {})
 
-        # Handle missing capabilities file gracefully
+        # Handle missing, unreadable or corrupt capabilities file gracefully:
+        # the directory is an optional convenience, never a reason to fail.
+        raw_caps: Any = {"agents": {}}
         if self.capabilities_path.exists():
-            raw_caps = json.loads(self.capabilities_path.read_text(encoding="utf-8-sig"))
-        else:
+            try:
+                raw_caps = json.loads(
+                    self.capabilities_path.read_text(encoding="utf-8-sig")
+                )
+            except (OSError, ValueError) as exc:
+                logger.warning(
+                    "Ignoring unreadable agent capabilities file %s: %s",
+                    self.capabilities_path,
+                    exc,
+                )
+                raw_caps = {"agents": {}}
+        if not isinstance(raw_caps, dict):
+            logger.warning(
+                "Ignoring malformed agent capabilities file %s: expected a JSON object",
+                self.capabilities_path,
+            )
             raw_caps = {"agents": {}}
         entries = raw_caps.get("agents", raw_caps)
         self._capabilities = {}
         if isinstance(entries, list):
             for entry in entries:
+                if not isinstance(entry, dict):
+                    # One malformed entry must not cost every other Agent its
+                    # capability view: skip it and keep the directory usable.
+                    logger.warning(
+                        "Ignoring malformed agent capability entry in %s: %s",
+                        self.capabilities_path,
+                        type(entry).__name__,
+                    )
+                    continue
                 name = str(entry.get("name") or "").strip()
                 if name:
                     self._capabilities[name] = entry
