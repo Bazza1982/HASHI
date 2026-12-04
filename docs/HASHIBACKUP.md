@@ -102,6 +102,20 @@ Consequences worth knowing before pressing the button:
 * the record's `workspace_dir` is rewritten to where the copy actually landed on
   this instance (by default `workspaces/<name>`), so a restored Agent never keeps
   pointing at the machine it came from;
+* landing folders are decided **before** the first write, and they are unique: two
+  Agents whose custom directories happen to end in the same folder name get
+  `memory-home` and `memory-home-2` in the package, and an Agent being restored
+  never takes over a folder this instance already gave to a *different* Agent -
+  the receipt names the folder and the Agent that owns it;
+* the configuration merge is deep: a nested object only this machine had keeps
+  its keys while the package's keys win, so a restore cannot flatten a local
+  `extra` block;
+* a publish that succeeded but whose directory could not be flushed is reported
+  as `hashibackup_restore_durability`, **not** rolled back: `agents.json` on disk
+  is the merged one, and rewriting the snapshot taken when the restore began
+  would delete every save that landed since. The restored files stay to match the
+  published configuration and the copies of what was replaced are kept under
+  `backups/hashibackup/.restore-*`;
 * if a file that was already replaced cannot be put back - another process keeps
   holding it open - the command does **not** claim it rolled back. It names the
   files that are still restored and keeps the copies of what it replaced under

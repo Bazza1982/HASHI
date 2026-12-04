@@ -208,6 +208,16 @@ def slug_for(name: str) -> str:
     return cleaned or "agent"
 
 
+def _unique_workspace_label(label: str, used: set[str]) -> str:
+    """``label``, or ``label-2``/``label-3``… when the package already uses it."""
+
+    candidate, counter = label, 1
+    while candidate.casefold() in used:
+        counter += 1
+        candidate = f"{label}-{counter}"
+    return candidate
+
+
 def _safe_workspace_label(value: str, fallback: str) -> str:
     """A single folder name that may be created under ``workspaces/``."""
 
@@ -345,6 +355,11 @@ def collect(bridge_home: Path | str) -> Collection:
     config = load_agent_config(agent_config_path(home))
     collection = Collection()
     seen_slugs: set[str] = set()
+    #: One landing folder per distinct source directory: two Agents that share a
+    #: workspace keep sharing it, but two *different* custom directories that end
+    #: in the same folder name must stay apart (see ``_plan_landing``).
+    labels_by_dir: dict[str, str] = {}
+    used_labels: set[str] = set()
 
     for record in config.get("agents") or []:
         if not isinstance(record, Mapping):
@@ -360,6 +375,14 @@ def collect(bridge_home: Path | str) -> Collection:
         seen_slugs.add(slug)
 
         workspace, workspace_label = resolve_agent_workspace(record, home)
+        workspace_key = os.path.normcase(str(workspace))
+        shared_label = labels_by_dir.get(workspace_key)
+        if shared_label is None:
+            workspace_label = _unique_workspace_label(workspace_label, used_labels)
+            labels_by_dir[workspace_key] = workspace_label
+            used_labels.add(workspace_label.casefold())
+        else:
+            workspace_label = shared_label
         files_before = len(collection.items)
         if workspace.is_dir():
             for relative in AGENT_FILES:
@@ -751,6 +774,74 @@ def _write_atomic(target: Path, payload: bytes, staging: Path, index: int) -> No
     os.replace(temporary, target)
 
 
+def _package_workspace_label(entry: Mapping[str, Any], home: Path) -> str:
+    """The workspace folder one package Agent asks to land in, validated."""
+
+    record = entry.get("config") if isinstance(entry.get("config"), Mapping) else {}
+    name = str(entry.get("name") or "").strip()
+    label = str(entry.get("workspace") or "").strip()
+    if not label:
+        label = resolve_agent_workspace(record, home)[1] or slug_for(name)
+    if (
+        not label
+        or "/" in label
+        or "\\" in label
+        or ":" in label
+        or label in (".", "..")
+    ):
+        raise BackupError(
+            "hashibackup_package_invalid",
+            f"Agent {name!r} names an unusable workspace",
+        )
+    return label
+
+
+def _plan_landing(
+    entries: Iterable[Mapping[str, Any]],
+    existing_config: Mapping[str, Any] | None,
+    home: Path,
+) -> dict[str, tuple[str, str | None]]:
+    """Where each package Agent lands here, decided before anything is written.
+
+    The package carries one label per distinct source directory, so two Agents
+    that shared a workspace on the source still share one landing directory.  A
+    label another Agent of *this* instance already occupies is moved aside
+    instead of taken over: a restore must never merge two Agents' memory or hand
+    one Agent another's settings.
+    """
+
+    entries = [entry for entry in entries if isinstance(entry, Mapping)]
+    incoming = {
+        str(entry.get("name") or "").strip().casefold() for entry in entries
+    }
+    occupied: dict[str, str] = {}
+    records = existing_config.get("agents") if isinstance(existing_config, Mapping) else None
+    for record in records or []:
+        if not isinstance(record, Mapping):
+            continue
+        name = str(record.get("name") or "").strip()
+        if not name or name.casefold() in incoming:
+            # An Agent being restored may keep (or repoint) its own directory.
+            continue
+        occupied.setdefault(resolve_agent_workspace(record, home)[1].casefold(), name)
+
+    plan: dict[str, tuple[str, str | None]] = {}
+    used = set(occupied)
+    for entry in entries:
+        label = _package_workspace_label(entry, home)
+        key = label.casefold()
+        if key in plan:
+            continue
+        candidate, counter, owner = label, 1, None
+        while candidate.casefold() in used:
+            owner = owner or occupied.get(candidate.casefold())
+            counter += 1
+            candidate = f"{label}-{counter}"
+        used.add(candidate.casefold())
+        plan[key] = (candidate, owner)
+    return plan
+
+
 def restore_package(
     bridge_home: Path | str,
     package: Path | str,
@@ -781,11 +872,10 @@ def restore_package(
         )
 
     config_path = agent_config_path(home)
-    config_snapshot: bytes | None = None
+    existing_config: dict[str, Any] | None = None
     if config_path.is_file():
-        config_snapshot = config_path.read_bytes()
         try:
-            existing_config = json.loads(config_snapshot.decode("utf-8-sig"))
+            existing_config = json.loads(config_path.read_bytes().decode("utf-8-sig"))
         except (UnicodeDecodeError, ValueError) as exc:
             archive.close()
             raise BackupError(
@@ -799,6 +889,11 @@ def restore_package(
                 detail=str(config_path),
             )
 
+    entries = [entry for entry in manifest["agents"] if isinstance(entry, Mapping)]
+    # Decided before the first write: a restore never lands one Agent on another
+    # Agent's workspace, and two Agents never share a directory by accident.
+    landing = _plan_landing(entries, existing_config, home)
+
     staging_root = backup_dir(home)
     staging_root.mkdir(parents=True, exist_ok=True)
     # Staging lives beside the packages so every swap is a same-volume rename.
@@ -811,28 +906,17 @@ def restore_package(
 
     try:
         index = 0
-        for entry in manifest["agents"]:
-            if not isinstance(entry, Mapping):
-                continue
+        for entry in entries:
             name = str(entry.get("name") or "").strip()
             if not name:
                 continue
             record = entry.get("config") if isinstance(entry.get("config"), Mapping) else {}
-            workspace_name = (
-                str(entry.get("workspace") or "").strip()
-                or resolve_agent_workspace(record, home)[1]
-                or name
-            )
-            if (
-                not workspace_name
-                or "/" in workspace_name
-                or "\\" in workspace_name
-                or ":" in workspace_name
-                or workspace_name in (".", "..")
-            ):
-                raise BackupError(
-                    "hashibackup_package_invalid",
-                    f"Agent {name!r} names an unusable workspace",
+            requested = _package_workspace_label(entry, home)
+            workspace_name, displaced = landing[requested.casefold()]
+            if displaced:
+                notes.append(
+                    f"Agent {name} lands in workspaces/{workspace_name}: "
+                    f"workspaces/{requested} belongs to {displaced} on this instance."
                 )
             workspace = home / "workspaces" / workspace_name
             restored: list[str] = []
@@ -892,7 +976,7 @@ def restore_package(
 
         if pending:
             config_path.parent.mkdir(parents=True, exist_ok=True)
-            added, repointed = _publish_restored_records(config_path, pending, config_snapshot)
+            added, repointed = _publish_restored_records(config_path, pending)
             for row in report_agents:
                 row["config"] = "added" if row["name"] in added else "updated"
             for agent_name in added:
@@ -901,6 +985,17 @@ def restore_package(
                 notes.append(
                     f"Agent {agent_name} now uses its restored workspace on this instance."
                 )
+    except _PublishedNotDurable as exc:
+        # Settings and files are in place; what failed is the directory flush.
+        # Keep the copies of what was replaced so going back stays possible.
+        keep_staging = True
+        raise BackupError(
+            "hashibackup_restore_durability",
+            f"{AGENT_CONFIG_NAME} was published with the restored settings, but the "
+            f"directory could not be flushed: {exc.cause}. The restored files were "
+            f"kept to match it; the copies of what was replaced are in {staging}.",
+            detail=str(staging),
+        ) from exc
     except (BackupError, OSError, KeyError, zipfile.BadZipFile) as exc:
         unrecovered = _rollback(replaced, created)
         if unrecovered:
@@ -950,10 +1045,36 @@ def _find_agent_index(records: list[Any], name: str) -> int | None:
     return None
 
 
+class _PublishedNotDurable(Exception):
+    """``agents.json`` carries the merged restore, but its directory was not flushed."""
+
+    def __init__(self, cause: OSError):
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+def _merge_record(
+    target: Mapping[str, Any], packaged: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Package settings win, but a field only this machine had is kept — at depth.
+
+    A restored Agent must not lose a nested setting just because the package
+    carries the same object with fewer keys.
+    """
+
+    merged = dict(target)
+    for key, value in packaged.items():
+        current = merged.get(key)
+        if isinstance(current, Mapping) and isinstance(value, Mapping):
+            merged[key] = _merge_record(current, value)
+        else:
+            merged[key] = value
+    return merged
+
+
 def _publish_restored_records(
     config_path: Path,
     pending: list[tuple[str, dict[str, Any]]],
-    config_snapshot: bytes | None,
     *,
     attempts: int = 5,
 ) -> tuple[list[str], list[str]]:
@@ -985,10 +1106,16 @@ def _publish_restored_records(
                 added.append(name)
                 continue
             target = merged_records[existing]
-            merged = dict(target) if isinstance(target, Mapping) else {}
-            if str(merged.get("workspace_dir") or "").strip() != packaged["workspace_dir"]:
+            if (
+                str((target or {}).get("workspace_dir") or "").strip()
+                != packaged["workspace_dir"]
+            ):
                 repointed.append(name)
-            merged.update(packaged)
+            merged = (
+                _merge_record(target, packaged)
+                if isinstance(target, Mapping)
+                else dict(packaged)
+            )
             merged["workspace_dir"] = packaged["workspace_dir"]
             merged_records[existing] = merged
         payload["agents"] = merged_records
@@ -1005,17 +1132,11 @@ def _publish_restored_records(
             time.sleep(0.05 * attempt)
             continue
         except ConfigDurabilityError as exc:
-            # Published but not durably synced: put the previous bytes back so a
-            # reported failure is never a half-applied restore.
-            if config_snapshot is None:
-                config_path.unlink(missing_ok=True)
-            else:
-                config_path.write_bytes(config_snapshot)
-            raise BackupError(
-                "hashibackup_restore_failed",
-                f"Restore failed and was rolled back: {exc}",
-                detail=str(config_path),
-            ) from exc
+            # The merged document is already on disk (``committed = True``).
+            # Rewriting the snapshot taken when the restore began would delete
+            # every save that landed since, so leave the published file alone and
+            # report the durability failure instead.
+            raise _PublishedNotDurable(exc) from exc
         return added, repointed
     raise BackupError(  # pragma: no cover - the loop always returns or raises
         "hashibackup_restore_conflict",

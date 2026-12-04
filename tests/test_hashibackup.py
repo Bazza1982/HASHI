@@ -26,7 +26,7 @@ from orchestrator.agent_config_json import write_agent_config_json
 from orchestrator.commands import hashibackup as command
 from orchestrator.command_registry import load_runtime_commands
 from orchestrator.command_scopes import SCOPE_GLOBAL, scope_spec
-from orchestrator.config_json import read_config_json
+from orchestrator.config_json import ConfigDurabilityError, read_config_json
 from orchestrator.slash_command_audit import redact_args
 
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
@@ -797,6 +797,225 @@ def test_a_custom_workspace_is_packaged_and_restored_here(tmp_path):
     assert restored["agents"][0]["workspace"] == "alice-home"
     config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
     assert config["agents"][0]["workspace_dir"] == "workspaces/alice-home"
+
+
+# --------------------------------------------------------------------------- #
+# Landing, merge and durability
+# --------------------------------------------------------------------------- #
+
+
+def _make_named_instance(root: Path, records: list[dict]) -> Path:
+    """An instance whose Agents live wherever the records say."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "agents.json").write_text(
+        json.dumps({"global": {"instance_id": "ORIGIN"}, "agents": records}, indent=2),
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_two_custom_workspaces_that_share_a_folder_name_stay_apart(tmp_path):
+    """Two Agents\' custom directories must not merge into one on restore."""
+
+    source = tmp_path / "origin"
+    for zone, name in (("zone-a", "tina"), ("zone-b", "tomo")):
+        workspace = tmp_path / zone / "memory-home"
+        _write(workspace / "agent.md", f"# {name} persona\n")
+        _make_database(workspace / "bridge_memory.sqlite", f"{name} memory")
+    _make_named_instance(
+        source,
+        [
+            {"name": "tina", "workspace_dir": str(tmp_path / "zone-a" / "memory-home")},
+            {"name": "tomo", "workspace_dir": str(tmp_path / "zone-b" / "memory-home")},
+        ],
+    )
+
+    report = hashibackup.build_package(source, code_root=None)
+    with zipfile.ZipFile(report["path"]) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    labels = [agent["workspace"] for agent in manifest["agents"]]
+    assert labels == ["memory-home", "memory-home-2"], "one landing folder per directory"
+
+    home = tmp_path / "target"
+    restored = hashibackup.restore_package(home, _copy_into(home, Path(report["path"])))
+
+    assert [agent["workspace"] for agent in restored["agents"]] == labels
+    tina = home / "workspaces" / "memory-home"
+    tomo = home / "workspaces" / "memory-home-2"
+    assert (tina / "agent.md").read_text(encoding="utf-8") == "# tina persona\n"
+    assert (tomo / "agent.md").read_text(encoding="utf-8") == "# tomo persona\n"
+    assert _notes(tina / "bridge_memory.sqlite") == ["tina memory"]
+    assert _notes(tomo / "bridge_memory.sqlite") == ["tomo memory"]
+    config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
+    assert {record["name"]: record["workspace_dir"] for record in config["agents"]} == {
+        "tina": "workspaces/memory-home",
+        "tomo": "workspaces/memory-home-2",
+    }
+
+
+def test_a_restore_never_takes_over_another_agents_workspace(tmp_path):
+    """The folder this instance already gave an Agent is not handed to another."""
+
+    source = tmp_path / "origin"
+    custom = tmp_path / "elsewhere" / "memory-home"
+    _write(custom / "agent.md", "# tina persona\n")
+    _make_database(custom / "bridge_memory.sqlite", "tina memory")
+    _make_named_instance(
+        source,
+        [{"name": "tina", "workspace_dir": str(custom), "model": "gpt-6.1-sol"}],
+    )
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    occupied = home / "workspaces" / "memory-home"
+    _write(occupied / "agent.md", "# beta persona\n")
+    _make_database(occupied / "bridge_memory.sqlite", "beta memory")
+    (home / "agents.json").write_text(
+        json.dumps(
+            {
+                "global": {"instance_id": "HERE"},
+                "agents": [{"name": "beta", "workspace_dir": "workspaces/memory-home"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    before = (occupied / "agent.md").read_bytes()
+
+    restored = hashibackup.restore_package(home, _copy_into(home, Path(report["path"])))
+
+    assert (occupied / "agent.md").read_bytes() == before, "beta keeps its own persona"
+    assert _notes(occupied / "bridge_memory.sqlite") == ["beta memory"]
+    landed = home / "workspaces" / "memory-home-2"
+    assert (landed / "agent.md").read_text(encoding="utf-8") == "# tina persona\n"
+    assert _notes(landed / "bridge_memory.sqlite") == ["tina memory"]
+    assert restored["agents"][0]["workspace"] == "memory-home-2"
+    assert any("belongs to beta" in note for note in restored["notes"])
+    config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
+    dirs = {record["name"]: record["workspace_dir"] for record in config["agents"]}
+    assert dirs == {"beta": "workspaces/memory-home", "tina": "workspaces/memory-home-2"}
+
+
+def test_a_restore_keeps_nested_settings_that_only_this_machine_had(tmp_path):
+    """A nested object must merge, not be replaced by the packaged copy."""
+
+    source = tmp_path / "origin"
+    _write(source / "workspaces" / "alpha" / "agent.md", "# alpha persona\n")
+    _make_named_instance(
+        source,
+        [
+            {
+                "name": "alpha",
+                "workspace_dir": "workspaces/alpha",
+                "model": "gpt-6.1-sol",
+                "extra": {"note": "packaged", "inner": {"shared": "new"}},
+            }
+        ],
+    )
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    (home / "workspaces" / "alpha").mkdir(parents=True)
+    (home / "agents.json").write_text(
+        json.dumps(
+            {
+                "global": {"instance_id": "HERE"},
+                "agents": [
+                    {
+                        "name": "alpha",
+                        "workspace_dir": "workspaces/alpha",
+                        "model": "local-model",
+                        "extra": {
+                            "note": "local",
+                            "local_only": "keep",
+                            "inner": {"shared": "old", "deep": 1},
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    hashibackup.restore_package(home, _copy_into(home, Path(report["path"])))
+
+    record = json.loads((home / "agents.json").read_text(encoding="utf-8"))["agents"][0]
+    assert record["model"] == "gpt-6.1-sol"
+    assert record["extra"]["note"] == "packaged", "package settings win"
+    assert record["extra"]["local_only"] == "keep", "a local nested field survives"
+    assert record["extra"]["inner"] == {"shared": "new", "deep": 1}
+
+
+def test_a_published_configuration_is_not_undone_when_the_flush_fails(tmp_path, monkeypatch):
+    """A committed publish stays committed: no stale snapshot, no lost save."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "agents.json").write_text(
+        json.dumps(
+            {
+                "global": {"instance_id": "HERE"},
+                "agents": [
+                    {"name": "alpha", "model": "old", "workspace_dir": "workspaces/alpha"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    package = _copy_into(home, Path(report["path"]))
+
+    real_write = hashibackup._write_atomic
+    real_publish = hashibackup.write_agent_config_json
+    saved = {"done": False}
+
+    def save_then_write(target, payload, staging, index):
+        if not saved["done"]:
+            saved["done"] = True
+            document = read_config_json(home / "agents.json")
+            document_payload = dict(document)
+            document_payload["agents"] = [
+                *document_payload["agents"],
+                {"name": "gamma", "workspace_dir": "workspaces/gamma"},
+            ]
+            real_publish(
+                home / "agents.json",
+                document_payload,
+                expected_revision=document.revision,
+            )
+        return real_write(target, payload, staging, index)
+
+    def publish_then_fail(path, payload, **kwargs):
+        real_publish(path, payload, **kwargs)
+        raise ConfigDurabilityError(
+            "configuration was published, but directory synchronization failed"
+        )
+
+    monkeypatch.setattr(hashibackup, "_write_atomic", save_then_write)
+    monkeypatch.setattr(hashibackup, "write_agent_config_json", publish_then_fail)
+
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, package)
+
+    assert caught.value.code == "hashibackup_restore_durability"
+    config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
+    names = [record["name"] for record in config["agents"]]
+    assert "gamma" in names, "a save that landed during the restore must survive"
+    alpha = next(record for record in config["agents"] if record["name"] == "alpha")
+    assert alpha["model"] == "gpt-6.1-sol", "the publish that already happened stays"
+    # The files match the published configuration and stay, with recovery copies.
+    assert (home / "workspaces" / "alpha" / "agent.md").read_text(encoding="utf-8") == (
+        "# alpha persona\n"
+    )
+    staging = [
+        path
+        for path in (home / "backups" / "hashibackup").iterdir()
+        if path.name.startswith(".restore-")
+    ]
+    assert len(staging) == 1
+    assert caught.value.detail == str(staging[0])
 
 
 # --------------------------------------------------------------------------- #
