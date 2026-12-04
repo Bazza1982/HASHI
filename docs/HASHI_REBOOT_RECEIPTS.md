@@ -187,15 +187,18 @@ failed and the failure count is recomputed from that map. Only a candidate that
 restores none of the baseline is a failed replacement.
 
 A legacy handoff lists retry targets and has no serving baseline. The first
-adoption can keep the instance up in a degraded state when every Worker start
-fails. It reports `agent_startup_failed` and `agent_restore_partial`, retains
-the retry set and still verifies its shared services.
+adoption can keep the instance up in a degraded state even when backend
+preflight skips every Agent or no Worker starts. It reports the unavailable
+Agents, retains the retry set and still verifies its shared services.
 
 Later handoffs carry `serving_agents` separately. A candidate must restore
 at least one Agent from a nonempty serving baseline. If a later replacement
 fails and the outgoing baseline was explicitly empty, rollback to the
-handoff-aware generation restores the shared services even if its Workers
-still fail. The instance remains degraded and retains the retry set.
+handoff-aware generation can restore shared services under the same degraded
+startup rules. The instance retains the retry set. Startup reports
+`agent_backend_unavailable` for Agents skipped by preflight or
+`agent_startup_failed` for Workers that fail to start. The handoff also reports
+`agent_restore_partial` when the retry targets remain unavailable.
 
 A legacy release can reject this handoff if one of its retry targets remains
 offline. To recover from the degraded state, commit a usable Functions

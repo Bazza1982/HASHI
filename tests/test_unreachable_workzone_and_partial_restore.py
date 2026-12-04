@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from orchestrator import runtime_handoff
+from orchestrator.backend_preflight import BackendPreflight
 from orchestrator.function_worker_supervisor import AgentRuntimeHandle
 from orchestrator import kernel_process as kernel_module
 from orchestrator.kernel_process import KernelRuntime
@@ -852,13 +853,25 @@ async def test_a_first_adoption_never_rolls_back_onto_the_older_generation(
 class _AgentConfig:
     """Only the fields the startup manager reads from a config row."""
 
-    def __init__(self, name: str, active: bool = True) -> None:
+    def __init__(self, name: str, engine: str = "shadow") -> None:
         self.name = name
-        self.is_active = active
+        self.is_active = True
+        self.engine = engine
+
+
+@pytest.fixture
+def startup_config(tmp_path):
+    return SimpleNamespace(
+        claude_cmd="claude",
+        codex_cmd=str(tmp_path / "missing-codex.exe"),
+        workbench_port=0,
+    )
 
 
 def _startup_kernel(*, tolerate: bool):
-    """A kernel whose backend checks pass but whose Workers never come up."""
+    """Run real backend preflight with isolated Agent and Worker fixtures."""
+
+    preflight = BackendPreflight()
 
     async def run():  # pragma: no cover - only the agent start path is driven
         await asyncio.Event().wait()
@@ -870,8 +883,8 @@ def _startup_kernel(*, tolerate: bool):
         startup_status={"agent_states": {}, "issues": []},
         _allow_empty_start=False,
         _tolerate_start_without_workers=tolerate,
-        _check_backend_availability=lambda *args, **kwargs: {},
-        _partition_agents_by_availability=lambda configs, status: (list(configs), []),
+        _check_backend_availability=preflight.check_backend_availability,
+        _partition_agents_by_availability=preflight.partition_agents_by_availability,
         _load_whatsapp_cfg=lambda: ({}, {}),
         run=run,
     )
@@ -889,7 +902,9 @@ def _startup_manager(kernel, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_an_older_handoff_tolerates_a_replacement_that_starts_no_worker(monkeypatch):
+async def test_an_older_handoff_tolerates_a_replacement_that_starts_no_worker(
+    monkeypatch, startup_config
+):
     """A first adoption that comes up empty keeps the instance instead of dying.
 
     Failing this candidate hands the old handoff back to the generation that
@@ -903,15 +918,18 @@ async def test_an_older_handoff_tolerates_a_replacement_that_starts_no_worker(mo
     manager = _startup_manager(kernel, monkeypatch)
 
     ok, _ = await manager.start_initial_agents(
-        SimpleNamespace(), [_AgentConfig("alpha")], {}
+        startup_config, [_AgentConfig("alpha")], {}
     )
 
     assert ok is True
     assert kernel.runtimes == []
 
 
+@pytest.mark.parametrize("engine", ["shadow", "codex-cli"])
 @pytest.mark.asyncio
-async def test_a_trusted_baseline_still_fails_when_no_worker_starts(monkeypatch):
+async def test_a_trusted_baseline_still_fails_when_no_worker_starts(
+    engine, monkeypatch, startup_config
+):
     """This generation's own baseline keeps the strict rule.
 
     Its rollback names only the Agents that served and is executed by this
@@ -923,7 +941,7 @@ async def test_a_trusted_baseline_still_fails_when_no_worker_starts(monkeypatch)
     manager = _startup_manager(kernel, monkeypatch)
 
     ok, _ = await manager.start_initial_agents(
-        SimpleNamespace(), [_AgentConfig("alpha")], {}
+        startup_config, [_AgentConfig("alpha", engine)], {}
     )
 
     assert ok is False
@@ -949,11 +967,17 @@ async def test_only_an_older_replacement_handoff_tolerates_an_empty_start():
         assert result["status"] == "ready"
 
 
+@pytest.mark.parametrize("rollback_engine", ["shadow", "codex-cli"])
 @pytest.mark.asyncio
 async def test_recover_agents_after_first_degraded_adoption_and_rejected_downgrade(
-    tmp_path, monkeypatch
+    rollback_engine, tmp_path, monkeypatch, startup_config
 ):
     import main as entrypoint
+    from orchestrator import banner
+    from orchestrator.startup_manager import StartupManager
+
+    monkeypatch.setattr(banner, "show_startup_banner", lambda **_: None)
+    monkeypatch.setattr(banner, "show_startup_header", lambda **_: None)
 
     def prepared_host(name, pid, *, ready=(), restore=False, legacy=False):
         app = _startup_kernel(tolerate=False)
@@ -965,31 +989,29 @@ async def test_recover_agents_after_first_degraded_adoption_and_rejected_downgra
         app._startup_tasks = {}
         app._handoff_draining = True
         app._shared_replacement_candidate = not restore
-        manager = app.startup_manager = _startup_manager(app, monkeypatch)
+        app.enable_api_gateway = False
+        app.worker_attempts = []
+        manager = app.startup_manager = StartupManager(app, console_handler=None)
         manager.reconcile_connector_status = lambda **_: None
 
-        async def start_workers(names, *_):
-            for agent in names:
-                app.startup_status["agent_states"][agent] = (
-                    "online" if agent in ready else "failed"
-                )
-                if agent in ready:
-                    app.runtimes.append(_worker(agent))
+        async def start_worker(agent):
+            app.worker_attempts.append(agent)
+            if agent in ready:
+                app.runtimes.append(_worker(agent))
+                return True, "Worker ready"
+            return False, "Worker could not start"
 
-        manager._run_startup_banner = start_workers
+        app.start_agent = start_worker
+        engine = rollback_engine if restore else "shadow"
 
         async def run():
-            ok, _ = await manager.start_initial_agents(
-                SimpleNamespace(), [_AgentConfig("alpha"), _AgentConfig("beta")], {}
-            )
+            configs = [_AgentConfig(agent, engine) for agent in ("alpha", "beta")]
+            ok, _ = await manager.start_initial_agents(startup_config, configs, {})
             if not ok:
                 return
-            states = app.startup_status["agent_states"]
-            failed = sum(state == "failed" for state in states.values())
             app.startup_status.update(
                 services_ready=True,
-                failed_agents=failed,
-                phase="degraded" if failed else "ready",
+                phase="degraded" if app.startup_status["degraded"] else "ready",
             )
             await asyncio.Event().wait()
 
@@ -1043,9 +1065,29 @@ async def test_recover_agents_after_first_degraded_adoption_and_rejected_downgra
         assert runtime_handoff.live_agent_names(legacy_app) == ["alpha"]
         assert kernel.last_replacement_outcome["result"] == "rolled_back"
         assert kernel.active is rollback
+        assert rollback_app.startup_status["services_ready"] is True
+        assert rollback_app.startup_status["phase"] == "degraded"
+        assert not rollback_host.task.done()
         assert not rollback_app.runtimes
         assert "agent_restore_partial" in _codes(rollback_app)
-        assert runtime_handoff.load(rollback_app)["agents"] == ["alpha", "beta"]
+        assert rollback_app.startup_status["agent_states"] == {
+            "alpha": "failed",
+            "beta": "failed",
+        }
+        rollback_snapshot = runtime_handoff.load(rollback_app)
+        assert rollback_snapshot["agents"] == ["alpha", "beta"]
+        if rollback_engine == "codex-cli":
+            assert rollback_app.worker_attempts == []
+            issue = next(
+                issue for issue in rollback_app.startup_status["issues"]
+                if issue["code"] == "agent_backend_unavailable"
+            )
+            assert issue["severity"] == "warning"
+            assert issue["details"]["agents"] == ["alpha", "beta"]
+            assert all(
+                "missing-codex.exe" in reason
+                for reason in issue["details"]["reasons"].values()
+            )
 
         # Queue the operator's worker-independent adoption through the real
         # entrypoint. The Core loop consumes the request and writes its receipt.
