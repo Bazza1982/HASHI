@@ -158,6 +158,11 @@ its own `kept` entry as `cleanup: <exception>: <message>` and summed up by the
 `candidate_cleanup_failed` warning, while every committed route keeps serving
 and the receipt reports the Worker that route points at now.
 
+Cancellation follows the same boundary. Once the route exchange has happened, a
+cancelled reboot keeps the new Workers alive, disposes only the candidates that
+never took a route, and stores the committed receipt with the
+`cutover_interrupted_after_commit` warning instead of claiming a rollback.
+
 Readiness is a Worker lifecycle check, not a provider/model conversation probe.
 A failure publishing diagnostics after route commit must not destroy the new
 Workers or report a rollback. Gate waiting is bounded by the existing Worker

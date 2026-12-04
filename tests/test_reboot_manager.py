@@ -2600,3 +2600,66 @@ async def test_a_candidate_that_will_not_shut_down_never_closes_the_committed_ro
     assert record["workers"]["zelda"]["state"] == "online_new"
     assert record["workers"]["zelda"]["online"] is True
     assert candidates["sunny"].shutdown_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelling_after_the_route_swap_keeps_the_committed_routes():
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("x", activation_error_for="sunny")
+    cleanup_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hanging_shutdown(*, force=True):
+        candidates["sunny"].shutdown_calls += 1
+        candidates["sunny"].process.alive = False
+        cleanup_started.set()
+        # A teardown that never returns is exactly what strands the reboot task.
+        await release.wait()
+
+    candidates["sunny"].shutdown = hanging_shutdown
+    manager = RebootManager(kernel, None)
+    task = asyncio.create_task(
+        manager.hot_restart({"mode": "group", "targets": ["zelda", "sunny"]})
+    )
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+        # zelda's route was swapped to the new Worker before cleanup began.
+        current = {
+            name: handle.client for name, handle in kernel._runtime_map().items()
+        }
+        assert current["zelda"] is candidates["zelda"]
+        task.cancel()
+        # The interrupted teardown may hang (that is the defect under test), so
+        # never await the reboot task unbounded here.
+        done, _pending = await asyncio.wait({task}, timeout=5)
+        if task in done:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    # The cancellation cannot reach the Worker that already owns a route.
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert candidates["zelda"].shutdown_calls == 0
+    assert candidates["zelda"].process.is_alive()
+    assert old["zelda"].shutdown_calls == 1
+    # The Agent whose candidate never activated still serves on its own Worker.
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+
+    record = manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record.get("restored") is not True
+    assert record["status"] == "succeeded"
+    assert record["lifecycle_state"] == "online"
+    assert record["outcome"] == "succeeded_with_warning"
+    assert "cutover_interrupted_after_commit" in record["warnings"]
+    assert record["workers"]["zelda"]["online"] is True
+    assert record["workers"]["zelda"]["state"] == "online_new"
+    assert record["workers"]["zelda"]["new_pid"] == candidates["zelda"].pid

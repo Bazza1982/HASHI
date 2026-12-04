@@ -4098,6 +4098,78 @@ class RebootManager:
                 record.get("id"),
             )
 
+    def _commit_receipt(self, active, handles, old_clients, kept) -> dict[str, Any]:
+        """The committed-route facts exactly as the receipt reports them."""
+        return {
+            "committed": True,
+            "generations": {
+                name: handles[name].generation_id for name in active
+            },
+            "workers": {
+                name: {
+                    "old_pid": old_clients[name].pid,
+                    "new_pid": handles[name].worker_pid,
+                    "generation_id": handles[name].generation_id,
+                    "source_commit": str(
+                        getattr(
+                            getattr(handles[name].client.generation, "receipt", None),
+                            "source_commit",
+                            "",
+                        )
+                        or ""
+                    )
+                    or None,
+                }
+                for name in active
+            },
+            "kept": kept,
+        }
+
+    @staticmethod
+    def _routes_are_committed(handles, candidates, active) -> bool:
+        """True once the live routes already point at the new Workers."""
+        return bool(active) and all(
+            handles[name].client is candidates[name] for name in active
+        )
+
+    async def _shutdown_unadopted_candidates(
+        self, candidates, activation, kept
+    ) -> dict[str, str]:
+        """Dispose only the candidates that never took a route."""
+        cleanup_failures: dict[str, str] = {}
+        for name, candidate in list(candidates.items()):
+            if name in activation:
+                continue
+            try:
+                await candidate.shutdown(force=True)
+            except Exception as exc:
+                reason = f"cleanup: {type(exc).__name__}: {exc}"
+                cleanup_failures[name] = reason
+                recorded = str(kept.get(name, ""))
+                if reason not in recorded:
+                    kept[name] = f"{recorded}; {reason}" if recorded else reason
+                main_logger.warning(
+                    "Candidate Worker cleanup failed for %s: %s", name, exc
+                )
+                bridge_logger.warning(
+                    "Candidate Worker cleanup failed for %s: %s", name, exc
+                )
+        return cleanup_failures
+
+    def _dispose_unadopted_candidates(self, candidates, activation, kept) -> None:
+        """Teardown that must not hold a cancelled reboot on a hung shutdown."""
+        if not any(name not in activation for name in candidates):
+            return
+        task = asyncio.create_task(
+            self._shutdown_unadopted_candidates(candidates, activation, kept),
+            name="reboot-candidate-cleanup",
+        )
+        pending = getattr(self, "_candidate_cleanup_tasks", None)
+        if pending is None:
+            pending = self._candidate_cleanup_tasks = set()
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+
     async def _perform_restart(self, restart, record) -> bool:
         mode = str(restart.get("mode") or "same")
         try:
@@ -4187,6 +4259,10 @@ class RebootManager:
         ]
         failure_reason = "route_busy"
         cutover_started = time.perf_counter()
+        # The route-pointer exchange below is the transaction commit point.
+        # Anything after it is reported as a committed cutover, never rolled
+        # back, even when the reboot task is cancelled while disposing leftovers.
+        route_committed = False
         try:
             self._fence_reboot_routes(record)
             self.receipts.update(record["id"], phase="switching")
@@ -4287,30 +4363,98 @@ class RebootManager:
                     for name in active
                 }
             )
+            route_committed = True
             self._record_stage(record, "cutover", cutover_started)
             # Routes now belong to `active`. A leftover candidate that refuses
             # to go away is reported on its own disposition; it must never drag
             # the committed routes into the rollback branch below.
-            cleanup_failures: dict[str, str] = {}
-            for name, candidate in list(candidates.items()):
-                if name in activation:
-                    continue
-                try:
-                    await candidate.shutdown(force=True)
-                except Exception as exc:
-                    reason = f"cleanup: {type(exc).__name__}: {exc}"
-                    cleanup_failures[name] = reason
-                    kept[name] = (
-                        f"{kept[name]}; {reason}" if name in kept else reason
-                    )
-                    main_logger.warning(
-                        "Candidate Worker cleanup failed for %s: %s", name, exc
-                    )
-                    bridge_logger.warning(
-                        "Candidate Worker cleanup failed for %s: %s", name, exc
-                    )
+            cleanup_failures = await self._shutdown_unadopted_candidates(
+                candidates, activation, kept
+            )
         except (Exception, asyncio.CancelledError) as exc:
             self._record_stage(record, "cutover", cutover_started)
+            if route_committed or self._routes_are_committed(
+                handles, candidates, active
+            ):
+                # Routes already point at the new Workers, so this cutover is
+                # committed. A late failure or a cancellation (for example while
+                # a leftover candidate is being disposed) must never shut down a
+                # Worker that owns a route, and must never be reported as a
+                # rollback. Record what the current routes actually serve.
+                main_logger.warning(
+                    "Function Worker cutover interrupted after commit: %s", exc
+                )
+                bridge_logger.warning(
+                    "Function Worker cutover interrupted after commit: %s", exc
+                )
+                committed = self._commit_receipt(active, handles, old_clients, kept)
+                try:
+                    self.receipts.update(
+                        record["id"],
+                        phase="committed",
+                        lifecycle_state="committed",
+                        **committed,
+                    )
+                except (OSError, ValueError):
+                    bridge_logger.exception(
+                        "Reboot commit receipt write failed after interruption"
+                    )
+                # A cancelled teardown must not block on the hung call that was
+                # interrupted; leftover candidates are disposed in the background.
+                self._dispose_unadopted_candidates(candidates, activation, kept)
+                evidence = dict(
+                    zip(
+                        active,
+                        await asyncio.shield(
+                            asyncio.gather(
+                                *(
+                                    self._online_evidence(
+                                        handles[name].client,
+                                        old_client=old_clients[name],
+                                        route_client=handles[name].client,
+                                    )
+                                    for name in active
+                                )
+                            )
+                        ),
+                        strict=True,
+                    )
+                )
+                states = {
+                    name: bool(item["online"]) for name, item in evidence.items()
+                }
+                self.kernel.function_workers.retire_workers(
+                    [old_clients[name] for name in active]
+                )
+                warnings = ["cutover_interrupted_after_commit"]
+                if any(item.get("old_exited") is False for item in evidence.values()):
+                    warnings.append("old_worker_exit_pending")
+                if kept:
+                    warnings.append("targets_kept")
+                online = all(states.values())
+                if not online:
+                    warnings.append("targets_unconfirmed")
+                committed["workers"] = evidence
+                self._finish(
+                    record,
+                    "succeeded" if online else "unconfirmed",
+                    lifecycle_state="online" if online else "committed",
+                    outcome="succeeded_with_warning" if online else "partial",
+                    observation_confidence=(
+                        "confirmed"
+                        if all(
+                            item.get("observation_confidence") == "confirmed"
+                            for item in evidence.values()
+                        )
+                        else "unconfirmed"
+                    ),
+                    warnings=warnings,
+                    online=states,
+                    **committed,
+                )
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return online
             main_logger.error("Function Worker cutover rolled back: %s", exc)
             bridge_logger.error("Function Worker cutover rolled back: %s", exc)
             await asyncio.gather(
@@ -4349,30 +4493,7 @@ class RebootManager:
                 raise
             return False
 
-        committed = {
-            "committed": True,
-            "generations": {
-                name: handles[name].generation_id for name in active
-            },
-            "workers": {
-                name: {
-                    "old_pid": old_clients[name].pid,
-                    "new_pid": handles[name].worker_pid,
-                    "generation_id": handles[name].generation_id,
-                    "source_commit": str(
-                        getattr(
-                            getattr(handles[name].client.generation, "receipt", None),
-                            "source_commit",
-                            "",
-                        )
-                        or ""
-                    )
-                    or None,
-                }
-                for name in active
-            },
-            "kept": kept,
-        }
+        committed = self._commit_receipt(active, handles, old_clients, kept)
         try:
             self.receipts.update(
                 record["id"],
