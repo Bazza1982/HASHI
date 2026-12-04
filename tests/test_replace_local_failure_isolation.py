@@ -90,7 +90,8 @@ async def test_a_whatsapp_transport_that_will_not_stop_is_only_logged(monkeypatc
     )
     try:
         handoff = await asyncio.wait_for(host.quiesce(), timeout=1)
-        assert handoff == {"agents": []}
+        assert handoff["agents"] == []
+        assert handoff["serving_agents"] == []
         assert host.whatsapp_paused is True
         assert app._handoff_draining is True
     finally:
@@ -130,7 +131,9 @@ async def test_one_worker_that_will_not_quiesce_still_yields_a_handoff(monkeypat
     )
     try:
         handoff = await asyncio.wait_for(host.quiesce(), timeout=1)
-        assert handoff == {"agents": ["zelda", "sunny"]}
+        assert handoff["agents"] == ["zelda", "sunny"]
+        # The serving baseline decides the candidate, not the retry list.
+        assert handoff["serving_agents"] == ["sunny", "zelda"]
         assert healthy_worker.calls == 1
         assert failing_worker.calls == 1
         # The failed Worker stays owned so resume() can still reach and restore it.

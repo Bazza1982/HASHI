@@ -68,40 +68,34 @@ def live_agent_names(app, startup_states=None) -> list[str]:
     ]
 
 
-def snapshot(app, *, serving_only: bool = False, serving_names=None) -> dict:
-    """Handoff metadata for this shared process.
+def recovery_targets(app, names) -> list[str]:
+    """The Agents a checkpoint must keep asking for.
 
-    ``serving_only`` builds the hot-replacement baseline: only Agents whose
-    Worker still answers. A crash-recovery checkpoint keeps every retained handle
-    instead, so an Agent that had already failed before the crash is still
-    retried when the instance comes back.
-
-    ``serving_names`` is that same baseline recorded *before* the Workers were
-    drained. Draining deliberately leaves every Worker DRAINING/QUIESCED, so a
-    readiness probe taken afterwards could not tell an Agent that never served
-    from one this cutover just paused.
+    A retained Worker handle already proves its Agent should be retried. An Agent
+    this host was asked to run keeps its slot even when its Worker never came up,
+    unless the user stopped it on purpose: one failed start must not let a single
+    replacement drop it from every later recovery attempt.
     """
 
-    recorded = None if serving_names is None else set(serving_names)
+    stopped = set(
+        getattr(getattr(app, "agent_lifecycle", None), "manually_stopped_agents", ())
+    )
+    requested = set(getattr(app, "selected_agents", None) or ())
+    return sorted(set(names) | (requested - stopped))
+
+
+def snapshot(app) -> dict:
+    """Handoff metadata for this shared process.
+
+    ``agents`` is the retry set: every Agent that should be started again after a
+    crash or a replacement. Which of those must come back for a replacement to
+    count as a success is a different question, answered by the serving set the
+    old host records when it drains.
+    """
+
     generations = {}
     agents = {}
     for handle in app.runtimes:
-        if recorded is not None:
-            serving = handle.name in recorded
-        elif serving_only:
-            serving = worker_is_serviceable(handle)
-        else:
-            serving = True
-        if not serving:
-            # An offline or paused Worker keeps its handle and route, but it was
-            # not serving: requiring the candidate to restore it would let one
-            # already-failed Agent decide the whole replacement.
-            LOGGER.warning(
-                "Agent %s was not serving before the handover; leaving it out "
-                "of the replacement baseline",
-                getattr(handle, "name", "?"),
-            )
-            continue
         client = handle.client
         generation_id = client.generation_id
         agents[handle.name] = generation_id
@@ -110,7 +104,7 @@ def snapshot(app, *, serving_only: bool = False, serving_names=None) -> dict:
             "root": str(client.generation_root),
         }
     return {
-        "agents": list(agents),
+        "agents": recovery_targets(app, agents),
         "manually_stopped_agents": sorted(
             getattr(getattr(app, "agent_lifecycle", None), "manually_stopped_agents", ())
         ),

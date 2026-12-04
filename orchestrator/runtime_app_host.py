@@ -220,7 +220,17 @@ class RuntimeAppHost:
             status = self.app.startup_status
             if status.get("services_ready"):
                 if "agents" in handoff:
-                    previous = set(handoff["agents"])
+                    # What served before the drain is the required set. The
+                    # Agents list is the retry set, so an Agent that was already
+                    # offline is started again without being able to fail the
+                    # candidate. A handoff written before that distinction
+                    # existed keeps the stricter reading.
+                    required_serving = handoff.get("serving_agents")
+                    previous = set(
+                        handoff["agents"]
+                        if required_serving is None
+                        else required_serving
+                    )
                     # A retained runtime object is not proof of a served Agent:
                     # only a Worker the startup readiness rule still accepts
                     # (alive, ACTIVE, accepting, backend ready) counts.
@@ -545,10 +555,13 @@ class RuntimeAppHost:
             )
             await self._quiesce_runtimes(app)
             self._require_shared_drain_idle(app)
-            # The replacement baseline is what actually served: an Agent whose
-            # Worker already exited or was paused keeps a handle and route but
-            # must not decide whether the candidate came back.
-            return runtime_handoff.snapshot(app, serving_names=baseline)
+            handoff = runtime_handoff.snapshot(app)
+            # Only what actually served decides whether the candidate came back.
+            # The Agents list stays the retry set instead, so a Worker that was
+            # already offline keeps its slot in the next recovery checkpoint
+            # rather than disappearing because of one replacement.
+            handoff["serving_agents"] = sorted(baseline)
+            return handoff
         except BaseException:
             await self.resume()
             raise

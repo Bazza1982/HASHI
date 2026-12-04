@@ -10,6 +10,7 @@ candidate, rolled back onto the same defect, and killed the kernel.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -245,20 +246,19 @@ def _codes(app):
     return [issue["code"] for issue in app.startup_status["issues"]]
 
 
-def test_the_handoff_only_lists_workers_that_still_serve():
+def test_the_handoff_keeps_a_worker_that_already_exited_for_the_retry():
     handoff = runtime_handoff.snapshot(
         _old_host(
             _runtime("alpha"),
             _runtime("beta", alive=False),
             _runtime("gamma", closed=True),
-        ),
-        serving_only=True,
+        )
     )
 
-    # A retained handle whose Worker exited was not serving: requiring the
-    # candidate to restore it would let a local failure decide the replacement.
-    assert handoff["agents"] == ["alpha"]
-    assert list(handoff["agent_generations"]) == ["alpha"]
+    # A Worker that already exited keeps its slot in the checkpoint: dropping it
+    # here is what let one replacement erase an Agent from every later recovery.
+    assert handoff["agents"] == ["alpha", "beta", "gamma"]
+    assert list(handoff["agent_generations"]) == ["alpha", "beta", "gamma"]
 
 
 def test_a_recovery_checkpoint_keeps_an_offline_agent_for_the_retry():
@@ -271,11 +271,9 @@ def test_a_recovery_checkpoint_keeps_an_offline_agent_for_the_retry():
 
 @pytest.mark.asyncio
 async def test_an_agent_offline_before_the_replacement_is_not_required_back():
-    # The old host kept beta's handle and route after its Worker exited.
-    handoff = runtime_handoff.snapshot(
-        _old_host(_runtime("alpha"), _runtime("beta", alive=False)),
-        serving_only=True,
-    )
+    # The old host kept beta's handle and route after its Worker exited, so
+    # beta stays a retry target while only alpha must come back.
+    handoff = {"agents": ["alpha", "beta"], "serving_agents": ["alpha"]}
 
     host, app = _host(runtimes=[_runtime("alpha")])
     result = await _activate(host, handoff)
@@ -413,9 +411,11 @@ async def test_the_baseline_is_recorded_before_draining_pauses_every_worker():
         stopped.set()
         await asyncio.gather(host.task, return_exceptions=True)
 
-    # Only the Agent that served before the drain is required back...
-    assert handoff["agents"] == ["alpha"]
-    # ...even though the ordinary drain really did pause both Workers.
+    # Both Agents keep their retry slot in the checkpoint...
+    assert handoff["agents"] == ["alpha", "beta"]
+    # ...but only the one that served before the drain is required back.
+    assert handoff["serving_agents"] == ["alpha"]
+    # The ordinary drain really did pause every Worker.
     assert alpha.metadata["worker_phase"] == "QUIESCED"
     assert beta.client.calls == ["worker.quiesce"]
 
@@ -448,3 +448,97 @@ async def test_a_candidate_worker_that_serves_counts_as_restored():
     result = await _activate(host, {"agents": ["alpha"]})
 
     assert result["status"] == "ready"
+
+
+def test_a_manually_stopped_agent_is_not_revived_by_the_retry_set():
+    old = _old_host(_runtime("alpha"))
+    old.selected_agents = {"alpha", "gamma"}
+    old.agent_lifecycle.manually_stopped_agents = {"gamma"}
+
+    # gamma was stopped on purpose: a checkpoint must not start it again.
+    assert runtime_handoff.snapshot(old)["agents"] == ["alpha"]
+
+
+@pytest.mark.asyncio
+async def test_a_committed_replacement_keeps_an_agent_that_was_already_down(tmp_path):
+    """The required set must never become the retry set (review round 4)."""
+
+    old = _old_host(_worker("alpha"), _worker("beta", alive=False))
+    old.startup_status = {"agent_states": {"alpha": "online", "beta": "failed"}}
+    old.selected_agents = {"alpha", "beta"}
+    old._restart_request = None
+    old._startup_tasks = {}
+    old._handoff_draining = False
+    old.reboot_manager = None
+    old.whatsapp = None
+    old.api_gateway = None
+    old.connector_task = None
+    old_host = RuntimeAppHost(None, {})
+    old_host.app = old
+    stopped = asyncio.Event()
+    old_host.task = asyncio.get_running_loop().create_task(stopped.wait())
+    try:
+        handoff = await old_host.quiesce()
+    finally:
+        stopped.set()
+        await asyncio.gather(old_host.task, return_exceptions=True)
+
+    # beta never served, so it must not be required back...
+    assert handoff["serving_agents"] == ["alpha"]
+    # ...but it stays a retry target of the handover.
+    assert handoff["agents"] == ["alpha", "beta"]
+
+    async def run():
+        await asyncio.Event().wait()
+
+    app = SimpleNamespace(
+        paths=SimpleNamespace(bridge_home=tmp_path),
+        shared_generation_id="sha256:new",
+        runtimes=[_worker("alpha")],
+        selected_agents=None,
+        agent_lifecycle=SimpleNamespace(manually_stopped_agents=set()),
+        startup_status={
+            "services_ready": True,
+            "phase": "degraded",
+            "issues": [],
+            "agent_order": ["alpha", "beta"],
+            "agent_states": {"alpha": "online", "beta": "failed"},
+            "failed_agents": 1,
+            "total": 2,
+        },
+        startup_manager=SimpleNamespace(reconcile_connector_status=lambda **kwargs: None),
+        function_workers=SimpleNamespace(
+            _telegram_ingress={}, schedule_topology=lambda: None
+        ),
+        api_gateway=None,
+        run=run,
+    )
+    host = RuntimeAppHost(None, {})
+    host.app = app
+    try:
+        result = await host.activate(handoff)
+        # One Candidate is not failed by an Agent that was already down before
+        # the swap: alpha came back, so the replacement is accepted...
+        assert result["status"] == "degraded"
+        assert "agent_restore_partial" not in _codes(app)
+        assert app.startup_status["failed_agents"] == 1
+        # ...and beta is asked to start again instead of being forgotten.
+        assert app.selected_agents == {"alpha", "beta"}
+
+        await host.commit()
+
+        record = json.loads(
+            (tmp_path / "state" / "instance" / "function-topology.json").read_text()
+        )
+        assert record["shared_generation_id"] == "sha256:new"
+        # The committed checkpoint must still ask for beta on the next recovery,
+        # even though the candidate never managed to bring its Worker back.
+        assert record["handoff"]["agents"] == ["alpha", "beta"]
+        assert runtime_handoff.load(app)["agents"] == ["alpha", "beta"]
+    finally:
+        if host.connector_task is not None:
+            host.connector_task.cancel()
+            await asyncio.gather(host.connector_task, return_exceptions=True)
+        if host.task is not None:
+            host.task.cancel()
+            await asyncio.gather(host.task, return_exceptions=True)

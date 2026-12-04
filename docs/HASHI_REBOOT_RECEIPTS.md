@@ -161,15 +161,23 @@ and the receipt reports the Worker that route points at now.
 The restore baseline is the set of Agents that were actually serving before the
 handover, never the full configured list and never the runtimes table either: a
 handle whose Worker already exited keeps its route so calls fail explicitly, but
-it was not serving and is not part of the baseline. Serving means the startup
-readiness rule says so — alive, phase `ACTIVE`, accepting work and a ready
-backend — so a Worker that is still running but paused, draining or refusing work
-has not restored its Agent either. The baseline is recorded *before* the old
-Workers are drained, because draining deliberately leaves every Worker
+it was not serving and cannot decide whether the candidate came back. Serving
+means the startup readiness rule says so — alive, phase `ACTIVE`, accepting work
+and a ready backend — so a Worker that is still running but paused, draining or
+refusing work has not restored its Agent either. The baseline is recorded *before*
+the old Workers are drained, because draining deliberately leaves every Worker
 `DRAINING`/`QUIESCED`: probing readiness afterwards could not tell an Agent that
-never served from one this cutover just paused. A crash-recovery checkpoint still
-lists every retained handle, so an Agent that had already failed before a crash
-is retried when the instance comes back.
+never served from one this cutover just paused.
+
+That baseline decides one thing only: whether the candidate succeeded. It is
+never the retry list. The handover's `agents` stay the retry set — every retained
+handle plus every Agent this host was asked to run, minus the ones the user
+stopped on purpose — so the candidate starts an Agent that was already offline,
+and the committed checkpoint keeps asking for it on the next crash recovery even
+when its Worker cannot come up this time. Carrying the baseline as `agents` is
+what let one replacement erase such an Agent from every later attempt. The
+baseline travels separately as `serving_agents`, and a handoff written before
+that split still reads the strict way: its whole `agents` list is required back.
 
 A candidate that restores part of that set keeps every restored Agent serving and
 reports the rest through the `agent_restore_partial` warning issue, so one Agent
