@@ -13,7 +13,86 @@ from orchestrator.telegram_delivery_state import telegram_bot_fingerprint
 LOGGER = logging.getLogger("BridgeU.Orchestrator")
 
 
+def worker_is_serviceable(handle, startup_state: str | None = None) -> bool:
+    """Whether this handle's Worker can still serve a request right now.
+
+    A handle outlives its Worker: when one exits the supervisor keeps the handle
+    and its route so in-flight calls fail explicitly. The runtimes table alone
+    therefore proves nothing about what was running, and a replacement must only
+    require what could actually serve before it started.
+
+    Being alive is not the same as serving either: a Worker that is paused,
+    refusing work or whose backend never became ready still has a live process.
+    The startup readiness rule already draws that line, so the Worker's own
+    phase/accepting/backend verdict is delegated to it instead of restated here.
+    """
+
+    if handle is None:
+        return False
+    client = getattr(handle, "client", None)
+    if client is None:
+        # Non-Worker runtimes (standalone flexible Agents) keep today's answer.
+        return True
+    if bool(getattr(client, "closed", False)):
+        return False
+    process = getattr(client, "process", None)
+    is_alive = getattr(process, "is_alive", None)
+    if callable(is_alive):
+        try:
+            if not bool(is_alive()):
+                return False
+        except Exception:
+            return False
+    if getattr(handle, "_offline_error", None):
+        return False
+    metadata = dict(getattr(handle, "metadata", {}) or {})
+    phase = str(metadata.get("worker_phase") or "").upper()
+    if phase or metadata.get("worker_accepting") is not None:
+        # Imported here so module import order cannot make a cycle.
+        from orchestrator.startup_manager import StartupManager
+
+        return StartupManager._runtime_is_online(handle, startup_state or "")
+    if startup_state is not None:
+        return startup_state in {"online", "local"}
+    return True
+
+
+def live_agent_names(app, startup_states=None) -> list[str]:
+    """Names of the Agents whose Worker actually serves right now."""
+
+    states = startup_states or {}
+    return [
+        handle.name
+        for handle in getattr(app, "runtimes", ())
+        if worker_is_serviceable(handle, states.get(handle.name))
+    ]
+
+
+def recovery_targets(app, names) -> list[str]:
+    """The Agents a checkpoint must keep asking for.
+
+    A retained Worker handle already proves its Agent should be retried. An Agent
+    this host was asked to run keeps its slot even when its Worker never came up,
+    unless the user stopped it on purpose: one failed start must not let a single
+    replacement drop it from every later recovery attempt.
+    """
+
+    stopped = set(
+        getattr(getattr(app, "agent_lifecycle", None), "manually_stopped_agents", ())
+    )
+    requested = set(getattr(app, "selected_agents", None) or ())
+    return sorted(set(names) | (requested - stopped))
+
+
 def snapshot(app) -> dict:
+    """Handoff metadata for this shared process.
+
+    ``agents`` is the retry set: every Agent that should be started again after a
+    crash or a replacement. Which of those must come back for a replacement to
+    count as a success is a different question, answered by the serving set the
+    old host records when it drains.
+    """
+
     generations = {}
     agents = {}
     for handle in app.runtimes:
@@ -25,7 +104,7 @@ def snapshot(app) -> dict:
             "root": str(client.generation_root),
         }
     return {
-        "agents": list(agents),
+        "agents": recovery_targets(app, agents),
         "manually_stopped_agents": sorted(
             getattr(getattr(app, "agent_lifecycle", None), "manually_stopped_agents", ())
         ),

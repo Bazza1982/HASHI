@@ -207,9 +207,18 @@ class RuntimeAppHost:
             self.app._startup_agent_artifacts = runtime_handoff.agent_artifacts(
                 self.app, handoff
             )
+        required_serving = handoff.get("serving_agents")
         if "agents" in handoff:
             self.app._allow_empty_start = not handoff["agents"]
             self.app.selected_agents = set(handoff["agents"])
+            # An older handoff cannot identify what served. A rollback with
+            # an explicitly empty baseline restores the shared services that
+            # were available before the attempt, even if its Workers still fail.
+            self.app._tolerate_start_without_workers = bool(
+                (getattr(self.app, "_shared_replacement_candidate", False)
+                 and required_serving is None)
+                or (self.bootstrap.get("restore") and required_serving == [])
+            )
         self.app._handoff_offsets = handoff.get("telegram_offsets", {})
         self.app._handoff_bot_offsets = handoff.get("telegram_bot_offsets", {})
         if self.bootstrap.get("recovery"):
@@ -220,13 +229,50 @@ class RuntimeAppHost:
             status = self.app.startup_status
             if status.get("services_ready"):
                 if "agents" in handoff:
-                    missing = set(handoff["agents"]) - {
-                        rt.name for rt in self.app.runtimes
-                    }
-                    if missing:
-                        raise RuntimeError(
-                            f"replacement failed to restore agents: {sorted(missing)}"
+                    # The Agents list is the retry set: an Agent that was
+                    # already offline is started again. Only what served
+                    # before the drain may decide whether this candidate
+                    # came back.
+                    # A retained runtime object is not proof of a served Agent:
+                    # only a Worker the startup readiness rule still accepts
+                    # (alive, ACTIVE, accepting, backend ready) counts.
+                    serving = set(
+                        runtime_handoff.live_agent_names(
+                            self.app, status.get("agent_states")
                         )
+                    )
+                    stopped = set(
+                        self.app.agent_lifecycle.manually_stopped_agents
+                    )
+                    if required_serving is None or (
+                        self.app._tolerate_start_without_workers and not serving
+                    ):
+                        # Report which retry targets are missing without making
+                        # them a condition of restoring shared services.
+                        previous = set(handoff["agents"]) - stopped
+                        missing = previous - serving
+                        if missing:
+                            self._record_partial_restore(
+                                status, sorted(missing)
+                            )
+                    else:
+                        previous = set(required_serving) - stopped
+                        missing = previous - serving
+                        if previous and not (previous & serving):
+                            # Nothing from the pre-replacement baseline came
+                            # back: the candidate really failed and must be
+                            # rolled back. This generation writes that
+                            # handoff, so the rollback names only the Agents
+                            # that served and cannot be blocked by one that
+                            # was already down.
+                            raise RuntimeError(
+                                f"replacement failed to restore agents: "
+                                f"{sorted(missing)}"
+                            )
+                        if missing:
+                            self._record_partial_restore(
+                                status, sorted(missing)
+                            )
                 for name in handoff.get("services", []):
                     svc = getattr(self.app, name, None)
                     if svc is None:
@@ -241,6 +287,71 @@ class RuntimeAppHost:
             await asyncio.sleep(0.1)
         await self.task
         raise RuntimeError("shared Functions stopped before services became ready")
+
+    @staticmethod
+    def _record_partial_restore(status, missing):
+        """Report Agents that were live before the replacement but not after.
+
+        The restore baseline is the set that actually ran before the handover.
+        One Agent that cannot come back is a local defect: it is reported, the
+        restored Agents keep serving, and the instance is never rolled back.
+        """
+
+        message = (
+            "replacement restored only part of the previous Agents; "
+            f"unavailable: {missing}"
+        )
+        LOGGER.warning(message)
+        # One Agent is one failure: record it in the state map and recount, so an
+        # Agent the candidate already failed is not counted a second time.
+        states = status.get("agent_states")
+        if isinstance(states, dict):
+            added = [name for name in missing if name not in states]
+            for name in missing:
+                states[name] = "failed"
+            if added:
+                order = status.get("agent_order")
+                if isinstance(order, list):
+                    order.extend(name for name in added if name not in order)
+                status["total"] = int(status.get("total") or 0) + len(added)
+            status["failed_agents"] = sum(
+                1 for state in states.values() if state == "failed"
+            )
+        else:
+            status["failed_agents"] = int(status.get("failed_agents") or 0) + len(
+                missing
+            )
+        issues = status.get("issues")
+        if isinstance(issues, list) and not any(
+            isinstance(issue, dict) and issue.get("code") == "agent_restore_partial"
+            for issue in issues
+        ):
+            issues.append(
+                {
+                    "code": "agent_restore_partial",
+                    "component": "function_workers",
+                    "severity": "warning",
+                    "summary": (
+                        f"{len(missing)} Agent(s) did not come back after the "
+                        "Functions replacement."
+                    ),
+                    "cause": (
+                        "A Worker that was running before the replacement could "
+                        "not be restored in the candidate."
+                    ),
+                    "impact": (
+                        "The affected Agents are unavailable; every restored "
+                        "Agent and service keeps running."
+                    ),
+                    "automatic_retry": False,
+                    "actions": [
+                        "Review the per-Agent startup errors, then start the "
+                        "affected Agent again."
+                    ],
+                    "details": {"agents": list(missing)},
+                }
+            )
+        return message
 
     @timed("shared.activate_connectors")
     async def _activate_connectors(self):
@@ -461,12 +572,31 @@ class RuntimeAppHost:
             # Side-effecting requests and background jobs are an admission
             # condition, not work to wait on after external intake is closed.
             self._require_shared_drain_idle(app)
+            # Record what served BEFORE draining. Draining leaves every Worker
+            # DRAINING/QUIESCED on purpose, so probing readiness afterwards
+            # could not tell an Agent that never served from one we just paused.
+            baseline = runtime_handoff.live_agent_names(
+                app, self._startup_agent_states(app)
+            )
             await self._quiesce_runtimes(app)
             self._require_shared_drain_idle(app)
-            return runtime_handoff.snapshot(app)
+            handoff = runtime_handoff.snapshot(app)
+            # Only what actually served decides whether the candidate came back.
+            # The Agents list stays the retry set instead, so a Worker that was
+            # already offline keeps its slot in the next recovery checkpoint
+            # rather than disappearing because of one replacement.
+            handoff["serving_agents"] = sorted(baseline)
+            return handoff
         except BaseException:
             await self.resume()
             raise
+
+    @staticmethod
+    def _startup_agent_states(app) -> dict:
+        """The last startup verdict per Agent, as a readiness input."""
+
+        status = getattr(app, "startup_status", None) or {}
+        return dict(status.get("agent_states") or {})
 
     @staticmethod
     async def _pause_ingress(ingress):

@@ -202,7 +202,8 @@ class StartupManager:
         except Exception:
             wa_cfg = {}
 
-        if not initial_agent_names:
+        tolerate_empty = getattr(self.kernel, "_tolerate_start_without_workers", False)
+        if not initial_agent_names and not tolerate_empty:
             self._show_startup_header(global_cfg)
             print("\n" + "=" * 64)
             print("  CRITICAL ERROR: No agents can start.")
@@ -223,6 +224,12 @@ class StartupManager:
         )
 
         if not self.kernel.runtimes:
+            if tolerate_empty:
+                main_logger.warning(
+                    "No Function Worker started. Continuing in a degraded "
+                    "state to keep shared Functions available for recovery."
+                )
+                return True, wa_cfg
             print("\n" + "*" * 64)
             print("  CRITICAL ERROR: All Function Workers failed to start.")
             print("  Please check that:")
@@ -655,10 +662,6 @@ class StartupManager:
         configured_limit = getattr(global_cfg, "startup_agent_concurrency", INITIAL_AGENT_STARTUP_CONCURRENCY)
         if type(configured_limit) is not int or not 1 <= configured_limit <= 16:
             raise ValueError("startup_agent_concurrency must be an integer from 1 to 16")
-        prepared_generation_task = asyncio.create_task(
-            _prepare_initial_generation(),
-            name="boot-function-generation",
-        )
         startup_limit = max(1, min(configured_limit, len(initial_agent_names) or 1))
         startup_progress["startup_concurrency"] = startup_limit
         bridge_logger.info("Agent startup concurrency: %s for %s configured Agents", startup_limit, len(initial_agent_names))
@@ -732,10 +735,16 @@ class StartupManager:
                     return
                 _publish_progress(report_stall=True)
 
-        startup_tasks = [
-            asyncio.create_task(_start_initial_agent(name), name=f"boot-{name}")
-            for name in initial_agent_names
-        ]
+        startup_tasks = []
+        if initial_agent_names:
+            prepared_generation_task = asyncio.create_task(
+                _prepare_initial_generation(),
+                name="boot-function-generation",
+            )
+            startup_tasks = [
+                asyncio.create_task(_start_initial_agent(name), name=f"boot-{name}")
+                for name in initial_agent_names
+            ]
         progress_heartbeat = asyncio.create_task(
             _progress_heartbeat(),
             name="boot-progress-heartbeat",

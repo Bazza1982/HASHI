@@ -158,6 +158,64 @@ its own `kept` entry as `cleanup: <exception>: <message>` and summed up by the
 `candidate_cleanup_failed` warning, while every committed route keeps serving
 and the receipt reports the Worker that route points at now.
 
+The restore baseline is the set of Agents that were actually serving before the
+handover, never the full configured list and never the runtimes table either: a
+handle whose Worker already exited keeps its route so calls fail explicitly, but
+it was not serving and cannot decide whether the candidate came back. Serving
+means the startup readiness rule says so — alive, phase `ACTIVE`, accepting work
+and a ready backend — so a Worker that is still running but paused, draining or
+refusing work has not restored its Agent either. The baseline is recorded *before*
+the old Workers are drained, because draining deliberately leaves every Worker
+`DRAINING`/`QUIESCED`: probing readiness afterwards could not tell an Agent that
+never served from one this cutover just paused.
+
+That baseline decides one thing only: whether the candidate succeeded. It is
+never the retry list. The handover's `agents` stay the retry set — every retained
+handle plus every Agent this host was asked to run, minus the ones the user
+stopped on purpose — so the candidate starts an Agent that was already offline,
+and the committed checkpoint keeps asking for it on the next crash recovery even
+when its Worker cannot come up this time. Carrying the baseline as `agents` is
+what let one replacement erase such an Agent from every later attempt. The
+baseline travels separately as `serving_agents`. An Agent the user stopped on
+purpose is neither required back nor reported missing.
+
+A candidate that restores part of that set keeps every restored Agent serving and
+reports the rest through the `agent_restore_partial` warning issue, so one Agent
+that cannot come back is a local defect instead of a rollback onto the same
+defect. Each missing Agent counts once: the startup state map records it as
+failed and the failure count is recomputed from that map. Only a candidate that
+restores none of the baseline is a failed replacement.
+
+A legacy handoff lists retry targets and has no serving baseline. The first
+adoption can keep the instance up in a degraded state even when backend
+preflight skips every Agent or no Worker starts. It reports the unavailable
+Agents, retains the retry set and still verifies its shared services.
+
+Later handoffs carry `serving_agents` separately. A candidate must restore
+at least one Agent from a nonempty serving baseline. If a later replacement
+fails and the outgoing baseline was explicitly empty, rollback to the
+handoff-aware generation can restore shared services under the same degraded
+startup rules. The instance retains the retry set. Startup reports
+`agent_backend_unavailable` for Agents skipped by preflight or
+`agent_startup_failed` for Workers that fail to start. The handoff also reports
+`agent_restore_partial` when the retry targets remain unavailable.
+
+A legacy release can reject this handoff if one of its retry targets remains
+offline. To recover from the degraded state, commit a usable Functions
+generation in the live Core's configured source checkout, with this handoff
+handling and working Worker startup for the affected Agents. An authorized
+local operator can adopt it using the existing worker-independent entrypoint:
+
+```powershell
+python main.py --bridge-home "<instance home>" --replace-functions
+```
+
+Core qualifies that checkout and records the result in
+`state/instance/replacement-<request-id>.json`. Check the receipt for a
+committed generation and verify readiness for each Agent the operator intended
+to recover. Agents that still fail to start remain reported and in the retry
+set.
+
 Cancellation follows the same boundary. Once the route exchange has happened, a
 cancelled reboot keeps the new Workers alive, disposes only the candidates that
 never took a route, and stores the committed receipt with the

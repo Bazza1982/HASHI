@@ -86,11 +86,12 @@ async def test_a_whatsapp_transport_that_will_not_stop_is_only_logged(monkeypatc
     )
     host = _host(app)
     monkeypatch.setattr(
-        runtime_app_host.runtime_handoff, "snapshot", lambda _app: _snapshot(_app.runtimes)
+        runtime_app_host.runtime_handoff, "snapshot", lambda _app, **_kwargs: _snapshot(_app.runtimes)
     )
     try:
         handoff = await asyncio.wait_for(host.quiesce(), timeout=1)
-        assert handoff == {"agents": []}
+        assert handoff["agents"] == []
+        assert handoff["serving_agents"] == []
         assert host.whatsapp_paused is True
         assert app._handoff_draining is True
     finally:
@@ -106,7 +107,7 @@ async def test_a_stalled_telegram_pause_is_skipped_not_fatal(monkeypatch):
     host = _host(app)
     monkeypatch.setattr(runtime_app_host, "INGRESS_PAUSE_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(
-        runtime_app_host.runtime_handoff, "snapshot", lambda _app: _snapshot(_app.runtimes)
+        runtime_app_host.runtime_handoff, "snapshot", lambda _app, **_kwargs: _snapshot(_app.runtimes)
     )
     try:
         await asyncio.wait_for(host.quiesce(), timeout=1)
@@ -126,11 +127,13 @@ async def test_one_worker_that_will_not_quiesce_still_yields_a_handoff(monkeypat
     app = _app(runtimes=handles)
     host = _host(app)
     monkeypatch.setattr(
-        runtime_app_host.runtime_handoff, "snapshot", lambda _app: _snapshot(_app.runtimes)
+        runtime_app_host.runtime_handoff, "snapshot", lambda _app, **_kwargs: _snapshot(_app.runtimes)
     )
     try:
         handoff = await asyncio.wait_for(host.quiesce(), timeout=1)
-        assert handoff == {"agents": ["zelda", "sunny"]}
+        assert handoff["agents"] == ["zelda", "sunny"]
+        # The serving baseline decides the candidate, not the retry list.
+        assert handoff["serving_agents"] == ["sunny", "zelda"]
         assert healthy_worker.calls == 1
         assert failing_worker.calls == 1
         # The failed Worker stays owned so resume() can still reach and restore it.
