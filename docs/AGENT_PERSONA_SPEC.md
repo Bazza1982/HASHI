@@ -77,3 +77,12 @@ The PCM file is derived from `workspace_dir`:
 
 This entry requires `workspaces/researcher/agent.md`. Legacy `system_md` is accepted
 only as one-time migration input and is removed after successful validation.
+
+### Startup isolation
+
+`agents.json` is validated on every start. Entries with `is_active: false` are
+not validated at all, and an enabled Agent whose `agent.md` is missing, unreadable
+or not valid PCM is isolated: startup records it as failed (status issue
+`agent_config_isolated`, with the reason) and every other Agent still starts.
+A legacy `system_md` that conflicts with an existing canonical `agent.md` still
+fails the load rather than being skipped, because that needs a human decision.

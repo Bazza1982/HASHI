@@ -9,7 +9,6 @@ from adapters.shadow_inbox import ShadowInboxAdapter
 from orchestrator.backend_preflight import BackendPreflight
 from orchestrator.config import ConfigManager
 from orchestrator.flexible_backend_registry import BACKEND_REGISTRY
-from orchestrator.pcm import PCMValidationError
 from orchestrator.runtime_pipeline import build_turn_prompt
 
 
@@ -302,7 +301,7 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([message["role"] for message in messages], ["user"])
             self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
 
-    def test_pure_shadow_config_loads_without_agent_md_while_ai_agent_requires_pcm(self):
+    def test_pure_shadow_config_loads_without_agent_md_while_ai_agent_needs_pcm(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "workspaces" / "chloe").mkdir(parents=True, exist_ok=True)
@@ -342,8 +341,15 @@ class ShadowInboxAdapterTest(unittest.IsolatedAsyncioTestCase):
                 ],
             }
             cfg_path.write_text(json.dumps(normal_cfg), encoding="utf-8")
-            with self.assertRaises(PCMValidationError):
-                ConfigManager(cfg_path, root / "secrets.json", bridge_home=root).load()
+            # A non-shadow Agent still cannot run without agent.md.  Its defect
+            # is isolated and reported by startup instead of aborting the load,
+            # which is what used to take every healthy Agent down with it.
+            manager = ConfigManager(cfg_path, root / "secrets.json", bridge_home=root)
+            _, normal_agents, _ = manager.load()
+            self.assertEqual(normal_agents, [])
+            self.assertEqual(
+                [name for name, _reason in manager.isolated_agents], ["normal"]
+            )
 
     async def test_build_turn_prompt_delivers_raw_message_without_pcm_for_shadow(self):
         def _must_not_be_called(*_args, **_kwargs):

@@ -472,14 +472,60 @@ class ServiceManager:
         main_logger.info("Background job manager stopped.")
         bridge_logger.info("Background job manager stopped")
 
+    def _degrade_optional_service(self, component: str, error: Exception) -> None:
+        """Record an optional service failure and keep startup moving."""
+
+        main_logger.warning(
+            "Optional service '%s' failed to start; continuing without it: %s: %s",
+            component,
+            type(error).__name__,
+            error,
+        )
+        main_logger.debug(traceback.format_exc())
+        bridge_logger.warning(
+            "Optional service '%s' failed to start; continuing without it: %s: %s",
+            component,
+            type(error).__name__,
+            error,
+        )
+        status = dict(getattr(self.kernel, "startup_status", {}) or {})
+        issues = list(status.get("issues") or ())
+        issues.append(
+            {
+                "code": f"{component}_unavailable",
+                "component": component,
+                "severity": "warning",
+                "summary": f"Optional service '{component}' is unavailable.",
+                "cause": f"{type(error).__name__}: {error}",
+                "impact": "Agents and the remaining services stay usable; this optional service does not.",
+                "automatic_retry": False,
+                "actions": [
+                    f"Correct the {component} configuration or storage, then restart."
+                ],
+            }
+        )
+        status.update({"issues": issues, "degraded": True})
+        self.kernel.startup_status = status
+
     async def start_runtime_services(self, global_cfg, secrets):
-        self.build_agent_directory()
+        # A corrupt capabilities file or a locked jobs database must never take
+        # the Agents that already started down with it.
+        try:
+            self.build_agent_directory()
+        except Exception as e:
+            self._degrade_optional_service("agent_directory", e)
         await self.start_workbench_api(global_cfg, secrets)
         await self.start_api_gateway(global_cfg, secrets)
-        self.start_scheduler(global_cfg)
+        try:
+            self.start_scheduler(global_cfg)
+        except Exception as e:
+            self._degrade_optional_service("scheduler", e)
         self.start_delivery_health_watcher()
         self.start_autoupdate_watcher()
-        await self.start_background_jobs()
+        try:
+            await self.start_background_jobs()
+        except Exception as e:
+            self._degrade_optional_service("background_jobs", e)
         reboot_manager = getattr(self.kernel, "reboot_manager", None)
         if reboot_manager is not None:
             reboot_manager.start_delivery()

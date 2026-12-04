@@ -1,0 +1,204 @@
+"""Startup isolation: one broken Agent or optional service must not stop the rest.
+
+The P0 defect these tests pin down: ``ConfigManager.load()`` validated every
+entry of ``agents.json`` (including ``is_active: false`` rows) and raised on the
+first defect, and ``ServiceManager.start_runtime_services()`` had no try/except
+around the optional local services.  Either one aborted startup for every
+healthy Agent.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from types import SimpleNamespace
+
+from orchestrator.agent_directory import AgentDirectory
+from orchestrator.config import ConfigManager
+from orchestrator.pcm import render_pcm_document
+from orchestrator.service_manager import ServiceManager
+
+
+def _pcm_document() -> str:
+    return render_pcm_document(persona="Persona", system="System", memory="Memory")
+
+
+def _agent_row(name: str, *, active: bool = True) -> dict:
+    return {
+        "name": name,
+        "type": "flex",
+        "workspace_dir": f"workspaces/{name}",
+        "allowed_backends": ["ollama-api"],
+        "active_backend": "ollama-api",
+        "is_active": active,
+    }
+
+
+def _write_config(tmp_path, rows):
+    config_path = tmp_path / "agents.json"
+    secrets_path = tmp_path / "secrets.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "global": {
+                    "authorized_id": 0,
+                    "base_logs_dir": "logs",
+                    "base_media_dir": "media",
+                },
+                "agents": rows,
+            }
+        ),
+        encoding="utf-8",
+    )
+    secrets_path.write_text(
+        json.dumps({"authorized_telegram_id": 0}), encoding="utf-8"
+    )
+    return config_path, secrets_path
+
+
+def _workspace(tmp_path, name, agent_md):
+    workspace = tmp_path / "workspaces" / name
+    workspace.mkdir(parents=True, exist_ok=True)
+    if agent_md is not None:
+        (workspace / "agent.md").write_text(agent_md, encoding="utf-8")
+    return workspace
+
+
+def test_disabled_and_broken_agents_no_longer_abort_the_load(tmp_path):
+    _workspace(tmp_path, "healthy", _pcm_document())
+    _workspace(tmp_path, "broken_active", "this is not a PCM document\n")
+    _workspace(tmp_path, "broken_inactive", None)
+    config_path, secrets_path = _write_config(
+        tmp_path,
+        [
+            _agent_row("healthy"),
+            _agent_row("broken_active"),
+            _agent_row("broken_inactive", active=False),
+        ],
+    )
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert [config.name for config in agents] == ["healthy"]
+    isolated = dict(manager.isolated_agents)
+    # A disabled Agent cannot start, so it is skipped without a report; the
+    # enabled Agent with a corrupt document is skipped *and* reported.
+    assert set(isolated) == {"broken_active"}
+    assert "pcm" in isolated["broken_active"]
+    assert (tmp_path / "workspaces" / "broken_inactive" / "agent.md").exists() is False
+
+
+def test_missing_agent_md_of_an_enabled_agent_is_reported_not_fatal(tmp_path):
+    _workspace(tmp_path, "healthy", _pcm_document())
+    _workspace(tmp_path, "no_document", None)
+    config_path, secrets_path = _write_config(
+        tmp_path, [_agent_row("no_document"), _agent_row("healthy")]
+    )
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert [config.name for config in agents] == ["healthy"]
+    reason = dict(manager.isolated_agents)["no_document"]
+    assert reason.startswith("pcm_migration_source_unreadable")
+
+
+def test_startup_still_starts_healthy_agents_when_one_is_isolated(monkeypatch):
+    from orchestrator.startup_manager import StartupManager
+
+    captured = {}
+
+    async def _capture(self, names, global_cfg, wa_cfg, skipped, inactive, isolated=()):
+        captured["names"] = list(names)
+        captured["isolated"] = list(isolated)
+
+    monkeypatch.setattr(StartupManager, "_run_startup_banner", _capture)
+    kernel = SimpleNamespace(
+        selected_agents=None,
+        _allow_empty_start=False,
+        runtimes=[object()],
+        startup_status={},
+        isolated_agents=[("broken", "pcm_invalid_utf8: damaged document")],
+        _check_backend_availability=lambda *args, **kwargs: {},
+        _partition_agents_by_availability=lambda configs, status: (list(configs), []),
+        _load_whatsapp_cfg=lambda: ({}, {}),
+    )
+
+    ok, _wa_cfg = asyncio.run(
+        StartupManager(kernel, None).start_initial_agents(
+            None, [SimpleNamespace(name="healthy", is_active=True)], {}
+        )
+    )
+
+    assert ok is True
+    # The healthy Agent is still offered to the banner, and the isolated one is
+    # reported as such instead of being started or taking the others down.
+    assert captured["names"] == ["healthy", "broken"]
+    assert captured["isolated"] == [("broken", "pcm_invalid_utf8: damaged document")]
+
+
+def test_agent_directory_degrades_on_a_corrupt_capabilities_file(tmp_path, caplog):
+    config_path = tmp_path / "agents.json"
+    config_path.write_text(
+        json.dumps({"agents": [{"name": "healthy", "is_active": True}]}),
+        encoding="utf-8",
+    )
+    capabilities_path = tmp_path / "agent_capabilities.json"
+    capabilities_path.write_text("{ truncated", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="BridgeU.AgentDirectory"):
+        directory = AgentDirectory(config_path, capabilities_path, [])
+
+    assert directory.agent_exists("healthy") is True
+    assert directory.get_capability("healthy") is None
+    assert "Ignoring unreadable agent capabilities file" in caplog.text
+
+
+def test_optional_services_degrade_instead_of_blocking_startup(tmp_path, monkeypatch):
+    # Real failures: an unparseable agents.json breaks the directory build, and
+    # a directory named jobs.db cannot be opened as a SQLite database.
+    (tmp_path / "agents.json").write_text("{ not json", encoding="utf-8")
+    job_dir = tmp_path / "state" / "background_jobs"
+    job_dir.mkdir(parents=True)
+    (job_dir / "jobs.db").mkdir()
+
+    kernel = SimpleNamespace(
+        paths=SimpleNamespace(bridge_home=tmp_path, config_path=tmp_path / "agents.json"),
+        runtimes=[],
+        startup_status={"issues": []},
+        workbench_api=None,
+        api_gateway=None,
+        enable_api_gateway=False,
+        background_job_manager=None,
+        scheduler=None,
+        scheduler_task=None,
+    )
+
+    async def _noop_async(self, *args, **kwargs):
+        return None
+
+    def _noop(self, *args, **kwargs):
+        return None
+
+    def _boom(self, *args, **kwargs):
+        raise RuntimeError("scheduler storage is unavailable")
+
+    monkeypatch.setattr(ServiceManager, "start_workbench_api", _noop_async)
+    monkeypatch.setattr(ServiceManager, "start_api_gateway", _noop_async)
+    monkeypatch.setattr(ServiceManager, "start_scheduler", _boom)
+    monkeypatch.setattr(ServiceManager, "start_delivery_health_watcher", _noop)
+    monkeypatch.setattr(ServiceManager, "start_autoupdate_watcher", _noop)
+
+    # Must return instead of raising: the caller still publishes services_ready.
+    asyncio.run(ServiceManager(kernel).start_runtime_services(global_cfg=None, secrets={}))
+
+    status = kernel.startup_status
+    assert [issue["code"] for issue in status["issues"]] == [
+        "agent_directory_unavailable",
+        "scheduler_unavailable",
+        "background_jobs_unavailable",
+    ]
+    assert all(issue["severity"] == "warning" for issue in status["issues"])
+    assert status["degraded"] is True

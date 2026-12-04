@@ -198,6 +198,9 @@ class UniversalOrchestrator:
         global_cfg, agent_configs, secrets = cfg_mgr.load(
             bootstrap_local_api_credential=bootstrap_local_api_credential,
         )
+        # Agents whose own document could not be read or validated.  Startup
+        # reports them as failed instead of treating their absence as normal.
+        self.isolated_agents = list(getattr(cfg_mgr, "isolated_agents", ()) or ())
         self.global_cfg = global_cfg
         self.secrets = secrets
         self.agent_authority_roots = {

@@ -278,6 +278,16 @@ class ConfigManager:
         self.config_path = config_path
         self.secrets_path = secrets_path
         self.bridge_home = bridge_home or config_path.parent
+        # Agents skipped by the last ``load()`` because their own document
+        # could not be read or validated.  The startup surfaces report them;
+        # they never abort every other Agent's startup.
+        self.isolated_agents: list[tuple[str, str]] = []
+
+    def _isolate_agent(self, name: str, reason: str) -> None:
+        """Record one Agent's blocking defect and let the others start."""
+
+        self.isolated_agents.append((str(name), str(reason)))
+        config_logger.error("Agent '%s' was isolated during startup: %s", name, reason)
 
     def _migrate_legacy_fixed_agents(self, raw_cfg: dict) -> list[str]:
         """Convert explicit legacy fixed rows to the sole Flex runtime shape.
@@ -373,6 +383,10 @@ class ConfigManager:
         for index, row in enumerate(agents):
             if not isinstance(row, dict):
                 raise ValueError(f"Agent row {index} must be an object.")
+            if not row.get("is_active", True):
+                # A disabled Agent cannot start, so its configuration must not
+                # be able to reject startup for the enabled ones.
+                continue
             name = str(row.get("name") or f"agent-{index}")
             project_lifecycle_identity(name, row, row.get("extra"))
             agent_type = row.get("type")
@@ -447,6 +461,8 @@ class ConfigManager:
         for index, original in enumerate(raw_cfg.get("agents", [])):
             if not isinstance(original, dict):
                 raise ValueError(f"Agent row {index} must be an object.")
+            if not original.get("is_active", True):
+                continue
             if _is_pure_shadow_agent(
                 original.get("active_backend"),
                 original.get("allowed_backends"),
@@ -475,39 +491,43 @@ class ConfigManager:
 
             try:
                 raw_bytes = source.read_bytes()
-            except FileNotFoundError as exc:
-                raise PCMValidationError(
-                    "pcm_migration_source_missing",
-                    f"Agent '{name}' PCM source does not exist",
-                    path=source,
-                ) from exc
+            except OSError as exc:
+                self._isolate_agent(
+                    name, f"pcm_migration_source_unreadable: {exc}"
+                )
+                continue
             try:
                 source_text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
-                raise PCMValidationError(
-                    "pcm_invalid_utf8",
-                    f"Agent '{name}' PCM source is not valid UTF-8",
-                    path=source,
-                ) from exc
+                self._isolate_agent(name, f"pcm_invalid_utf8: {exc}")
+                continue
 
             if legacy_raw is None:
                 # The migration flag is the retired config field itself. Once
-                # it is gone, malformed canonical PCM must fail closed rather
-                # than being silently normalised on every process load.
-                load_pcm_document(target, workspace_dir=workspace)
+                # it is gone, malformed canonical PCM is isolated instead of
+                # being normalised, so one broken Agent cannot abort the load.
+                try:
+                    load_pcm_document(target, workspace_dir=workspace)
+                except PCMValidationError as exc:
+                    self._isolate_agent(name, f"{exc.code}: {exc}")
+                    continue
                 converted = source_text if source_text.endswith("\n") else source_text + "\n"
             else:
                 converted = convert_legacy_pcm_text(source_text)
             if target.exists() and source.resolve(strict=False) != target.resolve(strict=False):
-                existing = target.read_text(encoding="utf-8")
                 try:
+                    existing = target.read_text(encoding="utf-8")
                     load_pcm_document(target, workspace_dir=workspace)
+                except (OSError, UnicodeDecodeError) as exc:
+                    self._isolate_agent(
+                        name, f"pcm_migration_target_unreadable: {exc}"
+                    )
+                    continue
                 except PCMValidationError as exc:
-                    raise PCMValidationError(
-                        "pcm_migration_target_invalid",
-                        f"Agent '{name}' already has an invalid canonical agent.md",
-                        path=target,
-                    ) from exc
+                    self._isolate_agent(
+                        name, f"pcm_migration_target_invalid: {exc}"
+                    )
+                    continue
                 if existing.rstrip("\n") != converted.rstrip("\n"):
                     raise PCMValidationError(
                         "pcm_migration_conflict",
@@ -516,7 +536,11 @@ class ConfigManager:
                     )
 
             # Validates the converted target and its required blocks now.
-            parse_pcm_text(converted, path=target)
+            try:
+                parse_pcm_text(converted, path=target)
+            except PCMValidationError as exc:
+                self._isolate_agent(name, f"{exc.code}: {exc}")
+                continue
             needs_write = not target.exists() or target.read_bytes() != converted.encode("utf-8")
             if needs_write:
                 staged.append((name, target, converted))
@@ -574,6 +598,7 @@ class ConfigManager:
         The shared Function bootstrap opts in once before any Workers start.
         """
         raw_cfg = read_config_json(self.config_path)
+        self.isolated_agents = []
 
         migrated_fixed_agents = self._migrate_legacy_fixed_agents(raw_cfg)
         self._validate_pcm_migration_preconditions(raw_cfg)
@@ -809,6 +834,7 @@ class ConfigManager:
         )
 
         agents = []
+        isolated_names = {name for name, _reason in self.isolated_agents}
         for agent_raw in raw_cfg.get("agents", []):
             if not agent_raw.get("is_active", True):
                 continue
@@ -827,6 +853,8 @@ class ConfigManager:
                     % (a_raw.get("name", "<unnamed>"), agent_type)
                 )
             name = a_raw.pop("name")
+            if name in isolated_names:
+                continue
             workspace_dir = resolve_path_value(
                 a_raw.pop("workspace_dir"),
                 config_dir=config_dir,
@@ -848,7 +876,11 @@ class ConfigManager:
                 a_raw.pop("active_backend"), allowed_backends
             )
             if not _is_pure_shadow_agent(active_backend, allowed_backends):
-                load_pcm_document(system_md, workspace_dir=workspace_dir)
+                try:
+                    load_pcm_document(system_md, workspace_dir=workspace_dir)
+                except PCMValidationError as exc:
+                    self._isolate_agent(name, f"{exc.code}: {exc}")
+                    continue
             is_active = a_raw.pop("is_active", True)
             configured_default = a_raw.pop("default_mode", None)
             default_mode = (
