@@ -94,7 +94,12 @@ Consequences worth knowing before pressing the button:
   refuses the rename, and the command reports which file is in use and changes
   nothing. Stop that Agent (or the instance) and run it again;
 * restoring replaces an Agent's memory with the package's copy. It is not a
-  merge of memory;
+  merge of memory: a memory file this instance has and the package does not
+  carry (a Memory+ index or wiki entry written after the backup, a habit record)
+  is moved **out** of the workspace - never deleted - into
+  `backups/hashibackup/replaced-*`, so what the Agent remembers is exactly the
+  package's copy and the old files are still there to look at. Runtime artefacts
+  outside the package scope (locks, diagnostics) are left alone;
 * the *configuration* merge is a merge: package settings win, but a field only
   this machine has (a local credential, a local flag) survives, and a save that
   lands while the restore runs keeps its own writes instead of being overwritten
@@ -107,6 +112,12 @@ Consequences worth knowing before pressing the button:
   `memory-home` and `memory-home-2` in the package, and an Agent being restored
   never takes over a folder this instance already gave to a *different* Agent -
   the receipt names the folder and the Agent that owns it;
+* the plan is checked again against `agents.json` at the moment it is published,
+  under the same revision guard as the merge. A save that lands while the restore
+  runs and hands a planned folder to another Agent is refused with
+  `hashibackup_restore_conflict`: the restore stops, puts back the files it wrote
+  (a file somebody else overwrote in the meantime is left as it is and named),
+  and nothing is published, so neither Agent ends up reading the other's memory;
 * the configuration merge is deep: a nested object only this machine had keeps
   its keys while the package's keys win, so a restore cannot flatten a local
   `extra` block;

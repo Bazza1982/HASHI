@@ -1018,6 +1018,178 @@ def test_a_published_configuration_is_not_undone_when_the_flush_fails(tmp_path, 
     assert caught.value.detail == str(staging[0])
 
 
+def test_a_workspace_claimed_during_the_restore_is_refused_not_overwritten(
+    tmp_path, monkeypatch
+):
+    """A folder handed to another Agent mid-restore must stop the restore.
+
+    The plan is made from ``agents.json`` as it was when the restore started.  A
+    save that lands before the first write can hand that folder to somebody else,
+    and the restore must notice before it publishes - and put back what it wrote.
+    """
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "agents.json").write_text(
+        json.dumps({"global": {"instance_id": "HERE"}, "agents": []}), encoding="utf-8"
+    )
+    package = _copy_into(home, Path(report["path"]))
+
+    claimed = {"done": False}
+    real_write = hashibackup._write_atomic
+
+    def claim_then_write(target_path, payload, staging, index):
+        if not claimed["done"]:
+            claimed["done"] = True
+            document = read_config_json(home / "agents.json")
+            document_payload = dict(document)
+            document_payload["agents"] = [
+                *document_payload["agents"],
+                {"name": "beta", "workspace_dir": "workspaces/alpha"},
+            ]
+            write_agent_config_json(
+                home / "agents.json", document_payload, expected_revision=document.revision
+            )
+            _write(home / "workspaces" / "alpha" / "agent.md", "# beta persona\n")
+        return real_write(target_path, payload, staging, index)
+
+    monkeypatch.setattr(hashibackup, "_write_atomic", claim_then_write)
+
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, package)
+
+    assert caught.value.code == "hashibackup_restore_conflict"
+    assert "changed hands" in caught.value.message and "beta" in caught.value.message
+    workspace = home / "workspaces" / "alpha"
+    assert (workspace / "agent.md").read_bytes() == b"# beta persona\n", "beta keeps its folder"
+    assert not (workspace / "bridge_memory.sqlite").exists(), "nothing of alpha is left behind"
+    config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
+    assert [record["name"] for record in config["agents"]] == ["beta"]
+
+
+def test_a_rollback_never_overwrites_what_somebody_else_wrote_meanwhile(
+    tmp_path, monkeypatch
+):
+    """Going back must not clobber bytes another writer put there after us."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "agents.json").write_text(
+        json.dumps({"global": {"instance_id": "HERE"}, "agents": []}), encoding="utf-8"
+    )
+    package = _copy_into(home, Path(report["path"]))
+
+    calls = {"count": 0}
+    real_write = hashibackup._write_atomic
+
+    def claim_then_write(target_path, payload, staging, index):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            document = read_config_json(home / "agents.json")
+            document_payload = dict(document)
+            document_payload["agents"] = [
+                *document_payload["agents"],
+                {"name": "beta", "workspace_dir": "workspaces/alpha"},
+            ]
+            write_agent_config_json(
+                home / "agents.json", document_payload, expected_revision=document.revision
+            )
+        elif calls["count"] == 2:
+            # beta saves again over the file this restore just wrote.
+            _write(home / "workspaces" / "alpha" / "agent.md", "# beta persona v2\n")
+        return real_write(target_path, payload, staging, index)
+
+    monkeypatch.setattr(hashibackup, "_write_atomic", claim_then_write)
+
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, package)
+
+    assert caught.value.code == "hashibackup_restore_partial"
+    assert "agent.md" in caught.value.message
+    assert (
+        home / "workspaces" / "alpha" / "agent.md"
+    ).read_bytes() == b"# beta persona v2\n", "beta's newer bytes are kept"
+
+
+def test_a_restore_leaves_only_the_packages_memory_behind(tmp_path):
+    """Effective memory equals the package; what it does not carry is kept, not deleted."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    workspace = home / "workspaces" / "alpha"
+    _write(workspace / "agent.md", "# live persona\n")
+    _make_database(workspace / "bridge_memory.sqlite", "live memory")
+    _write(workspace / "memory" / "memory_plus_index.json", '{"added_after": true}')
+    _write(workspace / "memory" / "memory_plus_wiki" / "later.md", "# after the backup\n")
+    _write(workspace / "memory" / "memory_plus_diagnostics.jsonl", "{}\n")
+    _write(workspace / "habits" / "h9.json", '{"id": "h9"}')
+    package = _copy_into(home, Path(report["path"]))
+
+    restored = hashibackup.restore_package(home, package)
+
+    assert _notes(workspace / "bridge_memory.sqlite") == ["alpha remembers this"]
+    assert (workspace / "memory" / "memory_plus_wiki" / "topic.md").is_file()
+    assert not (workspace / "memory" / "memory_plus_wiki" / "later.md").exists()
+    assert not (workspace / "memory" / "memory_plus_index.json").exists()
+    assert (workspace / "habits" / "h1.json").is_file()
+    assert not (workspace / "habits" / "h9.json").exists()
+    # A runtime artefact outside the package scope is not memory: leave it alone.
+    assert (workspace / "memory" / "memory_plus_diagnostics.jsonl").is_file()
+
+    kept = [
+        path
+        for path in hashibackup.backup_dir(home).iterdir()
+        if path.name.startswith("replaced-")
+    ]
+    assert len(kept) == 1, "the files taken out of the workspace are kept"
+    assert (kept[0] / "alpha" / "memory" / "memory_plus_wiki" / "later.md").read_text(
+        encoding="utf-8"
+    ) == "# after the backup\n"
+    assert (kept[0] / "alpha" / "habits" / "h9.json").is_file()
+    assert any("kept in" in note for note in restored["notes"])
+
+
+def test_a_failed_restore_puts_the_moved_aside_memory_back(tmp_path, monkeypatch):
+    """Memory taken out of the workspace is rolled back with everything else."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    workspace = home / "workspaces" / "alpha"
+    _write(workspace / "memory" / "memory_plus_wiki" / "later.md", "# after the backup\n")
+    _write(workspace / "habits" / "h9.json", '{"id": "h9"}')
+    package = _copy_into(home, Path(report["path"]))
+
+    def refuse(*args, **kwargs):
+        raise hashibackup.BackupError("hashibackup_restore_failed", "publish went away")
+
+    monkeypatch.setattr(hashibackup, "_publish_restored_records", refuse)
+
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, package)
+
+    assert caught.value.code == "hashibackup_restore_failed"
+    assert (
+        workspace / "memory" / "memory_plus_wiki" / "later.md"
+    ).read_text(encoding="utf-8") == "# after the backup\n"
+    assert (workspace / "habits" / "h9.json").is_file()
+    assert not (workspace / "agent.md").exists()
+    assert not [
+        path
+        for path in hashibackup.backup_dir(home).iterdir()
+        if path.name.startswith("replaced-")
+    ], "a rollback that worked leaves no kept folder behind"
+
+
 # --------------------------------------------------------------------------- #
 # Usage
 # --------------------------------------------------------------------------- #

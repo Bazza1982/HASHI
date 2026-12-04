@@ -75,6 +75,13 @@ AGENT_FILES = (
 HABITS_PREFIX = "habits"
 MEMORY_WIKI_PREFIX = "memory/memory_plus_wiki"
 
+#: Everything that makes up an Agent's *memory*, as opposed to this machine's
+#: settings.  A restore makes the effective memory equal to the package's copy,
+#: so an in-scope file the package does not carry is moved aside - never
+#: deleted - instead of being left to mix with the restored memory.
+MEMORY_FILES = ("bridge_memory.sqlite", "memory_index.sqlite")
+MEMORY_FOLDERS = ("memory", HABITS_PREFIX)
+
 #: Databases are read through SQLite itself.  ``read_bytes`` on a live WAL
 #: database returns the last checkpoint and silently drops every row committed
 #: after it, so a package that looked complete restored as an older memory.
@@ -314,6 +321,39 @@ def _relative_under(root: Path, path: Path) -> str | None:
         return path.relative_to(root).as_posix()
     except ValueError:
         return None
+
+
+def _memory_entries(workspace: Path) -> Iterable[str]:
+    """Relative paths of the memory files on disk that a package can carry."""
+
+    for name in MEMORY_FILES:
+        if (workspace / name).is_file():
+            yield name
+    for folder in MEMORY_FOLDERS:
+        base = workspace / folder
+        if not base.is_dir():
+            continue
+        for path in sorted(p for p in base.rglob("*") if p.is_file()):
+            relative = _relative_under(workspace, path)
+            if relative and allowed_relative_path(relative):
+                yield relative
+
+
+def _displace(target: Path, kept: Path) -> bool:
+    """Move one file out of a workspace, keeping it; ``False`` when it was gone."""
+
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(25):
+        try:
+            os.replace(target, kept)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            if attempt == 24:
+                raise
+            time.sleep(0.04)
+    return False
 
 
 def _add_file(
@@ -768,9 +808,18 @@ def _safe_target(workspace: Path, relative: str) -> Path:
 
 
 def _write_atomic(target: Path, payload: bytes, staging: Path, index: int) -> None:
+    """Write beside the target, keeping a copy of whatever is there right now.
+
+    The copy is taken here, immediately before the swap, rather than when the
+    restore planned its work: a file that appeared in the meantime (another
+    Agent handed this folder) must still be recoverable if the restore stops.
+    """
+
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = staging / f"new-{index}"
     temporary.write_bytes(payload)
+    if target.exists():
+        shutil.copy2(target, staging / f"old-{index}")
     os.replace(temporary, target)
 
 
@@ -842,6 +891,40 @@ def _plan_landing(
     return plan
 
 
+def _landing_drift(
+    entries: Iterable[Mapping[str, Any]],
+    landing: Mapping[str, tuple[str, str | None]],
+    existing: Mapping[str, Any] | None,
+    home: Path,
+) -> tuple[str, str] | None:
+    """The planned folder the instance no longer hands over, and its successor.
+
+    ``agents.json`` is the only thing that says which Agent owns a folder, and a
+    save that lands while the restore runs can hand a planned folder to somebody
+    else.  Re-planning against the document just read is what turns that into a
+    refusal instead of one Agent silently landing on another.
+    """
+
+    fresh = _plan_landing(entries, existing, home)
+    for key, (label, _owner) in landing.items():
+        current = fresh.get(key, (label, None))[0]
+        if current.casefold() != label.casefold():
+            return label, current
+    return None
+
+
+def _folder_owner(existing: Mapping[str, Any] | None, folder: str, home: Path) -> str:
+    """The Agent this instance gives ``folder`` to, if any."""
+
+    records = existing.get("agents") if isinstance(existing, Mapping) else None
+    for record in records or []:
+        if not isinstance(record, Mapping):
+            continue
+        if resolve_agent_workspace(record, home)[1].casefold() == folder.casefold():
+            return str(record.get("name") or "").strip()
+    return ""
+
+
 def restore_package(
     bridge_home: Path | str,
     package: Path | str,
@@ -900,6 +983,9 @@ def restore_package(
     staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=str(staging_root)))
     created: list[Path] = []
     replaced: list[tuple[Path, Path]] = []
+    written: dict[Path, str] = {}
+    set_aside: list[tuple[Path, Path]] = []
+    stale_root: Path | None = None
     pending: list[tuple[str, dict[str, Any]]] = []
     report_agents: list[dict[str, Any]] = []
     keep_staging = False
@@ -942,22 +1028,53 @@ def restore_package(
                     raise BackupError(
                         "hashibackup_password", f"Cannot decrypt {arcname}: {exc}"
                     ) from exc
+                digest = _sha256(payload)
                 expected = str(file_entry.get("sha256") or "")
-                if expected and _sha256(payload) != expected:
+                if expected and digest != expected:
                     raise BackupError(
                         "hashibackup_package_invalid",
                         f"{arcname} does not match its manifest checksum",
                     )
 
-                if target.exists():
-                    backup_copy = staging / f"old-{index}"
-                    shutil.copy2(target, backup_copy)
+                index += 1
+                _write_atomic(target, payload, staging, index)
+                written[target] = digest
+                backup_copy = staging / f"old-{index}"
+                if backup_copy.exists():
                     replaced.append((target, backup_copy))
                 else:
                     created.append(target)
-                index += 1
-                _write_atomic(target, payload, staging, index)
                 restored.append(relative)
+
+            packaged_files = {
+                canonical
+                for canonical in (
+                    allowed_relative_path(str(item.get("path") or ""))
+                    for item in entry.get("files") or []
+                    if isinstance(item, Mapping)
+                )
+                if canonical
+            }
+            stale = [
+                relative
+                for relative in _memory_entries(workspace)
+                if relative not in packaged_files
+            ]
+            if stale:
+                if stale_root is None:
+                    stale_root = Path(
+                        tempfile.mkdtemp(prefix="replaced-", dir=str(staging_root))
+                    )
+                for relative in stale:
+                    _displace(workspace / relative, stale_root / workspace_name / relative)
+                    set_aside.append(
+                        (workspace / relative, stale_root / workspace_name / relative)
+                    )
+                notes.append(
+                    f"{name}: {len(stale)} memory file(s) the package does not carry "
+                    f"were moved out of workspaces/{workspace_name} and kept in "
+                    f"{stale_root}; the restored memory is the package's copy."
+                )
 
             if record:
                 packaged = dict(record)
@@ -976,7 +1093,9 @@ def restore_package(
 
         if pending:
             config_path.parent.mkdir(parents=True, exist_ok=True)
-            added, repointed = _publish_restored_records(config_path, pending)
+            added, repointed = _publish_restored_records(
+                config_path, pending, entries=entries, landing=landing, home=home
+            )
             for row in report_agents:
                 row["config"] = "added" if row["name"] in added else "updated"
             for agent_name in added:
@@ -997,12 +1116,16 @@ def restore_package(
             detail=str(staging),
         ) from exc
     except (BackupError, OSError, KeyError, zipfile.BadZipFile) as exc:
-        unrecovered = _rollback(replaced, created)
+        unrecovered = _rollback(replaced, created, written, set_aside)
         if unrecovered:
             # The instance is *not* back to its previous state.  Keep the copies
             # of what was replaced and say which files are still restored.
             keep_staging = True
             raise _partial_restore_error(unrecovered, staging) from exc
+        if stale_root is not None:
+            # Everything was put back; the kept copies are copies of files that
+            # are in place again, so the folder has nothing left to hold.
+            shutil.rmtree(stale_root, ignore_errors=True)
         if isinstance(exc, BackupError):
             raise
         if isinstance(exc, PermissionError):
@@ -1076,6 +1199,9 @@ def _publish_restored_records(
     config_path: Path,
     pending: list[tuple[str, dict[str, Any]]],
     *,
+    entries: Iterable[Mapping[str, Any]] = (),
+    landing: Mapping[str, tuple[str, str | None]] | None = None,
+    home: Path | None = None,
     attempts: int = 5,
 ) -> tuple[list[str], list[str]]:
     """Merge restored records into ``agents.json`` through the PAO publisher.
@@ -1094,6 +1220,20 @@ def _publish_restored_records(
         else:
             payload = {"global": {}, "agents": []}
             expected = None
+        if landing and home is not None:
+            drift = _landing_drift(entries, landing, payload, home)
+            if drift is not None:
+                planned, current = drift
+                owner = _folder_owner(payload, planned, home)
+                who = f"; it belongs to {owner} here" if owner else ""
+                raise BackupError(
+                    "hashibackup_restore_conflict",
+                    f"workspaces/{planned} changed hands while the restore was "
+                    f"running{who}, and this instance now assigns workspaces/{current}. "
+                    "The restore stopped and put back what it had written instead of "
+                    "writing into another Agent's folder.",
+                    detail=str(config_path),
+                )
         records = payload.get("agents")
         records = records if isinstance(records, list) else []
         added: list[str] = []
@@ -1172,20 +1312,52 @@ def _partial_restore_error(unrecovered: list[str], staging: Path) -> BackupError
 
 
 def _rollback(
-    replaced: Iterable[tuple[Path, Path]], created: Iterable[Path]
+    replaced: Iterable[tuple[Path, Path]],
+    created: Iterable[Path],
+    written: Mapping[Path, str] | None = None,
+    displaced: Iterable[tuple[Path, Path]] = (),
 ) -> list[str]:
-    """Put every already-replaced file back; return the ones that would not go."""
+    """Put every already-replaced file back; return the ones that would not go.
 
+    A file whose bytes are no longer the ones this restore wrote belongs to
+    somebody else now: it is left alone and named, never overwritten.
+    """
+
+    ours = written or {}
     unrecovered: list[str] = []
     for target, backup_copy in reversed(list(replaced)):
+        if not _still_ours(target, ours):
+            unrecovered.append(str(target))
+            continue
         if not _replace_with_retry(backup_copy, target):
             unrecovered.append(str(target))
     for path in created:
         try:
-            path.unlink(missing_ok=True)
+            path.read_bytes()
+        except FileNotFoundError:
+            continue
         except OSError:
             unrecovered.append(str(path))
+            continue
+        if not _still_ours(path, ours):
+            unrecovered.append(str(path))
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            unrecovered.append(str(path))
+    for original, kept in displaced:
+        if kept.exists() and not _replace_with_retry(kept, original):
+            unrecovered.append(str(original))
     return unrecovered
+
+
+def _still_ours(target: Path, written: Mapping[Path, str]) -> bool:
+    try:
+        payload = target.read_bytes()
+    except OSError:
+        return False
+    return written.get(target) == _sha256(payload)
 
 
 def human_size(value: Any) -> str:
