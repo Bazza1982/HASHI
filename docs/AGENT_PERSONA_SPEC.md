@@ -97,8 +97,11 @@ authoritative exactly as written — startup never repairs its trailing newline,
 so a read-only document cannot fail its own Agent. A legacy `system_md` that
 conflicts with an existing canonical `agent.md` leaves both documents on disk
 and isolates that Agent only, because choosing between them needs a human
-decision. A row without a usable `name` is isolated under the placeholder the
-loading loop derives (`agent-<index>`), and the directory skips it instead of
-raising, so the healthy Agents keep their directory view. A malformed entry
+decision. A row without a usable `name` (missing, non-string, or blank) is
+isolated under its row position (`agents[<index>]`), and the directory skips it
+instead of raising, so the healthy Agents keep their directory view. Isolation
+is tracked by row position rather than by name, so a bad row can never shadow a
+healthy Agent that happens to be called `agent-1` (or `"42"` for a numeric
+name). A malformed entry
 inside `agent_capabilities.json` is skipped instead of costing the whole
 directory.

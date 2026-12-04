@@ -353,9 +353,11 @@ def test_a_row_without_a_usable_name_is_isolated_and_the_directory_survives(tmp_
     _, agents, _ = manager.load()
 
     assert [config.name for config in agents] == ["healthy"]
-    # The row is reported under the same placeholder the loading loop derives.
-    assert [name for name, _reason in manager.isolated_agents] == ["agent-1"]
-    reason = dict(manager.isolated_agents)["agent-1"]
+    # The row is reported under its position, never under a placeholder that a
+    # healthy Agent could share.
+    assert [label for label, _reason in manager.isolated_agents] == ["agents[1]"]
+    assert manager.isolated_rows == {1}
+    reason = dict(manager.isolated_agents)["agents[1]"]
     assert reason.startswith("agent_config_invalid")
     assert "no usable name" in reason
 
@@ -416,3 +418,78 @@ def test_a_malformed_capability_entry_keeps_the_directory_usable(tmp_path, caplo
     assert directory.agent_exists("healthy") is True
     assert directory.get_capability("healthy")["can_talk_to"] == ["luna"]
     assert "Ignoring malformed agent capability entry" in caplog.text
+
+def test_a_nameless_row_cannot_shadow_a_healthy_agent_with_the_placeholder_name(
+    tmp_path, monkeypatch
+):
+    """Isolation is keyed by row position, never by the placeholder label.
+
+    The nameless row used to be reported as ``agent-<index>``; whenever a
+    healthy Agent carried exactly that name, the loading loop dropped the healthy
+    Agent and startup reported every Agent as isolated.
+    """
+
+    _workspace(tmp_path, "agent-1", _pcm_document())
+    _workspace(tmp_path, "broken", _pcm_document())
+    nameless = _agent_row("broken")
+    del nameless["name"]
+    config_path, secrets_path = _write_config(
+        tmp_path, [_agent_row("agent-1"), nameless]
+    )
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert [config.name for config in agents] == ["agent-1"]
+    assert manager.isolated_rows == {1}
+    assert [label for label, _reason in manager.isolated_agents] == ["agents[1]"]
+
+    from orchestrator.startup_manager import StartupManager
+
+    captured = {}
+
+    async def _capture(self, names, global_cfg, wa_cfg, skipped, inactive, isolated=()):
+        captured["names"] = list(names)
+        captured["isolated"] = list(isolated)
+
+    monkeypatch.setattr(StartupManager, "_run_startup_banner", _capture)
+    kernel = SimpleNamespace(
+        selected_agents=None,
+        _allow_empty_start=False,
+        runtimes=[object()],
+        startup_status={},
+        isolated_agents=list(manager.isolated_agents),
+        _check_backend_availability=lambda *args, **kwargs: {},
+        _partition_agents_by_availability=lambda configs, status: (list(configs), []),
+        _load_whatsapp_cfg=lambda: ({}, {}),
+    )
+    ok, _wa_cfg = asyncio.run(
+        StartupManager(kernel, None).start_initial_agents(None, agents, {})
+    )
+
+    assert ok is True
+    # The healthy ``agent-1`` is still offered to the banner; only the bad row is
+    # reported, under its own identity.
+    assert captured["names"] == ["agent-1", "agents[1]"]
+    assert [label for label, _reason in captured["isolated"]] == ["agents[1]"]
+    assert captured["isolated"][0][1].startswith("agent_config_invalid")
+    assert "no usable name" in captured["isolated"][0][1]
+
+
+def test_a_numeric_row_name_cannot_shadow_the_agent_it_stringifies_to(tmp_path):
+    """A non-string ``name`` must not be reported as the string it becomes."""
+
+    _workspace(tmp_path, "42", _pcm_document())
+    _workspace(tmp_path, "numeric", _pcm_document())
+    numeric = _agent_row("numeric")
+    numeric["name"] = 42
+    config_path, secrets_path = _write_config(tmp_path, [_agent_row("42"), numeric])
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert [config.name for config in agents] == ["42"]
+    assert manager.isolated_rows == {1}
+    assert [label for label, _reason in manager.isolated_agents] == ["agents[1]"]
+    reason = dict(manager.isolated_agents)["agents[1]"]
+    assert "no usable name (int)" in reason
