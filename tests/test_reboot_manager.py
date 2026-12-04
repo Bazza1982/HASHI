@@ -2663,3 +2663,80 @@ async def test_cancelling_after_the_route_swap_keeps_the_committed_routes():
     assert record["workers"]["zelda"]["online"] is True
     assert record["workers"]["zelda"]["state"] == "online_new"
     assert record["workers"]["zelda"]["new_pid"] == candidates["zelda"].pid
+
+
+@pytest.mark.asyncio
+async def test_a_committed_cancellation_still_publishes_the_served_generation():
+    kernel = _Kernel(names=("zelda", "sunny"))
+    candidates = kernel.queue_generation("x", activation_error_for="sunny")
+    cleanup_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hanging_shutdown(*, force=True):
+        candidates["sunny"].shutdown_calls += 1
+        candidates["sunny"].process.alive = False
+        cleanup_started.set()
+        await release.wait()
+
+    candidates["sunny"].shutdown = hanging_shutdown
+
+    served_generation = candidates["zelda"].generation.manifest.generation_id
+    published: list[dict] = []
+
+    def publish_generation_state():
+        # The real supervisor persists the recovery snapshot with the generation
+        # the routes serve; the test keeps that entry point and records it.
+        kernel.function_generation = {"generation_id": served_generation}
+        published.append(dict(kernel.function_generation))
+
+    kernel.function_workers.publish_generation_state = publish_generation_state
+
+    adoptions: list[tuple[list[str], bool]] = []
+
+    async def activate_committed_connectors(
+        agent_name=None, *, refresh_configuration=False
+    ):
+        adoptions.append((list(agent_name or []), refresh_configuration))
+
+    kernel.function_workers.activate_committed_connectors = (
+        activate_committed_connectors
+    )
+
+    manager = RebootManager(kernel, None)
+    task = asyncio.create_task(
+        manager.hot_restart({"mode": "group", "targets": ["zelda", "sunny"]})
+    )
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+        task.cancel()
+        done, _pending = await asyncio.wait({task}, timeout=5)
+        if task in done:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+    # The cancellation landed after the route exchange, so the cutover is
+    # committed: the recovery snapshot must carry the generation the routes
+    # serve, otherwise the next crash recovery starts from a stale artifact.
+    assert published == [{"generation_id": served_generation}]
+    assert kernel.function_generation["generation_id"] == served_generation
+    # The committed Worker also gets its connector hand-over exactly once.
+    assert adoptions == [(["zelda"], True)]
+
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert candidates["zelda"].shutdown_calls == 0
+    # The interrupted teardown was retried in the background; it never blocks.
+    assert candidates["sunny"].shutdown_calls >= 1
+
+    record = manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record.get("restored") is not True
+    assert record["status"] == "succeeded"
+    assert record["generations"] == {"zelda": served_generation}
+    assert "cutover_interrupted_after_commit" in record["warnings"]

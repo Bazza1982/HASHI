@@ -163,6 +163,15 @@ cancelled reboot keeps the new Workers alive, disposes only the candidates that
 never took a route, and stores the committed receipt with the
 `cutover_interrupted_after_commit` warning instead of claiming a rollback.
 
+A committed cancellation also finishes the post-commit steps the uninterrupted
+path performs: the generation publication that writes the recovery snapshot
+(`function-topology.json`) carries the generation the routes now serve, the
+topology is scheduled, and the committed Workers are handed their connectors.
+Cancelling the leftover teardown therefore never leaves crash recovery pointing
+at a stale artifact reference. A failed publication is reported as
+`generation_state_publish_failed`, a deferred connector hand-over as
+`connector_activation_deferred`; neither can roll the commit back.
+
 Readiness is a Worker lifecycle check, not a provider/model conversation probe.
 A failure publishing diagnostics after route commit must not destroy the new
 Workers or report a rollback. Gate waiting is bounded by the existing Worker

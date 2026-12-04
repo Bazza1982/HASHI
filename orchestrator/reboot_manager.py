@@ -4170,6 +4170,66 @@ class RebootManager:
         pending.add(task)
         task.add_done_callback(pending.discard)
 
+    async def _complete_committed_cutover(
+        self, active, activation, warnings: list[str]
+    ) -> None:
+        """Publish what the committed routes serve and hand connectors over.
+
+        Shared by the uninterrupted path and by a cancellation that lands after
+        the route exchange. A committed cutover must leave the recovery snapshot
+        on the generation the routes actually serve; skipping it would make the
+        next crash recovery start from a stale artifact reference, and the
+        connectors would never be granted the committed Workers.
+        """
+        try:
+            self._publish_generation_state()
+        except Exception as exc:
+            warnings.append("generation_state_publish_failed")
+            main_logger.exception(
+                "Function Worker generation state publication failed after commit: %s",
+                exc,
+            )
+            bridge_logger.exception(
+                "Function Worker generation state publication failed after commit: %s",
+                exc,
+            )
+        try:
+            self.kernel.function_workers.schedule_topology()
+        except Exception:
+            warnings.append("topology_publish_failed")
+            bridge_logger.exception("Topology notification failed after reboot commit")
+        try:
+            # Connector recovery follows the committed route as a separate,
+            # non-blocking lifecycle action. Topology publication remains pure.
+            activate_committed = getattr(
+                self.kernel.function_workers,
+                "activate_committed_connectors",
+                None,
+            )
+            activate_workers = getattr(
+                self.kernel.function_workers,
+                "activate_worker_connectors",
+                None,
+            )
+            if callable(activate_committed):
+                await activate_committed(
+                    active,
+                    refresh_configuration=True,
+                )
+            elif callable(activate_workers):
+                activate_workers(active)
+        except Exception:
+            warnings.append("connector_activation_deferred")
+            bridge_logger.exception(
+                "Worker connector activation was deferred after reboot commit"
+            )
+        if any(
+            bool(activation[name].get("telegram_bot_fingerprint"))
+            and not bool(activation[name].get("telegram_connected"))
+            for name in active
+        ):
+            warnings.append("connectors_unavailable")
+
     async def _perform_restart(self, restart, record) -> bool:
         mode = str(restart.get("mode") or "same")
         try:
@@ -4402,6 +4462,13 @@ class RebootManager:
                 # A cancelled teardown must not block on the hung call that was
                 # interrupted; leftover candidates are disposed in the background.
                 self._dispose_unadopted_candidates(candidates, activation, kept)
+                warnings = ["cutover_interrupted_after_commit"]
+                # The routes are committed, so the cancelled cutover still owes
+                # the recovery snapshot and the connector hand-over the
+                # uninterrupted path performs.
+                await self._complete_committed_cutover(
+                    active, activation, warnings
+                )
                 evidence = dict(
                     zip(
                         active,
@@ -4426,7 +4493,6 @@ class RebootManager:
                 self.kernel.function_workers.retire_workers(
                     [old_clients[name] for name in active]
                 )
-                warnings = ["cutover_interrupted_after_commit"]
                 if any(item.get("old_exited") is False for item in evidence.values()):
                     warnings.append("old_worker_exit_pending")
                 if kept:
@@ -4507,62 +4573,15 @@ class RebootManager:
             bridge_logger.exception("Reboot commit receipt write failed")
 
         # The route-pointer exchange above is the transaction commit point.
-        # Diagnostic publication cannot turn a completed commit into a false
-        # rollback after active handles already reference the new Workers.
+        # Publication cannot turn a completed commit into a false rollback
+        # after active handles already reference the new Workers.
         warnings: list[str] = []
-        try:
-            self._publish_generation_state()
-        except Exception as exc:
-            warnings.append("generation_state_publish_failed")
-            main_logger.exception(
-                "Function Worker generation state publication failed after commit: %s",
-                exc,
-            )
-            bridge_logger.exception(
-                "Function Worker generation state publication failed after commit: %s",
-                exc,
-            )
-        try:
-            self.kernel.function_workers.schedule_topology()
-        except Exception:
-            warnings.append("topology_publish_failed")
-            bridge_logger.exception("Topology notification failed after reboot commit")
-        try:
-            # Connector recovery follows the committed route as a separate,
-            # non-blocking lifecycle action. Topology publication remains pure.
-            activate_committed = getattr(
-                self.kernel.function_workers,
-                "activate_committed_connectors",
-                None,
-            )
-            activate_workers = getattr(
-                self.kernel.function_workers,
-                "activate_worker_connectors",
-                None,
-            )
-            if callable(activate_committed):
-                await activate_committed(
-                    active,
-                    refresh_configuration=True,
-                )
-            elif callable(activate_workers):
-                activate_workers(active)
-        except Exception:
-            warnings.append("connector_activation_deferred")
-            bridge_logger.exception(
-                "Worker connector activation was deferred after reboot commit"
-            )
+        await self._complete_committed_cutover(active, activation, warnings)
         # All old routes are fenced and every old Worker is QUIESCED. Their
         # bounded teardown is owned by the supervisor, outside local readiness.
         self.kernel.function_workers.retire_workers(
             [old_clients[name] for name in active]
         )
-        if any(
-            bool(activation[name].get("telegram_bot_fingerprint"))
-            and not bool(activation[name].get("telegram_connected"))
-            for name in active
-        ):
-            warnings.append("connectors_unavailable")
         if cleanup_failures:
             warnings.append("candidate_cleanup_failed")
         if kept:
