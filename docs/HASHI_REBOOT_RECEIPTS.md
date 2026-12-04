@@ -199,6 +199,16 @@ generation therefore completes with the Agents that can serve, and every later
 replacement carries `serving_agents`, so its rollback is decided by this
 generation and leaves the previous one serving.
 
+A candidate that comes up with no Worker at all follows the same boundary.
+Against a baseline of its own it really failed and is rolled back, because that
+rollback names only the Agents that served. An older handoff offers nothing to
+judge it by and nothing that could be rolled back onto: failing it would end as
+`replacement and rollback failed` with `active: None`, which is how an instance
+disappears. Such a candidate therefore starts in a degraded state instead,
+reporting `agent_startup_failed` and `agent_restore_partial`; its Agents stay in
+the retry set, the instance keeps running with the rest of the startup intact,
+and the previous release can still be adopted again once the cause is fixed.
+
 Cancellation follows the same boundary. Once the route exchange has happened, a
 cancelled reboot keeps the new Workers alive, disposes only the candidates that
 never took a route, and stores the committed receipt with the

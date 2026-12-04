@@ -210,6 +210,22 @@ class RuntimeAppHost:
         if "agents" in handoff:
             self.app._allow_empty_start = not handoff["agents"]
             self.app.selected_agents = set(handoff["agents"])
+            # A handover written by an older generation carries no serving
+            # baseline, so nothing in it can fail this candidate (see the
+            # activation checks below) - and it cannot be rolled back onto
+            # either: that rollback is executed by the generation that wrote
+            # the list, which requires every Agent of it to come back and
+            # cannot be made tolerant from this side. A candidate that then
+            # fails to start a single Worker ends as "replacement and rollback
+            # failed" with no active generation left at all: that is the
+            # reported incident. Until this generation writes its own
+            # baseline, keep the instance alive in a degraded state - the
+            # startup reports what is missing and the Agents stay in the retry
+            # set - so the previous release can still be adopted again.
+            self.app._tolerate_start_without_workers = bool(
+                getattr(self.app, "_shared_replacement_candidate", False)
+                and handoff.get("serving_agents") is None
+            )
         self.app._handoff_offsets = handoff.get("telegram_offsets", {})
         self.app._handoff_bot_offsets = handoff.get("telegram_bot_offsets", {})
         if self.bootstrap.get("recovery"):

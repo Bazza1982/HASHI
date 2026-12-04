@@ -847,3 +847,149 @@ async def test_a_first_adoption_never_rolls_back_onto_the_older_generation(
     # Nothing came back, and that is reported instead of killing the instance.
     assert _codes(candidate_app) == ["agent_restore_partial"]
     assert candidate_app.selected_agents == {"alpha", "beta"}
+
+
+class _AgentConfig:
+    """Only the fields the startup manager reads from a config row."""
+
+    def __init__(self, name: str, active: bool = True) -> None:
+        self.name = name
+        self.is_active = active
+
+
+def _startup_kernel(*, tolerate: bool):
+    """A kernel whose backend checks pass but whose Workers never come up."""
+
+    async def run():  # pragma: no cover - only the agent start path is driven
+        await asyncio.Event().wait()
+
+    return SimpleNamespace(
+        selected_agents=None,
+        isolated_agents=(),
+        runtimes=[],
+        startup_status={"agent_states": {}, "issues": []},
+        _allow_empty_start=False,
+        _tolerate_start_without_workers=tolerate,
+        _check_backend_availability=lambda *args, **kwargs: {},
+        _partition_agents_by_availability=lambda configs, status: (list(configs), []),
+        _load_whatsapp_cfg=lambda: ({}, {}),
+        run=run,
+    )
+
+
+def _startup_manager(kernel, monkeypatch):
+    from orchestrator.startup_manager import StartupManager
+
+    async def no_banner(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(StartupManager, "_show_startup_header", lambda *a, **k: None)
+    monkeypatch.setattr(StartupManager, "_run_startup_banner", no_banner)
+    return StartupManager(kernel, console_handler=None)
+
+
+@pytest.mark.asyncio
+async def test_an_older_handoff_tolerates_a_replacement_that_starts_no_worker(monkeypatch):
+    """A first adoption that comes up empty keeps the instance instead of dying.
+
+    Failing this candidate hands the old handoff back to the generation that
+    wrote it, whose restore requires every Agent of that list and then fails on
+    an Agent that was already gone: no active generation is left at all. The
+    real startup manager must therefore report the empty start and let the
+    replacement continue in a degraded state.
+    """
+
+    kernel = _startup_kernel(tolerate=True)
+    manager = _startup_manager(kernel, monkeypatch)
+
+    ok, _ = await manager.start_initial_agents(
+        SimpleNamespace(), [_AgentConfig("alpha")], {}
+    )
+
+    assert ok is True
+    assert kernel.runtimes == []
+
+
+@pytest.mark.asyncio
+async def test_a_trusted_baseline_still_fails_when_no_worker_starts(monkeypatch):
+    """This generation's own baseline keeps the strict rule.
+
+    Its rollback names only the Agents that served and is executed by this
+    code, so a candidate that starts nobody really failed and must be rolled
+    back instead of being adopted empty.
+    """
+
+    kernel = _startup_kernel(tolerate=False)
+    manager = _startup_manager(kernel, monkeypatch)
+
+    ok, _ = await manager.start_initial_agents(
+        SimpleNamespace(), [_AgentConfig("alpha")], {}
+    )
+
+    assert ok is False
+
+
+@pytest.mark.asyncio
+async def test_only_an_older_replacement_handoff_tolerates_an_empty_start():
+    """The tolerance is scoped to the case it protects."""
+
+    cases = [
+        ({"agents": ["alpha", "beta"]}, True, True),
+        ({"agents": ["alpha"], "serving_agents": []}, True, False),
+        ({"agents": ["alpha"]}, False, False),
+    ]
+    for handoff, replacement_candidate, expected in cases:
+        host, app = _host_with([], {"alpha": "failed"})
+        app._shared_replacement_candidate = replacement_candidate
+        try:
+            result = await _activate(host, dict(handoff))
+        finally:
+            await _stop_host(host)
+        assert app._tolerate_start_without_workers is expected, handoff
+        assert result["status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_a_first_adoption_that_starts_no_worker_commits_instead_of_dying(
+    tmp_path, monkeypatch
+):
+    """The whole first adoption: empty start, commit, no rollback attempted."""
+
+    candidate_host, candidate_app = _host_with(
+        [], {"alpha": "failed", "beta": "failed"}
+    )
+    candidate_app._shared_replacement_candidate = True
+
+    async def candidate_activate(handoff):
+        return await candidate_host.activate(handoff)
+
+    old = _CoreClient(101, _CorePeer(handoff={"agents": ["alpha", "beta"]}))
+    candidate = _CoreClient(202, _CorePeer(activate=candidate_activate))
+    restored = _CoreClient(303, _CorePeer())
+    kernel = _kernel_with(
+        tmp_path, monkeypatch, old=old, candidate=candidate, restored=restored
+    )
+    try:
+        assert (
+            await kernel.replace(
+                _generation(tmp_path, "candidate"), operation_id="d" * 32
+            )
+            is True
+        )
+    finally:
+        await _stop_host(candidate_host)
+
+    outcome = kernel.last_replacement_outcome
+    assert outcome["result"] == "committed"
+    assert outcome["rollback"] == {
+        "attempted": False,
+        "succeeded": True,
+        "mode": "not_required",
+    }
+    assert kernel.active is candidate
+    # The rollback the old generation would have run was never attempted...
+    assert "activate" not in restored.peer.calls
+    # ...and the instance is still there, reporting what did not come back.
+    assert candidate_app._tolerate_start_without_workers is True
+    assert candidate_app.selected_agents == {"alpha", "beta"}
+    assert _codes(candidate_app) == ["agent_restore_partial"]
