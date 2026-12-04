@@ -221,8 +221,11 @@ class RuntimeAppHost:
             if status.get("services_ready"):
                 if "agents" in handoff:
                     previous = set(handoff["agents"])
-                    missing = previous - {rt.name for rt in self.app.runtimes}
-                    if missing and not previous - missing:
+                    # A retained runtime object is not proof of a served Agent:
+                    # only a Worker that still answers counts as restored.
+                    serving = set(runtime_handoff.live_agent_names(self.app))
+                    missing = previous - serving
+                    if previous and not (previous & serving):
                         # Nothing from the pre-replacement baseline came back:
                         # the candidate really failed and must be rolled back.
                         raise RuntimeError(
@@ -259,9 +262,25 @@ class RuntimeAppHost:
             f"unavailable: {missing}"
         )
         LOGGER.warning(message)
-        # Count them so the replacement receipt reports a degraded outcome
-        # instead of claiming the instance is fully online.
-        status["failed_agents"] = int(status.get("failed_agents") or 0) + len(missing)
+        # One Agent is one failure: record it in the state map and recount, so an
+        # Agent the candidate already failed is not counted a second time.
+        states = status.get("agent_states")
+        if isinstance(states, dict):
+            added = [name for name in missing if name not in states]
+            for name in missing:
+                states[name] = "failed"
+            if added:
+                order = status.get("agent_order")
+                if isinstance(order, list):
+                    order.extend(name for name in added if name not in order)
+                status["total"] = int(status.get("total") or 0) + len(added)
+            status["failed_agents"] = sum(
+                1 for state in states.values() if state == "failed"
+            )
+        else:
+            status["failed_agents"] = int(status.get("failed_agents") or 0) + len(
+                missing
+            )
         issues = status.get("issues")
         if isinstance(issues, list) and not any(
             isinstance(issue, dict) and issue.get("code") == "agent_restore_partial"
@@ -515,7 +534,10 @@ class RuntimeAppHost:
             self._require_shared_drain_idle(app)
             await self._quiesce_runtimes(app)
             self._require_shared_drain_idle(app)
-            return runtime_handoff.snapshot(app)
+            # The replacement baseline is what actually served: an Agent whose
+            # Worker already exited keeps a handle and route but must not decide
+            # whether the candidate came back.
+            return runtime_handoff.snapshot(app, serving_only=True)
         except BaseException:
             await self.resume()
             raise

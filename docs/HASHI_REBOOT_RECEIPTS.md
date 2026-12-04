@@ -158,11 +158,21 @@ its own `kept` entry as `cleanup: <exception>: <message>` and summed up by the
 `candidate_cleanup_failed` warning, while every committed route keeps serving
 and the receipt reports the Worker that route points at now.
 
-The restore baseline is the set of Agents that were actually running before the
-handover, never the full configured list. A candidate that restores part of that
-set keeps every restored Agent serving and reports the rest through the
-`agent_restore_partial` warning issue, so one Agent that cannot come back is a
-local defect instead of a rollback onto the same defect. Only a candidate that
+The restore baseline is the set of Agents that were actually serving before the
+handover, never the full configured list and never the runtimes table either: a
+handle whose Worker already exited keeps its route so calls fail explicitly, but
+it was not serving and is not part of the baseline. Both ends use that same
+liveness test — the baseline built when the old Workers are quiesced and the
+check of what the candidate really serves — so a retained-but-dead handle can
+neither enter the baseline nor pass the candidate for ready. A crash-recovery
+checkpoint still lists every retained handle, so an Agent that had already failed
+before a crash is retried when the instance comes back.
+
+A candidate that restores part of that set keeps every restored Agent serving and
+reports the rest through the `agent_restore_partial` warning issue, so one Agent
+that cannot come back is a local defect instead of a rollback onto the same
+defect. Each missing Agent counts once: the startup state map records it as
+failed and the failure count is recomputed from that map. Only a candidate that
 restores none of the baseline is a failed replacement.
 
 Cancellation follows the same boundary. Once the route exchange has happened, a

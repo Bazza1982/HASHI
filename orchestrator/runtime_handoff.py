@@ -13,10 +13,65 @@ from orchestrator.telegram_delivery_state import telegram_bot_fingerprint
 LOGGER = logging.getLogger("BridgeU.Orchestrator")
 
 
-def snapshot(app) -> dict:
+def worker_is_serviceable(handle) -> bool:
+    """Whether this handle's Worker can still serve a request right now.
+
+    A handle outlives its Worker: when one exits the supervisor keeps the handle
+    and its route so in-flight calls fail explicitly. The runtimes table alone
+    therefore proves nothing about what was running, and a replacement must only
+    require what could actually serve before it started.
+    """
+
+    client = getattr(handle, "client", None)
+    if client is None:
+        # Non-Worker runtimes (standalone flexible Agents) keep today's answer.
+        return True
+    if bool(getattr(client, "closed", False)):
+        return False
+    process = getattr(client, "process", None)
+    is_alive = getattr(process, "is_alive", None)
+    if callable(is_alive):
+        try:
+            if not bool(is_alive()):
+                return False
+        except Exception:
+            return False
+    if getattr(handle, "_offline_error", None):
+        return False
+    return True
+
+
+def live_agent_names(app) -> list[str]:
+    """Names of the Agents whose Worker actually serves right now."""
+
+    return [
+        handle.name
+        for handle in getattr(app, "runtimes", ())
+        if worker_is_serviceable(handle)
+    ]
+
+
+def snapshot(app, *, serving_only: bool = False) -> dict:
+    """Handoff metadata for this shared process.
+
+    ``serving_only`` builds the hot-replacement baseline: only Agents whose
+    Worker still answered before the handover. A crash-recovery checkpoint keeps
+    every retained handle instead, so an Agent that had already failed before the
+    crash is still retried when the instance comes back.
+    """
+
     generations = {}
     agents = {}
     for handle in app.runtimes:
+        if serving_only and not worker_is_serviceable(handle):
+            # An offline Worker keeps its handle and route, but it was not
+            # serving: requiring the candidate to restore it would let one
+            # already-failed Agent decide the whole replacement.
+            LOGGER.warning(
+                "Agent %s has no live Worker; leaving it out of the replacement baseline",
+                getattr(handle, "name", "?"),
+            )
+            continue
         client = handle.client
         generation_id = client.generation_id
         agents[handle.name] = generation_id
