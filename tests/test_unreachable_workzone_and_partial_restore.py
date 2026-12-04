@@ -18,6 +18,8 @@ import pytest
 
 from orchestrator import runtime_handoff
 from orchestrator.function_worker_supervisor import AgentRuntimeHandle
+from orchestrator import kernel_process as kernel_module
+from orchestrator.kernel_process import KernelRuntime
 from orchestrator.runtime_app_host import RuntimeAppHost
 from orchestrator.workzone import (
     access_roots_for_workzones,
@@ -289,7 +291,7 @@ async def test_a_baseline_agent_whose_worker_is_gone_does_not_count_as_restored(
     host, _app = _host(runtimes=[_runtime("alpha", alive=False)])
 
     with pytest.raises(RuntimeError, match="replacement failed to restore agents"):
-        await _activate(host, {"agents": ["alpha"]})
+        await _activate(host, {"agents": ["alpha"], "serving_agents": ["alpha"]})
 
 
 @pytest.mark.asyncio
@@ -343,10 +345,14 @@ async def test_an_agent_that_was_down_before_is_not_a_restore_requirement():
 
 @pytest.mark.asyncio
 async def test_a_candidate_that_restores_nobody_still_fails():
+    # A baseline this generation recorded is trustworthy: nothing back is a
+    # failed candidate, and this generation's rollback can act on it.
     host, _app = _host(runtimes=[])
 
     with pytest.raises(RuntimeError, match="replacement failed to restore agents"):
-        await _activate(host, {"agents": ["alpha", "beta"]})
+        await _activate(
+            host, {"agents": ["alpha", "beta"], "serving_agents": ["alpha", "beta"]}
+        )
 
 
 @pytest.mark.parametrize(
@@ -436,7 +442,7 @@ async def test_a_candidate_worker_that_cannot_serve_has_not_restored_its_agent(w
     host, _app = _host(runtimes=[_runtime("alpha", **worker)])
 
     with pytest.raises(RuntimeError, match="replacement failed to restore agents"):
-        await _activate(host, {"agents": ["alpha"]})
+        await _activate(host, {"agents": ["alpha"], "serving_agents": ["alpha"]})
 
 
 @pytest.mark.asyncio
@@ -445,7 +451,7 @@ async def test_a_candidate_worker_that_serves_counts_as_restored():
         runtimes=[_runtime("alpha", phase="ACTIVE", accepting=True, backend_ready=True)]
     )
 
-    result = await _activate(host, {"agents": ["alpha"]})
+    result = await _activate(host, {"agents": ["alpha"], "serving_agents": ["alpha"]})
 
     assert result["status"] == "ready"
 
@@ -542,3 +548,302 @@ async def test_a_committed_replacement_keeps_an_agent_that_was_already_down(tmp_
         if host.task is not None:
             host.task.cancel()
             await asyncio.gather(host.task, return_exceptions=True)
+
+
+# ---------------------------------------------------------------------------
+# First adoption: the outgoing generation predates `serving_agents`.
+# ---------------------------------------------------------------------------
+
+_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.asyncio
+async def test_an_old_handoff_never_fails_the_candidate_on_agents():
+    """A pre-fix handoff lists handles, not what served, so it cannot decide."""
+
+    host, app = _host(
+        runtimes=[_runtime("alpha", phase="ACTIVE", accepting=True, backend_ready=True)],
+    )
+    app.startup_status["agent_states"] = {"alpha": "online", "beta": "failed"}
+
+    result = await _activate(host, {"agents": ["alpha", "beta"]})
+
+    assert result["status"] == "ready"
+    # beta did not come back. Reporting it is the whole answer: failing the
+    # candidate would only hand the rollback to the generation that wrote this
+    # list, which requires beta back and cannot be made tolerant from here.
+    assert _codes(app) == ["agent_restore_partial"]
+    assert app.startup_status["agent_states"]["beta"] == "failed"
+    # ...and beta is still asked to start again.
+    assert app.selected_agents == {"alpha", "beta"}
+
+
+@pytest.mark.asyncio
+async def test_an_old_handoff_never_fails_even_when_nothing_came_back():
+    host, app = _host(runtimes=[])
+
+    result = await _activate(host, {"agents": ["beta"]})
+
+    assert result["status"] == "ready"
+    assert _codes(app) == ["agent_restore_partial"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "handoff",
+    [
+        {"agents": ["alpha", "gamma"], "manually_stopped_agents": ["gamma"]},
+        {
+            "agents": ["alpha", "gamma"],
+            "serving_agents": ["alpha"],
+            "manually_stopped_agents": ["gamma"],
+        },
+    ],
+    ids=["old-handoff", "serving-handoff"],
+)
+async def test_a_manually_stopped_agent_is_not_required_back(handoff):
+    host, app = _host(
+        runtimes=[_runtime("alpha", phase="ACTIVE", accepting=True, backend_ready=True)],
+    )
+    app.agent_lifecycle.manually_stopped_agents = {"gamma"}
+
+    result = await _activate(host, handoff)
+
+    assert result["status"] == "ready"
+    assert _codes(app) == []
+    assert app.startup_status.get("failed_agents", 0) == 0
+
+
+class _CoreProcess:
+    def __init__(self, pid):
+        self.pid = pid
+        self.alive = True
+
+    def is_alive(self):
+        return self.alive
+
+
+class _CorePeer:
+    """The Core side of the framed transport, without a child process."""
+
+    def __init__(self, *, handoff=None, activate=None, activation_error=None):
+        self.handoff = handoff
+        self.activate = activate
+        self.activation_error = activation_error
+        self.calls = []
+
+    async def request(self, method, params=None, timeout=None):
+        self.calls.append(method)
+        if method == "quiesce":
+            return self.handoff or {}
+        if method == "activate":
+            if self.activation_error is not None:
+                raise self.activation_error
+            handoff = (params or {}).get("handoff") or {}
+            if self.activate is not None:
+                return await self.activate(handoff)
+            return {"status": "ready"}
+        return {"ok": True}
+
+
+class _CoreClient:
+    def __init__(self, pid, peer):
+        self.process = _CoreProcess(pid)
+        self.peer = peer
+
+    async def close(self):
+        self.process.alive = False
+
+
+def _generation(tmp_path, name):
+    return {
+        "generation_root": str(tmp_path / name),
+        "manifest": {"generation_id": f"sha256:{name}"},
+    }
+
+
+def _kernel_with(tmp_path, monkeypatch, *, old, candidate, restored):
+    async def prepare(_cls, bootstrap):
+        return restored if bootstrap.get("restore") else candidate
+
+    monkeypatch.setattr(kernel_module.ProcessClient, "prepare", classmethod(prepare))
+    monkeypatch.setattr(kernel_module, "validate_artifact_identity", lambda *a, **k: None)
+    monkeypatch.setattr(kernel_module, "compare_runtime_fingerprints", lambda *a, **k: None)
+    monkeypatch.setattr(kernel_module, "_observed_runtime", lambda *a, **k: object())
+
+    kernel = KernelRuntime(_ROOT, tmp_path, SimpleNamespace(to_dict=lambda: {}))
+    kernel.active, kernel.release = old, _generation(tmp_path, "previous")
+    monkeypatch.setattr(kernel, "verify_supplied_release", lambda release: None)
+    kernel.bootstrap = lambda release, handoff=None, **flags: {
+        "restore": bool(flags.get("restore"))
+    }
+    published = []
+    kernel.publish = lambda phase, **extra: published.append((phase, extra))
+    return kernel
+
+
+def _host_with(runtimes, states):
+    async def run():
+        await asyncio.Event().wait()
+
+    app = SimpleNamespace(
+        agent_lifecycle=SimpleNamespace(manually_stopped_agents=set()),
+        startup_status={
+            "services_ready": True,
+            "phase": "ready",
+            "issues": [],
+            "agent_states": dict(states),
+        },
+        runtimes=list(runtimes),
+        selected_agents=None,
+        run=run,
+    )
+    host = RuntimeAppHost(None, {})
+    host.app = app
+    return host, app
+
+
+async def _stop_host(host):
+    if host.task is not None:
+        host.task.cancel()
+        await asyncio.gather(host.task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_the_first_adoption_from_an_older_generation_completes(
+    tmp_path, monkeypatch
+):
+    """main b66ec2bd -> this branch: the offline Agent cannot fail the swap."""
+
+    candidate_host, candidate_app = _host_with(
+        [_runtime("alpha", phase="ACTIVE", accepting=True, backend_ready=True)],
+        {"alpha": "online", "beta": "failed"},
+    )
+
+    async def candidate_activate(handoff):
+        return await candidate_host.activate(handoff)
+
+    old = _CoreClient(101, _CorePeer(handoff={"agents": ["alpha", "beta"]}))
+    candidate = _CoreClient(202, _CorePeer(activate=candidate_activate))
+    restored = _CoreClient(303, _CorePeer())
+    kernel = _kernel_with(
+        tmp_path, monkeypatch, old=old, candidate=candidate, restored=restored
+    )
+    try:
+        assert (
+            await kernel.replace(
+                _generation(tmp_path, "candidate"), operation_id="a" * 32
+            )
+            is True
+        )
+    finally:
+        await _stop_host(candidate_host)
+
+    outcome = kernel.last_replacement_outcome
+    # The candidate came up, so the pre-fix generation never had to roll back.
+    assert outcome["result"] == "committed"
+    assert outcome["rollback"]["attempted"] is False
+    assert kernel.active is candidate
+    # The Agent that served before the swap still serves on this generation...
+    assert runtime_handoff.live_agent_names(
+        candidate_app, candidate_app.startup_status["agent_states"]
+    ) == ["alpha"]
+    # ...and the one that was already down keeps its retry slot.
+    assert candidate_app.selected_agents == {"alpha", "beta"}
+    assert _codes(candidate_app) == ["agent_restore_partial"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_candidate_after_adoption_leaves_the_previous_generation_serving(
+    tmp_path, monkeypatch
+):
+    """Every later swap hands the rollback this generation's serving baseline."""
+
+    restored_host, restored_app = _host_with(
+        [_runtime("alpha", phase="ACTIVE", accepting=True, backend_ready=True)],
+        {"alpha": "online", "beta": "failed"},
+    )
+
+    async def restored_activate(handoff):
+        return await restored_host.activate(handoff)
+
+    old = _CoreClient(
+        101, _CorePeer(handoff={"agents": ["alpha", "beta"], "serving_agents": ["alpha"]})
+    )
+    candidate = _CoreClient(
+        202, _CorePeer(activation_error=RuntimeError("candidate broke"))
+    )
+    restored = _CoreClient(303, _CorePeer(activate=restored_activate))
+    kernel = _kernel_with(
+        tmp_path, monkeypatch, old=old, candidate=candidate, restored=restored
+    )
+    try:
+        assert (
+            await kernel.replace(
+                _generation(tmp_path, "candidate"), operation_id="b" * 32
+            )
+            is False
+        )
+    finally:
+        await _stop_host(restored_host)
+
+    outcome = kernel.last_replacement_outcome
+    assert outcome["result"] == "rolled_back"
+    assert outcome["rollback"] == {
+        "attempted": True,
+        "succeeded": True,
+        "mode": "restore_previous",
+    }
+    # The previous generation is serving again, with the Agent that served
+    # before the swap back and the Agent that was already down still retried.
+    assert kernel.active is restored
+    assert runtime_handoff.live_agent_names(
+        restored_app, restored_app.startup_status["agent_states"]
+    ) == ["alpha"]
+    assert restored_app.selected_agents == {"alpha", "beta"}
+    assert _codes(restored_app) == []
+
+
+@pytest.mark.asyncio
+async def test_a_first_adoption_never_rolls_back_onto_the_older_generation(
+    tmp_path, monkeypatch
+):
+    """The old list cannot fail the candidate, so no rollback is attempted.
+
+    Rolling back here would hand the same list to the generation that wrote it:
+    that generation requires every Agent in it to come back, which is exactly
+    how the reported incident ended with no active generation at all.
+    """
+
+    candidate_host, candidate_app = _host_with([], {})
+    candidate_app.startup_status["agent_states"] = {
+        "alpha": "failed",
+        "beta": "failed",
+    }
+
+    async def candidate_activate(handoff):
+        return await candidate_host.activate(handoff)
+
+    old = _CoreClient(101, _CorePeer(handoff={"agents": ["alpha", "beta"]}))
+    candidate = _CoreClient(202, _CorePeer(activate=candidate_activate))
+    restored = _CoreClient(303, _CorePeer(activate=None, activation_error=None))
+    kernel = _kernel_with(
+        tmp_path, monkeypatch, old=old, candidate=candidate, restored=restored
+    )
+    try:
+        assert (
+            await kernel.replace(
+                _generation(tmp_path, "candidate"), operation_id="c" * 32
+            )
+            is True
+        )
+    finally:
+        await _stop_host(candidate_host)
+
+    outcome = kernel.last_replacement_outcome
+    assert outcome["result"] == "committed"
+    assert outcome["rollback"]["attempted"] is False
+    assert kernel.active is candidate
+    # Nothing came back, and that is reported instead of killing the instance.
+    assert _codes(candidate_app) == ["agent_restore_partial"]
+    assert candidate_app.selected_agents == {"alpha", "beta"}

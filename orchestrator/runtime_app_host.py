@@ -220,17 +220,11 @@ class RuntimeAppHost:
             status = self.app.startup_status
             if status.get("services_ready"):
                 if "agents" in handoff:
-                    # What served before the drain is the required set. The
-                    # Agents list is the retry set, so an Agent that was already
-                    # offline is started again without being able to fail the
-                    # candidate. A handoff written before that distinction
-                    # existed keeps the stricter reading.
+                    # The Agents list is the retry set: an Agent that was
+                    # already offline is started again. Only what served
+                    # before the drain may decide whether this candidate
+                    # came back.
                     required_serving = handoff.get("serving_agents")
-                    previous = set(
-                        handoff["agents"]
-                        if required_serving is None
-                        else required_serving
-                    )
                     # A retained runtime object is not proof of a served Agent:
                     # only a Worker the startup readiness rule still accepts
                     # (alive, ACTIVE, accepting, backend ready) counts.
@@ -239,15 +233,43 @@ class RuntimeAppHost:
                             self.app, status.get("agent_states")
                         )
                     )
-                    missing = previous - serving
-                    if previous and not (previous & serving):
-                        # Nothing from the pre-replacement baseline came back:
-                        # the candidate really failed and must be rolled back.
-                        raise RuntimeError(
-                            f"replacement failed to restore agents: {sorted(missing)}"
-                        )
-                    if missing:
-                        self._record_partial_restore(status, sorted(missing))
+                    stopped = set(
+                        self.app.agent_lifecycle.manually_stopped_agents
+                    )
+                    if required_serving is None:
+                        # A generation older than this one listed every
+                        # retained handle and could not tell an Agent that
+                        # served from one whose Worker had already exited.
+                        # That list cannot decide this candidate, and failing
+                        # it here would be the worst outcome: the rollback it
+                        # triggers is executed by that older generation, which
+                        # requires every listed Agent back and cannot be made
+                        # tolerant from here. Report what did not come back
+                        # instead of killing the one generation that works.
+                        previous = set(handoff["agents"]) - stopped
+                        missing = previous - serving
+                        if missing:
+                            self._record_partial_restore(
+                                status, sorted(missing)
+                            )
+                    else:
+                        previous = set(required_serving) - stopped
+                        missing = previous - serving
+                        if previous and not (previous & serving):
+                            # Nothing from the pre-replacement baseline came
+                            # back: the candidate really failed and must be
+                            # rolled back. This generation writes that
+                            # handoff, so the rollback names only the Agents
+                            # that served and cannot be blocked by one that
+                            # was already down.
+                            raise RuntimeError(
+                                f"replacement failed to restore agents: "
+                                f"{sorted(missing)}"
+                            )
+                        if missing:
+                            self._record_partial_restore(
+                                status, sorted(missing)
+                            )
                 for name in handoff.get("services", []):
                     svc = getattr(self.app, name, None)
                     if svc is None:

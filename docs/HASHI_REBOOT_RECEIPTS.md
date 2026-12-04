@@ -176,8 +176,8 @@ stopped on purpose — so the candidate starts an Agent that was already offline
 and the committed checkpoint keeps asking for it on the next crash recovery even
 when its Worker cannot come up this time. Carrying the baseline as `agents` is
 what let one replacement erase such an Agent from every later attempt. The
-baseline travels separately as `serving_agents`, and a handoff written before
-that split still reads the strict way: its whole `agents` list is required back.
+baseline travels separately as `serving_agents`. An Agent the user stopped on
+purpose is neither required back nor reported missing.
 
 A candidate that restores part of that set keeps every restored Agent serving and
 reports the rest through the `agent_restore_partial` warning issue, so one Agent
@@ -185,6 +185,19 @@ that cannot come back is a local defect instead of a rollback onto the same
 defect. Each missing Agent counts once: the startup state map records it as
 failed and the failure count is recomputed from that map. Only a candidate that
 restores none of the baseline is a failed replacement.
+
+A handoff written before that split has no baseline to trust: its `agents` list
+holds every retained handle, so it cannot say which Agents actually served, and
+the generation that wrote it cannot tell either. Such a handoff never fails the
+candidate on Agents at all — what did not come back is reported instead. Failing
+it would be the worst outcome, because the rollback it triggers is executed by
+that older generation, whose restore requires every Agent in its own list back
+and cannot be made tolerant from this side; the reported incident (a Worker that
+was already gone, a failed candidate, a rollback onto the same defect and no
+active generation left) is exactly that chain. The first adoption from an older
+generation therefore completes with the Agents that can serve, and every later
+replacement carries `serving_agents`, so its rollback is decided by this
+generation and leaves the previous one serving.
 
 Cancellation follows the same boundary. Once the route exchange has happened, a
 cancelled reboot keeps the new Workers alive, disposes only the candidates that
