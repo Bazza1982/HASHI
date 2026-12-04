@@ -320,9 +320,23 @@ def restart_notice(record, *, status):
         "succeeded": "api.restart.completed",
         "unconfirmed": "api.restart.ack_unknown",
     }.get(status, "api.restart.failed_notice")
-    return ui_language.tr(
-        key, locale=language, instance=str(record.get("target_instance") or "HASHI")
-    )
+    render_args = {"instance": str(record.get("target_instance") or "HASHI")}
+    degraded = record.get("degraded")
+    if (
+        status == "succeeded"
+        and isinstance(degraded, dict)
+        and degraded.get("ready")
+        and degraded.get("total")
+    ):
+        # The restart finished; name what did not come back instead of
+        # reporting a plain success.
+        key = "api.restart.completed_degraded"
+        render_args.update(
+            ready=str(degraded["ready"]),
+            total=str(degraded["total"]),
+            failed=str(degraded.get("failed") or "?"),
+        )
+    return ui_language.tr(key, locale=language, **render_args)
 
 
 def render_status(record, *, locale=None):

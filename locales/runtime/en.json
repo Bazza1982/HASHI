@@ -2622,6 +2622,7 @@
     "api.restart.failed_notice": "❌ {instance} could not restart. Please try again later.",
     "api.restart.failed_detail": "❌ {instance} restart failed during {stage}: {reason}",
     "api.restart.completed": "✅ {instance} has restarted and is back online.",
+    "api.restart.completed_degraded": "✅ {instance} restarted (degraded: {ready}/{total} agents ready; failed: {failed}).",
     "api.control_unknown": "Unknown API control.",
     "compact.code": "Code",
     "compact.tokens": "tokens",

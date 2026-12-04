@@ -17783,9 +17783,17 @@ class WorkbenchApiServer:
             instance = str(message_args.get("instance") or "HASHI").strip()
             render_args = {"instance": instance}
             if message_key == "api.restart.completed_degraded":
-                # Older Remotes may still attach a startup connector snapshot.
-                # Keep protocol compatibility while reporting only the restart.
-                message_key = "api.restart.completed"
+                details = {
+                    field: str(message_args.get(field) or "").strip()
+                    for field in ("ready", "total", "failed")
+                }
+                if details["ready"] and details["total"] and details["failed"]:
+                    render_args.update(details)
+                else:
+                    # Older Remotes may still attach a startup connector
+                    # snapshot without an Agent count. Keep protocol
+                    # compatibility while reporting only the restart.
+                    message_key = "api.restart.completed"
             if message_key == "api.restart.failed_detail":
                 render_args["stage"] = str(
                     message_args.get("stage") or "unknown stage"

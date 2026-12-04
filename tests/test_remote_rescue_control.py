@@ -1383,3 +1383,416 @@ def test_restart_qualifies_target_before_cutover_and_verifies_that_contract(tmp_
         assert body["phase"] == "runtime_qualification"
         assert body["state"] == "failed"
 # HASHI-Fingerprint: hfp_7dd00655d44449dcbb5b515413342b48
+
+
+DEGRADED_STARTUP = {
+    "phase": "degraded",
+    "ready": False,
+    "degraded": True,
+    "services_ready": True,
+    "ready_agents": 1,
+    "failed_agents": 1,
+    "total": 2,
+    "agent_states": {"haruka": "online", "hashiko": "failed"},
+    "issues": [{"code": "agent_startup_failed", "severity": "warning"}],
+}
+
+READY_STARTUP = {
+    "phase": "ready",
+    "ready": True,
+    "degraded": False,
+    "services_ready": True,
+    "ready_agents": 2,
+    "failed_agents": 0,
+    "total": 2,
+    "agent_states": {"haruka": "online", "hashiko": "online"},
+}
+
+
+def _health(startup, *, instance="HASHI_TEST"):
+    return {
+        "ok": True,
+        "ready": bool(startup.get("ready")),
+        "degraded": bool(startup.get("degraded")),
+        "status": startup["phase"],
+        "instance_id": instance,
+        "runtime": {"core_api": "4", "function_api": "4"},
+        "shared_functions": {"generation_id": "sha256:abc"},
+        "startup": dict(startup),
+    }
+
+
+def _running_status(pid, health):
+    return {
+        "ok": True,
+        "state": "running",
+        "hashi_running": True,
+        "pid": pid,
+        "pid_alive": True,
+        "workbench_health": health,
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (_running_status(6161, _health(READY_STARTUP)), (True, "ready")),
+        (
+            _running_status(6161, _health(DEGRADED_STARTUP)),
+            (True, "degraded_agents_failed"),
+        ),
+        (
+            _running_status(
+                6161,
+                _health({**READY_STARTUP, "phase": "starting_services", "ready": False,
+                         "services_ready": False}),
+            ),
+            (False, "local_services_not_ready"),
+        ),
+        (
+            {"ok": True, "state": "offline", "hashi_running": False, "pid": None,
+             "pid_alive": False, "workbench_health": None},
+            (False, "backend_unavailable"),
+        ),
+        (
+            _running_status(6161, {"ok": False, "ready": False}),
+            (False, "backend_unhealthy"),
+        ),
+    ],
+)
+def test_restart_backend_health_accepts_every_finished_startup_state(status, expected):
+    assert remote_server._restart_backend_health(status) == expected
+
+
+def test_degraded_cold_restart_completes_without_waiting_for_failed_agents(
+    tmp_path, monkeypatch
+):
+    """A finished startup with one failed Agent is a restart, not a timeout.
+
+    Regression for HASHI6 2026-12-04: the new process was serving within 5.8s
+    (Backend API 200 OK, one Agent degraded) yet terminal_verification waited
+    the full 300s and then reported that the Backend API never became ready.
+    """
+
+    client = _client(tmp_path, max_level=AuthLevel.L3_RESTART)
+    before = _running_status(4141, _health(READY_STARTUP))
+    after = _running_status(6161, _health(DEGRADED_STARTUP))
+    calls = {"count": 0}
+
+    def status():
+        # The first read is the pre-restart baseline; every later poll sees the
+        # finished degraded startup, exactly like a real restart observer.
+        calls["count"] += 1
+        return before if calls["count"] == 1 else after
+    monkeypatch.setattr(
+        "remote.api.server._restart_hashi_process",
+        lambda: {
+            "pid": 6161,
+            "command": [str(tmp_path / "bin" / "bridge-u.sh"), "--force"],
+            "log_path": str(tmp_path / "logs" / "remote_rescue_hashi_restart.log"),
+            "launcher_kind": "bridge-u.sh",
+            "platform": "linux",
+        },
+    )
+    monkeypatch.setattr("remote.api.server._hashi_control_status", status)
+    monkeypatch.setattr("remote.api.server._process_exists", lambda pid: pid == 6161)
+    # Bound the wait so a regression fails in this test instead of stalling it
+    # for the production 300s verification timeout.
+    monkeypatch.setattr("remote.api.server.RESTART_VERIFICATION_TIMEOUT_SECONDS", 0.2)
+    sleep_calls = []
+
+    async def fake_sleep(*args, **_kwargs):
+        sleep_calls.append(args)
+
+    monkeypatch.setattr("remote.api.server.asyncio.sleep", fake_sleep)
+
+    response = client.post(
+        "/control/hashi/restart",
+        json={
+            "reason": "cold restart of a degraded instance",
+            "target_instance": "HASHI_TEST",
+            "requester_agent": "haruka",
+            "request_source": "telegram",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["state"] == "completed"
+    assert body["ok"] is True
+    assert body["error"] is None
+    assert body["evidence"]["backend_health_ok"] is True
+    assert body["evidence"]["backend_health_state"] == "degraded_agents_failed"
+    assert body["degraded"] == {"ready": "1", "total": "2", "failed": "hashiko"}
+    # The terminal state ends the wait; no verification polls and no 300s stall.
+    assert sleep_calls == []
+    _stage, reason = remote_server._restart_failure_notice(body)
+    assert "did not become ready" not in reason
+
+    receipt = client.get(f"/control/hashi/restarts/{body['restart_id']}")
+    assert receipt.status_code == 200
+    assert receipt.json()["state"] == "completed"
+    assert receipt.json()["degraded"]["failed"] == "hashiko"
+
+
+def test_cold_restart_still_reports_a_real_readiness_failure(tmp_path, monkeypatch):
+    """An unreachable Backend API keeps the honest readiness failure."""
+
+    client = _client(tmp_path, max_level=AuthLevel.L3_RESTART)
+    before = _running_status(4141, _health(READY_STARTUP))
+    unreachable = {
+        "ok": True,
+        "state": "offline",
+        "hashi_running": False,
+        "pid": None,
+        "pid_alive": False,
+        "workbench_health": None,
+    }
+    calls = {"count": 0}
+
+    def status():
+        calls["count"] += 1
+        return before if calls["count"] == 1 else unreachable
+    monkeypatch.setattr(
+        "remote.api.server._restart_hashi_process",
+        lambda: {
+            "pid": 5252,
+            "command": [str(tmp_path / "bin" / "bridge-u.sh"), "--force"],
+            "log_path": str(tmp_path / "logs" / "remote_rescue_hashi_restart.log"),
+            "launcher_kind": "bridge-u.sh",
+            "platform": "linux",
+        },
+    )
+    monkeypatch.setattr("remote.api.server._hashi_control_status", status)
+    monkeypatch.setattr("remote.api.server._process_exists", lambda pid: False)
+    monkeypatch.setattr("remote.api.server.RESTART_VERIFICATION_TIMEOUT_SECONDS", 0.0)
+
+    response = client.post(
+        "/control/hashi/restart",
+        json={
+            "reason": "cold restart with an unreachable Backend API",
+            "target_instance": "HASHI_TEST",
+            "requester_agent": "haruka",
+            "request_source": "telegram",
+        },
+    )
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["state"] == "failed"
+    assert body["ok"] is False
+    assert body["error"] == "restart_terminal_verification_failed"
+    assert body["evidence"]["backend_health_ok"] is False
+    assert body["evidence"]["backend_health_state"] == "backend_unavailable"
+    assert "degraded" not in body
+    stage, reason = remote_server._restart_failure_notice(body)
+    assert stage == "terminal verification"
+    assert "the local Backend API and services did not become ready" in reason
+
+
+def test_degraded_restart_notice_names_the_agents_that_failed(monkeypatch):
+    captured = {}
+
+    def forward(**kwargs):
+        captured.update(json.loads(kwargs["body_bytes"].decode("utf-8")))
+        return 200, b'{"ok":true}', {}
+
+    monkeypatch.setattr(remote_server, "_forward_workbench_gateway_request", forward)
+    record = {
+        "state": "completed",
+        "target_instance": "HASHI6",
+        "phase": "completed",
+        "evidence": {"backend_health_ok": True, "new_pid": 6161},
+        "status": {"workbench_health": {"startup": dict(DEGRADED_STARTUP)}},
+    }
+
+    result = remote_server._notify_restart_result(agent="haruka", record=record)
+
+    assert result["state"] == "delivered"
+    assert captured["message_key"] == "api.restart.completed_degraded"
+    assert captured["message_args"] == {
+        "instance": "HASHI6",
+        "ready": "1",
+        "total": "2",
+        "failed": "hashiko",
+    }
+    text = remote_server._restart_notice_fallback_text(
+        captured["message_key"], captured["message_args"]
+    )
+    assert "degraded" in text and "hashiko" in text
+    assert "failed during" not in text
+    assert "degraded" not in record, "a notice must not rewrite the receipt"
+
+
+def test_connector_warnings_without_a_failed_agent_keep_the_plain_success_notice(
+    monkeypatch,
+):
+    captured = {}
+
+    def forward(**kwargs):
+        captured.update(json.loads(kwargs["body_bytes"].decode("utf-8")))
+        return 200, b'{"ok":true}', {}
+
+    monkeypatch.setattr(remote_server, "_forward_workbench_gateway_request", forward)
+    record = {
+        "state": "completed",
+        "target_instance": "HASHI6",
+        "evidence": {"backend_health_ok": True, "new_pid": 6161},
+        "status": {
+            "workbench_health": {
+                "startup": {
+                    "phase": "degraded",
+                    "services_ready": True,
+                    "ready_agents": 2,
+                    "failed_agents": 0,
+                    "total": 2,
+                    "issues": [{"code": "remote_already_running_degraded"}],
+                }
+            }
+        },
+    }
+
+    remote_server._notify_restart_result(agent="haruka", record=record)
+
+    assert captured["message_key"] == "api.restart.completed"
+    assert captured["message_args"] == {"instance": "HASHI6"}
+
+
+# The backend preflight can refuse an Agent before any Worker starts (missing
+# CLI, unusable provider credentials).  StartupManager records those in
+# `skipped_agents` and keeps them out of `agent_states`/`failed_agents`/`total`,
+# so the cold-restart verification has to count them itself or it reports a
+# complete roster while an Agent stays unavailable.
+SKIPPED_STARTUP = {
+    "phase": "agents_degraded",
+    "ready": False,
+    "degraded": True,
+    "services_ready": True,
+    "ready_agents": 1,
+    "failed_agents": 0,
+    "total": 1,
+    "agent_states": {"haruka": "online"},
+    "skipped_agents": [
+        ["hashiko", "backend transport unavailable: CLI missing"],
+    ],
+    "issues": [{"code": "agent_backend_unavailable", "severity": "warning"}],
+}
+
+
+def test_restart_backend_health_counts_backend_preflight_skips():
+    status = _running_status(6161, _health(SKIPPED_STARTUP))
+
+    # A finished startup whose only missing Agent was skipped by the preflight
+    # is a degraded restart, not a connector-warning-only one.
+    assert remote_server._restart_backend_health(status) == (
+        True,
+        "degraded_agents_failed",
+    )
+
+
+def test_cold_restart_reports_an_agent_skipped_by_the_backend_preflight(
+    tmp_path, monkeypatch
+):
+    """The skipped Agent is named in the receipt and in the notice.
+
+    Round-2 review regression: `/api/health` served a degraded startup with
+    `skipped_agents=[hashiko]`, `failed_agents=0` and `total=1`, so the old
+    summary returned None, the receipt carried no `degraded`, and the notice
+    fell back to the plain success copy.
+    """
+
+    client = _client(tmp_path, max_level=AuthLevel.L3_RESTART)
+    before = _running_status(4141, _health(READY_STARTUP))
+    after = _running_status(6161, _health(SKIPPED_STARTUP))
+    calls = {"count": 0}
+
+    def status():
+        calls["count"] += 1
+        return before if calls["count"] == 1 else after
+
+    monkeypatch.setattr(
+        "remote.api.server._restart_hashi_process",
+        lambda: {
+            "pid": 6161,
+            "command": [str(tmp_path / "bin" / "bridge-u.sh"), "--force"],
+            "log_path": str(tmp_path / "logs" / "remote_rescue_hashi_restart.log"),
+            "launcher_kind": "bridge-u.sh",
+            "platform": "linux",
+        },
+    )
+    monkeypatch.setattr("remote.api.server._hashi_control_status", status)
+    monkeypatch.setattr("remote.api.server._process_exists", lambda pid: pid == 6161)
+    monkeypatch.setattr("remote.api.server.RESTART_VERIFICATION_TIMEOUT_SECONDS", 0.2)
+    sleep_calls = []
+
+    async def fake_sleep(*args, **_kwargs):
+        sleep_calls.append(args)
+
+    monkeypatch.setattr("remote.api.server.asyncio.sleep", fake_sleep)
+    captured = {}
+
+    def forward(**kwargs):
+        captured.update(json.loads(kwargs["body_bytes"].decode("utf-8")))
+        return 200, b'{"ok":true}', {}
+
+    monkeypatch.setattr(remote_server, "_forward_workbench_gateway_request", forward)
+
+    response = client.post(
+        "/control/hashi/restart",
+        json={
+            "reason": "cold restart with a preflight-skipped agent",
+            "target_instance": "HASHI_TEST",
+            "requester_agent": "haruka",
+            "notify_agent": "haruka",
+            "request_source": "telegram",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["state"] == "completed"
+    assert body["ok"] is True
+    assert body["evidence"]["backend_health_ok"] is True
+    assert body["evidence"]["backend_health_state"] == "degraded_agents_failed"
+    assert body["degraded"] == {"ready": "1", "total": "2", "failed": "hashiko"}
+    # The finished startup ends the wait: no response found the Agent missing
+    # late, so nothing we would report as "did not become ready".
+    assert sleep_calls == []
+    assert body["notification"]["state"] == "delivered"
+    assert captured["message_key"] == "api.restart.completed_degraded"
+    assert captured["message_args"] == {
+        "instance": "HASHI_TEST",
+        "ready": "1",
+        "total": "2",
+        "failed": "hashiko",
+    }
+
+    receipt = client.get(f"/control/hashi/restarts/{body['restart_id']}")
+    assert receipt.status_code == 200
+    assert receipt.json()["state"] == "completed"
+    assert receipt.json()["degraded"] == {
+        "ready": "1",
+        "total": "2",
+        "failed": "hashiko",
+    }
+
+
+def test_a_skipped_agent_already_in_the_roster_is_not_counted_twice():
+    startup = {
+        **SKIPPED_STARTUP,
+        "agent_states": {"haruka": "online", "hashiko": "failed"},
+        "failed_agents": 1,
+        "total": 2,
+    }
+    record = {
+        "state": "completed",
+        "target_instance": "HASHI6",
+        "evidence": {"backend_health_ok": True, "new_pid": 6161},
+        "status": {"workbench_health": {"startup": startup}},
+    }
+
+    assert remote_server._restart_degraded_summary(record) == {
+        "ready": "1",
+        "total": "2",
+        "failed": "hashiko",
+    }

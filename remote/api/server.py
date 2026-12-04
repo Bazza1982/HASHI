@@ -1762,6 +1762,32 @@ def _restart_runtime_contract_mismatches(
     ]
 
 
+def _restart_skipped_agent_names(startup: dict[str, Any]) -> list[str]:
+    """Agents the backend preflight excluded from this startup round.
+
+    StartupManager records them under ``skipped_agents`` and leaves them out of
+    ``agent_states``, ``failed_agents`` and ``total``, so a restart that skipped
+    an Agent would otherwise be reported as a complete roster.  They stay
+    unavailable after the restart, so they count as degraded residue.
+    """
+
+    entries = startup.get("skipped_agents")
+    names: list[str] = []
+    if isinstance(entries, (list, tuple)):
+        for entry in entries:
+            if isinstance(entry, (list, tuple)) and entry:
+                name = str(entry[0] or "").strip()
+            elif isinstance(entry, dict):
+                name = str(entry.get("name") or "").strip()
+            elif isinstance(entry, str):
+                name = entry.strip()
+            else:
+                name = ""
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
 def _restart_backend_health(status: dict[str, Any]) -> tuple[bool, str]:
     health = status.get("workbench_health") or {}
     if not status.get("hashi_running") or not isinstance(health, dict):
@@ -1771,10 +1797,77 @@ def _restart_backend_health(status: dict[str, Any]) -> tuple[bool, str]:
     if health.get("ready") is True:
         return True, "ready"
     startup = health.get("startup") or {}
-    failed_agents = int(startup.get("failed_agents") or 0)
-    if startup.get("services_ready") is True and failed_agents == 0:
-        return True, "degraded_local_services_ready"
+    # `services_ready` is the startup terminal marker: it is published once
+    # every configured Agent has finished and the local services are serving.
+    # A degraded terminal state (some Agents failed, Backend API and services
+    # are up) is therefore a finished restart, not a pending one: the remaining
+    # Agents cannot recover by waiting, and reporting "the Backend API and
+    # services did not become ready" would contradict a 200 OK from
+    # /api/health.
+    if startup.get("services_ready") is True:
+        # Agents rejected by the backend preflight never reach `failed_agents`,
+        # yet they remain unavailable after the restart: count them so their
+        # absence is not mistaken for connector-only warnings.
+        degraded_agents = int(startup.get("failed_agents") or 0) or len(
+            _restart_skipped_agent_names(startup)
+        )
+        return True, (
+            "degraded_agents_failed"
+            if degraded_agents
+            else "degraded_local_services_ready"
+        )
     return False, "local_services_not_ready"
+
+
+def _restart_degraded_summary(record: dict[str, Any]) -> dict[str, str] | None:
+    """Describe the Agent failures that left a finished restart degraded.
+
+    A degraded terminal state still restarted HASHI: the Backend API and the
+    local services are serving and only some configured Agents are missing.
+    Report that truthfully instead of a readiness failure.  Connector or
+    service warnings without a failed Agent stay in the receipt diagnostics.
+    """
+
+    evidence = record.get("evidence") or {}
+    if evidence.get("backend_health_ok") is not True:
+        return None
+    status = record.get("status") or {}
+    health = status.get("workbench_health") or {}
+    startup = health.get("startup") or {}
+    if not isinstance(startup, dict):
+        return None
+    states = startup.get("agent_states")
+    failed_names = (
+        sorted(str(name) for name, state in states.items() if state == "failed")
+        if isinstance(states, dict)
+        else []
+    )
+    # Backend-preflight skips are unavailable too and are excluded from
+    # `agent_states`/`failed_agents`/`total`: name them and count them in the
+    # roster, otherwise a restart that skipped an Agent reads as fully ready.
+    skipped_names = _restart_skipped_agent_names(startup)
+    unavailable_names = sorted(set(failed_names) | set(skipped_names))
+    failed_agents = max(
+        int(startup.get("failed_agents") or 0), len(unavailable_names)
+    )
+    if failed_agents <= 0:
+        return None
+    total = int(startup.get("total") or 0) + len(
+        [
+            name
+            for name in skipped_names
+            if not (isinstance(states, dict) and name in states)
+        ]
+    )
+    ready_value = startup.get("ready_agents")
+    ready_agents = int(
+        ready_value if ready_value is not None else max(total - failed_agents, 0)
+    )
+    return {
+        "ready": str(ready_agents),
+        "total": str(total),
+        "failed": ", ".join(unavailable_names) or str(failed_agents),
+    }
 
 
 def _restart_evidence(
@@ -3407,6 +3500,14 @@ def _restart_notice_fallback_text(
     instance = message_args.get("instance") or "HASHI"
     if message_key == "api.restart.completed":
         return f"✅ {instance} restarted and is back online."
+    if message_key == "api.restart.completed_degraded":
+        ready = message_args.get("ready") or "?"
+        total = message_args.get("total") or "?"
+        failed = message_args.get("failed") or "unknown"
+        return (
+            f"✅ {instance} restarted (degraded: {ready}/{total} agents ready; "
+            f"failed: {failed})."
+        )
     stage = message_args.get("stage") or "unknown stage"
     reason = message_args.get("reason") or "restart verification failed"
     return f"❌ {instance} restart failed during {stage}: {reason}"
@@ -3427,8 +3528,14 @@ def _notify_restart_result(
     }
     if record.get("state") == "completed":
         # Report the verified Core restart. Optional connector snapshots remain
-        # in the receipt and health diagnostics, not in the completion notice.
-        message_key = "api.restart.completed"
+        # in the receipt and health diagnostics, not in the completion notice;
+        # failed Agents are named because they stay unavailable afterwards.
+        degraded = _restart_degraded_summary(record)
+        if degraded is None:
+            message_key = "api.restart.completed"
+        else:
+            message_key = "api.restart.completed_degraded"
+            message_args.update(degraded)
     else:
         message_key = "api.restart.failed_detail"
         stage, reason = _restart_failure_notice(record)
@@ -5828,6 +5935,10 @@ def create_app(
                     else "restart_terminal_verification_failed",
                 }
             )
+            degraded = _restart_degraded_summary(record) if completed else None
+            if degraded is not None:
+                # The restart itself is finished; this is what is not serving.
+                record["degraded"] = degraded
             record = _write_restart_record(record)
             terminal_persisted = True
             _append_rescue_audit(
