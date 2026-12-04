@@ -11,6 +11,11 @@ for. A watcher adopts this module in three calls::
     write_presence(inbox, "processing")    # before handing a file to the agent
     write_presence(inbox, "listening")     # when it resumes waiting
 
+A blocking wait loop must republish ``listening`` on a timer (15 s is comfortable
+inside the 45 s TTL) or use :class:`Heartbeat`: a single publish before the loop
+expires and a watcher that is still waiting is then reported offline.
+``tools/shadow_inbox_watcher.py`` is the reference watcher.
+
 Watchers in another language, or without HASHI on ``sys.path``, can call the CLI
 instead::
 

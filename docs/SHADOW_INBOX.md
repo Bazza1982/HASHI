@@ -81,7 +81,8 @@ Rules:
   hand-off state, not a stop signal, so a message that arrives while you are working on the
   previous one is written as usual instead of being refused.
 - Write the file atomically (staging file + `os.replace`). HASHI retries once on unreadable
-  JSON, but a missing, invalid, expired or non-`listening` heartbeat means **offline**.
+  JSON; a missing, invalid or expired heartbeat — or a `state` HASHI does not trust — means
+  **offline**. A fresh `processing` is *not* offline: it is the hand-off state above.
 - On a clean shutdown you may delete the file or write any other `state`; HASHI trusts only
   `listening` and `processing`.
 - Never publish `listening` from a process that is not actually watching: an undelivered file
@@ -137,42 +138,52 @@ direction only:
    `shadow_offline`, and an inbox with one keeps working exactly as before.
 
 The canonical short-lived watcher (wait for a file, print it, exit so a reactive wakeup runs the
-agent) needs one small helper plus three calls:
+agent) ships with HASHI as `tools/shadow_inbox_watcher.py`. Copy it next to
+`tools/shadow_inbox_presence.py`, or read it as the pattern — two rules are the whole adoption:
 
-```diff
-+import os
-+import subprocess
-+import sys
- from pathlib import Path
-
-+HASHI_PRESENCE = Path(r"C:\Projects\HASHI\tools\shadow_inbox_presence.py")
-+
-+def publish(state: str) -> None:
-+    subprocess.run(
-+        [sys.executable, "-B", str(HASHI_PRESENCE),
-+         "--inbox", str(INBOX_DIR), "--state", state, "--pid", str(os.getpid())],
-+        check=True,
-+    )
-+
- def main() -> int:
-     INBOX_DIR.mkdir(parents=True, exist_ok=True)
-+    publish("listening")
-     while True:
-         files = sorted(INBOX_DIR.glob("message_*.md"))
-         if files:
-+            # Hand-off: from here the agent works, it does not watch.
-+            publish("processing")
-             ...print the files and return...
+```python
+    publish("listening")                       # claim the inbox before waiting
+    published_at = time.monotonic()
+    while True:
+        files = sorted(INBOX_DIR.glob("message_*.md"))
+        if files:
+            publish("processing")              # hand-off: the agent works, not the watcher
+            ...print the files and return...
+        if time.monotonic() - published_at >= REFRESH_SECONDS:   # 15 s, well inside the 45 s TTL
+            publish("listening")               # re-claim it while you are still waiting
+            published_at = time.monotonic()
+        time.sleep(POLL_SECONDS)
 ```
 
+`publish` shells out to the helper's CLI (§2.1), because a watcher in another language — or without
+HASHI on `sys.path` — cannot import it:
+
+```python
+def publish(state: str) -> None:
+    subprocess.run(
+        [sys.executable, "-B", str(HASHI_PRESENCE),
+         "--inbox", str(INBOX_DIR), "--state", state,
+         "--pid", str(os.getpid())],          # --pid is required for "listening"
+        check=True,
+    )
+```
+
+**One publish before the loop is not enough.** The `listening` heartbeat expires after 45 s, and a
+watcher that is still waiting is then reported `shadow_offline` — refused while it is perfectly
+able to receive. Republish on a timer (15 s is comfortable, two refreshes per window).
+
 A Python watcher that already has HASHI on `sys.path` can import `write_presence` directly instead
-(§2.1); it then defaults `pid` to its own process, so `--pid` is not needed.
+(§2.1); it then defaults `pid` to its own process, so `--pid` is not needed. A blocking wait loop
+still has to republish on a timer, or let `Heartbeat` do it (§2.1).
 
 Verify the upgrade before leaving it in place:
 
 - Watcher waiting → send: the file arrives and the watcher handles it.
 - Kill the watcher → send again: HASHI answers `shadow_offline` **at once** (no 45 s wait — the
   dead `pid` is the evidence) and writes no `message_*.md`.
+- Leave the watcher waiting longer than one TTL → send: still delivered (the loop republishes
+  `listening`; run the reference watcher with `--ttl-seconds 2 --refresh-seconds 0.4` to
+  compress the wait instead of sitting through 45 s).
 - Restart the watcher → send again: delivery resumes.
 
 ### Exact Inbound Message Format

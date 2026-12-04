@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import unittest
 from datetime import datetime, timezone
@@ -27,42 +26,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # Popen.pid. The helper is stdlib-only, so run it on the base interpreter.
 INTERPRETER = getattr(sys, "_base_executable", sys.executable)
 
-# A faithful copy of the canonical short-lived watcher (docs/SHADOW_INBOX.md
-# section 2.2): publish the heartbeat, wait for a file, hand it to the "agent"
-# and exit. ``watch`` mode keeps waiting so a test can kill it mid-wait.
-WATCHER = textwrap.dedent(
-    """
-    import os
-    import sys
-    import time
-    from pathlib import Path
+# The canonical short-lived watcher ships with HASHI (docs/SHADOW_INBOX.md
+# section 2.2). These tests run that file rather than a copy of it: a retyped
+# example is exactly how the wait loop once lost its heartbeat refresh.
+WATCHER = REPO_ROOT / "tools" / "shadow_inbox_watcher.py"
 
-    sys.path.insert(0, sys.argv[1])
-    from tools.shadow_inbox_presence import Heartbeat, write_presence
 
-    inbox = Path(sys.argv[2])
-    mode = sys.argv[3]
-    heartbeat = Heartbeat(inbox, interval=0.2)
-    try:
-        heartbeat.start()
-        while True:
-            files = sorted(inbox.glob("message_*.md"))
-            if files:
-                target = files[0]
-                if mode == "handoff":
-                    heartbeat.stop(clear=False)
-                    write_presence(inbox, "processing")
-                    processed = inbox / "processed"
-                    processed.mkdir(exist_ok=True)
-                    os.replace(target, processed / target.name)
-                    print("HANDOFF " + target.name, flush=True)
-                    break
-            time.sleep(0.05)
-    finally:
-        heartbeat.stop()
-    """
-)
-
+def _archive(inbox: Path) -> None:
+    """Do what the agent does after handling a message (§3)."""
+    processed = inbox / "processed"
+    processed.mkdir(exist_ok=True)
+    for path in sorted(inbox.glob("message_*.md")):
+        os.replace(path, processed / path.name)
 
 def _read_presence(inbox: Path) -> dict:
     return json.loads((inbox / PRESENCE_FILENAME).read_text(encoding="utf-8"))
@@ -197,6 +172,26 @@ class ShadowPresenceHelperTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(_read_presence(inbox)["pid"], os.getpid())
 
+    def test_the_upgrade_doc_uses_the_shipped_reference_watcher(self):
+        doc = (REPO_ROOT / "docs" / "SHADOW_INBOX.md").read_text(encoding="utf-8")
+
+        # §2.2 must name the watcher these tests actually run.
+        self.assertTrue(
+            "tools/shadow_inbox_watcher.py" in doc,
+            "§2.2 no longer points at the shipped reference watcher",
+        )
+        # §2.1 must not contradict the hand-off rule: a fresh "processing"
+        # accepts delivery, so a blanket "non-listening means offline" is wrong.
+        self.assertTrue(
+            "non-`listening`" not in doc,
+            "§2.1 still calls a non-listening state offline",
+        )
+        # The adoption pattern must show the timed republish: publishing once
+        # before the loop expires and refuses a watcher that is still waiting.
+        self.assertTrue(
+            "published_at >= REFRESH_SECONDS" in doc,
+            "§2.2 shows a wait loop that never republishes the heartbeat",
+        )
     def test_heartbeat_refreshes_while_the_watcher_blocks(self):
         with tempfile.TemporaryDirectory() as tmp:
             inbox = Path(tmp) / "inbox"
@@ -244,12 +239,26 @@ class ShadowWatcherUpgradeTest(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(),
         )
 
-    def _start_watcher(self, root: Path, inbox: Path, mode: str) -> subprocess.Popen:
-        script = root / "watcher.py"
-        if not script.exists():
-            script.write_text(WATCHER, encoding="utf-8")
+    def _start_watcher(
+        self,
+        inbox: Path,
+        *,
+        refresh: str = "0.5",
+        extra: tuple[str, ...] = (),
+    ) -> subprocess.Popen:
         return subprocess.Popen(
-            [INTERPRETER, "-B", str(script), str(REPO_ROOT), str(inbox), mode],
+            [
+                INTERPRETER,
+                "-B",
+                str(WATCHER),
+                "--inbox",
+                str(inbox),
+                "--poll-seconds",
+                "0.1",
+                "--refresh-seconds",
+                refresh,
+                *extra,
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -283,7 +292,7 @@ class ShadowWatcherUpgradeTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await adapter.initialize())
 
             # 1. The upgraded watcher is live: the message is really handed off.
-            watcher = self._start_watcher(root, inbox, "handoff")
+            watcher = self._start_watcher(inbox)
             try:
                 self._wait_for_listener(inbox, watcher.pid)
 
@@ -293,21 +302,20 @@ class ShadowWatcherUpgradeTest(unittest.IsolatedAsyncioTestCase):
 
                 self.assertTrue(delivered.is_success, delivered.structured_data)
                 self.assertEqual(delivered.stop_reason, "shadow_inbox_delivered")
-                deadline = time.time() + 30
-                processed = inbox / "processed"
-                while time.time() < deadline and not list(processed.glob("message_*.md")):
-                    time.sleep(0.05)
-                self.assertEqual(len(list(processed.glob("message_*.md"))), 1)
-                self.assertEqual(list(inbox.glob("message_*.md")), [])
                 stdout, stderr = watcher.communicate(timeout=60)
-                self.assertIn("HANDOFF", stdout, stderr)
+                self.assertEqual(watcher.returncode, 0, stderr)
+                self.assertIn("INBOX_BATCH: 1", stdout, stderr)
                 # The hand-off leaves the agent online while it works.
                 self.assertEqual(_read_presence(inbox)["state"], "processing")
+                self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
+                _archive(inbox)
+                processed = inbox / "processed"
+                self.assertEqual(len(list(processed.glob("message_*.md"))), 1)
             finally:
                 self._stop(watcher)
 
             # 2. A watcher that stopped is proven by its dead pid: refused at once.
-            stopped = self._start_watcher(root, inbox, "watch")
+            stopped = self._start_watcher(inbox)
             try:
                 self._wait_for_listener(inbox, stopped.pid)
                 stopped.kill()
@@ -329,7 +337,7 @@ class ShadowWatcherUpgradeTest(unittest.IsolatedAsyncioTestCase):
                 self._stop(stopped)
 
             # 3. Restarting the watcher restores delivery (the docs' third check).
-            restarted = self._start_watcher(root, inbox, "handoff")
+            restarted = self._start_watcher(inbox)
             try:
                 self._wait_for_listener(inbox, restarted.pid)
 
@@ -338,11 +346,11 @@ class ShadowWatcherUpgradeTest(unittest.IsolatedAsyncioTestCase):
                 )
 
                 self.assertTrue(recovered.is_success, recovered.structured_data)
-                deadline = time.time() + 30
-                while time.time() < deadline and len(list(processed.glob("message_*.md"))) < 2:
-                    time.sleep(0.05)
+                stdout, stderr = restarted.communicate(timeout=60)
+                self.assertEqual(restarted.returncode, 0, stderr)
+                self.assertIn("INBOX_BATCH: 1", stdout, stderr)
+                _archive(inbox)
                 self.assertEqual(len(list(processed.glob("message_*.md"))), 2)
-                restarted.communicate(timeout=60)
             finally:
                 self._stop(restarted)
 
@@ -360,3 +368,40 @@ class ShadowWatcherUpgradeTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(accepted.is_success, accepted.structured_data)
             self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
+    async def test_the_reference_watcher_outlives_its_heartbeat_ttl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            adapter = self._adapter(root, inbox)
+            self.assertTrue(await adapter.initialize())
+
+            ttl = 2.0
+            watcher = self._start_watcher(
+                inbox, refresh="0.4", extra=("--ttl-seconds", str(ttl))
+            )
+            try:
+                first = self._wait_for_listener(inbox, watcher.pid)
+
+                # Wait past a whole TTL: a heartbeat published once before the
+                # loop is stale by now, and §2.2's example used to do exactly
+                # that -- a live watcher was then reported offline.
+                time.sleep(ttl * 2.5)
+
+                current = _read_presence(inbox)
+                self.assertGreater(
+                    _parsed(current["updated_at"]), _parsed(first["updated_at"])
+                )
+                self.assertEqual(current["pid"], watcher.pid)
+
+                delivered = await adapter.generate_response(
+                    "还在等吗", request_id="req-long-wait"
+                )
+
+                self.assertTrue(delivered.is_success, delivered.structured_data)
+                self.assertEqual(delivered.stop_reason, "shadow_inbox_delivered")
+                stdout, stderr = watcher.communicate(timeout=60)
+                self.assertEqual(watcher.returncode, 0, stderr)
+                self.assertIn("INBOX_BATCH: 1", stdout, stderr)
+                self.assertEqual(_read_presence(inbox)["state"], "processing")
+            finally:
+                self._stop(watcher)
