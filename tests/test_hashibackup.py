@@ -1,0 +1,579 @@
+"""`/hashibackup` - one instance's settings and memory as a restorable package.
+
+The rules under test are the ones a person would rely on after a machine is
+gone: the package holds settings and memory and nothing else, a password really
+encrypts, a restore either completes or changes nothing, and a password never
+becomes chat history.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from orchestrator import hashibackup, ui_language
+from orchestrator.commands import hashibackup as command
+from orchestrator.command_registry import load_runtime_commands
+from orchestrator.command_scopes import SCOPE_GLOBAL, scope_spec
+from orchestrator.slash_command_audit import redact_args
+
+POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+
+#: Everything a workspace of this fixture holds that must never travel.
+OUT_OF_SCOPE = (
+    "core_transcript.jsonl",
+    "transcript.jsonl",
+    "state.json",
+    "tool_ledger.jsonl",
+    "slash_command_audit.jsonl",
+    "token_usage.jsonl",
+    "devtest/scratch.py",
+    ".venv/site.py",
+    "node_modules/pkg/index.js",
+    "shots/step1.png",
+    "backend_state/queue.json",
+)
+
+
+def _write(path: Path, payload) -> None:
+    """Write exact bytes: a text write would turn every newline into CRLF."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+    path.write_bytes(data)
+
+
+def make_instance(root: Path, *, names=("alpha", "beta")) -> Path:
+    """A small but realistic instance: config, workspaces, and noise."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    records = []
+    for index, name in enumerate(names):
+        records.append(
+            {
+                "name": name,
+                "display_name": name.title(),
+                "engine": "codex-cli" if index % 2 == 0 else "claude-cli",
+                "model": "gpt-6.1-sol",
+                "effort": "high",
+                "access_scope": "workspace-write",
+                "allowed_backends": [{"engine": "deepseek", "api_key_secret": f"{name}-key"}],
+                "telegram_token_key": f"{name}-telegram",
+                "api_key": "sk-should-never-travel",
+                "password": "hunter2",
+                "extra": {"note": "kept", "secret": "dropped"},
+            }
+        )
+        workspace = root / "workspaces" / name
+        _write(workspace / "agent.md", f"# {name} persona\n")
+        _write(workspace / "bridge_memory.sqlite", b"SQLite-memory-" + name.encode() * 40)
+        _write(workspace / "memory_index.sqlite", b"SQLite-index-" + name.encode())
+        _write(workspace / "memory" / "memory_plus_state.json", '{"revision": 3}')
+        _write(workspace / "memory" / "memory_plus_notepad.md", "- a note\n")
+        _write(workspace / "memory" / "memory_plus_wiki" / "topic.md", "# topic\n")
+        _write(workspace / "habits" / "h1.json", '{"id": "h1"}')
+        for relative in OUT_OF_SCOPE:
+            _write(workspace / relative, "noise")
+    (root / "agents.json").write_text(
+        json.dumps({"global": {"instance_id": "TESTOPS"}, "agents": records}, indent=2),
+        encoding="utf-8",
+    )
+    return root
+
+
+def members(path) -> list[str]:
+    with zipfile.ZipFile(path) as archive:
+        return archive.namelist()
+
+
+# --------------------------------------------------------------------------- #
+# What a package holds
+# --------------------------------------------------------------------------- #
+
+
+def test_a_package_carries_settings_memory_and_habits_and_nothing_else(tmp_path):
+    home = make_instance(tmp_path / "bridge")
+
+    report = hashibackup.build_package(home, code_root=None)
+
+    names = members(report["path"])
+    assert names[0] == "manifest.json"
+    assert set(names) == {
+        "manifest.json",
+        "agents/alpha/agent.md",
+        "agents/alpha/bridge_memory.sqlite",
+        "agents/alpha/memory_index.sqlite",
+        "agents/alpha/memory/memory_plus_state.json",
+        "agents/alpha/memory/memory_plus_notepad.md",
+        "agents/alpha/memory/memory_plus_wiki/topic.md",
+        "agents/alpha/habits/h1.json",
+        "agents/beta/agent.md",
+        "agents/beta/bridge_memory.sqlite",
+        "agents/beta/memory_index.sqlite",
+        "agents/beta/memory/memory_plus_state.json",
+        "agents/beta/memory/memory_plus_notepad.md",
+        "agents/beta/memory/memory_plus_wiki/topic.md",
+        "agents/beta/habits/h1.json",
+    }
+    packed_paths = [
+        name.split("/", 2)[2] for name in names if name.startswith("agents/") and name.count("/") >= 2
+    ]
+    for excluded in OUT_OF_SCOPE:
+        # Exact paths: "state.json" is not "memory/memory_plus_state.json".
+        assert excluded not in packed_paths, excluded
+    assert report["counts"] == {"agents": 2, "files": 14, "bytes": report["counts"]["bytes"]}
+    with zipfile.ZipFile(report["path"]) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["format_version"] == hashibackup.FORMAT_VERSION
+    assert manifest["instance_id"] == "TESTOPS"
+    assert [agent["name"] for agent in manifest["agents"]] == ["alpha", "beta"]
+    assert manifest["agents"][0]["workspace"] == "alpha"
+
+
+def test_agent_record_keeps_credential_references_and_drops_values(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+
+    with zipfile.ZipFile(hashibackup.build_package(home, code_root=None)["path"]) as archive:
+        record = json.loads(archive.read("manifest.json"))["agents"][0]["config"]
+
+    assert record["telegram_token_key"] == "alpha-telegram"
+    assert record["allowed_backends"][0]["api_key_secret"] == "alpha-key"
+    assert record["extra"] == {"note": "kept"}
+    assert "api_key" not in record
+    assert "password" not in record
+
+
+# --------------------------------------------------------------------------- #
+# The container itself
+# --------------------------------------------------------------------------- #
+
+
+def test_a_plain_package_opens_in_another_unzip_implementation(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+    report = hashibackup.build_package(home, code_root=None)
+
+    if POWERSHELL is None:  # pragma: no cover - no second implementation here
+        pytest.skip("no PowerShell to expand the archive with")
+    target = tmp_path / "expanded"
+    result = subprocess.run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-Command",
+            f"Expand-Archive -LiteralPath '{report['path']}' -DestinationPath '{target}' -Force",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    restored = target / "agents" / "alpha" / "agent.md"
+    assert restored.read_text(encoding="utf-8") == "# alpha persona\n"
+    assert (target / "manifest.json").is_file()
+
+
+def test_a_password_protected_package_needs_exactly_that_password(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+
+    report = hashibackup.build_package(home, password="correct horse", code_root=None)
+
+    raw = Path(report["path"]).read_bytes()
+    assert b"# alpha persona" not in raw, "the member must not be readable in the clear"
+    assert report["encrypted"] is True
+    with zipfile.ZipFile(report["path"]) as archive:
+        assert archive.getinfo("manifest.json").flag_bits & 0x1
+        with pytest.raises(RuntimeError):
+            archive.read("agents/alpha/agent.md")
+        with pytest.raises(RuntimeError):
+            archive.read("agents/alpha/agent.md", pwd=b"wrong")
+        assert archive.read("agents/alpha/agent.md", pwd=b"correct horse") == b"# alpha persona\n"
+
+
+# --------------------------------------------------------------------------- #
+# The menu and the password prompt
+# --------------------------------------------------------------------------- #
+
+
+class _Message:
+    def __init__(self, text: str = "", reply_to: Any = None):
+        self.text = text
+        self.reply_to_message = reply_to
+        self.deleted = False
+
+    async def delete(self) -> None:
+        self.deleted = True
+
+
+class _Update:
+    def __init__(self, text="", *, user_id=1, chat_id=7, reply_to=None, surface=None):
+        self.effective_user = SimpleNamespace(id=user_id)
+        self.effective_chat = SimpleNamespace(id=chat_id)
+        self.message = _Message(text, reply_to)
+        self.effective_message = self.message
+        if surface:
+            self._hashi_session_surface = surface
+
+
+class _Runtime:
+    def __init__(self, home: Path | None):
+        self.global_config = SimpleNamespace(
+            bridge_home=str(home) if home else "", project_root="", authorized_id=1
+        )
+        self.replies: list[dict] = []
+
+    def _is_authorized_user(self, user_id) -> bool:
+        return user_id == 1
+
+    async def _reply_text(self, update, text, **kwargs):
+        self.replies.append({"text": text, **kwargs})
+        return SimpleNamespace(message_id=len(self.replies))
+
+
+class _Query:
+    def __init__(self, data: str, *, input_text: str | None = None):
+        self.data = data
+        self.input_text = input_text
+        self.answers: list[str] = []
+        self.edits: list[str] = []
+
+    async def answer(self, text: str = "", **kwargs) -> None:
+        self.answers.append(text)
+
+    async def edit_message_text(self, text, **kwargs) -> None:
+        self.edits.append(text)
+
+
+def _buttons(markup) -> list[tuple[str, str, dict]]:
+    return [
+        (button.text, button.callback_data, dict(button.api_kwargs or {}))
+        for row in markup.inline_keyboard
+        for button in row
+    ]
+
+
+def test_the_menu_offers_plain_and_password_packing_per_surface(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+    runtime = _Runtime(home)
+
+    telegram = _buttons(command.menu_markup(_Update(surface="telegram")))
+    workbench = _buttons(command.menu_markup(_Update(surface="workbench")))
+
+    assert ("hashibackup:build" in {data for _t, data, _k in telegram}) is True
+    telegram_password = [k for text, data, k in telegram if data == "hashibackup:pswd"][0]
+    workbench_password = [k for text, data, k in workbench if data == "hashibackup:pswd"][0]
+    # A Telegram button cannot carry a value; the Workbench one can.
+    assert telegram_password == {}
+    assert workbench_password["hashi_text_input"]["max_length"] == 200
+
+
+@pytest.mark.asyncio
+async def test_packing_and_listing_from_the_menu(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+    runtime = _Runtime(home)
+
+    await command.hashibackup_command(runtime, _Update("/hashibackup"), SimpleNamespace(args=[]))
+    assert "TESTOPS" not in runtime.replies[-1]["text"]
+    assert runtime.replies[-1]["reply_markup"] is not None
+
+    result = await command.hashibackup_command(
+        runtime, _Update("/hashibackup plain"), SimpleNamespace(args=["plain"])
+    )
+    assert result["ok"] is True
+    assert Path(result["path"]).is_file()
+    assert "hashibackup.built" not in runtime.replies[-1]["text"]
+
+    listed = await command.hashibackup_command(
+        runtime, _Update("/hashibackup list"), SimpleNamespace(args=["list"])
+    )
+    assert listed["ok"] is True
+    assert Path(result["path"]).name in runtime.replies[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_password_reply_is_consumed_deleted_and_used(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+    runtime = _Runtime(home)
+
+    await command.hashibackup_command(
+        runtime, _Update("/hashibackup pswd"), SimpleNamespace(args=["pswd"])
+    )
+    prompt_id = runtime.replies[-1]
+    assert prompt_id["reply_markup"] is not None
+    pending = getattr(runtime, command.PENDING_ATTRIBUTE)
+
+    reply = _Update(
+        "s3cret",
+        reply_to=SimpleNamespace(message_id=pending["prompt_message_id"]),
+    )
+    assert command.is_pending_prompt_reply(runtime, reply) is True
+    assert await command.handle_pending_reply(runtime, reply) is True
+    assert reply.message.deleted is True
+    assert getattr(runtime, command.PENDING_ATTRIBUTE, None) is None
+
+    packages = hashibackup.list_packages(home)
+    assert len(packages) == 1
+    assert packages[0]["encrypted"] is True
+    with zipfile.ZipFile(packages[0]["path"]) as archive:
+        assert archive.read("agents/alpha/agent.md", pwd=b"s3cret") == b"# alpha persona\n"
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_reply_is_never_consumed(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+    runtime = _Runtime(home)
+    await command.hashibackup_command(
+        runtime, _Update("/hashibackup pswd"), SimpleNamespace(args=["pswd"])
+    )
+    pending = getattr(runtime, command.PENDING_ATTRIBUTE)
+
+    other = _Update("just chatting", reply_to=SimpleNamespace(message_id=pending["prompt_message_id"] + 99))
+    assert command.is_pending_prompt_reply(runtime, other) is False
+    assert await command.handle_pending_reply(runtime, other) is False
+    assert other.message.deleted is False
+    assert getattr(runtime, command.PENDING_ATTRIBUTE) is pending
+
+    stranger = _Update(
+        "s3cret", user_id=2, reply_to=SimpleNamespace(message_id=pending["prompt_message_id"])
+    )
+    assert await command.handle_pending_reply(runtime, stranger) is False
+    assert stranger.message.deleted is False
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_the_password_prompt_writes_nothing(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+    runtime = _Runtime(home)
+    await command.hashibackup_command(
+        runtime, _Update("/hashibackup pswd"), SimpleNamespace(args=["pswd"])
+    )
+    pending = getattr(runtime, command.PENDING_ATTRIBUTE)
+
+    reply = _Update("cancel", reply_to=SimpleNamespace(message_id=pending["prompt_message_id"]))
+    assert await command.handle_pending_reply(runtime, reply) is True
+    assert hashibackup.list_packages(home) == []
+    assert reply.message.deleted is True
+
+
+@pytest.mark.asyncio
+async def test_an_inline_password_is_deleted_from_the_chat_and_redacted_from_the_audit(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+    runtime = _Runtime(home)
+    update = _Update("/hashibackup pswd hunter2")
+
+    result = await command.hashibackup_command(runtime, update, SimpleNamespace(args=["pswd", "hunter2"]))
+
+    assert update.message.deleted is True, "the message carrying the password must go"
+    assert result["encrypted"] is True
+    assert redact_args("hashibackup", ["pswd", "hunter2"]) == ["[redacted]"]
+
+
+# --------------------------------------------------------------------------- #
+# Restoring
+# --------------------------------------------------------------------------- #
+
+
+def _copy_into(home: Path, source: Path) -> Path:
+    """Move a package into the instance's own backup directory."""
+
+    hashibackup.backup_dir(home).mkdir(parents=True, exist_ok=True)
+    target = hashibackup.backup_dir(home) / source.name
+    shutil.copy2(source, target)
+    return target
+
+
+def test_restoring_rebuilds_settings_memory_and_config(tmp_path):
+    source = make_instance(tmp_path / "origin", names=("alpha", "beta"))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    package = _copy_into(home, Path(report["path"]))
+    restored = hashibackup.restore_package(home, package)
+
+    assert restored["files"] == 14
+    assert [agent["name"] for agent in restored["agents"]] == ["alpha", "beta"]
+    for name in ("alpha", "beta"):
+        workspace = home / "workspaces" / name
+        assert (workspace / "agent.md").read_text(encoding="utf-8") == f"# {name} persona\n"
+        assert (workspace / "bridge_memory.sqlite").read_bytes() == (
+            b"SQLite-memory-" + name.encode() * 40
+        )
+        assert (workspace / "habits" / "h1.json").is_file()
+    config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
+    assert [record["name"] for record in config["agents"]] == ["alpha", "beta"]
+    assert config["agents"][0]["model"] == "gpt-6.1-sol"
+    assert "api_key" not in config["agents"][0]
+
+
+def test_a_failed_restore_leaves_the_instance_untouched(tmp_path, monkeypatch):
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    # An instance that already exists, with content of its own.
+    home = tmp_path / "target"
+    workspace = home / "workspaces" / "alpha"
+    _write(workspace / "agent.md", "# live persona\n")
+    _write(workspace / "bridge_memory.sqlite", b"LIVE-memory")
+    before_config = json.dumps({"global": {"instance_id": "KEEP"}, "agents": [{"name": "alpha", "model": "old"}]})
+    (home / "agents.json").write_text(before_config, encoding="utf-8")
+    before_agent = (workspace / "agent.md").read_bytes()
+
+    package = _copy_into(home, Path(report["path"]))
+    calls = {"count": 0}
+    real_write = hashibackup._write_atomic
+
+    def fail_second(target, payload, staging, index):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("disk went away")
+        return real_write(target, payload, staging, index)
+
+    monkeypatch.setattr(hashibackup, "_write_atomic", fail_second)
+
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, package)
+
+    assert caught.value.code == "hashibackup_restore_failed"
+    assert (workspace / "agent.md").read_bytes() == before_agent
+    assert (workspace / "bridge_memory.sqlite").read_bytes() == b"LIVE-memory"
+    assert (home / "agents.json").read_text(encoding="utf-8") == before_config
+    # No half-written leftovers either.
+    assert sorted(p.name for p in (home / "backups" / "hashibackup").iterdir()) == [package.name]
+
+
+def test_a_file_in_use_is_reported_by_name_and_nothing_changes(tmp_path, monkeypatch):
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+    home = tmp_path / "target"
+    package = _copy_into(home, Path(report["path"]))
+
+    def locked(target, payload, staging, index):
+        raise PermissionError(13, "in use", str(target))
+
+    monkeypatch.setattr(hashibackup, "_write_atomic", locked)
+
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, package)
+
+    assert caught.value.code == "hashibackup_restore_locked"
+    assert not (home / "workspaces" / "alpha" / "agent.md").exists()
+
+
+def test_a_package_from_another_hashi_version_restores_with_a_note(tmp_path):
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    # Re-stamp the manifest as if an older HASHI had written it.
+    rewritten = tmp_path / "older.zip"
+    with zipfile.ZipFile(report["path"]) as archive:
+        payloads = {name: archive.read(name) for name in archive.namelist()}
+    manifest = json.loads(payloads["manifest.json"])
+    manifest["created_with"] = {"hashi_version": "5.0.0"}
+    payloads["manifest.json"] = json.dumps(manifest).encode()
+    from orchestrator.hashibackup_zip import write_zip
+
+    write_zip(rewritten, payloads.items())
+
+    home = tmp_path / "target"
+    restored = hashibackup.restore_package(home, _copy_into(home, rewritten))
+
+    assert any("5.0.0" in note for note in restored["notes"])
+    assert (home / "workspaces" / "alpha" / "agent.md").is_file()
+
+
+def test_a_package_from_a_newer_format_is_refused_without_writes(tmp_path):
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+    rewritten = tmp_path / "future.zip"
+    with zipfile.ZipFile(report["path"]) as archive:
+        payloads = {name: archive.read(name) for name in archive.namelist()}
+    manifest = json.loads(payloads["manifest.json"])
+    manifest["format_version"] = hashibackup.FORMAT_VERSION + 1
+    payloads["manifest.json"] = json.dumps(manifest).encode()
+    from orchestrator.hashibackup_zip import write_zip
+
+    write_zip(rewritten, payloads.items())
+
+    home = tmp_path / "target"
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, rewritten)
+    assert caught.value.code == "hashibackup_version_newer"
+    assert not (home / "workspaces").exists()
+
+
+def test_a_package_cannot_write_outside_an_agent_workspace(tmp_path):
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+    rewritten = tmp_path / "hostile.zip"
+    with zipfile.ZipFile(report["path"]) as archive:
+        payloads = {name: archive.read(name) for name in archive.namelist()}
+    manifest = json.loads(payloads["manifest.json"])
+    manifest["agents"][0]["files"].append(
+        {"path": "../../../evil.py", "archive": "agents/alpha/agent.md", "bytes": 1, "sha256": ""}
+    )
+    payloads["manifest.json"] = json.dumps(manifest).encode()
+    from orchestrator.hashibackup_zip import write_zip
+
+    write_zip(rewritten, payloads.items())
+
+    home = tmp_path / "target"
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, rewritten)
+    assert caught.value.code == "hashibackup_package_invalid"
+    assert not (home.parent / "evil.py").exists()
+    assert not (home / "evil.py").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Usage
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_restore_needs_a_package_name_and_unknown_options_get_the_usage(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+    runtime = _Runtime(home)
+
+    missing = await command.hashibackup_command(
+        runtime, _Update("/hashibackup restore"), SimpleNamespace(args=["restore"])
+    )
+    assert missing["ok"] is False
+    assert ui_language.tr("hashibackup.error.restore_needs_name") in runtime.replies[-1]["text"]
+
+    unknown = await command.hashibackup_command(
+        runtime, _Update("/hashibackup nonsense"), SimpleNamespace(args=["nonsense"])
+    )
+    assert unknown["ok"] is False
+    assert ui_language.tr("hashibackup.usage") in runtime.replies[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_package_is_reported(tmp_path):
+    home = make_instance(tmp_path / "bridge", names=("alpha",))
+    runtime = _Runtime(home)
+
+    result = await command.hashibackup_command(
+        runtime,
+        _Update("/hashibackup restore nosuch.zip"),
+        SimpleNamespace(args=["restore", "nosuch.zip"]),
+    )
+
+    assert result["ok"] is False
+    assert result["error_code"] == "hashibackup_missing"
+
+
+def test_the_command_its_scope_and_its_strings_are_registered():
+    names = {registered.name for registered in load_runtime_commands()}
+    assert "hashibackup" in names
+    assert scope_spec("hashibackup").scope == SCOPE_GLOBAL
+
+    for locale in ui_language.SUPPORTED_LOCALES:
+        assert ui_language.tr("hashibackup.menu_intro", locale=locale) != "hashibackup.menu_intro"
+        assert ui_language.tr("panel.action.hashibackup.global_pack", locale=locale) != (
+            "panel.action.hashibackup.global_pack"
+        )

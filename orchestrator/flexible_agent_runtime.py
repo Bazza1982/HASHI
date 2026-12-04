@@ -11569,6 +11569,14 @@ class FlexibleAgentRuntime:
         # every other message keeps the normal freshness path below.
         if await handle_remote_token_reply(self, update):
             return
+        from orchestrator.commands.hashibackup import (
+            handle_pending_reply as handle_hashibackup_password,
+        )
+
+        # A backup password is read here for the same reason: it must never be
+        # persisted as history, queued as a task or projected to a frontend.
+        if await handle_hashibackup_password(self, update):
+            return
         from orchestrator.telegram_freshness_gate import check_telegram_message_freshness
         if await check_telegram_message_freshness(self, update, handler_kind="text"):
             return

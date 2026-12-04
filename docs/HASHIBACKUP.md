@@ -1,0 +1,114 @@
+# `/hashibackup` - one instance, one package, one restore
+
+Replacing a machine, rebuilding an instance or moving to a newer HASHI used to
+mean hand-picking Agent settings and memory files, hoping nothing was missed and
+having no way to prove the result. `/hashibackup` answers that with one ZIP per
+instance and an all-or-nothing restore.
+
+```
+/hashibackup                       menu: what would be packed, and buttons
+/hashibackup plain                 pack without a password
+/hashibackup pswd <password>       pack with a password (also: password)
+/hashibackup list                  packages this instance holds
+/hashibackup restore <name|3> [pswd <password>]
+```
+
+The menu button *Pack with a password* asks for the password where each surface
+can keep it local: an inline text field on the Workbench menu, a forced reply on
+Telegram whose message is deleted the moment it is read. A password typed on the
+command line is accepted (that is the documented syntax) but the invoking
+Telegram message is deleted and `/hashibackup` arguments are redacted in the
+slash-command audit, like `/remote token`.
+
+## What travels, and what cannot
+
+| Carried | Why |
+| --- | --- |
+| `agent.md` | persona, HCC entry, standing instructions |
+| the Agent's record from `agents.json` | engine, model, effort, tools, access scope, backend opt-ins |
+| `bridge_memory.sqlite`, `memory_index.sqlite` | memory and its index |
+| `memory/memory_plus_*.{json,md}` and `memory/memory_plus_wiki/**` | Memory+ state, notes and the promoted archive |
+| `habits/*.json` | the Agent's own learned preferences |
+
+The scope is an **allowlist** (`hashibackup.AGENT_FILES` plus those two
+prefixes), not a blocklist, so a workspace cannot leak into a package by
+growing a new file. Conversations, transcripts, token and tool ledgers, backend
+state, scratch files, screenshots, Workbench and Agent Presence data, `.venv`,
+`node_modules` and model weights are all outside it.
+
+Credentials are never carried: `secrets.json` is not read at all, and an Agent
+record field that holds a *value* (`token`, `api_key`, `password`, ...) is
+dropped. Fields that hold a *name* (`telegram_token_key`,
+`api_key_secret`) stay, because a restore that forgets the reference silently
+unhooks a channel.
+
+`manifest.json` inside the package lists every Agent's settings, every file with
+its size and SHA-256, what was skipped and why, and the HASHI version that wrote
+it.
+
+## The container
+
+Members are deflate-compressed and written by
+`orchestrator/hashibackup_zip.py`, because the standard library can read an
+encrypted ZIP but cannot write one and the project does not take dependencies.
+
+A password uses **traditional PKZIP encryption (ZipCrypto)**. That choice is
+deliberate and its limits are real:
+
+* every common tool opens it - 7-Zip, WinRAR, Info-ZIP, Windows Explorer;
+  a WinZip-AES member would be unreadable to several of them, including the
+  Explorer a person is most likely to have;
+* it keeps the package out of casual hands and out of plain sight (the members
+  are not readable as text);
+* it is **not** strong cryptography. With known plaintext an attacker can
+  recover the keystream. Packages carry no credentials and no code, so what a
+  password protects here is personal memory, not keys.
+
+Plain packages are verified by .NET's `Expand-Archive` in the test suite;
+encrypted ones by CPython's own decryptor and by 7-Zip. A `zipfile` read without
+the password raises `RuntimeError`, and with a wrong one, `Bad password`.
+
+## Restoring
+
+`/hashibackup restore <package>` is all-or-nothing:
+
+1. the manifest is read and validated (format, version, per-file checksums);
+2. every target file that already exists is snapshotted;
+3. each file is written to a temporary name beside its target and renamed into
+   place;
+4. only then are the Agent records merged into `agents.json`;
+5. any failure puts every snapshotted file back, removes what this restore
+   created and restores `agents.json` byte for byte.
+
+Two consequences worth knowing before pressing the button:
+
+* an Agent whose memory database is open **cannot** be replaced - Windows
+  refuses the rename, and the command reports which file is in use and changes
+  nothing. Stop that Agent (or the instance) and run it again;
+* restoring replaces an Agent's memory with the package's copy. It is not a
+  merge.
+
+Restart the instance, or `/reboot` the Agent, afterwards: the restore writes
+files, and the running runtime already has the previous memory open.
+
+Paths inside a package are checked twice before anything is written - they must
+be in scope, and they must resolve inside the Agent's workspace - so a tampered
+manifest cannot drop a file somewhere else on the machine.
+
+## Version compatibility
+
+`format_version` is 1. A package from a **newer** format is refused with a clear
+message instead of being half-read. A package written by a **different HASHI
+version** is restored as it is, with a note in the receipt, because settings and
+SQLite memory keep working across releases; the receipt names both versions so
+the person can judge.
+
+The package stores the instance id it came from and never overwrites the
+target's own identity, ports or credentials.
+
+## Limits
+
+Per file 256 MB, 1 GB and 20 000 files per package, 2000 habits and 5000 wiki
+files per Agent; anything larger is skipped and listed in the receipt. Packages
+land in `<bridge_home>/backups/hashibackup/` and are also sent as a document on
+Telegram when the requesting surface is Telegram.
