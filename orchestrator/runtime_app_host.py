@@ -207,24 +207,17 @@ class RuntimeAppHost:
             self.app._startup_agent_artifacts = runtime_handoff.agent_artifacts(
                 self.app, handoff
             )
+        required_serving = handoff.get("serving_agents")
         if "agents" in handoff:
             self.app._allow_empty_start = not handoff["agents"]
             self.app.selected_agents = set(handoff["agents"])
-            # A handover written by an older generation carries no serving
-            # baseline, so nothing in it can fail this candidate (see the
-            # activation checks below) - and it cannot be rolled back onto
-            # either: that rollback is executed by the generation that wrote
-            # the list, which requires every Agent of it to come back and
-            # cannot be made tolerant from this side. A candidate that then
-            # fails to start a single Worker ends as "replacement and rollback
-            # failed" with no active generation left at all: that is the
-            # reported incident. Until this generation writes its own
-            # baseline, keep the instance alive in a degraded state - the
-            # startup reports what is missing and the Agents stay in the retry
-            # set - so the previous release can still be adopted again.
+            # An older handoff cannot identify what served. A rollback with
+            # an explicitly empty baseline restores the shared services that
+            # were available before the attempt, even if its Workers still fail.
             self.app._tolerate_start_without_workers = bool(
-                getattr(self.app, "_shared_replacement_candidate", False)
-                and handoff.get("serving_agents") is None
+                (getattr(self.app, "_shared_replacement_candidate", False)
+                 and required_serving is None)
+                or (self.bootstrap.get("restore") and required_serving == [])
             )
         self.app._handoff_offsets = handoff.get("telegram_offsets", {})
         self.app._handoff_bot_offsets = handoff.get("telegram_bot_offsets", {})
@@ -240,7 +233,6 @@ class RuntimeAppHost:
                     # already offline is started again. Only what served
                     # before the drain may decide whether this candidate
                     # came back.
-                    required_serving = handoff.get("serving_agents")
                     # A retained runtime object is not proof of a served Agent:
                     # only a Worker the startup readiness rule still accepts
                     # (alive, ACTIVE, accepting, backend ready) counts.
@@ -252,16 +244,11 @@ class RuntimeAppHost:
                     stopped = set(
                         self.app.agent_lifecycle.manually_stopped_agents
                     )
-                    if required_serving is None:
-                        # A generation older than this one listed every
-                        # retained handle and could not tell an Agent that
-                        # served from one whose Worker had already exited.
-                        # That list cannot decide this candidate, and failing
-                        # it here would be the worst outcome: the rollback it
-                        # triggers is executed by that older generation, which
-                        # requires every listed Agent back and cannot be made
-                        # tolerant from here. Report what did not come back
-                        # instead of killing the one generation that works.
+                    if required_serving is None or (
+                        self.app._tolerate_start_without_workers and not serving
+                    ):
+                        # Report which retry targets are missing without making
+                        # them a condition of restoring shared services.
                         previous = set(handoff["agents"]) - stopped
                         missing = previous - serving
                         if missing:

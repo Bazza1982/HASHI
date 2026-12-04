@@ -950,46 +950,141 @@ async def test_only_an_older_replacement_handoff_tolerates_an_empty_start():
 
 
 @pytest.mark.asyncio
-async def test_a_first_adoption_that_starts_no_worker_commits_instead_of_dying(
+async def test_recover_agents_after_first_degraded_adoption_and_rejected_downgrade(
     tmp_path, monkeypatch
 ):
-    """The whole first adoption: empty start, commit, no rollback attempted."""
+    import main as entrypoint
 
-    candidate_host, candidate_app = _host_with(
-        [], {"alpha": "failed", "beta": "failed"}
-    )
-    candidate_app._shared_replacement_candidate = True
+    def prepared_host(name, pid, *, ready=(), restore=False, legacy=False):
+        app = _startup_kernel(tolerate=False)
+        app.paths = SimpleNamespace(bridge_home=tmp_path)
+        app.shared_generation_id = f"sha256:{name}"
+        app.agent_lifecycle = SimpleNamespace(manually_stopped_agents=set())
+        app.function_workers = SimpleNamespace(_telegram_ingress={})
+        app.api_gateway = app.whatsapp = app.reboot_manager = app._restart_request = None
+        app._startup_tasks = {}
+        app._handoff_draining = True
+        app._shared_replacement_candidate = not restore
+        manager = app.startup_manager = _startup_manager(app, monkeypatch)
+        manager.reconcile_connector_status = lambda **_: None
 
-    async def candidate_activate(handoff):
-        return await candidate_host.activate(handoff)
+        async def start_workers(names, *_):
+            for agent in names:
+                app.startup_status["agent_states"][agent] = (
+                    "online" if agent in ready else "failed"
+                )
+                if agent in ready:
+                    app.runtimes.append(_worker(agent))
 
-    old = _CoreClient(101, _CorePeer(handoff={"agents": ["alpha", "beta"]}))
-    candidate = _CoreClient(202, _CorePeer(activate=candidate_activate))
-    restored = _CoreClient(303, _CorePeer())
-    kernel = _kernel_with(
-        tmp_path, monkeypatch, old=old, candidate=candidate, restored=restored
-    )
-    try:
-        assert (
-            await kernel.replace(
-                _generation(tmp_path, "candidate"), operation_id="d" * 32
+        manager._run_startup_banner = start_workers
+
+        async def run():
+            ok, _ = await manager.start_initial_agents(
+                SimpleNamespace(), [_AgentConfig("alpha"), _AgentConfig("beta")], {}
             )
-            is True
-        )
-    finally:
-        await _stop_host(candidate_host)
+            if not ok:
+                return
+            states = app.startup_status["agent_states"]
+            failed = sum(state == "failed" for state in states.values())
+            app.startup_status.update(
+                services_ready=True,
+                failed_agents=failed,
+                phase="degraded" if failed else "ready",
+            )
+            await asyncio.Event().wait()
 
-    outcome = kernel.last_replacement_outcome
-    assert outcome["result"] == "committed"
-    assert outcome["rollback"] == {
-        "attempted": False,
-        "succeeded": True,
-        "mode": "not_required",
-    }
-    assert kernel.active is candidate
-    # The rollback the old generation would have run was never attempted...
-    assert "activate" not in restored.peer.calls
-    # ...and the instance is still there, reporting what did not come back.
-    assert candidate_app._tolerate_start_without_workers is True
-    assert candidate_app.selected_agents == {"alpha", "beta"}
-    assert _codes(candidate_app) == ["agent_restore_partial"]
+        async def no_external_connectors():
+            return None
+
+        app.run = run
+        host = RuntimeAppHost(None, {"restore": restore})
+        host.app = app
+        host._activate_connectors = no_external_connectors
+        peer = _CorePeer()
+
+        async def request(method, params=None, timeout=None):
+            peer.calls.append(method)
+            result = await host.request(method, params or {})
+            if legacy and method == "activate":
+                # The published legacy host requires every name in agents.
+                missing = set(params["handoff"]["agents"]) - {rt.name for rt in app.runtimes}
+                if missing:
+                    raise RuntimeError(f"replacement failed to restore agents: {sorted(missing)}")
+            return result
+
+        peer.request = request
+        client = _CoreClient(pid, peer)
+        client.requested_exit = False
+        return host, app, client
+
+    first_host, first_app, first = prepared_host("degraded", 202)
+    legacy_host, legacy_app, legacy = prepared_host("legacy", 303, ready={"alpha"}, legacy=True)
+    rollback_host, rollback_app, rollback = prepared_host("degraded", 404, restore=True)
+    recovered_host, recovered_app, recovered = prepared_host(
+        "recovered", 505, ready={"alpha"}
+    )
+    old = _CoreClient(101, _CorePeer(handoff={"agents": ["alpha", "beta"]}))
+    kernel = _kernel_with(tmp_path, monkeypatch, old=old, candidate=first, restored=rollback)
+    candidates = iter((first, legacy, recovered))
+
+    async def prepare(_cls, bootstrap):
+        return rollback if bootstrap.get("restore") else next(candidates)
+
+    monkeypatch.setattr(kernel_module.ProcessClient, "prepare", classmethod(prepare))
+    running = None
+    try:
+        assert await kernel.replace(_generation(tmp_path, "degraded")) is True
+        assert kernel.active is first
+        assert not first_app.runtimes
+        assert "agent_restore_partial" in _codes(first_app)
+        assert runtime_handoff.load(first_app)["agents"] == ["alpha", "beta"]
+
+        assert await kernel.replace(_generation(tmp_path, "legacy")) is False
+        assert runtime_handoff.live_agent_names(legacy_app) == ["alpha"]
+        assert kernel.last_replacement_outcome["result"] == "rolled_back"
+        assert kernel.active is rollback
+        assert not rollback_app.runtimes
+        assert "agent_restore_partial" in _codes(rollback_app)
+        assert runtime_handoff.load(rollback_app)["agents"] == ["alpha", "beta"]
+
+        # Queue the operator's worker-independent adoption through the real
+        # entrypoint. The Core loop consumes the request and writes its receipt.
+        async def already_running():
+            return None
+
+        async def qualify_recovered(*_, **__):
+            return _generation(tmp_path, "recovered")
+
+        monkeypatch.setattr(kernel, "start", already_running)
+        monkeypatch.setattr(kernel, "selected_functions_runtime", lambda: None)
+        monkeypatch.setattr(kernel_module, "qualify", qualify_recovered)
+        monkeypatch.setattr(entrypoint, "load_core_runtime_selection",
+                            lambda _: SimpleNamespace(core=None))
+        monkeypatch.setattr(entrypoint, "bind_process_runtime", lambda *_, **__: None)
+        kernel_module.write_record(kernel.state_dir / "kernel.json", {"phase": "active"})
+        assert entrypoint.main(["--bridge-home", str(tmp_path), "--replace-functions"]) == 0
+        (request_path,) = (kernel.state_dir / "kernel-requests").glob("*.json")
+        receipt_path = kernel.state_dir / f"replacement-{request_path.stem}.json"
+        running = asyncio.create_task(kernel.run())
+        async with asyncio.timeout(5):
+            while not receipt_path.is_file():
+                if running.done():
+                    await running
+                await asyncio.sleep(0.01)
+
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        assert receipt["ok"] is True
+        assert receipt["outcome"]["result"] == "committed"
+        assert kernel.active is recovered
+        assert runtime_handoff.live_agent_names(recovered_app) == ["alpha"]
+        assert recovered_app.startup_status["agent_states"]["beta"] == "failed"
+        assert runtime_handoff.load(recovered_app)["agents"] == ["alpha", "beta"]
+    finally:
+        if running is not None:
+            kernel.stop_event.set()
+            await asyncio.gather(running, return_exceptions=True)
+        for host in (first_host, legacy_host, rollback_host, recovered_host):
+            if host.connector_task is not None:
+                host.connector_task.cancel()
+                await asyncio.gather(host.connector_task, return_exceptions=True)
+            await _stop_host(host)

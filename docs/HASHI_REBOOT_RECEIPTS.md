@@ -186,28 +186,32 @@ defect. Each missing Agent counts once: the startup state map records it as
 failed and the failure count is recomputed from that map. Only a candidate that
 restores none of the baseline is a failed replacement.
 
-A handoff written before that split has no baseline to trust: its `agents` list
-holds every retained handle, so it cannot say which Agents actually served, and
-the generation that wrote it cannot tell either. Such a handoff never fails the
-candidate on Agents at all — what did not come back is reported instead. Failing
-it would be the worst outcome, because the rollback it triggers is executed by
-that older generation, whose restore requires every Agent in its own list back
-and cannot be made tolerant from this side; the reported incident (a Worker that
-was already gone, a failed candidate, a rollback onto the same defect and no
-active generation left) is exactly that chain. The first adoption from an older
-generation therefore completes with the Agents that can serve, and every later
-replacement carries `serving_agents`, so its rollback is decided by this
-generation and leaves the previous one serving.
+A legacy handoff lists retry targets and has no serving baseline. The first
+adoption can keep the instance up in a degraded state when every Worker start
+fails. It reports `agent_startup_failed` and `agent_restore_partial`, retains
+the retry set and still verifies its shared services.
 
-A candidate that comes up with no Worker at all follows the same boundary.
-Against a baseline of its own it really failed and is rolled back, because that
-rollback names only the Agents that served. An older handoff offers nothing to
-judge it by and nothing that could be rolled back onto: failing it would end as
-`replacement and rollback failed` with `active: None`, which is how an instance
-disappears. Such a candidate therefore starts in a degraded state instead,
-reporting `agent_startup_failed` and `agent_restore_partial`; its Agents stay in
-the retry set, the instance keeps running with the rest of the startup intact,
-and the previous release can still be adopted again once the cause is fixed.
+Later handoffs carry `serving_agents` separately. A candidate must restore
+at least one Agent from a nonempty serving baseline. If a later replacement
+fails and the outgoing baseline was explicitly empty, rollback to the
+handoff-aware generation restores the shared services even if its Workers
+still fail. The instance remains degraded and retains the retry set.
+
+A legacy release can reject this handoff if one of its retry targets remains
+offline. To recover from the degraded state, commit a usable Functions
+generation in the live Core's configured source checkout, with this handoff
+handling and working Worker startup for the affected Agents. An authorized
+local operator can adopt it using the existing worker-independent entrypoint:
+
+```powershell
+python main.py --bridge-home "<instance home>" --replace-functions
+```
+
+Core qualifies that checkout and records the result in
+`state/instance/replacement-<request-id>.json`. Check the receipt for a
+committed generation and verify readiness for each Agent the operator intended
+to recover. Agents that still fail to start remain reported and in the retry
+set.
 
 Cancellation follows the same boundary. Once the route exchange has happened, a
 cancelled reboot keeps the new Workers alive, disposes only the candidates that

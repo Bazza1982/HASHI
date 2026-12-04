@@ -224,17 +224,9 @@ class StartupManager:
 
         if not self.kernel.runtimes:
             if getattr(self.kernel, "_tolerate_start_without_workers", False):
-                # The handover came from an older generation, which cannot roll
-                # this candidate back without requiring Agents that were
-                # already gone. Failing here would leave the instance with no
-                # active generation at all, so keep it up and let the handoff
-                # report exactly which Agents did not come back; they stay in
-                # the retry set and the previous release can be adopted again.
                 main_logger.warning(
-                    "No Function Worker started. Continuing in a degraded state: "
-                    "this replacement was adopted from an older generation whose "
-                    "rollback cannot be widened, so failing here would leave the "
-                    "instance with no active generation at all."
+                    "No Function Worker started. Continuing in a degraded "
+                    "state to keep shared Functions available for recovery."
                 )
                 return True, wa_cfg
             print("\n" + "*" * 64)
