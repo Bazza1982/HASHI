@@ -544,6 +544,40 @@ class ShadowInboxPresenceTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(resp.is_success)
             self.assertEqual(resp.stop_reason, "shadow_offline")
 
+    async def test_a_heartbeat_stored_in_another_encoding_refuses_cleanly(self):
+        # Reviewer round 2 [P2]: ``UnicodeDecodeError`` used to escape
+        # ``generate_response``. A heartbeat nobody on this side can read is an
+        # unusable marker, not a crash.
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+            (inbox / ".presence.json").write_text(
+                json.dumps(_presence_payload(pid=os.getpid())), encoding="utf-16"
+            )
+
+            resp = await adapter.generate_response("在吗", request_id="req-utf16")
+
+            self.assertFalse(resp.is_success)
+            self.assertEqual(resp.stop_reason, "shadow_offline")
+            self.assertEqual(resp.error, "Shadow agent is offline (no active background listener).")
+            self.assertTrue(resp.error_retryable)
+            self.assertIn("no usable", resp.structured_data["shadow_presence"])
+            self.assertEqual(list(inbox.glob("message_*.md")), [])
+
+    async def test_a_bom_prefixed_heartbeat_still_counts_as_listening(self):
+        # The fix must not over-reject: PowerShell-style UTF-8+BOM is readable.
+        with tempfile.TemporaryDirectory() as tmp:
+            inbox, adapter = self._adapter(Path(tmp))
+            self.assertTrue(await adapter.initialize())
+            (inbox / ".presence.json").write_text(
+                json.dumps(_presence_payload(pid=os.getpid())), encoding="utf-8-sig"
+            )
+
+            resp = await adapter.generate_response("在吗", request_id="req-bom")
+
+            self.assertTrue(resp.is_success, resp.structured_data)
+            self.assertEqual(len(list(inbox.glob("message_*.md"))), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

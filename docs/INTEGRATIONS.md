@@ -43,6 +43,8 @@ watcher, execution and replies. A pure shadow configuration does not use PCM
 or a HASHI system prompt. The inbox acknowledgement confirms delivery, not task
 completion. HASHI only hands a message off while the watcher publishes a live
 `.presence.json` heartbeat; otherwise the send fails at once as `shadow_offline`.
+[Upgrade the watcher before HASHI](SHADOW_INBOX.md#22-upgrade-an-existing-watcher-order-matters),
+because a heartbeat is ignored by a HASHI that does not read it yet.
 
 HERV3 users with a supported OpenRouter configuration can submit asynchronous
 work with [`/batch`](OPENROUTER_BATCH_API.md#user-entry-batch). Submissions return

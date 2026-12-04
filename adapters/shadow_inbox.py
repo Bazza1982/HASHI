@@ -161,11 +161,19 @@ class ShadowInboxAdapter(BaseBackend):
 
     def _read_presence(self) -> dict[str, Any] | None:
         try:
-            raw = self._presence_path().read_text(encoding="utf-8")
+            raw = self._presence_path().read_bytes()
         except OSError:
             return None
         try:
-            data = json.loads(raw)
+            # ``utf-8-sig`` tolerates a BOM a writer may prepend. Any other
+            # encoding (a heartbeat saved as UTF-16, say) is an unusable
+            # marker, not a crash: it must reach the same retryable
+            # ``shadow_offline`` answer as a missing file.
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return None
+        try:
+            data = json.loads(text)
         except ValueError:
             return None
         return data if isinstance(data, dict) else None
