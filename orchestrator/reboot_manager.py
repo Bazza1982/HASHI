@@ -4230,6 +4230,190 @@ class RebootManager:
         ):
             warnings.append("connectors_unavailable")
 
+    def _own_committed_finish(self, work) -> asyncio.Task:
+        """Run the post-commit tail on a task of its own.
+
+        A committed cutover still owes the recovery snapshot, the connector
+        hand-over and the retirement of the swapped-in Workers. A caller
+        cancellation can land inside the connector hand-over, so those steps get
+        an execution path that outlives the caller instead of dying with it.
+        """
+        task = asyncio.ensure_future(work)
+        pending = getattr(self, "_committed_finish_tasks", None)
+        if pending is None:
+            pending = self._committed_finish_tasks = set()
+        pending.add(task)
+
+        def _settled(done) -> None:
+            pending.discard(done)
+            if done.cancelled():
+                return
+            error = done.exception()
+            if error is not None:
+                bridge_logger.error(
+                    "Committed reboot cutover tail failed: %s", error
+                )
+
+        task.add_done_callback(_settled)
+        return task
+
+    async def _settle_committed_reboot(self, work, warnings: list[str]):
+        """Await the committed tail without letting the caller cancel it."""
+        task = self._own_committed_finish(work)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The routes are committed: the tail keeps finishing on its own
+            # task, so the connector hand-over and the retirement still happen.
+            if "cutover_interrupted_after_commit" not in warnings:
+                warnings.append("cutover_interrupted_after_commit")
+            bridge_logger.warning(
+                "Reboot cancelled while finishing a committed cutover; "
+                "connector hand-over and Worker retirement continue"
+            )
+            raise
+
+    async def _observe_committed_workers(self, active, handles, old_clients):
+        return dict(
+            zip(
+                active,
+                await asyncio.gather(
+                    *(
+                        self._online_evidence(
+                            handles[name].client,
+                            old_client=old_clients[name],
+                            route_client=handles[name].client,
+                        )
+                        for name in active
+                    )
+                ),
+                strict=True,
+            )
+        )
+
+    async def _finish_committed_reboot(
+        self,
+        record,
+        active,
+        handles,
+        old_clients,
+        activation,
+        kept,
+        committed: dict[str, Any],
+        warnings: list[str],
+        *,
+        cleanup_failures: dict[str, str] | None = None,
+        interrupted: bool = False,
+        mode: str = "",
+        selected_targets: tuple[str, ...] = (),
+    ) -> bool:
+        """Everything a committed cutover still owes, in execution order.
+
+        Shared by the uninterrupted path and by a cancellation that lands after
+        the route exchange, so the two can never drift apart again.
+        """
+        await self._complete_committed_cutover(active, activation, warnings)
+        if cleanup_failures:
+            warnings.append("candidate_cleanup_failed")
+        if kept:
+            warnings.append("targets_kept")
+        if interrupted:
+            # Observe before the bounded teardown is scheduled, so the receipt
+            # reports the state the cancellation interrupted.
+            evidence = await self._observe_committed_workers(
+                active, handles, old_clients
+            )
+            self.kernel.function_workers.retire_workers(
+                [old_clients[name] for name in active]
+            )
+        else:
+            worker_summary = ", ".join(
+                f"{name}=pid:{handles[name].worker_pid}"
+                f"/{handles[name].generation_id[7:19]}"
+                for name in active
+            )
+            main_logger.info(
+                "Function Worker reboot complete: mode=%s targets=%s %s",
+                mode,
+                selected_targets,
+                worker_summary,
+            )
+            bridge_logger.info(
+                "Function Worker reboot committed: mode=%s targets=%s %s",
+                mode,
+                selected_targets,
+                worker_summary,
+            )
+            print(
+                "\033[38;5;108m  ✓ reboot complete — "
+                f"{len(active)} isolated Worker(s) switched"
+                + (f", kept: {sorted(kept)}" if kept else "")
+                + "\033[0m\n",
+                flush=True,
+            )
+            # All old routes are fenced and every old Worker is QUIESCED. Their
+            # bounded teardown is owned by the supervisor, outside readiness.
+            self.kernel.function_workers.retire_workers(
+                [old_clients[name] for name in active]
+            )
+            evidence = await self._observe_committed_workers(
+                active, handles, old_clients
+            )
+        states = {name: bool(item["online"]) for name, item in evidence.items()}
+        if not interrupted:
+            self._record_stage(record, "final_observation", time.perf_counter())
+        if any(item.get("old_exited") is False for item in evidence.values()):
+            warnings.append("old_worker_exit_pending")
+        warnings = list(dict.fromkeys(warnings))
+        online = all(states.values())
+        committed["workers"] = evidence
+        if interrupted:
+            if not online:
+                warnings.append("targets_unconfirmed")
+            self._finish(
+                record,
+                "succeeded" if online else "unconfirmed",
+                lifecycle_state="online" if online else "committed",
+                outcome="succeeded_with_warning" if online else "partial",
+                warnings=warnings,
+                online=states,
+                **committed,
+            )
+            return online
+        observation_confidence = (
+            "confirmed"
+            if all(
+                item.get("observation_confidence") == "confirmed"
+                for item in evidence.values()
+            )
+            else "unconfirmed"
+        )
+        online_count = sum(states.values())
+        if online_count == len(states):
+            legacy_status = "succeeded"
+            lifecycle_state = "online"
+            outcome = "succeeded_with_warning" if warnings else "succeeded"
+        elif online_count:
+            legacy_status = "unconfirmed"
+            lifecycle_state = "committed"
+            outcome = "partial"
+        else:
+            legacy_status = "unconfirmed"
+            lifecycle_state = "unconfirmed"
+            outcome = "failed"
+        self._finish(
+            record,
+            legacy_status,
+            lifecycle_state=lifecycle_state,
+            outcome=outcome,
+            observation_confidence=observation_confidence,
+            warnings=warnings,
+            online=states,
+            **committed,
+            reason="" if online_count == len(states) else "readiness",
+        )
+        return True
+
     async def _perform_restart(self, restart, record) -> bool:
         mode = str(restart.get("mode") or "same")
         try:
@@ -4464,59 +4648,22 @@ class RebootManager:
                 self._dispose_unadopted_candidates(candidates, activation, kept)
                 warnings = ["cutover_interrupted_after_commit"]
                 # The routes are committed, so the cancelled cutover still owes
-                # the recovery snapshot and the connector hand-over the
-                # uninterrupted path performs.
-                await self._complete_committed_cutover(
-                    active, activation, warnings
-                )
-                evidence = dict(
-                    zip(
+                # the recovery snapshot, the connector hand-over and the
+                # retirement of the swapped-in Workers. That tail runs on its own
+                # task, so a cancellation inside the hand-over cannot drop it.
+                online = await self._settle_committed_reboot(
+                    self._finish_committed_reboot(
+                        record,
                         active,
-                        await asyncio.shield(
-                            asyncio.gather(
-                                *(
-                                    self._online_evidence(
-                                        handles[name].client,
-                                        old_client=old_clients[name],
-                                        route_client=handles[name].client,
-                                    )
-                                    for name in active
-                                )
-                            )
-                        ),
-                        strict=True,
-                    )
-                )
-                states = {
-                    name: bool(item["online"]) for name, item in evidence.items()
-                }
-                self.kernel.function_workers.retire_workers(
-                    [old_clients[name] for name in active]
-                )
-                if any(item.get("old_exited") is False for item in evidence.values()):
-                    warnings.append("old_worker_exit_pending")
-                if kept:
-                    warnings.append("targets_kept")
-                online = all(states.values())
-                if not online:
-                    warnings.append("targets_unconfirmed")
-                committed["workers"] = evidence
-                self._finish(
-                    record,
-                    "succeeded" if online else "unconfirmed",
-                    lifecycle_state="online" if online else "committed",
-                    outcome="succeeded_with_warning" if online else "partial",
-                    observation_confidence=(
-                        "confirmed"
-                        if all(
-                            item.get("observation_confidence") == "confirmed"
-                            for item in evidence.values()
-                        )
-                        else "unconfirmed"
+                        handles,
+                        old_clients,
+                        activation,
+                        kept,
+                        committed,
+                        warnings,
+                        interrupted=True,
                     ),
-                    warnings=warnings,
-                    online=states,
-                    **committed,
+                    warnings,
                 )
                 if isinstance(exc, asyncio.CancelledError):
                     raise
@@ -4576,93 +4723,21 @@ class RebootManager:
         # Publication cannot turn a completed commit into a false rollback
         # after active handles already reference the new Workers.
         warnings: list[str] = []
-        await self._complete_committed_cutover(active, activation, warnings)
-        # All old routes are fenced and every old Worker is QUIESCED. Their
-        # bounded teardown is owned by the supervisor, outside local readiness.
-        self.kernel.function_workers.retire_workers(
-            [old_clients[name] for name in active]
-        )
-        if cleanup_failures:
-            warnings.append("candidate_cleanup_failed")
-        if kept:
-            warnings.append("targets_kept")
-        worker_summary = ", ".join(
-            f"{name}=pid:{handles[name].worker_pid}/{handles[name].generation_id[7:19]}"
-            for name in active
-        )
-        main_logger.info(
-            "Function Worker reboot complete: mode=%s targets=%s %s",
-            mode,
-            selected_targets,
-            worker_summary,
-        )
-        bridge_logger.info(
-            "Function Worker reboot committed: mode=%s targets=%s %s",
-            mode,
-            selected_targets,
-            worker_summary,
-        )
-        print(
-            "\033[38;5;108m  ✓ reboot complete — "
-            f"{len(active)} isolated Worker(s) switched"
-            + (f", kept: {sorted(kept)}" if kept else "")
-            + "\033[0m\n",
-            flush=True,
-        )
-        observation_started = time.perf_counter()
-        evidence = dict(
-            zip(
+        await self._settle_committed_reboot(
+            self._finish_committed_reboot(
+                record,
                 active,
-                await asyncio.gather(
-                    *(
-                        self._online_evidence(
-                            handles[name].client,
-                            old_client=old_clients[name],
-                            route_client=handles[name].client,
-                        )
-                        for name in active
-                    )
-                ),
-                strict=True,
-            )
-        )
-        states = {name: bool(item["online"]) for name, item in evidence.items()}
-        self._record_stage(record, "final_observation", observation_started)
-        if any(item.get("old_exited") is False for item in evidence.values()):
-            warnings.append("old_worker_exit_pending")
-        warnings = list(dict.fromkeys(warnings))
-        observation_confidence = (
-            "confirmed"
-            if all(
-                item.get("observation_confidence") == "confirmed"
-                for item in evidence.values()
-            )
-            else "unconfirmed"
-        )
-        online_count = sum(states.values())
-        if online_count == len(states):
-            legacy_status = "succeeded"
-            lifecycle_state = "online"
-            outcome = "succeeded_with_warning" if warnings else "succeeded"
-        elif online_count:
-            legacy_status = "unconfirmed"
-            lifecycle_state = "committed"
-            outcome = "partial"
-        else:
-            legacy_status = "unconfirmed"
-            lifecycle_state = "unconfirmed"
-            outcome = "failed"
-        committed["workers"] = evidence
-        self._finish(
-            record,
-            legacy_status,
-            lifecycle_state=lifecycle_state,
-            outcome=outcome,
-            observation_confidence=observation_confidence,
-            warnings=warnings,
-            online=states,
-            **committed,
-            reason="" if online_count == len(states) else "readiness",
+                handles,
+                old_clients,
+                activation,
+                kept,
+                committed,
+                warnings,
+                cleanup_failures=cleanup_failures,
+                mode=mode,
+                selected_targets=selected_targets,
+            ),
+            warnings,
         )
         return True
 # HASHI-Fingerprint: hfp_deb15dd9a31148b8b6fe122cb48e95bd

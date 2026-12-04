@@ -172,6 +172,14 @@ at a stale artifact reference. A failed publication is reported as
 `generation_state_publish_failed`, a deferred connector hand-over as
 `connector_activation_deferred`; neither can roll the commit back.
 
+That post-commit tail (snapshot publication, connector hand-over, retirement
+of the swapped-in Workers and the final observation) runs on a task of its
+own, so a cancellation that lands in the middle of it cannot drop the rest.
+Cancelling while the connector hand-over is still waiting keeps the committed
+routes, lets the hand-over finish, schedules the old Workers for retirement
+and stores the receipt for the generation the routes serve, with
+`cutover_interrupted_after_commit` recorded on it.
+
 Readiness is a Worker lifecycle check, not a provider/model conversation probe.
 A failure publishing diagnostics after route commit must not destroy the new
 Workers or report a rollback. Gate waiting is bounded by the existing Worker

@@ -2740,3 +2740,85 @@ async def test_a_committed_cancellation_still_publishes_the_served_generation():
     assert record["status"] == "succeeded"
     assert record["generations"] == {"zelda": served_generation}
     assert "cutover_interrupted_after_commit" in record["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_inside_the_connector_hand_over_still_finishes_the_cutover():
+    kernel = _Kernel(names=("zelda",))
+    old = kernel.runtimes[0].client
+    candidates = kernel.queue_generation("x", names=("zelda",))
+    served_generation = candidates["zelda"].generation.manifest.generation_id
+
+    hand_over_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def activate_committed_connectors(
+        agent_name=None, *, refresh_configuration=False
+    ):
+        hand_over_started.set()
+        # The hand-over is where a cancellation lands in this scenario.
+        await release.wait()
+
+    kernel.function_workers.activate_committed_connectors = (
+        activate_committed_connectors
+    )
+
+    retired: list[str] = []
+
+    async def retiring_shutdown(*, force=True):
+        assert force is True
+        old.shutdown_calls += 1
+        old.process.alive = False
+        retired.append(old.agent_name)
+
+    old.shutdown = retiring_shutdown
+
+    manager = RebootManager(kernel, None)
+    task = asyncio.create_task(
+        manager.hot_restart({"mode": "min", "agent_name": "zelda"})
+    )
+    try:
+        await asyncio.wait_for(hand_over_started.wait(), timeout=5)
+        current = {
+            name: handle.client for name, handle in kernel._runtime_map().items()
+        }
+        assert current["zelda"] is candidates["zelda"]
+        # The committed Worker is not retired while its hand-over is pending.
+        assert retired == []
+        task.cancel()
+        done, _pending = await asyncio.wait({task}, timeout=5)
+        assert task in done
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    # The committed tail owns the rest of the cutover. It runs on its own task
+    # so the caller's cancellation cannot drop the hand-over or the retirement.
+    tails = tuple(getattr(manager, "_committed_finish_tasks", ()))
+    if tails:
+        await asyncio.wait_for(
+            asyncio.gather(*tails, return_exceptions=True), timeout=5
+        )
+
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert candidates["zelda"].shutdown_calls == 0
+    assert candidates["zelda"].process.is_alive()
+    # The swapped-in Worker keeps its route and the old Worker goes to
+    # retirement even though the caller was cancelled mid hand-over.
+    assert retired == ["zelda"]
+    assert old.process.alive is False
+
+    record = manager.receipts.records()[-1]
+    assert record["committed"] is True
+    assert record.get("restored") is not True
+    assert record["status"] == "succeeded"
+    assert record["lifecycle_state"] == "online"
+    assert "cutover_interrupted_after_commit" in record["warnings"]
+    assert record["generations"] == {"zelda": served_generation}
+    assert record["workers"]["zelda"]["online"] is True
+    assert record["workers"]["zelda"]["state"] == "online_new"
