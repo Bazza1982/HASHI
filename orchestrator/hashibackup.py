@@ -96,6 +96,16 @@ MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_HABIT_FILES = 2000
 MAX_WIKI_FILES = 5000
 
+#: ``manifest["skipped"]`` reasons that mean "this file is part of the source's
+#: memory, but the package could not carry it".  Such a path is not evidence
+#: that the package's memory lacks the file: the instance's own copy is the
+#: only one left, so a restore leaves it exactly where the Agent reads it.
+UNPACKED_FILE_REASONS = frozenset({"too_large", "package_full"})
+UNPACKED_FOLDER_REASONS = {
+    "too_many_habits": HABITS_PREFIX,
+    "too_many_wiki_files": MEMORY_WIKI_PREFIX,
+}
+
 #: Agent record fields that hold a credential *value*.  Names such as
 #: ``telegram_token_key`` or ``api_key_secret`` are references into
 #: ``secrets.json`` and stay, because a restore that forgets the reference
@@ -337,6 +347,43 @@ def _memory_entries(workspace: Path) -> Iterable[str]:
             relative = _relative_under(workspace, path)
             if relative and allowed_relative_path(relative):
                 yield relative
+
+
+def unpackaged_scope(
+    manifest: Mapping[str, Any],
+) -> dict[str, tuple[set[str], set[str]]]:
+    """What each Agent's package says it could not carry, exact and by folder."""
+
+    scope: dict[str, tuple[set[str], set[str]]] = {}
+    for row in manifest.get("skipped") or []:
+        if not isinstance(row, Mapping):
+            continue
+        agent = str(row.get("agent") or "").strip().casefold()
+        if not agent:
+            continue
+        reason = str(row.get("reason") or "")
+        exact, folders = scope.setdefault(agent, (set(), set()))
+        folder = UNPACKED_FOLDER_REASONS.get(reason)
+        if folder is not None:
+            folders.add(folder)
+            continue
+        if reason not in UNPACKED_FILE_REASONS and not reason.startswith("unreadable:"):
+            continue
+        canonical = allowed_relative_path(str(row.get("path") or ""))
+        if canonical:
+            exact.add(canonical)
+    return scope
+
+
+def _is_unpackaged(relative: str, scope: tuple[set[str], set[str]] | None) -> bool:
+    """Was this path one the package explicitly could not carry?"""
+
+    if not scope:
+        return False
+    exact, folders = scope
+    if relative in exact:
+        return True
+    return any(relative == folder or relative.startswith(folder + "/") for folder in folders)
 
 
 def _displace(target: Path, kept: Path) -> bool:
@@ -976,6 +1023,7 @@ def restore_package(
     # Decided before the first write: a restore never lands one Agent on another
     # Agent's workspace, and two Agents never share a directory by accident.
     landing = _plan_landing(entries, existing_config, home)
+    unpackaged = unpackaged_scope(manifest)
 
     staging_root = backup_dir(home)
     staging_root.mkdir(parents=True, exist_ok=True)
@@ -1055,11 +1103,28 @@ def restore_package(
                 )
                 if canonical
             }
-            stale = [
+            left = [
                 relative
                 for relative in _memory_entries(workspace)
                 if relative not in packaged_files
             ]
+            # "The package does not carry this file" and "the package could not
+            # carry it" are different facts: only the first is stale memory.
+            uncarried = [
+                relative
+                for relative in left
+                if _is_unpackaged(relative, unpackaged.get(name.casefold()))
+            ]
+            stale = [relative for relative in left if relative not in uncarried]
+            if uncarried:
+                listed = ", ".join(uncarried[:3])
+                if len(uncarried) > 3:
+                    listed += ", ..."
+                notes.append(
+                    f"{name}: the package could not carry {len(uncarried)} memory "
+                    f"file(s) ({listed}); this instance's copy at those paths was "
+                    f"left in place."
+                )
             if stale:
                 if stale_root is None:
                     stale_root = Path(
@@ -1121,7 +1186,13 @@ def restore_package(
             # The instance is *not* back to its previous state.  Keep the copies
             # of what was replaced and say which files are still restored.
             keep_staging = True
-            raise _partial_restore_error(unrecovered, staging) from exc
+            displaced_paths = {str(original) for original, _copy in set_aside}
+            kept_root = (
+                stale_root
+                if any(item in displaced_paths for item in unrecovered)
+                else None
+            )
+            raise _partial_restore_error(unrecovered, staging, kept_root) from exc
         if stale_root is not None:
             # Everything was put back; the kept copies are copies of files that
             # are in place again, so the folder has nothing left to hold.
@@ -1301,14 +1372,17 @@ def _replace_with_retry(
     return False
 
 
-def _partial_restore_error(unrecovered: list[str], staging: Path) -> BackupError:
+def _partial_restore_error(
+    unrecovered: list[str], staging: Path, kept: Path | None = None
+) -> BackupError:
     listed = ", ".join(Path(item).name for item in unrecovered[:6])
-    return BackupError(
-        "hashibackup_restore_partial",
+    text = (
         f"Restore failed and {len(unrecovered)} file(s) could not be put back: {listed}. "
-        f"The copies of what was replaced are kept in {staging}.",
-        detail=str(staging),
+        f"The copies of what was replaced are kept in {staging}."
     )
+    if kept is not None:
+        text += f" The memory taken out of the workspace is kept in {kept}."
+    return BackupError("hashibackup_restore_partial", text, detail=str(staging))
 
 
 def _rollback(
@@ -1347,9 +1421,27 @@ def _rollback(
         except OSError:
             unrecovered.append(str(path))
     for original, kept in displaced:
-        if kept.exists() and not _replace_with_retry(kept, original):
+        if not kept.exists():
+            continue
+        if original.exists():
+            # The Agent wrote there again while the restore was running.  Its
+            # file stays where it is; the older copy stays kept and the path is
+            # named as not put back.
+            if _same_bytes(original, kept):
+                kept.unlink(missing_ok=True)
+                continue
+            unrecovered.append(str(original))
+            continue
+        if not _replace_with_retry(kept, original):
             unrecovered.append(str(original))
     return unrecovered
+
+
+def _same_bytes(left: Path, right: Path) -> bool:
+    try:
+        return left.read_bytes() == right.read_bytes()
+    except OSError:
+        return False
 
 
 def _still_ours(target: Path, written: Mapping[Path, str]) -> bool:

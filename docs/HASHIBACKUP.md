@@ -100,6 +100,13 @@ Consequences worth knowing before pressing the button:
   `backups/hashibackup/replaced-*`, so what the Agent remembers is exactly the
   package's copy and the old files are still there to look at. Runtime artefacts
   outside the package scope (locks, diagnostics) are left alone;
+* "the package does not carry this file" and "the package could not carry it"
+  are different facts. A package records what it had to leave behind in
+  `manifest.skipped` (`too_large`, `package_full`, `unreadable:*`, or a folder
+  that hit the habit/wiki budget). Those paths are **not** treated as stale
+  memory: the instance's own copy is the only one that still exists, so it stays
+  where the Agent reads it and the receipt names how many files were left in
+  place and why;
 * the *configuration* merge is a merge: package settings win, but a field only
   this machine has (a local credential, a local flag) survives, and a save that
   lands while the restore runs keeps its own writes instead of being overwritten
@@ -131,7 +138,11 @@ Consequences worth knowing before pressing the button:
   holding it open - the command does **not** claim it rolled back. It names the
   files that are still restored and keeps the copies of what it replaced under
   `backups/hashibackup/.restore-*`, so nothing is lost and the state is stated
-  honestly.
+  honestly;
+* the memory taken out of the workspace is not slammed back over a file the Agent
+  wrote again while the restore was running. That path keeps the Agent's newer
+  copy, the older copy stays under `backups/hashibackup/replaced-*`, and the
+  receipt names the path as not put back.
 
 Restart the instance, or `/reboot` the Agent, afterwards: the restore writes
 files, and the running runtime already has the previous memory open.

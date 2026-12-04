@@ -1190,6 +1190,107 @@ def test_a_failed_restore_puts_the_moved_aside_memory_back(tmp_path, monkeypatch
     ], "a rollback that worked leaves no kept folder behind"
 
 
+def test_a_rollback_never_overwrites_memory_that_reappeared_meanwhile(
+    tmp_path, monkeypatch
+):
+    """A file taken out of the workspace is not slammed back over a newer copy."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    workspace = home / "workspaces" / "alpha"
+    later = workspace / "memory" / "memory_plus_wiki" / "later.md"
+    _write(later, "# before the backup\n")
+    package = _copy_into(home, Path(report["path"]))
+
+    def save_then_fail(*args, **kwargs):
+        # The live Agent writes a fresh note after the restore moved the old
+        # one aside, and only then does the restore fail.
+        _write(later, "# written during the restore\n")
+        raise hashibackup.BackupError("hashibackup_restore_failed", "publish went away")
+
+    monkeypatch.setattr(hashibackup, "_publish_restored_records", save_then_fail)
+
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, package)
+
+    assert later.read_text(encoding="utf-8") == "# written during the restore\n"
+    assert caught.value.code == "hashibackup_restore_partial"
+    assert "later.md" in str(caught.value)
+    kept = [
+        path
+        for path in hashibackup.backup_dir(home).iterdir()
+        if path.name.startswith("replaced-")
+    ]
+    assert kept, "the copy taken out of the workspace is still kept"
+    assert (
+        kept[0] / "alpha" / "memory" / "memory_plus_wiki" / "later.md"
+    ).read_text(encoding="utf-8") == "# before the backup\n"
+
+
+def test_an_incomplete_package_leaves_the_memory_it_could_not_carry(
+    tmp_path, monkeypatch
+):
+    """'The package does not carry it' and 'the package could not' differ."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    big = source / "workspaces" / "alpha" / "memory" / "memory_plus_wiki" / "big.md"
+    _write(big, "#" * 100_000)
+
+    real_limit = hashibackup.MAX_FILE_BYTES
+    monkeypatch.setattr(hashibackup, "MAX_FILE_BYTES", 32 * 1024)
+    try:
+        report = hashibackup.build_package(source, code_root=None)
+    finally:
+        monkeypatch.setattr(hashibackup, "MAX_FILE_BYTES", real_limit)
+
+    assert {
+        "agent": "alpha",
+        "path": "memory/memory_plus_wiki/big.md",
+        "reason": "too_large",
+    } in (report["skipped"])
+
+    home = tmp_path / "target"
+    workspace = home / "workspaces" / "alpha"
+    own = workspace / "memory" / "memory_plus_wiki" / "big.md"
+    _write(own, "# this instance's own copy\n")
+    # A file the source never had is still evidence of stale memory.
+    displaced = workspace / "memory" / "memory_plus_wiki" / "later.md"
+    _write(displaced, "# after the backup\n")
+    package = _copy_into(home, Path(report["path"]))
+
+    restored = hashibackup.restore_package(home, package)
+
+    assert own.read_text(encoding="utf-8") == "# this instance's own copy\n"
+    assert (workspace / "memory" / "memory_plus_wiki" / "topic.md").is_file()
+    assert not displaced.exists()
+    assert any("could not carry" in note for note in restored["notes"])
+
+
+def test_a_package_that_had_to_leave_files_behind_is_not_evidence_of_stale():
+    """Skipped paths are per Agent, and a truncated folder covers its files."""
+
+    manifest = {
+        "skipped": [
+            {"agent": "Alpha", "path": "memory/memory_plus_wiki/big.md", "reason": "too_large"},
+            {"agent": "alpha", "path": "habits", "reason": "too_many_habits"},
+            {"agent": "alpha", "path": "workspaces/alpha", "reason": "workspace_missing"},
+            {"agent": "beta", "path": "memory/memory_plus_state.json", "reason": "too_large"},
+        ]
+    }
+    scope = hashibackup.unpackaged_scope(manifest)
+
+    alpha = scope["alpha"]
+    assert hashibackup._is_unpackaged("memory/memory_plus_wiki/big.md", alpha)
+    assert hashibackup._is_unpackaged("habits/h7.json", alpha)
+    assert not hashibackup._is_unpackaged("memory/memory_plus_wiki/later.md", alpha)
+    # Another Agent's skipped file says nothing about this one's memory.
+    assert not hashibackup._is_unpackaged("memory/memory_plus_state.json", alpha)
+    assert hashibackup._is_unpackaged("memory/memory_plus_state.json", scope["beta"])
+    assert not hashibackup._is_unpackaged("memory/memory_plus_wiki/later.md", None)
+
+
 # --------------------------------------------------------------------------- #
 # Usage
 # --------------------------------------------------------------------------- #
