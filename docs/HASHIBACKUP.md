@@ -42,9 +42,16 @@ dropped. Fields that hold a *name* (`telegram_token_key`,
 `api_key_secret`) stay, because a restore that forgets the reference silently
 unhooks a channel.
 
+`bridge_memory.sqlite` and `memory_index.sqlite` are copied through SQLite's own
+backup API, not by reading the file's bytes. Bridge Memory runs in WAL mode, so
+the database file alone is only the last checkpoint: rows committed while the
+Agent is running still live in `-wal`, and reading the file would silently
+package an older memory.
+
 `manifest.json` inside the package lists every Agent's settings, every file with
 its size and SHA-256, what was skipped and why, and the HASHI version that wrote
-it.
+it. A record never carries the source machine's `workspace_dir`; where the copy
+lives is decided by the restore.
 
 ## The container
 
@@ -76,17 +83,30 @@ the password raises `RuntimeError`, and with a wrong one, `Bad password`.
 2. every target file that already exists is snapshotted;
 3. each file is written to a temporary name beside its target and renamed into
    place;
-4. only then are the Agent records merged into `agents.json`;
+4. only then are the Agent records merged into `agents.json` through the same
+   revision-checked publisher the rest of HASHI uses;
 5. any failure puts every snapshotted file back, removes what this restore
-   created and restores `agents.json` byte for byte.
+   created and leaves `agents.json` untouched.
 
-Two consequences worth knowing before pressing the button:
+Consequences worth knowing before pressing the button:
 
 * an Agent whose memory database is open **cannot** be replaced - Windows
   refuses the rename, and the command reports which file is in use and changes
   nothing. Stop that Agent (or the instance) and run it again;
 * restoring replaces an Agent's memory with the package's copy. It is not a
-  merge.
+  merge of memory;
+* the *configuration* merge is a merge: package settings win, but a field only
+  this machine has (a local credential, a local flag) survives, and a save that
+  lands while the restore runs keeps its own writes instead of being overwritten
+  by a copy read minutes earlier;
+* the record's `workspace_dir` is rewritten to where the copy actually landed on
+  this instance (by default `workspaces/<name>`), so a restored Agent never keeps
+  pointing at the machine it came from;
+* if a file that was already replaced cannot be put back - another process keeps
+  holding it open - the command does **not** claim it rolled back. It names the
+  files that are still restored and keeps the copies of what it replaced under
+  `backups/hashibackup/.restore-*`, so nothing is lost and the state is stated
+  honestly.
 
 Restart the instance, or `/reboot` the Agent, afterwards: the restore writes
 files, and the running runtime already has the previous memory open.

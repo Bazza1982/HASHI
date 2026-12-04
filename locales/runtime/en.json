@@ -3492,6 +3492,8 @@
     "hashibackup.error.package_invalid": "{detail}",
     "hashibackup.error.restore_failed": "{detail}",
     "hashibackup.error.restore_locked": "A file is in use because an Agent is still running. Stop it and try again. Nothing was changed.",
+  "hashibackup.error.restore_partial": "The restore did not finish and these files are still the restored ones: {detail}",
+  "hashibackup.error.restore_conflict": "The Agent configuration kept changing while the restore ran, so nothing was changed. Try again.",
     "hashibackup.error.write_failed": "{detail}",
     "hashibackup.error.empty": "This instance has no Agents to pack.",
     "hashibackup.error.unreadable": "{detail}",

@@ -3492,6 +3492,8 @@
     "hashibackup.error.package_invalid": "{detail}",
     "hashibackup.error.restore_failed": "{detail}",
     "hashibackup.error.restore_locked": "檔案正被佔用（Agent 還在執行）。請先停止它再試，本次沒有改動任何內容。",
+  "hashibackup.error.restore_partial": "恢復未完成，這些檔案仍是恢復後的內容：{detail}",
+  "hashibackup.error.restore_conflict": "恢復期間 Agent 設定一直在變，因此沒有改動任何內容。請再試一次。",
     "hashibackup.error.write_failed": "{detail}",
     "hashibackup.error.empty": "本實例沒有可打包的 Agent。",
     "hashibackup.error.unreadable": "{detail}",

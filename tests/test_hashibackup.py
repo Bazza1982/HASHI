@@ -10,8 +10,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,9 +22,11 @@ from types import SimpleNamespace
 import pytest
 
 from orchestrator import hashibackup, ui_language
+from orchestrator.agent_config_json import write_agent_config_json
 from orchestrator.commands import hashibackup as command
 from orchestrator.command_registry import load_runtime_commands
 from orchestrator.command_scopes import SCOPE_GLOBAL, scope_spec
+from orchestrator.config_json import read_config_json
 from orchestrator.slash_command_audit import redact_args
 
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
@@ -50,6 +55,37 @@ def _write(path: Path, payload) -> None:
     path.write_bytes(data)
 
 
+def _make_database(path: Path, body: str) -> None:
+    """A real SQLite database: packaging reads these through SQLite itself."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(path))
+    try:
+        connection.execute("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)")
+        connection.execute("INSERT INTO notes (body) VALUES (?)", (body,))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _open_database(path: Path) -> sqlite3.Connection:
+    """A live WAL connection, so committed rows stay in the ``-wal`` file."""
+
+    connection = sqlite3.connect(str(path))
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)")
+    connection.commit()
+    return connection
+
+
+def _notes(path: Path) -> list[str]:
+    connection = sqlite3.connect(str(path))
+    try:
+        return [row[0] for row in connection.execute("SELECT body FROM notes ORDER BY id")]
+    finally:
+        connection.close()
+
+
 def make_instance(root: Path, *, names=("alpha", "beta")) -> Path:
     """A small but realistic instance: config, workspaces, and noise."""
 
@@ -59,6 +95,7 @@ def make_instance(root: Path, *, names=("alpha", "beta")) -> Path:
         records.append(
             {
                 "name": name,
+                "workspace_dir": f"workspaces/{name}",
                 "display_name": name.title(),
                 "engine": "codex-cli" if index % 2 == 0 else "claude-cli",
                 "model": "gpt-6.1-sol",
@@ -73,8 +110,8 @@ def make_instance(root: Path, *, names=("alpha", "beta")) -> Path:
         )
         workspace = root / "workspaces" / name
         _write(workspace / "agent.md", f"# {name} persona\n")
-        _write(workspace / "bridge_memory.sqlite", b"SQLite-memory-" + name.encode() * 40)
-        _write(workspace / "memory_index.sqlite", b"SQLite-index-" + name.encode())
+        _make_database(workspace / "bridge_memory.sqlite", f"{name} remembers this")
+        _make_database(workspace / "memory_index.sqlite", f"{name} index")
         _write(workspace / "memory" / "memory_plus_state.json", '{"revision": 3}')
         _write(workspace / "memory" / "memory_plus_notepad.md", "- a note\n")
         _write(workspace / "memory" / "memory_plus_wiki" / "topic.md", "# topic\n")
@@ -400,9 +437,7 @@ def test_restoring_rebuilds_settings_memory_and_config(tmp_path):
     for name in ("alpha", "beta"):
         workspace = home / "workspaces" / name
         assert (workspace / "agent.md").read_text(encoding="utf-8") == f"# {name} persona\n"
-        assert (workspace / "bridge_memory.sqlite").read_bytes() == (
-            b"SQLite-memory-" + name.encode() * 40
-        )
+        assert _notes(workspace / "bridge_memory.sqlite") == [f"{name} remembers this"]
         assert (workspace / "habits" / "h1.json").is_file()
     config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
     assert [record["name"] for record in config["agents"]] == ["alpha", "beta"]
@@ -418,7 +453,7 @@ def test_a_failed_restore_leaves_the_instance_untouched(tmp_path, monkeypatch):
     home = tmp_path / "target"
     workspace = home / "workspaces" / "alpha"
     _write(workspace / "agent.md", "# live persona\n")
-    _write(workspace / "bridge_memory.sqlite", b"LIVE-memory")
+    _make_database(workspace / "bridge_memory.sqlite", "live memory")
     before_config = json.dumps({"global": {"instance_id": "KEEP"}, "agents": [{"name": "alpha", "model": "old"}]})
     (home / "agents.json").write_text(before_config, encoding="utf-8")
     before_agent = (workspace / "agent.md").read_bytes()
@@ -440,7 +475,7 @@ def test_a_failed_restore_leaves_the_instance_untouched(tmp_path, monkeypatch):
 
     assert caught.value.code == "hashibackup_restore_failed"
     assert (workspace / "agent.md").read_bytes() == before_agent
-    assert (workspace / "bridge_memory.sqlite").read_bytes() == b"LIVE-memory"
+    assert _notes(workspace / "bridge_memory.sqlite") == ["live memory"]
     assert (home / "agents.json").read_text(encoding="utf-8") == before_config
     # No half-written leftovers either.
     assert sorted(p.name for p in (home / "backups" / "hashibackup").iterdir()) == [package.name]
@@ -527,6 +562,241 @@ def test_a_package_cannot_write_outside_an_agent_workspace(tmp_path):
     assert caught.value.code == "hashibackup_package_invalid"
     assert not (home.parent / "evil.py").exists()
     assert not (home / "evil.py").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Round 2: what a live instance must not lose
+# --------------------------------------------------------------------------- #
+
+
+def test_a_live_wal_database_travels_with_every_committed_row(tmp_path):
+    """A package taken while an Agent runs must not miss WAL-only rows."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    database = source / "workspaces" / "alpha" / "bridge_memory.sqlite"
+    live = _open_database(database)
+    live.execute("INSERT INTO notes (body) VALUES ('committed into the wal')")
+    live.commit()
+    try:
+        # Committed, yet still only in -wal: reading the file's bytes loses it.
+        assert b"committed into the wal" not in database.read_bytes()
+        report = hashibackup.build_package(source, code_root=None)
+    finally:
+        live.close()
+
+    home = tmp_path / "target"
+    restored = hashibackup.restore_package(home, _copy_into(home, Path(report["path"])))
+
+    assert restored["files"] == 7
+    assert _notes(home / "workspaces" / "alpha" / "bridge_memory.sqlite") == [
+        "alpha remembers this",
+        "committed into the wal",
+    ]
+
+
+def test_a_transiently_held_file_still_rolls_back(tmp_path, monkeypatch):
+    """A handle that closes during the rollback must not defeat it."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    workspace = home / "workspaces" / "alpha"
+    _write(workspace / "agent.md", "# live persona\n")
+    before = (workspace / "agent.md").read_bytes()
+    package = _copy_into(home, Path(report["path"]))
+
+    real_write = hashibackup._write_atomic
+    calls = {"count": 0}
+
+    def hold_briefly() -> None:
+        with open(workspace / "agent.md", "rb"):
+            time.sleep(0.3)
+
+    holder = threading.Thread(target=hold_briefly)
+
+    def fail_second(target, payload, staging, index):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return real_write(target, payload, staging, index)
+        holder.start()
+        time.sleep(0.05)
+        raise OSError("the second file could not be written")
+
+    monkeypatch.setattr(hashibackup, "_write_atomic", fail_second)
+
+    with pytest.raises(hashibackup.BackupError) as caught:
+        hashibackup.restore_package(home, package)
+    holder.join()
+
+    assert caught.value.code == "hashibackup_restore_failed"
+    assert (workspace / "agent.md").read_bytes() == before
+    assert sorted(p.name for p in hashibackup.backup_dir(home).iterdir()) == [package.name]
+
+
+def test_a_file_that_stays_open_is_reported_with_its_recovery_material(tmp_path, monkeypatch):
+    """An incomplete rollback must not be swallowed, and must not delete its copies."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    workspace = home / "workspaces" / "alpha"
+    _write(workspace / "agent.md", "# live persona\n")
+    before = (workspace / "agent.md").read_bytes()
+    package = _copy_into(home, Path(report["path"]))
+
+    real_write = hashibackup._write_atomic
+    calls = {"count": 0}
+    held: list = []
+
+    def fail_second(target, payload, staging, index):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return real_write(target, payload, staging, index)
+        held.append(open(workspace / "agent.md", "rb"))
+        raise OSError("the second file could not be written")
+
+    monkeypatch.setattr(hashibackup, "_write_atomic", fail_second)
+
+    try:
+        with pytest.raises(hashibackup.BackupError) as caught:
+            hashibackup.restore_package(home, package)
+    finally:
+        for handle in held:
+            handle.close()
+
+    assert caught.value.code == "hashibackup_restore_partial"
+    assert "agent.md" in caught.value.message
+    kept = Path(caught.value.detail)
+    assert kept.is_dir() and kept.name.startswith(".restore-")
+    assert [p.read_bytes() for p in kept.iterdir() if p.name.startswith("old-")] == [before]
+    # Honest reporting: the file really is still the restored one.
+    assert (workspace / "agent.md").read_bytes() != before
+
+
+def test_a_restore_keeps_settings_that_only_this_machine_had(tmp_path):
+    """A filtered package record must not wipe the target's own fields."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    (home / "workspaces" / "alpha").mkdir(parents=True)
+    (home / "agents.json").write_text(
+        json.dumps(
+            {
+                "global": {"instance_id": "HERE", "workbench_port": 4545},
+                "agents": [
+                    {
+                        "name": "alpha",
+                        "model": "local-model",
+                        "api_key": "target-only",
+                        "local_flag": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    restored = hashibackup.restore_package(home, _copy_into(home, Path(report["path"])))
+
+    config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
+    record = config["agents"][0]
+    assert record["model"] == "gpt-6.1-sol"  # package settings win
+    assert record["local_flag"] is True  # only this machine had it
+    assert record["api_key"] == "target-only"  # a local credential is not wiped
+    assert record["workspace_dir"] == "workspaces/alpha"
+    assert config["global"]["instance_id"] == "HERE"  # identity stays local
+    assert any("restored workspace" in note for note in restored["notes"])
+
+
+def test_a_save_that_lands_during_the_restore_is_kept(tmp_path, monkeypatch):
+    """A concurrent save must survive: the restore merges, it does not overwrite."""
+
+    source = make_instance(tmp_path / "origin", names=("alpha",))
+    report = hashibackup.build_package(source, code_root=None)
+
+    home = tmp_path / "target"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "agents.json").write_text(
+        json.dumps(
+            {
+                "global": {"instance_id": "HERE"},
+                "agents": [{"name": "alpha", "model": "old", "workspace_dir": "workspaces/alpha"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    package = _copy_into(home, Path(report["path"]))
+
+    real_write = hashibackup._write_atomic
+    saved = {"done": False}
+
+    def save_then_write(target, payload, staging, index):
+        if not saved["done"]:
+            saved["done"] = True
+            document = read_config_json(home / "agents.json")
+            document_payload = dict(document)
+            document_payload["agents"] = [
+                *document_payload["agents"],
+                {"name": "gamma", "workspace_dir": "workspaces/gamma"},
+            ]
+            write_agent_config_json(
+                home / "agents.json", document_payload, expected_revision=document.revision
+            )
+        return real_write(target, payload, staging, index)
+
+    monkeypatch.setattr(hashibackup, "_write_atomic", save_then_write)
+
+    hashibackup.restore_package(home, package)
+
+    config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
+    names = [record["name"] for record in config["agents"]]
+    assert "gamma" in names
+    alpha = next(record for record in config["agents"] if record["name"] == "alpha")
+    assert alpha["model"] == "gpt-6.1-sol"
+
+
+def test_a_custom_workspace_is_packaged_and_restored_here(tmp_path):
+    """A legitimate workspace outside workspaces/ must travel, and land locally."""
+
+    source = tmp_path / "origin"
+    custom = tmp_path / "elsewhere" / "alice-home"
+    _write(custom / "agent.md", "# alice persona\n")
+    _make_database(custom / "bridge_memory.sqlite", "alice memory")
+    _write(
+        source / "agents.json",
+        json.dumps(
+            {
+                "global": {"instance_id": "ORIGIN"},
+                "agents": [
+                    {"name": "alice", "workspace_dir": str(custom), "model": "gpt-6.1-sol"}
+                ],
+            },
+            indent=2,
+        ),
+    )
+
+    report = hashibackup.build_package(source, code_root=None)
+    with zipfile.ZipFile(report["path"]) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["agents"][0]["workspace"] == "alice-home"
+    assert [item["path"] for item in manifest["agents"][0]["files"]] == [
+        "agent.md",
+        "bridge_memory.sqlite",
+    ]
+
+    home = tmp_path / "target"
+    restored = hashibackup.restore_package(home, _copy_into(home, Path(report["path"])))
+
+    workspace = home / "workspaces" / "alice-home"
+    assert workspace.joinpath("agent.md").read_text(encoding="utf-8") == "# alice persona\n"
+    assert _notes(workspace / "bridge_memory.sqlite") == ["alice memory"]
+    assert restored["agents"][0]["workspace"] == "alice-home"
+    config = json.loads((home / "agents.json").read_text(encoding="utf-8"))
+    assert config["agents"][0]["workspace_dir"] == "workspaces/alice-home"
 
 
 # --------------------------------------------------------------------------- #

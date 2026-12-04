@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import time
 import zipfile
@@ -45,6 +46,13 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from orchestrator import hashibackup_zip
+from orchestrator.agent_config_json import write_agent_config_json
+from orchestrator.config_json import (
+    ConfigConflictError,
+    ConfigDurabilityError,
+    read_config_json,
+)
+from orchestrator.pathing import resolve_path_value
 
 FORMAT = "hashi-instance-backup"
 FORMAT_VERSION = 1
@@ -66,6 +74,13 @@ AGENT_FILES = (
 )
 HABITS_PREFIX = "habits"
 MEMORY_WIKI_PREFIX = "memory/memory_plus_wiki"
+
+#: Databases are read through SQLite itself.  ``read_bytes`` on a live WAL
+#: database returns the last checkpoint and silently drops every row committed
+#: after it, so a package that looked complete restored as an older memory.
+SQLITE_SUFFIXES = (".sqlite", ".sqlite3", ".db")
+SNAPSHOT_TIMEOUT_SECONDS = 15.0
+WORKSPACES_DIR_NAME = "workspaces"
 
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_TOTAL_BYTES = 1024 * 1024 * 1024
@@ -193,15 +208,52 @@ def slug_for(name: str) -> str:
     return cleaned or "agent"
 
 
-def _workspace_name(record: Mapping[str, Any]) -> str:
-    """The folder under ``workspaces/`` for one Agent, never a path."""
+def _safe_workspace_label(value: str, fallback: str) -> str:
+    """A single folder name that may be created under ``workspaces/``."""
 
-    raw = str(record.get("workspace_dir") or "").strip()
-    if raw:
-        candidate = Path(raw)
-        if not candidate.is_absolute() and ".." not in candidate.parts and len(candidate.parts) == 1:
-            return candidate.name
-    return str(record.get("name") or "").strip()
+    text = str(value or "").strip()
+    if (
+        not text
+        or text in (".", "..")
+        or "/" in text
+        or "\\" in text
+        or ":" in text
+        or text != text.rstrip(" .")
+    ):
+        return fallback
+    return text
+
+
+def resolve_agent_workspace(
+    record: Mapping[str, Any], bridge_home: Path | str
+) -> tuple[Path, str]:
+    """Where one Agent actually lives, and the folder name a package carries.
+
+    Resolved through the same resolver the loader uses, so ``@home/...``,
+    ``workspaces/name``, an absolute path and a legitimate custom workspace all
+    land on the directory HASHI itself would use.  The label is only a folder
+    name: a restore writes into *this* instance's ``workspaces/``.
+    """
+
+    home = Path(bridge_home)
+    name = str(record.get("name") or "").strip()
+    fallback = _safe_workspace_label(name, "agent")
+    workspaces = home / WORKSPACES_DIR_NAME
+    try:
+        resolved = resolve_path_value(
+            record.get("workspace_dir"), config_dir=home, bridge_home=home
+        )
+    except (OSError, ValueError):
+        resolved = None
+    if resolved is None:
+        return workspaces / fallback, fallback
+
+    under = _relative_under(workspaces.resolve(), Path(resolved))
+    if under and "/" not in under:
+        label = _safe_workspace_label(under, fallback)
+    else:
+        label = _safe_workspace_label(Path(resolved).name, fallback)
+    return Path(resolved), label
 
 
 def sanitize_agent_record(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -291,7 +343,6 @@ def collect(bridge_home: Path | str) -> Collection:
 
     home = Path(bridge_home)
     config = load_agent_config(agent_config_path(home))
-    workspaces = home / "workspaces"
     collection = Collection()
     seen_slugs: set[str] = set()
 
@@ -308,7 +359,7 @@ def collect(bridge_home: Path | str) -> Collection:
             slug = f"{base_slug}-{counter}"
         seen_slugs.add(slug)
 
-        workspace = workspaces / _workspace_name(record)
+        workspace, workspace_label = resolve_agent_workspace(record, home)
         files_before = len(collection.items)
         if workspace.is_dir():
             for relative in AGENT_FILES:
@@ -333,14 +384,20 @@ def collect(bridge_home: Path | str) -> Collection:
                     if relative:
                         _add_file(collection, workspace=workspace, agent=name, relative=relative, kind="memory")
         else:
-            collection.skipped.append({"agent": name, "path": _workspace_name(record), "reason": "workspace_missing"})
+            collection.skipped.append({"agent": name, "path": workspace_label, "reason": "workspace_missing"})
 
         collection.agents.append(
             {
                 "name": name,
                 "slug": slug,
-                "workspace": _workspace_name(record),
-                "config": sanitize_agent_record(record),
+                "workspace": workspace_label,
+                "config": {
+                    key: value
+                    for key, value in sanitize_agent_record(record).items()
+                    # The source path is machine-specific; a restore decides
+                    # where the copy lives on this instance.
+                    if key != "workspace_dir"
+                },
                 "files": [
                     item.relative
                     for item in collection.items[files_before:]
@@ -409,6 +466,65 @@ def _arcname(slug: str, relative: str) -> str:
     return f"agents/{slug}/{relative}"
 
 
+def _snapshot_sqlite(source: Path, scratch: Path, ordinal: int) -> bytes:
+    """A consistent copy of a live SQLite database, WAL content included.
+
+    The backup API copies the database as a reader sees it, so committed rows
+    still sitting in ``-wal`` travel with the package; ``journal_mode=DELETE``
+    turns the copy back into one self-contained file.
+    """
+
+    target = scratch / f"snapshot-{ordinal}.sqlite"
+    try:
+        live = sqlite3.connect(str(source), timeout=SNAPSHOT_TIMEOUT_SECONDS)
+        try:
+            copy = sqlite3.connect(str(target))
+            try:
+                live.backup(copy)
+                copy.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                copy.close()
+        finally:
+            live.close()
+        return target.read_bytes()
+    except sqlite3.Error as exc:
+        raise BackupError(
+            "hashibackup_unreadable",
+            f"Cannot snapshot {source.name}: {exc}",
+            detail=str(source),
+        ) from exc
+    finally:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+
+
+def _read_payload(item: BackupItem, scratch: Path, ordinal: int) -> bytes:
+    """The bytes one package member carries, taken consistently."""
+
+    if item.source is None:
+        return item.payload or b""
+    if item.source.suffix.lower() in SQLITE_SUFFIXES:
+        data = _snapshot_sqlite(item.source, scratch, ordinal)
+    else:
+        try:
+            data = item.source.read_bytes()
+        except OSError as exc:
+            raise BackupError(
+                "hashibackup_unreadable",
+                f"Cannot read {item.relative}: {exc.__class__.__name__}",
+                detail=str(item.source),
+            ) from exc
+    if len(data) > MAX_FILE_BYTES:
+        raise BackupError(
+            "hashibackup_unreadable",
+            f"{item.relative} is implausibly large to package",
+            detail=str(item.source),
+        )
+    return data
+
+
 def build_package(
     bridge_home: Path | str,
     *,
@@ -434,18 +550,13 @@ def build_package(
 
     payloads: list[tuple[str, bytes]] = []
     members: dict[str, tuple[int, str]] = {}
-    for item in collection.items:
-        try:
-            data = item.source.read_bytes() if item.source else (item.payload or b"")
-        except OSError as exc:
-            raise BackupError(
-                "hashibackup_unreadable",
-                f"Cannot read {item.relative}: {exc.__class__.__name__}",
-                detail=str(item.source),
-            ) from exc
-        arcname = _arcname(slug_for_name(collection, item.agent), item.relative)
-        members[arcname] = (len(data), _sha256(data))
-        payloads.append((arcname, data))
+    with tempfile.TemporaryDirectory(prefix="hashibackup-snapshot-") as scratch_name:
+        scratch = Path(scratch_name)
+        for ordinal, item in enumerate(collection.items):
+            data = _read_payload(item, scratch, ordinal)
+            arcname = _arcname(slug_for_name(collection, item.agent), item.relative)
+            members[arcname] = (len(data), _sha256(data))
+            payloads.append((arcname, data))
 
     manifest = build_manifest(
         collection,
@@ -670,22 +781,23 @@ def restore_package(
         )
 
     config_path = agent_config_path(home)
-    config: dict[str, Any] | None = None
     config_snapshot: bytes | None = None
     if config_path.is_file():
         config_snapshot = config_path.read_bytes()
         try:
-            config = json.loads(config_snapshot.decode("utf-8-sig"))
+            existing_config = json.loads(config_snapshot.decode("utf-8-sig"))
         except (UnicodeDecodeError, ValueError) as exc:
             archive.close()
             raise BackupError(
                 "hashibackup_no_instance", f"agents.json is unreadable: {exc}", detail=str(config_path)
             ) from exc
-    config = config if isinstance(config, dict) else {"global": {}, "agents": []}
-    records = config.get("agents")
-    if not isinstance(records, list):
-        records = []
-        config["agents"] = records
+        if not isinstance(existing_config, dict):
+            archive.close()
+            raise BackupError(
+                "hashibackup_no_instance",
+                "agents.json has no agents list",
+                detail=str(config_path),
+            )
 
     staging_root = backup_dir(home)
     staging_root.mkdir(parents=True, exist_ok=True)
@@ -693,7 +805,9 @@ def restore_package(
     staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=str(staging_root)))
     created: list[Path] = []
     replaced: list[tuple[Path, Path]] = []
+    pending: list[tuple[str, dict[str, Any]]] = []
     report_agents: list[dict[str, Any]] = []
+    keep_staging = False
 
     try:
         index = 0
@@ -704,8 +818,18 @@ def restore_package(
             if not name:
                 continue
             record = entry.get("config") if isinstance(entry.get("config"), Mapping) else {}
-            workspace_name = str(entry.get("workspace") or "").strip() or _workspace_name(record) or name
-            if not workspace_name or "/" in workspace_name or "\\" in workspace_name or workspace_name in (".", ".."):
+            workspace_name = (
+                str(entry.get("workspace") or "").strip()
+                or resolve_agent_workspace(record, home)[1]
+                or name
+            )
+            if (
+                not workspace_name
+                or "/" in workspace_name
+                or "\\" in workspace_name
+                or ":" in workspace_name
+                or workspace_name in (".", "..")
+            ):
                 raise BackupError(
                     "hashibackup_package_invalid",
                     f"Agent {name!r} names an unusable workspace",
@@ -751,35 +875,41 @@ def restore_package(
                 _write_atomic(target, payload, staging, index)
                 restored.append(relative)
 
-            existing = _find_agent_index(records, name)
             if record:
-                if existing is None:
-                    records.append(dict(record))
-                    notes.append(f"Agent {name} was added to {AGENT_CONFIG_NAME}.")
-                else:
-                    records[existing] = dict(record)
+                packaged = dict(record)
+                # The restored copy lives in *this* instance's workspaces/, so the
+                # record has to point there, not at the machine it came from.
+                packaged["workspace_dir"] = f"{WORKSPACES_DIR_NAME}/{workspace_name}"
+                pending.append((name, packaged))
             report_agents.append(
                 {
                     "name": name,
                     "workspace": workspace_name,
                     "files": len(restored),
-                    "config": "added" if existing is None else "updated",
+                    "config": "unchanged",
                 }
             )
 
-        if report_agents:
-            config_bytes = json.dumps(config, indent=2, ensure_ascii=False).encode("utf-8")
+        if pending:
             config_path.parent.mkdir(parents=True, exist_ok=True)
-            config_tmp = staging / "agents.json.new"
-            config_tmp.write_bytes(config_bytes)
-            os.replace(config_tmp, config_path)
-    except BackupError:
-        _rollback(replaced, created, config_path, config_snapshot)
-        archive.close()
-        raise
-    except (OSError, KeyError, zipfile.BadZipFile) as exc:
-        _rollback(replaced, created, config_path, config_snapshot)
-        archive.close()
+            added, repointed = _publish_restored_records(config_path, pending, config_snapshot)
+            for row in report_agents:
+                row["config"] = "added" if row["name"] in added else "updated"
+            for agent_name in added:
+                notes.append(f"Agent {agent_name} was added to {AGENT_CONFIG_NAME}.")
+            for agent_name in repointed:
+                notes.append(
+                    f"Agent {agent_name} now uses its restored workspace on this instance."
+                )
+    except (BackupError, OSError, KeyError, zipfile.BadZipFile) as exc:
+        unrecovered = _rollback(replaced, created)
+        if unrecovered:
+            # The instance is *not* back to its previous state.  Keep the copies
+            # of what was replaced and say which files are still restored.
+            keep_staging = True
+            raise _partial_restore_error(unrecovered, staging) from exc
+        if isinstance(exc, BackupError):
+            raise
         if isinstance(exc, PermissionError):
             # Windows refuses to replace a file another process holds open, and
             # an Agent's live memory database is exactly that.  Say which file
@@ -796,7 +926,8 @@ def restore_package(
         ) from exc
     finally:
         archive.close()
-        shutil.rmtree(staging, ignore_errors=True)
+        if not keep_staging:
+            shutil.rmtree(staging, ignore_errors=True)
 
     return {
         "package": Path(package).name,
@@ -819,31 +950,121 @@ def _find_agent_index(records: list[Any], name: str) -> int | None:
     return None
 
 
-def _rollback(
-    replaced: Iterable[tuple[Path, Path]],
-    created: Iterable[Path],
+def _publish_restored_records(
     config_path: Path,
+    pending: list[tuple[str, dict[str, Any]]],
     config_snapshot: bytes | None,
-) -> None:
-    for target, backup_copy in reversed(list(replaced)):
+    *,
+    attempts: int = 5,
+) -> tuple[list[str], list[str]]:
+    """Merge restored records into ``agents.json`` through the PAO publisher.
+
+    The document is re-read under the publisher's revision guard on every
+    attempt, so a save that lands while the restore runs keeps its own writes
+    instead of being overwritten by a snapshot taken minutes earlier.  Fields
+    only this machine had are kept; package settings win for the rest.
+    """
+
+    for attempt in range(1, attempts + 1):
+        if config_path.is_file():
+            document = read_config_json(config_path)
+            payload = dict(document)
+            expected = document.revision
+        else:
+            payload = {"global": {}, "agents": []}
+            expected = None
+        records = payload.get("agents")
+        records = records if isinstance(records, list) else []
+        added: list[str] = []
+        repointed: list[str] = []
+        merged_records = list(records)
+        for name, packaged in pending:
+            existing = _find_agent_index(merged_records, name)
+            if existing is None:
+                merged_records.append(dict(packaged))
+                added.append(name)
+                continue
+            target = merged_records[existing]
+            merged = dict(target) if isinstance(target, Mapping) else {}
+            if str(merged.get("workspace_dir") or "").strip() != packaged["workspace_dir"]:
+                repointed.append(name)
+            merged.update(packaged)
+            merged["workspace_dir"] = packaged["workspace_dir"]
+            merged_records[existing] = merged
+        payload["agents"] = merged_records
         try:
-            os.replace(backup_copy, target)
-        except OSError:  # pragma: no cover - a rollback must keep going
+            write_agent_config_json(config_path, payload, expected_revision=expected)
+        except ConfigConflictError:
+            if attempt == attempts:
+                raise BackupError(
+                    "hashibackup_restore_conflict",
+                    f"{AGENT_CONFIG_NAME} kept changing while the restore ran; "
+                    "the instance was left as it was.",
+                    detail=str(config_path),
+                )
+            time.sleep(0.05 * attempt)
             continue
+        except ConfigDurabilityError as exc:
+            # Published but not durably synced: put the previous bytes back so a
+            # reported failure is never a half-applied restore.
+            if config_snapshot is None:
+                config_path.unlink(missing_ok=True)
+            else:
+                config_path.write_bytes(config_snapshot)
+            raise BackupError(
+                "hashibackup_restore_failed",
+                f"Restore failed and was rolled back: {exc}",
+                detail=str(config_path),
+            ) from exc
+        return added, repointed
+    raise BackupError(  # pragma: no cover - the loop always returns or raises
+        "hashibackup_restore_conflict",
+        f"{AGENT_CONFIG_NAME} kept changing while the restore ran.",
+        detail=str(config_path),
+    )
+
+
+def _replace_with_retry(
+    origin: Path, target: Path, *, attempts: int = 25, delay: float = 0.04
+) -> bool:
+    """Swap a kept copy back in, tolerating a handle that is closing right now."""
+
+    for attempt in range(attempts):
+        try:
+            os.replace(origin, target)
+            return True
+        except OSError:
+            if attempt == attempts - 1:
+                return False
+            time.sleep(delay)
+    return False
+
+
+def _partial_restore_error(unrecovered: list[str], staging: Path) -> BackupError:
+    listed = ", ".join(Path(item).name for item in unrecovered[:6])
+    return BackupError(
+        "hashibackup_restore_partial",
+        f"Restore failed and {len(unrecovered)} file(s) could not be put back: {listed}. "
+        f"The copies of what was replaced are kept in {staging}.",
+        detail=str(staging),
+    )
+
+
+def _rollback(
+    replaced: Iterable[tuple[Path, Path]], created: Iterable[Path]
+) -> list[str]:
+    """Put every already-replaced file back; return the ones that would not go."""
+
+    unrecovered: list[str] = []
+    for target, backup_copy in reversed(list(replaced)):
+        if not _replace_with_retry(backup_copy, target):
+            unrecovered.append(str(target))
     for path in created:
         try:
             path.unlink(missing_ok=True)
-        except OSError:  # pragma: no cover
-            continue
-    try:
-        if config_snapshot is not None:
-            config_path.write_bytes(config_snapshot)
-        elif config_path.exists():
-            # The package created the only configuration this instance had; a
-            # rolled-back restore must not leave that behind either.
-            config_path.unlink()
-    except OSError:  # pragma: no cover
-        pass
+        except OSError:
+            unrecovered.append(str(path))
+    return unrecovered
 
 
 def human_size(value: Any) -> str:

@@ -52,6 +52,8 @@ _ERROR_KEYS = {
     "hashibackup_package_invalid": "hashibackup.error.package_invalid",
     "hashibackup_restore_failed": "hashibackup.error.restore_failed",
     "hashibackup_restore_locked": "hashibackup.error.restore_locked",
+    "hashibackup_restore_partial": "hashibackup.error.restore_partial",
+    "hashibackup_restore_conflict": "hashibackup.error.restore_conflict",
     "hashibackup_write_failed": "hashibackup.error.write_failed",
     "hashibackup_empty": "hashibackup.error.empty",
     "hashibackup_unreadable": "hashibackup.error.unreadable",
