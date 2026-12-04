@@ -3819,7 +3819,7 @@ class RebootManager:
         targets: tuple[str, ...],
         *,
         record: Mapping[str, Any] | None = None,
-    ) -> dict[str, FunctionWorkerClient]:
+    ) -> tuple[dict[str, FunctionWorkerClient], dict[str, str]]:
         qualification_started = time.perf_counter()
         qualified_generation = getattr(
             self.kernel.function_workers, "qualified_generation", None
@@ -3921,18 +3921,19 @@ class RebootManager:
             )
             raise
         candidates: dict[str, FunctionWorkerClient] = {}
-        failures: list[str] = []
+        failed: dict[str, str] = {}
         for name, result in zip(tasks, results, strict=True):
             if isinstance(result, BaseException):
-                failures.append(f"{name}: {type(result).__name__}: {result}")
+                failed[name] = f"prepare: {type(result).__name__}: {result}"
             else:
                 candidates[name] = result
-        if failures:
-            await asyncio.gather(
-                *(candidate.shutdown(force=True) for candidate in candidates.values()),
-                return_exceptions=True,
+        if failed:
+            # A per-Agent candidate failure is local: it is reported in the
+            # receipt while every healthy target still upgrades.
+            bridge_logger.error(
+                "Function Worker candidates failed to prepare: %s",
+                "; ".join(f"{name}: {reason}" for name, reason in failed.items()),
             )
-            raise FunctionWorkerError("; ".join(failures))
         if record is not None:
             self._record_stage(record, "candidate_start", candidate_started)
             counts = self._metrics_for(record)["work_counts"]
@@ -3942,7 +3943,7 @@ class RebootManager:
             counts["manifest_hash_count"] = int(
                 counts.get("manifest_hash_count", 0)
             )
-        return candidates
+        return candidates, failed
 
     @staticmethod
     async def _resume_old_workers(
@@ -4121,7 +4122,7 @@ class RebootManager:
             return False
 
         try:
-            candidates = await self._prepare_candidates(
+            candidates, kept = await self._prepare_candidates(
                 selected_targets,
                 record=record,
             )
@@ -4148,6 +4149,23 @@ class RebootManager:
             await self._hand_back_stopped_work(restart, record)
             return False
 
+        if not candidates:
+            main_logger.error(
+                "Function Worker reboot prepared no candidates: %s", kept
+            )
+            bridge_logger.error(
+                "Function Worker reboot prepared no candidates: %s", kept
+            )
+            self._finish(
+                record,
+                "rejected",
+                lifecycle_state="candidate_rejected",
+                reason="candidate_rejected",
+                kept=kept,
+            )
+            await self._hand_back_stopped_work(restart, record)
+            return False
+
         if not await self._preflight_target_activity(
             selected_targets,
             handles,
@@ -4164,16 +4182,23 @@ class RebootManager:
 
         old_clients: dict[str, FunctionWorkerClient] = {}
         quiesced: set[str] = set()
+        active: list[str] = [
+            name for name in selected_targets if name in candidates
+        ]
         failure_reason = "route_busy"
         cutover_started = time.perf_counter()
         try:
             self._fence_reboot_routes(record)
             self.receipts.update(record["id"], phase="switching")
-            for name in selected_targets:
-                old_clients[name] = await asyncio.wait_for(
-                    handles[name].begin_cutover(),
-                    timeout=REBOOT_DRAIN_TIMEOUT_SECONDS,
-                )
+            for name in list(active):
+                try:
+                    old_clients[name] = await asyncio.wait_for(
+                        handles[name].begin_cutover(),
+                        timeout=REBOOT_DRAIN_TIMEOUT_SECONDS,
+                    )
+                except Exception as exc:
+                    kept[name] = f"cutover: {type(exc).__name__}: {exc}"
+                    active.remove(name)
 
             failure_reason = "drain_failed"
             drain_results = await asyncio.gather(
@@ -4183,19 +4208,33 @@ class RebootManager:
                         {"timeout": REBOOT_DRAIN_TIMEOUT_SECONDS},
                         timeout=REBOOT_DRAIN_TIMEOUT_SECONDS + 10.0,
                     )
-                    for name in selected_targets
+                    for name in active
                 ),
                 return_exceptions=True,
             )
-            drain_failures = []
-            for name, result in zip(selected_targets, drain_results, strict=True):
+            drain_failures: dict[str, str] = {}
+            for name, result in zip(active, drain_results, strict=True):
                 if isinstance(result, BaseException):
-                    drain_failures.append(f"{name}: {type(result).__name__}: {result}")
+                    drain_failures[name] = f"drain: {type(result).__name__}: {result}"
                 else:
                     quiesced.add(name)
-            if drain_failures:
+            for name, reason in drain_failures.items():
+                kept[name] = reason
+                active.remove(name)
+            if not drain_failures:
+                # Every remaining target was still waiting on its route fence.
+                failure_reason = "route_busy"
+            if not active:
                 raise FunctionWorkerError(
-                    "old Worker drain failed: " + "; ".join(drain_failures)
+                    "old Worker drain failed: "
+                    + "; ".join(
+                        f"{name}: {reason}" for name, reason in kept.items()
+                    )
+                )
+            for name in drain_failures:
+                # Each left-behind Agent returns to service on its own Worker.
+                await self._resume_old_workers(
+                    {name: handles[name]}, {name: old_clients[name]}, set()
                 )
 
             # The source and Core contract are checked after every old Worker
@@ -4213,32 +4252,45 @@ class RebootManager:
             activation_results = await asyncio.gather(
                 *(
                     self.kernel.function_workers.activate_new_worker(candidates[name])
-                    for name in selected_targets
+                    for name in active
                 ),
                 return_exceptions=True,
             )
             activation: dict[str, dict[str, Any]] = {}
-            activation_failures = []
-            for name, result in zip(selected_targets, activation_results, strict=True):
+            activation_failures: dict[str, str] = {}
+            for name, result in zip(active, activation_results, strict=True):
                 if isinstance(result, BaseException):
-                    activation_failures.append(
-                        f"{name}: {type(result).__name__}: {result}"
+                    activation_failures[name] = (
+                        f"activate: {type(result).__name__}: {result}"
                     )
                 else:
                     activation[name] = dict(result)
-            if activation_failures:
+            for name, reason in activation_failures.items():
+                kept[name] = reason
+                active.remove(name)
+            if not active:
                 raise FunctionWorkerError(
                     "candidate Worker activation failed: "
-                    + "; ".join(activation_failures)
+                    + "; ".join(
+                        f"{name}: {reason}" for name, reason in kept.items()
+                    )
+                )
+            for name in activation_failures:
+                # The Agent keeps its current Worker; only it is left behind.
+                await self._resume_old_workers(
+                    {name: handles[name]}, {name: old_clients[name]}, set()
                 )
 
             await self.kernel.function_workers.commit_handles_atomically(
                 {
                     handles[name]: (candidates[name], activation[name])
-                    for name in selected_targets
+                    for name in active
                 }
             )
             self._record_stage(record, "cutover", cutover_started)
+            for name, candidate in list(candidates.items()):
+                if name not in activation:
+                    await candidate.shutdown(force=True)
         except (Exception, asyncio.CancelledError) as exc:
             self._record_stage(record, "cutover", cutover_started)
             main_logger.error("Function Worker cutover rolled back: %s", exc)
@@ -4264,6 +4316,7 @@ class RebootManager:
                 restored=restored,
                 online=restored_states,
                 reason=failure_reason,
+                kept=kept,
             )
             if restored:
                 # The previous generation serves again, so give its stopped work
@@ -4281,7 +4334,7 @@ class RebootManager:
         committed = {
             "committed": True,
             "generations": {
-                name: handles[name].generation_id for name in selected_targets
+                name: handles[name].generation_id for name in active
             },
             "workers": {
                 name: {
@@ -4298,8 +4351,9 @@ class RebootManager:
                     )
                     or None,
                 }
-                for name in selected_targets
+                for name in active
             },
+            "kept": kept,
         }
         try:
             self.receipts.update(
@@ -4349,11 +4403,11 @@ class RebootManager:
             )
             if callable(activate_committed):
                 await activate_committed(
-                    selected_targets,
+                    active,
                     refresh_configuration=True,
                 )
             elif callable(activate_workers):
-                activate_workers(selected_targets)
+                activate_workers(active)
         except Exception:
             warnings.append("connector_activation_deferred")
             bridge_logger.exception(
@@ -4361,16 +4415,20 @@ class RebootManager:
             )
         # All old routes are fenced and every old Worker is QUIESCED. Their
         # bounded teardown is owned by the supervisor, outside local readiness.
-        self.kernel.function_workers.retire_workers(old_clients.values())
+        self.kernel.function_workers.retire_workers(
+            [old_clients[name] for name in active]
+        )
         if any(
             bool(activation[name].get("telegram_bot_fingerprint"))
             and not bool(activation[name].get("telegram_connected"))
-            for name in selected_targets
+            for name in active
         ):
             warnings.append("connectors_unavailable")
+        if kept:
+            warnings.append("targets_kept")
         worker_summary = ", ".join(
             f"{name}=pid:{handles[name].worker_pid}/{handles[name].generation_id[7:19]}"
-            for name in selected_targets
+            for name in active
         )
         main_logger.info(
             "Function Worker reboot complete: mode=%s targets=%s %s",
@@ -4386,13 +4444,15 @@ class RebootManager:
         )
         print(
             "\033[38;5;108m  ✓ reboot complete — "
-            f"{len(selected_targets)} isolated Worker(s) switched\033[0m\n",
+            f"{len(active)} isolated Worker(s) switched"
+            + (f", kept: {sorted(kept)}" if kept else "")
+            + "\033[0m\n",
             flush=True,
         )
         observation_started = time.perf_counter()
         evidence = dict(
             zip(
-                selected_targets,
+                active,
                 await asyncio.gather(
                     *(
                         self._online_evidence(
@@ -4400,7 +4460,7 @@ class RebootManager:
                             old_client=old_clients[name],
                             route_client=handles[name].client,
                         )
-                        for name in selected_targets
+                        for name in active
                     )
                 ),
                 strict=True,

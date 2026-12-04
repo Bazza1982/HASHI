@@ -143,6 +143,15 @@ Receipts also store exact stage timings and work counts for qualification,
 materialization, candidate startup, cutover and final observation. These fields
 are diagnostic and never enter ordinary user messages.
 
+A batch reboot advances each target independently. A candidate that cannot be
+prepared, a Worker that will not quiesce and a candidate that will not activate
+each leave only that Agent on its current Worker, reported in the receipt
+`kept` map as `{agent: "<stage>: <exception>: <message>"}` and summarised by
+the `targets_kept` warning. Every healthy target still commits, so the receipt
+is `partial` only when no healthy target could be switched at all; a
+whole-receipt `rolled_back` is reserved for a generation-level failure (source
+changed, verification failed) that affects every target equally.
+
 Readiness is a Worker lifecycle check, not a provider/model conversation probe.
 A failure publishing diagnostics after route commit must not destroy the new
 Workers or report a rollback. Gate waiting is bounded by the existing Worker

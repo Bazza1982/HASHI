@@ -1264,10 +1264,99 @@ async def test_candidate_local_ready_commits_while_telegram_reconnects():
 
 
 @pytest.mark.asyncio
-async def test_explicit_group_activation_failure_rolls_back_every_route():
+async def test_explicit_group_activation_failure_upgrades_every_healthy_route():
     kernel = _Kernel()
     old = {name: handle.client for name, handle in kernel._runtime_map().items()}
     candidates = kernel.queue_generation("b", activation_error_for="sunny")
+    manager = RebootManager(kernel, None)
+
+    result = await manager.hot_restart(
+        {"mode": "group", "targets": ["zelda", "sunny"]}
+    )
+
+    # One Agent's local activation failure must not cancel the healthy targets.
+    assert result is True
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+    assert candidates["sunny"].shutdown_calls == 1
+    assert candidates["zelda"].shutdown_calls == 0
+    assert old["zelda"].shutdown_calls == 1
+    assert sum(event.endswith("worker.resume") for event in kernel.events) == 1
+    record = manager.receipts.records()[-1]
+    assert record["outcome"] == "succeeded_with_warning"
+    assert "targets_kept" in record["warnings"]
+    assert record["kept"] == {"sunny": "activate: RuntimeError: activation failed"}
+    assert record["generations"] == {"zelda": candidates["zelda"].generation_id}
+
+
+@pytest.mark.asyncio
+async def test_one_agent_drain_failure_leaves_only_that_agent_behind():
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("d", quiesce_error_for="sunny")
+    manager = RebootManager(kernel, None)
+
+    result = await manager.hot_restart(
+        {"mode": "group", "targets": ["zelda", "sunny"]}
+    )
+
+    # A single undrainable Worker no longer aborts the healthy target.
+    assert result is True
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+    assert candidates["sunny"].shutdown_calls == 1
+    assert candidates["zelda"].shutdown_calls == 0
+    record = manager.receipts.records()[-1]
+    assert record["kept"] == {"sunny": "drain: TimeoutError: old Worker still busy"}
+    assert set(record["generations"]) == {"zelda"}
+    assert record["outcome"] == "succeeded_with_warning"
+    assert "targets_kept" in record["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_one_candidate_that_will_not_start_keeps_the_rest_upgrading(monkeypatch):
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("p")
+    original = kernel.function_workers.prepare_worker
+
+    async def prepare_worker(name, generation):
+        if name == "sunny":
+            raise RuntimeError("candidate worker would not start")
+        return await original(name, generation)
+
+    monkeypatch.setattr(kernel.function_workers, "prepare_worker", prepare_worker)
+    manager = RebootManager(kernel, None)
+
+    result = await manager.hot_restart(
+        {"mode": "group", "targets": ["zelda", "sunny"]}
+    )
+
+    assert result is True
+    current = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    assert current["zelda"] is candidates["zelda"]
+    assert current["sunny"] is old["sunny"]
+    assert old["sunny"].process.is_alive()
+    record = manager.receipts.records()[-1]
+    assert record["kept"] == {
+        "sunny": "prepare: RuntimeError: candidate worker would not start"
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_scope_with_no_startable_candidate_is_still_rejected(monkeypatch):
+    kernel = _Kernel(names=("zelda", "sunny"))
+    old = {name: handle.client for name, handle in kernel._runtime_map().items()}
+    candidates = kernel.queue_generation("q")
+
+    async def prepare_worker(name, generation):
+        raise RuntimeError("candidate worker would not start")
+
+    monkeypatch.setattr(kernel.function_workers, "prepare_worker", prepare_worker)
     manager = RebootManager(kernel, None)
 
     result = await manager.hot_restart(
@@ -1279,8 +1368,11 @@ async def test_explicit_group_activation_failure_rolls_back_every_route():
         name: handle.client for name, handle in kernel._runtime_map().items()
     } == old
     assert all(client.process.is_alive() for client in old.values())
-    assert all(client.shutdown_calls == 1 for client in candidates.values())
-    assert sum(event.endswith("worker.resume") for event in kernel.events) == 2
+    assert all(client.shutdown_calls == 0 for client in candidates.values())
+    record = manager.receipts.records()[-1]
+    assert record["status"] == "rejected"
+    assert record["lifecycle_state"] == "candidate_rejected"
+    assert set(record["kept"]) == {"zelda", "sunny"}
 
 
 @pytest.mark.asyncio

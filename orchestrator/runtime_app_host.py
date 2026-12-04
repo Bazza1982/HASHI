@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import argparse
 import importlib
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,13 @@ from orchestrator.kernel_artifact import validate_artifact_identity
 from orchestrator.runtime_contract import CORE_HOST_ROLE, RuntimeContractError, RuntimeFingerprint
 from orchestrator import runtime_handoff
 from orchestrator.lifecycle_timing import timed
+
+LOGGER = logging.getLogger("BridgeU.Orchestrator")
+# One stalled transport, ingress or Worker is a local defect. Each local
+# stop is bounded and logged instead of vetoing the whole replacement.
+INGRESS_PAUSE_TIMEOUT_SECONDS = 45.0
+WORKER_QUIESCE_CALL_TIMEOUT_SECONDS = 130.0
+WORKER_QUIESCE_DEADLINE_SECONDS = 170.0
 
 
 def import_function_contract_modules() -> None:
@@ -357,11 +365,23 @@ class RuntimeAppHost:
             {},
         )
         api = getattr(app, "workbench_api", None)
-        media_calls = sum(
-            service.active_call_count() for service in (
-                getattr(api, "call_service", None), getattr(api, "live_voice_manager", None)
-            ) if service is not None
-        )  # A failed activity read fails quiescence closed.
+        media_calls = 0
+        for service in (
+            getattr(api, "call_service", None),
+            getattr(api, "live_voice_manager", None),
+        ):
+            if service is None:
+                continue
+            try:
+                media_calls += int(service.active_call_count() or 0)
+            except Exception:
+                # An optional service that cannot report its calls is a local
+                # defect. The retired process tears it down with the rest of
+                # its work, so this must not veto the replacement.
+                LOGGER.warning(
+                    "Optional media service could not report active calls",
+                    exc_info=True,
+                )
         return {
             "media_calls": media_calls,
             "backend_requests": max(
@@ -402,33 +422,82 @@ class RuntimeAppHost:
         try:
             # Stop new external intake, retain in-flight work until it completes.
             if app.whatsapp is not None:
-                ok, message = await app.stop_whatsapp_transport(persist_enabled=False)
+                try:
+                    ok, message = await app.stop_whatsapp_transport(
+                        persist_enabled=False
+                    )
+                except Exception as exc:
+                    ok, message = False, f"{type(exc).__name__}: {exc}"
                 if not ok:
-                    raise RuntimeError(message)
+                    LOGGER.warning(
+                        "Optional WhatsApp transport did not stop during "
+                        "quiesce: %s",
+                        message,
+                    )
                 self.whatsapp_paused = True
             gateway = app.api_gateway
             if gateway:
                 gateway._accepting_requests = False
-            self.ingress = list(app.function_workers._telegram_ingress.values())
+            self.ingress = []
+            ingresses = list(app.function_workers._telegram_ingress.values())
             pauses = await asyncio.gather(
-                *(ingress.pause() for ingress in self.ingress), return_exceptions=True
+                *(self._pause_ingress(ingress) for ingress in ingresses),
+                return_exceptions=True,
             )
-            failures = [item for item in pauses if isinstance(item, BaseException)]
-            if failures:
-                raise RuntimeError(f"Telegram intake did not drain: {failures[0]}")
+            for ingress, result in zip(ingresses, pauses, strict=True):
+                if isinstance(result, BaseException):
+                    LOGGER.warning(
+                        "Telegram intake did not drain; continuing: %s",
+                        result,
+                    )
+                else:
+                    self.ingress.append(ingress)
             # Side-effecting requests and background jobs are an admission
             # condition, not work to wait on after external intake is closed.
             self._require_shared_drain_idle(app)
-            async with asyncio.timeout(120):
-                for handle in app.runtimes:
-                    old = await handle.begin_cutover()
-                    self.quiesced.append((handle, old))
-                    await old.call("worker.quiesce", {"timeout": 120}, timeout=130)
-                self._require_shared_drain_idle(app)
+            await self._quiesce_runtimes(app)
+            self._require_shared_drain_idle(app)
             return runtime_handoff.snapshot(app)
         except BaseException:
             await self.resume()
             raise
+
+    @staticmethod
+    async def _pause_ingress(ingress):
+        return await asyncio.wait_for(
+            ingress.pause(), timeout=INGRESS_PAUSE_TIMEOUT_SECONDS
+        )
+
+    async def _quiesce_runtimes(self, app):
+        """Drain every Worker concurrently; one stalled Worker only warns."""
+
+        async def quiesce_one(handle):
+            old = await handle.begin_cutover()
+            self.quiesced.append((handle, old))
+            await old.call(
+                "worker.quiesce",
+                {"timeout": 120},
+                timeout=WORKER_QUIESCE_CALL_TIMEOUT_SECONDS,
+            )
+
+        handles = list(app.runtimes)
+        results = await asyncio.gather(
+            *(
+                asyncio.wait_for(
+                    quiesce_one(handle), timeout=WORKER_QUIESCE_DEADLINE_SECONDS
+                )
+                for handle in handles
+            ),
+            return_exceptions=True,
+        )
+        for handle, result in zip(handles, results, strict=True):
+            if isinstance(result, BaseException):
+                LOGGER.warning(
+                    "Worker %s did not quiesce; replacement continues "
+                    "without it: %s",
+                    getattr(handle, "name", "?"),
+                    result,
+                )
 
     async def resume(self):
         failures = []
