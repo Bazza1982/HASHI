@@ -4291,8 +4291,9 @@ class RebootManager:
         while the loop and IPC are still up, and reports what it could not
         settle instead of pretending the cutover completed.
         """
-        if timeout is None:
-            timeout = COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS
+        timeout = COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS if timeout is None else min(
+            timeout, COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS
+        )
         pending = tuple(getattr(self, "_committed_finish_tasks", ()) or ())
         if not pending:
             return {"pending": 0, "finished": 0, "timed_out": False}

@@ -184,11 +184,14 @@ A task of its own outlives the caller's cancellation, not the process: closing
 the event loop would cancel the tail midway, leaving the new generation
 published while the connector hand-over and the retirement never happen. The
 host therefore settles the tail on its exit path, while the loop, the IPC pipe
-and the connectors are still up, and gives it a bounded window
-(`COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS`). A tail that does not finish inside
-that window is logged and reported as still pending; its receipt keeps the
-honest `unconfirmed`/`interrupted` state instead of pretending the cutover
-completed.
+and the connectors are still up. Committed tails, connector cancellation and
+application shutdown share a 40-second Functions deadline within the existing
+45-second Core stop RPC. Tail settlement can use up to 30 seconds of that
+deadline. Pending tails are logged and retain their `unconfirmed`/`interrupted`
+receipts. If connector or application shutdown exceeds the remaining time,
+Functions returns `stopped: false` and logs the unfinished phase. The host
+keeps IPC open for Core to receive the reply and reuses the same stop result
+when it exits.
 
 Readiness is a Worker lifecycle check, not a provider/model conversation probe.
 A failure publishing diagnostics after route commit must not destroy the new

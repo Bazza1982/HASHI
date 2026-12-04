@@ -2974,3 +2974,75 @@ async def test_the_exit_path_gives_up_on_a_cutover_tail_that_never_finishes(
             *tuple(getattr(fixture.manager, "_committed_finish_tasks", ())),
             return_exceptions=True,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_committed_tail", [False, True])
+async def test_core_stop_rpc_respects_one_functions_shutdown_budget(
+    monkeypatch, with_committed_tail
+):
+    from multiprocessing import Pipe
+
+    from orchestrator import runtime_app_host as host_module
+    from orchestrator.kernel_process import ProcessClient
+
+    # Keep the production proportions while testing the real request and reply.
+    scale = 20
+    monkeypatch.setattr(host_module, "FUNCTIONS_STOP_TIMEOUT_SECONDS", 40 / scale, raising=False)
+    monkeypatch.setattr(reboot_manager_module, "COMMITTED_FINISH_DRAIN_TIMEOUT_SECONDS", 30 / scale)
+    fixture = _cutover_fixture()
+    shutdown_requested = asyncio.Event()
+    application_closed = asyncio.Event()
+    shutdown_calls = []
+    stop_replies = []
+
+    def request_shutdown(**kwargs):
+        shutdown_calls.append(kwargs)
+        shutdown_requested.set()
+
+    async def application():
+        await shutdown_requested.wait()
+        await asyncio.sleep(28 / scale)
+        application_closed.set()
+
+    fixture.host.app.request_shutdown = request_shutdown
+    fixture.host.task = asyncio.create_task(application())
+
+    def use_host(peer, _bootstrap):
+        fixture.host.peer = peer
+        return fixture.host
+
+    monkeypatch.setattr(host_module, "RuntimeAppHost", use_host)
+    parent, child = Pipe()
+    process = _Process(12345)
+    process.join = lambda _timeout: setattr(process, "alive", False)
+    process.close = lambda: None
+    client = ProcessClient(process, parent)
+    request = client.peer.request
+
+    async def record_stop_reply(method, *, timeout):
+        result = await request(method, timeout=timeout / scale)
+        stop_replies.append((method, timeout, result, application_closed.is_set()))
+        return result
+
+    monkeypatch.setattr(client.peer, "request", record_stop_reply)
+    if with_committed_tail:
+        fixture.manager._own_committed_finish(asyncio.sleep(27 / scale))
+    serving = asyncio.create_task(host_module.serve(child, {}))
+    try:
+        await client.close()
+        await asyncio.wait_for(serving, timeout=5)
+        assert stop_replies == [
+            ("stop", 45, {"stopped": not with_committed_tail}, not with_committed_tail)
+        ], "Core must receive the Functions reply before closing IPC"
+        assert shutdown_calls == [{"reason": "shared-functions-stop", "source": "kernel"}]
+        assert fixture.host.committed_finish_settlement == {
+            "pending": 0,
+            "finished": int(with_committed_tail),
+            "timed_out": False,
+        }
+    finally:
+        await client.peer.close()
+        fixture.host.task.cancel()
+        serving.cancel()
+        await asyncio.gather(fixture.host.task, serving, return_exceptions=True)

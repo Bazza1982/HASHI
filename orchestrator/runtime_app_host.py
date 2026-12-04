@@ -30,6 +30,8 @@ LOGGER = logging.getLogger("BridgeU.Orchestrator")
 # One stalled transport, ingress or Worker is a local defect. Each local
 # stop is bounded and logged instead of vetoing the whole replacement.
 INGRESS_PAUSE_TIMEOUT_SECONDS = 45.0
+# Leave time for the reply on Core's existing 45-second stop RPC.
+FUNCTIONS_STOP_TIMEOUT_SECONDS = 40.0
 WORKER_QUIESCE_CALL_TIMEOUT_SECONDS = 130.0
 WORKER_QUIESCE_DEADLINE_SECONDS = 170.0
 
@@ -52,6 +54,7 @@ class RuntimeAppHost:
         self.peer, self.bootstrap = peer, bootstrap
         self.app = None
         self.task = None
+        self._stop_task: asyncio.Task | None = None
         self.stopping = asyncio.Event()
         self.quiesced = []
         self.ingress = []
@@ -526,7 +529,7 @@ class RuntimeAppHost:
             await self.commit()
         return {"resumed": not failures, "errors": failures}
 
-    async def settle_committed_reboots(self) -> dict[str, Any]:
+    async def settle_committed_reboots(self, *, timeout: float) -> dict[str, Any]:
         """Let a committed cutover finish before this host closes the loop.
 
         The reboot tail runs on its own task so a caller cancellation cannot
@@ -540,7 +543,7 @@ class RuntimeAppHost:
         if not callable(drain):
             return {"pending": 0, "finished": 0, "timed_out": False}
         try:
-            return await drain()
+            return await drain(timeout=timeout)
         except Exception as exc:  # noqa: BLE001 - exit must not hang on a bad tail
             LOGGER.exception("Committed cutover tail could not be settled")
             return {
@@ -551,18 +554,37 @@ class RuntimeAppHost:
             }
 
     async def stop(self):
-        # A committed cutover still owes the connector hand-over and the Worker
-        # retirement; settle it while the loop, the IPC pipe and the connectors
-        # are still up rather than letting loop shutdown cancel it half done.
-        self.committed_finish_settlement = await self.settle_committed_reboots()
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._stop_within_budget())
+        return await asyncio.shield(self._stop_task)
+
+    async def _stop_within_budget(self):
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + FUNCTIONS_STOP_TIMEOUT_SECONDS
+
+        def remaining():
+            return max(0.0, deadline - clock())
+
+        self.committed_finish_settlement = await self.settle_committed_reboots(
+            timeout=remaining()
+        )
         if self.connector_task is not None:
             self.connector_task.cancel()
-            await asyncio.gather(self.connector_task, return_exceptions=True)
+            await asyncio.wait((self.connector_task,), timeout=remaining())
+            if self.connector_task.done() and not self.connector_task.cancelled():
+                self.connector_task.exception()
         if self.task is not None and not self.task.done():
             self.app.request_shutdown(reason="shared-functions-stop", source="kernel")
-            await asyncio.wait_for(asyncio.shield(self.task), timeout=40)
+            done, _ = await asyncio.wait((self.task,), timeout=remaining())
+            if done and not self.task.cancelled():
+                self.task.result()
+        pending = [name for name, task in (
+            ("connector", self.connector_task), ("application", self.task)
+        ) if task is not None and not task.done()]
+        if pending:
+            LOGGER.warning("Shared Functions shutdown deadline reached: %s", ", ".join(pending))
         self.stopping.set()
-        return {"stopped": True}
+        return {"stopped": not pending}
 
     async def request(self, method, params):
         if method == "prepare":
@@ -586,13 +608,22 @@ async def serve(connection, bootstrap):
     peer.request_handler = host.request
     peer.start()
     try:
-        while not host.stopping.is_set() and not peer.is_closed:
+        while not peer.is_closed:
+            if host._stop_task is not None:
+                # Core closes the pipe after it receives the stop reply. Keep
+                # the dispatch task alive until that handoff is complete.
+                await peer.wait_closed()
+                break
+            if host.stopping.is_set():
+                break
             if host.task is not None and host.task.done():
                 await host.task
                 await peer.emit("application.stopped", {})
                 break
             await asyncio.sleep(0.1)
     finally:
-        await host.stop()
-        await peer.close()
+        try:
+            await host.stop()
+        finally:
+            await peer.close()
 # HASHI-Fingerprint: hfp_b54b525a9fcd48a6ac589aace91654ac
