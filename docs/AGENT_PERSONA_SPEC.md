@@ -102,6 +102,11 @@ isolated under its row position (`agents[<index>]`), and the directory skips it
 instead of raising, so the healthy Agents keep their directory view. Isolation
 is tracked by row position rather than by name, so a bad row can never shadow a
 healthy Agent that happens to be called `agent-1` (or `"42"` for a numeric
-name). A malformed entry
+name). Startup scheduling is driven by the Agents that passed the
+configuration and backend checks: Worker tasks are created for those names
+only, and an isolated row's diagnostic label is reported beside them
+(`agent_config_isolated`) instead of being merged into the Agent list, so even
+a healthy Agent called `agents[1]` still starts and keeps its own state. A
+malformed entry
 inside `agent_capabilities.json` is skipped instead of costing the whole
 directory.

@@ -156,9 +156,9 @@ def test_startup_still_starts_healthy_agents_when_one_is_isolated(monkeypatch):
     )
 
     assert ok is True
-    # The healthy Agent is still offered to the banner, and the isolated one is
-    # reported as such instead of being started or taking the others down.
-    assert captured["names"] == ["healthy", "broken"]
+    # Only the healthy Agent is offered for startup; the isolated row is
+    # reported beside it instead of being started or taking it down.
+    assert captured["names"] == ["healthy"]
     assert captured["isolated"] == [("broken", "pcm_invalid_utf8: damaged document")]
 
 
@@ -468,9 +468,9 @@ def test_a_nameless_row_cannot_shadow_a_healthy_agent_with_the_placeholder_name(
     )
 
     assert ok is True
-    # The healthy ``agent-1`` is still offered to the banner; only the bad row is
-    # reported, under its own identity.
-    assert captured["names"] == ["agent-1", "agents[1]"]
+    # The healthy ``agent-1`` is still offered for startup on its own; the
+    # bad row is reported separately under its own diagnostics.
+    assert captured["names"] == ["agent-1"]
     assert [label for label, _reason in captured["isolated"]] == ["agents[1]"]
     assert captured["isolated"][0][1].startswith("agent_config_invalid")
     assert "no usable name" in captured["isolated"][0][1]
@@ -493,3 +493,96 @@ def test_a_numeric_row_name_cannot_shadow_the_agent_it_stringifies_to(tmp_path):
     assert [label for label, _reason in manager.isolated_agents] == ["agents[1]"]
     reason = dict(manager.isolated_agents)["agents[1]"]
     assert "no usable name (int)" in reason
+
+
+def test_a_diagnostic_label_never_stops_a_same_named_agent_from_starting(
+    tmp_path, monkeypatch
+):
+    """Worker tasks come from the real Agent list, not from report labels.
+
+    Isolation is keyed by row position, but the label of a nameless row still
+    reads ``agents[1]``.  Merging that label into the startup list made a healthy
+    Agent called ``agents[1]`` indistinguishable from the bad row: its state was
+    overwritten with ``failed`` and its Worker task was filtered out, so a single
+    nameless row still took that Agent down.  This runs the real startup
+    scheduling; only the terminal rendering is replaced.
+    """
+
+    _workspace(tmp_path, "agents[1]", _pcm_document())
+    _workspace(tmp_path, "broken", _pcm_document())
+    nameless = _agent_row("broken")
+    del nameless["name"]
+    config_path, secrets_path = _write_config(
+        tmp_path, [_agent_row("agents[1]"), nameless]
+    )
+
+    manager = ConfigManager(config_path, secrets_path, bridge_home=tmp_path)
+    _, agents, _ = manager.load()
+
+    assert [config.name for config in agents] == ["agents[1]"]
+    assert manager.isolated_rows == {1}
+    assert [label for label, _reason in manager.isolated_agents] == ["agents[1]"]
+
+    from orchestrator import banner as banner_module
+    from orchestrator.banner import StartupAnimationResult
+    from orchestrator.startup_manager import StartupManager
+
+    started: list[str] = []
+
+    async def _start_agent(name, **_kwargs):
+        started.append(name)
+        return True, "Agent ready"
+
+    class _Workers:
+        async def prepare_generation(self):
+            return (
+                SimpleNamespace(manifest=SimpleNamespace(generation_id="gen-test")),
+                str(tmp_path),
+            )
+
+        def telegram_ingress_snapshot(self, _name):
+            return {}
+
+    kernel = SimpleNamespace(
+        selected_agents=None,
+        _allow_empty_start=False,
+        runtimes=[object()],
+        startup_status={},
+        isolated_agents=list(manager.isolated_agents),
+        function_workers=_Workers(),
+        start_agent=_start_agent,
+        enable_api_gateway=False,
+        paths=SimpleNamespace(bridge_home=str(tmp_path)),
+        _check_backend_availability=lambda *args, **kwargs: {},
+        _partition_agents_by_availability=lambda configs, status: (list(configs), []),
+        _load_whatsapp_cfg=lambda: ({}, {}),
+    )
+    global_cfg = SimpleNamespace(workbench_port=8765, instance_id="test")
+
+    monkeypatch.setattr(
+        banner_module,
+        "show_startup_banner",
+        lambda **_kwargs: StartupAnimationResult(
+            completed=False, attempted=False, reason="test"
+        ),
+    )
+    monkeypatch.setattr(StartupManager, "_show_startup_header", lambda *a, **k: None)
+
+    ok, _wa_cfg = asyncio.run(
+        StartupManager(kernel, None).start_initial_agents(global_cfg, agents, {})
+    )
+
+    assert ok is True
+    # The real Agent still gets exactly one Worker call.
+    assert started == ["agents[1]"]
+    status = kernel.startup_status
+    # The label never overwrote the Agent's own state.
+    assert status["agent_states"]["agents[1]"] == "online"
+    assert status["failed_agents"] == 0
+    # The bad row is still reported, separately from the Agent list.
+    isolated_issues = [
+        issue for issue in status["issues"] if issue["code"] == "agent_config_isolated"
+    ]
+    assert len(isolated_issues) == 1
+    assert isolated_issues[0]["details"]["agents"] == ["agents[1]"]
+    assert "no usable name" in isolated_issues[0]["details"]["reasons"]["agents[1]"]

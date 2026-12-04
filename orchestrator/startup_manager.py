@@ -185,11 +185,14 @@ class StartupManager:
 
         engine_status = self.kernel._check_backend_availability(global_cfg, selected_configs, secrets)
         startable_configs, skipped = self.kernel._partition_agents_by_availability(selected_configs, engine_status)
+        # Only Agents that passed the configuration and backend checks get a
+        # Worker task.  Isolated rows are reported alongside, never merged
+        # in: their diagnostic labels are not Agent identities, and a label
+        # that happens to equal a real Agent name would suppress it.
         initial_agent_names = [cfg.name for cfg in startable_configs]
-        initial_agent_names += [
-            name for name, _reason in isolated_agents if name not in initial_agent_names
-        ]
         bridge_logger.info("Agents to start: %s", initial_agent_names)
+        for label, reason in isolated_agents:
+            bridge_logger.warning("Configured row '%s' isolated: %s", label, reason)
         if skipped:
             for name, reason in skipped:
                 bridge_logger.warning("Skipping agent '%s': %s", name, reason)
@@ -518,11 +521,18 @@ class StartupManager:
         boot_state = {name: "pending" for name in initial_agent_names}
         boot_reason = {}
         isolated = [(str(name), str(reason)) for name, reason in isolated]
-        isolated_names = {name for name, _reason in isolated}
+        # An isolated row failed before a Worker was ever asked to start, so
+        # it is reported as failed.  Its label is a diagnostic, not an
+        # Agent identity: report it only when no real Agent carries the
+        # same name, otherwise the label would overwrite a healthy
+        # Agent's state and hide its Worker task.
+        isolated_names = {
+            name for name, _reason in isolated if name not in boot_state
+        }
         for name, reason in isolated:
-            # Isolated Agents failed before a Worker was ever asked to start.
-            boot_state[name] = "failed"
-            boot_reason[name] = reason
+            if name in isolated_names:
+                boot_state[name] = "failed"
+                boot_reason[name] = reason
         previous_status = dict(getattr(self.kernel, "startup_status", {}) or {})
         startup_progress = {
             "phase": "qualifying_generation",
@@ -533,13 +543,13 @@ class StartupManager:
             "issues": list(previous_status.get("issues") or ()),
             "notices": list(previous_status.get("notices") or ()),
             "remote": previous_status.get("remote"),
-            "agent_order": list(initial_agent_names),
+            "agent_order": list(boot_state),
             "agent_states": dict(boot_state),
             "agent_reasons": {},
             "skipped_agents": list(skipped),
         }
         started = getattr(self.kernel, "_startup_started_monotonic", time.monotonic())
-        total = len(initial_agent_names)
+        total = len(boot_state)
         last_progress_signature: tuple[Any, ...] | None = None
         last_progress_at = started
         reported_stall_signature: tuple[Any, ...] | None = None
@@ -725,7 +735,6 @@ class StartupManager:
         startup_tasks = [
             asyncio.create_task(_start_initial_agent(name), name=f"boot-{name}")
             for name in initial_agent_names
-            if name not in isolated_names
         ]
         progress_heartbeat = asyncio.create_task(
             _progress_heartbeat(),
@@ -738,7 +747,7 @@ class StartupManager:
 
         def _run_banner() -> StartupAnimationResult:
             return show_startup_banner(
-                agent_names=initial_agent_names,
+                agent_names=list(boot_state),
                 boot_state=boot_state,
                 workbench_port=global_cfg.workbench_port,
                 wa_enabled=bool(wa_cfg.get("enabled")),
