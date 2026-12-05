@@ -106,6 +106,31 @@ class OnDemandToolView:
                 evict = next(iter(self._in_use))
                 del self._in_use[evict]
 
+    def _visible_tool_find_output(self, arguments: dict, result: Any) -> Any:
+        """tool_find answers from the raw registry candidate set.
+
+        A disabled question-card policy hides ask_user/get_user_answer from the
+        schemas, so the answer must agree: re-ask the same search with those
+        candidates already excluded, otherwise the dead tool consumes the
+        requested limit and a usable tool never appears.
+        """
+        if not self._hidden or getattr(result, "is_error", False):
+            return result
+        available = tuple(
+            str((schema.get("function") or {}).get("name") or "")
+            for schema in self._base.get_tool_definitions(tiers=None)
+        )
+        from tools.developer_toolkit import tool_find
+        from tools.registry import ToolResult
+
+        return ToolResult(
+            tool_call_id=str(getattr(result, "tool_call_id", "") or ""),
+            output=tool_find(arguments, available, self._hidden),
+            is_error=False,
+            content=getattr(result, "content", None),
+            details=getattr(result, "details", None),
+        )
+
     def _activate_after_success(self, tool_name: str, arguments: dict, result: Any) -> None:
         self._note_used(tool_name)
         if tool_name != "tool_find" or getattr(result, "is_error", False):
@@ -139,6 +164,8 @@ class OnDemandToolView:
 
     async def execute(self, tool_name: str, arguments: dict, tool_call_id: str = ""):
         result = await self._base.execute(tool_name, arguments, tool_call_id)
+        if tool_name == "tool_find":
+            result = self._visible_tool_find_output(arguments, result)
         self._activate_after_success(tool_name, arguments, result)
         return result
 
@@ -153,6 +180,8 @@ class OnDemandToolView:
             )
         else:
             result = await self._base.execute(tool_name, arguments, tool_call_id)
+        if tool_name == "tool_find":
+            result = self._visible_tool_find_output(arguments, result)
         self._activate_after_success(tool_name, arguments, result)
         return result
 

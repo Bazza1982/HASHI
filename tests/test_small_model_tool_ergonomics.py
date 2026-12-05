@@ -380,6 +380,48 @@ def test_a_disabled_question_policy_hides_both_question_tools(tmp_path):
     assert not set(QUESTION_TOOLS) & after
 
 
+def test_tool_find_drops_hidden_question_tools_before_the_limit(tmp_path):
+    """A disabled policy must also keep tool_find from offering the dead tools."""
+    import asyncio
+    import json
+
+    registry = ToolRegistry(
+        allowed_tools=["*"], access_root=tmp_path, workspace_dir=tmp_path,
+        secrets={}, tool_options={},
+    )
+    view, _ = _view_names(registry, question_cards_available=False)
+
+    def ask(args, call_id, *, audit=False):
+        if audit:
+            return asyncio.run(view.execute_with_audit_context(
+                "tool_find", args, call_id, audit_context={}))
+        return asyncio.run(view.execute("tool_find", args, call_id))
+
+    exact = ask({"names": list(QUESTION_TOOLS)}, "call-exact")
+    assert exact.is_error is False
+    assert json.loads(exact.output)["tools"] == []
+
+    # The dead tool must not eat the only requested slot.
+    mixed = ask({"names": ["ask_user", "workspace_inspect"], "limit": 1}, "call-mixed")
+    names = [item["name"] for item in json.loads(mixed.output)["tools"]]
+    assert names == ["workspace_inspect"], names
+
+    # Free-text search: the hidden tools never appear in the answer.
+    query = ask({"query": "ask_user get_user_answer questions"}, "call-query")
+    offered = {item["name"] for item in json.loads(query.output)["tools"]}
+    assert not offered & set(QUESTION_TOOLS), offered
+
+    # Same on the audit-context execution path.
+    audit = ask({"names": list(QUESTION_TOOLS)}, "call-audit", audit=True)
+    assert json.loads(audit.output)["tools"] == []
+
+    # An enabled policy still offers them: the filter follows the live policy.
+    on_view, _ = _view_names(registry, question_cards_available=True)
+    kept = asyncio.run(on_view.execute(
+        "tool_find", {"names": list(QUESTION_TOOLS)}, "call-on"))
+    assert [item["name"] for item in json.loads(kept.output)["tools"]] == list(QUESTION_TOOLS)
+
+
 def test_the_scheduler_family_is_the_real_tool_name():
     """Reminders live in hashi_scheduler_*; a bare 'hashi_scheduler' is not a tool."""
     family = [name for name in ALL_TOOL_NAMES if name.startswith("hashi_scheduler_")]
