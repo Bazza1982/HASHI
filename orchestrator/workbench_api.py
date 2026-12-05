@@ -2616,9 +2616,11 @@ class WorkbenchApiServer:
         # The roster matches saved grouping seats by this persisted identity.
         # An offline Agent without it degrades to an unverified member, so a
         # missing/offline runtime must publish the same ID its Worker would.
-        # Online metadata already carries it (Function Worker host projection).
+        # The configuration read is a fallback only: online metadata already
+        # carries the identity the Worker was started with (Function Worker
+        # host projection) and that value wins when the two disagree.
         lifecycle_id = lifecycle_id_from_config(agent_row)
-        if lifecycle_id:
+        if lifecycle_id and not metadata.get("agent_lifecycle_id"):
             metadata["agent_lifecycle_id"] = lifecycle_id
         if not metadata["is_active"]:
             metadata["online"] = False

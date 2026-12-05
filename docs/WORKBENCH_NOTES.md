@@ -66,3 +66,11 @@ failed, inactive, stopped, starting). The value is read from the persisted
 configuration and is never minted or sent as an empty string: a configuration
 without a valid identity keeps omitting the field and the client falls back to
 its own unverified member label.
+
+Two rules keep that projection honest. Only an identity the configuration
+loader itself accepts is published, so a row whose top-level and legacy
+``extra`` values conflict (or whose legacy value is malformed) is reported
+without the field instead of exposing an identity the loader rejected. And for
+a running Agent the Worker's own identity wins: the configuration read is a
+fallback used only when the Worker projection carries none, so a live Agent is
+never relabelled from disk.

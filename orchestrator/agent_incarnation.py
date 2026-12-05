@@ -34,14 +34,22 @@ def lifecycle_id_from_config(config: object) -> str | None:
 
     Offline projections hold the raw ``agents.json`` row rather than an
     ``AgentConfig``; there the identity sits at the top level or, for legacy
-    rows, inside the row's ``extra`` object. Only a valid value is an identity:
-    a missing or malformed one yields ``None``, so callers omit the field
-    instead of publishing an empty string.
+    rows, inside the row's ``extra`` object. The raw row goes through
+    ``project_lifecycle_identity`` again, so a row the loader rejects
+    (conflicting or malformed pair) yields ``None`` just like a missing one and
+    the field is omitted rather than published.
     """
     extra = getattr(config, "extra", None)
     if extra is None and isinstance(config, dict):
-        nested = config.get("extra")
-        extra = {**(nested if isinstance(nested, dict) else {}), **config}
+        try:
+            extra = project_lifecycle_identity(
+                str(config.get("name") or ""), config, config.get("extra")
+            )
+        except ValueError:
+            # Same gate the loader enforces: a conflicting or malformed pair
+            # is not an identity, so callers omit the field instead of
+            # publishing a value the configuration loader rejected.
+            return None
     value = extra.get(AGENT_LIFECYCLE_FIELD) if isinstance(extra, dict) else None
     normalized = str(value or "").strip().casefold()
     return normalized if valid_agent_lifecycle_id(normalized) else None

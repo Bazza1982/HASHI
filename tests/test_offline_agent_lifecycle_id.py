@@ -208,3 +208,91 @@ def test_the_helper_accepts_both_config_objects_and_raw_rows(tmp_path):
     assert lifecycle_id_from_config(SimpleNamespace(extra={"agent_lifecycle_id": LIFECYCLE})) == LIFECYCLE
     assert lifecycle_id_from_config(SimpleNamespace(extra=None)) is None
     assert lifecycle_id_from_config(_agent_row()) is None
+
+
+OTHER_LIFECYCLE = "d357d49e1a2b3c4d5e6f708192a3b4c5"
+WORKER_LIFECYCLE = "a" * 32
+
+
+@pytest.mark.parametrize(
+    "row_overrides",
+    [
+        # Two different top-level / nested identities: the loader refuses the
+        # pair, so neither may be published as this Agent's identity.
+        {"agent_lifecycle_id": LIFECYCLE, "extra": {"agent_lifecycle_id": OTHER_LIFECYCLE}},
+        # A valid top-level value next to a malformed nested one is just as
+        # unusable: the loader rejects the row.
+        {"agent_lifecycle_id": LIFECYCLE, "extra": {"agent_lifecycle_id": "not-hex"}},
+        # A non-object ``extra`` cannot be reconciled with a top-level value.
+        {"agent_lifecycle_id": LIFECYCLE, "extra": "not-an-object"},
+    ],
+)
+def test_an_identity_the_loader_rejects_is_never_published(tmp_path, row_overrides):
+    row = _agent_row(**row_overrides)
+    server = _server(tmp_path, row, orchestrator=_orchestrator_for("offline"))
+    directory = _directory(tmp_path, row)
+
+    assert lifecycle_id_from_config(row) is None
+    assert "agent_lifecycle_id" not in server._metadata_for_agent(row, None)
+    assert "agent_lifecycle_id" not in directory.runtime_metadata("lily")
+
+
+@pytest.mark.asyncio
+async def test_the_endpoint_stays_usable_while_omitting_a_rejected_id(tmp_path):
+    row = _agent_row(
+        agent_lifecycle_id=LIFECYCLE,
+        extra={"agent_lifecycle_id": OTHER_LIFECYCLE},
+    )
+    server = _server(tmp_path, row, orchestrator=_orchestrator_for("offline"))
+
+    response = await server.handle_agents(_Request())
+
+    agents = json.loads(response.text)["agents"]
+    assert response.status == 200
+    assert [agent["id"] for agent in agents] == ["lily"]
+    assert agents[0]["status"] == "offline"
+    assert "agent_lifecycle_id" not in agents[0]
+
+
+def test_the_online_worker_identity_wins_over_the_config_value(tmp_path):
+    runtime = SimpleNamespace(
+        name="lily",
+        get_runtime_metadata=lambda: {
+            "id": "lily",
+            "name": "lily",
+            "online": True,
+            "status": "online",
+            "engine": "codex-cli",
+            "model": "gpt-5.6",
+            "agent_lifecycle_id": WORKER_LIFECYCLE,
+        },
+    )
+    row = _agent_row(agent_lifecycle_id=LIFECYCLE)
+    config_path = _write_config(tmp_path, row)
+    server = _server(tmp_path, row, orchestrator=SimpleNamespace(runtimes=[runtime]))
+    directory = AgentDirectory(
+        config_path=config_path,
+        capabilities_path=tmp_path / "agent_capabilities.json",
+        runtimes=[runtime],
+    )
+
+    # The Worker was started with its own identity; the configuration must not
+    # relabel a running Agent, and both projections must agree.
+    assert server._metadata_for_agent(row, runtime)["agent_lifecycle_id"] == WORKER_LIFECYCLE
+    assert directory.runtime_metadata("lily")["agent_lifecycle_id"] == WORKER_LIFECYCLE
+
+
+def test_the_config_value_fills_in_when_the_worker_projection_omits_it(tmp_path):
+    runtime = SimpleNamespace(
+        name="lily",
+        get_runtime_metadata=lambda: {
+            "id": "lily",
+            "name": "lily",
+            "online": True,
+            "status": "online",
+        },
+    )
+    row = _agent_row(agent_lifecycle_id=LIFECYCLE)
+    server = _server(tmp_path, row, orchestrator=SimpleNamespace(runtimes=[runtime]))
+
+    assert server._metadata_for_agent(row, runtime)["agent_lifecycle_id"] == LIFECYCLE
