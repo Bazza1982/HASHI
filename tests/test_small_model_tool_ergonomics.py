@@ -257,5 +257,19 @@ def test_office_create_description_says_it_writes_the_file_without_a_shell():
     assert "no shell" in lowered
     assert "pip install" in lowered
     assert "office com" in lowered
-    assert "pdf output comes from office_convert" in lowered
+    # PDF is an office_edit action, not a tool: the hint must stay callable.
+    assert "tool_find" in lowered
+    assert "office_edit" in lowered
+    assert 'action "office_convert"' in lowered
+    assert 'content "pdf"' in lowered
     assert "Do not write Python scripts." in description
+
+
+def test_the_pdf_hint_names_the_real_tool_and_stays_callable():
+    """office_convert is an office_edit action; no such tool exists."""
+    description = TOOL_SCHEMA_MAP[OFFICE_CREATE]["function"]["description"]
+    assert "office_convert" not in ALL_TOOL_NAMES
+    for query in ("pdf", "pdf 转换", "convert pdf", "docx to pdf"):
+        selection = _tool_find_selections({"query": query}, ALL_TOOL_NAMES)
+        assert "office_edit" in selection, query
+        assert "office_convert" not in selection, query
