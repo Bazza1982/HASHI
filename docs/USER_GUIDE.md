@@ -239,6 +239,22 @@ See [audio](https://github.com/Bazza1982/HASHI/blob/main/docs/HASHI_NATIVE_AUDIO
 [notifications](https://github.com/Bazza1982/HASHI/blob/main/docs/TELEGRAM_NOTIFICATION_MODES.md),
 and [metering](https://github.com/Bazza1982/HASHI/blob/main/docs/METER_COST_DISPLAY_PLAN.md).
 
+### AgentPresence
+
+AgentPresence is a separate desktop app, not a second conversation store. On
+HASHI, `/agentpresence` shows its current binding, configured default Agent and
+whether mirroring is enabled. Mirroring is off by default for the owner;
+`/agentpresence on` enables it and `/agentpresence off` disables it.
+`/agentpresence default <agent>` selects a configured active Agent for this
+instance, and `/agentpresence default clear` removes that default. Selecting
+an instance in Presence stays local to the Presence app.
+
+Native captions mirror eligible public messages in the bound primary
+conversation, not historical conversations, reasoning or tool events. The
+Presence app can hide captions independently of audio. See the
+[desktop context](HASHI_AGENTPRESENCE_DESKTOP_CONTEXT.md) and
+[caption and input feedback](HASHI_AGENTPRESENCE_INPUT_FEEDBACK.md) contracts.
+
 ## Terminal UI and instance management
 
 hashi opens the selected instance's TUI. hashi tui --attach-only connects

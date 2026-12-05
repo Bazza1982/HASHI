@@ -1,6 +1,6 @@
 # HASHI Office Toolkit — Function contract
 
-Status: implemented on `feature/office-toolkit`. Adoption is explicit and instance-scoped. Source, qualified artifacts, running Workers, rendered previews and channel delivery are separate facts. Production adoption is outside this change.
+Status: implemented in the development source on `main`. Adoption is explicit and instance-scoped. Source, qualified artifacts, running Workers, rendered previews and channel delivery are separate facts. Production adoption is outside this change.
 
 ## Ownership and boundaries
 
