@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+from collections import namedtuple
 from pathlib import Path
 
 import pytest
@@ -113,3 +114,80 @@ def test_storage_limit_names_the_path_free_space_and_threshold(tmp_path):
     assert f"{data['free_gib']:.2f} GiB" in summary
     assert f"{data['required_gib']:.2f} GiB" in summary
     assert "no fallback is allowed" in summary
+
+def _disk_usage_by_prefix(monkeypatch, free_by_prefix):
+    """Two volumes: disk_usage answers per directory, like separately mounted disks."""
+    usage = namedtuple("usage", "total used free")
+
+    def fake(path):
+        text = str(path)
+        for prefix, free in free_by_prefix.items():
+            if text.startswith(prefix):
+                return usage(free * 4, free * 3, free)
+        raise AssertionError(f"unexpected disk_usage({text})")
+
+    monkeypatch.setattr("tools.office.gateway.shutil.disk_usage", fake)
+
+
+def test_storage_limit_attributes_the_figures_to_the_measured_directory(tmp_path, monkeypatch):
+    """State root and work root on different disks: the numbers must name their own disk."""
+    state_root = tmp_path / "state"
+    work_root = tmp_path / "office-work"
+    state_free = int(0.5 * 1024 ** 3)
+    work_free = int(40 * 1024 ** 3)
+    _disk_usage_by_prefix(monkeypatch, {str(state_root): state_free, str(work_root): work_free})
+    runtime = _StubRuntime(state_root, {
+        "state_root": str(state_root), "work_root": str(work_root),
+        "minimum_free_bytes": 2 * 1024 ** 3,
+    })
+    gateway = OfficeGateway(
+        runtime, read_roots=(tmp_path,), write_roots=(tmp_path,), cwd=tmp_path,
+        context={"agent_name": "office-a", "hashi_session_id": "session-a",
+                 "instance_id": "TEST"},
+    )
+    outcome = asyncio.run(gateway.execute(
+        "office_create", {"format": "xlsx", "output": "budget.xlsx", "content": "A\n1"}, "call-1"))
+
+    assert outcome["code"] == "STORAGE_LIMIT"
+    data = outcome["data"]
+    measured = data["measured_path"]  # per-session scope dir under state_root
+    assert measured.startswith(str(state_root))
+    assert not measured.startswith(str(work_root))
+    assert data["work_root"] == str(work_root)
+    assert data["free_bytes"] == state_free
+    assert data["free_gib"] == 0.50
+
+    summary = outcome["summary"]
+    # The free/required figures sit next to the directory they were measured on.
+    assert f"measured_path={measured}" in summary
+    assert f"free={data['free_gib']:.2f} GiB" in summary
+    assert f"required={data['required_gib']:.2f} GiB" in summary
+    assert summary.index("measured_path=") < summary.index("free=")
+    # work_root is still reported, and labelled as the output directory only.
+    assert f"work_root={work_root}" in summary
+    assert "output directory only; the figures above describe measured_path" in summary
+    assert summary.index("free=") < summary.index("work_root=")
+    # 40 GiB on the other disk is never presented as the headroom.
+    assert "40.00 GiB" not in summary
+
+
+def test_storage_limit_says_so_when_both_paths_are_the_same(tmp_path, monkeypatch):
+    state_root = tmp_path / "state"
+    free = 1024 ** 3
+    _disk_usage_by_prefix(monkeypatch, {str(state_root): free})
+    runtime = _StubRuntime(state_root, {
+        "state_root": str(state_root), "minimum_free_bytes": 2 * 1024 ** 3,
+    })
+    gateway = OfficeGateway(
+        runtime, read_roots=(tmp_path,), write_roots=(tmp_path,), cwd=tmp_path,
+        context={"agent_name": "office-a", "hashi_session_id": "session-a",
+                 "instance_id": "TEST"},
+    )
+    outcome = asyncio.run(gateway.execute(
+        "office_create", {"format": "xlsx", "output": "budget.xlsx", "content": "A\n1"}, "call-1"))
+
+    assert outcome["code"] == "STORAGE_LIMIT"
+    measured = outcome["data"]["measured_path"]
+    summary = outcome["summary"]
+    assert f"measured_path={measured}" in summary
+    assert f"work_root={measured} (same directory as measured_path)" in summary

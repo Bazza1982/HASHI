@@ -268,13 +268,18 @@ class OfficeGateway:
             if free_bytes < required_free:
                 gib = float(1024 ** 3)
                 work_root = str(self.runtime.options.get("work_root") or self.root)
+                measured_path = str(self.root)
+                work_root_note = (
+                    "same directory as measured_path" if work_root == measured_path
+                    else "output directory only; the figures above describe measured_path")
                 raise GatewayError(
                     "STORAGE_LIMIT",
                     "Office work disk reserve is insufficient; no fallback is allowed. "
-                    f"work_root={work_root} free={free_bytes / gib:.2f} GiB "
+                    f"measured_path={measured_path} free={free_bytes / gib:.2f} GiB "
                     f"required={required_free / gib:.2f} GiB "
-                    f"(minimum_free_bytes={minimum_free / gib:.2f} GiB + 3 x {MAX_BYTES} bytes).",
-                    data={"work_root": work_root, "measured_path": str(self.root),
+                    f"(minimum_free_bytes={minimum_free / gib:.2f} GiB + 3 x {MAX_BYTES} bytes). "
+                    f"work_root={work_root} ({work_root_note}).",
+                    data={"work_root": work_root, "measured_path": measured_path,
                           "free_bytes": free_bytes, "free_gib": round(free_bytes / gib, 2),
                           "required_bytes": required_free, "required_gib": round(required_free / gib, 2),
                           "minimum_free_bytes": minimum_free,

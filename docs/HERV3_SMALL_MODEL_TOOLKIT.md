@@ -89,8 +89,11 @@ Example:
 - Source search uses `rg` when installed, otherwise a bounded Python literal
   fallback; regex requires `rg`.
 - Failures use typed JSON `ok=false`; Registry recognises these as tool errors.
-- An Office `STORAGE_LIMIT` refusal names the `work_root`, the free space and the
-  required threshold in both the summary and `data`, instead of a bare message.
+- An Office `STORAGE_LIMIT` refusal names the directory whose free space was
+  actually measured (the per-session `state_root` scope) together with the free space
+  and required threshold, in both the summary and `data`, and still reports
+  `work_root` as the output directory only — so separately mounted volumes cannot be
+  confused. Never a bare message.
 - No new runtime dependencies, background worker, permissions, lifecycle process
   or hard Agent ceiling.
 
