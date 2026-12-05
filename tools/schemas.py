@@ -642,6 +642,8 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "frontend_send_attachments",
             "description": (
+                "Send local files (Excel, PDF, images, audio, docs) to the user in Workbench "
+                "or chat with your final reply. "
                 "Bind one or more ordered local files to the current Session's final assistant reply. "
                 "This is the standard frontend-neutral attachment output contract for images, "
                 "audio, video, and documents. Use one call for all files that belong to one "

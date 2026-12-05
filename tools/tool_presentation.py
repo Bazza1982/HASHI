@@ -18,6 +18,9 @@ _STARTER_TOOLS = (
     "file_manage", "text_replace", "data_inspect", "file_read", "file_write",
     "shell", "ask_user", "get_user_answer",
     "memory_search", "file_search", "log_query",
+    # Sending a finished file back to Workbench is starter-level work for a
+    # local small model; behind tool_find alone models never looked for it.
+    "frontend_send_attachments",
 )
 
 # Bounded request-local presentation: later tool_find discoveries accumulate
