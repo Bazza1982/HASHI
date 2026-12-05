@@ -1080,6 +1080,17 @@ def _tool_find_selections(args: dict, available: tuple[str, ...]) -> list[str]:
         "attach": "frontend_send_attachments", "deliver": "frontend_send_attachments",
         "发送": "frontend_send_attachments", "附件": "frontend_send_attachments",
         "传文件": "frontend_send_attachments",
+        # Everyday asks that used to return nothing at all in Chinese, or the
+        # wrong family in English: an image to read, a reminder, a look-up on
+        # the web, or something remembered earlier.
+        "看图": "vision", "图片": "vision", "照片": "vision", "截图": "vision",
+        "image": "vision", "photo": "vision", "screenshot": "vision",
+        "提醒": "scheduler", "定时": "scheduler", "闹钟": "scheduler",
+        "日程": "scheduler", "schedule": "scheduler", "remind": "scheduler",
+        "上网": "web", "查资料": "web", "新闻": "web_search", "链接": "web_fetch",
+        "url": "web_fetch",
+        "memory": "memory", "记忆": "memory", "笔记": "memory",
+        "知识库": "wiki", "wiki": "wiki",
     }
     tokens.extend(concepts[term] for term in concepts if term in query)
     scores = []

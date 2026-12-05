@@ -5556,6 +5556,9 @@ class HashiStageProvider(StageProvider):
             request.task_state if isinstance(request.task_state, HERTaskState) else None
         )
         selected_registry = self.tool_registry if request.allow_tools else None
+        # Read once per turn: the same answer decides whether the two
+        # question-card tools are shown and what the prompt says about them.
+        question_tools_exposed: bool | None = None
         delegated = (
             request.context.get("delegated_tools")
             if selected_registry is not None
@@ -5631,8 +5634,19 @@ class HashiStageProvider(StageProvider):
                      ))
                     and bool(getattr(selected_registry, "is_allowed")("tool_find"))
                 ):
+                    # A disabled question-card policy makes ask_user /
+                    # get_user_answer dead tools: the call blocks ~15 s and
+                    # then fails. Keep them out of the model's schema list.
+                    if request.stage is not Stage.IMMEDIATE_RESPONSE:
+                        question_tools_exposed = (
+                            bool(request.context.get("question_cards_enabled", True))
+                            and bool(request.context.get("ask_user_available", True))
+                        )
+                        if question_tools_exposed:
+                            question_tools_exposed = await self._question_cards_available()
                     selected_registry = OnDemandToolView(
                         selected_registry, goal=request.goal,
+                        question_cards_available=question_tools_exposed,
                     )
             cognitive_registry = _CognitiveControlToolRegistry(
                 selected_registry,
@@ -6243,7 +6257,11 @@ class HashiStageProvider(StageProvider):
                                 bool(request.context.get("question_cards_enabled", True))
                                 and bool(request.context.get("ask_user_available", True))
                                 and {"ask_user", "get_user_answer"} <= catalogue_tool_names
-                                and await self._question_cards_available()
+                                and (
+                                    question_tools_exposed
+                                    if question_tools_exposed is not None
+                                    else await self._question_cards_available()
+                                )
                             )
                             reference_projector = getattr(
                                 backend, "project_main_references", None
