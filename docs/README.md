@@ -38,6 +38,10 @@ Use these docs by intent:
 - **Configure access and automation:** see [Configuration](CONFIGURATION.md),
   [Telegram controls](TELEGRAM_NOTIFICATION_MODES.md),
   [Remote Shared Token](HASHI_REMOTE_SHARED_TOKEN.md), and [HAL](HAL_RUNTIME_v0.1.md).
+- **Use specialized capabilities:** see [AgentPresence](USER_GUIDE.md#agentpresence),
+  [Office Toolkit](HASHI_OFFICE_TOOLKIT.md), [Shadow inbox](SHADOW_INBOX.md),
+  and [instance backup and restore](HASHIBACKUP.md). These features have separate
+  setup and adoption requirements.
 - **Understand HASHI architecture and terminology:** start with
   [HASHI System Architecture](../ARCHITECTURE.md), then read the PCM, PAO, HERV3,
   Frontend Connector, and engineering-layer specifications linked below.

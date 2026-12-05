@@ -76,6 +76,11 @@ Workbench owns its display groups by default. When configured to use
 instance share that display order and membership. Writes are instance-admin
 only; display groups do not grant permissions or route work.
 
+[AgentPresence controls](USER_GUIDE.md#agentpresence) set the default Agent
+and optional output for the separate local Presence app. The
+[desktop context contract](HASHI_AGENTPRESENCE_DESKTOP_CONTEXT.md) distinguishes
+local Presence authentication from Workbench's authenticated Remote route.
+
 ## Backend API and model Gateway
 
 | Service | Purpose | Access boundary |
@@ -116,6 +121,11 @@ validation records are in the
 and [extension bridge](https://github.com/Bazza1982/HASHI/blob/main/docs/OPTION_D_BROWSER_BRIDGE.md).
 Native audio and fallback requirements are described in the
 [audio design](https://github.com/Bazza1982/HASHI/blob/main/docs/HASHI_NATIVE_AUDIO_CHAT_DESIGN.md).
+
+The optional [Office Toolkit](HASHI_OFFICE_TOOLKIT.md) supports bounded work on
+Word, Excel/CSV, PowerPoint and PDF through a separately prepared Functions
+runtime. Source availability does not activate it for an instance, and its
+ordinary execution path does not qualify it for managed Level 1/2 channels.
 
 ## Workflows and trusted peers
 

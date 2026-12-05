@@ -20,11 +20,10 @@
 - [Nagare developer install](#nagare-core-developer-install)
 
 Check [release and package selection](RELEASES.md) before choosing an archive
-or npm version. The 2026-11-07 publication check still found npm latest 1.0.1,
-GitHub stable Latest v2.0.0, and the published v4 Beta pre-release; none is the
-v5.0.0-alpha.1 development source. Registry and installer publication remain
-separate steps. Read [the v5 migration notes](RELEASE_NOTES_v5.0.0-alpha.1.md)
-before replacing an existing coupled v4 environment.
+or npm version. The development checkout is the v6 source candidate, not an
+npm or installer publication. Read the [v6 recovery notes](RELEASE_NOTES_v6.0.0-alpha.1.md)
+and [migration guide](MIGRATION_AND_RETIREMENTS.md) before replacing an existing
+installation.
 
 ---
 
@@ -86,13 +85,13 @@ program directory so a later package uninstall cannot remove instance data.
 
 On Windows, keep a custom data root short (for example `C:\HASHIData`). Native
 third-party DLL loading can fail in very deep paths. Full Function import
+qualification must succeed before the installer publishes the runtime selection.
+
 Native Windows fixed restart tasks retain an explicitly selected
 `HASHI_DATA_ROOT` in their runtime action through `-RuntimeDataRoot`. The
 controller restores that catalogue root before runtime resolution because
 Task Scheduler does not inherit the registering Remote's environment.
 Core/Functions role qualification and installation integrity checks still run.
-
-qualification must succeed before the installer publishes the runtime selection.
 
 ### Commands
 
@@ -193,7 +192,8 @@ no uninstall lifecycle script and leaves the registry, versioned runtime,
 recoverable removals, identities, credentials, workspaces, transcripts, and
 logs intact.
 
-Workbench remains retired. `hashi ui` only starts an independently installed
+The former bundled Workbench is retired; Workbench v2 is a separate client.
+`hashi ui` only starts an independently installed
 `hashi-ui` executable (or the exact path in `HASHI_UI_EXECUTABLE`) against the
 selected instance's Backend API; no Workbench implementation is bundled or
 silently restored.
@@ -215,7 +215,7 @@ python --version
 the Windows `py -3.12` launcher instead if needed, after verifying its exact
 patch version.
 
-The v5 source candidate uses the same canonical preparation as npm. Install
+The current source candidate uses the same canonical preparation as npm. Install
 Node.js 18+ as well, keep the approved Python available, and run from the clean
 committed repository root:
 
@@ -264,7 +264,7 @@ Follow [Source install](#source-install) or the explicit npm version path.
 For a self-contained Windows handoff, use the allowlisted Portable Windows
 builder described in the [Portable Windows guide](https://github.com/Bazza1982/HASHI/blob/main/packaging/portable_windows/README.md).
 The resulting USB is verified installation media; HASHI runs from the local
-copy installed on the recipient PC. Core v5 keeps Core and Functions in separate
+copy installed on the recipient PC. Core and Functions stay in separate
 qualified runtimes. Lossless transfer payloads preserve all runtime and speech
 files; the installer verifies and expands them before final-path qualification.
 The destination needs space for the expanded copy, staging and complete rollback
@@ -279,7 +279,7 @@ data and checks it. A failed or skipped setup leaves `/privacy 2` unavailable.
 ### Run
 - Preferred: use the unified launcher `bin/bridge-u.bat`.
 - HASHI exposes its Python Backend API on the configured `workbench_port`.
-  Workbench has retired and is no longer installed or launched by HASHI.
+  Workbench v2 is installed separately; the launcher does not open it.
 
 ### Optional WSL login task
 
