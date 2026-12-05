@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 from tools.builtins import _resolve_path
@@ -1040,9 +1040,16 @@ def _data_inspect(args: dict, read_roots: tuple[Path, ...], cwd: Path) -> str:
 _GENERIC_QUERY_TERMS = frozenset({"file", "files"})
 
 
-def _tool_find_selections(args: dict, available: tuple[str, ...]) -> list[str]:
+def _tool_find_selections(args: dict, available: tuple[str, ...],
+                          hidden: Iterable[str] = ()) -> list[str]:
     from tools.registry import TOOL_TIERS, resolve_tiers
     from tools.schemas import TOOL_SCHEMA_MAP
+    # Presentation-hidden tools (a disabled question-card policy) are dropped
+    # from the candidate set *before* scoring and before `limit`: otherwise a
+    # dead tool spends one of the answer slots and pushes a usable tool out.
+    blocked = frozenset(hidden)
+    if blocked:
+        available = tuple(name for name in available if name not in blocked)
     accessible = set(available)
     limit = max(1, min(20, int(args.get("limit", 8))))
     names = args.get("names")
@@ -1080,6 +1087,17 @@ def _tool_find_selections(args: dict, available: tuple[str, ...]) -> list[str]:
         "attach": "frontend_send_attachments", "deliver": "frontend_send_attachments",
         "发送": "frontend_send_attachments", "附件": "frontend_send_attachments",
         "传文件": "frontend_send_attachments",
+        # Everyday asks that used to return nothing at all in Chinese, or the
+        # wrong family in English: an image to read, a reminder, a look-up on
+        # the web, or something remembered earlier.
+        "看图": "vision", "图片": "vision", "照片": "vision", "截图": "vision",
+        "image": "vision", "photo": "vision", "screenshot": "vision",
+        "提醒": "scheduler", "定时": "scheduler", "闹钟": "scheduler",
+        "日程": "scheduler", "schedule": "scheduler", "remind": "scheduler",
+        "上网": "web", "查资料": "web", "新闻": "web_search", "链接": "web_fetch",
+        "url": "web_fetch",
+        "memory": "memory", "记忆": "memory", "笔记": "memory",
+        "知识库": "wiki", "wiki": "wiki",
     }
     tokens.extend(concepts[term] for term in concepts if term in query)
     scores = []
@@ -1100,10 +1118,11 @@ def _tool_find_selections(args: dict, available: tuple[str, ...]) -> list[str]:
     return [name for _, name in scores[:limit]]
 
 
-def tool_find(args: dict, available: tuple[str, ...]) -> str:
+def tool_find(args: dict, available: tuple[str, ...],
+              hidden: Iterable[str] = ()) -> str:
     from tools.registry import TOOL_TIERS
     from tools.schemas import TOOL_SCHEMA_MAP
-    selection = _tool_find_selections(args, available)
+    selection = _tool_find_selections(args, available, hidden)
     return _json(ok=True, tools=[
         {"name": name,
          "description": str(TOOL_SCHEMA_MAP[name]["function"]["description"])[:250],

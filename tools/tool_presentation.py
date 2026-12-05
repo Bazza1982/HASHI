@@ -13,17 +13,24 @@ from typing import Any
 
 from tools.developer_toolkit import _tool_find_selections
 
+_QUESTION_TOOLS = frozenset({"ask_user", "get_user_answer"})
+
 _STARTER_TOOLS = (
     "tool_find", "project_locate", "code_search", "git_inspect",
     "file_manage", "text_replace", "data_inspect", "file_read", "file_write",
-    "shell", "ask_user", "get_user_answer",
+    "file_list", "shell", "ask_user", "get_user_answer",
     "memory_search", "file_search", "log_query",
-    # Sending a finished file back to Workbench is starter-level work for a
-    # local small model; behind tool_find alone models never looked for it.
+    # Everyday outcomes a local small model reaches for before it thinks of
+    # tool_find: sending a finished file, writing or reading an Office
+    # document, looking something up on the web, inspecting an image and
+    # listing a directory. Without them models shell out (pip/Word COM),
+    # answer from memory, or never look for the tool at all.
     "frontend_send_attachments",
-    # Generating an Office file is the other everyday outcome a local small
-    # model reaches for; without it models shell out and try pip/Word COM.
     "office_create",
+    "office_inspect",
+    "web_search",
+    "web_fetch",
+    "vision_inspect",
 )
 
 # Bounded request-local presentation: later tool_find discoveries accumulate
@@ -38,7 +45,10 @@ _MAX_IN_USE = 48
 class OnDemandToolView:
     """Only schemas change. Every other operation delegates to the same registry."""
 
-    def __init__(self, base: Any, *, goal: str = "") -> None:
+    def __init__(
+        self, base: Any, *, goal: str = "",
+        question_cards_available: bool | None = None,
+    ) -> None:
         self._base = base
         self.max_loops = None
         # Ordered LRU map so tools are retained by recency/usage rather than
@@ -56,6 +66,13 @@ class OnDemandToolView:
             for schema in base.get_tool_definitions(tiers=None)
         )
         self._starter = set(_STARTER_TOOLS).intersection(available)
+        # A disabled question-card policy makes ask_user/get_user_answer dead:
+        # the call waits ~15 s and then answers question_cards_disabled. Never
+        # show them, and never let tool_find re-reveal them.
+        self._hidden = (
+            _QUESTION_TOOLS if question_cards_available is False else frozenset()
+        )
+        self._starter -= self._hidden
 
     @property
     def base(self) -> Any:
@@ -68,14 +85,16 @@ class OnDemandToolView:
         # Ignore Ollama's historical ["core"] presentation tier *only* in
         # this opt-in view; the original registry still validates permission.
         all_definitions = self._base.get_tool_definitions(tiers=None)
-        visible = self._starter | set(self._discovered.keys()) | set(self._in_use.keys())
+        visible = (
+            self._starter | set(self._discovered.keys()) | set(self._in_use.keys())
+        ) - self._hidden
         return [
             item for item in all_definitions
             if str((item.get("function") or {}).get("name") or "") in visible
         ]
 
     def _note_used(self, tool_name: str) -> None:
-        if tool_name and tool_name not in self._starter:
+        if tool_name and tool_name not in self._starter and tool_name not in self._hidden:
             self._in_use[tool_name] = True
             self._in_use.move_to_end(tool_name)
             if tool_name in self._discovered:
@@ -86,6 +105,31 @@ class OnDemandToolView:
             while len(self._in_use) > _MAX_IN_USE:
                 evict = next(iter(self._in_use))
                 del self._in_use[evict]
+
+    def _visible_tool_find_output(self, arguments: dict, result: Any) -> Any:
+        """tool_find answers from the raw registry candidate set.
+
+        A disabled question-card policy hides ask_user/get_user_answer from the
+        schemas, so the answer must agree: re-ask the same search with those
+        candidates already excluded, otherwise the dead tool consumes the
+        requested limit and a usable tool never appears.
+        """
+        if not self._hidden or getattr(result, "is_error", False):
+            return result
+        available = tuple(
+            str((schema.get("function") or {}).get("name") or "")
+            for schema in self._base.get_tool_definitions(tiers=None)
+        )
+        from tools.developer_toolkit import tool_find
+        from tools.registry import ToolResult
+
+        return ToolResult(
+            tool_call_id=str(getattr(result, "tool_call_id", "") or ""),
+            output=tool_find(arguments, available, self._hidden),
+            is_error=False,
+            content=getattr(result, "content", None),
+            details=getattr(result, "details", None),
+        )
 
     def _activate_after_success(self, tool_name: str, arguments: dict, result: Any) -> None:
         self._note_used(tool_name)
@@ -108,7 +152,10 @@ class OnDemandToolView:
         for name in list(self._discovered):
             if name not in available_set:
                 del self._discovered[name]
-        for name in _tool_find_selections(arguments, available):
+        # Use the same filtered selection the answer reported: the helper drops
+        # hidden candidates before scoring and before `limit`, so the tool that
+        # the answer named is the one activated for the next request.
+        for name in _tool_find_selections(arguments, available, self._hidden):
             if name in available_set:
                 self._discovered[name] = True
                 self._discovered.move_to_end(name)
@@ -120,6 +167,8 @@ class OnDemandToolView:
 
     async def execute(self, tool_name: str, arguments: dict, tool_call_id: str = ""):
         result = await self._base.execute(tool_name, arguments, tool_call_id)
+        if tool_name == "tool_find":
+            result = self._visible_tool_find_output(arguments, result)
         self._activate_after_success(tool_name, arguments, result)
         return result
 
@@ -134,6 +183,8 @@ class OnDemandToolView:
             )
         else:
             result = await self._base.execute(tool_name, arguments, tool_call_id)
+        if tool_name == "tool_find":
+            result = self._visible_tool_find_output(arguments, result)
         self._activate_after_success(tool_name, arguments, result)
         return result
 

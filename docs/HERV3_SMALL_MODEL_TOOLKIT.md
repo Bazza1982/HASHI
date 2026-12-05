@@ -82,6 +82,28 @@ wait behind `tool_find`, and the existing Office
 runtime qualification gate is untouched: without a qualified runtime no
 Office schema is offered at all.
 
+The rest of the everyday pack is starter-level too: `office_inspect` (read a
+document without a shell), `web_search` / `web_fetch` (look something up),
+`vision_inspect` (read an image) and `file_list` (list a directory). Each one
+still crosses its own gate — no Office or vision runtime means no schema — so
+the starter list only decides *presentation*, never permission. With the two
+question tools hidden the pack stays at about twenty schemas.
+
+When the question-card policy is disabled, `ask_user` and `get_user_answer`
+are **not** offered at all: calling one on a disabled policy waits ~15 s and
+then fails, which is a trap rather than a tool. `tool_find` drops them from its
+candidate set *before* scoring and before `limit`: a search never offers them,
+and a dead tool cannot consume the one slot a usable tool needed. An unknown
+policy changes nothing (the registry still gates the call).
+
+`tool_find` also understands everyday Chinese and English wording now:
+`看图` / `图片` / `照片` / `截图` reach `vision_inspect`, `提醒` / `定时` /
+`闹钟` / `日程` / `schedule` / `remind` reach the `hashi_scheduler_*` family
+(a reminder is created by `hashi_scheduler_create`; there is no bare
+`hashi_scheduler` tool), `上网` / `查资料` / `新闻` / `链接` / `url` reach
+`web_search` / `web_fetch`, and `记忆` / `笔记` / `知识库` / `wiki` reach
+`memory_search` / `wiki_search`.
+
 Example:
 
 1. `project_locate({"name":"SOK","root":"D:/Projects"})` finds candidate paths.

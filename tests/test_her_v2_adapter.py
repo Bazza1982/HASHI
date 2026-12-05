@@ -4718,6 +4718,89 @@ async def test_her_v3_question_guidance_follows_persisted_pao_policy(tmp_path):
         assert (QUESTION_CONTRACT in manager.backends[-1].sys_prompt) is enabled
 
 
+class _QuestionToolRegistry(_BaseToolRegistry):
+    """A registry that does offer the two question tools (policy aside)."""
+
+    def get_tool_definitions(self, tiers=None):
+        return super().get_tool_definitions(tiers) + [
+            {"type": "function", "function": {"name": name}}
+            for name in ("ask_user", "get_user_answer", "tool_find")
+        ]
+
+    def is_allowed(self, name):
+        return name in {"ask_user", "get_user_answer", "tool_find"} or super().is_allowed(name)
+
+    def allowed_tool_names(self):
+        return super().allowed_tool_names() + (
+            "ask_user", "get_user_answer", "tool_find",
+        )
+
+
+def _served_tool_names(manager):
+    return {
+        str((item.get("function") or {}).get("name") or "")
+        for item in manager.backends[-1].tool_registry.get_tool_definitions()
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", [True, False])
+async def test_her_v3_hides_the_question_tools_when_the_setting_is_off(setting, tmp_path):
+    """A disabled question policy must not put a ~15 s dead tool in front of a model."""
+    from orchestrator.session_store import SessionStore
+
+    store = SessionStore(tmp_path / "sessions.sqlite", instance_id="fixture")
+    manager = _FakeManager()
+    provider = HashiStageProvider(
+        backend_manager=manager, tool_registry=_QuestionToolRegistry(),
+        runtime_context=SimpleNamespace(name="zelda", session_store=store),
+    )
+    base = _stage_request(Stage.DIRECT, allow_tools=True, allow_side_effects=True)
+    request = StageRequest(**{
+        **base.__dict__,
+        "context": {
+            "her_v3": True, "pcm_input": {"current_request": "Hello"},
+            "question_cards_enabled": setting,
+        },
+    })
+
+    await provider.invoke(
+        ProviderProfile("main", "openrouter-api", "configured/model"), request,
+    )
+
+    names = _served_tool_names(manager)
+    assert ({"ask_user", "get_user_answer"} <= names) is setting
+    # Discovery is not collateral damage: tool_find is still offered.
+    assert "tool_find" in names
+
+
+@pytest.mark.asyncio
+async def test_her_v3_hides_the_question_tools_when_the_persisted_policy_is_off(tmp_path):
+    from orchestrator.run_questions import RunQuestions
+    from orchestrator.session_store import SessionStore
+
+    store = SessionStore(tmp_path / "sessions.sqlite", instance_id="fixture")
+    RunQuestions(store).set_question_policy(scope="agent", agent_id="zelda", enabled=False)
+    manager = _FakeManager()
+    provider = HashiStageProvider(
+        backend_manager=manager, tool_registry=_QuestionToolRegistry(),
+        runtime_context=SimpleNamespace(name="zelda", session_store=store),
+    )
+    base = _stage_request(Stage.DIRECT, allow_tools=True, allow_side_effects=True)
+    request = StageRequest(**{
+        **base.__dict__,
+        "context": {"her_v3": True, "pcm_input": {"current_request": "Hello"}},
+    })
+
+    await provider.invoke(
+        ProviderProfile("main", "openrouter-api", "configured/model"), request,
+    )
+
+    names = _served_tool_names(manager)
+    assert not {"ask_user", "get_user_answer"} & names
+    assert "tool_find" in names
+
+
 @pytest.mark.asyncio
 async def test_her_v3_chat_only_model_omits_tools_from_provider():
     manager = _FakeManager(model_tool_support={"configured/model": False})

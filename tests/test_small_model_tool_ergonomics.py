@@ -230,7 +230,15 @@ def test_small_model_starter_view_shows_office_create_before_any_tool_find(tmp_p
     assert OFFICE_CREATE in visible
     # Only the everyday creation entry was lifted out of the Office pack; the
     # remaining tools still wait behind tool_find so payloads stay small.
-    others = [name for name in OFFICE_TOOL_NAMES if name != OFFICE_CREATE]
+    # Reading an existing Office file is starter-level too (no shell needed to
+    # look inside a .xlsx); the remaining Office actions still wait behind
+    # tool_find so the payload stays compact.
+    assert OFFICE_INSPECT in _STARTER_TOOLS
+    assert OFFICE_INSPECT in visible
+    others = [
+        name for name in OFFICE_TOOL_NAMES
+        if name not in {OFFICE_CREATE, OFFICE_INSPECT}
+    ]
     assert others
     for name in others:
         assert name not in _STARTER_TOOLS
@@ -273,3 +281,199 @@ def test_the_pdf_hint_names_the_real_tool_and_stays_callable():
         selection = _tool_find_selections({"query": query}, ALL_TOOL_NAMES)
         assert "office_edit" in selection, query
         assert "office_convert" not in selection, query
+
+
+FILE_LIST = "file_list"
+WEB_SEARCH = "web_search"
+WEB_FETCH = "web_fetch"
+VISION = "vision_inspect"
+OFFICE_INSPECT = "office_inspect"
+QUESTION_TOOLS = ("ask_user", "get_user_answer")
+
+
+class _QualifiedDailyRegistry(ToolRegistry):
+    """Stands in for a host whose Office and vision runtimes qualified."""
+
+    def tool_availability(self, tool_name):
+        if tool_name in OFFICE_TOOL_NAMES or tool_name == VISION:
+            return {"available": True, "source": "qualified_test_runtime"}
+        return super().tool_availability(tool_name)
+
+
+def _view_names(registry, **kwargs):
+    from tools.tool_presentation import OnDemandToolView
+
+    view = OnDemandToolView(registry, **kwargs)
+    return view, {item["function"]["name"] for item in view.get_tool_definitions()}
+
+
+def test_the_starter_pack_hands_a_local_model_the_daily_basics(tmp_path):
+    from tools.tool_presentation import _STARTER_TOOLS
+
+    # Looking something up, reading an Office file or an image, and listing a
+    # directory are daily work: behind tool_find alone a small model answered
+    # from memory, shelled out, or never looked.
+    for name in (WEB_SEARCH, WEB_FETCH, OFFICE_INSPECT, VISION, FILE_LIST):
+        assert name in _STARTER_TOOLS, name
+    # Still a starter pack, not the catalogue.
+    assert len(_STARTER_TOOLS) <= 22
+
+    registry = _QualifiedDailyRegistry(
+        allowed_tools=["*"], access_root=tmp_path, workspace_dir=tmp_path,
+        secrets={}, tool_options={"vision_inspect": {"enabled": True}},
+    )
+    _view, visible = _view_names(registry, question_cards_available=True)
+    for name in (WEB_SEARCH, WEB_FETCH, OFFICE_INSPECT, VISION, FILE_LIST):
+        assert name in visible, name
+    # question tools hidden: the pack a disabled-policy host actually sends.
+    _view, trimmed = _view_names(registry, question_cards_available=False)
+    assert len(trimmed) <= 20, sorted(trimmed)
+
+
+def test_the_runtime_gate_still_hides_office_and_vision_inspection(tmp_path):
+    """The starter list cannot bypass availability: no runtime, no schema."""
+    from tools.tool_presentation import _STARTER_TOOLS
+
+    registry = ToolRegistry(
+        allowed_tools=["*"], access_root=tmp_path, workspace_dir=tmp_path,
+        secrets={}, tool_options={},
+    )
+    _view, visible = _view_names(registry, question_cards_available=True)
+    assert OFFICE_INSPECT in _STARTER_TOOLS and VISION in _STARTER_TOOLS
+    assert OFFICE_INSPECT not in visible
+    assert VISION not in visible
+    # Tools that need no extra runtime are still there.
+    assert WEB_SEARCH in visible and WEB_FETCH in visible and FILE_LIST in visible
+
+
+class _OkToolResult:
+    is_error = False
+
+    def __init__(self, output):
+        self.output = output
+
+
+def test_a_disabled_question_policy_hides_both_question_tools(tmp_path):
+    """ask_user on a disabled policy blocks ~15 s and then fails: never show it."""
+    import json
+
+    registry = ToolRegistry(
+        allowed_tools=["*"], access_root=tmp_path, workspace_dir=tmp_path,
+        secrets={}, tool_options={},
+    )
+    _on, when_on = _view_names(registry, question_cards_available=True)
+    _unknown, when_unknown = _view_names(registry)
+    off_view, when_off = _view_names(registry, question_cards_available=False)
+
+    assert set(QUESTION_TOOLS) <= when_on
+    # An unknown policy changes nothing: the registry still gates the call.
+    assert set(QUESTION_TOOLS) <= when_unknown
+    assert not set(QUESTION_TOOLS) & when_off
+
+    # tool_find must not re-reveal them either.
+    off_view._activate_after_success(
+        "tool_find",
+        {"names": list(QUESTION_TOOLS)},
+        _OkToolResult(json.dumps({"ok": True, "tools": []})),
+    )
+    after = {item["function"]["name"] for item in off_view.get_tool_definitions()}
+    assert not set(QUESTION_TOOLS) & after
+
+
+def test_tool_find_drops_hidden_question_tools_before_the_limit(tmp_path):
+    """A disabled policy must also keep tool_find from offering the dead tools."""
+    import asyncio
+    import json
+
+    registry = ToolRegistry(
+        allowed_tools=["*"], access_root=tmp_path, workspace_dir=tmp_path,
+        secrets={}, tool_options={},
+    )
+    view, _ = _view_names(registry, question_cards_available=False)
+
+    def ask(args, call_id, *, audit=False):
+        if audit:
+            return asyncio.run(view.execute_with_audit_context(
+                "tool_find", args, call_id, audit_context={}))
+        return asyncio.run(view.execute("tool_find", args, call_id))
+
+    exact = ask({"names": list(QUESTION_TOOLS)}, "call-exact")
+    assert exact.is_error is False
+    assert json.loads(exact.output)["tools"] == []
+
+    # The dead tool must not eat the only requested slot.
+    mixed = ask({"names": ["ask_user", "workspace_inspect"], "limit": 1}, "call-mixed")
+    names = [item["name"] for item in json.loads(mixed.output)["tools"]]
+    assert names == ["workspace_inspect"], names
+
+    # The answer and the next request share one filtered selection: the tool
+    # the answer named must reach the payload even at the tightest limit.
+    mixed_payload = {item["function"]["name"] for item in view.get_tool_definitions()}
+    assert "workspace_inspect" in mixed_payload, sorted(mixed_payload)
+    assert not set(QUESTION_TOOLS) & mixed_payload, sorted(mixed_payload)
+
+    # A wider limit keeps the same agreement.
+    wide_view, _ = _view_names(registry, question_cards_available=False)
+    wide = asyncio.run(wide_view.execute(
+        "tool_find", {"names": ["ask_user", "workspace_inspect"], "limit": 2},
+        "call-wide"))
+    wide_names = [item["name"] for item in json.loads(wide.output)["tools"]]
+    assert wide_names == ["workspace_inspect"], wide_names
+    wide_payload = {item["function"]["name"] for item in wide_view.get_tool_definitions()}
+    assert "workspace_inspect" in wide_payload, sorted(wide_payload)
+
+    # Free-text search: the hidden tools never appear in the answer.
+    query = ask({"query": "ask_user get_user_answer questions"}, "call-query")
+    offered = {item["name"] for item in json.loads(query.output)["tools"]}
+    assert not offered & set(QUESTION_TOOLS), offered
+
+    # Same on the audit-context execution path.
+    audit = ask({"names": list(QUESTION_TOOLS)}, "call-audit", audit=True)
+    assert json.loads(audit.output)["tools"] == []
+
+    # An enabled policy still offers them: the filter follows the live policy.
+    on_view, _ = _view_names(registry, question_cards_available=True)
+    kept = asyncio.run(on_view.execute(
+        "tool_find", {"names": list(QUESTION_TOOLS)}, "call-on"))
+    assert [item["name"] for item in json.loads(kept.output)["tools"]] == list(QUESTION_TOOLS)
+
+
+def test_the_scheduler_family_is_the_real_tool_name():
+    """Reminders live in hashi_scheduler_*; a bare 'hashi_scheduler' is not a tool."""
+    family = [name for name in ALL_TOOL_NAMES if name.startswith("hashi_scheduler_")]
+    assert family
+    assert "hashi_scheduler" not in ALL_TOOL_NAMES
+
+
+@pytest.mark.parametrize("query", ["看图", "图片里写了什么", "截图识别", "照片"])
+def test_plain_chinese_image_queries_reach_vision_inspection(query):
+    selection = _tool_find_selections({"query": query}, ALL_TOOL_NAMES)
+    assert selection[0] == VISION, selection
+
+
+@pytest.mark.parametrize("query", [
+    "提醒我喝水", "定时任务", "闹钟", "日程安排", "schedule meeting", "remind me",
+])
+def test_plain_reminder_queries_reach_the_scheduler_family(query):
+    selection = _tool_find_selections({"query": query}, ALL_TOOL_NAMES)
+    assert selection, query
+    assert selection[0].startswith("hashi_scheduler_"), selection
+    for name in selection[:4]:
+        assert name.startswith("hashi_scheduler_"), selection
+
+
+@pytest.mark.parametrize("query", [
+    "上网查资料", "新闻", "链接", "url", "查一下这个网页",
+])
+def test_plain_lookup_queries_reach_the_web_tools(query):
+    selection = _tool_find_selections({"query": query}, ALL_TOOL_NAMES)
+    assert selection[0] in {WEB_SEARCH, WEB_FETCH}, selection
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("记忆", "memory_search"), ("笔记", "memory_search"),
+    ("知识库", "wiki_search"), ("wiki", "wiki_search"),
+])
+def test_plain_memory_queries_reach_the_memory_tools(query, expected):
+    selection = _tool_find_selections({"query": query}, ALL_TOOL_NAMES)
+    assert selection[0] == expected, selection
