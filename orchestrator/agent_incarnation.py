@@ -30,7 +30,18 @@ def valid_agent_lifecycle_id(value: object) -> bool:
 
 
 def lifecycle_id_from_config(config: object) -> str | None:
+    """Return the persisted identity from a loaded Agent config or raw row.
+
+    Offline projections hold the raw ``agents.json`` row rather than an
+    ``AgentConfig``; there the identity sits at the top level or, for legacy
+    rows, inside the row's ``extra`` object. Only a valid value is an identity:
+    a missing or malformed one yields ``None``, so callers omit the field
+    instead of publishing an empty string.
+    """
     extra = getattr(config, "extra", None)
+    if extra is None and isinstance(config, dict):
+        nested = config.get("extra")
+        extra = {**(nested if isinstance(nested, dict) else {}), **config}
     value = extra.get(AGENT_LIFECYCLE_FIELD) if isinstance(extra, dict) else None
     normalized = str(value or "").strip().casefold()
     return normalized if valid_agent_lifecycle_id(normalized) else None

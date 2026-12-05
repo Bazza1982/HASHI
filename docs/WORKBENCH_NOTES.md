@@ -56,3 +56,13 @@ Telegram, TUI, scheduler jobs, HChat, and authenticated Backend API clients use
 the same in-process agent runtimes, queues, sessions, memory, and transcripts.
 Gateway and Backend API contract tests remain in HASHI because they protect
 those public runtime interfaces, not the retired Workbench UI.
+
+## Offline Agent identity in `/api/agents`
+
+A roster client matches saved grouping seats by each Agent's persisted
+`agent_lifecycle_id`. The Backend API publishes it for Agents with a running
+Worker and equally for Agents it knows only from `agents.json` (offline,
+failed, inactive, stopped, starting). The value is read from the persisted
+configuration and is never minted or sent as an empty string: a configuration
+without a valid identity keeps omitting the field and the client falls back to
+its own unverified member label.

@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from orchestrator.agent_incarnation import lifecycle_id_from_config
 from orchestrator.bridge_protocol import required_scope_for_intent
 from orchestrator.agent_config_json import write_agent_config_json
 from orchestrator.config_json import ConfigDurabilityError, read_config_json, write_config_json
@@ -121,7 +122,7 @@ class AgentDirectory:
                     model = backend.get("model", model)
                     break
 
-        return {
+        metadata = {
             "id": name,
             "name": name,
             "display_name": row.get("display_name", name),
@@ -134,6 +135,12 @@ class AgentDirectory:
             "status": "offline",
             "type": row.get("type", "unknown"),
         }
+        # Roster seats are matched by the persisted identity, so an offline
+        # Agent must publish it too. Never invent one and never send "".
+        lifecycle_id = lifecycle_id_from_config(row)
+        if lifecycle_id:
+            metadata["agent_lifecycle_id"] = lifecycle_id
+        return metadata
 
     def capability_view(self, name: str) -> dict[str, Any] | None:
         capability = self.get_capability(name)
