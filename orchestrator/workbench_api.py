@@ -53,6 +53,7 @@ from orchestrator.slash_command_audit import parse_slash_command_text
 from orchestrator.agent_creation import (
     AgentCreationError,
 )
+from orchestrator.agent_incarnation import lifecycle_id_from_config
 from orchestrator.agent_deletion import (
     AgentDeletionError,
     CleanupPendingError,
@@ -2612,6 +2613,15 @@ class WorkbenchApiServer:
         metadata["emoji"] = agent_row.get("emoji", "🤖")
         metadata["is_active"] = bool(agent_row.get("is_active", True))
         metadata["isActive"] = metadata["is_active"]
+        # The roster matches saved grouping seats by this persisted identity.
+        # An offline Agent without it degrades to an unverified member, so a
+        # missing/offline runtime must publish the same ID its Worker would.
+        # The configuration read is a fallback only: online metadata already
+        # carries the identity the Worker was started with (Function Worker
+        # host projection) and that value wins when the two disagree.
+        lifecycle_id = lifecycle_id_from_config(agent_row)
+        if lifecycle_id and not metadata.get("agent_lifecycle_id"):
+            metadata["agent_lifecycle_id"] = lifecycle_id
         if not metadata["is_active"]:
             metadata["online"] = False
             metadata["status"] = "inactive"
