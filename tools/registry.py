@@ -35,6 +35,8 @@ TOOL_TIERS: dict[str, list[str]] = {
     # through tool_find first: "make a file and send it" is daily work.
     "core": ["ask_user", "get_user_answer", "tool_find", "shell", "file_search", "log_query", "file_read", "file_write", "file_list", "repo_discover", "documentation_read", "frontend_send_attachments"],
     "development": ["tool_find", "project_locate", "code_search", "git_inspect", "text_replace", "workspace_inspect", "verification_run", "apply_patch", "shell"],
+    # office_create rides in daily through OFFICE_TOOL_NAMES: generating a
+    # document/spreadsheet/deck is the plainest daily Office outcome.
     "daily": ["tool_find", "file_manage", "data_inspect", "file_read", "file_write", "file_list", *OFFICE_TOOL_NAMES, "frontend_send_attachments"],
     "office_basic": list(OFFICE_TOOL_NAMES),
     "vision": ["vision_inspect"],

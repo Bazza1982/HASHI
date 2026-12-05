@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from tools.developer_toolkit import _tool_find_selections
+from tools.office.contract import OFFICE_TOOL_NAMES
 from tools.office.gateway import MAX_BYTES, OfficeGateway
 from tools.registry import TOOL_TIERS, ToolRegistry, resolve_tiers
 from tools.schemas import ALL_TOOL_NAMES, TOOL_SCHEMA_MAP
@@ -191,3 +192,70 @@ def test_storage_limit_says_so_when_both_paths_are_the_same(tmp_path, monkeypatc
     summary = outcome["summary"]
     assert f"measured_path={measured}" in summary
     assert f"work_root={measured} (same directory as measured_path)" in summary
+
+
+OFFICE_CREATE = "office_create"
+
+
+def test_the_daily_tier_already_hands_a_local_model_office_creation():
+    assert OFFICE_CREATE in TOOL_TIERS["daily"]
+    assert OFFICE_CREATE in resolve_tiers(["daily"])
+
+
+class _QualifiedOfficeRegistry(ToolRegistry):
+    """Stands in for a host whose Office runtime passed qualification."""
+
+    def tool_availability(self, tool_name):
+        if tool_name in OFFICE_TOOL_NAMES:
+            return {"available": True, "source": "qualified_office_runtime"}
+        return super().tool_availability(tool_name)
+
+
+def _starter_visible_names(registry):
+    from tools.tool_presentation import OnDemandToolView
+
+    view = OnDemandToolView(registry)
+    return {item["function"]["name"] for item in view.get_tool_definitions()}
+
+
+def test_small_model_starter_view_shows_office_create_before_any_tool_find(tmp_path):
+    from tools.tool_presentation import _STARTER_TOOLS
+
+    assert OFFICE_CREATE in _STARTER_TOOLS
+    registry = _QualifiedOfficeRegistry(
+        allowed_tools=["*"], access_root=tmp_path, workspace_dir=tmp_path,
+        secrets={}, tool_options={},
+    )
+    visible = _starter_visible_names(registry)
+    assert OFFICE_CREATE in visible
+    # Only the everyday creation entry was lifted out of the Office pack; the
+    # remaining tools still wait behind tool_find so payloads stay small.
+    others = [name for name in OFFICE_TOOL_NAMES if name != OFFICE_CREATE]
+    assert others
+    for name in others:
+        assert name not in _STARTER_TOOLS
+        assert name not in visible, name
+
+
+def test_the_office_availability_gate_still_hides_creation(tmp_path):
+    """No qualified runtime means no schema: the starter list cannot bypass it."""
+    from tools.tool_presentation import _STARTER_TOOLS
+
+    registry = ToolRegistry(
+        allowed_tools=["*"], access_root=tmp_path, workspace_dir=tmp_path,
+        secrets={}, tool_options={},
+    )
+    assert OFFICE_CREATE in _STARTER_TOOLS
+    assert OFFICE_CREATE not in _starter_visible_names(registry)
+
+
+def test_office_create_description_says_it_writes_the_file_without_a_shell():
+    description = TOOL_SCHEMA_MAP[OFFICE_CREATE]["function"]["description"]
+    assert description.startswith(
+        "Create a Word (.docx), Excel (.xlsx) or PowerPoint (.pptx) file directly")
+    lowered = description.casefold()
+    assert "no shell" in lowered
+    assert "pip install" in lowered
+    assert "office com" in lowered
+    assert "pdf output comes from office_convert" in lowered
+    assert "Do not write Python scripts." in description

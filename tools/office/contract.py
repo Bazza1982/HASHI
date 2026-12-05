@@ -57,7 +57,7 @@ OFFICE_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     ),
     _tool(
         "office_create",
-        "Create a new XLSX, DOCX or PPTX file from simple content, a data reference or an existing template. Do not write Python scripts.",
+        "Create a Word (.docx), Excel (.xlsx) or PowerPoint (.pptx) file directly from simple content, a data reference or an existing template; PDF output comes from office_convert. No shell, no pip install and no Word/Office COM automation is needed. Do not write Python scripts.",
         {
             "format": {"type": "string", "enum": ["xlsx", "docx", "pptx"],
                        "description": "Required output document format."},
