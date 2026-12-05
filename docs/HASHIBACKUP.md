@@ -3,7 +3,8 @@
 Replacing a machine, rebuilding an instance or moving to a newer HASHI used to
 mean hand-picking Agent settings and memory files, hoping nothing was missed and
 having no way to prove the result. `/hashibackup` answers that with one ZIP per
-instance and an all-or-nothing restore.
+instance and a transactional restore with receipts for cases that need
+manual recovery.
 
 ```
 /hashibackup                       menu: what would be packed, and buttons
@@ -77,7 +78,8 @@ the password raises `RuntimeError`, and with a wrong one, `Bad password`.
 
 ## Restoring
 
-`/hashibackup restore <package>` is all-or-nothing:
+`/hashibackup restore <package>` stages and checks the entire restore before
+publishing the merged Agent configuration:
 
 1. the manifest is read and validated (format, version, per-file checksums);
 2. every target file that already exists is snapshotted;
@@ -85,8 +87,10 @@ the password raises `RuntimeError`, and with a wrong one, `Bad password`.
    place;
 4. only then are the Agent records merged into `agents.json` through the same
    revision-checked publisher the rest of HASHI uses;
-5. any failure puts every snapshotted file back, removes what this restore
-   created and leaves `agents.json` untouched.
+5. on failure before publication, HASHI attempts to put back snapshotted
+   files and remove what this restore created; it does not publish the new
+   configuration. A concurrent write, failed rollback or durability warning
+   is reported explicitly, as described below.
 
 Consequences worth knowing before pressing the button:
 
