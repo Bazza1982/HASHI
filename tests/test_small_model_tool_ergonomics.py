@@ -406,6 +406,22 @@ def test_tool_find_drops_hidden_question_tools_before_the_limit(tmp_path):
     names = [item["name"] for item in json.loads(mixed.output)["tools"]]
     assert names == ["workspace_inspect"], names
 
+    # The answer and the next request share one filtered selection: the tool
+    # the answer named must reach the payload even at the tightest limit.
+    mixed_payload = {item["function"]["name"] for item in view.get_tool_definitions()}
+    assert "workspace_inspect" in mixed_payload, sorted(mixed_payload)
+    assert not set(QUESTION_TOOLS) & mixed_payload, sorted(mixed_payload)
+
+    # A wider limit keeps the same agreement.
+    wide_view, _ = _view_names(registry, question_cards_available=False)
+    wide = asyncio.run(wide_view.execute(
+        "tool_find", {"names": ["ask_user", "workspace_inspect"], "limit": 2},
+        "call-wide"))
+    wide_names = [item["name"] for item in json.loads(wide.output)["tools"]]
+    assert wide_names == ["workspace_inspect"], wide_names
+    wide_payload = {item["function"]["name"] for item in wide_view.get_tool_definitions()}
+    assert "workspace_inspect" in wide_payload, sorted(wide_payload)
+
     # Free-text search: the hidden tools never appear in the answer.
     query = ask({"query": "ask_user get_user_answer questions"}, "call-query")
     offered = {item["name"] for item in json.loads(query.output)["tools"]}

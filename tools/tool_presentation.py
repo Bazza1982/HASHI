@@ -152,8 +152,11 @@ class OnDemandToolView:
         for name in list(self._discovered):
             if name not in available_set:
                 del self._discovered[name]
-        for name in _tool_find_selections(arguments, available):
-            if name in available_set and name not in self._hidden:
+        # Use the same filtered selection the answer reported: the helper drops
+        # hidden candidates before scoring and before `limit`, so the tool that
+        # the answer named is the one activated for the next request.
+        for name in _tool_find_selections(arguments, available, self._hidden):
+            if name in available_set:
                 self._discovered[name] = True
                 self._discovered.move_to_end(name)
         while len(self._discovered) > _MAX_DISCOVERED:
