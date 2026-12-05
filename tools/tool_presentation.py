@@ -21,6 +21,9 @@ _STARTER_TOOLS = (
     # Sending a finished file back to Workbench is starter-level work for a
     # local small model; behind tool_find alone models never looked for it.
     "frontend_send_attachments",
+    # Generating an Office file is the other everyday outcome a local small
+    # model reaches for; without it models shell out and try pip/Word COM.
+    "office_create",
 )
 
 # Bounded request-local presentation: later tool_find discoveries accumulate

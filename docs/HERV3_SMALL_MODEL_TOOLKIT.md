@@ -72,6 +72,16 @@ step. `tool_find` also takes plain language (`workbench发送文件`,
 `send file`, `xlsx`/`docx`/`pptx`/`pdf`) and ranks the specific task word above
 generic words such as `file`, which otherwise matched every file tool first.
 
+`office_create` joins the starter set for the same reason: "make me a
+.docx / .xlsx / .pptx" should not start with a shell. Its first description
+sentence names Word/Excel/PowerPoint output and says no shell, `pip install`
+or Word/Office COM is needed. There is no `office_convert` tool: PDF output is
+the `office_edit` action `office_convert`, which the description reaches through
+`tool_find` (a `pdf` query returns `office_edit`). The other Office tools still
+wait behind `tool_find`, and the existing Office
+runtime qualification gate is untouched: without a qualified runtime no
+Office schema is offered at all.
+
 Example:
 
 1. `project_locate({"name":"SOK","root":"D:/Projects"})` finds candidate paths.
