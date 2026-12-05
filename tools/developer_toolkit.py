@@ -1035,6 +1035,11 @@ def _data_inspect(args: dict, read_roots: tuple[Path, ...], cwd: Path) -> str:
 # tool_find — existing registry authority; schemas only
 # ---------------------------------------------------------------------------
 
+# Words that name the medium rather than the task; they match many tool names
+# and therefore only count as weak evidence when ranking tool_find results.
+_GENERIC_QUERY_TERMS = frozenset({"file", "files"})
+
+
 def _tool_find_selections(args: dict, available: tuple[str, ...]) -> list[str]:
     from tools.registry import TOOL_TIERS, resolve_tiers
     from tools.schemas import TOOL_SCHEMA_MAP
@@ -1048,7 +1053,12 @@ def _tool_find_selections(args: dict, available: tuple[str, ...]) -> list[str]:
     aliases = {
         "dev": "development", "coding": "development", "code": "development",
         "office": "office_basic", "excel": "office_basic", "word": "office_basic",
+        "xlsx": "office_basic", "docx": "office_basic", "pptx": "office_basic",
+        "pdf": "office_basic",
         "files": "daily", "file": "daily", "daily_tools": "daily",
+        "workbench": "communication", "send": "communication",
+        "attach": "communication", "attachment": "communication",
+        "attachments": "communication", "deliver": "communication",
     }
     if pack:
         pack = aliases.get(pack, pack)
@@ -1061,10 +1071,15 @@ def _tool_find_selections(args: dict, available: tuple[str, ...]) -> list[str]:
     tokens = [word for word in re.split(r"[\s,;:/._-]+", query) if word]
     concepts = {
         "excel": "office", "spreadsheet": "office", "word": "office",
-        "表格": "office", "文档": "office", "办公": "office",
+        "xlsx": "office", "docx": "office", "pptx": "office", "pdf": "office",
+        "表格": "office", "文档": "office", "办公": "office", "幻灯片": "office",
         "代码": "code", "搜索": "search", "项目": "project", "仓库": "git",
         "文件": "file", "浏览器": "browser", "网页": "web",
         "测试": "verification", "验证": "verification", "终端": "shell",
+        "workbench": "frontend_send_attachments", "send": "frontend_send_attachments",
+        "attach": "frontend_send_attachments", "deliver": "frontend_send_attachments",
+        "发送": "frontend_send_attachments", "附件": "frontend_send_attachments",
+        "传文件": "frontend_send_attachments",
     }
     tokens.extend(concepts[term] for term in concepts if term in query)
     scores = []
@@ -1072,8 +1087,13 @@ def _tool_find_selections(args: dict, available: tuple[str, ...]) -> list[str]:
         schema = TOOL_SCHEMA_MAP.get(name, {})
         description = str((schema.get("function") or {}).get("description") or "").casefold()
         lowered = name.casefold()
-        score = sum(5 if token in lowered else 1 if token in description else 0
-                    for token in tokens)
+        score = 0
+        for token in tokens:
+            # A name hit is the strongest evidence, except for generic words
+            # ("file"/"文件") that live in dozens of tool names: those must
+            # not outrank the specific domain word the user actually meant.
+            weight = 1 if token in _GENERIC_QUERY_TERMS else 5
+            score += weight if token in lowered else 1 if token in description else 0
         if score:
             scores.append((-score, name))
     scores.sort()

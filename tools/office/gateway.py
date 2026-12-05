@@ -26,9 +26,10 @@ SUFFIXES = {".xlsx", ".xlsm", ".docx", ".docm", ".pptx", ".pptm", ".pdf", ".csv"
 
 
 class GatewayError(ValueError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, data=None):
         super().__init__(message)
         self.code = code
+        self.data = dict(data) if data else None
 
 
 def checks(**changes):
@@ -262,8 +263,22 @@ class OfficeGateway:
             origins = []
             attachment_facts = {}
             minimum_free = int(self.runtime.options.get("minimum_free_bytes", 2 * 1024**3))
-            if shutil.disk_usage(self.root).free < minimum_free + 3 * MAX_BYTES:
-                raise GatewayError("STORAGE_LIMIT", "Office work disk reserve is insufficient; no fallback is allowed.")
+            required_free = minimum_free + 3 * MAX_BYTES
+            free_bytes = shutil.disk_usage(self.root).free
+            if free_bytes < required_free:
+                gib = float(1024 ** 3)
+                work_root = str(self.runtime.options.get("work_root") or self.root)
+                raise GatewayError(
+                    "STORAGE_LIMIT",
+                    "Office work disk reserve is insufficient; no fallback is allowed. "
+                    f"work_root={work_root} free={free_bytes / gib:.2f} GiB "
+                    f"required={required_free / gib:.2f} GiB "
+                    f"(minimum_free_bytes={minimum_free / gib:.2f} GiB + 3 x {MAX_BYTES} bytes).",
+                    data={"work_root": work_root, "measured_path": str(self.root),
+                          "free_bytes": free_bytes, "free_gib": round(free_bytes / gib, 2),
+                          "required_bytes": required_free, "required_gib": round(required_free / gib, 2),
+                          "minimum_free_bytes": minimum_free,
+                          "minimum_free_gib": round(minimum_free / gib, 2)})
             op = self.op_key(name, call_id)
             prior = self._begin(op, name, args)
             if prior:
@@ -410,6 +425,7 @@ class OfficeGateway:
                     if not db.execute("SELECT 1 FROM files WHERE id=?", (file_id,)).fetchone():
                         file_id = None
             response = result("error", code, file_id, str(exc) or "Office invocation timed out; original retained.",
+                              data=getattr(exc, "data", None),
                               next_call=next_tool("office_inspect", file_id=file_id) if file_id else None)
             if op and owns_intent:
                 with self.db() as db:

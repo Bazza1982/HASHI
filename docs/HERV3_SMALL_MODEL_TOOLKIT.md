@@ -66,6 +66,12 @@ request-local presentation view, **not** a new allowlist or permission gate;
 every invocation still crosses the original Tool Registry, Workzone boundaries,
 availability, fingerprint checks and audit. A larger HERV3 model can opt in too.
 
+`frontend_send_attachments` belongs to the starter set and to the `core` and
+`daily` tiers, so "make a spreadsheet and send it to me" needs no discovery
+step. `tool_find` also takes plain language (`workbench发送文件`,
+`send file`, `xlsx`/`docx`/`pptx`/`pdf`) and ranks the specific task word above
+generic words such as `file`, which otherwise matched every file tool first.
+
 Example:
 
 1. `project_locate({"name":"SOK","root":"D:/Projects"})` finds candidate paths.
@@ -83,6 +89,8 @@ Example:
 - Source search uses `rg` when installed, otherwise a bounded Python literal
   fallback; regex requires `rg`.
 - Failures use typed JSON `ok=false`; Registry recognises these as tool errors.
+- An Office `STORAGE_LIMIT` refusal names the `work_root`, the free space and the
+  required threshold in both the summary and `data`, instead of a bare message.
 - No new runtime dependencies, background worker, permissions, lifecycle process
   or hard Agent ceiling.
 
