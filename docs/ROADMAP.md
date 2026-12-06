@@ -12,7 +12,8 @@ provider-agnostic orchestration, the native HERV3 Engine, and Frontend
 Connectors. Personal/local operation is the primary path; team and enterprise
 governance remains available for environment-specific evaluation.
 
-The current v6 Alpha source focuses on startup and recovery reliability.
+The current [v6 Beta source](RELEASE_NOTES_v6.0.0-beta.1.md) carries forward the v6
+startup and recovery work and advances to broader validation.
 The published v4 Beta was for small-scale public testing of installation and
 upgrade reliability, external-client integration, Windows/WSL deployment,
 restricted online demonstration, and portable installation media. Publication
@@ -22,10 +23,9 @@ and wider production acceptance remain separate decisions under the
 
 Current version-line interpretation:
 
-- **HASHI `v4.0.0-beta.1` / Python package `4.0.0b1`** is the single current
-  repository Beta, led by the provider-neutral HASHI-native
-  Python HERV3 runtime, evidence-backed execution contracts, and governed AAI
-  control plane.
+- **HASHI `v6.0.0-beta.1` / Python `6.0.0b1`** is the current unified source Beta.
+- **HASHI `v4.0.0-beta.1`** remains the most recent published GitHub pre-release,
+  separate from current source.
 - **Enterprise AAI `v0.1.0-alpha.1`** is a historical tagged milestone and no
   longer a parallel active package line.
 
@@ -35,8 +35,8 @@ Current version-line interpretation:
 
 HASHI AAI Enterprise `v0.1.0-alpha.1` froze the first enterprise
 artifact-review line and reset its package metadata to `0.1.0a1`. That tag and
-its release notes remain historical provenance; current development and
-package metadata continue only under `v4.0.0-beta.1`.
+its release notes remain historical provenance; it does not track the current
+unified source line.
 
 This enterprise alpha includes governed profiles, identity/SSO/SCIM primitives,
 policy/approval/audit, connector MVPs, authenticated Backend API surfaces, and

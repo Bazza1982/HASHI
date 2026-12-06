@@ -5,10 +5,9 @@
 
 ## Current development and published releases
 
-The current development source is the **v6.0.0-alpha.1** startup recovery and
-Core simplification candidate, encoded as **6.0.0a1** in Python metadata. See
-[the v6 recovery notes](RELEASE_NOTES_v6.0.0-alpha.1.md) for why the Core major
-changed, the focused migration and remaining risks. It is not a stable production
+The current development source is **v6.0.0-beta.1**, encoded as **6.0.0b1** in
+Python metadata. See [the v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md)
+for the validation scope and remaining gates. This is not a stable production
 release. Merging the candidate to `main` makes the source available. See the
 [Unreleased changelog](../CHANGELOG.md#unreleased) for changes added since the
 initial recovery notes and [migration and retirements](MIGRATION_AND_RETIREMENTS.md)
@@ -18,7 +17,6 @@ Publication snapshot checked on **2026-11-15**:
 
 | Surface | Observed state |
 |---|---|
-| Development source metadata | v6.0.0-alpha.1 / 6.0.0a1; candidate, not a published distribution |
 | GitHub newest published pre-release | [v4.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v4.0.0-beta.1) |
 | GitHub Beta installation package | [hashi-bridge-4.0.0-beta.1.tgz](https://github.com/Bazza1982/HASHI/releases/download/v4.0.0-beta.1/hashi-bridge-4.0.0-beta.1.tgz) |
 | GitHub stable Latest | v2.0.0, a historical release |
@@ -101,8 +99,9 @@ Full release history lives in
 Milestone descriptions record what existed then; older Workbench, Claw,
 wrapper-mode, model, and hot-reload descriptions are not current instructions.
 
-The [v6 notes](RELEASE_NOTES_v6.0.0-alpha.1.md) describe the current source
-candidate and its limits. The [v5 notes](RELEASE_NOTES_v5.0.0-alpha.1.md)
+The [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md) describe the current source
+candidate and its limits. The [v6 Alpha recovery notes](RELEASE_NOTES_v6.0.0-alpha.1.md)
+record the startup-recovery changes that began the v6 line. The [v5 notes](RELEASE_NOTES_v5.0.0-alpha.1.md)
 describe the preceding Core/Functions separation candidate. The historical
 [v4 Beta notes](https://github.com/Bazza1982/HASHI/blob/main/docs/RELEASE_NOTES_v4.0.0-beta.1.md)
 describe the published GitHub pre-release and npm-format installation archive.

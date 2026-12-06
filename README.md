@@ -56,9 +56,9 @@ otherwise qualified installation, and connector failure is local. See
 
 ## Project Status
 
-Current development source metadata is **v6.0.0-alpha.1** (Python:
-**6.0.0a1**). This is the startup recovery and Core simplification candidate, not a stable
-production release. The most recent published GitHub pre-release remains
+Current development source metadata is **v6.0.0-beta.1** (Python:
+**6.0.0b1**). The local-first product is in Beta after stable internal use; this is
+not a stable production release. The most recent published GitHub pre-release remains
 v4.0.0-beta.1 until a separate v6 publication is completed.
 
 The repository, npm registry, and GitHub Releases can be at different points.
@@ -68,7 +68,7 @@ before downloading.
 
 | Area | Current boundary |
 |---|---|
-| Personal/local use | Primary development path; v6 Alpha candidate for controlled testing |
+| Personal/local use | Primary development path; v6 Beta source for broader validation |
 | HERV3 | Native Python engine with one model/tool loop, durable sessions, optional Strategy Cards and Habits. Configured providers include [Hashi Local Inference](docs/HLI_PROVIDER.md) via Hashi Compute. |
 | Team/enterprise governance | Alpha profiles, policy, approvals, audit, and deployment artifacts; production deployment validation remains pending |
 | Frontends | Built-in TUI, Telegram, WhatsApp, and client APIs; the independently maintained Workbench v2 is an external client, not bundled with HASHI |
@@ -77,7 +77,7 @@ before downloading.
 | Portable Windows | A verified USB installation bundle can carry HASHI to a new Windows PC and install it locally with its private runtime |
 | Device/browser control | Requires the relevant worker, browser, permissions, and per-platform validation |
 
-See the [v6 startup and recovery notes](docs/RELEASE_NOTES_v6.0.0-alpha.1.md)
+See the [v6 Beta notes](docs/RELEASE_NOTES_v6.0.0-beta.1.md)
 and [changes on main](CHANGELOG.md#unreleased). The
 [migration and retirements guide](docs/MIGRATION_AND_RETIREMENTS.md) explains
 which old commands and routes were removed and what existing installations
