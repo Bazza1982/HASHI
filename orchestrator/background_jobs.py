@@ -757,14 +757,23 @@ class BackgroundJobManager:
         runtime = self._runtime_for_agent(record.agent)
         chat_id = record.origin.get("chat_id")
         if runtime is not None and chat_id is not None and hasattr(runtime, "send_long_message"):
+            outcome: dict[str, Any] = {}
             try:
                 await runtime.send_long_message(
                     chat_id=chat_id,
                     text=self.format_notification(record),
                     request_id=record.origin.get("request_id") or record.job_id,
                     purpose="background-job",
+                    outcome=outcome,
                 )
-                delivered = True
+                if outcome.get("status") == "suppressed":
+                    # The instance switch stopped the send. The message is kept in
+                    # the session, so this is a suppression, not a delivery.
+                    reason = str(outcome.get("reason") or "suppressed")
+                    errors.append(reason)
+                    notification["delivery_suppressed_reason"] = reason
+                else:
+                    delivered = True
             except Exception as exc:
                 errors.append(str(exc))
         else:

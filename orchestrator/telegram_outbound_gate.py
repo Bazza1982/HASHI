@@ -20,33 +20,45 @@ BLOCKED_MESSAGE = (
 )
 
 
-def telegram_state_root(runtime: Any) -> Any | None:
-    """Return the instance state root this runtime's outbound sends belong to."""
+def telegram_state_root(sender: Any) -> Any | None:
+    """Return the instance state root this sender's outbound sends belong to.
 
-    config = getattr(runtime, "global_config", None)
+    Accepts an Agent runtime (global_config) or a kernel (global_cfg), so the
+    worker-less failover notice reads the same switch as every other outbound
+    path.
+    """
+
+    config = getattr(sender, "global_config", None) or getattr(
+        sender, "global_cfg", None
+    )
     return getattr(config, "bridge_home", None) or getattr(
         config, "project_root", None
     )
 
 
-def telegram_outbound_blocked(runtime: Any) -> bool:
-    """Return True when the instance switch forbids this Telegram send.
+def telegram_state_root_blocked(state_root: Any) -> bool:
+    """Return True when the instance switch at state_root forbids Telegram.
 
     Reads fail open exactly like the mirror store itself: a missing or damaged
     preference document must never silence an instance on its own.
     """
 
-    if runtime is None:
-        return False
-    root = telegram_state_root(runtime)
-    if root is None:
+    if state_root is None:
         return False
     from orchestrator.frontend_delivery import instance_mirror_globally_off
 
     try:
-        return bool(instance_mirror_globally_off(root))
+        return bool(instance_mirror_globally_off(state_root))
     except Exception:
         return False
+
+
+def telegram_outbound_blocked(sender: Any) -> bool:
+    """Return True when the instance switch forbids this sender's Telegram send."""
+
+    if sender is None:
+        return False
+    return telegram_state_root_blocked(telegram_state_root(sender))
 
 
 def telegram_conversation_owner(owner_id: Any) -> bool:
@@ -74,4 +86,5 @@ __all__ = [
     "telegram_dispatch_blocked",
     "telegram_outbound_blocked",
     "telegram_state_root",
+    "telegram_state_root_blocked",
 ]

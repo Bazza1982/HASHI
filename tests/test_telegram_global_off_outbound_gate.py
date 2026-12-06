@@ -129,13 +129,13 @@ def test_a_notification_event_is_suppressed_but_a_conversation_reply_is_not(tmp_
     runtime = _runtime(tmp_path)
     _write_instance(tmp_path, mirror=False)
 
-    assert telegram_dispatch_blocked(runtime, "user:7430217666") is True
+    assert telegram_dispatch_blocked(runtime, "user:555000111") is True
     assert telegram_dispatch_blocked(runtime, "") is True
     # A reply to the person's own Telegram message is not a mirror.
-    assert telegram_dispatch_blocked(runtime, "telegram-user:7430217666") is False
+    assert telegram_dispatch_blocked(runtime, "telegram-user:555000111") is False
 
     _write_instance(tmp_path, mirror=True)
-    assert telegram_dispatch_blocked(runtime, "user:7430217666") is False
+    assert telegram_dispatch_blocked(runtime, "user:555000111") is False
 
 
 def test_the_instance_switch_still_wins_over_an_always_on_agent(tmp_path):
@@ -164,7 +164,7 @@ def test_the_instance_switch_still_wins_over_an_always_on_agent(tmp_path):
         tmp_path,
         mirror=False,
         extra_owners={
-            "user:7430217666": {"connectors": {"telegram": {"mirror": True}}}
+            "user:555000111": {"connectors": {"telegram": {"mirror": True}}}
         },
     )
 
@@ -175,14 +175,14 @@ def test_a_legacy_bare_id_cannot_reopen_a_switch_that_is_off(tmp_path):
     _write_preferences(
         tmp_path,
         {
-            "7430217666": {"connectors": {"telegram": {"mirror": True}}},
-            "user:7430217666": {"connectors": {"telegram": {"mirror": False}}},
+            "555000111": {"connectors": {"telegram": {"mirror": True}}},
+            "user:555000111": {"connectors": {"telegram": {"mirror": False}}},
             "__instance__": {"connectors": {"telegram": {"mirror": False}}},
         },
     )
 
     # Both spellings name the same owner, and the closed state wins.
-    for owner in ("7430217666", "user:7430217666"):
+    for owner in ("555000111", "user:555000111"):
         assert (
             connector_delivery_preferences.get_connector_preference(
                 tmp_path, owner, "telegram", "mirror", default=True
@@ -191,16 +191,16 @@ def test_a_legacy_bare_id_cannot_reopen_a_switch_that_is_off(tmp_path):
         )
 
     connector_delivery_preferences.set_connector_preference(
-        tmp_path, "4730217666", "telegram", "mirror", False
+        tmp_path, "555000112", "telegram", "mirror", False
     )
     document = json.loads(
         (tmp_path / "state" / STATE_FILENAME).read_text(encoding="utf-8")
     )
 
-    assert "7430217666" not in document["owners"]
-    assert "user:4730217666" in document["owners"]
+    assert "555000111" not in document["owners"]
+    assert "user:555000112" in document["owners"]
     assert (
-        document["owners"]["user:7430217666"]["connectors"]["telegram"]["mirror"]
+        document["owners"]["user:555000111"]["connectors"]["telegram"]["mirror"]
         is False
     )
 
@@ -210,21 +210,21 @@ def test_the_closed_state_wins_whichever_spelling_is_stored_first(tmp_path):
     _write_preferences(
         tmp_path / "bare_first",
         {
-            "7430217666": {"connectors": {"telegram": {"mirror": False}}},
-            "user:7430217666": {"connectors": {"telegram": {"mirror": True}}},
+            "555000111": {"connectors": {"telegram": {"mirror": False}}},
+            "user:555000111": {"connectors": {"telegram": {"mirror": True}}},
         },
     )
     # Explicit key first, bare id second.
     _write_preferences(
         tmp_path / "explicit_first",
         {
-            "user:7430217666": {"connectors": {"telegram": {"mirror": True}}},
-            "7430217666": {"connectors": {"telegram": {"mirror": False}}},
+            "user:555000111": {"connectors": {"telegram": {"mirror": True}}},
+            "555000111": {"connectors": {"telegram": {"mirror": False}}},
         },
     )
 
     for root in (tmp_path / "bare_first", tmp_path / "explicit_first"):
-        for owner in ("7430217666", "user:7430217666"):
+        for owner in ("555000111", "user:555000111"):
             assert (
                 connector_delivery_preferences.get_connector_preference(
                     root, owner, "telegram", "mirror", default=True
@@ -236,11 +236,11 @@ def test_the_closed_state_wins_whichever_spelling_is_stored_first(tmp_path):
 def test_a_legacy_flat_preference_entry_no_longer_poisons_the_document(tmp_path):
     # The old Workbench shape used to raise while parsing, so every read fell
     # back to the permissive default and the switch looked off.
-    _write_preferences(tmp_path, {"7430217666": {"mirror": True}})
+    _write_preferences(tmp_path, {"555000111": {"mirror": True}})
 
     assert (
         connector_delivery_preferences.get_connector_preference(
-            tmp_path, "user:7430217666", "telegram", "mirror", default=False
+            tmp_path, "user:555000111", "telegram", "mirror", default=False
         )
         is True
     )
@@ -252,3 +252,202 @@ def test_an_unreadable_document_never_silences_the_instance(tmp_path):
     (state / STATE_FILENAME).write_text("{not json", encoding="utf-8")
 
     assert telegram_outbound_blocked(_runtime(tmp_path)) is False
+
+def _notice_kernel(root: Path, config: dict) -> NS:
+    return NS(
+        global_cfg=NS(project_root=root, bridge_home=root, instance_id="HASHI2"),
+        function_workers=NS(_telegram_ingress={}),
+        _runtime_map=lambda: {},
+        _load_raw_config=lambda: config,
+        secrets={"s": "source-test-token"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_failover_notice_obeys_the_switch_without_any_worker(
+    tmp_path, monkeypatch
+):
+    sent: list[dict] = []
+
+    class DirectBot:
+        def __init__(self, token):
+            self.token = token
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def send_message(self, **kwargs):
+            sent.append(kwargs)
+            return NS(message_id=19)
+
+    monkeypatch.setattr("telegram.Bot", DirectBot)
+    from orchestrator import telegram_delivery_failover as failover
+
+    config = {
+        "global": {"instance_id": "HASHI2"},
+        "agents": [
+            {
+                "name": "source",
+                "telegram_token_key": "s",
+                "agent_lifecycle_id": "1" * 32,
+            }
+        ],
+    }
+    kernel = _notice_kernel(tmp_path, config)
+
+    _write_instance(tmp_path, mirror=True)
+    on = await failover.send_runtime_notice(
+        kernel,
+        source_agent="source",
+        operation_id="notice-on",
+        notice_kind="final",
+        chat_id=-42,
+        thread_id=None,
+        render_text=lambda name, display: "notice",
+    )
+    assert on["sent"] is True
+    assert len(sent) == 1
+
+    _write_instance(tmp_path, mirror=False)
+    off = await failover.send_runtime_notice(
+        kernel,
+        source_agent="source",
+        operation_id="notice-off",
+        notice_kind="final",
+        chat_id=-42,
+        thread_id=None,
+        render_text=lambda name, display: "notice",
+    )
+
+    assert off["sent"] is False
+    assert off.get("reason") == "global_telegram_off"
+    assert len(sent) == 1, "a worker-less notice must obey the instance switch"
+
+
+class _OutboxStore:
+    def __init__(self):
+        self.claimed: list[dict] = []
+        self.completed: list[dict] = []
+
+    def claim_delivery_outbox(self, **kwargs):
+        self.claimed.append(kwargs)
+        return [{"outbox_id": "o-1", "lease_token": "l-1"}]
+
+    def complete_delivery_outbox(self, **kwargs):
+        self.completed.append(kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_suppressed_long_message_keeps_its_session_record(
+    tmp_path, monkeypatch
+):
+    published: list[dict] = []
+    sent: list[dict] = []
+
+    async def capture_local_command_output(runtime, chat_id, text, **kwargs):
+        return False
+
+    async def transport(runtime, **kwargs):
+        sent.append(kwargs)
+        return 0.1, 1
+
+    def publish(runtime, **kwargs):
+        published.append(kwargs)
+        return {
+            "session_id": "session-1",
+            "owner_id": "user:555000111",
+            "delivery_event_id": "event-1",
+        }
+
+    monkeypatch.setattr(
+        "orchestrator.admin_local_testing.capture_local_command_output",
+        capture_local_command_output,
+    )
+    monkeypatch.setattr(runtime_delivery, "_send_long_message_transport", transport)
+    from orchestrator import runtime_session
+
+    monkeypatch.setattr(
+        runtime_session, "request_metadata", lambda runtime, request_id: {}
+    )
+    monkeypatch.setattr(runtime_session, "publish_frontend_message", publish)
+
+    runtime = _runtime(tmp_path)
+    runtime.session_store = _OutboxStore()
+    _write_instance(tmp_path, mirror=False)
+
+    outcome: dict = {}
+    result = await runtime_delivery.send_long_message(
+        runtime,
+        chat_id=7,
+        text="daily report",
+        request_id="req-1",
+        purpose="explicit-notification",
+        outcome=outcome,
+    )
+
+    assert result == (0.0, 0)
+    assert sent == [], "nothing may leave the instance while the switch is off"
+    assert [item["text"] for item in published] == ["daily report"], (
+        "the text must keep its place in this instance"
+    )
+    assert runtime.session_store.completed == [
+        {
+            "outbox_id": "o-1",
+            "lease_token": "l-1",
+            "status": "suppressed",
+            "error_code": BLOCKED_BY_GLOBAL_OFF,
+        }
+    ], "the Event is suppressed, never left pending for a later replay"
+    assert outcome == {"status": "suppressed", "reason": BLOCKED_BY_GLOBAL_OFF}
+
+
+@pytest.mark.asyncio
+async def test_a_suppressed_background_notice_is_not_recorded_as_delivered():
+    from orchestrator import background_jobs
+
+    class Store:
+        def __init__(self):
+            self.updates: list[tuple[str, dict]] = []
+
+        def update(self, job_id, **fields):
+            self.updates.append((job_id, fields))
+
+    class Fences:
+        def current(self, agent):
+            return NS(epoch=0, stopped_at=None)
+
+    async def send_long_message(**kwargs):
+        kwargs["outcome"].update(
+            {"status": "suppressed", "reason": BLOCKED_BY_GLOBAL_OFF}
+        )
+
+    runtime = NS(name="momo", send_long_message=send_long_message)
+    manager = object.__new__(background_jobs.BackgroundJobManager)
+    manager.kernel = NS(runtimes=[runtime])
+    manager.store = Store()
+    manager.stop_fences = Fences()
+
+    record = background_jobs.BackgroundJobRecord(
+        job_id="job-1",
+        state="succeeded",
+        agent="momo",
+        command={"display": "pytest"},
+        origin={"chat_id": 7, "request_id": "req-1"},
+        policy={},
+        process={},
+        logs={},
+        notification={"notify_on_complete": True},
+        created_at="2026-12-07T00:00:00+00:00",
+        updated_at="2026-12-07T00:00:00+00:00",
+    )
+
+    await manager._notify(record)
+
+    _job_id, fields = manager.store.updates[-1]
+    notification = fields["notification"]
+    assert notification["delivered"] is False
+    assert notification["delivery_suppressed_reason"] == BLOCKED_BY_GLOBAL_OFF
+    assert BLOCKED_BY_GLOBAL_OFF in notification["delivery_errors"]

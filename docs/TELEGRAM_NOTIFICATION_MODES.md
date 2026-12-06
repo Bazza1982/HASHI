@@ -77,12 +77,19 @@ every path that would push a copy into Telegram stops:
 
 A reply to a Telegram conversation (`telegram-user:<id>`) still answers the
 person who wrote in, and the safety silence remains the hard cut above the switch.
-The in-instance record of a suppressed message is kept: the transcript, the
-outbox Event and the tool result are unaffected, and
-`execute_telegram_send` / `execute_telegram_send_file` report
-`blocked_by_global_telegram_off` instead of claiming a send.
+The local record of a suppressed message is kept: `send_long_message` still
+publishes the message into the session and then completes its Event as
+`suppressed` (`blocked_by_global_telegram_off`), so the text stays readable in
+Workbench while a later replay cannot still deliver it. `execute_telegram_send`
+/ `execute_telegram_send_file` report `blocked_by_global_telegram_off` instead of
+claiming a send, and a background-job notice is stored as not delivered with
+that reason rather than `delivered: true`.
+
+The failover runtime notice reads the same switch at the instance root, so it is
+stopped both when a Worker happens to be running and when it would deliver with
+its own bot credentials alone.
 
 Preference documents are read with one owner-key normalisation: a legacy bare
-Telegram id (`7430217666`) and its canonical `user:7430217666` name the same
+Telegram id (`555000111`) and its canonical `user:555000111` name the same
 owner, the closed state wins when both are present, and the next write stores
 only the canonical key.

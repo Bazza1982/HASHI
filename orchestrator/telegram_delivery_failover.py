@@ -601,6 +601,10 @@ async def send_runtime_notice(
         or str((configured_owner(name) or {}).get("telegram_bot_fingerprint") or "")
         in blocked_bots
     }
+    # The switch is instance-wide and this entry delivers without a Worker,
+    # so it is read at the instance root instead of per running handle.
+    instance_off = telegram_outbound_blocked(kernel)
+    skipped_for_switch = False
     retry_delay = 5
     try:
         async with asyncio.timeout(15):
@@ -642,7 +646,10 @@ async def send_runtime_notice(
                 tried_tokens.add(token)
                 handle = runtime_map.get(name)
                 display = handle.get_display_name() if handle else name
-                if handle is not None and telegram_outbound_blocked(handle):
+                if instance_off or (
+                    handle is not None and telegram_outbound_blocked(handle)
+                ):
+                    skipped_for_switch = True
                     if name == source_agent:
                         bridge_logger.warning(
                             "Runtime notice attempt: operation=%s kind=%s source=%s "
@@ -726,7 +733,10 @@ async def send_runtime_notice(
         source_agent,
         retry_delay,
     )
-    return {"sent": False, "retry_after": retry_delay}
+    result = {"sent": False, "retry_after": retry_delay}
+    if skipped_for_switch:
+        result["reason"] = "global_telegram_off"
+    return result
 
 
 async def _prepare_warning(
