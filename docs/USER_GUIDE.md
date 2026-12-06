@@ -286,7 +286,7 @@ Choose the action according to what you intend to change.
 |---|---|
 | `/hashideploy` | Prepare the exact source candidate from `origin/main` for the current source instance. A ready receipt means the candidate was prepared. It takes a separate action to load it. |
 | `/reboot min` or `/reboot same` | Adopt qualified Functions for the current Agent Worker. A numeric scope selects a bounded set. |
-| `/reboot max` | Adopt shared Functions and replace the running Agent Workers through the shared handoff. Core and Remote keep their separate lifecycles. |
+| `/reboot max` | Adopt shared Functions and replace the running Agent Workers through the shared handoff. A Remote that is still on older code is restarted afterwards. |
 | `/reboot max delay=30` | Wait up to 30 minutes for the targets to become idle. `/reboot cancel` cancels while the operation is still waiting. |
 | `/reboot max force` | Stop busy targets before cutover. Captured queued work is restored after adoption, and interrupted turns may rerun from the start. Review any effects already produced before using force. |
 | `hashi --instance <name> update --confirm <name>` | Complete a verified source update, including Core and Remote restart, on an eligible source instance. |

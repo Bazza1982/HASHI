@@ -406,6 +406,15 @@ def test_version_names_remote_mismatch_and_reports_unavailable_remote(
     assert remote_commit[:12] in rendered and target_commit[:12] in rendered
     assert "/remote off" in rendered and "/remote on" in rendered
     assert "disconnect" in rendered.lower()
+    # The outdated claim that /reboot max leaves the Remote alone must be gone.
+    assert "separate from /reboot max" not in rendered.lower()
+    assert "/reboot max" in rendered.lower()
+    rendered_zh_cn = render_version_card(mismatch, locale="zh-CN")
+    assert "/reboot max" in rendered_zh_cn
+    assert "不属于 /reboot max" not in rendered_zh_cn
+    rendered_zh_tw = render_version_card(mismatch, locale="zh-TW")
+    assert "/reboot max" in rendered_zh_tw
+    assert "不屬於 /reboot max" not in rendered_zh_tw
 
     remote["provenance"]["commit"] = target_commit
     matching = collect_version_payload(owner, agent_name="akane")
@@ -436,6 +445,69 @@ def test_version_names_remote_mismatch_and_reports_unavailable_remote(
     assert unavailable["state"]["code"] == "component_unverified"
     assert "remote_unavailable" in unavailable["state"]["reasons"]
     assert "Remote" in render_version_card(unavailable, locale="en")
+
+    # The rendered guidance for an unconfirmed Remote must name each command by
+    # its own purpose in every language, not just contain the command names.
+    root = Path(__file__).resolve().parents[1]
+    for locale in ("en", "zh-CN", "zh-TW"):
+        strings = json.loads(
+            (root / "locales" / "runtime" / f"{locale}.json").read_text(encoding="utf-8")
+        )["strings"]
+        card = render_version_card(unavailable, locale=locale)
+        assert strings["version.issue.remote_check"] in card, locale
+        line = next(row for row in card.split("\n") if "/remote status" in row)
+        status_at = line.index("/remote status")
+        version_at = line.index("/version")
+        rendered_status_clause = line[status_at:version_at]
+        state_words = {"en": ("running", "reachable", "status"),
+                       "zh-CN": ("状态",), "zh-TW": ("狀態",)}[locale]
+        version_words = ("version",) if locale == "en" else ("版本",)
+        assert any(word in rendered_status_clause for word in state_words), (
+            locale, rendered_status_clause)
+        assert not any(
+            word in rendered_status_clause for word in version_words), (
+            locale, rendered_status_clause)
+
+
+def test_remote_update_guidance_agrees_with_the_reboot_follow_up() -> None:
+    root = Path(__file__).resolve().parents[1]
+    banned = (
+        "separate from /reboot max",
+        "不属于 /reboot max",
+        "不屬於 /reboot max",
+    )
+    for name in ("en", "zh-CN", "zh-TW"):
+        pack = json.loads(
+            (root / "locales" / "runtime" / f"{name}.json").read_text(encoding="utf-8")
+        )
+        strings = pack["strings"]
+        update = strings["version.issue.remote_update"]
+        check = strings["version.issue.remote_check"]
+        for value in (update, check):
+            for phrase in banned:
+                assert phrase not in value, (name, phrase)
+        # /reboot max restarts a stale Remote itself, so the guidance must say so
+        # and keep the manual fallback for a Remote started outside it.
+        assert "/reboot max" in update, name
+        assert "/remote off" in update and "/remote on" in update, name
+        assert "/remote status" in check, name
+        assert "/version" in check, name
+        # Each command must be described by its own purpose: /remote status shows
+        # whether the Remote is running (its card renders state, instance, API and
+        # peers, never a version), and /version is the one that reports the version.
+        status_at = check.index("/remote status")
+        version_at = check.index("/version")
+        assert status_at < version_at, (name, check)
+        status_clause = check[status_at:version_at]
+        version_clause = check[version_at:]
+        state_words = {"en": ("running", "reachable", "status"),
+                       "zh-CN": ("状态",), "zh-TW": ("狀態",)}[name]
+        version_words = ("version",) if name == "en" else ("版本",)
+        assert any(word in status_clause for word in state_words), (name, status_clause)
+        assert not any(word in status_clause for word in version_words), (name, status_clause)
+        assert any(word in version_clause for word in version_words), (name, version_clause)
+        scope = strings["reboot.notice.remote_scope"]
+        assert any(word in scope for word in ("follows", "跟随", "跟隨")), name
 
 
 def test_version_requires_live_matching_remote_health(tmp_path: Path, monkeypatch) -> None:
