@@ -20,8 +20,8 @@
 - [Nagare developer install](#nagare-core-developer-install)
 
 Check [release and package selection](RELEASES.md) before choosing an archive
-or npm version. The development checkout is the v6 source candidate, not an
-npm or installer publication. Read the [v6 recovery notes](RELEASE_NOTES_v6.0.0-alpha.1.md)
+or npm version. The development checkout is the v6 Beta source, not an
+npm or installer publication. Read the [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md)
 and [migration guide](MIGRATION_AND_RETIREMENTS.md) before replacing an existing
 installation.
 

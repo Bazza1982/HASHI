@@ -10,8 +10,10 @@ Core generation, functional generation, and maintenance revision.
 
 ## [Unreleased]
 
-Target source candidate: **v6.0.0-alpha.1** (Python **6.0.0a1**).
-This section describes prepared source, not a published tag or installer.
+Target source candidate: **v6.0.0-beta.1** (Python **6.0.0b1**).
+Local-first HASHI advances to Beta based on stable internal testing reported by
+its owner. This section describes prepared source, not a published tag or
+installer. See the [v6 Beta notes](docs/RELEASE_NOTES_v6.0.0-beta.1.md).
 
 ### HERV3 OpenRouter batch path
 

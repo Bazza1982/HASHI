@@ -1,6 +1,6 @@
 # HASHI migration and retired features
 
-This page describes the v6.0.0-alpha.1 source on `main`. Check the exact
+This page describes the v6 source line on `main`. Check the exact
 program and Worker versions on the instance before applying it. Published
 packages and older deployments may still expose the previous features.
 
