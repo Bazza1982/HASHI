@@ -230,8 +230,11 @@ async def test_legacy_hidden_request_is_admitted_as_visible(tmp_path, monkeypatc
         "protocol:reply": "hchat",
         "hchat-reply:peer": "hchat",
         "api": "api",
-        "handoff": "telegram",
-        "browser:headless": "telegram",
+        # Since #342 an explicit frontend Session surface (workbench) outranks
+        # the borrowed Telegram chat id, so these two Workbench ingresses are
+        # not reported as Telegram.
+        "handoff": "api",
+        "browser:headless": "api",
         "tui": "tui",
     }[source]
     assert item.request_metadata["message_context_snapshot"]["message_source"][

@@ -169,11 +169,13 @@ class HLIOnDemandToolViewTests(unittest.TestCase):
         payload = backend._build_payload(
             [{"role": "user", "content": "hi"}], use_streaming=True)
         names = {item["function"]["name"] for item in payload.get("tools", [])}
-        # The shared starter includes writing when authorised; other schemas
-        # are still revealed on demand.
+        # The shared starter includes writing when authorised, plus the daily
+        # "look around" tools (list/search/read logs) that #359 made available
+        # out of the box; everything else is still revealed on demand.
         self.assertEqual(names, {
             "tool_find", "file_read", "file_write", "shell",
             "ask_user", "get_user_answer",
+            "file_list", "file_search", "log_query",
         })
 
 
@@ -207,7 +209,12 @@ class HLIOnDemandRealRegistryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("tool_find", before)
                 self.assertIn("file_write", before)
                 self.assertNotIn("workspace_inspect", before)
-                self.assertLessEqual(len(before), 12)
+                # #359 grew the starter set to the 19 daily tools; the contract
+                # is "a compact starter, never the whole registry", so compare
+                # against the registry size instead of a fixed count.
+                self.assertLess(
+                    len(before), len(registry.get_tool_definitions(tiers=None))
+                )
                 result = await backend.tool_registry.execute(
                     "tool_find", {"names": ["workspace_inspect"]}, "find",
                 )
