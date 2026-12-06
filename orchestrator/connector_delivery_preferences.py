@@ -40,6 +40,13 @@ def _empty_state() -> dict[str, Any]:
     return {"schema_version": 1, "revision": 0, "owners": {}}
 
 
+def canonical_owner_id(owner_id: Any) -> str:
+    """Return the canonical owner key: a bare Telegram id names ``user:<id>``."""
+
+    owner = str(owner_id).strip()
+    return f"user:{owner}" if owner.isdigit() else owner
+
+
 def _normalize_state(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict) or raw.get("schema_version") != 1:
         raise ValueError("unsupported frontend delivery preference document")
@@ -50,10 +57,15 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
     normalized: dict[str, Any] = _empty_state()
     normalized["revision"] = revision
     for owner, owner_value in owners.items():
-        owner_id = str(owner).strip()
+        owner_id = canonical_owner_id(owner)
         if not owner_id or not isinstance(owner_value, dict):
             raise ValueError("invalid owner delivery preferences")
         connectors = owner_value.get("connectors")
+        if connectors is None and owner_value and all(
+            type(value) is bool for value in owner_value.values()
+        ):
+            # Legacy Workbench shape: {"mirror": true} spoke about Telegram.
+            connectors = {"telegram": dict(owner_value)}
         if not isinstance(connectors, dict):
             raise ValueError("invalid connector delivery preferences")
         normalized_connectors: dict[str, dict[str, bool]] = {}
@@ -87,7 +99,30 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
                     normalized_entries[name] = changed_at
                 normalized_revisions[connector] = normalized_entries
             normalized_owner["preference_revisions"] = normalized_revisions
-        normalized["owners"][owner_id] = normalized_owner
+        existing = normalized["owners"].get(owner_id)
+        if existing is None:
+            normalized["owners"][owner_id] = normalized_owner
+            continue
+        # A legacy bare Telegram id and its ``user:<id>`` key name the same
+        # owner.  The closed state wins so a stale leftover can never re-open a
+        # switch that was turned off; the later preference revision is kept.
+        for connector, preferences in normalized_owner["connectors"].items():
+            target = existing["connectors"].setdefault(connector, {})
+            for preference, value in preferences.items():
+                target[preference] = (
+                    value
+                    if preference not in target
+                    else bool(target[preference]) and bool(value)
+                )
+        for connector, entries in normalized_owner.get("preference_revisions", {}).items():
+            revisions = existing.setdefault("preference_revisions", {}).setdefault(
+                connector, {}
+            )
+            for preference, changed_at in entries.items():
+                current = revisions.get(preference)
+                revisions[preference] = (
+                    changed_at if current is None else max(current, changed_at)
+                )
     return normalized
 
 
@@ -139,7 +174,7 @@ def get_connector_preference(
 ) -> bool:
     try:
         state = load_preferences(bridge_home)
-        owner = state["owners"].get(str(owner_id).strip(), {})
+        owner = state["owners"].get(canonical_owner_id(owner_id), {})
         connector = owner.get("connectors", {}).get(str(connector_id).strip().casefold(), {})
         value = connector.get(str(preference).strip().casefold(), default)
         return value if type(value) is bool else default
@@ -164,7 +199,7 @@ def get_connector_preference_snapshot(
     """
     try:
         state = load_preferences(bridge_home)
-        owner = state["owners"].get(str(owner_id).strip(), {})
+        owner = state["owners"].get(canonical_owner_id(owner_id), {})
         connector_id = str(connector_id).strip().casefold()
         preference = str(preference).strip().casefold()
         value = owner.get("connectors", {}).get(connector_id, {}).get(preference, default)
@@ -241,7 +276,7 @@ def set_connector_preference(
     preference: str,
     enabled: bool,
 ) -> dict[str, Any]:
-    owner = str(owner_id).strip()
+    owner = canonical_owner_id(owner_id)
     connector = str(connector_id).strip().casefold()
     key = str(preference).strip().casefold()
     if not owner:
@@ -271,6 +306,7 @@ def set_connector_preference(
 
 __all__ = [
     "DEFAULT_MIRROR",
+    "canonical_owner_id",
     "INSTANCE_SCOPE_OWNER",
     "LEGACY_STATE_FILENAME",
     "STATE_FILENAME",

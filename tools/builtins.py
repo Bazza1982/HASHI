@@ -2052,6 +2052,14 @@ async def execute_telegram_send(
     runtime = context.get("_runtime")
     if runtime is None or not callable(getattr(runtime, "send_long_message", None)):
         return "Error: standard Frontend Connector runtime is unavailable"
+    from orchestrator.telegram_outbound_gate import (
+        BLOCKED_BY_GLOBAL_OFF,
+        BLOCKED_MESSAGE,
+        telegram_outbound_blocked,
+    )
+
+    if telegram_outbound_blocked(runtime):
+        return f"{BLOCKED_MESSAGE} ({BLOCKED_BY_GLOBAL_OFF})"
     request_id = str(context.get("request_id") or "").strip()
     stable_call = str(tool_call_id or "").strip()
     if not request_id:
@@ -2135,6 +2143,14 @@ async def execute_telegram_send_file(
     if runtime is None:
         return "Error: standard Frontend Connector runtime is unavailable"
     scoped_route = {}
+    from orchestrator.telegram_outbound_gate import (
+        BLOCKED_BY_GLOBAL_OFF,
+        BLOCKED_MESSAGE,
+        telegram_outbound_blocked,
+    )
+
+    if telegram_outbound_blocked(runtime):
+        return f"{BLOCKED_MESSAGE} ({BLOCKED_BY_GLOBAL_OFF})"
     scoped_owner = str(context.get("owner_id") or "")
     if scoped_owner.startswith("telegram-user:"):
         from orchestrator.telegram_actor_scope import delivery_allowed

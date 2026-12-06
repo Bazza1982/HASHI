@@ -1403,6 +1403,24 @@ async def dispatch_claimed_telegram_event(
         )
         return 0.0, 0
 
+    from orchestrator.telegram_outbound_gate import (
+        BLOCKED_BY_GLOBAL_OFF,
+        telegram_dispatch_blocked,
+    )
+
+    if telegram_dispatch_blocked(runtime, frontend_owner_id):
+        # A real Telegram conversation keeps its reply (the switch stops mirrors
+        # and notifications, not an answer to the person's own message).  Any
+        # other claimed Event keeps its in-instance record and is suppressed
+        # exactly like the safety silence above.
+        await run_database_work(store.complete_delivery_outbox,
+            outbox_id=str(claim["outbox_id"]),
+            lease_token=str(claim["lease_token"]),
+            status="suppressed",
+            error_code=BLOCKED_BY_GLOBAL_OFF,
+        )
+        return 0.0, 0
+
     if not delivery_allowed(
         runtime, owner_id=frontend_owner_id, chat_id=chat_id,
         explicit_recipient=explicit_telegram_purpose(purpose),
@@ -1739,6 +1757,56 @@ async def dispatch_claimed_telegram_event(
         raise
 
 
+def _record_gate_outcome(outcome: dict[str, Any] | None, reason: str) -> None:
+    """Tell a caller that the instance switch stopped this send."""
+
+    if outcome is None:
+        return
+    outcome["status"] = "suppressed"
+    outcome["reason"] = reason
+
+
+def _suppress_published_event(
+    runtime: Any,
+    publication: Mapping[str, Any],
+    endpoint_id: str,
+    *,
+    error_code: str,
+) -> None:
+    """Complete a published Event as suppressed so no replay delivers it."""
+
+    store = getattr(runtime, "session_store", None)
+    if store is None:
+        return
+    try:
+        claims = store.claim_delivery_outbox(
+            session_id=str(publication["session_id"]),
+            owner_id=str(publication["owner_id"]),
+            worker_id=(
+                f"fc-telegram-long-{getattr(runtime, 'name', 'agent')}-{uuid4().hex}"
+            ),
+            event_id=str(publication["delivery_event_id"]),
+            connector_id="telegram",
+            endpoint_id=endpoint_id,
+            limit=1,
+        )
+        for claim in claims:
+            store.complete_delivery_outbox(
+                outbox_id=str(claim["outbox_id"]),
+                lease_token=str(claim["lease_token"]),
+                status="suppressed",
+                error_code=error_code,
+            )
+    except Exception as error:
+        logger = getattr(runtime, "logger", None)
+        if logger is not None:
+            logger.warning(
+                "Frontend outbox suppression failed for %s (%s)",
+                publication.get("delivery_event_id"),
+                type(error).__name__,
+            )
+
+
 async def send_long_message(
     runtime: Any,
     *,
@@ -1756,6 +1824,7 @@ async def send_long_message(
     reply_markup: Any = None,
     include_canonical_text: bool = True,
     publication_key: str | None = None,
+    outcome: dict[str, Any] | None = None,
 ):
     """Send through Telegram, fencing canonical Run output with its FC outbox.
 
@@ -1765,13 +1834,27 @@ async def send_long_message(
     delivery of one finished Run could never be claimed again.
     """
 
-    if (
+    from orchestrator.telegram_outbound_gate import (
+        BLOCKED_BY_GLOBAL_OFF,
+        telegram_outbound_blocked,
+    )
+
+    blocked = telegram_outbound_blocked(runtime)
+    publishes = bool(
         not frontend_outbox
         and request_id
         and not frontend_event_id
         and purpose != "response_continuation"
         and getattr(runtime, "session_store", None) is not None
-    ):
+    )
+    if blocked and not publishes:
+        # The caller owns the Event for this shape (or the text is a
+        # continuation), so there is no publication of ours to keep here;
+        # only the external effect stops.
+        _record_gate_outcome(outcome, BLOCKED_BY_GLOBAL_OFF)
+        return 0.0, 0
+
+    if publishes:
         from orchestrator.admin_local_testing import capture_local_command_output
 
         if await capture_local_command_output(
@@ -1854,6 +1937,18 @@ async def send_long_message(
             ingress_transport="telegram",
             channel_key=str(chat_id),
         )
+        if blocked:
+            # The switch stops the Telegram effect, not the record: the message
+            # keeps its place in this instance and its published Event is
+            # completed as suppressed, so a later replay cannot deliver it.
+            _suppress_published_event(
+                runtime,
+                publication,
+                endpoint_id,
+                error_code=BLOCKED_BY_GLOBAL_OFF,
+            )
+            _record_gate_outcome(outcome, BLOCKED_BY_GLOBAL_OFF)
+            return 0.0, 0
         if not runtime.telegram_connected:
             # The publication and its frozen outbox already exist. Do not
             # claim an external effect until this connector can actually send.
