@@ -678,6 +678,7 @@ async def send_runtime_notice(
                     else None
                 )
                 transport = "ingress" if active_bot is not None else "fresh_bot"
+                switched_off = False
                 try:
                     async with asyncio.timeout(5):
                         payload = {
@@ -690,7 +691,26 @@ async def send_runtime_notice(
                             message = await active_bot.send_message(**payload)
                         else:
                             async with Bot(token) as bot:
-                                message = await bot.send_message(**payload)
+                                # Connecting a bot is asynchronous.  The person can
+                                # turn Telegram off while it connects, so the
+                                # instance switch is read once more after the
+                                # handshake and before anything is sent.
+                                if telegram_state_root_blocked(state_root):
+                                    switched_off = True
+                                else:
+                                    message = await bot.send_message(**payload)
+                    if switched_off:
+                        skipped_for_switch = True
+                        if name == source_agent:
+                            bridge_logger.warning(
+                                "Runtime notice attempt: operation=%s kind=%s source=%s "
+                                "candidate=%s result=skipped reason=global_telegram_off",
+                                operation_id,
+                                notice_kind,
+                                source_agent,
+                                name,
+                            )
+                        continue
                     bridge_logger.info(
                         "Runtime notice attempt: operation=%s kind=%s source=%s "
                         "candidate=%s via=%s result=sent message_id=%s",

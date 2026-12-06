@@ -89,7 +89,10 @@ The failover runtime notice reads the same switch at the instance root, so it is
 stopped both when a Worker happens to be running and when it would deliver with
 its own bot credentials alone. It reads the switch again before each candidate
 actually sends, because a fallback attempt can start minutes after the
-first one and the person may have turned Telegram off in between.
+first one and the person may have turned Telegram off in between. A candidate
+that has to connect a fresh bot reads the switch once more after that connection
+is established and before anything is sent: the handshake takes time of its own,
+and the switch can be turned off while it happens.
 
 Preference documents are read with one owner-key normalisation: a legacy bare
 Telegram id (`555000111`) and its canonical `user:555000111` name the same

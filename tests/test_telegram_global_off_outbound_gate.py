@@ -453,6 +453,68 @@ async def test_a_suppressed_background_notice_is_not_recorded_as_delivered():
     assert BLOCKED_BY_GLOBAL_OFF in notification["delivery_errors"]
 
 @pytest.mark.asyncio
+async def test_the_switch_is_read_after_a_fresh_bot_connects(tmp_path, monkeypatch):
+    """A fresh bot that connects while Telegram goes off must not send.
+
+    This entry delivers without a Worker, and a fresh bot's connection is
+    asynchronous: the person can run /telegram off global during that handshake,
+    so the instance switch is read once more after it and before the send.
+    """
+
+    sent: list[dict] = []
+
+    class ConnectingBot:
+        def __init__(self, token):
+            self.token = token
+
+        async def __aenter__(self):
+            # The person switches Telegram off while the bot is connecting.
+            _write_instance(tmp_path, mirror=False)
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def send_message(self, **kwargs):
+            sent.append(kwargs)
+            return NS(message_id=24)
+
+    monkeypatch.setattr("telegram.Bot", ConnectingBot)
+    from orchestrator import telegram_delivery_failover as failover
+
+    config = {
+        "global": {"instance_id": "HASHI2"},
+        "agents": [
+            {
+                "name": "source",
+                "telegram_token_key": "s",
+                "agent_lifecycle_id": "1" * 32,
+            }
+        ],
+    }
+    kernel = _notice_kernel(tmp_path, config)
+    kernel.secrets = {"s": "source-test-token"}
+    _write_instance(tmp_path, mirror=True)
+
+    result = await failover.send_runtime_notice(
+        kernel,
+        source_agent="source",
+        operation_id="notice-connect-switch-flip",
+        notice_kind="final",
+        chat_id=-42,
+        thread_id=None,
+        render_text=lambda name, display: "notice",
+    )
+
+    assert sent == [], (
+        "a fresh bot that connected while Telegram was being switched off must "
+        "read the switch again instead of sending"
+    )
+    assert result["sent"] is False
+    assert result.get("reason") == "global_telegram_off"
+
+
+@pytest.mark.asyncio
 async def test_the_switch_is_read_again_before_the_fallback_candidate_sends(
     tmp_path, monkeypatch
 ):
