@@ -451,3 +451,73 @@ async def test_a_suppressed_background_notice_is_not_recorded_as_delivered():
     assert notification["delivered"] is False
     assert notification["delivery_suppressed_reason"] == BLOCKED_BY_GLOBAL_OFF
     assert BLOCKED_BY_GLOBAL_OFF in notification["delivery_errors"]
+
+@pytest.mark.asyncio
+async def test_the_switch_is_read_again_before_the_fallback_candidate_sends(
+    tmp_path, monkeypatch
+):
+    """Turning Telegram off during the first attempt must stop the fallback.
+
+    The switch is instance-wide and this notice path delivers without any
+    Worker, so the only place that can notice a mid-failover change is the read
+    taken just before each candidate actually sends.
+    """
+
+    attempts: list[str] = []
+
+    class FailoverBot:
+        def __init__(self, token):
+            self.token = token
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def send_message(self, **kwargs):
+            attempts.append(self.token)
+            if self.token == "source-test-token":
+                # The person runs /telegram off global while this attempt fails.
+                _write_instance(tmp_path, mirror=False)
+                raise RuntimeError("network gone")
+            return NS(message_id=23)
+
+    monkeypatch.setattr("telegram.Bot", FailoverBot)
+    from orchestrator import telegram_delivery_failover as failover
+
+    config = {
+        "global": {"instance_id": "HASHI2"},
+        "agents": [
+            {
+                "name": "source",
+                "telegram_token_key": "s",
+                "agent_lifecycle_id": "1" * 32,
+            },
+            {
+                "name": "backup",
+                "telegram_token_key": "b",
+                "agent_lifecycle_id": "2" * 32,
+            },
+        ],
+    }
+    kernel = _notice_kernel(tmp_path, config)
+    kernel.secrets = {"s": "source-test-token", "b": "backup-test-token"}
+    _write_instance(tmp_path, mirror=True)
+
+    result = await failover.send_runtime_notice(
+        kernel,
+        source_agent="source",
+        operation_id="notice-switch-flip",
+        notice_kind="final",
+        chat_id=-42,
+        thread_id=None,
+        render_text=lambda name, display: "notice",
+    )
+
+    assert attempts == ["source-test-token"], (
+        "the fallback candidate must read the switch again instead of reusing "
+        "the value read before the first attempt"
+    )
+    assert result["sent"] is False
+    assert result.get("reason") == "global_telegram_off"

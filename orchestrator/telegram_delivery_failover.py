@@ -19,7 +19,11 @@ from orchestrator.telegram_delivery_errors import (
     TelegramRateLimitRecoveryError,
     classify_telegram_delivery_error,
 )
-from orchestrator.telegram_outbound_gate import telegram_outbound_blocked
+from orchestrator.telegram_outbound_gate import (
+    telegram_outbound_blocked,
+    telegram_state_root,
+    telegram_state_root_blocked,
+)
 
 from orchestrator.telegram_delivery_state import (
     DeliveryStateError,
@@ -601,9 +605,12 @@ async def send_runtime_notice(
         or str((configured_owner(name) or {}).get("telegram_bot_fingerprint") or "")
         in blocked_bots
     }
-    # The switch is instance-wide and this entry delivers without a Worker,
-    # so it is read at the instance root instead of per running handle.
-    instance_off = telegram_outbound_blocked(kernel)
+    # The switch is instance-wide and this entry delivers without a Worker, so
+    # it is read at the instance root.  It is read again before every candidate
+    # actually sends: the person can turn Telegram off while an earlier
+    # candidate is still failing over, and with no Worker there is no handle
+    # that would notice the change.
+    state_root = telegram_state_root(kernel)
     skipped_for_switch = False
     retry_delay = 5
     try:
@@ -646,7 +653,7 @@ async def send_runtime_notice(
                 tried_tokens.add(token)
                 handle = runtime_map.get(name)
                 display = handle.get_display_name() if handle else name
-                if instance_off or (
+                if telegram_state_root_blocked(state_root) or (
                     handle is not None and telegram_outbound_blocked(handle)
                 ):
                     skipped_for_switch = True
