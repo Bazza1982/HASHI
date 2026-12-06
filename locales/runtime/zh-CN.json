@@ -3240,7 +3240,7 @@
     "version.issue.package_dirty": "打包源码记录了未提交改动。",
     "version.issue.package_status_unknown": "打包源码是否干净无法核实。",
     "version.issue.remote_update": "/reboot max 会自动跟随重启仍在旧代码上的 Remote；已停止或已是最新的 Remote 不会被改动。若 Remote 是通过外部重启服务等旁路启动、未走 /reboot max，或自动跟随未完成，可再运行 /reboot max，或在不依赖 Remote 的本机渠道依次执行 /remote off、/remote on 手动对齐，再运行 /version 查看；期间直连／局域网和 Exchange 会短暂中断。",
-    "version.issue.remote_check": "请在本机渠道使用 /remote status 查看 Remote 实际运行的版本，再运行 /version 核对。",
+    "version.issue.remote_check": "请在本机渠道使用 /remote status 检查 Remote 的运行状态，再运行 /version 核对它实际运行的版本。",
     "version.state.provenance_unavailable": "运行版本来源不可验证",
     "version.state.source_dirty": "源码有未提交更改，无法确认已经启用",
     "version.state.packaged_release": "正在运行的打包构建已验证",

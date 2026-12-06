@@ -446,6 +446,28 @@ def test_version_names_remote_mismatch_and_reports_unavailable_remote(
     assert "remote_unavailable" in unavailable["state"]["reasons"]
     assert "Remote" in render_version_card(unavailable, locale="en")
 
+    # The rendered guidance for an unconfirmed Remote must name each command by
+    # its own purpose in every language, not just contain the command names.
+    root = Path(__file__).resolve().parents[1]
+    for locale in ("en", "zh-CN", "zh-TW"):
+        strings = json.loads(
+            (root / "locales" / "runtime" / f"{locale}.json").read_text(encoding="utf-8")
+        )["strings"]
+        card = render_version_card(unavailable, locale=locale)
+        assert strings["version.issue.remote_check"] in card, locale
+        line = next(row for row in card.split("\n") if "/remote status" in row)
+        status_at = line.index("/remote status")
+        version_at = line.index("/version")
+        rendered_status_clause = line[status_at:version_at]
+        state_words = {"en": ("running", "reachable", "status"),
+                       "zh-CN": ("状态",), "zh-TW": ("狀態",)}[locale]
+        version_words = ("version",) if locale == "en" else ("版本",)
+        assert any(word in rendered_status_clause for word in state_words), (
+            locale, rendered_status_clause)
+        assert not any(
+            word in rendered_status_clause for word in version_words), (
+            locale, rendered_status_clause)
+
 
 def test_remote_update_guidance_agrees_with_the_reboot_follow_up() -> None:
     root = Path(__file__).resolve().parents[1]
@@ -470,6 +492,20 @@ def test_remote_update_guidance_agrees_with_the_reboot_follow_up() -> None:
         assert "/remote off" in update and "/remote on" in update, name
         assert "/remote status" in check, name
         assert "/version" in check, name
+        # Each command must be described by its own purpose: /remote status shows
+        # whether the Remote is running (its card renders state, instance, API and
+        # peers, never a version), and /version is the one that reports the version.
+        status_at = check.index("/remote status")
+        version_at = check.index("/version")
+        assert status_at < version_at, (name, check)
+        status_clause = check[status_at:version_at]
+        version_clause = check[version_at:]
+        state_words = {"en": ("running", "reachable", "status"),
+                       "zh-CN": ("状态",), "zh-TW": ("狀態",)}[name]
+        version_words = ("version",) if name == "en" else ("版本",)
+        assert any(word in status_clause for word in state_words), (name, status_clause)
+        assert not any(word in status_clause for word in version_words), (name, status_clause)
+        assert any(word in version_clause for word in version_words), (name, version_clause)
         scope = strings["reboot.notice.remote_scope"]
         assert any(word in scope for word in ("follows", "跟随", "跟隨")), name
 
