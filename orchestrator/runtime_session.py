@@ -1413,6 +1413,7 @@ def record_kernel_presentation_notice(
     origin: Mapping[str, Any] | None = None,
     recovery_category: str = "command_result",
     original_at: float | None = None,
+    message_kind: str | None = None,
 ) -> dict[str, Any] | None:
     """Persist a delivered lifecycle notice even while its Worker is replaced."""
 
@@ -1431,6 +1432,11 @@ def record_kernel_presentation_notice(
             recovery = {"category": recovery_category}
             if original_at is not None:
                 recovery["original_at"] = datetime.fromtimestamp(original_at, timezone.utc).isoformat()
+            message_context = {"delivery_recovery": recovery}
+            if message_kind:
+                # A rendered receipt is HASHI's own status line, not the
+                # relayed agent's answer; label it at the publisher.
+                message_context["kind"] = message_kind
             return publish_frontend_message(
                 SimpleNamespace(global_config=config, session_store=store, name=agent_id),
                 role="assistant", text=text, source="frontend.runtime_notice",
@@ -1441,7 +1447,7 @@ def record_kernel_presentation_notice(
                 expected_context_generation=origin.get("context_generation"),
                 frozen_delivery_route=origin.get("delivery_route"),
                 content_format=content_format, presentation_channel="notification",
-                message_context={"delivery_recovery": recovery},
+                message_context=message_context,
             )
         session = store.resolve_primary_session(
             owner_id=resolved_owner,
