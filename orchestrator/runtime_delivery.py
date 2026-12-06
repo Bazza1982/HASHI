@@ -1403,6 +1403,24 @@ async def dispatch_claimed_telegram_event(
         )
         return 0.0, 0
 
+    from orchestrator.telegram_outbound_gate import (
+        BLOCKED_BY_GLOBAL_OFF,
+        telegram_dispatch_blocked,
+    )
+
+    if telegram_dispatch_blocked(runtime, frontend_owner_id):
+        # A real Telegram conversation keeps its reply (the switch stops mirrors
+        # and notifications, not an answer to the person's own message).  Any
+        # other claimed Event keeps its in-instance record and is suppressed
+        # exactly like the safety silence above.
+        await run_database_work(store.complete_delivery_outbox,
+            outbox_id=str(claim["outbox_id"]),
+            lease_token=str(claim["lease_token"]),
+            status="suppressed",
+            error_code=BLOCKED_BY_GLOBAL_OFF,
+        )
+        return 0.0, 0
+
     if not delivery_allowed(
         runtime, owner_id=frontend_owner_id, chat_id=chat_id,
         explicit_recipient=explicit_telegram_purpose(purpose),
@@ -1764,6 +1782,14 @@ async def send_long_message(
     publication is bound to request, purpose and text, so a second identical
     delivery of one finished Run could never be claimed again.
     """
+
+    from orchestrator.telegram_outbound_gate import telegram_outbound_blocked
+
+    if telegram_outbound_blocked(runtime):
+        # The instance switch stops every Telegram mirror and notification.  The
+        # text keeps its in-instance record (transcript / tool result); only the
+        # external effect is skipped.
+        return 0.0, 0
 
     if (
         not frontend_outbox

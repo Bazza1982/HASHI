@@ -64,3 +64,25 @@ The notification provider module is a Function generation foundation dependency.
 targeted `/reboot min` and full `/reboot max` validate that the current
 three-mode helpers, purpose-aware delivery policy, and `/notify` command are
 loaded before accepting the refreshed runtime.
+
+## What `/telegram off global` covers
+
+The instance switch is one outbound gate, not a pipeline flag. While it is off,
+every path that would push a copy into Telegram stops:
+
+- long-message sends (`send_long_message`), which covers the explicit-send tools,
+  background-job notices and command output;
+- claimed Event dispatch for any owner that is not a real Telegram conversation;
+- the failover runtime notice.
+
+A reply to a Telegram conversation (`telegram-user:<id>`) still answers the
+person who wrote in, and the safety silence remains the hard cut above the switch.
+The in-instance record of a suppressed message is kept: the transcript, the
+outbox Event and the tool result are unaffected, and
+`execute_telegram_send` / `execute_telegram_send_file` report
+`blocked_by_global_telegram_off` instead of claiming a send.
+
+Preference documents are read with one owner-key normalisation: a legacy bare
+Telegram id (`7430217666`) and its canonical `user:7430217666` name the same
+owner, the closed state wins when both are present, and the next write stores
+only the canonical key.

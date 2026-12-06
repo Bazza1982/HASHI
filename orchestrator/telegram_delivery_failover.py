@@ -19,6 +19,8 @@ from orchestrator.telegram_delivery_errors import (
     TelegramRateLimitRecoveryError,
     classify_telegram_delivery_error,
 )
+from orchestrator.telegram_outbound_gate import telegram_outbound_blocked
+
 from orchestrator.telegram_delivery_state import (
     DeliveryStateError,
     mutate_state,
@@ -640,6 +642,17 @@ async def send_runtime_notice(
                 tried_tokens.add(token)
                 handle = runtime_map.get(name)
                 display = handle.get_display_name() if handle else name
+                if handle is not None and telegram_outbound_blocked(handle):
+                    if name == source_agent:
+                        bridge_logger.warning(
+                            "Runtime notice attempt: operation=%s kind=%s source=%s "
+                            "candidate=%s result=skipped reason=global_telegram_off",
+                            operation_id,
+                            notice_kind,
+                            source_agent,
+                            name,
+                        )
+                    continue
                 ingress = ingresses.get(name)
                 active_bot = (
                     getattr(ingress, "bot", None)
