@@ -406,6 +406,15 @@ def test_version_names_remote_mismatch_and_reports_unavailable_remote(
     assert remote_commit[:12] in rendered and target_commit[:12] in rendered
     assert "/remote off" in rendered and "/remote on" in rendered
     assert "disconnect" in rendered.lower()
+    # The outdated claim that /reboot max leaves the Remote alone must be gone.
+    assert "separate from /reboot max" not in rendered.lower()
+    assert "/reboot max" in rendered.lower()
+    rendered_zh_cn = render_version_card(mismatch, locale="zh-CN")
+    assert "/reboot max" in rendered_zh_cn
+    assert "不属于 /reboot max" not in rendered_zh_cn
+    rendered_zh_tw = render_version_card(mismatch, locale="zh-TW")
+    assert "/reboot max" in rendered_zh_tw
+    assert "不屬於 /reboot max" not in rendered_zh_tw
 
     remote["provenance"]["commit"] = target_commit
     matching = collect_version_payload(owner, agent_name="akane")
@@ -436,6 +445,33 @@ def test_version_names_remote_mismatch_and_reports_unavailable_remote(
     assert unavailable["state"]["code"] == "component_unverified"
     assert "remote_unavailable" in unavailable["state"]["reasons"]
     assert "Remote" in render_version_card(unavailable, locale="en")
+
+
+def test_remote_update_guidance_agrees_with_the_reboot_follow_up() -> None:
+    root = Path(__file__).resolve().parents[1]
+    banned = (
+        "separate from /reboot max",
+        "不属于 /reboot max",
+        "不屬於 /reboot max",
+    )
+    for name in ("en", "zh-CN", "zh-TW"):
+        pack = json.loads(
+            (root / "locales" / "runtime" / f"{name}.json").read_text(encoding="utf-8")
+        )
+        strings = pack["strings"]
+        update = strings["version.issue.remote_update"]
+        check = strings["version.issue.remote_check"]
+        for value in (update, check):
+            for phrase in banned:
+                assert phrase not in value, (name, phrase)
+        # /reboot max restarts a stale Remote itself, so the guidance must say so
+        # and keep the manual fallback for a Remote started outside it.
+        assert "/reboot max" in update, name
+        assert "/remote off" in update and "/remote on" in update, name
+        assert "/remote status" in check, name
+        assert "/version" in check, name
+        scope = strings["reboot.notice.remote_scope"]
+        assert any(word in scope for word in ("follows", "跟随", "跟隨")), name
 
 
 def test_version_requires_live_matching_remote_health(tmp_path: Path, monkeypatch) -> None:
