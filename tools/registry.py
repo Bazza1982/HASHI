@@ -2621,6 +2621,15 @@ class ToolRegistry:
                 return await _windows_dispatch[tool_name](arguments)
             return f"Error: unknown windows tool '{tool_name}'"
 
+        if tool_name.startswith("blackboard_"):
+            from tools.blackboard_tools import execute_blackboard_tool
+
+            return await execute_blackboard_tool(
+                tool_name,
+                arguments,
+                audit_context=self._effective_audit_context(),
+            )
+
         if tool_name.startswith("obsidian_"):
             from tools.obsidian_mcp.client import ObsidianClient
             if self._obsidian is None:
