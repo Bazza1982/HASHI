@@ -382,6 +382,136 @@ def test_gateway_proxy_keeps_generic_requests_on_generic_budget(tmp_path, monkey
     assert captured["timeout"] is None
 
 
+def _admin_command_call(client, token, *, declared: str | None, method: str = "POST"):
+    body = json.dumps({"command": "/hashideploy"}).encode()
+    path = "/workbench/v1/proxy/api/admin/command"
+    headers = {
+        "Content-Type": "application/json",
+        **_signed_headers(token, method=method, path=path, body=body),
+    }
+    if declared is not None:
+        headers[remote_server._WORKBENCH_GATEWAY_BUDGET_HEADER] = declared
+    return client.post(path, content=body, headers=headers)
+
+
+def test_gateway_proxy_gives_a_long_command_the_budget_it_declares(
+    tmp_path, monkeypatch
+):
+    """Workbench waits 120 s for /hashideploy; this hop must not cut it at 30."""
+
+    client, token = _client(tmp_path)
+    captured: dict = {}
+
+    def fake_forward(**kwargs):
+        captured.update(kwargs)
+        return 200, b'{"ok":true,"command_ui_version":1}', {"content-type": "application/json"}
+
+    monkeypatch.setattr(
+        remote_server, "_forward_workbench_gateway_request", fake_forward
+    )
+    response = _admin_command_call(client, token, declared="120000")
+
+    assert response.status_code == 200
+    assert captured["timeout"] == remote_server._WORKBENCH_GATEWAY_MAX_TIMEOUT_SECONDS
+    assert captured["timeout"] > remote_server._workbench_gateway_timeout()
+
+
+def test_gateway_proxy_keeps_an_undeclared_command_on_the_generic_budget(
+    tmp_path, monkeypatch
+):
+    client, token = _client(tmp_path)
+    captured: dict = {}
+
+    def fake_forward(**kwargs):
+        captured.update(kwargs)
+        return 200, b'{"ok":true,"command_ui_version":1}', {"content-type": "application/json"}
+
+    monkeypatch.setattr(
+        remote_server, "_forward_workbench_gateway_request", fake_forward
+    )
+    response = _admin_command_call(client, token, declared=None)
+
+    assert response.status_code == 200
+    assert captured["timeout"] is None
+
+
+def test_gateway_proxy_clamps_and_ignores_bad_budget_declarations(
+    tmp_path, monkeypatch
+):
+    client, token = _client(tmp_path)
+    captured: dict = {}
+
+    def fake_forward(**kwargs):
+        captured.update(kwargs)
+        return 200, b'{"ok":true,"command_ui_version":1}', {"content-type": "application/json"}
+
+    monkeypatch.setattr(
+        remote_server, "_forward_workbench_gateway_request", fake_forward
+    )
+
+    assert _admin_command_call(client, token, declared="900000").status_code == 200
+    assert captured["timeout"] == remote_server._WORKBENCH_GATEWAY_MAX_TIMEOUT_SECONDS
+
+    for bad in ("", "abc", "0", "-5", "12000.5"):
+        captured.clear()
+        assert _admin_command_call(client, token, declared=bad).status_code == 200
+        assert captured["timeout"] is None, bad
+
+
+def test_gateway_proxy_ignores_a_declaration_on_routes_it_does_not_pace(
+    tmp_path, monkeypatch
+):
+    """A declaration buys nothing where this hop owns the budget."""
+
+    client, token = _client(tmp_path)
+    captured: dict = {}
+
+    def fake_forward(**kwargs):
+        captured.update(kwargs)
+        return 200, b'{"ok":true}', {"content-type": "application/json"}
+
+    monkeypatch.setattr(
+        remote_server, "_forward_workbench_gateway_request", fake_forward
+    )
+    body = b'{"name":"phd"}'
+    path = "/workbench/v1/proxy/api/agents"
+    response = client.post(
+        path,
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            **_signed_headers(token, method="POST", path=path, body=body),
+            remote_server._WORKBENCH_GATEWAY_BUDGET_HEADER: "120000",
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured["timeout"] is None
+
+    assert (
+        remote_server._workbench_gateway_declared_timeout(
+            method="GET",
+            api_path="admin/command",
+            request_headers={remote_server._WORKBENCH_GATEWAY_BUDGET_HEADER: "120000"},
+        )
+        is None
+    )
+
+
+def test_gateway_declared_budget_never_reaches_the_loopback_workbench():
+    headers = remote_server._workbench_gateway_upstream_headers(
+        {
+            remote_server._WORKBENCH_GATEWAY_BUDGET_HEADER: "120000",
+            "content-type": "application/json",
+        },
+        preserve_caller_credential=False,
+    )
+
+    assert remote_server._WORKBENCH_GATEWAY_BUDGET_HEADER not in {
+        name.lower() for name in headers
+    }
+
+
 def test_gateway_proxy_rejects_missing_or_wrong_shared_token(tmp_path, monkeypatch):
     client, token = _client(tmp_path, lan_mode=True)
     monkeypatch.setattr(
