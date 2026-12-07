@@ -174,13 +174,38 @@ def _normalise_events(value: Any) -> list[dict[str, Any]]:
             rows.append(event)
     return rows
 
+_STORE_LOCKS: dict[str, threading.Lock] = {}
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+def _store_lock(root: Path) -> threading.Lock:
+    """One lock per board directory, shared by every Store in the process.
+
+    A Tool call and an HTTP request each build their own Store; without a
+    common lock their read-modify-write cycles interleave and one update
+    silently overwrites the other.
+    """
+    try:
+        key = os.path.normcase(str(Path(root).resolve()))
+    except OSError:  # pragma: no cover - an unresolvable root still locks
+        key = os.path.normcase(str(root))
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STORE_LOCKS[key] = lock
+        return lock
+
+
 class BlackboardStore:
     """One JSON document per Blackboard; a new id never reuses a file."""
 
     def __init__(self, root: Path):
         self.root = Path(root)
         self.audio_root = self.root / "audio"
-        self._lock = threading.Lock()
+        # Shared with every other Store over the same directory, so a Tool call
+        # and an HTTP request serialise on one persistence boundary.
+        self._lock = _store_lock(self.root)
 
     def _dir(self, owner: str) -> Path:
         return self.root / _owner_slug(owner)
@@ -381,13 +406,20 @@ class BlackboardStore:
         self.audio_root.mkdir(parents=True, exist_ok=True)
         path = self.audio_path(audio_id)
         if not path.exists():
-            tmp = path.with_suffix(".ogg.tmp")
+            tmp = self.audio_root / f"{audio_id}.ogg.tmp"
             tmp.write_bytes(payload)
             os.replace(tmp, path)
-            (self.audio_root / f"{audio_id}.json").write_text(
+        # The sidecar names the owner and the board the audio belongs to; it is
+        # rewritten whenever it is missing so a playback can always be
+        # attributed instead of being served to whoever guesses the id.
+        sidecar = self.audio_root / f"{audio_id}.json"
+        if not sidecar.exists():
+            tmp = self.audio_root / f"{audio_id}.json.tmp"
+            tmp.write_text(
                 json.dumps(dict(meta), ensure_ascii=False, default=str),
                 encoding="utf-8",
             )
+            os.replace(tmp, sidecar)
         return audio_id
 
     def cached_audio(self, audio_id: str) -> tuple[Path, dict[str, Any]] | None:
@@ -460,8 +492,32 @@ class BlackboardTts:
             "voice": meta.get("voice"),
         }
 
+    @staticmethod
+    def _speaks(asset: Any, wanted: str) -> bool:
+        """Does this asset actually speak the requested language?
+
+        The shared platform may answer in another language on its own; such an
+        asset must not pre-empt the Blackboard's contract voice. An asset that
+        reports no language is trusted rather than discarded.
+        """
+
+        def primary(value: Any) -> str:
+            return str(value or "").strip().casefold().split("-")[0].split("_")[0]
+
+        reported = primary(getattr(asset, "language", None))
+        target = primary(wanted)
+        if not reported or not target:
+            return True
+        return reported == target
+
     async def synthesize(
-        self, *, agent: str, blackboard_id: str, text: Any, language: Any = None
+        self,
+        *,
+        owner: str,
+        agent: str,
+        blackboard_id: str,
+        text: Any,
+        language: Any = None,
     ) -> dict[str, Any]:
         from orchestrator.voice_synthesizer import (
             prepare_spoken_text,
@@ -488,13 +544,19 @@ class BlackboardTts:
             except Exception:  # pragma: no cover - a broken Agent voice state
                 provider = voice = ""
 
-        key = f"{agent}|{lang}|{provider}|{voice}|{spoken}"
+        # The owner and the board are part of the cache key: content-addressed
+        # audio stays attributable to one board, so playback can verify it.
+        key = f"{owner}|{blackboard_id}|{agent}|{lang}|{provider}|{voice}|{spoken}"
         audio_id = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
         async with self._lock(audio_id):
             cached = self.store.cached_audio(audio_id)
             if cached is not None:
                 path, meta = cached
-                result = self._result(audio_id, blackboard_id, meta, path.stat().st_size)
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    size = 0
+                result = self._result(audio_id, blackboard_id, meta, size)
                 result["language"] = result["language"] or lang
                 result["provider"] = result["provider"] or provider
                 result["voice"] = result["voice"] or voice
@@ -502,7 +564,10 @@ class BlackboardTts:
 
             asset = None
             failure = ""
-            if manager is not None:
+            # An Agent voice is used only when the Agent actually selected one.
+            # With no selection the contract voice is Kokoro, not the platform
+            # default, and an answer in another language does not count either.
+            if manager is not None and (provider or voice):
                 try:
                     asset = await manager.synthesize_reply(
                         agent,
@@ -514,6 +579,12 @@ class BlackboardTts:
                     )
                 except Exception as exc:
                     failure = safe_voice_error_detail(exc)[:240]
+                if asset is not None and not self._speaks(asset, lang):
+                    failure = (
+                        f"The Agent voice answered in {getattr(asset, 'language', '?')}"
+                        f" instead of {lang}."
+                    )
+                    asset = None
             if asset is None:
                 asset, failure = await self._fallback(
                     manager=manager,
@@ -541,13 +612,23 @@ class BlackboardTts:
                 }
             effective_provider = str(getattr(asset, "provider", "") or provider)
             meta = {
+                "owner": str(owner),
+                "blackboard_id": str(blackboard_id),
                 "agent": agent,
                 "language": lang,
                 "provider": effective_provider,
                 "voice": voice,
                 "text": spoken,
             }
-            audio_id = self.store.remember_audio(key, payload, meta)
+            try:
+                audio_id = self.store.remember_audio(key, payload, meta)
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "degraded": True,
+                    "code": "tts_cache_unavailable",
+                    "message": safe_voice_error_detail(exc)[:240],
+                }
             return {
                 "ok": True,
                 "degraded": False,
@@ -766,23 +847,44 @@ class BlackboardApi:
                     "message": "Speech synthesis is not available in this build.",
                 }
             )
-        result = await self.tts.synthesize(
-            agent=str(record.get("agent") or ""),
-            blackboard_id=str(record["blackboard_id"]),
-            text=body.get("text") or "",
-            language=body.get("language"),
-        )
+        try:
+            result = await self.tts.synthesize(
+                owner=owner,
+                agent=str(record.get("agent") or ""),
+                blackboard_id=str(record["blackboard_id"]),
+                text=body.get("text") or "",
+                language=body.get("language"),
+            )
+        except Exception as exc:  # the surface degrades, it never 500s
+            result = {
+                "ok": False,
+                "degraded": True,
+                "code": "tts_unavailable",
+                "message": f"{type(exc).__name__}: {exc}"[:240],
+            }
         return web.json_response(result)
 
     async def handle_audio(self, request):
         from aiohttp import web
 
         try:
-            self._owner(request)
+            owner = self._owner(request)
+            # Loading the board first is what makes the id belong to this
+            # caller: a board of another owner is a 404, not a file lookup.
+            record = self.store.load(owner, request.match_info.get("bb_id", ""))
             audio_id = str(request.match_info.get("audio_id") or "")
             if not audio_id.endswith(".ogg"):
                 raise BlackboardError("invalid_audio_id", "unknown audio id", status=404)
-            path = self.store.audio_path(audio_id[: -len(".ogg")])
+            cached = self.store.cached_audio(audio_id[: -len(".ogg")])
+            if cached is None:
+                raise BlackboardError("audio_not_found", "unknown audio id", status=404)
+            path, meta = cached
+            belongs = (
+                str(meta.get("blackboard_id") or "") == str(record["blackboard_id"])
+                and str(meta.get("owner") or "") == owner
+            )
+            if not belongs:
+                raise BlackboardError("audio_not_found", "unknown audio id", status=404)
         except BlackboardError as exc:
             return self.error_response(exc)
         if not path.is_file():
@@ -802,10 +904,14 @@ def register_routes(server) -> BlackboardApi:
     """Attach the Blackboard routes to the existing Backend API listener."""
 
     store = store_for(server.global_config)
+    # The strict entry proves the caller: the runtime admission middleware only
+    # gates the whole listener, and _v1_owner_id alone hands every personal
+    # instance request the configured owner without a credential.
+    owner_for = getattr(server, "_strict_authenticated_owner", None) or server._v1_owner_id
     api = BlackboardApi(
         store=store,
         instance=instance_name(server.global_config),
-        owner_for=server._v1_owner_id,
+        owner_for=owner_for,
         tts=BlackboardTts(store, voice_manager_lookup=_voice_manager_for(server)),
     )
     router = server.app.router
@@ -868,8 +974,14 @@ def tool_context(
     from orchestrator.session_store import SessionStore
 
     agent = str(context.get("agent_name") or "").strip()
-    owner = SessionStore.owner_id_for(global_config)
-    session_id = resolve_session_id(context.get("_runtime"))
+    # A Tool runs inside an admitted Run: use the identity and session that Run
+    # was bound to, so a board created in an activity session is filed there.
+    owner = str(context.get("owner_id") or "").strip() or SessionStore.owner_id_for(
+        global_config
+    )
+    session_id = str(context.get("hashi_session_id") or "").strip() or resolve_session_id(
+        context.get("_runtime")
+    )
     return store_for(global_config), owner, agent, session_id
 
 
