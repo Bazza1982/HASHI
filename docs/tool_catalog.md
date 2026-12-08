@@ -139,7 +139,7 @@ concrete `browser_*` tool *before* the registry admits it, so permission,
 capability availability, audit and dispatch keep operating on the real action.
 The 21 original tools below stay allowed and stay discoverable with
 `tool_find`; existing skills and prompts that name them keep working. The
-measured pack payload is ~3.0k characters (~750 tokens) against ~36k
+measured pack payload is ~3.7k characters (~900 tokens) against ~36k
 characters (~9k tokens) for the full surface.
 
 ### Route binding (`/browser 1` and `/browser 4`)
@@ -150,12 +150,25 @@ connection parameters:
 
 - `/browser 1` (headless): `cdp_url`, `headed`, `browser_target`,
   `handoff_id` and `tab_id` are neither offered in the schemas nor honoured
-  at execution; the standalone headless browser is used.
+  at execution. The route is also honoured by capability discovery and by
+  dispatch: a registered browser Worker (provider `extension` or `embedded`)
+  and the CLI browser gateway both speak for the user's logged-in browser, so
+  route 1 reaches neither of them and the standalone executor never
+  auto-discovers a CDP endpoint nor falls back to the extension bridge. When
+  the standalone executor (Playwright) is not installed the route reports
+  `headless_executor_not_installed` and refuses; it never borrows a session.
 - `/browser 4` (extension bridge): when exactly one browser is connected it is
-  selected automatically; an explicit `browser_target` (Chrome/Edge) is kept.
-  With several connected, nothing is invented and the Worker keeps its own
-  default selection.
+  selected automatically; an explicit `browser_target` (Chrome/Edge) is
+  advertised in the `browser_read`/`browser_act`/`browser_eval` schemas and
+  kept. With several connected, nothing is invented and the Worker keeps its
+  own default selection.
 - `/browser 3` (Brave `web_search` + `web_fetch`) is unchanged.
+
+The route is read when each model payload is assembled, not when the tool view
+is constructed: an on-demand view installed once and reused across turns still
+pre-attaches the compact tools on a `/browser` turn, and the per-request audit
+context written to that view reaches the wrapped registry so schema, argument
+binding and availability always describe the same turn.
 
 ### browser_session
 Execute a multi-step browser workflow on a single page. Most powerful browser tool.

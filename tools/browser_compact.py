@@ -67,6 +67,18 @@ _ALLOWED_ARGUMENTS = {
 # the route decides the transport (route 1 ignores them outright).
 _ROUTE_ARGUMENTS = ("browser_target",)
 
+# Route 4 may name the connected bridge browser. Route 1 strips it, and a turn
+# with no route leaves the choice to the bridge default, so the property is
+# advertised next to the browser tools instead of only being accepted by code.
+_BROWSER_TARGET_PROPERTY = {
+    "type": "string",
+    "description": (
+        "Optional connected browser for the logged-in extension route "
+        "(/browser 4), e.g. 'chrome' or 'edge'. Omit to use the single "
+        "connected browser; the headless route ignores it."
+    ),
+}
+
 
 def _pick(concrete: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
     picked = {
@@ -157,6 +169,7 @@ COMPACT_BROWSER_SCHEMAS: list[dict] = [
                         "maximum": 50000,
                         "description": "Maximum characters returned for text/html. Default 15000.",
                     },
+                    "browser_target": _BROWSER_TARGET_PROPERTY,
                 },
                 "required": ["url"],
                 "additionalProperties": False,
@@ -210,6 +223,7 @@ COMPACT_BROWSER_SCHEMAS: list[dict] = [
                         "maximum": 60000,
                         "description": "Maximum wait for click/wait/hover. Default 10000.",
                     },
+                    "browser_target": _BROWSER_TARGET_PROPERTY,
                 },
                 "required": ["url", "action"],
                 "additionalProperties": False,
@@ -242,6 +256,7 @@ COMPACT_BROWSER_SCHEMAS: list[dict] = [
                         "maximum": 15000,
                         "description": "Extra settle wait after load. Default 1000.",
                     },
+                    "browser_target": _BROWSER_TARGET_PROPERTY,
                 },
                 "required": ["url", "expression"],
                 "additionalProperties": False,

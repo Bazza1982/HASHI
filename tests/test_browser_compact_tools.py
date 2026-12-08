@@ -87,6 +87,18 @@ def _payload(seen: dict) -> dict:
     return {key: value for key, value in seen.items() if not str(key).startswith("_")}
 
 
+def _model_arguments(name: str, **values) -> dict:
+    """Arguments a model could really send for ``name``."""
+
+    parameters = TOOL_SCHEMA_MAP[name]["function"]["parameters"]
+    properties = set(parameters.get("properties") or {})
+    unknown = set(values) - properties
+    assert not unknown, f"{name} does not publish {sorted(unknown)}"
+    missing = set(parameters.get("required") or ()) - set(values)
+    assert not missing, f"{name} requires {sorted(missing)}"
+    return dict(values)
+
+
 def _definitions(registry) -> dict[str, dict]:
     return {
         item["function"]["name"]: item
@@ -308,11 +320,27 @@ async def test_the_extension_route_keeps_an_explicit_browser(tmp_path):
         [_browser_row("chrome-main"), _browser_row("edge-work", "Edge")]
     )
     registry = _registry(tmp_path, source="browser:extension", facade=facade)
+    # Built from the published schema: the explicit choice has to be one a
+    # model can really make, not an argument smuggled past the definition.
     await registry.execute(
         "browser_read",
-        {"url": "https://example.test", "browser_target": "edge-work"},
+        _model_arguments(
+            "browser_read", url="https://example.test", browser_target="edge-work"
+        ),
     )
     assert facade.calls[0][2]["_browser_target"] == "edge-work"
+
+
+def test_the_extension_route_advertises_the_browser_choice(tmp_path):
+    registry = _registry(
+        tmp_path,
+        source="browser:extension",
+        browsers=[_browser_row("chrome-main")],
+    )
+    definition = _definitions(registry)["browser_read"]
+    properties = definition["function"]["parameters"]["properties"]
+    assert "browser_target" in properties
+    assert "Connected browser choices" in definition["function"]["description"]
 
 
 @pytest.mark.asyncio
@@ -360,3 +388,204 @@ async def test_the_original_tools_stay_callable(tmp_path, monkeypatch):
         "selector": "#f",
         "file_path": "C:/tmp/a.png",
     }
+
+
+# -- /browser 1 is the standalone headless browser -------------------------
+#
+# A registered browser worker speaks for the user's logged-in browser
+# (provider extension/embedded) and the CLI gateway relays to one, so route 1
+# must not reach either of them, and the standalone executor must not attach to
+# a discovered CDP endpoint or the extension bridge.
+
+
+@pytest.mark.asyncio
+async def test_the_headless_route_never_uses_the_extension_worker(
+    tmp_path, monkeypatch
+):
+    seen: dict = {}
+
+    async def fake(args):
+        seen.update(args)
+        return "page text"
+
+    monkeypatch.setattr(browser_module, "execute_browser_get_text", fake)
+    facade = _CapabilityFacade([_browser_row("chrome-main")])
+    registry = _registry(tmp_path, source="browser:headless", facade=facade)
+    result = await registry.execute("browser_read", {"url": "https://example.test"})
+    assert result.output == "page text"
+    assert facade.calls == [], "route 1 dispatched to the logged-in browser worker"
+    assert seen["_route_headless"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_headless_route_never_relays_through_the_cli_gateway(
+    tmp_path, monkeypatch
+):
+    relayed: list = []
+    seen: dict = {}
+
+    async def fake_gateway(self, tool_name, arguments, *, tool_call_id):
+        relayed.append(tool_name)
+        return "gateway"
+
+    async def fake(args):
+        seen.update(args)
+        return "page text"
+
+    monkeypatch.setattr(browser_module, "execute_browser_get_text", fake)
+    monkeypatch.setattr(
+        ToolRegistry, "_dispatch_gateway_browser", fake_gateway, raising=False
+    )
+    registry = ToolRegistry(
+        allowed_tools=["*"],
+        access_root=tmp_path,
+        workspace_dir=tmp_path,
+        secrets={},
+        audit_context={
+            "request_source": "browser:headless",
+            "browser_gateway_proxy": {
+                "url": "http://127.0.0.1:9/browser-tool",
+                "token": "t",
+            },
+        },
+    )
+    registry.tool_availability = lambda name: {"available": True}
+    result = await registry.execute("browser_read", {"url": "https://example.test"})
+    assert result.output == "page text"
+    assert relayed == [], "route 1 relayed the call to the browser gateway"
+
+
+@pytest.mark.asyncio
+async def test_the_headless_route_ignores_the_extension_bridge(monkeypatch):
+    # The operator asked for the extension backend: on every other route that
+    # is a hard requirement, but route 1 must still refuse to use it.
+    monkeypatch.setenv("HASHI_BROWSER_BACKEND", "extension")
+    assert (
+        await browser_module._maybe_execute_extension_bridge(
+            "get_text", {"url": "https://example.test", "_route_headless": True}
+        )
+        is None
+    )
+    assert (
+        await browser_module._maybe_execute_extension_bridge(
+            "screenshot", {"url": "https://example.test", "_route_headless": True}
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_standalone_page_is_told_the_route_is_isolated(monkeypatch):
+    seen: dict = {}
+
+    async def fake_get_page(cdp_url=None, headed=False, *, headless_only=False):
+        seen.update(
+            {"cdp_url": cdp_url, "headed": headed, "headless_only": headless_only}
+        )
+        return (None, None, None, None)
+
+    monkeypatch.setattr(browser_module, "_get_page", fake_get_page)
+    await browser_module._page_for(
+        {"cdp_url": "http://127.0.0.1:9222", "headed": True, "_route_headless": True}
+    )
+    assert seen == {
+        "cdp_url": "http://127.0.0.1:9222",
+        "headed": True,
+        "headless_only": True,
+    }
+    seen.clear()
+    await browser_module._page_for({"url": "https://example.test"})
+    assert seen["headless_only"] is False
+
+
+def test_the_headless_route_refuses_without_the_standalone_executor(
+    tmp_path, monkeypatch
+):
+    from tools import registry as registry_module
+
+    # A logged-in extension worker is registered, and yet it is not the
+    # executor for route 1: the route reports the standalone browser instead.
+    facade = _CapabilityFacade([_browser_row("chrome-main")])
+    registry = ToolRegistry(
+        allowed_tools=["*"],
+        access_root=tmp_path,
+        workspace_dir=tmp_path,
+        secrets={},
+        audit_context={
+            "request_source": "browser:headless",
+            "_runtime": SimpleNamespace(orchestrator=facade),
+            "global_config": SimpleNamespace(instance_id="MSI"),
+        },
+    )
+    monkeypatch.setattr(
+        registry_module, "_standalone_headless_ready", lambda: False
+    )
+    availability = registry.tool_availability("browser_read")
+    assert availability["available"] is False
+    assert availability["reason"] == "headless_executor_not_installed"
+    admission = registry.evaluate_admission("browser_read", {"url": "https://x"})
+    assert admission is not None and admission.is_error is True
+    assert admission.details["reason"] == "headless_executor_not_installed"
+    assert facade.calls == []
+
+    monkeypatch.setattr(
+        registry_module, "_standalone_headless_ready", lambda: True
+    )
+    availability = registry.tool_availability("browser_read")
+    assert availability == {
+        "available": True,
+        "source": "standalone_headless_executor",
+        "capability_kind": "browser_control",
+        "action": "get_text",
+    }
+
+
+# -- the route is decided per turn, not per view ---------------------------
+
+
+def test_a_later_turn_preloads_the_compact_tools(tmp_path):
+    import logging
+
+    from adapters.hli_api import HLIAdapter
+
+    registry = _registry(tmp_path)  # constructed on a turn without a route
+    adapter = SimpleNamespace(
+        tool_registry=registry,
+        logger=logging.getLogger("test.hli"),
+        _hli_on_demand_view_installed=False,
+        _hli_on_demand_base=None,
+    )
+    # The real HLI install method, exactly as the provider calls it.
+    HLIAdapter._install_on_demand_tool_view(adapter)
+    view = adapter.tool_registry
+    assert isinstance(view, OnDemandToolView)
+    before = {item["function"]["name"] for item in view.get_tool_definitions()}
+    assert not set(COMPACT_BROWSER_TOOLS) & before
+
+    # The backend manager refreshes the per-request context on tool_registry.
+    view.audit_context = {**registry.audit_context, "request_source": "browser:headless"}
+
+    after = {item["function"]["name"] for item in view.get_tool_definitions()}
+    assert set(COMPACT_BROWSER_TOOLS).issubset(after)
+    # The wrapped registry sees the same turn: binding and availability agree
+    # with the schemas the model was just shown.
+    assert registry.browser_route() == "headless"
+
+
+def test_a_turn_without_a_route_does_not_gain_the_compact_tools(tmp_path):
+    import logging
+
+    from adapters.hli_api import HLIAdapter
+
+    registry = _registry(tmp_path)
+    adapter = SimpleNamespace(
+        tool_registry=registry,
+        logger=logging.getLogger("test.hli"),
+        _hli_on_demand_view_installed=False,
+        _hli_on_demand_base=None,
+    )
+    HLIAdapter._install_on_demand_tool_view(adapter)
+    view = adapter.tool_registry
+    view.audit_context = {**registry.audit_context, "request_source": "browser:brave"}
+    names = {item["function"]["name"] for item in view.get_tool_definitions()}
+    assert not set(COMPACT_BROWSER_TOOLS) & names

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import importlib.util
 import json
 import logging
 import time
@@ -177,6 +178,19 @@ def _device_tool_requirement(tool_name: str) -> tuple[str, str] | None:
     if name.startswith("windows_"):
         return "computer_control", name.removeprefix("windows_")
     return None
+
+def _standalone_headless_ready() -> bool:
+    """Is the route-1 executor (Playwright in this process) installed?
+
+    Route 1 must never borrow a logged-in transport, so its capability is a
+    local fact rather than a broker registration.
+    """
+
+    try:
+        return importlib.util.find_spec("playwright") is not None
+    except (ImportError, ValueError):
+        return False
+
 
 def _registration_available(row: dict, *, now: float, topology: bool) -> bool:
     if "expires_at" not in row:
@@ -717,6 +731,9 @@ class ToolRegistry:
                 "cdp_url", "headed", "browser_target", "handoff_id", "tab_id",
             ):
                 bound.pop(key, None)
+            # The standalone executor reads this: no extension bridge, no CDP
+            # auto-discovery, so route 1 cannot attach to a logged-in browser.
+            bound["_route_headless"] = True
             return bound
         if route == "extension" and not str(
             bound.get("browser_target") or ""
@@ -810,6 +827,30 @@ class ToolRegistry:
         if requirement is None:
             return {"available": True, "source": "local_executor"}
         kind, action = requirement
+        if kind == "browser_control" and self.browser_route() == "headless":
+            # Every registered browser worker speaks for the user's logged-in
+            # browser (provider extension/embedded) and the CDP bridge attaches
+            # to it, so none of them is the route-1 executor. Availability is
+            # therefore the local standalone browser, and its absence is a
+            # refusal rather than a quieter fallback into a logged-in session.
+            if not _standalone_headless_ready():
+                return {
+                    "available": False,
+                    "code": "capability_unavailable",
+                    "reason": "headless_executor_not_installed",
+                    "next_step": (
+                        "Install the standalone browser extra (playwright) to run "
+                        "/browser 1; this route never reuses a logged-in browser."
+                    ),
+                    "capability_kind": kind,
+                    "action": action,
+                }
+            return {
+                "available": True,
+                "source": "standalone_headless_executor",
+                "capability_kind": kind,
+                "action": action,
+            }
         status = self._capability_status_snapshot()
         if status is None:
             return {"available": True, "source": "standalone_legacy_executor"}
@@ -2576,7 +2617,16 @@ class ToolRegistry:
             browser_args["_audit"] = project_browser_audit_metadata(
                 self._effective_audit_context()
             )
-            capability_facade = self._function_worker_capability_facade()
+            route = self.browser_route()
+            # Route 1 executes on the standalone headless browser. A registered
+            # browser worker is the user's logged-in session (extension or
+            # embedded provider) and the gateway relays to one of them, so the
+            # trusted route skips both instead of quietly borrowing a session.
+            capability_facade = (
+                None
+                if route == "headless"
+                else self._function_worker_capability_facade()
+            )
             if capability_facade is not None:
                 action = {
                     "browser_get_media_state": "media_state",
@@ -2589,7 +2639,9 @@ class ToolRegistry:
                     browser_args,
                     tool_call_id=tool_call_id,
                 )
-            if isinstance(self._effective_audit_context().get("browser_gateway_proxy"), dict):
+            if route != "headless" and isinstance(
+                self._effective_audit_context().get("browser_gateway_proxy"), dict
+            ):
                 return await self._dispatch_gateway_browser(
                     tool_name,
                     arguments,
