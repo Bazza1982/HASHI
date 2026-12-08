@@ -1814,7 +1814,7 @@ class SupervisionService:
         self,
         *,
         stop: threading.Event | None = None,
-        caller: Callable[[Any], Mapping[str, Any]] | None = None,
+        caller: Callable[[int], Mapping[str, Any]] | None = None,
     ) -> bool:
         """Answer device-owner release requests on the holder's local pipe.
 
@@ -1833,25 +1833,13 @@ class SupervisionService:
     def _answer_release(
         self, reason: str, facts: Mapping[str, Any]
     ) -> dict[str, Any]:
-        """One release request, judged on the caller the system reported."""
+        """Release on behalf of the owner already authenticated by the pipe."""
 
-        supplied = {
-            key: facts[key]
-            for key in supervision_guard.IDENTITY_FACT_KEYS
-            if facts.get(key) is not None
-        }
-        authorised, detail, resolved = supervision_guard.release_identity(**supplied)
-        if not authorised:
-            return {
-                "ok": False,
-                "error": supervision_guard.WINDOW_REASON,
-                "message": "releasing this lock is a device-owner action: " + detail,
-            }
         try:
             return self._release_locked_machine(
                 reason=reason,
                 actor="local-owner",
-                authority=_release_authority(resolved),
+                authority=_release_authority(facts),
             )
         except SupervisionError as exc:
             return {"ok": False, "error": exc.code, "message": str(exc)}

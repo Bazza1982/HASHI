@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
+import math
 import os
 import re
 import stat
@@ -638,8 +640,7 @@ def owner_authorised(
 RELEASE_PIPE_PREFIX = r"\\.\pipe\hashi-supervision-release-"
 RELEASE_WAIT_SECONDS = 10.0
 RELEASE_CONNECT_POLL_SECONDS = 0.05
-# The facts a release is authenticated with, by their documented names.
-IDENTITY_FACT_KEYS = ("session_id", "user_sid", "console_id", "console_sid")
+RELEASE_FRAME_BYTES = 4096
 
 
 def delegation_needed() -> bool:
@@ -701,7 +702,7 @@ def caller_identity(process_id: int) -> dict[str, Any]:
     }
 
 
-def named_pipe_client_process(connection: Any) -> int | None:
+def named_pipe_client_process(pipe_handle: int) -> int | None:
     """The local process behind a named-pipe connection, if the system has one.
 
     A remote client, or a handle that is not a named pipe, has no local process;
@@ -716,7 +717,7 @@ def named_pipe_client_process(connection: Any) -> int | None:
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         process_id = wintypes.ULONG()
-        handle = wintypes.HANDLE(int(connection.fileno()))
+        handle = wintypes.HANDLE(pipe_handle)
         if not kernel32.GetNamedPipeClientProcessId(handle, ctypes.byref(process_id)):
             return None
         return int(process_id.value) or None
@@ -724,152 +725,264 @@ def named_pipe_client_process(connection: Any) -> int | None:
         return None
 
 
-def release_caller(connection: Any) -> dict[str, Any]:
+def release_caller(handle: int) -> dict[str, Any]:
     """The identity of the process at the other end of a pipe connection."""
 
-    process_id = named_pipe_client_process(connection)
+    process_id = named_pipe_client_process(handle)
     if process_id is None:
         return {}
     return caller_identity(process_id)
 
 
-def request_release(
-    directory: str | Path,
-    *,
-    reason: str = "",
-    timeout: float = RELEASE_WAIT_SECONDS,
-    payload: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Owner side: ask the holder to release the documents, and return its answer.
+def _wait_release_io(operation: Any, deadline: float | None, stop: threading.Event | None = None):
+    import _winapi
 
-    The request names no identity of its own: the holder reads that from the
-    system for this process.  ``payload`` exists so a test can send a request
-    that *claims* an identity, which the holder must ignore.
-    """
+    try:
+        while stop is None or not stop.is_set():
+            remaining = 0.05 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("release pipe I/O deadline expired")
+            waited = _winapi.WaitForSingleObject(operation.event, max(1, int(min(0.05, remaining) * 1000)))
+            if waited == _winapi.WAIT_OBJECT_0:
+                # The event already signalled. CPython's already-connected
+                # pipe case needs the waiting form to retrieve its result.
+                return operation.GetOverlappedResult(True)
+            if waited != _winapi.WAIT_TIMEOUT:
+                raise OSError("release pipe I/O failed")
+        raise InterruptedError("release pipe server stopped")
+    except BaseException:
+        # Drain the cancelled operation before freeing its buffer or closing its handle.
+        with contextlib.suppress(OSError):
+            operation.cancel()
+        with contextlib.suppress(OSError):
+            operation.GetOverlappedResult(True)
+        raise
+
+
+def _unique_release_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("duplicate release field")
+    return value
+
+
+def _receive_release(handle: int, deadline: float, stop: threading.Event | None = None) -> dict[str, Any]:
+    import _winapi
+
+    if time.monotonic() >= deadline:
+        raise TimeoutError("release pipe read deadline expired")
+    operation, _ = _winapi.ReadFile(handle, RELEASE_FRAME_BYTES, overlapped=True)
+    size, error = _wait_release_io(operation, deadline, stop)
+    if error or not size:
+        raise ValueError("incomplete or oversized release frame")
+    try:
+        value = json.loads(operation.getbuffer().decode("utf-8"), object_pairs_hook=_unique_release_object)
+    except RecursionError as exc:
+        raise ValueError("invalid release frame") from exc
+    if not isinstance(value, dict):
+        raise ValueError("release frame must be an object")
+    return value
+
+
+def _send_release(
+    handle: int, body: Mapping[str, Any], deadline: float, stop: threading.Event | None = None
+) -> None:
+    import _winapi
+
+    payload = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    if len(payload) > RELEASE_FRAME_BYTES:
+        raise ValueError("oversized release frame")
+    if time.monotonic() >= deadline:
+        raise TimeoutError("release pipe write deadline expired")
+    operation, _ = _winapi.WriteFile(handle, payload, overlapped=True)
+    size, error = _wait_release_io(operation, deadline, stop)
+    if error or size != len(payload):
+        raise OSError("incomplete release frame")
+
+
+def _valid_release_reply(body: dict[str, Any]) -> bool:
+    if body.get("ok") is False:
+        return (
+            body.keys() <= {"ok", "error", "message"}
+            and isinstance(body.get("error"), str)
+            and bool(body["error"])
+            and ("message" not in body or isinstance(body["message"], str))
+        )
+    required = {"ok", "role", "changed", "audit"}
+    if (
+        body.get("ok") is not True
+        or not required <= body.keys() <= required | {"notified"}
+        or body["role"] not in ("standalone", "administrator", "managed")
+        or type(body["changed"]) is not bool
+        or ("notified" in body and (type(body["notified"]) is not int or body["notified"] < 0))
+    ):
+        return False
+    audit = body["audit"]
+    if not body["changed"]:
+        return audit is None
+    fields = {"at", "actor", "action", "reason", "role_before", "administrator"}
+    return (
+        isinstance(audit, dict)
+        and fields <= audit.keys() <= fields | {"authority"}
+        and all(isinstance(value, str) for value in audit.values())
+    )
+
+
+def _connect_release(name: str, deadline: float) -> int:
+    import _winapi
+
+    while time.monotonic() < deadline:
+        try:
+            # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: the server
+            # can identify its caller without impersonating its full access.
+            handle = _winapi.CreateFile(
+                name, _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, 0, 0,
+                _winapi.OPEN_EXISTING, _winapi.FILE_FLAG_OVERLAPPED | 0x00110000, 0,
+            )
+        except OSError as exc:
+            if exc.winerror not in (2, _winapi.ERROR_PIPE_BUSY):  # not found or busy
+                raise
+            time.sleep(max(0, min(RELEASE_CONNECT_POLL_SECONDS, deadline - time.monotonic())))
+            continue
+        try:
+            _winapi.SetNamedPipeHandleState(handle, _winapi.PIPE_READMODE_MESSAGE, None, None)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+        return handle
+    raise TimeoutError("release pipe connection deadline expired")
+
+
+def request_release(
+    directory: str | Path, *, reason: str = "", timeout: float = RELEASE_WAIT_SECONDS
+) -> dict[str, Any]:
+    """Ask the holder over a local pipe using one deadline for the exchange."""
 
     if not delegation_needed():
         return {"ok": False, "answered": False, "error": "release_requires_delegation"}
-    body = dict(payload or {})
-    body["reason"] = str(reason or body.get("reason") or "")[:200]
-    from multiprocessing.connection import Client  # local import: Windows-only path
+    import _winapi
 
-    connection: Any = None
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    while connection is None:
-        try:
-            connection = Client(release_pipe_name(directory), family="AF_PIPE")
-        except OSError:
-            if time.monotonic() >= deadline:
-                return {
-                    "ok": False,
-                    "answered": False,
-                    "error": "release_server_unavailable",
-                }
-            time.sleep(RELEASE_CONNECT_POLL_SECONDS)
+    duration = float(timeout)
+    if not math.isfinite(duration) or duration <= 0:
+        return {"ok": False, "answered": False, "error": "release_server_unavailable"}
+    deadline = time.monotonic() + duration
     try:
-        connection.send(body)
-        try:
-            answer = connection.recv()
-        except (EOFError, OSError):
-            return {"ok": False, "answered": False, "error": "release_not_answered"}
-    finally:
-        connection.close()
-    if not isinstance(answer, dict):
+        handle = _connect_release(release_pipe_name(directory), deadline)
+    except OSError:
+        return {"ok": False, "answered": False, "error": "release_server_unavailable"}
+    try:
+        answer = _receive_release(handle, deadline)
+        if answer.keys() == {"ready"} and answer["ready"] is True:
+            _send_release(handle, {"reason": str(reason or "")[:200]}, deadline)
+            answer = _receive_release(handle, deadline)
+        elif answer.get("ok") is not False:
+            raise ValueError("release admission frame is missing")
+        if not _valid_release_reply(answer):
+            raise ValueError("invalid release reply")
+    except (OSError, ValueError):
         return {"ok": False, "answered": False, "error": "release_not_answered"}
+    finally:
+        _winapi.CloseHandle(handle)
     return {**answer, "answered": True}
+
+
+def _listen_release(name: str, *, first: bool = False) -> int:
+    import _winapi
+
+    flags = _winapi.PIPE_ACCESS_DUPLEX | _winapi.FILE_FLAG_OVERLAPPED
+    if first:
+        flags |= _winapi.FILE_FLAG_FIRST_PIPE_INSTANCE
+    return _winapi.CreateNamedPipe(
+        name, flags,
+        _winapi.PIPE_TYPE_MESSAGE | _winapi.PIPE_READMODE_MESSAGE | _winapi.PIPE_WAIT | 0x8,  # reject remote clients
+        2, RELEASE_FRAME_BYTES, RELEASE_FRAME_BYTES, 0, _winapi.NULL,
+    )
 
 
 def serve_release_requests(
     directory: str | Path,
     handler: Callable[[str, Mapping[str, Any]], Mapping[str, Any]],
     *,
-    caller: Callable[[Any], Mapping[str, Any]] | None = None,
+    caller: Callable[[int], Mapping[str, Any]] | None = None,
     stop: threading.Event | None = None,
 ) -> bool:
-    """Holder side: answer release requests on the local pipe until stopped.
-
-    ``handler(reason, identity)`` performs the release and returns the answer;
-    ``caller(connection)`` supplies the caller's identity and defaults to the
-    operating system's report for the connecting process.  Returns whether this
-    platform serves requests at all, so a caller can tell "not needed" from
-    "served until stopped".
-    """
+    """Authorise the OS peer before reading a bounded release request."""
 
     if not delegation_needed():
         return False
-    identity_of = caller or release_caller
-    from multiprocessing.connection import Listener  # local import: Windows-only path
+    import _winapi
 
-    listener = Listener(release_pipe_name(directory), family="AF_PIPE")
+    identity_of = caller or release_caller
+    name = release_pipe_name(directory)
+    pending = _listen_release(name, first=True)
     try:
-        while True:
-            if stop is not None and stop.is_set():
-                return True
+        while stop is None or not stop.is_set():
+            handle = pending
+            # Reserve the next instance before accepting so the name stays owned
+            # when a connection closes, even on an error or timeout.
+            pending = _listen_release(name)
             try:
-                connection = listener.accept()
-            except (OSError, EOFError):
-                return True
-            try:
-                if stop is not None and stop.is_set():
-                    return True
-                connection.send(_answer_release(connection, handler, identity_of))
-            except (OSError, EOFError):
+                try:
+                    operation = _winapi.ConnectNamedPipe(handle, overlapped=True)
+                except OSError as exc:
+                    if exc.winerror != _winapi.ERROR_PIPE_CONNECTED:
+                        raise
+                else:
+                    _, error = _wait_release_io(operation, None, stop)
+                    if error:
+                        continue
+                _serve_release_client(handle, handler, identity_of, stop)
+            except (OSError, ValueError):
                 continue
             finally:
-                connection.close()
+                _winapi.CloseHandle(handle)
     finally:
-        with contextlib.suppress(OSError):
-            listener.close()
+        _winapi.CloseHandle(pending)
+    return True
 
 
-def stop_release_server(
-    directory: str | Path, stop: threading.Event | None
-) -> None:
-    """Ask a serving holder to stop: raise its flag, then connect once to wake it."""
-
-    if stop is not None:
-        stop.set()
-    if not delegation_needed():
-        return
-    from multiprocessing.connection import Client
-
-    with contextlib.suppress(OSError, EOFError, ValueError):
-        connection = Client(release_pipe_name(directory), family="AF_PIPE")
-        connection.close()
-
-
-def _answer_release(
-    connection: Any,
+def _serve_release_client(
+    handle: int,
     handler: Callable[[str, Mapping[str, Any]], Mapping[str, Any]],
-    identity_of: Callable[[Any], Mapping[str, Any]],
-) -> dict[str, Any]:
-    """One request/answer exchange, judged on the caller the system reports."""
-
+    identity_of: Callable[[int], Mapping[str, Any]],
+    stop: threading.Event | None,
+) -> None:
+    deadline = time.monotonic() + RELEASE_WAIT_SECONDS
     try:
-        request = connection.recv()
-    except (EOFError, OSError):
-        return {"ok": False, "error": "release_request_unreadable"}
-    payload = request if isinstance(request, dict) else {}
-    reason = str(payload.get("reason") or "")[:200]
-    try:
-        facts = dict(identity_of(connection) or {})
-    except (OSError, ValueError, TypeError):
+        facts = dict(identity_of(handle) or {})
+    except (OSError, TypeError, ValueError):
         facts = {}
-    if facts.get("session_id") is None or not str(facts.get("user_sid") or ""):
-        return {
-            "ok": False,
-            "error": WINDOW_REASON,
-            "message": (
-                "releasing this lock is a device-owner action: the operating "
-                "system did not identify the calling process, so it cannot be "
-                "the device owner"
-            ),
-        }
+    if facts.get("session_id") is None or not facts.get("user_sid"):
+        authorised, detail = False, "the operating system did not identify the calling process"
+        resolved = {}
+    else:
+        authorised, detail, resolved = release_identity(
+            session_id=facts["session_id"], user_sid=facts["user_sid"],
+            console_id=facts.get("console_id"), console_sid=facts.get("console_sid"),
+        )
+    if not authorised:
+        _send_release(handle, {
+            "ok": False, "error": WINDOW_REASON,
+            "message": "releasing this lock is a device-owner action: " + detail,
+        }, deadline, stop)
+        return
+
+    _send_release(handle, {"ready": True}, deadline, stop)
     try:
-        return dict(handler(reason, facts) or {})
-    except Exception as exc:  # answer the caller instead of killing the server
-        return {
-            "ok": False,
-            "error": "release_failed",
-            "message": f"{type(exc).__name__}: {exc}",
-        }
+        request = _receive_release(handle, deadline, stop)
+        reason = request.get("reason")
+        if request.keys() != {"reason"} or not isinstance(reason, str) or len(reason) > 200:
+            raise ValueError("invalid release reason")
+        reason.encode("utf-8")
+    except ValueError:
+        _send_release(handle, {"ok": False, "error": "release_request_unreadable"}, deadline, stop)
+        return
+    if stop is not None and stop.is_set():
+        return
+    try:
+        reply = dict(handler(reason, resolved) or {})
+    except Exception:
+        reply = {"ok": False, "error": "release_failed"}
+    if not _valid_release_reply(reply):
+        reply = {"ok": False, "error": "release_failed"}
+    _send_release(handle, reply, deadline, stop)

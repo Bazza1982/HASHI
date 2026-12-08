@@ -319,12 +319,15 @@ a restart sat unprotected until something published again.
 documents open for writing, so the owner's command cannot rename them
 (`WinError 5`). It asks the holder over a local named pipe
 (`\\.\pipe\hashi-supervision-release-<directory digest>`) and the holder performs
-the write with its own access. The request names no identity at all: the holder
-reads it from the operating system for the process at the other end of the pipe
-(`GetNamedPipeClientProcessId`, then that process's session and token), so a
-request cannot describe itself as the device owner. A caller the system cannot
-identify -- a remote pipe client, a dead process -- is refused before the holder is
-consulted. The audit entry records the session and account the system reported.
+the write with its own access. The holder checks the connecting process's
+Windows session and token for console-owner authority before accepting any
+request data. The kernel rejects remote clients. After admission, the caller
+sends one UTF-8 JSON object containing only a reason of at most 200 characters.
+Both directions validate fields and cap messages at 4 KiB. The CLI deadline
+covers connecting, admission, request and reply. The server bounds I/O per
+connection, cancels waiting I/O on shutdown and continues serving after a
+timeout or disconnect. The audit entry records the OS-reported session and
+account.
 
 Boundary: the authority is the operating system's statement about the calling
 process, not a belief about a file. A process running as the service subject is

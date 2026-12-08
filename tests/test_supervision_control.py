@@ -1162,7 +1162,6 @@ _HOLDER = "\n".join(
         "    print('asked ' + json.dumps({'reason': reason, 'facts': dict(facts)}), flush=True)",
         "    result = service._answer_release(reason, facts)",
         "    print('answered ' + json.dumps(result), flush=True)",
-        "    stop.set()",
         "    return result",
         "supervision_guard.hold_write_denied(store.directory)",
         "print('holding', flush=True)",
@@ -1192,12 +1191,8 @@ def _holder(home: Path, reported: dict):
     return process
 
 
-def _release_from_another_process(directory: Path, payload: dict) -> dict:
-    """Ask a holder from a separate process, the way an ordinary Agent would.
-
-    The child runs under the same account and session this runtime runs in, and
-    its request *claims* an owner identity the holder must not believe.
-    """
+def _release_from_another_process(directory: Path) -> dict:
+    """Ask a holder from a child running in this service session."""
 
     script = "\n".join(
         [
@@ -1205,12 +1200,12 @@ def _release_from_another_process(directory: Path, payload: dict) -> dict:
             "from pathlib import Path",
             "from orchestrator import supervision_guard",
             "answer = supervision_guard.request_release(",
-            "    Path(sys.argv[1]), reason='owner?', payload=json.loads(sys.argv[2]), timeout=30.0)",
+            "    Path(sys.argv[1]), reason='owner request', timeout=30.0)",
             "print(json.dumps(answer))",
         ]
     )
     finished = subprocess.run(
-        [sys.executable, "-c", script, str(directory), json.dumps(payload)],
+        [sys.executable, "-c", script, str(directory)],
         cwd=str(Path(__file__).resolve().parents[1]),
         capture_output=True,
         text=True,
@@ -1238,14 +1233,14 @@ def test_the_owner_can_release_while_the_service_holds_the_documents(tmp_path: P
         )
         asked = holder.stdout.readline().strip()
         answered = holder.stdout.readline().strip()
-        holder.wait(timeout=20)
     finally:
         if holder.poll() is None:
-            holder.kill()
+            holder.terminate()
+        holder.wait(timeout=10)
         supervision_guard.release_write_denied(store.directory)
 
     assert asked.startswith("asked "), (asked, holder.stderr.read())
-    assert json.loads(asked[len("asked ") :])["facts"] == OWNER_IDENTITY
+    assert json.loads(asked[len("asked ") :])["facts"] == supervision_guard.release_identity(**OWNER_IDENTITY)[2]
     assert answered.startswith("answered "), (answered, holder.stderr.read())
     assert result.get("ok") is True, result
     assert result.get("role") == "standalone"
@@ -1257,10 +1252,10 @@ def test_the_owner_can_release_while_the_service_holds_the_documents(tmp_path: P
 
 
 @_windows_only
-def test_an_agent_shaped_process_cannot_ask_the_holder_to_release(tmp_path: Path):
+def test_an_agent_shaped_process_cannot_ask_the_holder_to_release(tmp_path: Path, monkeypatch):
     """The holder believes the system about the caller, never the request."""
 
-    home = tmp_path / "spoofed"
+    home = tmp_path / "service-caller"
     store = _write_state(home, control={"enforce": True, "locked": ["model.local"]})
     # An administrator that refuses the connection at once: an accepted release
     # must not wait on a network timeout for the red proof to stay fast.
@@ -1274,8 +1269,14 @@ def test_an_agent_shaped_process_cannot_ask_the_holder_to_release(tmp_path: Path
     seen: list = []
     stop = threading.Event()
 
+    def no_read(*args):
+        seen.append("read")
+        raise AssertionError("an unauthorised request reached the decoder")
+
+    monkeypatch.setattr(supervision_guard, "_receive_release", no_read)
+
     def answer(reason, facts):
-        seen.append(dict(facts))
+        seen.append("handler")
         return service._answer_release(reason, facts)
 
     thread = threading.Thread(
@@ -1286,19 +1287,16 @@ def test_an_agent_shaped_process_cannot_ask_the_holder_to_release(tmp_path: Path
     )
     thread.start()
     try:
-        refused = _release_from_another_process(
-            store.directory, {"reason": "not mine", "identity": dict(OWNER_IDENTITY)}
-        )
+        refused = _release_from_another_process(store.directory)
     finally:
-        supervision_guard.stop_release_server(store.directory, stop)
+        stop.set()
         thread.join(5)
+    assert not thread.is_alive()
 
     assert refused.get("ok") is False, refused
     assert refused.get("error") == supervision_guard.WINDOW_REASON, refused
     assert "device-owner" in str(refused.get("message") or ""), refused
-    assert seen, "the holder was never asked"
-    assert seen[0].get("user_sid") != OWNER_IDENTITY["user_sid"], seen
-    assert seen[0].get("session_id") != OWNER_IDENTITY["session_id"], seen
+    assert seen == [], "a caller refused by the OS identity gate cannot reach the release handler"
     assert store.load("local")["role"] == "managed"
 
 
@@ -1321,3 +1319,124 @@ def test_a_platform_without_the_hold_serves_no_request(tmp_path: Path, monkeypat
         "answered": False,
         "error": "release_requires_delegation",
     }
+
+
+@_windows_only
+def test_stalled_owner_connection_does_not_block_the_next_release(tmp_path: Path, monkeypatch):
+    import _winapi
+    import time
+
+    monkeypatch.setattr(supervision_guard, "RELEASE_WAIT_SECONDS", 1.0)
+    stop = threading.Event()
+    seen: list[str] = []
+
+    def answer(reason, facts):
+        seen.append(reason)
+        return {"ok": True, "role": "standalone", "changed": False, "audit": None}
+
+    thread = threading.Thread(
+        target=supervision_guard.serve_release_requests,
+        args=(tmp_path, answer),
+        kwargs={"caller": lambda handle: OWNER_IDENTITY, "stop": stop},
+        daemon=True,
+    )
+    thread.start()
+    pipe = supervision_guard.release_pipe_name(tmp_path)
+    try:
+        deadline = time.monotonic() + 5
+        handle = supervision_guard._connect_release(pipe, deadline)
+        try:
+            assert supervision_guard._receive_release(handle, deadline) == {"ready": True}
+            with pytest.raises((OSError, ValueError)) as closed:
+                supervision_guard._receive_release(handle, deadline)
+            assert not isinstance(closed.value, TimeoutError), "the holder must close the stalled connection"
+        finally:
+            _winapi.CloseHandle(handle)
+
+        deadline = time.monotonic() + 5
+        handle = supervision_guard._connect_release(pipe, deadline)
+        try:
+            assert supervision_guard._receive_release(handle, deadline) == {"ready": True}
+            supervision_guard._send_release(handle, {"reason": "check", "extra": True}, deadline)
+            assert supervision_guard._receive_release(handle, deadline) == {
+                "ok": False, "error": "release_request_unreadable",
+            }
+        finally:
+            _winapi.CloseHandle(handle)
+
+        result = supervision_guard.request_release(tmp_path, reason="owner retries", timeout=5)
+        assert result.get("ok") is True, result
+        assert seen == ["owner retries"]
+        deadline = time.monotonic() + 5
+        handle = supervision_guard._connect_release(pipe, deadline)
+        try:
+            assert supervision_guard._receive_release(handle, deadline) == {"ready": True}
+            stop.set()
+            thread.join(2)
+            assert not thread.is_alive()
+        finally:
+            _winapi.CloseHandle(handle)
+    finally:
+        stop.set()
+        thread.join(2)
+
+
+@_windows_only
+@pytest.mark.parametrize("silent", [True, False], ids=["silent", "invalid-reply"])
+def test_release_client_refuses_an_unanswered_or_invalid_exchange(tmp_path: Path, silent: bool):
+    import _winapi
+    import time
+
+    stop = threading.Event()
+    read = threading.Event()
+    handle = supervision_guard._listen_release(supervision_guard.release_pipe_name(tmp_path), first=True)
+
+    def serve_once():
+        try:
+            operation = _winapi.ConnectNamedPipe(handle, overlapped=True)
+            supervision_guard._wait_release_io(operation, None, stop)
+            deadline = time.monotonic() + 3
+            supervision_guard._send_release(handle, {"ready": True}, deadline, stop)
+            if supervision_guard._receive_release(handle, deadline, stop) == {"reason": "owner request"}:
+                read.set()
+            if not silent:
+                supervision_guard._send_release(handle, {"ok": True, "role": "standalone"}, deadline, stop)
+            stop.wait(3)
+        finally:
+            _winapi.CloseHandle(handle)
+
+    thread = threading.Thread(target=serve_once, daemon=True)
+    thread.start()
+    try:
+        result = supervision_guard.request_release(tmp_path, reason="owner request", timeout=0.5)
+        assert read.is_set(), "the holder received the request before it stalled"
+        assert result == {"ok": False, "answered": False, "error": "release_not_answered"}
+        assert thread.is_alive()
+    finally:
+        stop.set()
+        thread.join(3)
+    assert not thread.is_alive()
+
+
+@_windows_only
+def test_release_transport_bounds_message_size_in_both_directions(monkeypatch):
+    import _winapi
+    import time
+
+    requested = []
+
+    def read_frame(handle, size, *, overlapped):
+        requested.append(size)
+        return object(), 0
+
+    monkeypatch.setattr(_winapi, "ReadFile", read_frame)
+    monkeypatch.setattr(
+        supervision_guard, "_wait_release_io",
+        lambda *args: (supervision_guard.RELEASE_FRAME_BYTES, _winapi.ERROR_MORE_DATA),
+    )
+    deadline = time.monotonic() + 2
+    with pytest.raises(ValueError, match="oversized release frame"):
+        supervision_guard._receive_release(0, deadline)
+    assert requested == [supervision_guard.RELEASE_FRAME_BYTES]
+    with pytest.raises(ValueError, match="oversized release frame"):
+        supervision_guard._send_release(0, {"reason": "x" * supervision_guard.RELEASE_FRAME_BYTES}, deadline)

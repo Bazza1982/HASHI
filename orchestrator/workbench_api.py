@@ -3572,16 +3572,10 @@ class WorkbenchApiServer:
             self._exchange_recovery_task = None
         release_server = getattr(self, "_supervision_release_thread", None)
         if release_server is not None:
-            supervision_api = getattr(self, "supervision_api", None)
-            if supervision_api is not None:
-                from orchestrator import supervision_guard
-
-                await asyncio.to_thread(
-                    supervision_guard.stop_release_server,
-                    supervision_api.service.store.directory,
-                    getattr(self, "_supervision_release_stop", None),
-                )
-            release_server.join(2.0)
+            stop = getattr(self, "_supervision_release_stop", None)
+            if stop is not None:
+                stop.set()
+            await asyncio.to_thread(release_server.join, 2.0)
             self._supervision_release_thread = None
         listener_watchdog = getattr(self, "_listener_watchdog_task", None)
         if listener_watchdog is not None:
