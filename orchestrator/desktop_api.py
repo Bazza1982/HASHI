@@ -36,51 +36,92 @@ def _is_loopback(request) -> bool:
     return (getattr(request, "remote", None) or "") in {"127.0.0.1", "::1", "localhost"}
 
 
+def _forwarded_for_values(headers) -> list[str]:
+    """`for=` targets from the RFC 7239 Forwarded header, in header order."""
+    out: list[str] = []
+    for entry in str(headers.get("Forwarded") or "").split(","):
+        for part in entry.split(";"):
+            key, _, value = part.strip().partition("=")
+            if key.strip().lower() != "for":
+                continue
+            value = value.strip().strip('"')
+            if value.startswith("["):            # [::1]:443 / [2001:db8::1]
+                value = value[1:].split("]")[0]
+            elif value.count(":") == 1:          # 192.0.2.7:4431
+                value = value.split(":")[0]
+            if value:
+                out.append(value)
+    return out
+
+
 def _forwarded_chain(request) -> list[str]:
-    """Every address a proxy reported, in header order (caller first)."""
+    """The proxy-reported chain, or ``[]`` when it cannot be trusted as one.
+
+    Exactly one header format is honoured per request - ``X-Forwarded-For``,
+    else ``Forwarded``, else ``X-Real-IP``.  Concatenating the three (the
+    previous behaviour) let a caller prepend a private address into one format
+    while the proxy appended its own into another, and "take the last" then
+    depended on which format happened to be parsed last.  When two formats are
+    present and their last hop disagrees, the source is *unknown*: neither a
+    guess nor a merge is safe, so the caller is refused instead.
+    """
     headers = getattr(request, "headers", None) or {}
-    chain: list[str] = []
-    for part in str(headers.get("X-Forwarded-For") or "").split(","):
-        if part.strip():
-            chain.append(part.strip())
-    real = str(headers.get("X-Real-IP") or "").strip()
-    if real:
-        chain.append(real)
-    for part in str(headers.get("Forwarded") or "").split(";"):
-        key, _, val = part.partition("=")
-        if key.strip().lower() == "for" and val:
-            chain.append(val.strip().strip(chr(34)).strip("[]").split(":")[0])
-    return chain
+    formats = {
+        "x-forwarded-for": [
+            part.strip()
+            for part in str(headers.get("X-Forwarded-For") or "").split(",")
+            if part.strip()
+        ],
+        "forwarded": _forwarded_for_values(headers),
+        "x-real-ip": (
+            [str(headers.get("X-Real-IP") or "").strip()]
+            if str(headers.get("X-Real-IP") or "").strip()
+            else []
+        ),
+    }
+    present = {name: chain for name, chain in formats.items() if chain}
+    if not present:
+        return []
+    if len({chain[-1] for chain in present.values()}) > 1:
+        return []
+    return max(present.values(), key=len)
 
 
 def _trusted_proxies(api) -> set[str]:
-    """Peers whose forwarded headers may be believed (empty = any local proxy)."""
+    """Configured addresses that are allowed to speak for a forwarded client."""
     raw = str(
         getattr(api, "lan_direct_trusted_proxies", "")
         or os.environ.get("HASHI_LAN_DIRECT_TRUSTED_PROXIES", "")
+        or ""
     )
     return {item.strip() for item in raw.split(",") if item.strip()}
 
 
 def _lan_peer(request, api=None) -> str:
-    """Address the LAN decision has to judge.
+    """The address the direct-plane decision is made on, or ``""`` (unknown).
 
-    A loopback transport peer is either a local process (trusted) or a
-    reverse proxy in front of a remote client.  When it forwards, only the
-    *right-most* hop counts: every proxy appends the peer it saw, so a
-    caller-supplied prefix is spoofable and is never the client we serve.
-    A configured trusted-proxy list pins which local peers may forward at
-    all; an unrecognised proxy yields no peer, so the caller falls back to
-    the relay instead of being taken for a LAN client.
+    ``""`` means the source could not be established: a forwarding chain that
+    arrived from something other than a configured trusted proxy, no trusted
+    proxy configured at all, or two header formats that disagree.  Negotiate
+    turns that into a relay; the stream refuses it outright.  A request that
+    carries no forwarding headers is judged on its transport address, so a
+    loopback caller (this machine) is a LAN peer.
     """
     peer = str(getattr(request, "remote", "") or "")
-    if not _is_loopback(request):
-        return peer
+    headers = getattr(request, "headers", None) or {}
+    forwarded = any(
+        str(headers.get(name) or "").strip()
+        for name in ("X-Forwarded-For", "X-Real-IP", "Forwarded")
+    )
     chain = _forwarded_chain(request)
     if not chain:
-        return peer
+        # Headers arrived but could not be reconciled into one chain: that is
+        # an unknown source, not a request that carried no headers at all.
+        return "" if forwarded else peer
     trusted = _trusted_proxies(api)
-    if trusted and peer not in trusted:
+    if not trusted or peer not in trusted:
+        # Unconfigured or unrecognised forwarder: the chain says nothing we can
+        # verify, so the source stays unknown rather than being assumed LAN.
         return ""
     return chain[-1]
 
@@ -599,11 +640,19 @@ def register_desktop_api(api):
             return web.json_response(
                 {"ok": False, "error": "desktop_session_expired"}, status=410
             )
+        peer = _lan_peer(request, api)
+        if not peer:
+            # An unverifiable source never gets a direct socket: the library's
+            # LAN check is optional (it exists for pure token tests), so the
+            # production entrance refuses before the token is even verified.
+            return web.json_response(
+                {"ok": False, "error": "lan_direct_source_unknown"}, status=403
+            )
         try:
             claims = verify_lan_direct(
                 lan_direct, token=token, session_id=session_id,
                 target=binding_key(record.binding),
-                peer=_lan_peer(request, api),
+                peer=peer,
                 addresses=getattr(api, "lan_direct_addresses", None),
             )
         except LanDirectError as failure:
@@ -635,7 +684,7 @@ def register_desktop_api(api):
         try:
             admit_lan_direct(
                 lan_direct, token=token, session_id=session_id,
-                target=served, peer=_lan_peer(request, api),
+                target=served, peer=peer,
                 addresses=getattr(api, "lan_direct_addresses", None),
             )
         except LanDirectError as failure:

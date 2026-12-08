@@ -78,7 +78,11 @@ class TokenSpendTest(unittest.TestCase):
 class PeerChainTest(unittest.TestCase):
     def test_the_right_most_hop_wins_over_a_spoofed_prefix(self):
         request = Request("127.0.0.1", {"X-Forwarded-For": "192.168.1.77, 203.0.113.9"})
-        self.assertEqual(desktop_api._lan_peer(request, None), "203.0.113.9")
+
+        class Trusted(object):
+            lan_direct_trusted_proxies = "127.0.0.1"
+
+        self.assertEqual(desktop_api._lan_peer(request, Trusted()), "203.0.113.9")
 
     def test_an_untrusted_proxy_leaves_the_caller_unknown(self):
         request = Request("127.0.0.1", {"X-Forwarded-For": "192.168.1.77"})
@@ -97,8 +101,14 @@ class PeerChainTest(unittest.TestCase):
         self.assertEqual(desktop_api._lan_peer(request, Api()), "192.168.1.10")
 
     def test_a_lan_client_cannot_spoof_a_hop_header(self):
+        """A self-supplied chain from an unconfigured forwarder is unknown.
+
+        Round 4/5 review: believing the transport address while ignoring the
+        header still let a caller decide which of the two was used. The source
+        is now unverifiable, so the direct plane is refused instead.
+        """
         request = Request("192.168.1.42", {"X-Forwarded-For": "192.168.1.77"})
-        self.assertEqual(desktop_api._lan_peer(request, None), "192.168.1.42")
+        self.assertEqual(desktop_api._lan_peer(request, None), "")
 
     def test_a_plain_local_process_has_no_forwarded_chain(self):
         request = Request("127.0.0.1")
@@ -120,7 +130,11 @@ class StreamWiringTest(unittest.TestCase):
         self.assertLess(body.index("service._record("), body.index("admit_lan_direct("))
 
     def test_both_entry_points_share_the_peer_rule(self):
-        self.assertEqual(len(re.findall(r"_lan_peer\(request, api\)", self.source)), 3)
+        # The stream resolves the peer once, refuses when it is unknown, and
+        # hands the same value to verify and admit.
+        self.assertEqual(len(re.findall(r"_lan_peer\(request, api\)", self.source)), 2)
+        stream = self.source[self.source.index("async def lan_direct_stream"):]
+        self.assertLess(stream.index("lan_direct_source_unknown"), stream.index("verify_lan_direct("))
 
 
 if __name__ == "__main__":
