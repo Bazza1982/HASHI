@@ -23,40 +23,52 @@ def client_context():
     return ctx
 
 
-async def test_real_tls_negotiation_reaches_the_bound_first_frame(monkeypatch):
+async def test_tls_negotiation_relays_for_another_service_and_streams_from_the_session_owner(monkeypatch):
     target = {"instance_id": "desktop-fixture", "device_id": "pc", "user_session_id": "1"}
     jpeg = b"\xff\xd8fixture\xff\xd9"
     calls = []
 
     class Broker:
+        def __init__(self, calls):
+            self.calls = calls
+
         def desktop_targets(self):
             return [target]
 
         async def invoke_desktop(self, binding, *, actor_id, session_id, operation, args):
             assert binding == target
             assert actor_id == "fixture-owner"
-            calls.append((operation, session_id))
+            self.calls.append((operation, session_id))
             if operation == "desktop_frame":
                 if args["after_frame"]:
                     raise desktop_api.DesktopError("desktop_worker_unavailable", 503)
                 return {"meta": {"frame_id": "frame-1"}, "jpeg": base64.b64encode(jpeg).decode("ascii")}
             return {}
 
-    api = SimpleNamespace(
-        app=web.Application(),
-        orchestrator=SimpleNamespace(capability_broker=Broker()),
-        _v1_owner_id=lambda request: "fixture-owner",
-        lan_direct_secret="test-direct-secret",
-        lan_direct_endpoints={},
-    )
-    desktop_api.register_desktop_api(api)
+    def make_server(calls):
+        api = SimpleNamespace(
+            app=web.Application(),
+            orchestrator=SimpleNamespace(capability_broker=Broker(calls)),
+            _v1_owner_id=lambda request: "fixture-owner",
+            lan_direct_secret="test-direct-secret",
+            lan_direct_endpoints={},
+        )
+        desktop_api.register_desktop_api(api)
+        return api, TestServer(api.app)
+
+    api, server = make_server(calls)
+    peer_calls = []
+    _, peer_server = make_server(peer_calls)
     trust = client_context()
     monkeypatch.setattr(desktop_api, "probe_direct_endpoint", partial(lan.probe_direct_endpoint, ssl_context=trust))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(CERT, KEY)
-    server = TestServer(api.app)
     await server.start_server(ssl=tls)
-    async with TestClient(server, connector=TCPConnector(ssl=trust)) as client:
+    await peer_server.start_server(ssl=tls)
+    async with (
+        TestClient(server, connector=TCPConnector(ssl=trust)) as client,
+        TestClient(peer_server, connector=TCPConnector(ssl=trust)),
+    ):
         endpoint = str(server.make_url(lan.STREAM_PATH).with_scheme("wss"))
         api.lan_direct_endpoints["pc"] = endpoint
         opened = await client.post("/api/v1/desktop/operation", json={
@@ -73,12 +85,26 @@ async def test_real_tls_negotiation_reaches_the_bound_first_frame(monkeypatch):
         assert calls == [("desktop_info", session_id)]
 
         route = "/api/v1/desktop/lan-direct/negotiate"
+        api.lan_direct_endpoints["pc"] = str(peer_server.make_url(lan.STREAM_PATH).with_scheme("wss"))
+        response = await client.post(route, json=session)
+        assert response.status == 200, await response.text()
+        alternate = await response.json()
+        assert alternate["mode"] == "relay"
+        assert alternate["reason"] == "lan_direct_target_unconfirmed"
+        assert "token" not in alternate and "endpoint" not in alternate
+        relayed = await client.post("/api/v1/desktop/operation", json={**session, "operation": "frame"})
+        assert relayed.status == 200, await relayed.text()
+        assert await relayed.read() == jpeg
+        assert peer_calls == []
+
+        api.lan_direct_endpoints["pc"] = endpoint
+        calls.clear()
         response = await client.post(route, json=session)
         assert response.status == 200, await response.text()
         result = await response.json()
         assert result["mode"] == "lan_direct", result
         assert result["endpoint"] == endpoint
-        assert calls == [("desktop_info", session_id)]
+        assert calls == []
         async with client.session.ws_connect(result["endpoint"], params={**session, "token": result["token"]}) as stream:
             assert (await stream.receive_json(timeout=2))["type"] == "ready"
             assert (await stream.receive_json(timeout=2))["meta"]["frame_id"] == "frame-1"
@@ -112,6 +138,11 @@ class EndpointProbeTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.servers = []
+        self.probe = partial(
+            lan.probe_direct_endpoint,
+            readiness_key=b"fixture-readiness-key",
+            ssl_context=client_context(),
+        )
 
     async def asyncTearDown(self):
         for server in self.servers:
@@ -139,8 +170,7 @@ class EndpointProbeTest(unittest.IsolatedAsyncioTestCase):
             writer.close()
 
         port = await self._serve(handler)
-        reason = await lan.probe_direct_endpoint(
-            self._table(port), "pc", ssl_context=client_context())
+        reason = await self.probe(self._table(port), "pc")
         self.assertEqual(reason, "lan_direct_target_unreachable")
 
     async def test_a_tls_listener_without_the_frame_entry_is_not_announced(self):
@@ -151,8 +181,7 @@ class EndpointProbeTest(unittest.IsolatedAsyncioTestCase):
             writer.close()
 
         port = await self._serve(handler, tls=True)
-        reason = await lan.probe_direct_endpoint(
-            self._table(port), "pc", ssl_context=client_context())
+        reason = await self.probe(self._table(port), "pc")
         self.assertEqual(reason, "lan_direct_target_unreachable")
 
     async def test_a_generic_tls_health_response_does_not_prove_the_stream_route(self):
@@ -163,19 +192,16 @@ class EndpointProbeTest(unittest.IsolatedAsyncioTestCase):
             writer.close()
 
         port = await self._serve(handler, tls=True)
-        reason = await lan.probe_direct_endpoint(
-            self._table(port), "pc", ssl_context=client_context())
+        reason = await self.probe(self._table(port), "pc")
         self.assertEqual(reason, "lan_direct_target_unreachable")
 
     async def test_a_closed_port_falls_back_to_the_relay(self):
         port = 1  # nothing listens there
-        reason = await lan.probe_direct_endpoint(
-            {"pc": "wss://127.0.0.1:%d%s" % (port, lan.STREAM_PATH)}, "pc",
-            ssl_context=client_context())
+        reason = await self.probe(self._table(port), "pc")
         self.assertEqual(reason, "lan_direct_target_unreachable")
 
     async def test_an_unconfigured_target_is_left_to_the_resolution_reason(self):
-        reason = await lan.probe_direct_endpoint({}, "pc")
+        reason = await self.probe({}, "pc")
         self.assertEqual(reason, "")
 
     async def test_an_unreachable_endpoint_never_issues_a_token(self):

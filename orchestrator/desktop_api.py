@@ -16,9 +16,9 @@ from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
 from orchestrator.desktop_lan_direct import (
-    DIRECT_READY_HEADER, DIRECT_READY_VERSION, LAN_DIRECT_ENGINE_MODES, STREAM_PATH,
+    DIRECT_CHALLENGE_HEADER, DIRECT_READY_HEADER, LAN_DIRECT_ENGINE_MODES, STREAM_PATH,
     LanDirectError, LanDirectPolicy, admit as admit_lan_direct, binding_key,
-    negotiate as negotiate_lan_direct, probe_direct_endpoint, target_endpoint, target_identity,
+    direct_ready_proof, negotiate as negotiate_lan_direct, probe_direct_endpoint, target_endpoint, target_identity,
     verify as verify_lan_direct,
 )
 
@@ -591,6 +591,9 @@ def register_desktop_api(api):
     lan_direct = LanDirectPolicy(secret=str(
         getattr(api, "lan_direct_secret", "") or os.environ.get("HASHI_LAN_DIRECT_SECRET", "")
     ))
+    # Session records belong to this service. A shared token-signing secret
+    # cannot prove that a different listener has access to those records.
+    readiness_key = os.urandom(32)
 
     async def lan_direct_negotiate(request):
         """Hand out a short-lived direct token, or say 'keep using the relay'."""
@@ -631,7 +634,13 @@ def register_desktop_api(api):
         probe_ok = body.get("probe_ok", True) is not False
         unreachable = ""
         if lan_direct.enabled and lan_direct.secret and probe_ok:
-            unreachable = await probe_direct_endpoint(endpoints, target_id, peer=peer)
+            unreachable = await probe_direct_endpoint(
+                endpoints, target_id, peer=peer, readiness_key=readiness_key,
+            )
+            if service.sessions.get(session_id) is not record or service.clock() >= record.expires:
+                return web.json_response(
+                    {"ok": False, "error": "desktop_session_expired"}, status=410
+                )
         return web.json_response(negotiate_lan_direct(
             lan_direct,
             peer=peer,
@@ -644,12 +653,15 @@ def register_desktop_api(api):
             endpoint_unreachable=unreachable,
         ))
 
-    async def lan_direct_ready(_request):
-        # A reachability probe has no session and cannot redeem a token or see frames.
+    async def lan_direct_ready(request):
+        # The probe is independent of stream credentials and does not look up sessions.
         if not lan_direct.enabled or not lan_direct.secret:
             return web.Response(status=404)
+        proof = direct_ready_proof(readiness_key, request.headers.get(DIRECT_CHALLENGE_HEADER, ""))
+        if not proof:
+            return web.Response(status=404)
         return web.Response(status=204, headers={
-            DIRECT_READY_HEADER: DIRECT_READY_VERSION,
+            DIRECT_READY_HEADER: proof,
             "Cache-Control": "no-store",
         })
 

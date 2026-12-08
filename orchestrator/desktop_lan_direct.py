@@ -47,7 +47,8 @@ MAX_TRACKED_TOKENS = 512
 TOKEN_PREFIX = "hld1"
 STREAM_PATH = "/api/v1/desktop/lan-direct/stream"
 DIRECT_READY_HEADER = "X-HASHI-LAN-Direct"
-DIRECT_READY_VERSION = "1"
+DIRECT_CHALLENGE_HEADER = "X-HASHI-LAN-Direct-Challenge"
+DIRECT_CHALLENGE_BYTES = 16
 
 
 class LanDirectError(Exception):
@@ -425,15 +426,23 @@ def admit(
 DIRECT_PROBE_TIMEOUT_SECONDS = 0.4
 
 
+def direct_ready_proof(readiness_key: bytes, challenge: str) -> str:
+    """Answer a fresh readiness challenge with this service's private key."""
+    if len(challenge) != 2 * DIRECT_CHALLENGE_BYTES or any(char not in "0123456789abcdef" for char in challenge):
+        return ""
+    return hmac.digest(readiness_key, challenge.encode("ascii"), "sha256").hex()
+
+
 async def probe_direct_endpoint(
     endpoints,
     target_id: str,
     *,
+    readiness_key: bytes,
     peer: str | None = None,
     timeout: float = DIRECT_PROBE_TIMEOUT_SECONDS,
     ssl_context: ssl.SSLContext | None = None,
 ) -> str:
-    """Check TLS and readiness on the exact stream URL before issuing a token."""
+    """Confirm the TLS stream route can reach the service that opened the session."""
 
     try:
         url, host = target_endpoint(endpoints, target_id)
@@ -444,11 +453,19 @@ async def probe_direct_endpoint(
         return ""
     parts = urlsplit(url)
     https_url = urlunsplit(("https", parts.netloc, parts.path, "", ""))
+    challenge = os.urandom(DIRECT_CHALLENGE_BYTES).hex()
+    expected_proof = direct_ready_proof(readiness_key, challenge)
     try:
         async with ClientSession(timeout=ClientTimeout(total=timeout)) as session:
-            async with session.head(https_url, ssl=ssl_context or True, allow_redirects=False) as response:
-                if response.status == 204 and response.headers.get(DIRECT_READY_HEADER) == DIRECT_READY_VERSION:
-                    return ""
+            async with session.head(
+                https_url, ssl=ssl_context or True, allow_redirects=False,
+                headers={DIRECT_CHALLENGE_HEADER: challenge},
+            ) as response:
+                proof = response.headers.get(DIRECT_READY_HEADER)
+                if response.status == 204 and proof is not None:
+                    if proof.isascii() and hmac.compare_digest(proof, expected_proof):
+                        return ""
+                    return "lan_direct_target_unconfirmed"
     except (ClientError, OSError, asyncio.TimeoutError, ValueError):
         pass
     return "lan_direct_target_unreachable"
