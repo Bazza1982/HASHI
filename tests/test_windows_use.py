@@ -415,3 +415,15 @@ async def test_windows_helper_warmup_reports_ready(monkeypatch: pytest.MonkeyPat
     assert '"ok": true' in result
     assert '"healthy": true' in result
     assert "warm and ready" in result
+
+
+def test_usecomputer_resolver_prefers_win32_x64_binary_on_windows_arm64() -> None:
+    prelude = windows_use._build_prelude()
+    arm64_check = '$env:PROCESSOR_ARCHITECTURE -eq "ARM64"'
+    x64_exe = r'npm\node_modules\usecomputer\dist\win32-x64\usecomputer.exe'
+    cmd_shim = r'npm\usecomputer.cmd'
+    env_override = "$env:HASHI_WINDOWS_USECOMPUTER_BIN"
+
+    assert arm64_check in prelude
+    assert x64_exe in prelude
+    assert prelude.index(env_override) < prelude.index(x64_exe) < prelude.index(cmd_shim)

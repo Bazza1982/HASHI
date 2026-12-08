@@ -215,3 +215,36 @@ def test_registry_rejects_wrong_owner_and_unpublish_removes_live_route(tmp_path)
     registry.unpublish("workbench")
     with pytest.raises(ServiceEndpointError, match="unavailable"):
         registry.resolve("workbench")
+
+
+def test_discover_local_hosts_skips_link_local_apipa_addresses(monkeypatch):
+    from orchestrator import service_endpoints
+
+    monkeypatch.setattr(service_endpoints, "_is_wsl", lambda: False)
+    fake_adapters = [
+        SimpleNamespace(
+            ips=[
+                SimpleNamespace(ip="169.254.59.192"),
+                SimpleNamespace(ip="fe80::1"),
+                SimpleNamespace(ip="192.168.0.193"),
+            ]
+        )
+    ]
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "ifaddr",
+        SimpleNamespace(get_adapters=lambda: fake_adapters),
+    )
+    monkeypatch.setattr(
+        service_endpoints.socket,
+        "gethostbyname_ex",
+        lambda _name: ("spark", [], ["169.254.25.165", "192.168.0.193"]),
+    )
+
+    hosts = service_endpoints.discover_local_hosts()
+
+    assert "169.254.59.192" not in hosts
+    assert "169.254.25.165" not in hosts
+    assert "fe80::1" not in hosts
+    assert hosts[0] == "192.168.0.193"
+    assert "127.0.0.1" in hosts
