@@ -15,7 +15,8 @@ from uuid import uuid4
 from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
-from orchestrator.desktop_lan_direct import (LAN_DIRECT_ENGINE_MODES, STREAM_PATH, LanDirectError, LanDirectPolicy, admit as admit_lan_direct, negotiate as negotiate_lan_direct)
+from orchestrator.desktop_lan_direct import (LAN_DIRECT_ENGINE_MODES, STREAM_PATH, LanDirectError, LanDirectPolicy, admit as admit_lan_direct, binding_key,
+                                               negotiate as negotiate_lan_direct)
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,36 @@ class DesktopSession:
 
 def _is_loopback(request) -> bool:
     return (getattr(request, "remote", None) or "") in {"127.0.0.1", "::1", "localhost"}
+
+
+def _forwarded_peer(request) -> str:
+    """First hop a proxy reported for this request (empty when none)."""
+    headers = getattr(request, "headers", None) or {}
+    for name in ("X-Forwarded-For", "X-Real-IP"):
+        value = str(headers.get(name) or "").split(",")[0].strip()
+        if value:
+            return value
+    for part in str(headers.get("Forwarded") or "").split(";"):
+        key, _, val = part.partition("=")
+        if key.strip().lower() == "for" and val:
+            return val.strip().strip(chr(34)).strip("[]").split(":")[0]
+    return ""
+
+
+def _lan_peer(request) -> str:
+    """Address the LAN decision has to judge.
+
+    A loopback transport peer is either a local process (trusted) or a
+    reverse proxy in front of a remote client.  In the second case the
+    forwarded address is the real client, so judging the proxy would hand a
+    remote caller a direct token.
+    """
+    peer = str(getattr(request, "remote", "") or "")
+    if _is_loopback(request):
+        forwarded = _forwarded_peer(request)
+        if forwarded:
+            return forwarded
+    return peer
 
 
 def _admit_and_resolve_owner(api, request) -> str:
@@ -501,15 +532,24 @@ def register_desktop_api(api):
         except DesktopError as failure:
             status = getattr(failure, "status", None) or getattr(failure, "status_code", None) or 400
             return web.json_response({"ok": False, "error": failure.code}, status=status)
+        # The token has to name the session's own desktop, not whatever the
+        # caller typed: resolve the live record first, so issuance is bound to
+        # a real session and to the target that session actually opened.
+        try:
+            client_id = identifier(args["client_id"], "client")
+            _, record = service._record(owner, client_id, session_id)
+        except DesktopError as failure:
+            status = getattr(failure, "status", None) or 400
+            return web.json_response({"ok": False, "error": failure.code}, status=status)
         return web.json_response(negotiate_lan_direct(
             lan_direct,
-            peer=str(getattr(request, "remote", "") or ""),
+            peer=_lan_peer(request),
             wss_url=str(
                 getattr(api, "lan_direct_wss_url", "")
                 or os.environ.get("HASHI_LAN_DIRECT_WSS", "")
             ),
             session_id=session_id,
-            target=str(body.get("target") or ""),
+            target=binding_key(record.binding),
             owner=owner,
             port=_lan_port(request),
             addresses=getattr(api, "lan_direct_addresses", None),
@@ -521,12 +561,20 @@ def register_desktop_api(api):
 
         token = str(request.query.get("token") or "")
         session_id = str(request.query.get("session_id") or "")
-        target = str(request.query.get("target") or "")
         client_id = str(request.query.get("client_id") or "")
+        # Same rule as issuance: the data plane serves the binding the named
+        # session opened.  Resolving it first also keeps a dead session from
+        # burning a good token.
+        record = service.sessions.get(session_id)
+        if record is None:
+            return web.json_response(
+                {"ok": False, "error": "desktop_session_expired"}, status=410
+            )
         try:
             claims = admit_lan_direct(
-                lan_direct, token=token, session_id=session_id, target=target,
-                peer=str(getattr(request, "remote", "") or ""),
+                lan_direct, token=token, session_id=session_id,
+                target=binding_key(record.binding),
+                peer=_lan_peer(request),
                 addresses=getattr(api, "lan_direct_addresses", None),
             )
         except LanDirectError as failure:
@@ -543,10 +591,14 @@ def register_desktop_api(api):
             # The token names a session; the socket has to present the same
             # owner and client the session was opened with.  This is the one
             # gate every frame passes, so it is where the binding is proven.
-            service._record(owner, client_id, session_id)
+            _, record = service._record(owner, client_id, session_id)
+            if binding_key(record.binding) != str(claims.get("t") or ""):
+                raise DesktopError("desktop_target_mismatch", 403)
         except DesktopError as failure:
+            # Nothing is upgraded yet: answer with the real status instead of
+            # closing a WebSocket that does not exist (that raised
+            # UnboundLocalError and turned a 410 into a 500).
             code = getattr(failure, "status", None) or 403
-            await stream.close()
             return web.json_response({"ok": False, "error": failure.code}, status=code)
         stream = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8192)
         await stream.prepare(request)

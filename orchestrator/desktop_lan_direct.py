@@ -220,7 +220,10 @@ class LanDirectPolicy:
             raise LanDirectError("lan_direct_token_expired", "token expired")
         if claims.get("s") != session_id or claims.get("t") != target:
             raise LanDirectError("lan_direct_token_mismatch", "token bound to another session")
-        ident = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        # Keyed by the signed body, not the outer text: padding or a stray
+        # character gives a second presentation that decodes to the same
+        # authorization, and keying on the text let that spend twice.
+        ident = hashlib.sha256(body).hexdigest()
         self._prune(now)
         if ident in self.spent:
             raise LanDirectError("lan_direct_token_replayed", "token already used")
@@ -234,6 +237,22 @@ class LanDirectPolicy:
 
 def relay_result(reason: str) -> dict:
     return {"mode": RELAY, "reason": reason, "engine_modes": list(LAN_DIRECT_ENGINE_MODES)}
+
+
+def binding_key(binding: dict | None = None) -> str:
+    """Stable identity of the desktop target a session is bound to.
+
+    The callers of ``negotiate`` used to name a target themselves; the token
+    now carries the identity of the session's own binding instead, so a
+    direct socket can only ever serve the desktop that session opened.
+    """
+    try:
+        body = json.dumps(
+            binding or {}, sort_keys=True, separators=(",", ":"), default=str
+        )
+    except (TypeError, ValueError):  # pragma: no cover - exotic binding
+        body = repr(binding)
+    return "b1:" + hashlib.sha256(body.encode("utf-8")).hexdigest()[:24]
 
 
 def negotiate(
