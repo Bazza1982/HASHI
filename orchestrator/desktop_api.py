@@ -18,6 +18,7 @@ from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_F
 from orchestrator.desktop_lan_direct import (LAN_DIRECT_ENGINE_MODES, STREAM_PATH, LanDirectError, LanDirectPolicy, admit as admit_lan_direct, binding_key,
     target_endpoint,
     target_identity,
+    probe_direct_endpoint,
     verify as verify_lan_direct,
                                                negotiate as negotiate_lan_direct)
 
@@ -648,15 +649,22 @@ def register_desktop_api(api):
         except DesktopError as failure:
             status = getattr(failure, "status", None) or 400
             return web.json_response({"ok": False, "error": failure.code}, status=status)
+        endpoints = _lan_endpoints(api)
+        target_id = target_identity(record.binding)
+        # The table only records what an operator wrote: probe the endpoint over
+        # TLS before announcing it, so a listener without TLS (or without our
+        # frame entry) falls back to the relay instead of advertising a dead URL.
+        unreachable = await probe_direct_endpoint(endpoints, target_id)
         return web.json_response(negotiate_lan_direct(
             lan_direct,
             peer=_lan_peer(request, api),
             session_id=session_id,
             target=binding_key(record.binding),
             owner=owner,
-            endpoints=_lan_endpoints(api),
-            target_id=target_identity(record.binding),
+            endpoints=endpoints,
+            target_id=target_id,
             probe_ok=body.get("probe_ok", True) is not False,
+            endpoint_unreachable=unreachable,
         ))
 
     async def lan_direct_stream(request):

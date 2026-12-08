@@ -26,6 +26,8 @@ import json
 import os
 import socket
 import time
+import asyncio
+import ssl
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from typing import Callable, Sequence
@@ -323,6 +325,7 @@ def negotiate(
     owner: str = "",
     probe_ok: bool = True,
     endpoints=None,
+    endpoint_unreachable: str = "",
     target_id: str = "",
     addresses: Sequence[str] | None = None,
 ) -> dict:
@@ -336,6 +339,8 @@ def negotiate(
         endpoint, host = target_endpoint(endpoints, target_id)
     except LanDirectError as failure:
         return relay_result(failure.code)
+    if endpoint_unreachable:
+        return relay_result(endpoint_unreachable)
     if not same_lan(peer, [host]):
         return relay_result("not_same_lan")
     try:
@@ -405,3 +410,75 @@ def admit(
                 "not_same_lan", "the direct client is no longer on this LAN"
             )
     return policy.redeem(token, session_id=session_id, target=target)
+
+
+DIRECT_PROBE_TIMEOUT_SECONDS = 0.4
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+async def probe_direct_endpoint(
+    endpoints,
+    target_id: str,
+    *,
+    timeout: float = DIRECT_PROBE_TIMEOUT_SECONDS,
+    ssl_context=None,
+) -> str:
+    """Contact the advertised endpoint over TLS before it is announced.
+
+    A ``wss://`` entry in the table only proves that somebody wrote a URL: the
+    data plane stays useless unless that listener terminates TLS and answers our
+    frame entry, so the endpoint is actually contacted (TLS handshake plus a
+    WebSocket upgrade for ``STREAM_PATH``). Returns "" when the endpoint is
+    usable, otherwise the relay reason to fall back with.
+    """
+
+    try:
+        url, _host = target_endpoint(endpoints, target_id)
+    except LanDirectError:
+        # Resolution already fails closed; negotiate() reports its own reason.
+        return ""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if not host:
+        return "lan_direct_target_unreachable"
+    port = parts.port or 443
+    context = ssl_context or ssl.create_default_context()
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    accept = base64.b64encode(
+        hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+    ).decode("ascii")
+    request = (
+        "GET " + STREAM_PATH + " HTTP/1.1\r\n"
+        + "Host: " + host + ":" + str(port) + "\r\n"
+        + "Upgrade: websocket\r\n"
+        + "Connection: Upgrade\r\n"
+        + "Sec-WebSocket-Key: " + key + "\r\n"
+        + "Sec-WebSocket-Version: 13\r\n\r\n"
+    ).encode("ascii")
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=context, server_hostname=host),
+            timeout,
+        )
+        writer.write(request)
+        await asyncio.wait_for(writer.drain(), timeout)
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
+    except (OSError, ssl.SSLError, asyncio.TimeoutError, asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError, ValueError):
+        return "lan_direct_target_unreachable"
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (OSError, ssl.SSLError):
+                pass
+    text = head.decode("latin-1", "replace")
+    status = text.split("\r\n", 1)[0]
+    lowered = text.lower()
+    if " 101" not in status:
+        return "lan_direct_target_unreachable"
+    if "upgrade: websocket" not in lowered or accept.lower() not in lowered:
+        return "lan_direct_target_unreachable"
+    return ""

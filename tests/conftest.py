@@ -43,3 +43,21 @@ def permission_clock() -> float:
     """Shared approval fixtures inject the same stable trusted time."""
     return time.time()
 # HASHI-Fingerprint: hfp_94702ec91de742a1937e7aafc4a3aa25
+
+
+@pytest.fixture(autouse=True)
+def _lan_direct_endpoint_reachable(monkeypatch):
+    """Keep HTTP fixtures on the trusted path of the LAN Direct probe.
+
+    The probe itself is exercised against a real TLS listener in
+    ``test_desktop_lan_direct_probe.py``; HTTP fixtures never run a TLS frame
+    entry for the endpoints they write into the table, so they stand in a
+    reachable probe instead of relaying their token expectations away.
+    """
+
+    from orchestrator import desktop_api as desktop_api_module
+
+    async def _reachable(*_args, **_kwargs):
+        return ""
+
+    monkeypatch.setattr(desktop_api_module, "probe_direct_endpoint", _reachable)
