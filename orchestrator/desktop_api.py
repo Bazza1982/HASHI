@@ -6,12 +6,14 @@ import base64
 import hmac
 import json
 import logging
+import tempfile
 import time
 from dataclasses import dataclass, field
 from uuid import uuid4
 
 from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
+from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
 
 logger = logging.getLogger(__name__)
 
@@ -182,14 +184,7 @@ class DesktopSessionService:
                 record = DesktopSession(owner, client, dict(target), now+SESSION_TTL, now)
                 self.sessions[sid] = record
                 return {"session_id": sid, "binding": target, **info}
-        sid = identifier(b.get("session_id"), "session")
-        record = self.sessions.get(sid)
-        if record is None: raise DesktopError("desktop_session_expired", 410)
-        if not hmac.compare_digest(owner, record.owner) or not hmac.compare_digest(client, record.client):
-            raise DesktopError("desktop_session_forbidden", 403)
-        now = self.clock()
-        record.expires = now+SESSION_TTL
-        record.last_touch = now
+        sid, record = self._record(owner, client, b.get("session_id"))
         mapping = {"previews": "desktop_previews", "frame": "desktop_frame", "control": "desktop_control", "input": "desktop_input", "view": "desktop_view", "close": "desktop_close"}
         if op not in mapping: raise DesktopError("desktop_invalid_operation")
         if op == "frame":
@@ -217,6 +212,90 @@ class DesktopSessionService:
                 return await call()
             finally:
                 if op == "close": self.sessions.pop(sid, None)
+
+    def _record(self, owner, client, session_id):
+        """Resolve one live session; owner and client are both pinned."""
+        sid = identifier(session_id, "session")
+        record = self.sessions.get(sid)
+        if record is None:
+            raise DesktopError("desktop_session_expired", 410)
+        if not hmac.compare_digest(owner, record.owner) or not hmac.compare_digest(client, record.client):
+            raise DesktopError("desktop_session_forbidden", 403)
+        now = self.clock()
+        record.expires = now + SESSION_TTL
+        record.last_touch = now
+        return sid, record
+
+    async def clipboard_push(self, owner, body):
+        """Write text or a picture through the session's active control lease."""
+        b = fields(body, {"session_id", "client_id", "lease_id", "kind", "text", "image_base64", "mime", "auto_paste"},
+                   {"session_id", "client_id", "lease_id", "kind"})
+        sid, record = self._record(owner, identifier(b["client_id"], "client"), b["session_id"])
+        lease = identifier(b["lease_id"], "lease")
+        paste = b.get("auto_paste", False)
+        if not isinstance(paste, bool):
+            raise DesktopError("desktop_invalid_fields")
+        if b["kind"] == "text":
+            args = {"kind": "text", "text": clipboard_text(b.get("text")), "auto_paste": paste, "lease_id": lease}
+        elif b["kind"] == "image":
+            data, mime = clipboard_image(b)
+            args = {"kind": "image", "image_base64": base64.b64encode(data).decode("ascii"), "mime": mime,
+                    "auto_paste": paste, "lease_id": lease}
+        else:
+            raise DesktopError("desktop_clipboard_invalid_kind")
+        async with record.lock:
+            return await self.broker().invoke_desktop(record.binding, actor_id=owner, session_id=sid,
+                                                      operation="desktop_clipboard_push", args=args)
+
+    async def clipboard_file(self, owner, body, source, size: int):
+        """Relay one file to the Worker in bounded chunks, then CF_HDROP it.
+
+        ``source`` is a seekable spool, never one 50 MB bytes object: the Core
+        keeps at most two chunks in memory while the Worker stages the rest.
+        """
+        name = clipboard_name(body.get("name", ""))
+        lease = identifier(body.get("lease_id", ""), "lease")
+        paste = body.get("auto_paste", False)
+        if not isinstance(paste, bool):
+            raise DesktopError("desktop_invalid_fields")
+        sid, record = self._record(owner, identifier(body.get("client_id", ""), "client"),
+                                   body.get("session_id", ""))
+        if not 0 < size <= MAX_CLIPBOARD_FILE_BYTES:
+            raise DesktopError("desktop_clipboard_too_large", 413)
+        upload_id = "clip-" + uuid4().hex
+        sent, index = 0, 0
+        pending = source.read(CLIPBOARD_CHUNK_BYTES)
+        if not pending:
+            raise DesktopError("desktop_clipboard_invalid_file")
+        while pending:
+            following = source.read(CLIPBOARD_CHUNK_BYTES)
+            # The session lock is taken per chunk rather than for the whole
+            # file: a control heartbeat has to renew the Worker's lease between
+            # chunks, or a long upload outlives the lease its chunks are
+            # validated against. Order inside one upload is kept by this loop.
+            async with record.lock:
+                await self.broker().invoke_desktop(
+                    record.binding, actor_id=owner, session_id=sid,
+                    operation="desktop_clipboard_file",
+                    args={"upload_id": upload_id, "name": name, "index": index,
+                          "data_base64": base64.b64encode(pending).decode("ascii"),
+                          "last": not following, "size": size,
+                          "auto_paste": paste, "lease_id": lease})
+            sent += len(pending)
+            index += 1
+            pending = following
+        if sent != size:
+            raise DesktopError("desktop_clipboard_invalid_file")
+        return {"kind": "file", "name": name, "bytes": sent, "auto_paste": paste}
+
+    async def clipboard_pull(self, owner, body):
+        """Read the remote clipboard; the control lease gates it like any input."""
+        b = fields(body, {"session_id", "client_id", "lease_id"},
+                   {"session_id", "client_id", "lease_id"})
+        sid, record = self._record(owner, identifier(b["client_id"], "client"), b["session_id"])
+        return await self.broker().invoke_desktop(record.binding, actor_id=owner, session_id=sid,
+                                                  operation="desktop_clipboard_pull",
+                                                  args={"lease_id": identifier(b["lease_id"], "lease")})
 
     async def close(self):
         records, self.sessions = self.sessions, {}
@@ -287,8 +366,105 @@ def register_desktop_api(api):
             if not authenticated:
                 return web.json_response({"ok": False, "error_code": "desktop_unavailable"}, status=503, headers=headers)
             return unavailable(exc, phase=phase, dispatched=dispatched, readonly=readonly, headers=headers)
+    CLIPBOARD_JSON_BYTES = 16 * 1024 * 1024
+
+    async def _read_json(request, limit):
+        raw = bytearray()
+        async for chunk in request.content.iter_chunked(65536):
+            raw.extend(chunk)
+            if len(raw) > limit:
+                raise DesktopError("desktop_request_too_large", 413)
+        try:
+            body = json.loads(bytes(raw))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise DesktopError("desktop_invalid_request") from exc
+        if not isinstance(body, dict):
+            raise DesktopError("desktop_invalid_request")
+        return body
+
+    async def _read_binary(request, limit):
+        spool = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
+        size = 0
+        try:
+            async for chunk in request.content.iter_chunked(65536):
+                size += len(chunk)
+                if size > limit:
+                    raise DesktopError("desktop_clipboard_too_large", 413)
+                spool.write(chunk)
+            if not size:
+                raise DesktopError("desktop_clipboard_invalid_file")
+            spool.seek(0)
+            return spool, size
+        except BaseException:
+            spool.close()
+            raise
+
+    async def clipboard_push(request):
+        headers = {"Cache-Control": "no-store, private", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"}
+        authenticated, dispatched, phase = False, False, "scope"
+        try:
+            owner = _admit_and_resolve_owner(api, request)
+            authenticated, phase = True, "parse"
+            if request.content_type == "application/json":
+                body = await _read_json(request, CLIPBOARD_JSON_BYTES)
+                phase, dispatched = "dispatch", True
+                result = await service.clipboard_push(owner, body)
+            elif request.content_type == "application/octet-stream":
+                query = request.query
+                phase = "read"
+                spool, size = await _read_binary(request, MAX_CLIPBOARD_FILE_BYTES)
+                try:
+                    phase, dispatched = "dispatch", True
+                    result = await service.clipboard_file(owner, {
+                        "session_id": query.get("session_id", ""),
+                        "client_id": query.get("client_id", ""),
+                        "lease_id": query.get("lease_id", ""),
+                        "name": query.get("name", ""),
+                        "auto_paste": query.get("auto_paste", "").strip().lower() in {"1", "true", "yes"},
+                    }, spool, size)
+                finally:
+                    spool.close()
+            else:
+                raise DesktopError("desktop_json_required", 415)
+            return web.json_response({"ok": True, **result}, headers=headers)
+        except DesktopError as exc:
+            return web.json_response({"ok": False, **exc.projection()}, status=exc.status, headers=headers)
+        except (ValueError, TypeError, KeyError) as exc:
+            if not dispatched:
+                return web.json_response({"ok": False, "error_code": "desktop_invalid_request"}, status=400, headers=headers)
+            return unavailable(exc, phase=phase, dispatched=dispatched, readonly=False, headers=headers)
+        except Exception as exc:
+            if not authenticated:
+                return web.json_response({"ok": False, "error_code": "desktop_unavailable"}, status=503, headers=headers)
+            return unavailable(exc, phase=phase, dispatched=dispatched, readonly=False, headers=headers)
+
+    async def clipboard_pull(request):
+        headers = {"Cache-Control": "no-store, private", "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"}
+        authenticated, dispatched, phase = False, False, "scope"
+        try:
+            owner = _admit_and_resolve_owner(api, request)
+            authenticated, phase = True, "parse"
+            if request.content_type != "application/json":
+                raise DesktopError("desktop_json_required", 415)
+            body = await _read_json(request, 32768)
+            phase, dispatched = "read", True
+            result = await service.clipboard_pull(owner, body)
+            return web.json_response({"ok": True, **result}, headers=headers)
+        except DesktopError as exc:
+            return web.json_response({"ok": False, **exc.projection()}, status=exc.status, headers=headers)
+        except (ValueError, TypeError, KeyError) as exc:
+            if not dispatched:
+                return web.json_response({"ok": False, "error_code": "desktop_invalid_request"}, status=400, headers=headers)
+            return unavailable(exc, phase=phase, dispatched=dispatched, readonly=True, headers=headers)
+        except Exception as exc:
+            if not authenticated:
+                return web.json_response({"ok": False, "error_code": "desktop_unavailable"}, status=503, headers=headers)
+            return unavailable(exc, phase=phase, dispatched=dispatched, readonly=True, headers=headers)
+
     async def cleanup(_app):
         await service.close()
     api.app.router.add_post("/api/v1/desktop/operation", handle)
+    api.app.router.add_post("/api/v1/desktop/clipboard/push", clipboard_push)
+    api.app.router.add_post("/api/v1/desktop/clipboard/pull", clipboard_pull)
     api.app.on_cleanup.append(cleanup)
 # HASHI-Fingerprint: hfp_a8af9118e2034e5782459ff2ccb89843
