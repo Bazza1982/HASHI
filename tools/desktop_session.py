@@ -347,7 +347,12 @@ class DesktopController:
                 interval = self._frame_interval(sess, refresh_profile, now)
                 cached = sess.frame_cache
                 size_profile_changed = (sess.last_profile == "ultra_smooth") != (refresh_profile == "ultra_smooth")
-                if cached and not size_profile_changed and now-sess.last_capture < interval:
+                turbo = engine_mode == "turbo_tiles"
+                # A cached classic frame cannot stand in for turbo: the viewer is holding a
+                # turbo frame id, so reusing the cache answers with an unmarked JPEG and a
+                # static picture would never switch engines. Turbo always goes through
+                # _tile_payload, which answers a keyframe while the viewer has no baseline.
+                if cached and not size_profile_changed and not turbo and now-sess.last_capture < interval:
                     if refresh_profile == "ultra_smooth" and after != cached["meta"]["frame_id"]:
                         raise DesktopError("desktop_capture_busy", 429)
                     return self._project(cached, after, sess, refresh_profile)
@@ -376,7 +381,7 @@ class DesktopController:
             with self.guard:
                 cached = sess.frame_cache
                 changed = not cached or cached["digest"] != digest or cached["meta"]["view_revision"] != view_revision or (cached["profile"] == "ultra_smooth") != (refresh_profile == "ultra_smooth")
-            if changed and engine_mode == "turbo_tiles":
+            if turbo:
                 tiled = self._tile_payload(session_id, sess, image, after, capture_at, refresh_profile,
                                            view_revision, display_ids, rect, display_regions)
                 if tiled is not None: return tiled

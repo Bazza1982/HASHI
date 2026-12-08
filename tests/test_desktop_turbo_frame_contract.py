@@ -297,5 +297,39 @@ class TurboFrameContract(unittest.TestCase):
         self.assertEqual(decoded[1]["revision"], 2)
 
 
+    def test_a_static_picture_enters_turbo_in_the_same_session(self):
+        """Classic -> Turbo must not wait for the picture to move.
+
+        Review round 6: after a classic frame in the same session the cached
+        JPEG answered the first turbo request, so a still picture kept getting
+        unmarked 204s until some pixel changed.
+        """
+        now = [self.controller.clock()]
+        self.controller.clock = lambda: now[0]
+
+        classic = self.frame()
+        self.assertTrue(classic["jpeg"])
+
+        first = self.frame(engine_mode="turbo_tiles")
+        self.assertEqual(first["meta"]["encoding"], "keyframe")
+        self.assertIsNone(first.get("jpeg"))
+        self.assertEqual(len(first["meta"]["patches"]), 1)
+
+        frame_id = first["meta"]["frame_id"]
+        for _ in range(6):
+            now[0] += 1.0
+            still = self.frame(engine_mode="turbo_tiles", after_frame=frame_id)
+            self.assertEqual(still["meta"]["encoding"], "unchanged")
+            self.assertIsNone(still.get("jpeg"))
+            self.assertEqual(still["meta"]["frame_id"], frame_id)
+
+        # A small change after the static stretch is still a delta.
+        self.native.marks[(0, 0)] = (255, 255, 255)
+        now[0] += 1.0
+        delta = self.frame(engine_mode="turbo_tiles", after_frame=frame_id)
+        self.assertEqual(delta["meta"]["encoding"], "tiles")
+        self.assertTrue(delta["meta"]["patches"])
+
+
 if __name__ == "__main__":
     unittest.main()
