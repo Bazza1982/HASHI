@@ -58,7 +58,7 @@ def _usable_port(value: Any) -> int | None:
         resolved = int(value)
     except (TypeError, ValueError):
         return None
-    return resolved if resolved > 0 else None
+    return resolved if 0 < resolved <= 65535 else None
 
 def resolve_remote_endpoint(root: Path | str, config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Resolve ``{"port", "use_tls"}`` for ``root``.

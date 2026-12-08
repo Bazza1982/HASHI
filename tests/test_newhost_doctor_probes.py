@@ -174,7 +174,7 @@ Action:                               Allow
 
 
 def _firewall_probe(output: str, port: int) -> dict:
-    completed = types.SimpleNamespace(stdout=output)
+    completed = types.SimpleNamespace(stdout=output, returncode=0)
     with mock.patch.object(terminal_support.subprocess, "run", return_value=completed):
         return terminal_support._firewall_probe(port)
 

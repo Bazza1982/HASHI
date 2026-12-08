@@ -5,6 +5,7 @@ import argparse
 from collections import deque
 from contextlib import redirect_stdout, redirect_stderr
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -183,6 +184,20 @@ def _configured_api_host(root):
     return value
 
 
+def _is_loopback_host(value):
+    """True when ``value`` is a loopback address; ``None`` when unset."""
+
+    text = str(value or '').strip()
+    if not text:
+        return None
+    if text.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return None
+
+
 def _health_status(host, port, use_tls):
     """Return ``(reachable, detail)`` from a real ``/health`` request.
 
@@ -217,6 +232,7 @@ def _lan_probe(root):
     from orchestrator.remote_lifecycle import load_settings
 
     report = {'bind_host': None, 'publishable_host': None, 'api_host': None,
+              'api_loopback_only': None, 'target': None,
               'port': None, 'scheme': None, 'reachable': None, 'detail': ''}
     try:
         settings = load_settings(root)
@@ -242,7 +258,12 @@ def _lan_probe(root):
     except Exception:
         publishable = None
     report['publishable_host'] = publishable
-    target = api_host or publishable or '127.0.0.1'
+    report['api_loopback_only'] = _is_loopback_host(api_host)
+    # global.api_host is the Backend API / gateway bind, not the Remote
+    # listener: probing it reported a LAN Remote as unreachable whenever the
+    # API was bound to loopback.
+    target = publishable or '127.0.0.1'
+    report['target'] = target
     reachable, detail = _health_status(target, report['port'], settings.use_tls)
     report['reachable'] = reachable
     if detail:
@@ -254,8 +275,10 @@ _FIREWALL_FIELDS = {
     'enabled': ('enabled', '已启用'),
     'action': ('action', '操作'),
     'port': ('localport', '本地端口'),
+    'protocol': ('protocol', '协议'),
 }
 
+_TCP_CAPABLE_PROTOCOLS = {'tcp', 'any'}
 _ENABLED_VALUES = {'yes', 'true', '是'}
 _ALLOW_VALUES = {'allow', '允许'}
 _BLOCK_VALUES = {'block', '阻止'}
@@ -308,6 +331,9 @@ def _port_in_localports(value, wanted):
         token = token.strip()
         if not token:
             continue
+        if token.lower() in {'any', '*'}:
+            # "LocalPort: Any" covers every port, including the Remote one.
+            return True
         if token == wanted:
             return True
         low, _, high = token.partition('-')
@@ -336,25 +362,46 @@ def _firewall_probe(port):
         report.update(checked=True, detail=type(exc).__name__)
         return report
     report['checked'] = True
+    if completed.returncode != 0:
+        # A failed query proves nothing: report unknown, not 'no rules'.
+        report['detail'] = ('netsh query failed (exit ' + str(completed.returncode)
+                            + '); firewall state unknown')
+        return report
     wanted = str(int(port or 0))
-    allow = block = False
+    allow = block = uncertain = False
     for rule in _netsh_rule_blocks((completed.stdout or '').splitlines()):
         if _netsh_field(rule, 'enabled').lower() not in _ENABLED_VALUES:
             continue
-        if not _port_in_localports(_netsh_field(rule, 'port'), wanted):
+        protocol = _netsh_field(rule, 'protocol').lower()
+        if protocol and protocol not in _TCP_CAPABLE_PROTOCOLS:
+            # A UDP-only rule cannot open or close the Remote's TCP listener.
             continue
         action = _netsh_field(rule, 'action').lower()
+        if action not in _ALLOW_VALUES and action not in _BLOCK_VALUES:
+            continue
+        if not _port_in_localports(_netsh_field(rule, 'port'), wanted):
+            continue
+        if action in _BLOCK_VALUES and protocol not in {'tcp', 'any'}:
+            # The rule names no protocol, so it may or may not cover TCP.
+            uncertain = True
         if action in _ALLOW_VALUES:
             allow = True
-        elif action in _BLOCK_VALUES:
+        else:
             block = True
     report['rule_present'] = allow
     report['blocked'] = block
+    report['uncertain'] = uncertain
     if allow and block:
         report['detail'] = (f'port {wanted} has both Allow and Block inbound rules; '
                             'Block wins')
+    elif allow and uncertain:
+        report['detail'] = ('port ' + wanted + ' has an allow rule and a block rule whose '
+                            'scope is unconfirmed; possible conflict')
     elif allow:
         report['detail'] = 'inbound allow rule mentions port ' + wanted
+    elif block and uncertain:
+        report['detail'] = ('inbound block rule mentions port ' + wanted
+                            + '; a rule without a protocol leaves the scope unconfirmed')
     elif block:
         report['detail'] = 'inbound block rule mentions port ' + wanted + '; no allow rule'
     else:
@@ -378,6 +425,13 @@ def doctor(registry, inspect):
         missing = [type(exc).__name__ + ': approved runtime/dependencies unavailable']
     records = registry.records()
     probe_root = registry.resolved_code_root(records[0]) if records else registry.program_root
+    if records:
+        home = str(records[0].get('bridge_home') or '').strip()
+        if home:
+            # The Remote config (agents.json / instances.json / remote/config.yaml)
+            # lives in the instance home; probing the program directory misread
+            # installs where program and instance directories differ.
+            probe_root = Path(home)
     lan = _lan_probe(probe_root)
     return {'environment':registry.environment_id, 'entry':str(registry.program_root / 'cli.js'),
             'path_entries':entries,'runtime':runtime,'missing':missing,

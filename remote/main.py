@@ -39,7 +39,7 @@ from orchestrator.agent_move.package import (
     AGENT_MOVE_CAPABILITY,
     AGENT_TRANSFER_LIFECYCLE_CAPABILITY,
 )
-from orchestrator.remote_endpoint_config import as_bool
+from orchestrator.remote_endpoint_config import as_bool, resolve_remote_endpoint
 from orchestrator.remote_lifecycle import read_disabled_state
 from orchestrator.runtime_defaults import DEFAULT_WORKBENCH_PORT
 from orchestrator.stable_port_allocator import (
@@ -61,7 +61,6 @@ from remote.peer.lan import LanDiscovery, build_local_network_profile
 from remote.peer.registry import PeerRegistry
 from remote.peer.tailscale import TailscaleDiscovery
 from remote.port_selection import DEFAULT_PORT
-from remote.supervisor_identity import configured_remote_port
 from remote.protocol_manager import (
     PROTOCOL_VERSION,
     ProtocolManager,
@@ -351,14 +350,15 @@ def _load_agents_config(hashi_root: Path) -> dict:
 
 
 def _resolve_configured_remote_port(hashi_root: Path, config: dict | None = None) -> int:
-    value = configured_remote_port(hashi_root)
-    if value is not None:
-        return value
-    server = (config or {}).get("server") or {}
-    try:
-        return int(server.get("port") or DEFAULT_PORT)
-    except Exception:
-        return DEFAULT_PORT
+    """One stepwise resolver, shared with the launcher.
+
+    Round 3 kept a second precedence here (instance port, then the YAML
+    ``server.port``), so an invalid instance port picked the YAML port while the
+    launcher picked ``agents.json`` ``global.remote_port``, and an out-of-range
+    instance port was accepted outright.
+    """
+
+    return int(resolve_remote_endpoint(hashi_root, config)["port"])
 
 
 def _build_port_allocator(hashi_root: Path, *, host: str) -> StablePortAllocator:
