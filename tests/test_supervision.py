@@ -676,11 +676,15 @@ def test_a_managed_instance_keeps_working_while_the_administrator_is_offline(tmp
         assert status["overlay"]["model"] == {"agent": "helper", "default_model": "local"}
         assert status["policy_version"] == 1
 
-        offline = _as_error(beta.service.report, "heartbeat")
-        assert (offline.code, offline.status) == ("peer_unreachable", 502)
-        # A failed report changes nothing locally.
+        # M3: an offline administrator no longer fails the caller; the report is
+        # held in the bounded local queue instead, and nothing local changes.
+        beta.switches(supervision=True)
+        offline = beta.service.report("heartbeat")
+        assert offline["queued"] is True
+        assert offline["queued_count"] == 1
         assert beta.status()["overlay"]["model"] == {"agent": "helper", "default_model": "local"}
         assert beta.status()["policy_version"] == 1
+        assert len(beta.store.load("beta")["queue"]) == 1
 
         # Local management still works with the Administrator gone.
         assert beta.service.unmanage()["role"] == ROLE_STANDALONE

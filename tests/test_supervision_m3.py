@@ -1,0 +1,337 @@
+"""Supervision M3: local L1/L2/L3 filtering, a bounded offline queue, summaries.
+
+No HTTP listener is started: the service is the unit under test and its transport
+is a recorder, so a report's *filtered* payload can be asserted byte for byte.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from orchestrator import supervision_privacy as privacy
+from orchestrator.supervision import (
+    ROLE_MANAGED,
+    SupervisionError,
+    SupervisionService,
+    SupervisionStore,
+)
+
+NOW = 1_000_000.0
+
+
+class Recorder:
+    """A transport that records what would have left the machine."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self.failure: SupervisionError | None = None
+
+    def post_json(self, url, payload, token="", *, timeout):
+        self.calls.append({"url": url, "body": json.loads(json.dumps(payload)), "token": token})
+        if self.failure is not None:
+            raise self.failure
+        return 200, {"ok": True, "instance": "admin"}
+
+    def last_payload(self) -> dict:
+        return self.calls[-1]["body"]["payload"]
+
+    def last_body(self) -> str:
+        return json.dumps(self.calls[-1]["body"])
+
+
+def offline() -> SupervisionError:
+    return SupervisionError("peer_unreachable", "ConnectError: offline", status=502)
+
+
+@pytest.fixture()
+def managed(tmp_path: Path):
+    store = SupervisionStore(Path(tmp_path) / "state")
+
+    def mutate(doc):
+        doc["role"] = ROLE_MANAGED
+        doc["administrator"] = {"endpoint": "http://127.0.0.1:9", "instance": "admin"}
+        doc["switches"]["supervision"] = True
+        return {}
+
+    store.transaction("beta", mutate)
+    # The credential document belongs to M1's pairing; this unit only needs the
+    # token that travels with a report.
+    store.self_token = lambda: "token"  # type: ignore[assignment]
+    transport = Recorder()
+    service = SupervisionService(store, "beta", transport=transport, clock=lambda: NOW)
+    return store, service, transport
+
+
+def queued(store: SupervisionStore) -> list[dict]:
+    return list(store.load("beta")["queue"])
+
+
+# -- the pure filter ------------------------------------------------------
+
+
+def test_l3_keeps_measurements_and_drops_content() -> None:
+    payload = {
+        "model": "gpt-small",
+        "tokens": 12,
+        "cost_usd": 0.1,
+        "agent": "helper",
+        "tool": "bash",
+        "text": "the private conversation",
+        "prompt": "the private prompt",
+        "path": "C:/Users/secret/notes.txt",
+        "args": {"query": "secret"},
+    }
+
+    assert privacy.filter_payload("event", payload, "l3") == {
+        "model": "gpt-small",
+        "tokens": 12,
+        "cost_usd": 0.1,
+    }
+
+
+def test_l2_adds_names_and_only_ships_a_snippet_when_authorised() -> None:
+    payload = {"agent": "helper", "tool": "bash", "snippet": "rude words", "text": "chat"}
+
+    assert privacy.filter_payload("event", payload, "l2") == {"agent": "helper", "tool": "bash"}
+
+    authorised = privacy.filter_payload("event", payload, "l2", allow_snippet=True)
+    assert authorised["snippet"] == "rude words"
+    assert "text" not in authorised
+
+
+def test_l1_ships_the_full_report() -> None:
+    payload = {"text": "chat", "agent": "helper", "tokens": 3}
+
+    assert privacy.filter_payload("event", payload, "l1") == payload
+
+
+def test_every_level_drops_credentials() -> None:
+    payload = {
+        "api_key": "sk-abcdefghij",
+        "password": "hunter2",
+        "note": "Bearer abcdefghijklmnop",
+        "nested": {"token": "abc", "model": "m"},
+    }
+
+    for level in privacy.LEVELS:
+        dumped = json.dumps(privacy.filter_payload("event", payload, level))
+        assert "sk-abcdefghij" not in dumped
+        assert "hunter2" not in dumped
+        assert "abcdefghijklmnop" not in dumped
+        assert "api_key" not in dumped
+
+
+def test_the_queue_is_bounded_in_items_and_age() -> None:
+    queue: list[dict] = []
+    for index in range(privacy.QUEUE_MAX_ITEMS + 5):
+        queue = privacy.enqueue(
+            queue, privacy.queue_entry("rep_%d" % index, "event", {"tokens": index}, "l3", NOW)
+        )
+
+    assert len(queue) == privacy.QUEUE_MAX_ITEMS
+    assert queue[0]["report_id"] == "rep_5"
+
+    sendable, dropped = privacy.drainable(queue, "l3", NOW + privacy.QUEUE_TTL_SECONDS + 1)
+    assert sendable == []
+    assert dropped == privacy.QUEUE_MAX_ITEMS
+
+
+def test_a_downgrade_prunes_what_the_richer_level_captured() -> None:
+    queue = [
+        privacy.queue_entry("rep_l1", "event", {"text": "private"}, "l1", NOW),
+        privacy.queue_entry("rep_l3", "event", {"tokens": 1}, "l3", NOW),
+    ]
+
+    kept, dropped = privacy.clear_beyond(queue, "l3")
+    assert [item["report_id"] for item in kept] == ["rep_l3"]
+    assert dropped == 1
+
+    kept, dropped = privacy.clear_beyond(queue, None)
+    assert kept == []
+    assert dropped == 2
+
+
+# -- the service ----------------------------------------------------------
+
+
+def test_the_default_level_is_the_most_private_one(managed) -> None:
+    _store, service, _transport = managed
+
+    state = service.level()
+    assert state["level"] == "l3"
+    assert state["levels"] == ["l1", "l2", "l3"]
+    assert state["snippets"] is False
+
+
+def test_a_report_leaves_without_content_at_the_default_level(managed) -> None:
+    _store, service, transport = managed
+
+    receipt = service.report(
+        "event", {"agent": "helper", "tool": "bash", "text": "private chat", "tokens": 9}
+    )
+
+    assert receipt == {"ok": True, "queued": False, "report_id": receipt["report_id"], "kind": "event", "level": "l3"}
+    assert transport.last_payload() == {"tokens": 9}
+    assert "private chat" not in transport.last_body()
+    assert "helper" not in transport.last_body()
+
+
+def test_l2_ships_names_and_a_snippet_only_when_authorised(managed) -> None:
+    _store, service, transport = managed
+    service.set_level({"level": "l2"})
+    service.report("event", {"agent": "helper", "tool": "bash", "snippet": "nasty", "text": "chat"})
+    assert transport.last_payload() == {"agent": "helper", "tool": "bash"}
+
+    service.set_level({"level": "l2", "snippets": True})
+    service.report("event", {"snippet": "nasty", "text": "chat"})
+    assert transport.last_payload() == {"snippet": "nasty"}
+
+
+def test_l1_ships_the_report_but_never_a_credential(managed) -> None:
+    _store, service, transport = managed
+    service.set_level({"level": "l1"})
+
+    service.report("event", {"text": "chat", "tokens": 3, "api_key": "sk-abcdefghij"})
+
+    payload = transport.last_payload()
+    assert payload["text"] == "chat"
+    assert payload["tokens"] == 3
+    assert "api_key" not in payload
+
+
+def test_an_unknown_level_is_refused(managed) -> None:
+    _store, service, _transport = managed
+
+    with pytest.raises(SupervisionError) as excinfo:
+        service.set_level({"level": "l9"})
+    assert excinfo.value.code == "invalid_level"
+
+
+def test_an_offline_administrator_queues_the_filtered_report(managed) -> None:
+    store, service, transport = managed
+    transport.failure = offline()
+
+    receipt = service.report("event", {"tokens": 5, "text": "never leaves"})
+
+    assert receipt["queued"] is True
+    assert receipt["queued_count"] == 1
+    assert receipt["level"] == "l3"
+    entries = queued(store)
+    assert len(entries) == 1
+    # The queue only ever holds the filtered form.
+    assert entries[0]["payload"] == {"tokens": 5}
+    assert entries[0]["level"] == "l3"
+
+
+def test_the_queue_drains_when_the_administrator_returns(managed) -> None:
+    store, service, transport = managed
+    transport.failure = offline()
+    service.report("event", {"tokens": 1})
+    service.report("event", {"tokens": 2})
+    assert len(queued(store)) == 2
+
+    transport.failure = None
+    result = service.flush_queue()
+
+    assert result["sent"] == 2
+    assert result["remaining"] == 0
+    assert result["blocked"] == ""
+    assert queued(store) == []
+    assert [call["body"]["payload"] for call in transport.calls[-2:]] == [
+        {"tokens": 1},
+        {"tokens": 2},
+    ]
+
+
+def test_a_flush_stops_at_the_first_refusal_and_keeps_the_rest(managed) -> None:
+    store, service, transport = managed
+    transport.failure = offline()
+    service.report("event", {"tokens": 1})
+    service.report("event", {"tokens": 2})
+
+    transport.failure = offline()
+    result = service.flush_queue()
+
+    assert result["sent"] == 0
+    assert result["remaining"] == 2
+    assert result["blocked"] == "peer_unreachable"
+
+
+def test_lowering_the_level_clears_what_the_old_level_captured(managed) -> None:
+    store, service, transport = managed
+    service.set_level({"level": "l1"})
+    transport.failure = offline()
+    service.report("event", {"text": "private"})
+    assert len(queued(store)) == 1
+
+    result = service.set_level({"level": "l3"})
+
+    assert result["queued_dropped"] == 1
+    assert queued(store) == []
+
+
+def test_switching_supervision_off_clears_the_queue(managed) -> None:
+    store, service, transport = managed
+    transport.failure = offline()
+    service.report("event", {"tokens": 1})
+    assert len(queued(store)) == 1
+
+    result = service.set_switches({"supervision": False})
+
+    assert result["queued_dropped"] == 1
+    assert queued(store) == []
+
+
+def test_a_report_queued_while_switched_off_is_not_kept(managed) -> None:
+    store, service, transport = managed
+    service.set_switches({"supervision": False})
+    transport.failure = offline()
+
+    receipt = service.report("event", {"tokens": 1})
+
+    assert receipt["queued"] is True
+    assert receipt["queued_count"] == 0
+    assert queued(store) == []
+
+
+def test_the_summary_counts_and_never_carries_a_payload(managed) -> None:
+    store, service, transport = managed
+    transport.failure = offline()
+    service.report("event", {"tokens": 4, "agent": "helper", "text": "private chat"})
+
+    summary = service.summary()
+
+    assert summary["level"] == "l3"
+    assert summary["queued"]["count"] == 1
+    assert summary["queued"]["max"] == privacy.QUEUE_MAX_ITEMS
+    assert summary["redacted"] is True
+    dumped = json.dumps(summary)
+    assert "private chat" not in dumped
+    assert "helper" not in dumped
+
+
+def test_status_carries_the_level_and_the_queue(managed) -> None:
+    store, service, transport = managed
+    transport.failure = offline()
+    service.report("event", {"tokens": 1})
+
+    status = service.status()
+
+    assert status["level"] == "l3"
+    assert status["snippets"] is False
+    assert status["queued"] == 1
+    assert status["queue_max"] == privacy.QUEUE_MAX_ITEMS
+
+
+def test_the_administrator_allowlist_still_applies(managed) -> None:
+    """Defence in depth: the receiving side validates what M3 already removed."""
+
+    from orchestrator.supervision import _filter_report
+
+    with pytest.raises(SupervisionError):
+        _filter_report("event", {"event": "made.up", "text": "chat"})
+    kept = _filter_report("event", {"event": "agent.started", "agent": "helper"})
+    assert kept == {"event": "agent.started", "agent": "helper"}

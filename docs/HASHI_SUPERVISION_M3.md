@@ -1,0 +1,90 @@
+# HASHI Supervision M3 (local filtering, offline queue, reports)
+
+Status: implemented on the Backend API listener; no new service, port or process.
+M1 (roles, switches, pairing, dispatch) is in `docs/HASHI_SUPERVISION_M1.md`, M2
+(control policy, file guard, clock skew) in `docs/HASHI_SUPERVISION_M2.md`.
+
+M3 answers one question on the **Managed** machine: what may leave me at all?
+The decision is made locally, before a payload is serialised, so an Administrator
+never receives data the Managed owner did not allow — the receiver's allowlist
+(`_filter_report`) stays as a second gate, not the only one.
+
+## Levels
+
+| Level | What leaves the machine | Typical use |
+|---|---|---|
+| `l3` (default) | Metadata only: instance, role, state digest, model, timestamps, token/cost counters, agent activity counts, content-free event names and counts | Always-on supervision of a family machine |
+| `l2` | L3 plus names (agent, tool), policy event identifiers, and a violation snippet **only** when `snippets` is on | School/enterprise oversight without transcripts |
+| `l1` | The full report the caller produced, minus credentials | An explicit, time-boxed deep check |
+
+Redaction is not a level: credential-shaped keys (`api_key`, `password`,
+`token`, `authorization`, `cookie`, …) and inline bearer tokens are dropped at
+**every** level. Token *counters* (`tokens`, `tokens_in`, `tokens_out`) are
+measurements and survive redaction.
+
+Content keys (`text`, `prompt`, `messages`, `args`, `path`, `stdout`, …) never
+survive `l3`, and survive `l2` only as an authorised `snippet`.
+
+## Bounded offline queue
+
+`report()` sends the filtered payload. When the Administrator is unreachable
+(`peer_unreachable`), the report is **not** lost and the caller is **not**
+failed: it is appended to a local queue held in the Supervision document and the
+call returns `{"ok": true, "queued": true, "queued_count": N, "level": "l3"}`.
+
+The queue only ever stores the filtered, redacted form, and it is bounded twice:
+
+* `QUEUE_MAX_ITEMS = 50` — the newest 50 reports are kept.
+* `QUEUE_TTL_SECONDS = 24h` — older entries are dropped on the next flush.
+
+`POST /api/v1/supervision/queue/flush` sends what is held, oldest first. A
+permanent refusal (4xx) drops that entry so the queue cannot wedge; a transport
+failure or a 5xx stops the flush and everything not delivered stays queued in
+order.
+
+### Downgrades clear what the richer level captured
+
+Lowering the level (`set_level`) and switching `supervision` off (`set_switches`)
+both prune the queue: entries captured at a more detailed level are dropped, so a
+downgrade never leaves richer data waiting to be sent. With `supervision` off,
+nothing new is queued either.
+
+## Routes
+
+| Route | Purpose |
+|---|---|
+| `GET /api/v1/supervision` | Status, now including `level`, `snippets`, `queued`, `queue_max` |
+| `POST /api/v1/supervision/level` | `{"level": "l1"\|"l2"\|"l3", "snippets": bool}` |
+| `POST /api/v1/supervision/queue/flush` | Deliver the held reports |
+| `GET /api/v1/supervision/summary` | Counts only, safe to hand to an Agent |
+
+All of them are owner-authenticated; the mutating ones also require the
+administrator, like every other instance-level operation.
+
+## Reports
+
+M3 does **not** add a supervisor model. `summary()` returns metadata an existing
+Agent or HAL report can turn into prose:
+
+```json
+{
+  "instance": "beta",
+  "role": "managed",
+  "level": "l3",
+  "event_counts": {"agent.started": 4, "task.completed": 12},
+  "queued": {"count": 2, "oldest_age_seconds": 41.0, "max": 50, "ttl_seconds": 86400},
+  "managed_instances": 0,
+  "redacted": true
+}
+```
+
+It carries counts, never payloads, so a family daily report, an enterprise weekly
+report or a violation alert can be written from it by the operator's own Agent —
+the Workbench `Activity & Reports` surface reads this endpoint.
+
+## Tests
+
+`tests/test_supervision_m3.py` covers the filter per level, redaction at every
+level, queue bounds and expiry, downgrade pruning, offline queueing, flush
+(including stop-on-refusal), summary shape, and that the receiver's allowlist
+still rejects a payload that bypassed the local filter.

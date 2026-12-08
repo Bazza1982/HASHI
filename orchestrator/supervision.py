@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
-from orchestrator import supervision_guard
+from orchestrator import supervision_guard, supervision_privacy
 from orchestrator.config_json import (
     ConfigConflictError,
     ConfigDocument,
@@ -417,6 +417,11 @@ def _default_state(instance: str) -> dict[str, Any]:
         "seen_commands": [],
         "last_apply": None,
         "updated_at": "",
+        # M3: the level decides what may leave this machine, and the queue holds
+        # the filtered reports an offline administrator never received.
+        "level": supervision_privacy.DEFAULT_LEVEL,
+        "snippets": False,
+        "queue": [],
     }
 
 
@@ -461,6 +466,9 @@ def _normalise_state(instance: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         doc["events"] = [
             dict(entry) for entry in events if isinstance(entry, Mapping)
         ][-MAX_EVENTS:]
+    doc["level"] = supervision_privacy.normalise_level(raw.get("level"))
+    doc["snippets"] = raw.get("snippets") is True
+    doc["queue"] = supervision_privacy.normalise_queue(raw.get("queue"))
     trusted = raw.get("trusted_endpoints")
     if isinstance(trusted, list):
         doc["trusted_endpoints"] = [
@@ -904,6 +912,11 @@ class SupervisionService:
             },
             "boundary": supervision_guard.permissions(self.store.directory),
             "release": supervision_guard.release_authority(self.store.directory),
+            # M3: the level and the queue are part of the status an operator reads.
+            "level": supervision_privacy.normalise_level(doc.get("level")),
+            "snippets": bool(doc.get("snippets")),
+            "queued": len(supervision_privacy.normalise_queue(doc.get("queue"))),
+            "queue_max": supervision_privacy.QUEUE_MAX_ITEMS,
             "pending_notice": bool(self._pending_notices(credentials)),
             "pending_notice_dropped": self._dropped_notices(credentials),
         }
@@ -924,7 +937,16 @@ class SupervisionService:
         def mutate(doc: ConfigDocument) -> dict[str, Any]:
             for name, value in verified.items():  # each switch moves independently
                 doc["switches"][name] = value
-            return {"ok": True, "switches": dict(doc["switches"])}
+            # M3: switching Supervision off clears whatever was captured for it;
+            # a report waiting for an administrator is not kept without consent.
+            dropped = 0
+            if not doc["switches"].get("supervision"):
+                doc["queue"], dropped = supervision_privacy.clear_beyond(doc["queue"], None)
+            return {
+                "ok": True,
+                "switches": dict(doc["switches"]),
+                "queued_dropped": dropped,
+            }
 
         return self.store.transaction(self.instance, mutate)
 
@@ -2247,6 +2269,13 @@ class SupervisionService:
             # A same-principal edit leaves the ACL intact; this digest is how the
             # administrator still sees the effective policy change.
             payload_value.setdefault("state_digest", self._state_digest())
+        level = supervision_privacy.normalise_level(doc.get("level"))
+        # M3: filter before the payload is serialised.  The administrator keeps
+        # its own allowlist, but this side owns the machine's data and decides
+        # what may leave it at all.
+        payload_value = supervision_privacy.filter_payload(
+            kind, payload_value, level, allow_snippet=bool(doc.get("snippets"))
+        )
         body = {
             "instance": self.instance,
             "kind": kind,
@@ -2256,9 +2285,24 @@ class SupervisionService:
             "sent_at_epoch": self._clock(),
             "payload": payload_value,
         }
-        status, reply = self.transport.post_json(
-            endpoint + PEER_REPORT, body, token=token, timeout=REPORT_TIMEOUT_SECONDS
-        )
+        try:
+            status, reply = self.transport.post_json(
+                endpoint + PEER_REPORT, body, token=token, timeout=REPORT_TIMEOUT_SECONDS
+            )
+        except SupervisionError as exc:
+            # The administrator is offline: hold the filtered report in the
+            # bounded queue instead of losing it or failing the caller's turn.
+            if exc.code != "peer_unreachable":
+                raise
+            depth = self._queue_report(kind, report_id, payload_value, level)
+            return {
+                "ok": True,
+                "queued": True,
+                "kind": kind,
+                "report_id": report_id,
+                "level": level,
+                "queued_count": depth,
+            }
         if status != 200 or not reply.get("ok"):
             # Relay the administrator's own refusal instead of flattening
             # it: a switched-off supervision surface and an unknown
@@ -2276,8 +2320,175 @@ class SupervisionService:
                 f"the administrator answered as {answered or 'an unnamed instance'}",
                 status=502,
             )
-        return {"ok": True, "report_id": report_id, "kind": kind}
+        return {"ok": True, "queued": False, "report_id": report_id, "kind": kind, "level": level}
 
+
+    # -- M3: level, bounded offline queue and the summary an Agent reports from
+    def level(self) -> dict[str, Any]:
+        """What this machine is allowed to send, and what is waiting to go."""
+
+        doc = self._load()
+        queue = supervision_privacy.normalise_queue(doc.get("queue"))
+        return {
+            "level": supervision_privacy.normalise_level(doc.get("level")),
+            "levels": list(supervision_privacy.LEVELS),
+            "snippets": bool(doc.get("snippets")),
+            "queued": len(queue),
+            "queue_max": supervision_privacy.QUEUE_MAX_ITEMS,
+            "queue_ttl_seconds": supervision_privacy.QUEUE_TTL_SECONDS,
+        }
+
+    def set_level(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Move to another level; a downgrade drops what the old level captured."""
+
+        if not isinstance(payload, Mapping) or not payload:
+            raise SupervisionError(
+                "invalid_level", f"provide level, one of {list(supervision_privacy.LEVELS)}"
+            )
+        level = supervision_privacy.parse_level(payload.get("level"))
+        if level is None:
+            raise SupervisionError(
+                "invalid_level", f"level must be one of {list(supervision_privacy.LEVELS)}"
+            )
+        snippets = payload.get("snippets")
+        if snippets is not None:
+            snippets = _flag(snippets, "snippets")
+
+        def mutate(doc: ConfigDocument) -> dict[str, Any]:
+            doc["level"] = level
+            if snippets is not None:
+                doc["snippets"] = bool(snippets)
+            # A downgrade must never leave richer data waiting to be sent.
+            doc["queue"], dropped = supervision_privacy.clear_beyond(doc["queue"], level)
+            return {
+                "ok": True,
+                "level": level,
+                "snippets": bool(doc.get("snippets")),
+                "queued_dropped": dropped,
+            }
+
+        return self.store.transaction(self.instance, mutate)
+
+    def _queue_report(
+        self, kind: str, report_id: str, payload: Mapping[str, Any], level: str
+    ) -> int:
+        """Hold one already-filtered report; the queue only ever sees that form."""
+
+        entry = supervision_privacy.queue_entry(
+            report_id, kind, payload, level, self._clock()
+        )
+
+        def mutate(doc: ConfigDocument) -> dict[str, Any]:
+            if not doc["switches"].get("supervision"):
+                return {"depth": 0}
+            doc["queue"] = supervision_privacy.enqueue(doc["queue"], entry)
+            return {"depth": len(doc["queue"])}
+
+        return int(self.store.transaction(self.instance, mutate).get("depth") or 0)
+
+    def flush_queue(self) -> dict[str, Any]:
+        """Send what the queue holds, oldest first, and stop at the first refusal."""
+
+        doc = self._load()
+        if doc["role"] != ROLE_MANAGED:
+            raise SupervisionError("not_managed", "this instance is not Managed", status=409)
+        administrator = doc["administrator"] or {}
+        endpoint = str(administrator.get("endpoint") or "")
+        token = self.store.self_token()
+        if not endpoint or not token:
+            raise SupervisionError("not_paired", "no administrator endpoint is stored", status=409)
+        endpoint = _endpoint(
+            endpoint,
+            field="administrator.endpoint",
+            trusted=self._trusted(doc),
+            authorise=True,
+        )
+        level = supervision_privacy.normalise_level(doc.get("level"))
+        sendable, dropped = supervision_privacy.drainable(
+            doc.get("queue") or [], level, self._clock()
+        )
+        delivered: list[str] = []
+        refused: list[str] = []
+        blocked = ""
+        for item in sendable:
+            body = {
+                "instance": self.instance,
+                "kind": item["kind"],
+                "report_id": item["report_id"],
+                "sent_at_epoch": item["sent_at_epoch"],
+                "payload": item["payload"],
+            }
+            try:
+                status, reply = self.transport.post_json(
+                    endpoint + PEER_REPORT, body, token=token, timeout=REPORT_TIMEOUT_SECONDS
+                )
+            except SupervisionError as exc:
+                # Stops here; everything not delivered stays queued in order.
+                blocked = exc.code
+                break
+            if status == 200 and reply.get("ok"):
+                delivered.append(str(item["report_id"]))
+                continue
+            if 400 <= status < 500:
+                # Permanently refused: keeping it would block the queue forever.
+                refused.append(str(item["report_id"]))
+                continue
+            blocked = str(reply.get("error") or "report_rejected")
+            break
+
+        handled = set(delivered) | set(refused)
+
+        def mutate(current: ConfigDocument) -> dict[str, Any]:
+            remaining, pruned = supervision_privacy.clear_beyond(
+                current.get("queue") or [], level
+            )
+            keep = [item for item in remaining if str(item.get("report_id")) not in handled]
+            current["queue"] = keep
+            return {
+                "ok": True,
+                "sent": len(delivered),
+                "refused": len(refused),
+                "remaining": len(keep),
+                "dropped": dropped + pruned,
+                "blocked": blocked,
+            }
+
+        return self.store.transaction(self.instance, mutate)
+
+    def summary(self) -> dict[str, Any]:
+        """Metadata an existing Agent can turn into a report; never content."""
+
+        doc = self._load()
+        now = self._clock()
+        level = supervision_privacy.normalise_level(doc.get("level"))
+        events = [entry for entry in (doc.get("events") or []) if isinstance(entry, Mapping)]
+        counts: dict[str, int] = {}
+        for entry in events:
+            key = str(entry.get("kind") or "event")[:32]
+            counts[key] = counts.get(key, 0) + 1
+        queue = supervision_privacy.normalise_queue(doc.get("queue"))
+        oldest = min(
+            (float(item.get("sent_at_epoch") or 0.0) for item in queue), default=0.0
+        )
+        managed = doc.get("managed") or {}
+        return {
+            "instance": self.instance,
+            "role": str(doc.get("role") or ""),
+            "level": level,
+            "generated_at": _iso(now),
+            "event_counts": counts,
+            "event_count": len(events),
+            "queued": {
+                "count": len(queue),
+                "oldest_age_seconds": round(now - oldest, 1) if oldest else 0.0,
+                "max": supervision_privacy.QUEUE_MAX_ITEMS,
+                "ttl_seconds": supervision_privacy.QUEUE_TTL_SECONDS,
+            },
+            "managed_instances": len(managed) if isinstance(managed, Mapping) else 0,
+            # Counts, never payloads: safe to hand to an Agent that writes a
+            # family or enterprise report from it.
+            "redacted": True,
+        }
 
 def _filter_report(kind: str, payload: Any) -> dict[str, Any]:
     """The narrow upstream allowlist: scalar heartbeat/receipt fields, named events."""
@@ -2455,6 +2666,37 @@ class SupervisionApi:
         except SupervisionError as exc:
             return self.error_response(exc)
 
+    async def handle_level(self, request):
+        from aiohttp import web
+
+        try:
+            self._owner(request, admin=True)
+            body = await self._body(request)
+            result = await asyncio_to_thread(self.service.set_level, body)
+            return web.json_response(result)
+        except SupervisionError as exc:
+            return self.error_response(exc)
+
+    async def handle_queue_flush(self, request):
+        from aiohttp import web
+
+        try:
+            self._owner(request, admin=True)
+            result = await asyncio_to_thread(self.service.flush_queue)
+            return web.json_response(result)
+        except SupervisionError as exc:
+            return self.error_response(exc)
+
+    async def handle_summary(self, request):
+        from aiohttp import web
+
+        try:
+            self._owner(request)
+            result = await asyncio_to_thread(self.service.summary)
+            return web.json_response(result)
+        except SupervisionError as exc:
+            return self.error_response(exc)
+
     async def handle_notice_flush(self, request):
         """Deliver a departure notice an offline administrator never received."""
 
@@ -2578,6 +2820,9 @@ def register_routes(server) -> SupervisionApi:
     router.add_post(LOCAL_BASE + "/pair", api.handle_pair)
     router.add_post(LOCAL_BASE + "/dispatch", api.handle_dispatch)
     router.add_post(LOCAL_BASE + "/report", api.handle_report)
+    router.add_post(LOCAL_BASE + "/level", api.handle_level)
+    router.add_post(LOCAL_BASE + "/queue/flush", api.handle_queue_flush)
+    router.add_get(LOCAL_BASE + "/summary", api.handle_summary)
     router.add_post(LOCAL_BASE + "/notice/flush", api.handle_notice_flush)
     router.add_delete(LOCAL_BASE + "/management", api.handle_unmanage)
     router.add_post(LOCAL_BASE + "/managed/{instance}/removal", api.handle_kick)
