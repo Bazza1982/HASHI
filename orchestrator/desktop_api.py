@@ -537,6 +537,13 @@ def register_desktop_api(api):
         # a real session and to the target that session actually opened.
         try:
             client_id = identifier(args["client_id"], "client")
+            tracked = service.sessions.get(session_id)
+            # An expired session must not be revived by a renewal: refuse it
+            # here, before anything is issued or consumed.
+            if tracked is not None and service.clock() >= tracked.expires:
+                return web.json_response(
+                    {"ok": False, "error": "desktop_session_expired"}, status=410
+                )
             _, record = service._record(owner, client_id, session_id)
         except DesktopError as failure:
             status = getattr(failure, "status", None) or 400
@@ -566,6 +573,8 @@ def register_desktop_api(api):
         # session opened.  Resolving it first also keeps a dead session from
         # burning a good token.
         record = service.sessions.get(session_id)
+        if record is not None and service.clock() >= record.expires:
+            record = None
         if record is None:
             return web.json_response(
                 {"ok": False, "error": "desktop_session_expired"}, status=410
@@ -592,7 +601,8 @@ def register_desktop_api(api):
             # owner and client the session was opened with.  This is the one
             # gate every frame passes, so it is where the binding is proven.
             _, record = service._record(owner, client_id, session_id)
-            if binding_key(record.binding) != str(claims.get("t") or ""):
+            served = binding_key(record.binding)
+            if served != str(claims.get("t") or ""):
                 raise DesktopError("desktop_target_mismatch", 403)
         except DesktopError as failure:
             # Nothing is upgraded yet: answer with the real status instead of
@@ -615,7 +625,7 @@ def register_desktop_api(api):
                     "operation": "frame",
                     "client_id": client_id,
                     "session_id": session_id,
-                    "target": target,
+                    "target": served,
                     "engine_mode": "turbo_tiles",
                     "after_frame": after,
                 })
