@@ -940,6 +940,19 @@ class WorkbenchApiServer:
             logging.getLogger("HASHI.Workbench.Blackboard").warning(
                 "Blackboard module unavailable: %s", type(exc).__name__
             )
+        # Supervision is the same shape of optional module: roles, the three
+        # independent switches, pairing and configuration dispatch. A failed
+        # import leaves its routes absent and every other feature untouched.
+        try:
+            from orchestrator.supervision import (
+                register_routes as _register_supervision_routes,
+            )
+
+            _register_supervision_routes(self)
+        except Exception as exc:  # pragma: no cover - optional module
+            logging.getLogger("HASHI.Workbench.Supervision").warning(
+                "Supervision module unavailable: %s", type(exc).__name__
+            )
         self.app.router.add_get(
             "/api/v2/frontend/capabilities",
             self.handle_v2_frontend_capabilities,
