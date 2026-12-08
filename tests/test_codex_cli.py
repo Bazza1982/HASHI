@@ -1687,3 +1687,73 @@ async def test_codex_external_tools_refresh_mcp_inventory_each_request(
     assert bridge_efforts == ["high", "max"]
     assert bridge_workspaces == [tmp_path, tmp_path]
     assert adapter.effort == "medium"
+
+def test_codex_oneway_notice_empty_completion_reports_the_completion_fact(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A one-way notice answers nothing: record the fact, invent no 502."""
+
+    adapter = _build_adapter(tmp_path)
+    proc = _HangingProc([json.dumps({"type": "turn.completed"})])
+
+    async def _fake_create_subprocess_exec(*_args, **_kwargs):
+        async def _finish():
+            await asyncio.sleep(0.01)
+            proc.finish(0)
+
+        asyncio.create_task(_finish())
+        return proc
+
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", _fake_create_subprocess_exec
+    )
+
+    response = asyncio.run(
+        adapter.generate_response("one-way notice", "req-oneway-empty")
+    )
+
+    assert response.is_success is False
+    assert response.error_code == "PROVIDER_EMPTY_RESPONSE"
+    assert response.stream_metadata["completion_without_content"] is True
+
+
+def test_codex_upstream_502_never_claims_an_authoritative_empty_completion(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A real upstream 502 keeps its provider failure, unmarked."""
+
+    adapter = _build_adapter(tmp_path)
+    proc = _HangingProc(
+        [
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {
+                        "message": "upstream connect error or disconnect/reset before headers",
+                        "status": 502,
+                    },
+                }
+            )
+        ]
+    )
+
+    async def _fake_create_subprocess_exec(*_args, **_kwargs):
+        async def _finish():
+            await asyncio.sleep(0.01)
+            proc.finish(1)
+
+        asyncio.create_task(_finish())
+        return proc
+
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", _fake_create_subprocess_exec
+    )
+
+    response = asyncio.run(adapter.generate_response("two-way question", "req-502"))
+
+    assert response.is_success is False
+    assert response.error_code != "PROVIDER_EMPTY_RESPONSE"
+    assert response.http_status == 502
+    assert "completion_without_content" not in (response.stream_metadata or {})

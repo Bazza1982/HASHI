@@ -6253,3 +6253,84 @@ async def test_scheduled_turn_carries_hcc_through_real_pcm_and_fixed_transport(t
     assert runtime._last_prompt_audit["hcc"]["included"] is True
     assert runtime.current_request_meta["session_scope"] == runtime_pipeline.SESSION_SCOPE_ISOLATED
 # HASHI-Fingerprint: hfp_8298318001c64b128a66701312161da9
+
+@pytest.mark.asyncio
+async def test_oneway_silent_completion_settles_without_error_or_bubble():
+    from adapters.base import BackendResponse
+
+    runtime = _runtime()
+    item = _item(request_metadata={"_hchat_context": {"reply_policy": "no_reply"}})
+    response = BackendResponse(
+        text="",
+        duration_ms=1,
+        is_success=False,
+        error="Codex CLI completed without a final assistant message.",
+        error_code="PROVIDER_EMPTY_RESPONSE",
+        http_status=502,
+        stream_metadata={"completion_without_content": True},
+    )
+
+    settled = runtime_pipeline.oneway_silent_completion_response(item, response)
+    assert settled is not None
+    assert settled.is_success is True
+    assert settled.error is None
+    assert settled.error_code is None
+    assert settled.http_status is None
+    assert (
+        settled.stop_reason
+        == runtime_pipeline.ONE_WAY_SILENT_COMPLETION_STOP_REASON
+    )
+    # The provider's own evidence stays readable for diagnostics.
+    assert settled.stream_metadata["completion_without_content"] is True
+
+    await runtime_pipeline.handle_oneway_silent_completion(runtime, item, settled)
+
+    assert runtime.success_marked is True
+    assert not hasattr(runtime, "last_error")
+    assert not hasattr(runtime, "sent_message")
+    assert runtime.listener_payloads == [
+        {
+            "request_id": "req-1",
+            "success": True,
+            "text": None,
+            "source": "text",
+            "summary": "Test",
+            "oneway_silent_completion": True,
+        }
+    ]
+
+
+def test_oneway_silent_completion_keeps_two_way_and_real_failures_failing():
+    from adapters.base import BackendResponse
+
+    empty = BackendResponse(
+        text="",
+        duration_ms=1,
+        is_success=False,
+        error_code="PROVIDER_EMPTY_RESPONSE",
+        http_status=502,
+        stream_metadata={"completion_without_content": True},
+    )
+
+    # A two-way turn that answered nothing is still an empty-response failure.
+    assert runtime_pipeline.oneway_silent_completion_response(_item(), empty) is None
+
+    # A one-way notice never reclassifies a real upstream failure.
+    no_reply = _item(request_metadata={"_hchat_context": {"reply_policy": "no_reply"}})
+    upstream = BackendResponse(
+        text="",
+        duration_ms=1,
+        is_success=False,
+        error_code="PROVIDER_HTTP_502",
+        http_status=502,
+        stream_metadata={},
+    )
+    assert (
+        runtime_pipeline.oneway_silent_completion_response(no_reply, upstream) is None
+    )
+
+    # A successful answer is never rewritten.
+    delivered = BackendResponse(text="done", duration_ms=1)
+    assert (
+        runtime_pipeline.oneway_silent_completion_response(no_reply, delivered) is None
+    )

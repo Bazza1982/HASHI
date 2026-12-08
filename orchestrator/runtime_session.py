@@ -2052,9 +2052,13 @@ def finish_request_from_listener(
             failure_state=failure_state,
             termination_reason=interrupt_reason if normal_discard else "",
             fencing_token=fencing_token,
-            # A shadow inbox hand-off is a silent file side effect: the Run
-            # still completes successfully, but publishes no chat Message.
-            silent_terminal=payload.get("shadow_inbox_delivered") is True,
+            # A shadow inbox hand-off is a silent file side effect and a
+            # one-way HChat notice was told not to answer: both Runs still
+            # complete successfully, but publish no chat Message.
+            silent_terminal=(
+                payload.get("shadow_inbox_delivered") is True
+                or payload.get("oneway_silent_completion") is True
+            ),
         )
     except Exception as exc:
         # Validation and stale-writer failures occur before a new terminal can

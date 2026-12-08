@@ -1042,6 +1042,7 @@ class CodexCLIAdapter(BaseBackend):
         side_effect_item_ids: set[str] | None = None,
         provider_activity_observed: bool = False,
         unobserved_effects_possible: bool = False,
+        completion_without_content: bool = False,
         process_exit_code: int | None = None,
         last_tool: Mapping[str, object] | None = None,
     ) -> BackendResponse:
@@ -1055,6 +1056,12 @@ class CodexCLIAdapter(BaseBackend):
             "codex_tool_item_ids": sorted(tool_ids),
             "codex_side_effect_item_ids": sorted(side_effect_ids),
         }
+        if completion_without_content:
+            # The CLI finished an authoritative turn without assistant text.
+            # Whether that is acceptable depends on the request: a one-way
+            # HChat notice asked for exactly this.  Record the fact and let the
+            # runtime decide, instead of inventing an upstream 502 here.
+            stream_metadata["completion_without_content"] = True
         if process_exit_code is not None:
             stream_metadata["codex_process_exit_code"] = int(process_exit_code)
         if last_tool:
@@ -1887,6 +1894,15 @@ class CodexCLIAdapter(BaseBackend):
                 )
 
             if not response:
+                # An authoritative turn that raised no error event and produced
+                # no text is what a one-way notice looks like in practice: the
+                # CLI completed and the model was told not to answer.  Mark it
+                # so the runtime can settle it as silence, and keep the failure
+                # for every other empty completion.
+                completion_without_content = (
+                    last_error_event is None
+                    and terminal_event_type == "turn.completed"
+                )
                 failure = (
                     parse_codex_failure(last_error_event)
                     if last_error_event is not None
@@ -1909,6 +1925,7 @@ class CodexCLIAdapter(BaseBackend):
                         tool_item_ids=tool_item_ids,
                         side_effect_item_ids=side_effect_item_ids,
                         provider_activity_observed=provider_activity_observed,
+                        completion_without_content=completion_without_content,
                     )
                 )
 

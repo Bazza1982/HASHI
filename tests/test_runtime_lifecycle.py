@@ -1070,3 +1070,87 @@ async def test_worker_shutdown_during_the_busy_claim_wait_keeps_the_run_queued(
     assert entered.is_set()
 
 # HASHI-Fingerprint: hfp_7c7ded90214648f9b4496e38aac39a17
+
+@pytest.mark.asyncio
+async def test_oneway_silent_completion_finishes_durable_run_as_completed(
+    tmp_path, monkeypatch
+):
+    from types import MethodType
+
+    from adapters.base import BackendResponse
+    from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
+    from orchestrator.request_activity import RequestActivityStore
+    from orchestrator.session_store import SessionStore
+    from tests.test_runtime_pipeline import _item, _runtime
+
+    runtime = _runtime()
+    database = tmp_path / "sessions.sqlite3"
+    runtime.session_store = SessionStore(database, instance_id="HASHI1")
+    session = runtime.session_store.create_session(
+        owner_id="owner", agent_id=runtime.name, title="one-way"
+    )
+    accepted = runtime.session_store.accept_run(
+        session_id=session["session_id"],
+        owner_id="owner",
+        agent_id=runtime.name,
+        request_id="req-oneway",
+        text="HChat one-way notice: do the work, no reply expected",
+        source="session-api",
+        idempotency_key="oneway",
+    )
+    fencing_token = runtime.session_store.mark_request_running(
+        accepted.request_id,
+        worker_id="test-worker",
+    )
+    item = _item(
+        request_id=accepted.request_id,
+        session_id=session["session_id"],
+        run_id=accepted.run_id,
+        owner_id="owner",
+        source="session-api",
+        session_surface="workbench",
+        session_channel_key="default",
+        silent=True,
+        fencing_token=fencing_token,
+        request_metadata={"_hchat_context": {"reply_policy": "no_reply"}},
+    )
+    runtime.request_activity = RequestActivityStore()
+    runtime.request_activity.start(item.request_id)
+    runtime._request_listeners = {}
+    runtime._pending_request_results = {}
+    runtime._notify_request_listeners = MethodType(
+        FlexibleAgentRuntime._notify_request_listeners, runtime
+    )
+    monkeypatch.setattr(
+        "orchestrator.runtime_debug_reporting.schedule_terminal_diagnostic",
+        lambda *args, **kwargs: None,
+    )
+    failures = []
+    monkeypatch.setattr(
+        "orchestrator.runtime_debug_reporting.schedule_failure_report",
+        lambda *args, **kwargs: failures.append(args),
+    )
+    response = BackendResponse(
+        text="",
+        duration_ms=1,
+        is_success=False,
+        error="Codex CLI completed without a final assistant message.",
+        error_code="PROVIDER_EMPTY_RESPONSE",
+        http_status=502,
+        stream_metadata={"completion_without_content": True},
+    )
+
+    settled = runtime_lifecycle.runtime_pipeline.oneway_silent_completion_response(
+        item, response
+    )
+    assert settled is not None
+    await runtime_lifecycle.runtime_pipeline.handle_oneway_silent_completion(
+        runtime, item, settled
+    )
+
+    run = runtime.session_store.get_run(accepted.run_id)
+    activity = runtime.request_activity.poll(item.request_id)
+    assert run["state"] == "completed"
+    assert activity["terminal"] is True
+    assert activity["state"] == "completed"
+    assert failures == []
