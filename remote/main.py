@@ -442,7 +442,7 @@ class HashiRemoteApplication:
         hashi_root: Optional[Path] = None,
         host: str = "0.0.0.0",
         port: int = DEFAULT_PORT,
-        use_tls: bool = True,
+        use_tls: bool = False,
         lan_mode: bool = False,
         pairing_auto_approve: bool | None = None,
         pairing_token_ttl_seconds: int | None = None,
@@ -1407,7 +1407,7 @@ def main(
             attempted_ports,
             assignment.state_path,
         )
-    use_tls = not args.no_tls if args.no_tls else server_cfg.get("use_tls", True)
+    use_tls = not args.no_tls if args.no_tls else server_cfg.get("use_tls", False)
     lan_mode = not args.no_lan_mode if args.no_lan_mode else security_cfg.get("lan_mode", False)
     pairing_auto_approve = (
         args.pairing_auto_approve

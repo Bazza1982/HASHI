@@ -408,7 +408,7 @@ def _load_remote_config(root: Path) -> dict[str, Any]:
     if not path.exists() or yaml is None:
         return {}
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
     except Exception:
         return {}
     return data if isinstance(data, dict) else {}
@@ -481,7 +481,7 @@ def load_settings(root: Path | str | None = None) -> RemoteLifecycleSettings:
         supervised=_as_bool(lifecycle.get("remote_supervised", data.get("remote_supervised")), True),
         disabled_path=disabled_state_path(hashi_root),
         port=_resolve_remote_port(hashi_root, data),
-        use_tls=_as_bool(server.get("use_tls"), True),
+        use_tls=_as_bool(server.get("use_tls"), False),
         backend=str(discovery.get("backend") or "lan"),
     )
 

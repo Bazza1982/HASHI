@@ -59,9 +59,20 @@ def _valid_host(value: Any) -> str | None:
     return host
 
 
+def _is_link_local(host: str) -> bool:
+    """APIPA (169.254/16) and IPv6 fe80::/10 address no reachable peer."""
+
+    try:
+        return ipaddress.ip_address(host).is_link_local
+    except ValueError:
+        return False
+
+
 def _add_host(values: list[str], value: Any) -> None:
     host = _valid_host(value)
     if host is None or host in _WILDCARD_HOSTS or host in values:
+        return
+    if _is_link_local(host):
         return
     values.append(host)
 
