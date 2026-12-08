@@ -304,6 +304,19 @@ X-Workbench-Token: <workbench_admin_token>
 
 ---
 
+### Optional AgentPresence Mirror (`mirror_agentpresence`)
+
+Add `"mirror_agentpresence": true` to either reply shape above to mirror the same notice to the local **AgentPresence** companion as a caption (and, for audio, as speech). It is off by default and stays best effort:
+
+- Both gates must hold: this flag **and** the instance owner's `/agentpresence on` preference. Otherwise nothing is sent and `agentpresence_mirrored` stays `false`.
+- Audio replies post the same bytes to `/v1/voice/speak` with the caption attached as a subtitle; text replies project a final caption. A companion that is not running, unreachable or refusing never changes the Workbench outcome: the call still returns `200` with `"agentpresence_mirrored": false`.
+- The two published Workbench reply shapes carry `"agentpresence_mirrored": true|false` plus an `"agentpresence_mirror"` receipt. A non-boolean value is rejected with `400` before anything is published.
+- The receipt never delays the Workbench delivery: the mirror runs off the request and the response waits at most `MIRROR_RECEIPT_WAIT_SECONDS` (0.2 s) for it. A local companion answers in milliseconds, so the usual receipt already says `delivered`; a hung or absent one yields `accepted` / `processing` and the attempt keeps running, so `agentpresence_notify.await_mirror_receipt()` reports the final state afterwards.
+- Receipt states are `skipped` (flag off, owner switch off, or nothing to send), `accepted` and `processing` (in flight), `delivered` (every sink this call asked for was accepted — a pure-audio mirror is a full success even though its caption is `not_requested`), `partial` (one requested sink accepted, the other refused), `failed` (a requested sink was refused or provably unreachable) and `unknown` (the request may have been received but its result never came back). Only `delivered` sets `agentpresence_mirrored: true`, so a rejected caption with an accepted speech is a `partial`, never a success.
+- One attempt is tracked per publication (`caption_id` = `notice:<message_id>`, stable across retries of the same `publication_id`). Replaying a notification therefore reuses the recorded receipt (`"deduplicated": true`) instead of playing the audio twice. Only a `failed` attempt is retried, because a refusal or an unreachable companion proves nothing was played; an `unknown` attempt (timeout, reset) is final, because the companion may already be speaking. The lookup and the claim of a publication happen in one critical section, so two replays racing on the same publication cannot both start an attempt.
+- A `5xx` answer counts as `unknown`, not as a refusal: the companion received the request before failing, so the audio may already be playing and that publication is never replayed. A saturated ledger never evicts an attempt that is still `accepted` / `processing` — that record is what de-duplicates a retry — and when every slot is in flight a new publication is refused as `failed` with `reason: mirror_ledger_full`, which is safe because nothing was sent.
+- The ledger keeps at most `MIRROR_LEDGER_LIMIT` (256) attempts. A new publication reclaims the oldest *settled* record, `failed` ones first: a retry of a failed publication starts a fresh attempt anyway, so that record protects nothing, while `delivered` / `unknown` records are what keep a replay silent. Retention scope is therefore "the most recent 256 attempts"; a published notice older than that window can be mirrored again if it is replayed after its record was reclaimed.
+
 ## 5. Communicate with Other HASHI Agents (HChat)
 
 Use HASHI's existing `tools/hchat_send.py` CLI (with `BRIDGE_HOME` set to the HASHI root and `-B` to avoid writing `.pyc` files into production):

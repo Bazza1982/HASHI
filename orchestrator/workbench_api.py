@@ -223,6 +223,95 @@ _MAINTENANCE_FALLBACK_SECONDS = 300
 _ADMIN_NOTIFY_CONTENT_FORMATS = frozenset({"markdown", "plain-text"})
 
 
+# The mirror is optional: an admin notice keeps its own receipt as soon as the
+# Workbench publish commits, and this is the only bound the mirror may add.  A
+# local companion answers in milliseconds, so the usual receipt already carries
+# the delivered outcome; a hung or absent one costs this wait and no more, and
+# the attempt keeps running so its state is still readable afterwards.
+MIRROR_RECEIPT_WAIT_SECONDS = 0.2
+
+
+def _start_admin_notice_mirror(
+    global_config: Any,
+    agent_name: str,
+    published: Mapping[str, Any],
+    text: str,
+    *,
+    audio: bytes | None = None,
+    media_type: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Begin the optional AgentPresence mirror; returns (caption id, receipt).
+
+    Both gates are required: the caller's explicit ``mirror_agentpresence``
+    flag and the owner's ``/agentpresence on`` preference (checked inside
+    ``start_mirror_notice``).  The attempt itself runs off this request, so an
+    absent companion can only ever shorten the receipt, never fail it.
+    """
+    caption_id = "notice:" + str(published["message_id"])
+    try:
+        from orchestrator import agent_presence_notify
+        from orchestrator.agent_presence_settings import load_settings
+
+        owner = SessionStore.owner_id_for(global_config)
+        route = load_settings(global_config.bridge_home)
+        receipt = agent_presence_notify.start_mirror_notice(
+            caption_id,
+            global_config.bridge_home,
+            owner,
+            instance_id=str(getattr(global_config, "instance_id", "") or ""),
+            agent_id=str(agent_name),
+            session_id=str(published["session_id"]),
+            context_generation=int(published.get("context_generation") or 0),
+            text=text,
+            caption_id=caption_id,
+            sequence=int(published.get("ordinal") or 0),
+            route_revision=int(route["revision"]),
+            audio=audio,
+            mime_type=media_type,
+        )
+        return caption_id, dict(receipt)
+    except Exception:
+        return caption_id, {"status": "failed", "reason": "mirror_unavailable"}
+
+
+def _await_admin_notice_mirror(caption_id: str, timeout: float) -> dict[str, Any] | None:
+    """Bounded wait for one mirror attempt's final state (runs off the loop)."""
+    try:
+        from orchestrator import agent_presence_notify
+
+        return agent_presence_notify.await_mirror_receipt(caption_id, timeout)
+    except Exception:
+        return None
+
+
+async def _admin_notice_mirror_receipt(
+    global_config: Any,
+    agent_name: str,
+    published: Mapping[str, Any],
+    text: str,
+    *,
+    audio: bytes | None = None,
+    media_type: str = "",
+) -> dict[str, Any]:
+    """Start one mirror attempt and report its state without holding the receipt."""
+    caption_id, receipt = await asyncio.to_thread(
+        _start_admin_notice_mirror,
+        global_config,
+        agent_name,
+        published,
+        text,
+        audio=audio,
+        media_type=media_type,
+    )
+    if receipt.get("status") in ("accepted", "processing"):
+        settled = await asyncio.to_thread(
+            _await_admin_notice_mirror, caption_id, MIRROR_RECEIPT_WAIT_SECONDS
+        )
+        if settled:
+            receipt = settled
+    return receipt
+
+
 def is_request_loopback(request) -> bool:
     remote = getattr(request, "remote", None)
     if not remote:
@@ -17886,6 +17975,13 @@ class WorkbenchApiServer:
             content_format = "plain-text"
         audio = payload.get("audio")
         surface = str(payload.get("surface") or "").strip().casefold()
+        mirror_agentpresence = payload.get("mirror_agentpresence")
+        if mirror_agentpresence is not None and type(mirror_agentpresence) is not bool:
+            return web.json_response(
+                {"ok": False, "error": "mirror_agentpresence must be a boolean"},
+                status=400,
+            )
+        mirror_requested = mirror_agentpresence is True
         workbench_only = bool(payload.get("workbench_only")) or surface == "workbench"
         if audio is not None:
             if origin is not None and origin.get("surface") == "telegram":
@@ -17974,6 +18070,16 @@ class WorkbenchApiServer:
                 return web.json_response({"ok": False, "error": str(exc)}, status=400)
             except (SessionConflict, IdempotencyConflict) as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=409)
+            mirror_receipt = {"status": "skipped", "reason": "not_requested"}
+            if mirror_requested:
+                mirror_receipt = await _admin_notice_mirror_receipt(
+                    self.global_config,
+                    agent_name,
+                    published,
+                    text,
+                    audio=audio_bytes,
+                    media_type=media_type,
+                )
             return web.json_response(
                 {
                     "ok": True,
@@ -17985,6 +18091,10 @@ class WorkbenchApiServer:
                     "message_id": published["message_id"],
                     "delivery_event_id": published["delivery_event_id"],
                     "attachment_id": published["attachment_id"],
+                    "agentpresence_mirrored": (
+                        mirror_receipt.get("status") == "delivered"
+                    ),
+                    "agentpresence_mirror": mirror_receipt,
                 }
             )
         if not text:
@@ -18049,6 +18159,11 @@ class WorkbenchApiServer:
                 )
             except SessionConflict as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=409)
+            mirror_receipt = {"status": "skipped", "reason": "not_requested"}
+            if mirror_requested:
+                mirror_receipt = await _admin_notice_mirror_receipt(
+                    self.global_config, agent_name, published, text
+                )
             return web.json_response(
                 {
                     "ok": True,
@@ -18059,6 +18174,10 @@ class WorkbenchApiServer:
                     "session_id": published["session_id"],
                     "message_id": published["message_id"],
                     "delivery_event_id": published["delivery_event_id"],
+                    "agentpresence_mirrored": (
+                        mirror_receipt.get("status") == "delivered"
+                    ),
+                    "agentpresence_mirror": mirror_receipt,
                 }
             )
         if origin:
