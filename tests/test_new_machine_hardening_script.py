@@ -74,21 +74,48 @@ Action:                               Allow
 """
 
 
+OWN_PORT_BLOCK = """Rule Name:                            block 8766
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Private
+LocalPort:                            8766
+Protocol:                             TCP
+Action:                               Block
+"""
+
+UNRELATED_ANY_PORT_BLOCK = """Rule Name:                            unrelated app
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Private
+LocalPort:                            Any
+Protocol:                             TCP
+Action:                               Block
+Program:                              C:\\Tools\\unrelated.exe
+"""
+
+EMPTY_NETSH = """
+"""
+
+
 def run_script(*args: str) -> subprocess.CompletedProcess:
     command = [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", SCRIPT]
     command.extend(args)
     return subprocess.run(command, capture_output=True, text=True, timeout=180)
 
 
-def plan_from(netsh_text: str, category: str = "Private", action: str = "firewall") -> dict:
+def plan_from(netsh_text: str, category: str = "Private", action: str = "firewall", extra: "list[str] | None" = None) -> dict:
     handle, path = tempfile.mkstemp(suffix=".txt")
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(netsh_text)
-        result = run_script(
+        args = [
             "-Action", action, "-Json", "-NetshTextFile", path,
             "-NetworkCategory", category, "-LogDir", "logs",
-        )
+        ]
+        args.extend(extra or [])
+        result = run_script(*args)
         if result.returncode != 0:
             raise AssertionError("script failed: {0}".format(result.stderr))
         return json.loads(result.stdout)
@@ -97,9 +124,23 @@ def plan_from(netsh_text: str, category: str = "Private", action: str = "firewal
 
 
 class FirewallPlanTests(unittest.TestCase):
-    def test_only_private_python_and_node_block_rules_are_deleted(self):
-        plan = plan_from(PRIVATE_PYTHON_BLOCK)
-        self.assertEqual(sorted(plan["deletes"]), ["node.exe", "python.exe"])
+    def test_program_blocks_are_flipped_not_deleted_and_only_under_code_root(self):
+        # Windows re-creates its own python/node Blocks after a reboot, so they are flipped to Allow by
+        # Name; only interpreters under -CodeRoot are touched and the rest is reported, never deleted.
+        plan = plan_from(PRIVATE_PYTHON_BLOCK, extra=["-CodeRoot", "C:\\Users\\x"])
+        self.assertEqual(list(plan["deletes"]), [])
+        self.assertEqual(sorted(plan["flips"]), ["python.exe"])
+        self.assertEqual([entry["name"] for entry in plan["ignored_blocks"]], ["node.exe"])
+
+    def test_an_unrelated_any_port_block_is_never_selected(self):
+        plan = plan_from(UNRELATED_ANY_PORT_BLOCK)
+        self.assertEqual(list(plan["deletes"]), [])
+        self.assertEqual(list(plan["flips"]), [])
+        self.assertEqual(list(plan["ignored_blocks"]), [])
+
+    def test_a_block_that_names_our_own_port_is_deleted(self):
+        plan = plan_from(OWN_PORT_BLOCK)
+        self.assertEqual(list(plan["deletes"]), ["block 8766"])
 
     def test_a_public_only_block_rule_is_left_alone(self):
         plan = plan_from(PRIVATE_PYTHON_BLOCK)
@@ -164,11 +205,103 @@ class AutostartPlanTests(unittest.TestCase):
             self.assertFalse(entry["stop_if_going_on_batteries"])
 
     def test_every_wrapper_redirects_and_never_uses_star_redirect(self):
-        for entry in self.plan()["tasks"]:
+        handle, path = tempfile.mkstemp(suffix=".json")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump({name: "python -B -m demo" for name in TIERS}, stream)
+            plan = plan_from("", action="autostart", extra=["-CommandsFile", path])
+        finally:
+            os.unlink(path)
+        self.assertEqual(plan["unconfigured"], [])
+        for entry in plan["tasks"]:
             self.assertTrue(entry["wrapper"].startswith('cmd /c "'))
             self.assertIn(">>", entry["wrapper"])
             self.assertIn("2>&1", entry["wrapper"])
             self.assertNotIn("*>>", entry["wrapper"])
+            self.assertNotIn("<command>", entry["wrapper"])
+
+    def test_a_tier_without_a_command_is_unconfigured_and_never_registered(self):
+        plan = plan_from("", action="autostart")
+        self.assertEqual(sorted(plan["unconfigured"]), sorted(TIERS))
+        for entry in plan["tasks"]:
+            self.assertIsNone(entry["wrapper"])
+            self.assertFalse(entry["configured"])
+
+
+TIERS = ("HASHI", "Workbench v2", "Hashi Compute", "HLI Host", "SOK")
+
+
+def _write_netsh(text: str) -> str:
+    handle, path = tempfile.mkstemp(suffix=".txt")
+    with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+        stream.write(text)
+    return path
+
+
+class VerifyEvidenceTests(unittest.TestCase):
+    def test_missing_log_and_peer_evidence_exits_two_not_zero(self):
+        path = _write_netsh(EMPTY_NETSH)
+        try:
+            result = run_script(
+                "-Action", "verify", "-Json", "-NetshTextFile", path,
+                "-NetworkCategory", "Private", "-LogDir", "logs",
+                "-BaseUrl", "http://127.0.0.1:9", "-ApiBaseUrl", "http://127.0.0.1:9",
+            )
+        finally:
+            os.unlink(path)
+        payload = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        checks = {entry["name"]: entry for entry in payload["checks"]}
+        self.assertEqual(checks["workbench_log_clean"]["status"], "not_verified")
+        self.assertEqual(checks["peer_lan_reachable"]["status"], "not_verified")
+        self.assertEqual(checks["api_agents_list"]["status"], "not_verified")
+
+    def test_a_given_but_missing_log_is_a_failure(self):
+        path = _write_netsh(EMPTY_NETSH)
+        try:
+            result = run_script(
+                "-Action", "verify", "-Json", "-NetshTextFile", path,
+                "-NetworkCategory", "Private", "-LogDir", "logs",
+                "-BaseUrl", "http://127.0.0.1:9", "-ApiBaseUrl", "http://127.0.0.1:9",
+                "-LogPath", os.path.join(tempfile.gettempdir(), "definitely-absent-51876.log"),
+            )
+        finally:
+            os.unlink(path)
+        checks = {entry["name"]: entry for entry in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["workbench_log_clean"]["status"], "fail")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+
+    def test_http_500_counts_as_failure_not_unverified(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:{0}".format(server.server_address[1])
+        path = _write_netsh(EMPTY_NETSH)
+        try:
+            result = run_script(
+                "-Action", "verify", "-Json", "-NetshTextFile", path,
+                "-NetworkCategory", "Private", "-LogDir", "logs",
+                "-BaseUrl", base, "-ApiBaseUrl", base, "-WorkbenchUrl", base + "/",
+            )
+        finally:
+            os.unlink(path)
+            server.shutdown()
+            server.server_close()
+        checks = {entry["name"]: entry for entry in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["health_http_200"]["status"], "fail")
+        self.assertEqual(checks["health_http_200"]["detail"], "HTTP 500")
 
 
 class VerifyExitCodeTests(unittest.TestCase):
@@ -193,7 +326,7 @@ class VerifyExitCodeTests(unittest.TestCase):
         handle, path = tempfile.mkstemp(suffix=".txt")
         try:
             with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-                stream.write(PRIVATE_PYTHON_BLOCK)
+                stream.write(OWN_PORT_BLOCK)
             result = run_script(
                 "-Action", "verify", "-Json", "-NetshTextFile", path,
                 "-NetworkCategory", "Private", "-LogDir", "logs",

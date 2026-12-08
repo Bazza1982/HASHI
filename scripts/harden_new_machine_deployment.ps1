@@ -45,7 +45,12 @@ param(
     [string]$BaseUrl = 'http://127.0.0.1:8766',
     [string]$ApiBaseUrl = 'http://127.0.0.1:18800',
     [string]$LogPath,
-    [string]$LogDir = 'logs'
+    [string]$LogDir = 'logs',
+    [string]$CodeRoot,
+    [string]$CommandsFile,
+    [string]$ApiToken,
+    [string]$WorkbenchUrl = 'http://127.0.0.1:5176/',
+    [string]$PeerBaseUrl
 )
 
 $ErrorActionPreference = 'Continue'
@@ -81,22 +86,54 @@ function Get-NetshRuleBlocks {
     return $blocks
 }
 
-function Test-ConflictingBlockRule {
+function Test-OwnPortBlockRule {
+    # A Block we may delete: it names one of the ports this deployment serves, so it is unambiguously ours.
     param($Rule)
     if ($Rule['Enabled'] -ne 'Yes') { return $false }
     if ($Rule['Action'] -ne 'Block') { return $false }
     if ($Rule['Direction'] -ne 'In') { return $false }
     $profiles = [string]$Rule['Profiles']
     if (-not ($profiles -match 'Private' -or $profiles -match 'Any')) { return $false }
-    if ([string]$Rule['Program'] -match '(python|node)\.exe') { return $true }
     $port = [string]$Rule['LocalPort']
-    if ($port -eq 'Any') { return $true }
+    if (-not $port -or $port -eq 'Any') { return $false }
     foreach ($wanted in @('8766','18800'))
     {
         if ($port -match "(^|,)\s*$wanted(\s*,|$)") { return $true }
     }
-    if ([string]$Rule['Protocol'] -match 'ICMP') { return $true }
     return $false
+}
+
+function Get-RuleProgramPath {
+    param($Rule)
+    $program = [string]$Rule['Program']
+    if (-not $program) { return '' }
+    if ($program -match '^%(.+)%\\(.+)$') { return ($program -replace '^%(.+)%\\(.+)$', '') }
+    return $program
+}
+
+function Test-ProgramBlockRule {
+    # Windows re-creates its own Private inbound Block for python.exe / node.exe after a reboot, so a
+    # program-level requirement must be met by flipping that rule to Allow (by its unique Name), not by
+    # deleting it. Only interpreters under -CodeRoot are touched; an unrelated install is reported instead.
+    param($Rule)
+    if ($Rule['Enabled'] -ne 'Yes') { return $false }
+    if ($Rule['Action'] -ne 'Block') { return $false }
+    if ($Rule['Direction'] -ne 'In') { return $false }
+    $profiles = [string]$Rule['Profiles']
+    if (-not ($profiles -match 'Private' -or $profiles -match 'Any')) { return $false }
+    $port = [string]$Rule['LocalPort']
+    if ($port -and $port -ne 'Any') { return $false }
+    $program = Get-RuleProgramPath -Rule $Rule
+    if (-not ($program -match '(python|node)\.exe$')) { return $false }
+    return [pscustomobject]@{ program = $program; in_scope = (Test-ProgramInScope -Program $program) }
+}
+
+function Test-ProgramInScope {
+    param([string]$Program)
+    if (-not $CodeRoot) { return $false }
+    if (-not $Program) { return $false }
+    $root = $CodeRoot.TrimEnd('\\')
+    return ($Program.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase))
 }
 function Get-ActiveNetworkCategory {
     if ($NetworkCategory) { return $NetworkCategory }
@@ -114,12 +151,21 @@ function Get-FirewallPlan {
         $lines = @(& netsh advfirewall firewall show rule name=all dir=in verbose)
     }
     $deletes = New-Object System.Collections.ArrayList
+    $flips = New-Object System.Collections.ArrayList
+    $ignored = New-Object System.Collections.ArrayList
     foreach ($rule in (Get-NetshRuleBlocks -Lines $lines))
     {
-        if (Test-ConflictingBlockRule -Rule $rule)
+        $name = [string]$rule['Rule Name']
+        if (Test-OwnPortBlockRule -Rule $rule)
         {
-            $name = [string]$rule['Rule Name']
             if ($name -and -not $deletes.Contains($name)) { [void]$deletes.Add($name) }
+            continue
+        }
+        $programBlock = Test-ProgramBlockRule -Rule $rule
+        if ($programBlock)
+        {
+            if ($programBlock.in_scope -and $name -and -not $flips.Contains($name)) { [void]$flips.Add($name) }
+            elseif ($name) { [void]$ignored.Add([pscustomobject]@{ name = $name; program = $programBlock.program; reason = 'interpreter outside -CodeRoot' }) }
         }
     }
     return [pscustomobject]@{
@@ -129,20 +175,38 @@ function Get-FirewallPlan {
         network_category_ok = ($category -eq 'Private')
         order               = @('deletes','adds')
         deletes             = @($deletes)
+        flips               = @($flips)
+        ignored_blocks      = @($ignored)
+        code_root           = $CodeRoot
         adds                = @($FirewallAllow)
         operator_step       = 'Set-NetConnectionProfile -NetworkCategory Private'
-        note                = 'Windows auto-creates Private inbound Block rules for python.exe and node.exe; an explicit Block wins over Allow, so they are deleted before the allow rules are added.'
+        note                = 'Only Block rules that name port 8766/18800 are deleted; Windows own program-level python/node Blocks are flipped to Allow by Name (they come back after a reboot, deleting them is undone) and only when their interpreter lives under -CodeRoot. Every other Block rule is left untouched and listed in ignored_blocks.'
     }
+}
+
+function Get-AutostartCommands {
+    if (-not $CommandsFile) { return @{} }
+    if (-not (Test-Path -LiteralPath $CommandsFile)) { throw ('commands file not found: ' + $CommandsFile) }
+    $raw = Get-Content -LiteralPath $CommandsFile -Raw -Encoding UTF8
+    $obj = $raw | ConvertFrom-Json
+    $map = @{}
+    foreach ($p in $obj.PSObject.Properties) {
+        $value = [string]$p.Value
+        if ($value -and $value -notmatch '<command>') { $map[$p.Name] = $value }
+    }
+    return $map
 }
 
 function Get-AutostartPlan {
     $tasks = New-Object System.Collections.ArrayList
+    $commands = Get-AutostartCommands
     foreach ($name in $AutostartTiers.Keys)
     {
         $level = $AutostartTiers[$name]
         $slug = (($name -replace '[^A-Za-z0-9]+','-').Trim('-')).ToLowerInvariant()
         $logFile = Join-Path $LogDir ($slug + '.out.log')
-        $wrapper = 'cmd /c "' + '<command>' + ' >> "' + $logFile + '" 2>&1"'
+        $command = $commands[$name]
+        $wrapper = if ($command) { 'cmd /c "' + $command + ' >> "' + $logFile + '" 2>&1"' } else { $null }
         [void]$tasks.Add([pscustomobject]@{
             name                        = $name
             task_name                   = 'HASHI-' + $slug
@@ -153,16 +217,22 @@ function Get-AutostartPlan {
             disallow_start_if_batteries = $false
             stop_if_going_on_batteries  = $false
             wrapper                     = $wrapper
+            wrapper_command             = $command
+            configured                  = [bool]$command
         })
     }
     return [pscustomobject]@{
         action           = 'autostart'
         apply            = [bool]$Apply
         tasks            = @($tasks)
-        wrapper_contract = 'cmd /c "<command> >> "<log>" 2>&1"'
+        commands_file    = $CommandsFile
+        wrapper_contract = 'cmd /c "<resolved command> >> "<log>" 2>&1" (a tier without a command in -CommandsFile is unconfigured and never registered)'
+        unconfigured     = @($tasks | Where-Object { -not $_.configured } | ForEach-Object { $_.name })
         rejected        = 'ErrorActionPreference=Stop combined with *>> (kills Node/Python on the first stderr line)'
     }
-}function Invoke-Verify {
+}
+
+function Invoke-Verify {
     $checks = New-Object System.Collections.ArrayList
 
     try {
@@ -171,7 +241,13 @@ function Get-AutostartPlan {
         if ($code -eq 200) { [void]$checks.Add([pscustomobject]@{ name='health_http_200'; status='pass'; detail=('HTTP ' + $code) }) }
         else { [void]$checks.Add([pscustomobject]@{ name='health_http_200'; status='fail'; detail=('HTTP ' + $code) }) }
     } catch {
-        [void]$checks.Add([pscustomobject]@{ name='health_http_200'; status='not_verified'; detail=$_.Exception.Message })
+        $status = $null
+        try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch { $status = $null }
+        if ($status -and $status -ge 400) {
+            [void]$checks.Add([pscustomobject]@{ name='health_http_200'; status='fail'; detail=('HTTP ' + $status) })
+        } else {
+            [void]$checks.Add([pscustomobject]@{ name='health_http_200'; status='not_verified'; detail=$_.Exception.Message })
+        }
     }
 
     try {
@@ -199,17 +275,66 @@ function Get-AutostartPlan {
         [void]$checks.Add([pscustomobject]@{ name='network_profile_private'; status='pass'; detail='Private' })
     }
     if ($firewall.deletes.Count -gt 0) {
-        [void]$checks.Add([pscustomobject]@{ name='firewall_no_conflicting_block'; status='fail'; detail=('still blocked by: ' + ($firewall.deletes -join ', ')) })
+        [void]$checks.Add([pscustomobject]@{ name='firewall_no_conflicting_block'; status='fail'; detail=('still blocked by: ' + (@($firewall.deletes) + @($firewall.flips) -join ', ')) })
     } else {
-        [void]$checks.Add([pscustomobject]@{ name='firewall_no_conflicting_block'; status='pass'; detail='no Private inbound Block rule covering python/node/8766/18800' })
+        [void]$checks.Add([pscustomobject]@{ name='firewall_no_conflicting_block'; status='pass'; detail='no Private inbound Block rule covers 8766/18800 and no in-scope python/node Block is left' })
     }
 
-    if ($LogPath -and (Test-Path -LiteralPath $LogPath)) {
+    # Log evidence is required: an absent -LogPath, or a path that does not exist, must not read as a pass.
+    if (-not $LogPath) {
+        [void]$checks.Add([pscustomobject]@{ name='workbench_log_clean'; status='not_verified'; detail='no -LogPath given; pass the Workbench log to prove no remote_connection_fail lines' })
+    } elseif (-not (Test-Path -LiteralPath $LogPath)) {
+        [void]$checks.Add([pscustomobject]@{ name='workbench_log_clean'; status='fail'; detail=('log not found: ' + $LogPath) })
+    } else {
         $hits = @(Select-String -LiteralPath $LogPath -Pattern 'remote_connection_fai' -SimpleMatch -ErrorAction SilentlyContinue)
         if ($hits.Count -gt 0) {
             [void]$checks.Add([pscustomobject]@{ name='workbench_log_clean'; status='fail'; detail=($hits.Count.ToString() + ' remote_connection_fail line(s)') })
         } else {
             [void]$checks.Add([pscustomobject]@{ name='workbench_log_clean'; status='pass'; detail='no remote_connection_fail lines' })
+        }
+    }
+
+    # Workbench API as its own hop, with the agent list the checklist requires.
+    if (-not $ApiToken) {
+        [void]$checks.Add([pscustomobject]@{ name='api_agents_list'; status='not_verified'; detail='no -ApiToken given; the agent list needs the TokenVault bearer' })
+    } else {
+        try {
+            $agents = Invoke-RestMethod -Uri ($ApiBaseUrl.TrimEnd('/') + '/api/agents') -Headers @{ Authorization = ('Bearer ' + $ApiToken) } -TimeoutSec 5 -ErrorAction Stop
+            $count = @($agents.agents).Count
+            if ($count -gt 0) { [void]$checks.Add([pscustomobject]@{ name='api_agents_list'; status='pass'; detail=($count.ToString() + ' agent(s)') }) }
+            else { [void]$checks.Add([pscustomobject]@{ name='api_agents_list'; status='fail'; detail='agent list is empty' }) }
+        } catch {
+            $status = $null
+            try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch { $status = $null }
+            if ($status -and $status -ge 400) { [void]$checks.Add([pscustomobject]@{ name='api_agents_list'; status='fail'; detail=('HTTP ' + $status) }) }
+            else { [void]$checks.Add([pscustomobject]@{ name='api_agents_list'; status='not_verified'; detail=$_.Exception.Message }) }
+        }
+    }
+
+    try {
+        $homeResponse = Invoke-WebRequest -Uri $WorkbenchUrl -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
+        if ([int]$homeResponse.StatusCode -eq 200) { [void]$checks.Add([pscustomobject]@{ name='workbench_home_5176'; status='pass'; detail='HTTP 200' }) }
+        else { [void]$checks.Add([pscustomobject]@{ name='workbench_home_5176'; status='fail'; detail=('HTTP ' + [int]$homeResponse.StatusCode) }) }
+    } catch {
+        $status = $null
+        try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch { $status = $null }
+        if ($status -and $status -ge 400) { [void]$checks.Add([pscustomobject]@{ name='workbench_home_5176'; status='fail'; detail=('HTTP ' + $status) }) }
+        else { [void]$checks.Add([pscustomobject]@{ name='workbench_home_5176'; status='not_verified'; detail=$_.Exception.Message }) }
+    }
+
+    # Peer evidence is required for a two-way LAN check; silence is not a pass.
+    if (-not $PeerBaseUrl) {
+        [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail='no -PeerBaseUrl given; pass the peer instance URL to prove the reverse direction' })
+    } else {
+        try {
+            $peer = Invoke-WebRequest -Uri ($PeerBaseUrl.TrimEnd('/') + '/health') -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
+            if ([int]$peer.StatusCode -eq 200) { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='pass'; detail='HTTP 200 from peer' }) }
+            else { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='fail'; detail=('HTTP ' + [int]$peer.StatusCode) }) }
+        } catch {
+            $status = $null
+            try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch { $status = $null }
+            if ($status -and $status -ge 400) { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='fail'; detail=('HTTP ' + $status) }) }
+            else { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail=$_.Exception.Message }) }
         }
     }
 
@@ -227,6 +352,7 @@ switch ($Action) {
             if (-not $plan.network_category_ok) {
                 throw ('refusing to apply: active network profile is ' + $plan.network_category + '; run ' + $plan.operator_step)
             }
+            foreach ($name in $plan.flips) { Set-NetFirewallRule -Name $name -Action Allow -ErrorAction Stop }
             foreach ($name in $plan.deletes) { Remove-NetFirewallRule -DisplayName $name -ErrorAction Stop }
             foreach ($rule in $FirewallAllow) {
                 $splat = @{ DisplayName = $rule.Name; Direction = 'Inbound'; Action = 'Allow'; Profile = @('Private','Domain'); Protocol = $rule.Protocol }
@@ -244,7 +370,8 @@ switch ($Action) {
             $userId = [string]$env:USERDOMAIN + '\' + [string]$env:USERNAME
             foreach ($task in $plan.tasks) {
                 $logFile = Join-Path $LogDir ($task.task_name + '.out.log')
-                $argument = '/c ""<command> >> ""' + $logFile + '"" 2>&1""'
+                if (-not $task.configured) { throw ('refusing to register ' + $task.task_name + ': no command configured; pass -CommandsFile with a JSON map of tier name to command') }
+                $argument = '/c ""' + $task.wrapper_command + ' >> ""' + $logFile + '"" 2>&1""'
                 $taskAction = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $argument
                 $taskTrigger = New-ScheduledTaskTrigger -AtLogOn
                 $taskPrincipal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel $task.run_level

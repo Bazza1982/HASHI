@@ -35,7 +35,7 @@ Windows 自带防火墙有一条**显式 Block 优先于 Allow** 的规则：新
 
 顺序必须是 **先删 Block，再放行**：
 
-1. 扫描并删除 `Private` 配置下针对 `python.exe`、`node.exe` 的自动入站 `Block` 规则
+1. 扫描 `Private` 下的入站 `Block` 规则：**只有显式写明 `8766` / `18800` 端口的**才删除；`python.exe` / `node.exe` 的程序级 `Block` 用 `Set-NetFirewallRule -Name ... -Action Allow` **翻转成 Allow**（Windows 重启后会重新生成该规则，删除会被系统改回来），且只翻转 `-CodeRoot` 之下的解释器，其余列在 `ignored_blocks` 里原样不动
    （脚本 `-Action firewall` 的 `deletes` 就是这份清单）。
 2. 放行（Profile 均为 `Private,Domain`）：
    - `TCP 8766` — HASHI Remote
@@ -73,7 +73,7 @@ Windows 自带防火墙有一条**显式 Block 优先于 Allow** 的规则：新
 整个进程就会被直接杀掉（看起来像「服务莫名退出」）。统一改成：
 
 ```powershell
-cmd /c ""<command> >> "<log>" 2>&1""
+cmd /c ""<resolved command> >> "<log>" 2>&1""
 ```
 
 验收（必须贴）：`-Action autostart -Json` 里五个任务的 `run_level` 如上表，
