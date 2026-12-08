@@ -676,14 +676,224 @@ def test_a_managed_instance_keeps_working_while_the_administrator_is_offline(tmp
         assert status["overlay"]["model"] == {"agent": "helper", "default_model": "local"}
         assert status["policy_version"] == 1
 
-        offline = _as_error(beta.service.report, "heartbeat")
-        assert (offline.code, offline.status) == ("peer_unreachable", 502)
-        # A failed report changes nothing locally.
+        # M3: an offline administrator no longer fails the caller; the report is
+        # held in the bounded local queue instead, and nothing local changes.
+        beta.switches(supervision=True)
+        offline = beta.service.report("heartbeat")
+        assert offline["queued"] is True
+        assert offline["queued_count"] == 1
         assert beta.status()["overlay"]["model"] == {"agent": "helper", "default_model": "local"}
         assert beta.status()["policy_version"] == 1
+        assert len(beta.store.load("beta")["queue"]) == 1
 
         # Local management still works with the Administrator gone.
         assert beta.service.unmanage()["role"] == ROLE_STANDALONE
+
+
+def test_report_http_receipts_distinguish_delivered_queued_and_unconfirmed(tmp_path):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        route = beta.endpoint + "/api/v1/supervision/report"
+
+        status, delivered = _http(
+            "POST", route, {"kind": "event", "payload": {"event": "agent.started"}}, owner="beta",
+        )
+        assert status == 200 and delivered["ok"] is True and delivered["queued"] is False
+        assert beta.store.load("beta")["queue"] == []
+        received = alpha.store.load("alpha")["received"]
+        assert [entry["label"] for entry in received] == ["agent.started"]
+
+        alpha.stop()
+        status, queued = _http(
+            "POST", route, {"kind": "event", "payload": {"event": "task.completed"}}, owner="beta",
+        )
+        assert status == 200 and queued["ok"] is True and queued["queued"] is True
+        assert queued["queued_count"] == 1
+        assert [entry["report_id"] for entry in beta.store.load("beta")["queue"]] == [queued["report_id"]]
+
+        beta.switches(supervision=False)
+        prior_queue = beta.store.load("beta")["queue"]
+        status, rejected = _http(
+            "POST", route, {"kind": "event", "payload": {"event": "task.failed"}}, owner="beta",
+        )
+        assert status == 502
+        assert rejected["ok"] is False and rejected["error"] == "report_not_queued"
+        assert beta.store.load("beta")["queue"] == prior_queue
+        assert alpha.store.load("alpha")["received"] == received
+
+
+def test_l2_snippet_revocation_removes_queued_content_before_regrant(tmp_path, monkeypatch):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        routes = beta.endpoint + "/api/v1/supervision"
+        assert _http("POST", routes + "/level", {"level": "l2", "snippets": True}, owner="beta")[0] == 200
+
+        def offline(*_args, **_kwargs):
+            raise SupervisionError("peer_unreachable", "offline", status=502)
+
+        def report(payload):
+            status, result = _http("POST", routes + "/report", {"kind": "event", "payload": payload}, owner="beta")
+            assert status == 200 and result["queued"] is True
+            return result["report_id"]
+
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            old = report({"event": "policy.violation", "snippet": "synthetic old excerpt"})
+            plain = report({"event": "agent.started"})
+        assert "synthetic old excerpt" in beta.store.state_path.read_text(encoding="utf-8")
+        status, revoked = _http("POST", routes + "/level", {"level": "l2", "snippets": False}, owner="beta")
+        assert status == 200 and revoked["queued_dropped"] == 1
+        assert "synthetic old excerpt" not in beta.store.state_path.read_text(encoding="utf-8")
+        assert [item["report_id"] for item in beta.store.load("beta")["queue"]] == [plain]
+
+        assert _http("POST", routes + "/level", {"level": "l2", "snippets": True}, owner="beta")[0] == 200
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            fresh = report({"event": "task.failed", "snippet": "synthetic new excerpt"})
+        assert "synthetic new excerpt" in beta.store.state_path.read_text(encoding="utf-8")
+
+        status, flushed = _http("POST", routes + "/queue/flush", {}, owner="beta")
+        assert status == 200 and flushed["sent"] == 2 and flushed["remaining"] == 0
+        seen = alpha.store.load("alpha")["managed"]["beta"]["seen_reports"]
+        assert old not in seen and seen[-2:] == [plain, fresh]
+
+
+@pytest.mark.parametrize("regrant", [False, True])
+def test_l2_snippet_rejects_a_late_report_from_a_revoked_grant(tmp_path, monkeypatch, regrant):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        beta.service.set_level({"level": "l2", "snippets": True})
+
+        def withdraw_then_fail(*_args, **_kwargs):
+            beta.service.set_level({"level": "l2", "snippets": False})
+            if regrant:
+                beta.service.set_level({"level": "l2", "snippets": True})
+            raise SupervisionError("peer_unreachable", "offline", status=502)
+
+        monkeypatch.setattr(beta.service.transport, "post_json", withdraw_then_fail)
+        status, receipt = _http(
+            "POST", beta.endpoint + "/api/v1/supervision/report",
+            {"kind": "event", "payload": {"event": "policy.violation", "snippet": "synthetic late excerpt"}},
+            owner="beta",
+        )
+        assert status == 502 and receipt["error"] == "report_not_queued"
+        assert beta.store.load("beta")["queue"] == []
+        assert "synthetic late excerpt" not in beta.store.state_path.read_text(encoding="utf-8")
+        assert alpha.store.load("alpha")["received"] == []
+
+
+def test_offline_reports_keep_fractional_occurrence_times_over_http(tmp_path, monkeypatch):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        now = 1_800_000_000.0
+        monkeypatch.setattr(alpha.service, "_clock", lambda: now)
+        monkeypatch.setattr(beta.service, "_clock", lambda: now)
+
+        def offline(*_args, **_kwargs):
+            # Model time spent trying to reach an offline administrator.
+            nonlocal now
+            now += 0.125
+            raise SupervisionError("peer_unreachable", "offline", status=502)
+
+        first_occurrence = now
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            assert beta.service.report("event", {"event": "agent.started"})["queued"]
+            now = first_occurrence + 0.5
+            assert beta.service.report("event", {"event": "agent.started"})["queued"]
+
+        now = first_occurrence + 3600
+        status, receipt = _http(
+            "POST", beta.endpoint + "/api/v1/supervision/queue/flush", {}, owner="beta",
+        )
+        assert status == 200 and receipt["sent"] == 2 and receipt["remaining"] == 0
+        reports = alpha.store.load("alpha")["received"]
+        assert [row["occurred_at"] for row in reports] == [first_occurrence, first_occurrence + 0.5]
+        assert [row["at"] for row in reports] == [now, now]
+
+        summary = alpha.endpoint + "/api/v1/supervision/summary"
+        now = first_occurrence + 86_400.25
+        status, daily = _http("GET", summary, owner="alpha")
+        assert status == 200 and daily["received"] == {"event": 1}
+
+        now = first_occurrence + 86_400.75
+        status, daily = _http("GET", summary, owner="alpha")
+        assert status == 200 and daily["received"] == {}
+        assert daily["received_window_seconds"] == 86_400
+        status, weekly = _http("GET", summary + "?window=604800", owner="alpha")
+        assert status == 200 and weekly["received"] == {"event": 2}
+        assert weekly["received_coverage"]["window_seconds"] == 604_800
+        assert weekly["redacted"] is True
+        assert _http("GET", summary)[0] == 401
+
+        status, reply = _http(
+            "POST",
+            alpha.endpoint + "/api/v1/supervision/peer/report",
+            {
+                "instance": "beta",
+                "report_id": "invalid-occurrence",
+                "kind": "event",
+                "occurred_at_epoch": 42,
+                "payload": {"event": "agent.started"},
+            },
+            token=beta.store.self_token(),
+        )
+        assert status == 200 and reply["ok"]
+        assert alpha.store.load("alpha")["received"][-1]["occurred_at"] == now
+
+
+def test_a_same_address_repair_discards_old_reports_and_delivers_current_reports(tmp_path, monkeypatch):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        now = 1_800_000_000.0
+        monkeypatch.setattr(beta.service, "_clock", lambda: now)
+        _pair(alpha, beta)
+        beta.switches(supervision=True)
+
+        def offline(*_args, **_kwargs):
+            raise SupervisionError("peer_unreachable", "offline", status=502)
+
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            beta.service.report("event", {"event": "agent.started"})
+        old_entry = beta.store.load("beta")["queue"][0]
+        old_stamp = old_entry["pairing_stamp"]
+
+        assert alpha.service.kick("beta")["notified"]
+        now += 10
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        new_stamp = beta.store.load("beta")["administrator"]["paired_at"]
+        assert new_stamp != old_stamp
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            assert beta.service.report("event", {"event": "task.completed"})["queued"]
+
+        # Simulate a stale entry left by an older version ahead of the new report.
+        def seed(document):
+            legacy_entry = dict(old_entry, report_id="legacy", pairing_stamp="")
+            document["queue"][:0] = [dict(old_entry, claimed_at=now), legacy_entry]
+
+        beta.store.transaction("beta", seed)
+        status, receipt = _http(
+            "POST", beta.endpoint + "/api/v1/supervision/queue/flush", {}, owner="beta",
+        )
+        assert status == 200 and receipt["sent"] == 1 and receipt["remaining"] == 0
+        assert [row["label"] for row in alpha.store.load("alpha")["received"]] == ["task.completed"]
+
+        for stale_stamp in (old_stamp, ""):
+            assert beta.service._queue_report(
+                "event", "stale", {"event": "agent.started"}, "l3",
+                pairing=alpha.endpoint, origin_stamp=stale_stamp,
+            ) == 0
 
 
 def test_the_routes_attach_to_the_existing_listener(tmp_path: Path):
