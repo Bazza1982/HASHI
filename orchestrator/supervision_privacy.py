@@ -585,6 +585,7 @@ def normalise_queue(raw: Any) -> list[dict[str, Any]]:
         if not isinstance(item, Mapping):
             continue
         payload = item.get("payload")
+        generation = item.get("snippet_generation")
         entry = {
             "report_id": str(item.get("report_id") or "")[:64],
             "kind": str(item.get("kind") or "")[:32],
@@ -599,6 +600,7 @@ def normalise_queue(raw: Any) -> list[dict[str, Any]]:
             # reload that dropped it let an unpaired entry pass the send check.
             "pairing": str(item.get("pairing") or "")[:256],
             "pairing_stamp": str(item.get("pairing_stamp") or "")[:64],
+            "snippet_generation": generation if type(generation) is int and generation >= 0 else None,
             # The lease survives a reload, otherwise a restart mid-flight
             # looks exactly like a lost entry.
             "claimed_at": float(item.get("claimed_at") or 0.0),

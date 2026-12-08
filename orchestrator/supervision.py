@@ -468,6 +468,7 @@ def _default_state(instance: str) -> dict[str, Any]:
         # the filtered reports an offline administrator never received.
         "level": supervision_privacy.DEFAULT_LEVEL,
         "snippets": False,
+        "snippet_generation": 0,
         "queue": [],
         "received": [],
     }
@@ -516,6 +517,8 @@ def _normalise_state(instance: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         ][-MAX_EVENTS:]
     doc["level"] = supervision_privacy.normalise_level(raw.get("level"))
     doc["snippets"] = raw.get("snippets") is True
+    generation = raw.get("snippet_generation")
+    doc["snippet_generation"] = generation if type(generation) is int and generation >= 0 else 0
     doc["queue"] = supervision_privacy.normalise_queue(raw.get("queue"))
     received = raw.get("received")
     if isinstance(received, list):
@@ -2401,6 +2404,7 @@ class SupervisionService:
                 pairing=str((doc.get("administrator") or {}).get("endpoint") or ""),
                 origin_stamp=origin_stamp,
                 occurred_at=occurred_at,
+                snippet_generation=doc["snippet_generation"],
             )
             if depth == 0:
                 raise SupervisionError(
@@ -2469,12 +2473,16 @@ class SupervisionService:
 
         def mutate(doc: ConfigDocument) -> dict[str, Any]:
             doc["level"] = level
-            if snippets is not None:
-                doc["snippets"] = bool(snippets)
-            # A downgrade must never leave richer data waiting to be sent.
-            doc["queue"], dropped = supervision_privacy.prune(
-                doc["queue"], level, self._clock()
-            )
+            if snippets is not None and snippets != doc["snippets"]:
+                doc["snippets"] = snippets
+                doc["snippet_generation"] += 1
+            # Publish the new grant and remove revoked L2 content together.
+            queue, dropped = supervision_privacy.prune(doc["queue"], level, self._clock())
+            doc["queue"] = [
+                item for item in queue
+                if item["level"] != supervision_privacy.LEVEL_L2 or self._report_snippet_allowed(doc, item)
+            ]
+            dropped += len(queue) - len(doc["queue"])
             return {
                 "ok": True,
                 "level": level,
@@ -2497,6 +2505,18 @@ class SupervisionService:
             and stamp == administrator.get("paired_at")
         )
 
+    @staticmethod
+    def _report_snippet_allowed(current: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
+        payload = item.get("payload")
+        if not isinstance(payload, Mapping) or not supervision_privacy.SNIPPET_KEYS.intersection(payload):
+            return True
+        if not current["snippets"]:
+            return False
+        if item.get("level") != supervision_privacy.LEVEL_L2:
+            return True
+        generation = item.get("snippet_generation")
+        return type(generation) is int and generation == current["snippet_generation"]
+
     def _queue_report(
         self,
         kind: str,
@@ -2507,6 +2527,7 @@ class SupervisionService:
         pairing: str = "",
         origin_stamp: str = "",
         occurred_at: float | None = None,
+        snippet_generation: int | None = None,
     ) -> int:
         """Hold one already-filtered report; the queue only ever sees that form.
 
@@ -2527,6 +2548,7 @@ class SupervisionService:
 
         entry["pairing"] = pairing
         entry["pairing_stamp"] = origin_stamp
+        entry["snippet_generation"] = snippet_generation
 
         def mutate(doc: ConfigDocument) -> int:
             # Check the original pairing in the same transaction as the queue write.
@@ -2538,6 +2560,8 @@ class SupervisionService:
                 level, supervision_privacy.normalise_level(doc.get("level"))
             ):
                 # A downgrade landed first; a richer report must not wait.
+                return 0
+            if entry["level"] == supervision_privacy.LEVEL_L2 and not self._report_snippet_allowed(doc, entry):
                 return 0
             doc["queue"] = supervision_privacy.enqueue(doc["queue"], entry)
             return len(doc["queue"])
@@ -2569,13 +2593,7 @@ class SupervisionService:
             supervision_privacy.normalise_level(current.get("level")),
         ):
             return False
-        # A snippet needs the administrator's authorisation at send time too:
-        # turning it off while a report waits must not leak the text later.
-        payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else {}
-        if any(name in payload for name in supervision_privacy.SNIPPET_KEYS):
-            if not current.get("snippets"):
-                return False
-        return True
+        return self._report_snippet_allowed(current, item)
 
     def _entry_can_never_send(
         self, item: Mapping[str, Any], endpoint: str, *, current: ConfigDocument | None = None
@@ -2591,11 +2609,7 @@ class SupervisionService:
         current = self._load() if current is None else current
         if not self._matches_report_pairing(current, item, endpoint):
             return True
-        payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else {}
-        if any(name in payload for name in supervision_privacy.SNIPPET_KEYS):
-            if not current.get("snippets"):
-                return True
-        return False
+        return not self._report_snippet_allowed(current, item)
 
     def _claim_for_send(
         self, item: Mapping[str, Any], endpoint: str, level: str

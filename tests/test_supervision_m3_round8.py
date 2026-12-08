@@ -94,6 +94,7 @@ def test_the_authorised_l2_snippet_reaches_the_queue(l2_managed) -> None:
         allow_snippet=True,
         pairing=ENDPOINT,
         origin_stamp="t0",
+        snippet_generation=store.load("beta")["snippet_generation"],
     )
 
     entry = queued(store)[0]["payload"]

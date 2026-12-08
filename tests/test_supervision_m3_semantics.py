@@ -182,6 +182,7 @@ def _queued_snippet() -> dict:
         "attempts": 0,
         "pairing": "http://127.0.0.1:9",
         "pairing_stamp": "t0",
+        "snippet_generation": 0,
         "payload": {"snippet": "the private words"},
     }
 
@@ -198,9 +199,11 @@ def test_a_queued_snippet_is_refused_once_the_authorisation_is_withdrawn(managed
     store.transaction("beta", authorise)
     assert service._may_still_send(_queued_snippet(), endpoint, privacy.LEVEL_L2) is True
 
-    def withdraw(doc):
-        doc["snippets"] = False
-        return {}
-
-    store.transaction("beta", withdraw)
+    service.set_level({"level": "l2", "snippets": False})
     assert service._may_still_send(_queued_snippet(), endpoint, privacy.LEVEL_L2) is False
+
+    service.set_level({"level": "l2", "snippets": True})
+    assert service._entry_can_never_send(_queued_snippet(), endpoint) is True
+    untracked = _queued_snippet()
+    untracked.pop("snippet_generation")
+    assert service._entry_can_never_send(untracked, endpoint) is True

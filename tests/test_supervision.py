@@ -724,6 +724,70 @@ def test_report_http_receipts_distinguish_delivered_queued_and_unconfirmed(tmp_p
         assert alpha.store.load("alpha")["received"] == received
 
 
+def test_l2_snippet_revocation_removes_queued_content_before_regrant(tmp_path, monkeypatch):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        routes = beta.endpoint + "/api/v1/supervision"
+        assert _http("POST", routes + "/level", {"level": "l2", "snippets": True}, owner="beta")[0] == 200
+
+        def offline(*_args, **_kwargs):
+            raise SupervisionError("peer_unreachable", "offline", status=502)
+
+        def report(payload):
+            status, result = _http("POST", routes + "/report", {"kind": "event", "payload": payload}, owner="beta")
+            assert status == 200 and result["queued"] is True
+            return result["report_id"]
+
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            old = report({"event": "policy.violation", "snippet": "synthetic old excerpt"})
+            plain = report({"event": "agent.started"})
+        assert "synthetic old excerpt" in beta.store.state_path.read_text(encoding="utf-8")
+        status, revoked = _http("POST", routes + "/level", {"level": "l2", "snippets": False}, owner="beta")
+        assert status == 200 and revoked["queued_dropped"] == 1
+        assert "synthetic old excerpt" not in beta.store.state_path.read_text(encoding="utf-8")
+        assert [item["report_id"] for item in beta.store.load("beta")["queue"]] == [plain]
+
+        assert _http("POST", routes + "/level", {"level": "l2", "snippets": True}, owner="beta")[0] == 200
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            fresh = report({"event": "task.failed", "snippet": "synthetic new excerpt"})
+        assert "synthetic new excerpt" in beta.store.state_path.read_text(encoding="utf-8")
+
+        status, flushed = _http("POST", routes + "/queue/flush", {}, owner="beta")
+        assert status == 200 and flushed["sent"] == 2 and flushed["remaining"] == 0
+        seen = alpha.store.load("alpha")["managed"]["beta"]["seen_reports"]
+        assert old not in seen and seen[-2:] == [plain, fresh]
+
+
+@pytest.mark.parametrize("regrant", [False, True])
+def test_l2_snippet_rejects_a_late_report_from_a_revoked_grant(tmp_path, monkeypatch, regrant):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        beta.service.set_level({"level": "l2", "snippets": True})
+
+        def withdraw_then_fail(*_args, **_kwargs):
+            beta.service.set_level({"level": "l2", "snippets": False})
+            if regrant:
+                beta.service.set_level({"level": "l2", "snippets": True})
+            raise SupervisionError("peer_unreachable", "offline", status=502)
+
+        monkeypatch.setattr(beta.service.transport, "post_json", withdraw_then_fail)
+        status, receipt = _http(
+            "POST", beta.endpoint + "/api/v1/supervision/report",
+            {"kind": "event", "payload": {"event": "policy.violation", "snippet": "synthetic late excerpt"}},
+            owner="beta",
+        )
+        assert status == 502 and receipt["error"] == "report_not_queued"
+        assert beta.store.load("beta")["queue"] == []
+        assert "synthetic late excerpt" not in beta.store.state_path.read_text(encoding="utf-8")
+        assert alpha.store.load("alpha")["received"] == []
+
+
 def test_offline_reports_keep_fractional_occurrence_times_over_http(tmp_path, monkeypatch):
     with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
         _pair(alpha, beta)

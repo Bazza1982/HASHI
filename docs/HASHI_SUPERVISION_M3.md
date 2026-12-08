@@ -67,6 +67,11 @@ both prune the queue: entries captured at a more detailed level are dropped, so 
 downgrade never leaves richer data waiting to be sent. With `supervision` off,
 nothing new is queued either.
 
+Revoking L2 snippet permission removes any report carrying such a snippet from
+the stored queue in the same transaction. Reports with metadata alone remain
+queued. An L2 snippet can enter or leave the queue only under the grant in force
+when the report was created. A later grant cannot authorise an older snippet.
+
 ### The queue belongs to the pairing that produced it
 
 Queueing checks the original administrator address and pairing stamp in the
@@ -115,8 +120,9 @@ Agent or HAL report can turn into prose:
 ```
 
 It carries counts, never payloads, so a family daily report, an enterprise weekly
-report or a violation alert can be written from it by the operator's own Agent —
-the Workbench `Activity & Reports` surface reads this endpoint.
+report or a violation alert can be written from it by the operator's own Agent.
+The Workbench `Activity & Reports` integration and its acceptance scope are
+tracked separately.
 
 ## Tests
 
