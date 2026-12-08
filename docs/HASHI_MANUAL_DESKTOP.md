@@ -254,3 +254,37 @@ Focused regression covers the real native admission method through the desktop
 controller and JPEG encoding, preview labels changing during capture, and actual
 native failure propagation. These fixtures do not claim a physical Winlogon
 screen was captured or change the user's desktop session.
+
+
+## Clipboard transfer (bidirectional)
+
+Clipboard payloads ride the same authenticated desktop session, the same
+Worker transport and the same port; there is no second listener, no agent run
+and no model call.
+
+* `POST /api/v1/desktop/clipboard/push` (`application/json`) writes text or a
+  picture. `kind: "text"` sends `text`; `kind: "image"` sends `image_base64`
+  plus `mime` (`image/png` or `image/jpeg`, <= 10 MB, magic bytes must match the
+  declared type). `auto_paste: true` sends exactly one Ctrl+V afterwards.
+  Writing requires the caller's **active control lease** (`lease_id`), so a
+  viewer without control cannot move the remote clipboard.
+* `POST /api/v1/desktop/clipboard/push` (`application/octet-stream`) carries one
+  file (<= 50 MB) with `session_id`, `client_id`, `lease_id`, `name` and
+  `auto_paste` in the query string. The Core relays it to the Worker in 4 MB
+  chunks (`desktop_clipboard_file`), which keeps every Worker request body
+  inside its 16 MB limit. The Worker stages the bytes in its own temp directory,
+  appends chunks in order, and only on the last chunk moves the file to
+  `%USERPROFILE%\Downloads\HASHI-Transfer\` and puts that absolute path on the
+  clipboard as CF_HDROP, so Ctrl+V in any remote window pastes a real file.
+* `POST /api/v1/desktop/clipboard/pull` (`application/json`, `session_id` plus
+  `client_id`) reads the remote clipboard: picture first (PNG, <= 10 MB), then
+  text, then file **names** only, else `kind: "empty"`. Reading needs an open
+  session but no control lease, matching the existing read operations.
+
+Bounds and safety: one plain file name only (no separators, device names or
+trailing dot/space), a name collision gets a ` (1)` suffix instead of
+overwriting, oversized or mislabelled payloads are refused before anything is
+written, and a failed upload leaves neither a staged file nor a clipboard entry.
+A Worker that predates clipboard support advertises it through
+`supported_actions`, so the Broker answers `desktop_clipboard_unsupported` (501)
+instead of pretending the capability exists.

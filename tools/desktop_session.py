@@ -11,11 +11,16 @@ import hashlib
 import io
 import json
 import math
+import os
+import shutil
+import tempfile
 import threading
 import time
 from collections import OrderedDict
+from pathlib import Path
 
 from orchestrator.desktop_contract import CONTROL_TTL, IDLE_RESET_SECONDS, SESSION_TTL, MAX_FRAME_BYTES, ULTRA_BYTES_PER_SECOND, ULTRA_FRAME_BYTES, DesktopError, fields, frame_interval_seconds, identifier, validate_input, view_options, preview_options, PREVIEW_MAX_BYTES, PREVIEW_INTERVAL, PREVIEW_TTL_MS
+from orchestrator.desktop_contract import CLIPBOARD_UPLOAD_TTL, MAX_CLIPBOARD_FILE_BYTES, clipboard_chunk, clipboard_image, clipboard_name, clipboard_text
 from tools.windows_helper.desktop_capture import fit_size, jpeg_bytes
 
 
@@ -38,7 +43,7 @@ class SessionState:
 
 
 class DesktopController:
-    def __init__(self, native, lock_factory, *, clock=time.monotonic, watchdog=True):
+    def __init__(self, native, lock_factory, *, clock=time.monotonic, watchdog=True, clipboard=None):
         self.native, self.lock_factory, self.clock = native, lock_factory, clock
         self.guard = threading.RLock()
         self.capture_guard = threading.Lock()
@@ -52,6 +57,9 @@ class DesktopController:
         self.last_seq = 0
         self.results = OrderedDict()
         self.rate_start, self.rate_count = self.clock(), 0
+        # Staged clipboard files and the clipboard itself are Worker-side only.
+        self.clipboard = clipboard
+        self.uploads = {}
         self.stop_event = threading.Event()
         if watchdog:
             threading.Thread(target=self._watch, name="desktop-input-watchdog", daemon=True).start()
@@ -85,6 +93,9 @@ class DesktopController:
 
     def close(self):
         self.stop_event.set()
+        with self.guard:
+            for upload_id in list(self.uploads):
+                self._discard_upload(upload_id)
         with self.guard:
             self._release()
             self.sessions.clear()
@@ -250,6 +261,16 @@ class DesktopController:
         if operation == "desktop_input":
             fields(args, {"lease_id", "event"}, {"lease_id", "event"})
             return self.input(args["event"], actor, session_id, args["lease_id"])
+        if operation == "desktop_clipboard_push":
+            fields(args, {"kind", "text", "image_base64", "mime", "auto_paste", "lease_id"}, {"kind", "lease_id"})
+            return self.clipboard_push(args, actor, session_id)
+        if operation == "desktop_clipboard_file":
+            fields(args, {"upload_id", "name", "index", "data_base64", "last", "size", "auto_paste", "lease_id"},
+                   {"upload_id", "index", "data_base64", "lease_id"})
+            return self.clipboard_file(args, actor, session_id)
+        if operation == "desktop_clipboard_pull":
+            fields(args, set())
+            return self.clipboard_pull(session_id)
         raise DesktopError("desktop_invalid_operation")
 
     def _preview_available(self):
@@ -426,6 +447,137 @@ class DesktopController:
                 return 0.1
             return max(frame_interval_seconds(profile, idle=False), sess.last_frame_bytes / ULTRA_BYTES_PER_SECOND, sess.last_work_seconds * 2)
         return frame_interval_seconds(profile, idle=inactive > 10)
+
+    def _clipboard(self):
+        if self.clipboard is None:
+            from tools.windows_helper import clipboard_bridge
+            self.clipboard = clipboard_bridge
+        return self.clipboard
+
+    def _paste(self):
+        """One Ctrl+V. Key releases are replayed by ``reset`` if a step fails."""
+        for event in ({"kind": "key_down", "key": "ControlLeft"},
+                      {"kind": "key_down", "key": "KeyV"},
+                      {"kind": "key_up", "key": "KeyV"},
+                      {"kind": "key_up", "key": "ControlLeft"}):
+            try:
+                self.native.inject(event)
+            except DesktopError:
+                raise
+            except Exception as exc:
+                raise DesktopError("desktop_clipboard_failed", 503) from exc
+
+    def clipboard_push(self, args, actor, session_id):
+        """Write text or a picture. Only the current control lease may write."""
+        paste = args.get("auto_paste", False)
+        if not isinstance(paste, bool):
+            raise DesktopError("desktop_invalid_fields")
+        kind = args["kind"]
+        with self.guard:
+            self._own(actor, session_id, args["lease_id"])
+            self._get_session(session_id)
+            if kind == "text":
+                text = clipboard_text(args.get("text"))
+                self._clipboard().write_text(text)
+                written = {"kind": "text", "text_length": len(text)}
+            elif kind == "image":
+                data, mime = clipboard_image(args)
+                self._clipboard().write_picture(data)
+                written = {"kind": "image", "mime": mime, "bytes": len(data)}
+            else:
+                raise DesktopError("desktop_clipboard_invalid_kind")
+            if paste:
+                self._paste()
+            self.last_contact = self.clock()
+        return {**written, "auto_paste": paste}
+
+    def clipboard_file(self, args, actor, session_id):
+        """Stage one file in chunks, then drop it on the clipboard as CF_HDROP."""
+        with self.guard:
+            self._own(actor, session_id, args["lease_id"])
+            self._get_session(session_id)
+            self._purge_uploads()
+            upload_id = identifier(args["upload_id"], "upload")
+            last, paste = args.get("last", False), args.get("auto_paste", False)
+            if not isinstance(last, bool) or not isinstance(paste, bool):
+                raise DesktopError("desktop_invalid_fields")
+            index = args["index"]
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index <= 4095:
+                raise DesktopError("desktop_invalid_number")
+            chunk = clipboard_chunk(args["data_base64"])
+            upload = self.uploads.get(upload_id)
+            if index == 0:
+                if upload is not None:
+                    self._discard_upload(upload_id)
+                upload = self._new_upload(upload_id, clipboard_name(args.get("name")), actor, session_id)
+            if upload is None or (upload["actor"], upload["session"]) != (actor, session_id):
+                raise DesktopError("desktop_clipboard_upload_unknown", 409)
+            if index != upload["next"]:
+                raise DesktopError("desktop_clipboard_upload_out_of_order", 409)
+            if upload["size"] + len(chunk) > MAX_CLIPBOARD_FILE_BYTES:
+                self._discard_upload(upload_id)
+                raise DesktopError("desktop_clipboard_too_large", 413)
+            with upload["path"].open("ab") as handle:
+                handle.write(chunk)
+            upload["size"] += len(chunk)
+            upload["next"] += 1
+            upload["touched"] = self.clock()
+            if not last:
+                return {"received": upload["size"], "complete": False}
+            target = self._transfer_target(upload["name"])
+            size = upload["size"]
+            shutil.move(str(upload["path"]), str(target))
+            self._discard_upload(upload_id)
+            try:
+                self._clipboard().write_files([str(target)])
+            except Exception:
+                try: target.unlink()
+                except OSError: pass
+                raise
+            if paste:
+                self._paste()
+            self.last_contact = self.clock()
+        return {"kind": "file", "complete": True, "name": target.name, "path": str(target), "bytes": size}
+
+    def clipboard_pull(self, session_id):
+        """Read-only: the session must exist, but no control lease is taken."""
+        with self.guard:
+            self._get_session(session_id)
+            return self._clipboard().read()
+
+    def _new_upload(self, upload_id, name, actor, session_id):
+        directory = Path(tempfile.mkdtemp(prefix="hashi-clipboard-"))
+        upload = {"actor": actor, "session": session_id, "name": name,
+                  "path": directory / "payload", "directory": directory,
+                  "size": 0, "next": 0, "touched": self.clock()}
+        self.uploads[upload_id] = upload
+        return upload
+
+    def _discard_upload(self, upload_id):
+        upload = self.uploads.pop(upload_id, None)
+        if upload is None:
+            return
+        try: shutil.rmtree(upload["directory"], ignore_errors=True)
+        except OSError: pass
+
+    def _purge_uploads(self):
+        cutoff = self.clock() - CLIPBOARD_UPLOAD_TTL
+        for upload_id in [key for key, value in self.uploads.items() if value["touched"] < cutoff]:
+            self._discard_upload(upload_id)
+
+    @staticmethod
+    def _transfer_target(name):
+        """Downloads\\HASHI-Transfer, never outside it, never overwriting a file."""
+        root = Path(os.path.expanduser("~")) / "Downloads" / "HASHI-Transfer"
+        root.mkdir(parents=True, exist_ok=True)
+        resolved = (root / name).resolve()
+        if resolved.parent != root.resolve():
+            raise DesktopError("desktop_clipboard_invalid_name")
+        candidate, number = resolved, 1
+        while candidate.exists():
+            candidate = resolved.with_name(f"{resolved.stem} ({number}){resolved.suffix}")
+            number += 1
+        return candidate
 
     def input(self, value, actor, session_id, lease_id):
         input_received = self.clock()

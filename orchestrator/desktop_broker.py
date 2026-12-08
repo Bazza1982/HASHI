@@ -5,7 +5,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from uuid import uuid4
 
-from orchestrator.desktop_contract import SUPPORTED_ACTIONS, CONTROL_TTL, PIN_FIELDS, DesktopError
+from orchestrator.desktop_contract import CLIPBOARD_ACTIONS, SUPPORTED_ACTIONS, CONTROL_TTL, PIN_FIELDS, DesktopError
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,10 @@ class ManualDesktopBroker:
             registration, token = self._desktop_record(pin)
             if operation == "desktop_previews" and operation not in registration.supported_actions:
                 raise DesktopError("desktop_preview_unsupported", 501)
+            # Clipboard transfer is an extension: a Worker that predates it must say so
+            # instead of the Core assuming a capability the running build lacks.
+            if operation in CLIPBOARD_ACTIONS and operation not in registration.supported_actions:
+                raise DesktopError("desktop_clipboard_unsupported", 501)
             lease = None
             orphan_release = False
             arguments = dict(args)

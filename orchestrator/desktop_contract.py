@@ -1,6 +1,7 @@
 """Client-neutral, bounded manual desktop contract (Functions; no model calls)."""
 from __future__ import annotations
 
+import base64
 import math
 import re
 from collections.abc import Mapping
@@ -8,7 +9,10 @@ from collections.abc import Mapping
 from orchestrator.desktop_keys import KEY_NAMES
 
 VERSION = 1
-ACTIONS = frozenset({"desktop_info", "desktop_frame", "desktop_view", "desktop_control", "desktop_input", "desktop_close"})
+ACTIONS = frozenset({"desktop_info", "desktop_frame", "desktop_view", "desktop_control", "desktop_input", "desktop_close",
+                     # Clipboard transfer rides the same session, lease and transport.
+                     "desktop_clipboard_push", "desktop_clipboard_file", "desktop_clipboard_pull"})
+CLIPBOARD_ACTIONS = frozenset({"desktop_clipboard_push", "desktop_clipboard_file", "desktop_clipboard_pull"})
 # Optional extensions must not make older desktop Workers undiscoverable.
 SUPPORTED_ACTIONS = ACTIONS | {"desktop_previews"}
 PREVIEW_MAX_DISPLAYS = 4
@@ -20,6 +24,21 @@ MAX_FRAME_BYTES = 512 * 1024
 ULTRA_FRAME_BYTES = 256 * 1024
 ULTRA_BYTES_PER_SECOND = 4 * 1024 * 1024
 MAX_TEXT = 4096
+#: Clipboard payload caps. The worker request body is 16 MB and every chunk
+#: below base64-encodes to well under it, so a 50 MB file never arrives in one
+#: JSON body.
+MAX_CLIPBOARD_TEXT = 256 * 1024
+MAX_CLIPBOARD_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_CLIPBOARD_FILE_BYTES = 50 * 1024 * 1024
+CLIPBOARD_CHUNK_BYTES = 4 * 1024 * 1024
+CLIPBOARD_MIME = frozenset({"image/png", "image/jpeg"})
+CLIPBOARD_UPLOAD_TTL = 600.0
+MAX_CLIPBOARD_NAME = 100
+CLIPBOARD_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+)
+CLIPBOARD_PNG = b"\x89PNG\r\n\x1a\n"
+CLIPBOARD_JPEG = b"\xff\xd8"
 CONTROL_TTL = 30.0
 SESSION_TTL = 600.0
 IDLE_RESET_SECONDS = 30.0
@@ -34,12 +53,14 @@ class DesktopError(ValueError):
 
     def projection(self):
         windows = {"desktop_locked", "desktop_input_failed", "desktop_displays_unavailable", "desktop_platform_unsupported",
+                   "desktop_clipboard_invalid_image", "desktop_clipboard_invalid_name",
+                   "desktop_clipboard_invalid_file", "desktop_clipboard_failed",
                    "desktop_capture_unavailable", "desktop_capture_failed", "desktop_capture_busy",
                    "desktop_frame_too_large", "desktop_invalid_frame", "desktop_invalid_size", "desktop_stale_frame",
                    "desktop_display_changed", "desktop_control_busy", "desktop_session_expired"}
         transport = {"desktop_outcome_unknown"}
         worker = {"desktop_worker_failed", "desktop_worker_unavailable", "desktop_secure_host_unavailable",
-                  "desktop_session_limit"}
+                  "desktop_session_limit", "desktop_clipboard_unsupported"}
         retryable = {
             "desktop_locked", "desktop_worker_unavailable", "desktop_capture_busy",
             "desktop_session_expired", "desktop_display_changed", "desktop_target_changed",
@@ -47,6 +68,7 @@ class DesktopError(ValueError):
             "desktop_invalid_frame", "desktop_invalid_size", "desktop_stale_frame",
             "desktop_control_busy", "desktop_worker_failed", "desktop_secure_host_unavailable",
             "desktop_session_limit", "desktop_outcome_unknown",
+            "desktop_clipboard_unsupported",
         }
         layer = ("windows" if self.code in windows else "transport" if self.code in transport
                  else "worker" if self.code in worker else "hashi")
@@ -155,4 +177,57 @@ def validate_input(value) -> dict:
         identifier(v.get("frame_id"), "frame")
         identifier(v.get("view_revision"), "view_revision")
     return v
+
+
+def clipboard_text(value) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_CLIPBOARD_TEXT or "\0" in value:
+        raise DesktopError("desktop_clipboard_invalid_text")
+    return value
+
+
+def clipboard_image(value) -> tuple[bytes, str]:
+    """Decode a bounded base64 picture; the declared MIME must match the bytes."""
+    if not isinstance(value, Mapping):
+        raise DesktopError("desktop_clipboard_invalid_image")
+    raw, mime = value.get("image_base64"), value.get("mime")
+    if not isinstance(raw, str) or not raw or not isinstance(mime, str) or mime not in CLIPBOARD_MIME:
+        raise DesktopError("desktop_clipboard_invalid_mime")
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise DesktopError("desktop_clipboard_invalid_image") from exc
+    if not data:
+        raise DesktopError("desktop_clipboard_invalid_image")
+    if len(data) > MAX_CLIPBOARD_IMAGE_BYTES:
+        raise DesktopError("desktop_clipboard_too_large", 413)
+    magic = CLIPBOARD_PNG if mime == "image/png" else CLIPBOARD_JPEG
+    if not data.startswith(magic):
+        raise DesktopError("desktop_clipboard_invalid_image")
+    return data, mime
+
+
+def clipboard_chunk(value) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise DesktopError("desktop_clipboard_invalid_chunk")
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise DesktopError("desktop_clipboard_invalid_chunk") from exc
+    if not 0 < len(data) <= CLIPBOARD_CHUNK_BYTES:
+        raise DesktopError("desktop_clipboard_invalid_chunk")
+    return data
+
+
+def clipboard_name(value) -> str:
+    """One plain file name: no separators, no device names, no trailing dot/space."""
+    if not isinstance(value, str):
+        raise DesktopError("desktop_clipboard_invalid_name")
+    name = value.strip()
+    if not 1 <= len(name) <= MAX_CLIPBOARD_NAME or name in {".", ".."}:
+        raise DesktopError("desktop_clipboard_invalid_name")
+    if any(character in name for character in '/\\:*?"<>|') or any(ord(character) < 32 for character in name):
+        raise DesktopError("desktop_clipboard_invalid_name")
+    if name[-1] in {" ", "."} or name.split(".")[0].upper() in CLIPBOARD_RESERVED_NAMES:
+        raise DesktopError("desktop_clipboard_invalid_name")
+    return name
 # HASHI-Fingerprint: hfp_40c7676608e5406991bded622208b0fc
