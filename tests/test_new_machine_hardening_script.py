@@ -9,8 +9,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, "scripts", "harden_new_machine_deployment.ps1")
@@ -208,7 +211,7 @@ class AutostartPlanTests(unittest.TestCase):
         handle, path = tempfile.mkstemp(suffix=".json")
         try:
             with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-                json.dump({name: "python -B -m demo" for name in TIERS}, stream)
+                json.dump({name: sys.executable + " -B -m demo" for name in TIERS}, stream)
             plan = plan_from("", action="autostart", extra=["-CommandsFile", path])
         finally:
             os.unlink(path)
@@ -387,3 +390,124 @@ class ScriptAndDocContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ReviewRoundThreeGuards(unittest.TestCase):
+    """Regressions for the round-2 review: rule ownership, autostart validation, honest verification."""
+
+    def test_a_nonexistent_program_is_not_configured(self):
+        missing = os.path.join("C:" + os.sep, "no-such-dir", "missing.exe")
+        handle, path = tempfile.mkstemp(suffix=".json")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump({name: missing + " -B -m demo" for name in TIERS}, stream)
+            plan = plan_from("", action="autostart", extra=["-CommandsFile", path])
+        finally:
+            os.unlink(path)
+        self.assertEqual(sorted(plan["unconfigured"]), sorted(TIERS))
+        for entry in plan["tasks"]:
+            self.assertFalse(entry["configured"], entry["name"])
+            self.assertIn("program not found", entry["problem"])
+
+    def test_a_nested_sibling_directory_is_not_under_the_code_root(self):
+        program = os.path.join("C:" + os.sep, "Fixture", "HASHI-other", "node.exe")
+        root = os.path.join("C:" + os.sep, "Fixture", "HASHI")
+        netsh = (
+            "Rule Name:                            sibling node block\n"
+            "----------------------------------------------------------------------\n"
+            "Enabled:                              Yes\n"
+            "Direction:                            In\n"
+            "Profiles:                             Private\n"
+            "Protocol:                             TCP\n"
+            "LocalPort:                            Any\n"
+            "Program:                              " + program + "\n"
+            "Action:                               Block\n"
+        )
+        plan = plan_from(netsh, extra=["-CodeRoot", root])
+        self.assertEqual(list(plan["flips"]), [])
+        self.assertEqual([entry["program"] for entry in plan["ignored_blocks"]], [program])
+
+    def test_a_udp_block_on_our_port_is_left_alone(self):
+        netsh = (
+            "Rule Name:                            unrelated udp 8766\n"
+            "----------------------------------------------------------------------\n"
+            "Enabled:                              Yes\n"
+            "Direction:                            In\n"
+            "Profiles:                             Private\n"
+            "Protocol:                             UDP\n"
+            "LocalPort:                            8766\n"
+            "Action:                               Block\n"
+        )
+        plan = plan_from(netsh)
+        self.assertEqual(list(plan["deletes"]), [])
+        self.assertEqual([entry["name"] for entry in plan["ignored_blocks"]], ["unrelated udp 8766"])
+
+    def test_a_missing_program_rule_is_planned_for_an_interpreter_under_the_root(self):
+        interpreter = sys.executable
+        plan = plan_from(
+            "",
+            extra=["-CodeRoot", os.path.dirname(interpreter), "-InterpreterPaths", interpreter],
+        )
+        self.assertEqual(len(plan["program_allows"]), 1)
+        self.assertEqual(plan["program_allows"][0]["program"], interpreter)
+
+
+class _JsonHandler(BaseHTTPRequestHandler):
+    agents_body = b"{}"
+
+    def do_GET(self):
+        if self.path == "/health":
+            body = b'{"status":"ok","instance_id":"self-instance"}'
+        elif self.path == "/api/agents":
+            body = self.agents_body
+        elif self.path == "/api/hashi/connections":
+            body = b'{"mode":"standalone"}'
+        else:
+            body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+class VerifyHonestyTests(unittest.TestCase):
+    def _verify(self, extra, netsh_text=None, loopback_peer=False):
+        path = _write_netsh(netsh_text or EMPTY_NETSH)
+        server = HTTPServer(("127.0.0.1", 0), _JsonHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:{0}".format(server.server_address[1])
+        peer = ("-PeerBaseUrl", base, "-PeerApiToken", "t") if loopback_peer else tuple()
+        try:
+            result = run_script(
+                "-Action", "verify", "-Json", "-NetshTextFile", path,
+                "-NetworkCategory", "Private", "-LogDir", "logs",
+                "-BaseUrl", base, "-ApiBaseUrl", base, "-WorkbenchApiUrl", base,
+                "-WorkbenchUrl", base + "/", *peer, *extra,
+            )
+        finally:
+            os.unlink(path)
+            server.shutdown()
+            server.server_close()
+        self.assertIn(result.returncode, (0, 1, 2), result.stderr)
+        payload = json.loads(result.stdout)
+        return payload, {entry["name"]: entry for entry in payload["checks"]}
+
+    def test_an_empty_agent_object_is_not_one_agent(self):
+        payload, checks = self._verify(["-ApiToken", "t"])
+        self.assertEqual(checks["api_agents_list"]["status"], "fail")
+        self.assertEqual(checks["api_agents_list"]["detail"], "agent list is empty")
+
+    def test_a_loopback_peer_is_not_accepted_as_the_reverse_direction(self):
+        payload, checks = self._verify([], loopback_peer=True)
+        self.assertEqual(checks["peer_lan_reachable"]["status"], "not_verified")
+        self.assertIn("this machine", checks["peer_lan_reachable"]["detail"])
+
+    def test_a_residual_program_block_fails_the_firewall_check(self):
+        root = os.path.join("C:" + os.sep, "Users", "x")
+        payload, checks = self._verify(["-CodeRoot", root], netsh_text=PRIVATE_PYTHON_BLOCK)
+        self.assertEqual(checks["firewall_no_conflicting_block"]["status"], "fail")
+        self.assertIn("python.exe", checks["firewall_no_conflicting_block"]["detail"])

@@ -44,13 +44,16 @@ param(
     [string]$NetworkCategory,
     [string]$BaseUrl = 'http://127.0.0.1:8766',
     [string]$ApiBaseUrl = 'http://127.0.0.1:18800',
+    [string]$WorkbenchApiUrl = 'http://127.0.0.1:3001',
     [string]$LogPath,
     [string]$LogDir = 'logs',
     [string]$CodeRoot,
     [string]$CommandsFile,
     [string]$ApiToken,
     [string]$WorkbenchUrl = 'http://127.0.0.1:5176/',
-    [string]$PeerBaseUrl
+    [string]$PeerBaseUrl,
+    [string]$PeerApiToken,
+    [string[]]$InterpreterPaths
 )
 
 $ErrorActionPreference = 'Continue'
@@ -92,6 +95,9 @@ function Test-OwnPortBlockRule {
     if ($Rule['Enabled'] -ne 'Yes') { return $false }
     if ($Rule['Action'] -ne 'Block') { return $false }
     if ($Rule['Direction'] -ne 'In') { return $false }
+    # A UDP rule that happens to name 8766 belongs to some other service; a rule whose protocol cannot be
+    # read has an unknown scope. Both are kept and reported instead of being deleted.
+    if ([string]$Rule['Protocol'] -ne 'TCP') { return $false }
     $profiles = [string]$Rule['Profiles']
     if (-not ($profiles -match 'Private' -or $profiles -match 'Any')) { return $false }
     $port = [string]$Rule['LocalPort']
@@ -132,8 +138,13 @@ function Test-ProgramInScope {
     param([string]$Program)
     if (-not $CodeRoot) { return $false }
     if (-not $Program) { return $false }
-    $root = $CodeRoot.TrimEnd('\\')
-    return ($Program.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase))
+    $root = ''
+    $full = ''
+    try { $root = [System.IO.Path]::GetFullPath($CodeRoot).TrimEnd('\') } catch { return $false }
+    try { $full = [System.IO.Path]::GetFullPath($Program) } catch { return $false }
+    # Compare the normalised paths on a separator boundary: C:\Fixture\HASHI-other\node.exe is not the
+    # interpreter under -CodeRoot C:\Fixture\HASHI, and a relative or malformed path proves nothing.
+    return ($full.StartsWith($root + '\', [System.StringComparison]::OrdinalIgnoreCase))
 }
 function Get-ActiveNetworkCategory {
     if ($NetworkCategory) { return $NetworkCategory }
@@ -141,6 +152,48 @@ function Get-ActiveNetworkCategory {
         $profile = Get-NetConnectionProfile -ErrorAction Stop | Select-Object -First 1
         return [string]$profile.NetworkCategory
     } catch { return 'Unknown' }
+}
+
+function Get-InterpreterList {
+    # Interpreters this deployment actually runs: explicit -InterpreterPaths plus every program named by
+    # -CommandsFile. Only paths that exist and live under -CodeRoot become program-level Allow rules.
+    $found = New-Object System.Collections.ArrayList
+    foreach ($path in @($InterpreterPaths)) {
+        if ($path -and -not $found.Contains($path)) { [void]$found.Add($path) }
+    }
+    foreach ($command in @((Get-AutostartCommands).Values)) {
+        $resolved = Resolve-AutostartProgram -Command $command
+        if ($resolved -and $resolved.full -and -not $found.Contains($resolved.full)) { [void]$found.Add($resolved.full) }
+    }
+    return @($found)
+}
+
+function Get-ProgramAllowPlan {
+    # Card requirement: when no program-level rule exists for a deployment interpreter, create one. Windows
+    # re-creates its own Block for python.exe/node.exe after a reboot, so an existing Block is flipped to
+    # Allow by its unique Name instead (handled by the flips list); here we only add what is missing.
+    param($Rules)
+    $allows = New-Object System.Collections.ArrayList
+    foreach ($program in (Get-InterpreterList)) {
+        if (-not (Test-ProgramInScope -Program $program)) { continue }
+        if (-not (Test-Path -LiteralPath $program -PathType Leaf)) { continue }
+        $seen = $false
+        foreach ($rule in @($Rules)) {
+            $ruleProgram = Get-RuleProgramPath -Rule $rule
+            if (-not $ruleProgram) { continue }
+            if ($ruleProgram -ne $program) { continue }
+            $seen = $true
+            break
+        }
+        if (-not $seen) {
+            [void]$allows.Add([pscustomobject]@{
+                display_name = 'HASHI interpreter ' + [System.IO.Path]::GetFileName($program) + ' (' + $program + ')'
+                program      = $program
+                profiles     = 'Private,Domain'
+            })
+        }
+    }
+    return @($allows)
 }
 
 function Get-FirewallPlan {
@@ -153,7 +206,8 @@ function Get-FirewallPlan {
     $deletes = New-Object System.Collections.ArrayList
     $flips = New-Object System.Collections.ArrayList
     $ignored = New-Object System.Collections.ArrayList
-    foreach ($rule in (Get-NetshRuleBlocks -Lines $lines))
+    $allRules = @(Get-NetshRuleBlocks -Lines $lines)
+    foreach ($rule in $allRules)
     {
         $name = [string]$rule['Rule Name']
         if (Test-OwnPortBlockRule -Rule $rule)
@@ -167,7 +221,21 @@ function Get-FirewallPlan {
             if ($programBlock.in_scope -and $name -and -not $flips.Contains($name)) { [void]$flips.Add($name) }
             elseif ($name) { [void]$ignored.Add([pscustomobject]@{ name = $name; program = $programBlock.program; reason = 'interpreter outside -CodeRoot' }) }
         }
+        elseif ($name -and ([string]$rule['Action']) -eq 'Block' -and ([string]$rule['Direction']) -eq 'In')
+        {
+            # Kept and reported, never deleted or flipped: a Block that names our ports under a protocol we
+            # do not serve, or a python/node program we cannot attribute, has an unclear scope.
+            $rulePort = [string]$rule['LocalPort']
+            $namesOurPort = $rulePort -and ($rulePort -match '(^|,)\s*(8766|18800)(\s*,|$)')
+            $ruleProgram = Get-RuleProgramPath -Rule $rule
+            $ruleProfiles = [string]$rule['Profiles']
+            $inPrivateScope = ($ruleProfiles -match 'Private' -or $ruleProfiles -match 'Any')
+            if ($inPrivateScope -and ($namesOurPort -or ($ruleProgram -match '(python|node)\.exe$'))) {
+                [void]$ignored.Add([pscustomobject]@{ name = $name; program = $ruleProgram; reason = 'scope unclear (protocol or ownership not proven)' })
+            }
+        }
     }
+    $programAllows = Get-ProgramAllowPlan -Rules $allRules
     return [pscustomobject]@{
         action              = 'firewall'
         apply               = [bool]$Apply
@@ -179,9 +247,31 @@ function Get-FirewallPlan {
         ignored_blocks      = @($ignored)
         code_root           = $CodeRoot
         adds                = @($FirewallAllow)
+        program_allows      = @($programAllows)
+        interpreter_paths   = @(Get-InterpreterList)
         operator_step       = 'Set-NetConnectionProfile -NetworkCategory Private'
         note                = 'Only Block rules that name port 8766/18800 are deleted; Windows own program-level python/node Blocks are flipped to Allow by Name (they come back after a reboot, deleting them is undone) and only when their interpreter lives under -CodeRoot. Every other Block rule is left untouched and listed in ignored_blocks.'
     }
+}
+
+function Resolve-AutostartProgram {
+    # A tier is only 'configured' when its command starts with a program that actually exists; a command
+    # pointing at a missing program used to report configured: true and then register a dead task.
+    param([string]$Command)
+    if (-not $Command) { return [pscustomobject]@{ program = ''; full = ''; ok = $false; reason = 'no command configured' } }
+    $trimmed = $Command.Trim()
+    $program = $trimmed
+    if ($trimmed.StartsWith('"')) {
+        $end = $trimmed.IndexOf('"', 1)
+        if ($end -gt 1) { $program = $trimmed.Substring(1, $end - 1) }
+    } else {
+        $space = $trimmed.IndexOf(' ')
+        if ($space -gt 0) { $program = $trimmed.Substring(0, $space) }
+    }
+    $full = ''
+    try { $full = [System.IO.Path]::GetFullPath($program) } catch { return [pscustomobject]@{ program = $program; full = ''; ok = $false; reason = 'command does not start with a resolvable program path' } }
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return [pscustomobject]@{ program = $program; full = $full; ok = $false; reason = ('program not found: ' + $full) } }
+    return [pscustomobject]@{ program = $program; full = $full; ok = $true; reason = '' }
 }
 
 function Get-AutostartCommands {
@@ -206,6 +296,7 @@ function Get-AutostartPlan {
         $slug = (($name -replace '[^A-Za-z0-9]+','-').Trim('-')).ToLowerInvariant()
         $logFile = Join-Path $LogDir ($slug + '.out.log')
         $command = $commands[$name]
+        $resolved = Resolve-AutostartProgram -Command $command
         $wrapper = if ($command) { 'cmd /c "' + $command + ' >> "' + $logFile + '" 2>&1"' } else { $null }
         [void]$tasks.Add([pscustomobject]@{
             name                        = $name
@@ -218,7 +309,9 @@ function Get-AutostartPlan {
             stop_if_going_on_batteries  = $false
             wrapper                     = $wrapper
             wrapper_command             = $command
-            configured                  = [bool]$command
+            program                     = if ($resolved) { $resolved.full } else { '' }
+            problem                     = if ($resolved) { $resolved.reason } else { 'no command configured for this tier' }
+            configured                  = [bool]($resolved -and $resolved.ok)
         })
     }
     return [pscustomobject]@{
@@ -251,7 +344,7 @@ function Invoke-Verify {
     }
 
     try {
-        $body = Invoke-RestMethod -Uri ($ApiBaseUrl.TrimEnd('/') + '/api/hashi/connections') -TimeoutSec 5 -ErrorAction Stop
+        $body = Invoke-RestMethod -Uri ($WorkbenchApiUrl.TrimEnd('/') + '/api/hashi/connections') -TimeoutSec 5 -ErrorAction Stop
         $missing = @()
         foreach ($key in @('mode','remote_authenticated','gateway_authenticated','workbench_online'))
         {
@@ -274,8 +367,9 @@ function Invoke-Verify {
     } else {
         [void]$checks.Add([pscustomobject]@{ name='network_profile_private'; status='pass'; detail='Private' })
     }
-    if ($firewall.deletes.Count -gt 0) {
-        [void]$checks.Add([pscustomobject]@{ name='firewall_no_conflicting_block'; status='fail'; detail=('still blocked by: ' + (@($firewall.deletes) + @($firewall.flips) -join ', ')) })
+    $residualBlockRules = @(@($firewall.deletes) + @($firewall.flips))
+    if ($residualBlockRules.Count -gt 0) {
+        [void]$checks.Add([pscustomobject]@{ name='firewall_no_conflicting_block'; status='fail'; detail=('still blocked by: ' + ($residualBlockRules -join ', ')) })
     } else {
         [void]$checks.Add([pscustomobject]@{ name='firewall_no_conflicting_block'; status='pass'; detail='no Private inbound Block rule covers 8766/18800 and no in-scope python/node Block is left' })
     }
@@ -300,7 +394,13 @@ function Invoke-Verify {
     } else {
         try {
             $agents = Invoke-RestMethod -Uri ($ApiBaseUrl.TrimEnd('/') + '/api/agents') -Headers @{ Authorization = ('Bearer ' + $ApiToken) } -TimeoutSec 5 -ErrorAction Stop
-            $count = @($agents.agents).Count
+            # @({}) is one element, so an empty object used to read as "1 agent(s)"; require a real list.
+            $rawAgents = $null
+            if ($agents -is [System.Array]) { $rawAgents = $agents }
+            elseif ($null -ne $agents -and $agents.PSObject.Properties.Name -contains 'agents') { $rawAgents = $agents.agents }
+            $count = 0
+            if ($rawAgents -is [System.Array]) { $count = @($rawAgents | Where-Object { $null -ne $_ }).Count }
+            elseif ($null -ne $rawAgents -and $rawAgents -isnot [string] -and $rawAgents.PSObject.Properties.Name.Count -gt 0) { $count = 1 }
             if ($count -gt 0) { [void]$checks.Add([pscustomobject]@{ name='api_agents_list'; status='pass'; detail=($count.ToString() + ' agent(s)') }) }
             else { [void]$checks.Add([pscustomobject]@{ name='api_agents_list'; status='fail'; detail='agent list is empty' }) }
         } catch {
@@ -326,15 +426,33 @@ function Invoke-Verify {
     if (-not $PeerBaseUrl) {
         [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail='no -PeerBaseUrl given; pass the peer instance URL to prove the reverse direction' })
     } else {
+        $peerHost = ''
+        try { $peerHost = ([uri]$PeerBaseUrl).Host } catch { $peerHost = '' }
+        $selfAddresses = @()
+        try { $selfAddresses = @([System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) | ForEach-Object { $_.IPAddressToString }) } catch { $selfAddresses = @() }
+        $peerIsSelf = ($peerHost -in @('127.0.0.1','localhost','::1')) -or ($selfAddresses -contains $peerHost)
+        if ($peerIsSelf) {
+            [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail=('peer host ' + $peerHost + ' is this machine; a loopback /health probe proves no reverse LAN direction') })
+        } elseif (-not $PeerApiToken) {
+            [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail='no -PeerApiToken given; /health alone cannot prove an authenticated reverse direction' })
+        } else {
         try {
             $peer = Invoke-WebRequest -Uri ($PeerBaseUrl.TrimEnd('/') + '/health') -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
-            if ([int]$peer.StatusCode -eq 200) { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='pass'; detail='HTTP 200 from peer' }) }
-            else { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='fail'; detail=('HTTP ' + [int]$peer.StatusCode) }) }
+            $peerId = ''
+            try { $peerBody = $peer.Content | ConvertFrom-Json } catch { $peerBody = $null }
+            if ($peerBody) { foreach ($key in @('instance_id','instance','hostname','host')) { if ($peerBody.$key) { $peerId = [string]$peerBody.$key; break } } }
+            if ([int]$peer.StatusCode -ne 200) { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='fail'; detail=('HTTP ' + [int]$peer.StatusCode) }) }
+            elseif (-not $peerId) { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail='peer answered HTTP 200 without identifying its instance' }) }
+            else {
+                $reverse = Invoke-RestMethod -Uri ($PeerBaseUrl.TrimEnd('/') + '/api/agents') -Headers @{ Authorization = ('Bearer ' + $PeerApiToken) } -TimeoutSec 5 -ErrorAction Stop
+                [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='pass'; detail=('HTTP 200 from peer ' + $peerId + ' with an authenticated agent list (reverse direction)') })
+            }
         } catch {
             $status = $null
             try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch { $status = $null }
             if ($status -and $status -ge 400) { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='fail'; detail=('HTTP ' + $status) }) }
             else { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail=$_.Exception.Message }) }
+        }
         }
     }
 
@@ -359,6 +477,11 @@ switch ($Action) {
                 if ($rule.LocalPort -ne 'Any') { $splat['LocalPort'] = $rule.LocalPort }
                 New-NetFirewallRule @splat -ErrorAction Stop | Out-Null
             }
+            # Program-level Allow for an interpreter that has no rule yet: without it a reboot-created
+            # Block cannot be flipped back, and the listener stays unreachable from the LAN.
+            foreach ($programRule in @($plan.program_allows)) {
+                New-NetFirewallRule -DisplayName $programRule.display_name -Direction Inbound -Action Allow -Profile @('Private','Domain') -Program $programRule.program -ErrorAction Stop | Out-Null
+            }
             $plan = $plan | Add-Member -NotePropertyName applied -NotePropertyValue $true -PassThru
         }
         if ($Json) { $plan | ConvertTo-Json -Depth 6 } else { $plan | Format-List }
@@ -368,15 +491,36 @@ switch ($Action) {
         $plan = Get-AutostartPlan
         if ($Apply) {
             $userId = [string]$env:USERDOMAIN + '\' + [string]$env:USERNAME
+            # Validate every entry before registering anything: a per-item throw inside the loop could leave
+            # an earlier tier's same-named task already overwritten by -Force.
+            $blocked = @($plan.tasks | Where-Object { -not $_.configured })
+            if ($blocked.Count -gt 0) {
+                $why = @($blocked | ForEach-Object { $_.task_name + ': ' + $_.problem }) -join '; '
+                throw ('refusing to register any task; fix every -CommandsFile entry first: ' + $why)
+            }
+            if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force -ErrorAction Stop | Out-Null }
+            $workDir = if ($CodeRoot) { $CodeRoot } else { (Get-Location).Path }
+            $registered = New-Object System.Collections.ArrayList
             foreach ($task in $plan.tasks) {
                 $logFile = Join-Path $LogDir ($task.task_name + '.out.log')
-                if (-not $task.configured) { throw ('refusing to register ' + $task.task_name + ': no command configured; pass -CommandsFile with a JSON map of tier name to command') }
-                $argument = '/c ""' + $task.wrapper_command + ' >> ""' + $logFile + '"" 2>&1""'
-                $taskAction = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $argument
-                $taskTrigger = New-ScheduledTaskTrigger -AtLogOn
-                $taskPrincipal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel $task.run_level
-                $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
-                Register-ScheduledTask -TaskName $task.task_name -Action $taskAction -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+                try {
+                    $argument = '/c ""' + $task.wrapper_command + ' >> ""' + $logFile + '"" 2>&1""'
+                    $taskAction = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $argument -WorkingDirectory $workDir
+                    $taskTrigger = New-ScheduledTaskTrigger -AtLogOn
+                    $taskPrincipal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel $task.run_level
+                    $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
+                    Register-ScheduledTask -TaskName $task.task_name -Action $taskAction -Trigger $taskTrigger -Principal $taskPrincipal -Settings $taskSettings -Force -ErrorAction Stop | Out-Null
+                    [void]$registered.Add([pscustomobject]@{ name = $task.task_name; registered = $true; error = '' })
+                } catch {
+                    [void]$registered.Add([pscustomobject]@{ name = $task.task_name; registered = $false; error = $_.Exception.Message })
+                }
+            }
+            $failedTasks = @($registered | Where-Object { -not $_.registered })
+            $plan = $plan | Add-Member -NotePropertyName registered -NotePropertyValue @($registered) -PassThru
+            $plan = $plan | Add-Member -NotePropertyName working_directory -NotePropertyValue $workDir -PassThru
+            if ($failedTasks.Count -gt 0) {
+                $plan = $plan | Add-Member -NotePropertyName applied -NotePropertyValue $false -PassThru
+                throw ('task registration failed: ' + ((@($failedTasks | ForEach-Object { $_.name + ': ' + $_.error })) -join '; '))
             }
             $plan = $plan | Add-Member -NotePropertyName applied -NotePropertyValue $true -PassThru
         }

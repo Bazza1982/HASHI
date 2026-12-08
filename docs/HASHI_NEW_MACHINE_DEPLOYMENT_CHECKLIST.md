@@ -20,8 +20,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden_new_machine_d
 # 端到端验收（退出码：0 全通过 / 1 有检查判错 / 2 无判错但机器给不出证据）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden_new_machine_deployment.ps1 -Action verify -Json `
   -BaseUrl http://<LAN_IP>:8766 -ApiBaseUrl http://<LAN_IP>:18800 `
-  -LogPath D:\Projects\HASHI\logs\workbench-server.jsonl
+  -WorkbenchApiUrl http://127.0.0.1:3001 -WorkbenchUrl http://127.0.0.1:5176/ `
+  -LogPath D:\Projects\HASHI\logs\workbench-server.jsonl `
+  -PeerBaseUrl http://<PEER_LAN_IP>:8766 -PeerApiToken <peer 的 18800 Token>
 ```
+
+验收口径（与脚本常量一致）：
+- 连接契约单独走 **3001**（`-WorkbenchApiUrl`），不要和 18800 的 Agent API 共用地址。
+- `-ApiToken` 缺失 ⇒ `api_agents_list` 记「未验证」；返回空对象 `{}` 判 **fail**（不是一个 agent）。
+- `-PeerBaseUrl` 必须指向**另一台机器**且给出 `-PeerApiToken`：脚本要求对端 `/health` 200 且能自报 instance，再用 Token 拉一次对端 `/api/agents` 证明**反向方向**可用；回环地址或缺 Token 只能记「未验证」。
+- `firewall_no_conflicting_block` 同时检查**待删除的端口 Block** 与**待翻转的本部署程序 Block**，两者任一残留都判 fail。
 
 `-Apply` 才会真正改主机（需要管理员）。**脚本本身不做任何写入，除非你显式 `-Apply`。**
 
@@ -35,7 +43,7 @@ Windows 自带防火墙有一条**显式 Block 优先于 Allow** 的规则：新
 
 顺序必须是 **先删 Block，再放行**：
 
-1. 扫描 `Private` 下的入站 `Block` 规则：**只有显式写明 `8766` / `18800` 端口的**才删除；`python.exe` / `node.exe` 的程序级 `Block` 用 `Set-NetFirewallRule -Name ... -Action Allow` **翻转成 Allow**（Windows 重启后会重新生成该规则，删除会被系统改回来），且只翻转 `-CodeRoot` 之下的解释器，其余列在 `ignored_blocks` 里原样不动
+1. 扫描 `Private` 下的入站 `Block` 规则：**只有显式写明 `8766` / `18800` 端口且协议为 TCP 的**才删除；`python.exe` / `node.exe` 的程序级 `Block` 用 `Set-NetFirewallRule -Name ... -Action Allow` **翻转成 Allow**（Windows 重启后会重新生成该规则，删除会被系统改回来），且只翻转 `-CodeRoot` 之下的解释器，其余列在 `ignored_blocks` 里原样不动
    （脚本 `-Action firewall` 的 `deletes` 就是这份清单）。
 2. 放行（Profile 均为 `Private,Domain`）：
    - `TCP 8766` — HASHI Remote
