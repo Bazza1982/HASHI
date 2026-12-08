@@ -5,12 +5,14 @@ import argparse
 from collections import deque
 from contextlib import redirect_stdout, redirect_stderr
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import subprocess
 import time
 from contextvars import ContextVar
 
@@ -164,6 +166,379 @@ def _command(argv):
     return 'tui'
 
 
+def _configured_api_host(root):
+    """The host recorded for peers in ``agents.json``, when the operator set one."""
+
+    import json
+
+    try:
+        data = json.loads((Path(root) / 'agents.json').read_text(encoding='utf-8-sig'))
+    except Exception:
+        return None
+    global_cfg = data.get('global') if isinstance(data, dict) else None
+    if not isinstance(global_cfg, dict):
+        return None
+    value = str(global_cfg.get('api_host') or '').strip()
+    if not value or value in {'0.0.0.0', '::'}:
+        return None
+    return value
+
+
+def _is_loopback_host(value):
+    """True when ``value`` is a loopback address; ``None`` when unset."""
+
+    text = str(value or '').strip()
+    if not text:
+        return None
+    if text.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return None
+
+
+def _health_status(host, port, use_tls):
+    """Return ``(reachable, detail)`` from a real ``/health`` request.
+
+    A TCP connect only proves that something is listening: the round-2 probe
+    called a port reachable while the service answered 503 to every request.
+    Read the configured scheme/port and report the status the service returned.
+    """
+
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    scheme = 'https' if use_tls else 'http'
+    url = f'{scheme}://{host}:{int(port)}/health'
+    context = ssl._create_unverified_context() if use_tls else None
+    try:
+        with urllib.request.urlopen(url, timeout=1.5, context=context) as response:
+            status = int(getattr(response, 'status', 0) or 0)
+    except urllib.error.HTTPError as exc:
+        return False, f'health returned HTTP {exc.code}'
+    except Exception as exc:
+        return False, type(exc).__name__
+    if 200 <= status < 300:
+        return True, ''
+    return False, f'health returned HTTP {status}'
+
+
+def _lan_probe(root):
+    """Report the address a peer would use, and whether it answers right now."""
+
+    from orchestrator import service_endpoints
+    from orchestrator.remote_lifecycle import load_settings
+
+    report = {'bind_host': None, 'publishable_host': None, 'api_host': None,
+              'api_loopback_only': None, 'target': None,
+              'port': None, 'scheme': None, 'reachable': None, 'detail': ''}
+    # Configuration diagnostics are recorded before the settings load: an
+    # unusable config is exactly when doctor has to explain itself, so a
+    # failure here must not drop them.
+    report['config'] = _config_probe(root)
+    try:
+        settings = load_settings(root)
+    except Exception as exc:
+        report['detail'] = type(exc).__name__ + ': remote settings unavailable'
+        try:
+            report['api_host'] = _configured_api_host(root)
+        except Exception:
+            report['api_host'] = None
+        report['api_host_state'] = _api_host_state(report['api_host'])
+        return report
+    report['port'] = int(settings.port)
+    report['scheme'] = 'https' if settings.use_tls else 'http'
+    bind_host = str(getattr(settings, 'host', '') or '').strip()
+    report['bind_host'] = bind_host or None
+    api_host = _configured_api_host(root)
+    if api_host:
+        report['api_host'] = api_host
+    try:
+        hosts = list(service_endpoints.discover_local_hosts())
+    except Exception as exc:
+        report['detail'] = type(exc).__name__ + ': interface discovery unavailable'
+        hosts = []
+    try:
+        publishable = service_endpoints.connectable_host_for_bind(
+            bind_host or '0.0.0.0', candidates=hosts,
+        )
+    except Exception:
+        publishable = None
+    report['publishable_host'] = publishable
+    report['api_loopback_only'] = _is_loopback_host(api_host)
+    # global.api_host is the Backend API / gateway bind, not the Remote
+    # listener: probing it reported a LAN Remote as unreachable whenever the
+    # API was bound to loopback.
+    target = publishable or '127.0.0.1'
+    report['target'] = target
+    reachable, detail = _health_status(target, report['port'], settings.use_tls)
+    report['reachable'] = reachable
+    if detail:
+        report['detail'] = detail
+    report['config'] = _config_probe(root)
+    report['api_host_state'] = _api_host_state(report.get('api_host'))
+    return report
+
+
+_FIREWALL_FIELDS = {
+    'enabled': ('enabled', '已启用'),
+    'action': ('action', '操作'),
+    'port': ('localport', '本地端口'),
+    'protocol': ('protocol', '协议'),
+    'profile': ('profiles', '配置文件'),
+}
+
+_TCP_CAPABLE_PROTOCOLS = {'tcp', 'any'}
+_PROFILE_ALIASES = {
+    'domain': 'domain', 'private': 'private', 'public': 'public', 'any': 'any',
+    '域': 'domain', '专用': 'private', '公用': 'public', '任何': 'any',
+}
+_ALL_PROFILES = {'domain', 'private', 'public'}
+
+
+def _profile_set(value):
+    """Return the profiles a rule covers, or None when its scope is unreadable."""
+
+    text = str(value or '').strip()
+    if not text:
+        return None
+    names = {part.strip().lower() for part in text.replace('，', ',').split(',') if part.strip()}
+    mapped = {_PROFILE_ALIASES.get(name) for name in names}
+    if 'any' in mapped:
+        return set(_ALL_PROFILES)
+    return mapped if mapped and None not in mapped else None
+
+
+def _profiles_overlap(allow_profiles, block_profiles):
+    """Return True for a confirmed block, False for none, or None for unknown scope."""
+
+    if not block_profiles:
+        return False
+    if not allow_profiles:
+        return True if any(block_profiles) else None
+    if any(allow & block for allow in allow_profiles if allow
+           for block in block_profiles if block):
+        return True
+    if None in allow_profiles or None in block_profiles:
+        return None
+    return False
+
+
+_ENABLED_VALUES = {'yes', 'true', '是'}
+_ALLOW_VALUES = {'allow', '允许'}
+_BLOCK_VALUES = {'block', '阻止'}
+
+
+def _netsh_field(block, field):
+    """Read one field from a single netsh rule block."""
+
+    for key in _FIREWALL_FIELDS[field]:
+        for line in block:
+            text = line.strip()
+            for separator in (':', '：'):
+                if text.lower().startswith(key + separator):
+                    return text[len(key) + 1:].strip()
+    return ''
+
+
+def _netsh_rule_blocks(lines):
+    """Split netsh output into one block per rule.
+
+    Round 2 read a fixed window of lines after the port match, so one rule's
+    Action answered for its neighbour; each rule now parses on its own.
+    """
+
+    blocks, current = [], None
+    for line in lines:
+        stripped = line.strip().lower()
+        starts = (stripped.startswith('rule name:')
+                  or stripped.startswith('规则名称:')
+                  or stripped.startswith('规则名称：'))
+        if starts:
+            if current:
+                blocks.append(current)
+            current = [line]
+        elif current is not None:
+            if line.strip():
+                current.append(line)
+            else:
+                blocks.append(current)
+                current = None
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _port_in_localports(value, wanted):
+    """True when netsh's LocalPort covers ``wanted`` (single, list or range)."""
+
+    for token in value.replace('，', ',').split(','):
+        token = token.strip()
+        if not token:
+            continue
+        if token.lower() in {'any', '*'}:
+            # "LocalPort: Any" covers every port, including the Remote one.
+            return True
+        if token == wanted:
+            return True
+        low, _, high = token.partition('-')
+        if high:
+            try:
+                if int(low) <= int(wanted) <= int(high):
+                    return True
+            except (TypeError, ValueError):
+                continue
+    return False
+
+
+def _firewall_probe(port):
+    """Read-only Windows inbound-rule check for the Remote port."""
+
+    report = {'checked': False, 'rule_present': None, 'blocked': None,
+              'detail': 'not a Windows host'}
+    if os.name != 'nt':
+        return report
+    try:
+        completed = subprocess.run(
+            ['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name=all', 'dir=in'],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        report.update(checked=True, detail=type(exc).__name__)
+        return report
+    report['checked'] = True
+    if completed.returncode != 0:
+        # A failed query proves nothing: report unknown, not 'no rules'.
+        report['detail'] = ('netsh query failed (exit ' + str(completed.returncode)
+                            + '); firewall state unknown')
+        return report
+    wanted = str(int(port or 0))
+    uncertain = False
+    allow_profiles = []
+    block_profiles = []
+    for rule in _netsh_rule_blocks((completed.stdout or '').splitlines()):
+        if _netsh_field(rule, 'enabled').lower() not in _ENABLED_VALUES:
+            continue
+        protocol = _netsh_field(rule, 'protocol').lower()
+        if protocol and protocol not in _TCP_CAPABLE_PROTOCOLS:
+            # A UDP-only rule cannot open or close the Remote's TCP listener.
+            continue
+        action = _netsh_field(rule, 'action').lower()
+        if action not in _ALLOW_VALUES and action not in _BLOCK_VALUES:
+            continue
+        if not _port_in_localports(_netsh_field(rule, 'port'), wanted):
+            continue
+        profiles = _profile_set(_netsh_field(rule, 'profile'))
+        if action in _ALLOW_VALUES:
+            allow_profiles.append(profiles)
+        elif protocol in _TCP_CAPABLE_PROTOCOLS:
+            block_profiles.append(profiles)
+        else:
+            # The rule names no protocol, so it may or may not cover TCP: that
+            # is not enough to report the port as blocked.
+            uncertain = True
+    allow = bool(allow_profiles)
+    block = bool(block_profiles)
+    overlap = _profiles_overlap(allow_profiles, block_profiles)
+    if overlap is None:
+        uncertain = True
+    report['rule_present'] = allow
+    report['uncertain'] = uncertain
+    report['blocked'] = bool(block and overlap is True)
+    if allow and block and overlap is True:
+        report['detail'] = (f'port {wanted} has both Allow and Block inbound rules; '
+                            'Block wins')
+    elif uncertain:
+        report['detail'] = (f'an inbound Block rule may cover port {wanted}. '
+                            'Its scope is unconfirmed; possible conflict')
+    elif allow and block:
+        report['detail'] = (f'port {wanted} has Allow and Block rules for different profiles')
+    elif allow:
+        report['detail'] = 'inbound allow rule mentions port ' + wanted
+    elif block:
+        report['detail'] = f'inbound Block rule mentions port {wanted} with no Allow rule'
+    else:
+        report['detail'] = 'no enabled inbound rule mentions port ' + wanted
+    return report
+
+
+def _config_probe(root):
+    """Report whether the Remote config file is missing, unusable or fine.
+
+    load_settings falls back to defaults, so a broken remote/config.yaml
+    produces a healthy probe outcome on its own.
+    """
+
+    path = Path(root) / 'remote' / 'config.yaml'
+    report = {'path': str(path), 'state': 'missing', 'error': None}
+    if not path.is_file():
+        return report
+    try:
+        import yaml
+
+        parsed = yaml.safe_load(path.read_text(encoding='utf-8-sig'))
+    except ImportError:
+        parsed = {}
+    except Exception as exc:
+        report['state'] = 'invalid'
+        report['error'] = type(exc).__name__ + ': ' + str(exc)[:160]
+        return report
+    if parsed is not None and not isinstance(parsed, dict):
+        report['state'] = 'invalid'
+        report['error'] = 'config root is ' + type(parsed).__name__ + ', expected a mapping'
+        return report
+    problem = _config_server_problem(parsed or {})
+    if problem:
+        report['state'] = 'invalid'
+        report['error'] = problem
+        return report
+    report['state'] = 'valid'
+    return report
+
+
+def _config_server_problem(config):
+    """Describe an unusable ``server`` section, or None when it is readable.
+
+    YAML parses ``server: 1`` into an int, so the file looks loadable while
+    load_settings cannot read it; doctor has to call that invalid.
+    """
+
+    server = config.get('server')
+    if server is None:
+        return None
+    if not isinstance(server, dict):
+        return 'server must be a mapping, found ' + type(server).__name__
+    port = server.get('port')
+    if port is not None and not isinstance(port, bool):
+        try:
+            number = int(port)
+        except (TypeError, ValueError, OverflowError):
+            return 'server.port is not a finite number: ' + repr(port)[:40]
+        if not 0 < number <= 65535:
+            return 'server.port is out of range: ' + repr(port)[:20]
+    use_tls = server.get('use_tls')
+    if use_tls is not None and not isinstance(use_tls, bool):
+        spelling = str(use_tls).strip().lower()
+        if spelling not in {'true', 'false', 'yes', 'no', 'on', 'off', '1', '0'}:
+            return 'server.use_tls is not a boolean: ' + repr(use_tls)[:40]
+    return None
+
+
+def _api_host_state(value):
+    """True for a bare bind address, False for a malformed one, None when unset."""
+
+    text = str(value or '').strip()
+    if not text:
+        return None
+    if '://' in text or '/' in text or ' ' in text or '\\' in text:
+        return False
+    if text.count(':') == 1:
+        return False
+    return True
+
+
 def doctor(registry, inspect):
     entries = []
     for folder in os.get_exec_path():
@@ -178,9 +553,20 @@ def doctor(registry, inspect):
     except Exception as exc:
         runtime = None
         missing = [type(exc).__name__ + ': approved runtime/dependencies unavailable']
+    records = registry.records()
+    probe_root = registry.resolved_code_root(records[0]) if records else registry.program_root
+    if records:
+        home = str(records[0].get('bridge_home') or '').strip()
+        if home:
+            # The Remote config (agents.json / instances.json / remote/config.yaml)
+            # lives in the instance home; probing the program directory misread
+            # installs where program and instance directories differ.
+            probe_root = Path(home)
+    lan = _lan_probe(probe_root)
     return {'environment':registry.environment_id, 'entry':str(registry.program_root / 'cli.js'),
             'path_entries':entries,'runtime':runtime,'missing':missing,
-            'instances':[inspect(r, registry.resolved_code_root(r)) for r in registry.records()],
+            'instances':[inspect(r, registry.resolved_code_root(r)) for r in records],
+            'lan':lan,'firewall':_firewall_probe(lan.get('port')),
             'effects':[]}
 
 

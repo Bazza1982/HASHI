@@ -112,6 +112,7 @@ from orchestrator.runtime_common import (
 )
 from orchestrator.request_activity import RequestActivityStore
 from orchestrator.runtime_defaults import DEFAULT_HASHI_REMOTE_PORT
+from orchestrator.remote_endpoint_config import resolve_remote_endpoint
 from orchestrator.agent_fyi import build_agent_fyi_primer
 from orchestrator.agent_documentation import documentation_root
 from orchestrator.bridge_memory import BridgeMemoryStore, BridgeContextAssembler, SysPromptManager
@@ -465,7 +466,7 @@ class FlexibleAgentRuntime:
         )
         if self.transfer_state_path.exists():
             try:
-                self._transfer_state = json.loads(self.transfer_state_path.read_text(encoding="utf-8"))
+                self._transfer_state = json.loads(self.transfer_state_path.read_text(encoding="utf-8-sig"))
             except Exception:
                 self._transfer_state = None
 
@@ -8254,7 +8255,7 @@ class FlexibleAgentRuntime:
 
         try:
             instances_path = self.global_config.project_root / "instances.json"
-            data = _j.loads(instances_path.read_text(encoding="utf-8"))
+            data = _j.loads(instances_path.read_text(encoding="utf-8-sig"))
             inst = data.get("instances", {}).get(instance_id, {})
         except Exception as e:
             return False, f"Could not read instances.json: {e}"
@@ -11432,30 +11433,14 @@ class FlexibleAgentRuntime:
         state_root = self._remote_state_root()
         root = state_root
         config_path = state_root / "remote" / "config.yaml"
-        agents_path = state_root / "agents.json"
-        instances_path = state_root / "instances.json"
         data: dict[str, Any] = {}
         try:
-            data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            data = yaml.safe_load(config_path.read_text(encoding="utf-8-sig")) or {}
         except Exception:
             data = {}
-        server = data.get("server") or {}
         discovery = data.get("discovery") or {}
-        configured_port = server.get("port") or DEFAULT_HASHI_REMOTE_PORT
-        try:
-            agents = json.loads(agents_path.read_text(encoding="utf-8-sig")) if agents_path.exists() else {}
-        except Exception:
-            agents = {}
-        global_cfg = agents.get("global") or {}
-        if global_cfg.get("remote_port"):
-            configured_port = global_cfg.get("remote_port")
-        instance_id = str(global_cfg.get("instance_id") or "").strip().lower()
-        if instances_path.exists() and instance_id:
-            try:
-                instances = json.loads(instances_path.read_text(encoding="utf-8")).get("instances", {}) or {}
-                configured_port = (instances.get(instance_id) or {}).get("remote_port") or configured_port
-            except Exception:
-                pass
+        endpoint = resolve_remote_endpoint(state_root, data)
+        configured_port = endpoint["port"]
         ports: list[int] = []
         claim = read_runtime_claim(state_root)
         if claim:
@@ -11474,7 +11459,11 @@ class FlexibleAgentRuntime:
             "code_root": Path(self.global_config.project_root).expanduser().resolve(),
             "port": ports[0],
             "ports": ports,
-            "use_tls": bool(server.get("use_tls", True)),
+            # A fresh Remote serves plain HTTP (reboot_manager default False), so
+            # probing https first against it fails the TLS handshake and the probe
+            # reads as "Remote is down".  Probe in the order the settings default
+            # implies; both schemes remain in the fallback list.
+            "use_tls": endpoint["use_tls"],
             "backend": str(discovery.get("backend") or "lan"),
         }
 
@@ -11663,7 +11652,7 @@ class FlexibleAgentRuntime:
     def _load_remote_instances(self) -> dict[str, dict[str, Any]]:
         path = self._remote_state_root() / "instances.json"
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
         except Exception:
             return {}
         instances = data.get("instances") or {}

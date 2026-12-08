@@ -59,9 +59,29 @@ def _valid_host(value: Any) -> str | None:
     return host
 
 
+def _is_link_local(host: str) -> bool:
+    """APIPA (169.254/16) and IPv6 fe80::/10 address no reachable peer."""
+
+    try:
+        return ipaddress.ip_address(host).is_link_local
+    except ValueError:
+        return False
+
+
+def _is_loopback(host: str) -> bool:
+    """Loopback is reachable only on this machine, so it is a last resort publish."""
+
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host in _LOOPBACK_NAMES
+
+
 def _add_host(values: list[str], value: Any) -> None:
     host = _valid_host(value)
     if host is None or host in _WILDCARD_HOSTS or host in values:
+        return
+    if _is_link_local(host):
         return
     values.append(host)
 
@@ -187,20 +207,61 @@ def select_service_bind_host(
     return configured
 
 
+def _publish_rank(host: str, bind_host: str) -> int:
+    """Order candidate publishes so a LAN IPv4 wins over enumeration order.
+
+    A wildcard IPv4 listener is reachable on every interface, so the address a
+    peer is told to use must be chosen by meaning, not by whatever the NIC list
+    happened to yield first: private IPv4, then any other IPv4, then other
+    families, and loopback only when the machine has nothing else.
+    """
+
+    if _is_loopback(host):
+        return 3
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return 2
+    if address.version == 4:
+        if bind_host != "0.0.0.0":
+            return 1
+        return 0 if address.is_private else 1
+    return 2
+
 def connectable_host_for_bind(
     bind_host: Any,
     *,
     candidates: Iterable[str] | None = None,
 ) -> str:
+    """Pick the address peers should use for a bind host.
+
+    A wildcard listener is reachable on every interface, so publish a usable LAN
+    address rather than whatever the interface list happens to yield first.  A
+    loopback publish is unreachable from another host, so it is only returned
+    when the machine genuinely has nothing else (offline laptop).
+    """
+
     host = _valid_host(bind_host)
     if host is None:
         raise ServiceEndpointError("service bind host is malformed")
     if host not in _WILDCARD_HOSTS:
         return "127.0.0.1" if host == "localhost" else host
+    usable: list[str] = []
     for candidate in candidates if candidates is not None else discover_local_hosts():
         resolved = _valid_host(candidate)
-        if resolved and resolved not in _WILDCARD_HOSTS:
-            return resolved
+        if (
+            resolved
+            and resolved not in _WILDCARD_HOSTS
+            and not _is_link_local(resolved)
+            and resolved not in usable
+        ):
+            usable.append(resolved)
+    ranked = sorted(
+        enumerate(usable),
+        key=lambda item: (_publish_rank(item[1], host), item[0]),
+    )
+    if ranked:
+        return ranked[0][1]
     return "::1" if host == "::" else "127.0.0.1"
 
 
@@ -424,7 +485,7 @@ def load_service_endpoint(
     """Load one persisted live receipt with the same identity checks as Core."""
 
     try:
-        payload = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        payload = json.loads(Path(state_path).read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ServiceEndpointError(
             f"service endpoint state is unavailable: {state_path}"
