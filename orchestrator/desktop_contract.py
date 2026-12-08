@@ -27,6 +27,10 @@ FRAME_ENCODING_KEYFRAME = "keyframe"
 FRAME_ENCODING_TILES = "tiles"
 FRAME_ENCODING_UNCHANGED = "unchanged"
 ENGINE_TURBO_TILES = "turbo_tiles"
+#: Tier 2 engine: hardware H.264/HEVC over the same authenticated channel.
+ENGINE_GPU_VIDEO = "gpu_video"
+#: Frame encoding a ``gpu_video`` reply carries (the viewer decodes it).
+FRAME_ENCODING_VIDEO = "video"
 ULTRA_FRAME_BYTES = 256 * 1024
 ULTRA_BYTES_PER_SECOND = 4 * 1024 * 1024
 MAX_TEXT = 4096
@@ -71,7 +75,8 @@ class DesktopError(ValueError):
             "desktop_locked", "desktop_worker_unavailable", "desktop_capture_busy",
             "desktop_session_expired", "desktop_display_changed", "desktop_target_changed",
             "desktop_capture_unavailable", "desktop_capture_failed", "desktop_frame_too_large",
-            "desktop_invalid_frame", "desktop_invalid_size", "desktop_stale_frame",
+            "desktop_invalid_frame", "desktop_frame_codec_mismatch",
+            "desktop_invalid_size", "desktop_stale_frame",
             "desktop_control_busy", "desktop_worker_failed", "desktop_secure_host_unavailable",
             "desktop_session_limit", "desktop_outcome_unknown",
             "desktop_clipboard_unsupported",
