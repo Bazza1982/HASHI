@@ -31,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden_new_machine_d
 - `-ApiToken` 缺失 ⇒ `api_agents_list` 记「未验证」；返回空对象 `{}` 判 **fail**（不是一个 agent）。
 - `-PeerBaseUrl` 指向**另一台机器**的 HASHI Remote（`8766`），`-PeerAgentUrl` 指向**同一台机器**的 Agent API（`18800`）—— 两者是不同端点。脚本要求对端 `/health` 200 且自报 instance，再用 Token 拉一次 `-PeerAgentUrl/api/agents`，并校验响应确实是 agent 列表（`{}` 不算）。
 - 但上面两次请求**都从本机发出**，只证明「本机能到对端」，不构成反向证据。反向方向必须由对端自己留下回执：`-PeerReceiptFile` 指向对端写下的 JSON（至少含 `peer_instance` 与 `reached_instance`），只有 `reached_instance` 等于本实例 id 才判 `peer_reverse_receipt: pass`；缺回执＝未验证、本机读不到自身 id＝未验证、名字不符＝fail。回环地址或缺 Token 同样只能记「未验证」。
-- `firewall_no_conflicting_block` 同时检查**待删除的端口 Block** 与**待翻转的本部署程序 Block**，两者任一残留都判 fail；归属不明的 Block（例如同样写 8766/18800 但**限定了 `RemoteIP` 或 `LocalIP`** 的操作员规则）不会被删除，它被列入 `unclear_blocks` 并由 `firewall_unclear_block` 报 `not_verified`（退出码 2），绝不静默通过。
+- `firewall_no_conflicting_block` 同时检查**待删除的端口 Block** 与**待翻转的本部署程序 Block**，两者任一残留都判 fail；归属不明的 Block（包括限定了本地或远端地址的规则）会保留。涉及此类规则的变更候选列入 `unclear_blocks` 并由 `firewall_unclear_block` 报 `not_verified`（退出码 2），绝不静默通过。
 
 `-Apply` 才会真正改主机（需要管理员）。**脚本本身不做任何写入，除非你显式 `-Apply`。**
 
@@ -45,7 +45,7 @@ Windows 自带防火墙有一条**显式 Block 优先于 Allow** 的规则：新
 
 顺序必须是 **先删 Block，再放行**：
 
-1. 扫描 `Private` 下的入站 `Block` 规则：**只有显式写明 `8766` / `18800` 端口、协议为 TCP、没有 `Program` 限定（`Program: Any` / `*` 视为「无程序限定」）、也没有 `RemoteIP` 限定的才删除。已有 `Allow` 只有在**其 `LocalPort` 覆盖 8766/18800（或为 `Any`）**时才算已具备，只放行别的端口的规则不算。带程序限定的 Block 属于那个程序：本部署解释器的用 `-Name` 翻转成 Allow，别人的原样保留并报告）；`python.exe` / `node.exe` 的程序级 `Block` 用 `Set-NetFirewallRule -Name ... -Action Allow` **翻转成 Allow**（Windows 重启后会重新生成该规则，删除会被系统改回来），且只翻转 `-CodeRoot` 之下的解释器，其余列在 `ignored_blocks` 里原样不动。判断「程序级规则已存在」时要求该 Allow 为**已启用、入站、覆盖 Private（或 Any）、TCP/Any**——只有一条 Public Allow 视为缺失，会补建 Private 规则
+1. 扫描 `Private` 下的入站 `Block` 规则：**只有显式写明 `8766` / `18800` 端口、协议为 TCP、没有 `Program` 限定（`Program: Any` / `*` 视为「无程序限定」）、也没有本地或远端地址限定的才列入删除候选。同一规则名称若包含地址限定，端口级删除和程序级翻转均跳过该名称。已有 `Allow` 只有在**其 `LocalPort` 覆盖 8766/18800（或为 `Any`）**时才算已具备，只放行别的端口的规则不算。带程序限定的 Block 属于那个程序：本部署解释器的用 `-Name` 翻转成 Allow，别人的原样保留并报告）；`python.exe` / `node.exe` 的程序级 `Block` 用 `Set-NetFirewallRule -Name ... -Action Allow` **翻转成 Allow**（Windows 重启后会重新生成该规则，删除会被系统改回来），且只翻转 `-CodeRoot` 之下的解释器，其余列在 `ignored_blocks` 里原样不动。判断「程序级规则已存在」时要求该 Allow 为**已启用、入站、覆盖 Private（或 Any）、TCP/Any**——只有一条 Public Allow 视为缺失，会补建 Private 规则
    （脚本 `-Action firewall` 的 `deletes` 就是这份清单）。
 2. 放行（Profile 均为 `Private,Domain`）：
    - `TCP 8766` — HASHI Remote

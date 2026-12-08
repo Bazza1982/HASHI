@@ -91,8 +91,8 @@ function Get-NetshRuleBlocks {
     return $blocks
 }
 
-function Test-OwnPortBlockRule {
-    # A Block we may delete: it names one of the ports this deployment serves, so it is unambiguously ours.
+function Test-PortBlockCandidate {
+    # Match a deployment port before checking the candidate's address scope.
     param($Rule)
     if ($Rule['Enabled'] -ne 'Yes') { return $false }
     if ($Rule['Action'] -ne 'Block') { return $false }
@@ -106,7 +106,6 @@ function Test-OwnPortBlockRule {
     # (Windows re-creates its Block), anyone else's is kept and reported. Only an unscoped port rule is
     # ours to delete; the port alone never proves ownership when a program filter names another binary.
     if (Get-RuleProgramPath -Rule $Rule) { return $false }
-    if (Test-RuleAddressScoped -Rule $Rule) { return $false }
     $port = [string]$Rule['LocalPort']
     if (-not $port -or $port -eq 'Any') { return $false }
     foreach ($wanted in @('8766','18800'))
@@ -129,16 +128,11 @@ function Get-RuleProgramPath {
 
 function Test-RuleAddressScoped {
     param($Rule)
-    # A rule that limits the remote hosts or the local address it applies to was authored for that scope;
-    # naming one of our ports does not prove it is ours to delete, so it is kept and reported.
-    $remote = [string]$Rule['RemoteIP']
-    if (-not $remote) { $remote = [string]$Rule['RemoteAddress'] }
-    if (-not $remote) { $remote = 'Any' }
-    if ($remote -and (-not ($remote -eq 'Any' -or $remote -eq '*'))) { return $true }
-    $local = [string]$Rule['LocalIP']
-    if (-not $local) { $local = [string]$Rule['LocalAddress'] }
-    if (-not $local) { return $false }
-    return (-not ($local -eq 'Any' -or $local -eq '*'))
+    foreach ($field in @('LocalIP', 'LocalAddress', 'RemoteIP', 'RemoteAddress')) {
+        $address = [string]$Rule[$field]
+        if ($address -and $address -ne 'Any' -and $address -ne '*') { return $true }
+    }
+    return $false
 }
 
 function Resolve-LogDirectory {
@@ -165,12 +159,9 @@ function Test-ProgramBlockRule {
     if ($port -and $port -ne 'Any') { return $false }
     $program = Get-RuleProgramPath -Rule $Rule
     if (-not ($program -match '(python|node)\.exe$')) { return $false }
-    # The delete path already refuses a rule whose address scope names a particular peer; the flip path
-    # has to hold the same line, or a Block that only covers one remote address is counted as satisfied.
     return [pscustomobject]@{
-        program       = $program
-        in_scope      = (Test-ProgramInScope -Program $program)
-        address_scoped = (Test-RuleAddressScoped -Rule $Rule)
+        program  = $program
+        in_scope = (Test-ProgramInScope -Program $program)
     }
 }
 
@@ -263,20 +254,29 @@ function Get-FirewallPlan {
     $deletes = New-Object System.Collections.ArrayList
     $flips = New-Object System.Collections.ArrayList
     $ignored = New-Object System.Collections.ArrayList
-    $unclear = New-Object System.Collections.ArrayList
+    $unclear = [ordered]@{}
     $allRules = @(Get-NetshRuleBlocks -Lines $lines)
+    $scopedNames = @{}
+    # Apply selects rules by name. Preserve that selector whenever it could
+    # also reach a rule that has an explicit local or remote address scope.
+    foreach ($rule in $allRules) {
+        $name = [string]$rule['Rule Name']
+        if ($name -and (Test-RuleAddressScoped -Rule $rule)) { $scopedNames[$name] = $true }
+    }
     foreach ($rule in $allRules)
     {
         $name = [string]$rule['Rule Name']
-        if (Test-OwnPortBlockRule -Rule $rule)
+        $scoped = $name -and $scopedNames.ContainsKey($name)
+        if (Test-PortBlockCandidate -Rule $rule)
         {
-            if ($name -and -not $deletes.Contains($name)) { [void]$deletes.Add($name) }
+            if ($scoped) { $unclear[$name] = [pscustomobject]@{ name = $name; reason = 'port rule name has a local or remote address scope' } }
+            elseif ($name -and -not $deletes.Contains($name)) { [void]$deletes.Add($name) }
             continue
         }
         $programBlock = Test-ProgramBlockRule -Rule $rule
         if ($programBlock)
         {
-            if ($programBlock.address_scoped -and $name) { [void]$unclear.Add([pscustomobject]@{ name = $name; reason = 'address scope not proven (address-scoped Block on our interpreter)' }) }
+            if ($scoped) { $unclear[$name] = [pscustomobject]@{ name = $name; reason = 'program rule name has a local or remote address scope' } }
             elseif ($programBlock.in_scope -and $name -and -not $flips.Contains($name)) { [void]$flips.Add($name) }
             elseif ($name) { [void]$ignored.Add([pscustomobject]@{ name = $name; program = $programBlock.program; reason = 'interpreter outside -CodeRoot' }) }
         }
@@ -289,9 +289,7 @@ function Get-FirewallPlan {
             $ruleProgram = Get-RuleProgramPath -Rule $rule
             $ruleProfiles = [string]$rule['Profiles']
             $inPrivateScope = ($ruleProfiles -match 'Private' -or $ruleProfiles -match 'Any')
-            if ($inPrivateScope -and $namesOurPort -and (-not $ruleProgram) -and ([string]$rule['Protocol'] -eq 'TCP')) {
-            [void]$unclear.Add([pscustomobject]@{ name = $name; reason = 'address-scoped Block on our port; ownership not proven' })
-            } elseif ($inPrivateScope -and ($namesOurPort -or ($ruleProgram -match '(python|node)\.exe$'))) {
+            if ($inPrivateScope -and ($namesOurPort -or ($ruleProgram -match '(python|node)\.exe$'))) {
                 [void]$ignored.Add([pscustomobject]@{ name = $name; program = $ruleProgram; reason = 'scope unclear (protocol or ownership not proven)' })
             }
         }
@@ -306,13 +304,13 @@ function Get-FirewallPlan {
         deletes             = @($deletes)
         flips               = @($flips)
         ignored_blocks      = @($ignored)
-        unclear_blocks      = @($unclear)
+        unclear_blocks      = @($unclear.Values)
         code_root           = $CodeRoot
         adds                = @($FirewallAllow)
         program_allows      = @($programAllows)
         interpreter_paths   = @(Get-InterpreterList)
         operator_step       = 'Set-NetConnectionProfile -NetworkCategory Private'
-        note                = 'Only Block rules that name port 8766/18800 are deleted; Windows own program-level python/node Blocks are flipped to Allow by Name (they come back after a reboot, deleting them is undone) and only when their interpreter lives under -CodeRoot. Every other Block rule is left untouched and listed in ignored_blocks; an unscoped TCP Block on our ports that is limited to specific remote hosts stays in unclear_blocks because its ownership is not proven.'
+        note                = 'Address-scoped rules are preserved and listed in unclear_blocks when they prevent a planned change. This includes rules sharing the same name as a change candidate.'
     }
 }
 
