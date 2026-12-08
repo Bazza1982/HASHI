@@ -18,6 +18,12 @@ The budget below belongs to the task layer:
 
 When the budget is exhausted the turn stops with an explicit reason and reports
 that the work is incomplete -- it never reports success.
+
+A budget stop ends without any provider failure, so the Turn's own counter is
+the only witness of the Tool calls it already made. The stopped result reports
+that count, and a non-zero count means side effects are possible, so the
+terminal diagnostic and the retry evidence describe the work that happened
+rather than reading zero.
 """
 
 from __future__ import annotations
