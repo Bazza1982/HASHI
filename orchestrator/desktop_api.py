@@ -6,6 +6,7 @@ import base64
 import hmac
 import json
 import logging
+import os
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ from uuid import uuid4
 from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
+from orchestrator.desktop_lan_direct import (LAN_DIRECT_ENGINE_MODES, STREAM_PATH, LanDirectError, LanDirectPolicy, admit as admit_lan_direct, negotiate as negotiate_lan_direct)
 
 logger = logging.getLogger(__name__)
 
@@ -471,5 +473,88 @@ def register_desktop_api(api):
     api.app.router.add_post("/api/v1/desktop/operation", handle)
     api.app.router.add_post("/api/v1/desktop/clipboard/push", clipboard_push)
     api.app.router.add_post("/api/v1/desktop/clipboard/pull", clipboard_pull)
+    lan_direct = LanDirectPolicy(secret=str(
+        getattr(api, "lan_direct_secret", "") or os.environ.get("HASHI_LAN_DIRECT_SECRET", "")
+    ))
+
+    def _lan_port(request) -> int:
+        try:
+            return int(request.transport.get_extra_info("sockname")[1])
+        except (TypeError, ValueError, IndexError, AttributeError):
+            return int(getattr(request.url, "port", 0) or 0)
+
+    async def lan_direct_negotiate(request):
+        """Hand out a short-lived direct token, or say 'keep using the relay'."""
+
+        try:
+            owner = _admit_and_resolve_owner(api, request)
+            if request.content_type != "application/json":
+                raise DesktopError("desktop_json_required", 415)
+            body = await _read_json(request, 8192)
+            args = fields(body, {"session_id", "target", "client_id", "probe_ok"}, {"session_id"})
+            session_id = identifier(args["session_id"], "session")
+        except DesktopError as failure:
+            status = getattr(failure, "status", None) or getattr(failure, "status_code", None) or 400
+            return web.json_response({"ok": False, "error": failure.code}, status=status)
+        return web.json_response(negotiate_lan_direct(
+            lan_direct,
+            peer=str(getattr(request, "remote", "") or ""),
+            session_id=session_id,
+            target=str(body.get("target") or ""),
+            owner=owner,
+            port=_lan_port(request),
+            addresses=getattr(api, "lan_direct_addresses", None),
+            probe_ok=body.get("probe_ok", True) is not False,
+        ))
+
+    async def lan_direct_stream(request):
+        """Direct data plane: one token, one session, frames on one socket."""
+
+        token = str(request.query.get("token") or "")
+        session_id = str(request.query.get("session_id") or "")
+        target = str(request.query.get("target") or "")
+        try:
+            claims = admit_lan_direct(lan_direct, token=token, session_id=session_id, target=target)
+        except LanDirectError as failure:
+            return web.json_response({"ok": False, "error": failure.code}, status=401)
+        owner = str(claims.get("o") or "")
+        stream = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8192)
+        await stream.prepare(request)
+        await stream.send_json({"type": "ready", "mode": "lan_direct",
+                                "engine_modes": list(LAN_DIRECT_ENGINE_MODES)})
+        after = ""
+        try:
+            while not stream.closed:
+                result = await service.run(owner, {
+                    "operation": "frame",
+                    "client_id": "lan-direct",
+                    "session_id": session_id,
+                    "target": target,
+                    "engine_mode": "turbo_tiles",
+                    "after_frame": after,
+                })
+                if getattr(result, "status", 0) == 204:
+                    await stream.send_json({"type": "unchanged"})
+                else:
+                    raw = result.headers.get("x-desktop-meta")
+                    try:
+                        meta = json.loads(raw) if raw else None
+                    except ValueError:
+                        meta = None
+                    await stream.send_json({"type": "frame", "meta": meta})
+                    await stream.send_bytes(result.body or b"")
+                    if isinstance(meta, dict) and meta.get("frame_id"):
+                        after = str(meta["frame_id"])
+                await asyncio.sleep(1 / 30)
+        except (LanDirectError, DesktopError):
+            pass
+        except Exception:  # noqa: BLE001 - a closed stream must not kill the API
+            logger.warning("LAN direct stream ended", exc_info=True)
+        finally:
+            await stream.close()
+        return stream
+
+    api.app.router.add_post("/api/v1/desktop/lan-direct/negotiate", lan_direct_negotiate)
+    api.app.router.add_get(STREAM_PATH, lan_direct_stream)
     api.app.on_cleanup.append(cleanup)
 # HASHI-Fingerprint: hfp_a8af9118e2034e5782459ff2ccb89843
