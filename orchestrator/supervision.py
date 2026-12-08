@@ -1352,9 +1352,10 @@ class SupervisionService:
             label = str(clean.get("event") or clean.get("kind") or kind)[:40]
             # When the report *happened* versus when it landed: a replayed
             # offline report belongs to the day it occurred, not to today.
-            occurred = payload.get("occurred_at_epoch")
-            if type(occurred) is not int:
-                occurred = int(now)
+            # A replayed report carries a float epoch from the offline queue;
+            # accept any integral value instead of falling back to arrival.
+            occurred_at = _epoch_or_none(payload.get("occurred_at_epoch"))
+            occurred = int(now) if occurred_at is None else int(occurred_at)
             doc["received"] = (
                 list(doc.get("received") or [])
                 + [
@@ -2589,6 +2590,12 @@ class SupervisionService:
         if current["role"] != ROLE_MANAGED or not administrator:
             return True
         if str(administrator.get("endpoint") or "") != endpoint:
+            return True
+        stamp = str(item.get("pairing_stamp") or "")
+        if stamp != str(administrator.get("paired_at") or ""):
+            # Same address, new pairing generation: the entry was produced
+            # under a pairing that is gone, so it can never become valid
+            # again and must not sit at the head of the new queue.
             return True
         payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else {}
         if any(name in payload for name in supervision_privacy.SNIPPET_KEYS):
