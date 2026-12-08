@@ -11,6 +11,7 @@ import mimetypes
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Mapping
 from datetime import datetime
@@ -3054,14 +3055,19 @@ class WorkbenchApiServer:
             name="hashi-workbench-listener-watchdog",
         )
         supervision_api = getattr(self, "supervision_api", None)
-        self._supervision_release_task = (
-            asyncio.create_task(
-                self._supervision_release_loop(supervision_api),
-                name="hashi-supervision-release-watch",
+        self._supervision_release_stop = threading.Event()
+        self._supervision_release_thread = (
+            threading.Thread(
+                target=self._serve_supervision_releases,
+                args=(supervision_api,),
+                name="hashi-supervision-release-pipe",
+                daemon=True,
             )
             if supervision_api is not None
             else None
         )
+        if self._supervision_release_thread is not None:
+            self._supervision_release_thread.start()
         try:
             from orchestrator.exchange_config import load_exchange_config
 
@@ -3153,26 +3159,23 @@ class WorkbenchApiServer:
             )
             return self.is_listener_alive()
 
-    async def _supervision_release_loop(self, api) -> None:
+    def _serve_supervision_releases(self, api) -> None:
         """Answer a device owner's release request while this process holds the lock.
 
         The holder keeps the Supervision documents open, so the owner's own
-        command cannot write them; it leaves a request and waits for this answer.
+        command cannot write them: it asks over the local pipe and this process
+        performs the write.  The caller is identified by the operating system for
+        the process at the other end of that pipe, so a request cannot describe
+        itself as the device owner.  Platforms that need no release server return
+        immediately, so nothing idles there.
         """
 
         try:
-            while True:
-                await asyncio.sleep(0.5)
-                try:
-                    await asyncio.to_thread(api.service.serve_release_request)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:  # one failed answer never stops the watch
-                    logging.getLogger("HASHI.Workbench.Supervision").warning(
-                        "Supervision release request failed", exc_info=True
-                    )
-        except asyncio.CancelledError:
-            return
+            api.service.serve_release_requests(stop=self._supervision_release_stop)
+        except Exception:  # a stopped server must not take the API down with it
+            logging.getLogger("HASHI.Workbench.Supervision").warning(
+                "Supervision release server stopped", exc_info=True
+            )
 
     async def _listener_watchdog_loop(self) -> None:
         """Guard against silent listening-socket closure (e.g. Windows AcceptEx OSError)."""
@@ -3567,11 +3570,19 @@ class WorkbenchApiServer:
                 self._exchange_recovery_task, return_exceptions=True
             )
             self._exchange_recovery_task = None
-        release_watch = getattr(self, "_supervision_release_task", None)
-        if release_watch is not None:
-            release_watch.cancel()
-            await asyncio.gather(release_watch, return_exceptions=True)
-            self._supervision_release_task = None
+        release_server = getattr(self, "_supervision_release_thread", None)
+        if release_server is not None:
+            supervision_api = getattr(self, "supervision_api", None)
+            if supervision_api is not None:
+                from orchestrator import supervision_guard
+
+                await asyncio.to_thread(
+                    supervision_guard.stop_release_server,
+                    supervision_api.service.store.directory,
+                    getattr(self, "_supervision_release_stop", None),
+                )
+            release_server.join(2.0)
+            self._supervision_release_thread = None
         listener_watchdog = getattr(self, "_listener_watchdog_task", None)
         if listener_watchdog is not None:
             listener_watchdog.cancel()

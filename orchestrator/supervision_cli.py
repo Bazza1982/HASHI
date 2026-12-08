@@ -48,11 +48,7 @@ def reset(
         # The attempt above re-applied this process's own hold on its way out; it
         # must let go, or the holder could not perform the release either.
         supervision_guard.release_write_denied(store.directory)
-        return supervision_guard.request_release(
-            store.directory,
-            reason=reason,
-            facts=supervision_guard.release_facts(identity),
-        )
+        return supervision_guard.request_release(store.directory, reason=reason)
 
 
 def flush(

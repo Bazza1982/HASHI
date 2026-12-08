@@ -663,15 +663,17 @@ class SupervisionStore:
         return str((self.load_credentials().get("self") or {}).get("token") or "")
 
 
-def _release_authority(payload: Mapping[str, Any] | None) -> str:
-    """How a release request was judged, for the audit entry."""
+def _release_authority(facts: Mapping[str, Any] | None) -> str:
+    """How a release request was judged, for the audit entry.
 
-    facts = (payload or {}).get("identity") if isinstance(payload, Mapping) else None
-    facts = facts if isinstance(facts, Mapping) else {}
-    account = str(facts.get("user_sid") or "")
+    The facts are what the operating system reported for the calling process.
+    """
+
+    resolved = facts if isinstance(facts, Mapping) else {}
+    account = str(resolved.get("user_sid") or "")
     if not account:
         return ""
-    return f"release request from {account} in session {facts.get('session_id')}"
+    return f"release request from {account} in session {resolved.get('session_id')}"
 
 
 def store_for(global_config: Any) -> SupervisionStore:
@@ -1808,37 +1810,51 @@ class SupervisionService:
             )
         return self._release_locked_machine(reason=reason, actor=actor, authority=detail)
 
-    def serve_release_request(self) -> dict[str, Any] | None:
-        """Answer a device owner's release request: the holder does the write.
+    def serve_release_requests(
+        self,
+        *,
+        stop: threading.Event | None = None,
+        caller: Callable[[Any], Mapping[str, Any]] | None = None,
+    ) -> bool:
+        """Answer device-owner release requests on the holder's local pipe.
 
         The owner's own command cannot write documents this process keeps open,
-        so it leaves a request and waits for the answer.  The authority is the
-        device-owner facts the caller authenticated with, which this process
-        re-checks with the same predicate.
+        so it asks over a local pipe and this process performs the write.  The
+        caller is identified by the operating system for the process at the other
+        end of that pipe -- not by anything the request says about itself, which
+        any process able to start a pipe client could author.  Platforms that
+        never need the holder to write serve nothing at all.
         """
 
-        pending = supervision_guard.take_release_request(self.store.directory)
-        if pending is None:
-            return None
-        token = str(pending.get("token") or "")
+        return supervision_guard.serve_release_requests(
+            self.store.directory, self._answer_release, caller=caller, stop=stop
+        )
+
+    def _answer_release(
+        self, reason: str, facts: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """One release request, judged on the caller the system reported."""
+
+        supplied = {
+            key: facts[key]
+            for key in supervision_guard.IDENTITY_FACT_KEYS
+            if facts.get(key) is not None
+        }
+        authorised, detail, resolved = supervision_guard.release_identity(**supplied)
+        if not authorised:
+            return {
+                "ok": False,
+                "error": supervision_guard.WINDOW_REASON,
+                "message": "releasing this lock is a device-owner action: " + detail,
+            }
         try:
-            if not pending.get("granted"):
-                raise SupervisionError(
-                    supervision_guard.WINDOW_REASON,
-                    "releasing this lock is a device-owner action: "
-                    f"{pending.get('reason')}",
-                    status=403,
-                )
-            payload = pending.get("payload") or {}
-            result = self._release_locked_machine(
-                reason=str(payload.get("reason") or ""),
+            return self._release_locked_machine(
+                reason=reason,
                 actor="local-owner",
-                authority=_release_authority(pending.get("payload")),
+                authority=_release_authority(resolved),
             )
         except SupervisionError as exc:
-            result = {"ok": False, "error": exc.code, "message": str(exc)}
-        supervision_guard.post_release_result(self.store.directory, token, result)
-        return result
+            return {"ok": False, "error": exc.code, "message": str(exc)}
 
     def _release_locked_machine(
         self, *, reason: str, actor: str, authority: str = ""

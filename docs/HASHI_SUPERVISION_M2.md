@@ -317,14 +317,23 @@ a restart sat unprotected until something published again.
 
 **A device owner can release while the service runs.** The holder keeps both
 documents open for writing, so the owner's command cannot rename them
-(`WinError 5`). It leaves `supervision_release.request.json` with the facts it
-authenticated with and waits; the holder reads it, checks the request is fresh and
-describes a device-owner session (not the service session, not a service account,
-console owner named), performs the release with its own access and answers in
-`supervision_release.result.json`. The audit entry records those facts.
-Boundary: the authority is the caller's own check, which the holder cannot repeat
--- it runs as the service subject, so the operating system reports the service's
-identity for it. A same-subject process could write such a request claiming an
-owner's facts; it could equally kill the holder and then write the documents. That
-is the same-subject boundary already stated above, not a new authority, and it is
-why the hold is described as isolation from other subjects.
+(`WinError 5`). It asks the holder over a local named pipe
+(`\\.\pipe\hashi-supervision-release-<directory digest>`) and the holder performs
+the write with its own access. The request names no identity at all: the holder
+reads it from the operating system for the process at the other end of the pipe
+(`GetNamedPipeClientProcessId`, then that process's session and token), so a
+request cannot describe itself as the device owner. A caller the system cannot
+identify -- a remote pipe client, a dead process -- is refused before the holder is
+consulted. The audit entry records the session and account the system reported.
+
+Boundary: the authority is the operating system's statement about the calling
+process, not a belief about a file. A process running as the service subject is
+refused even though it shares the documents' access, and a request that claims an
+owner session is judged on the caller instead. A same-subject process that wanted
+in could kill the holder and write the documents; that is the boundary stated
+above, not authorization to ask for a release.
+
+**Platforms that do not need the holder serve nothing.** Only Windows keeps a
+share-mode hold on the documents; elsewhere the owner writes them directly. The
+release server is not started and no request is ever waited for there, so nothing
+idles on a platform that has no delegation to do.

@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
+import threading
 import time as clock_module
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -1141,61 +1144,99 @@ def test_a_standalone_process_adopts_nothing(tmp_path: Path):
     assert supervision_guard.write_denied(store.directory) is False
 
 
+_windows_only = pytest.mark.skipif(
+    os.name != "nt", reason="only Windows keeps the documents open against writers"
+)
+
 _HOLDER = "\n".join(
     [
-        "import json, sys, time",
+        "import json, sys, threading",
         "from pathlib import Path",
         "from orchestrator import supervision_guard",
         "from orchestrator.supervision import SupervisionService, SupervisionStore",
         "store = SupervisionStore(Path(sys.argv[1]) / 'state')",
         "service = SupervisionService(store=store, instance='managed-one')",
+        "reported = json.loads(sys.argv[2])",
+        "stop = threading.Event()",
+        "def answer(reason, facts):",
+        "    print('asked ' + json.dumps({'reason': reason, 'facts': dict(facts)}), flush=True)",
+        "    result = service._answer_release(reason, facts)",
+        "    print('answered ' + json.dumps(result), flush=True)",
+        "    stop.set()",
+        "    return result",
         "supervision_guard.hold_write_denied(store.directory)",
         "print('holding', flush=True)",
-        "deadline = time.monotonic() + 30.0",
-        "while time.monotonic() < deadline:",
-        "    result = service.serve_release_request()",
-        "    if result is not None:",
-        "        print('answered ' + json.dumps(result), flush=True)",
-        "        break",
-        "    time.sleep(0.02)",
+        "supervision_guard.serve_release_requests(",
+        "    store.directory, answer, caller=lambda connection: reported, stop=stop",
+        ")",
     ]
 )
 
 
-def _holder(home: Path):
-    """A separate process that holds the documents and answers one request."""
+def _holder(home: Path, reported: dict):
+    """A separate process that holds the documents and answers one request.
 
-    import subprocess
-    import sys as _sys
+    ``reported`` stands in for what the operating system would report about the
+    caller: a test cannot sign in as the machine's console user.
+    """
 
     process = subprocess.Popen(
-        [_sys.executable, "-c", _HOLDER, str(home)],
+        [sys.executable, "-c", _HOLDER, str(home), json.dumps(reported)],
         cwd=str(Path(__file__).resolve().parents[1]),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    line = process.stdout.readline().strip()
-    assert line == "holding", (line, process.stderr.read())
+    started = process.stdout.readline().strip()
+    assert started == "holding", (started, process.stderr.read())
     return process
 
 
+def _release_from_another_process(directory: Path, payload: dict) -> dict:
+    """Ask a holder from a separate process, the way an ordinary Agent would.
+
+    The child runs under the same account and session this runtime runs in, and
+    its request *claims* an owner identity the holder must not believe.
+    """
+
+    script = "\n".join(
+        [
+            "import json, sys",
+            "from pathlib import Path",
+            "from orchestrator import supervision_guard",
+            "answer = supervision_guard.request_release(",
+            "    Path(sys.argv[1]), reason='owner?', payload=json.loads(sys.argv[2]), timeout=30.0)",
+            "print(json.dumps(answer))",
+        ]
+    )
+    finished = subprocess.run(
+        [sys.executable, "-c", script, str(directory), json.dumps(payload)],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert finished.returncode == 0, finished.stderr[-1200:]
+    return json.loads(finished.stdout.strip().splitlines()[-1])
+
+
+@_windows_only
 def test_the_owner_can_release_while_the_service_holds_the_documents(tmp_path: Path):
-    """The holder answers the owner's request instead of the owner writing."""
+    """The holder answers the request: the owner never writes the documents."""
 
     from orchestrator.supervision_cli import reset as release_from_this_machine
 
     home = tmp_path / "held"
     _write_state(home, control={"enforce": True, "locked": ["model.local"]})
     store = SupervisionStore(home / "state")
-    # This process is not the writer: only the child holds the documents.
     supervision_guard.release_write_denied(store.directory)
 
-    holder = _holder(home)
+    holder = _holder(home, OWNER_IDENTITY)
     try:
         result = release_from_this_machine(
             home, reason="owner released the machine", identity=OWNER_IDENTITY
         )
+        asked = holder.stdout.readline().strip()
         answered = holder.stdout.readline().strip()
         holder.wait(timeout=20)
     finally:
@@ -1203,40 +1244,80 @@ def test_the_owner_can_release_while_the_service_holds_the_documents(tmp_path: P
             holder.kill()
         supervision_guard.release_write_denied(store.directory)
 
+    assert asked.startswith("asked "), (asked, holder.stderr.read())
+    assert json.loads(asked[len("asked ") :])["facts"] == OWNER_IDENTITY
     assert answered.startswith("answered "), (answered, holder.stderr.read())
     assert result.get("ok") is True, result
-    assert result.get("role") == "standalone", result
-    assert result.get("answered") is True, result
-    assert store.load("local")["role"] == "standalone"
-    audit = store.load("local").get("audit") or []
-    assert audit[-1]["actor"] == "local-owner"
-    assert audit[-1]["reason"] == "owner released the machine"
+    assert result.get("role") == "standalone"
+    document = store.load("local")
+    assert document["role"] == "standalone"
+    assert document["audit"][-1]["action"] == "escape_hatch"
+    assert document["audit"][-1]["actor"] == "local-owner"
+    assert "release request from" in str(document["audit"][-1]["authority"])
 
 
-def test_a_request_from_another_account_is_refused(tmp_path: Path):
-    """Only the device owner's own account may ask for the release."""
+@_windows_only
+def test_an_agent_shaped_process_cannot_ask_the_holder_to_release(tmp_path: Path):
+    """The holder believes the system about the caller, never the request."""
 
-    home = tmp_path / "foreign"
-    _write_state(home, control={"enforce": True, "locked": ["model.local"]})
-    store = SupervisionStore(home / "state")
-    service = SupervisionService(store=store, instance="managed-one")
-    other = {**OWNER_IDENTITY, "console_sid": "S-1-5-21-1-2-3-1001"}
-
-    # A request that names the service's own session, and one that names another
-    # account as the console user, are both refused.
-    for claimed in (SERVICE_IDENTITY, other):
-        supervision_guard.request_release(
-            store.directory, reason="not mine", timeout=0.1, facts=claimed
-        )
-        pending = supervision_guard.take_release_request(store.directory)
-        assert pending is not None and pending["granted"] is False, claimed
-        assert "does not describe a device owner" in pending["reason"]
-
-    # Through the holder the machine stays locked and the caller is told why.
-    supervision_guard.request_release(
-        store.directory, reason="not mine", timeout=0.1, facts=SERVICE_IDENTITY
+    home = tmp_path / "spoofed"
+    store = _write_state(home, control={"enforce": True, "locked": ["model.local"]})
+    # An administrator that refuses the connection at once: an accepted release
+    # must not wait on a network timeout for the red proof to stay fast.
+    store.transaction(
+        "managed-one",
+        lambda doc: doc["administrator"].update(
+            {"endpoint": "http://127.0.0.1:9/api/v1/supervision"}
+        ),
     )
-    result = service.serve_release_request()
-    assert result is not None and result.get("ok") is False
-    assert result.get("error") == supervision_guard.WINDOW_REASON
+    service = SupervisionService(store=store, instance="managed-one")
+    seen: list = []
+    stop = threading.Event()
+
+    def answer(reason, facts):
+        seen.append(dict(facts))
+        return service._answer_release(reason, facts)
+
+    thread = threading.Thread(
+        target=supervision_guard.serve_release_requests,
+        args=(store.directory, answer),
+        kwargs={"stop": stop},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        refused = _release_from_another_process(
+            store.directory, {"reason": "not mine", "identity": dict(OWNER_IDENTITY)}
+        )
+    finally:
+        supervision_guard.stop_release_server(store.directory, stop)
+        thread.join(5)
+
+    assert refused.get("ok") is False, refused
+    assert refused.get("error") == supervision_guard.WINDOW_REASON, refused
+    assert "device-owner" in str(refused.get("message") or ""), refused
+    assert seen, "the holder was never asked"
+    assert seen[0].get("user_sid") != OWNER_IDENTITY["user_sid"], seen
+    assert seen[0].get("session_id") != OWNER_IDENTITY["session_id"], seen
     assert store.load("local")["role"] == "managed"
+
+
+def test_a_platform_without_the_hold_serves_no_request(tmp_path: Path, monkeypatch):
+    """Where the owner can write for itself, nothing is served or asked."""
+
+    monkeypatch.setattr(supervision_guard, "delegation_needed", lambda: False)
+    called: list = []
+
+    asked_to_stop = threading.Event()
+    asked_to_stop.set()
+    served = supervision_guard.serve_release_requests(
+        tmp_path, lambda reason, facts: called.append(reason) or {}, stop=asked_to_stop
+    )
+
+    assert served is False
+    assert called == []
+    assert supervision_guard.request_release(tmp_path, reason="x", timeout=0.2) == {
+        "ok": False,
+        "answered": False,
+        "error": "release_requires_delegation",
+    }

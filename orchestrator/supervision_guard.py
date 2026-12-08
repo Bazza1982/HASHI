@@ -26,16 +26,15 @@ every way an Agent can touch a file, so the boundary is the operating system's:
 from __future__ import annotations
 
 import contextlib
-import json
+import hashlib
 import os
 import re
 import stat
 import sys
 import threading
 import time
-import uuid
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 STATE_NAME = "supervision.json"
 CREDENTIAL_NAME = "supervision_credential.json"
@@ -629,58 +628,109 @@ def owner_authorised(
 
 # ---- releasing a lock the running service holds ------------------------------
 
-RELEASE_REQUEST = "supervision_release.request.json"
-RELEASE_RESULT = "supervision_release.result.json"
+# The holder keeps the documents open against writers, so the owner's own
+# command cannot write them and asks the holder to do it instead.  The request
+# travels over a local named pipe, and the holder learns who is calling from the
+# operating system -- the process at the other end of the pipe -- never from the
+# request body, which any process able to start a pipe client could author.  A
+# caller the system cannot identify (a remote client, a dead process) is refused
+# before the holder is consulted.
+RELEASE_PIPE_PREFIX = r"\\.\pipe\hashi-supervision-release-"
 RELEASE_WAIT_SECONDS = 10.0
-RELEASE_FRESH_SECONDS = 60.0
-_ANSWER_POLL_SECONDS = 0.02
+RELEASE_CONNECT_POLL_SECONDS = 0.05
 # The facts a release is authenticated with, by their documented names.
-_IDENTITY_KEYS = ("session_id", "user_sid", "console_id", "console_sid")
+IDENTITY_FACT_KEYS = ("session_id", "user_sid", "console_id", "console_sid")
 
 
-def release_facts(identity: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """The facts a release is authenticated with, for the request to carry."""
+def delegation_needed() -> bool:
+    """Whether this platform needs the holder to perform the release.
 
-    supplied = {
-        key: value
-        for key, value in dict(identity or {}).items()
-        if key in _IDENTITY_KEYS
-    }
-    _, _, facts = release_identity(**supplied)
-    return {
-        "session_id": supplied.get("session_id", facts.get("session_id")),
-        "user_sid": supplied.get("user_sid", facts.get("user_sid")),
-        "console_session_id": supplied.get(
-            "console_id", facts.get("console_session_id")
-        ),
-        "console_user_sid": supplied.get("console_sid", facts.get("console_user_sid")),
-    }
-
-
-def _owner_shaped(facts: Mapping[str, Any]) -> str:
-    """Why these facts do not describe a device owner's session, or ``""``.
-
-    A shape check, not the authority check: the authority is the caller's own
-    authentication, which this process cannot repeat -- it runs as the service
-    subject, so the operating system reports the service's identity for it and
-    the caller's cannot be reconstructed from a file.
+    Only Windows keeps a share-mode hold on the documents; elsewhere the owner
+    writes them directly, so no request is ever served or waited for.
     """
 
+    return os.name == "nt"
+
+
+def release_pipe_name(directory: str | Path) -> str:
+    """The pipe a document directory's holder listens on."""
+
+    key = str(Path(directory).resolve()).casefold().encode("utf-8")
+    return RELEASE_PIPE_PREFIX + hashlib.sha256(key).hexdigest()[:16]
+
+
+def _session_of_process(process_id: int) -> int | None:
+    """The Windows session a process runs in (0 is the service session)."""
+
     try:
-        session = int(facts.get("session_id"))
-    except (TypeError, ValueError):
-        return "the request names no calling session"
-    if session == 0:
-        return "the request names the service session"
-    caller = str(facts.get("user_sid") or "")
-    console = str(facts.get("console_user_sid") or "")
-    if not caller:
-        return "the request names no calling account"
-    if caller in SERVICE_SUBJECT_SIDS:
-        return "the request names a service account"
-    if not console or console != caller:
-        return "the request does not name the console owner"
-    return ""
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        value = wintypes.DWORD()
+        if not kernel32.ProcessIdToSessionId(
+            wintypes.DWORD(int(process_id)), ctypes.byref(value)
+        ):
+            return None
+        return int(value.value)
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def caller_identity(process_id: int) -> dict[str, Any]:
+    """The facts the operating system reports for that process.
+
+    Read from the process's own session and token, not from anything the caller
+    wrote, so a process running as the service subject -- or one that merely
+    claims an owner session -- is described as what it is.
+    """
+
+    sid = ""
+    try:
+        from orchestrator.live_runtime_acl import windows_process_identity
+
+        sid = str(windows_process_identity(int(process_id)).get("sid") or "")
+    except (ImportError, OSError, AttributeError, ValueError, TypeError):
+        sid = ""
+    console = active_console_session_id()
+    return {
+        "session_id": _session_of_process(process_id),
+        "user_sid": sid,
+        "console_id": console,
+        "console_sid": console_user_sid(console),
+    }
+
+
+def named_pipe_client_process(connection: Any) -> int | None:
+    """The local process behind a named-pipe connection, if the system has one.
+
+    A remote client, or a handle that is not a named pipe, has no local process;
+    that caller is unidentified and so cannot be the device owner.
+    """
+
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        process_id = wintypes.ULONG()
+        handle = wintypes.HANDLE(int(connection.fileno()))
+        if not kernel32.GetNamedPipeClientProcessId(handle, ctypes.byref(process_id)):
+            return None
+        return int(process_id.value) or None
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def release_caller(connection: Any) -> dict[str, Any]:
+    """The identity of the process at the other end of a pipe connection."""
+
+    process_id = named_pipe_client_process(connection)
+    if process_id is None:
+        return {}
+    return caller_identity(process_id)
 
 
 def request_release(
@@ -688,137 +738,138 @@ def request_release(
     *,
     reason: str = "",
     timeout: float = RELEASE_WAIT_SECONDS,
-    facts: Mapping[str, Any] | None = None,
+    payload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Owner side: ask the process that holds the documents to release the lock.
+    """Owner side: ask the holder to release the documents, and return its answer.
 
-    The holder keeps them open for writing, so nothing else can write them while
-    it runs.  The request and its answer are separate files: the holder performs
-    the release itself and answers with the result.  The request carries the facts
-    this caller authenticated with, and the holder judges them with the same
-    predicate the direct path uses.
+    The request names no identity of its own: the holder reads that from the
+    system for this process.  ``payload`` exists so a test can send a request
+    that *claims* an identity, which the holder must ignore.
     """
 
-    base = Path(directory)
-    token = uuid.uuid4().hex
-    request = base / RELEASE_REQUEST
-    answer_path = base / RELEASE_RESULT
-    for path in (request, answer_path):
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return {
-                "ok": False,
-                "answered": False,
-                "error": "release_request_unavailable",
-            }
-    with contextlib.suppress(OSError):
-        base.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "token": token,
-        "at": time.time(),
-        "reason": str(reason or "")[:200],
-        "identity": dict(facts or {}),
-    }
-    try:
-        request.write_text(json.dumps(payload), encoding="utf-8")
-    except OSError:
-        return {"ok": False, "answered": False, "error": "release_request_unavailable"}
+    if not delegation_needed():
+        return {"ok": False, "answered": False, "error": "release_requires_delegation"}
+    body = dict(payload or {})
+    body["reason"] = str(reason or body.get("reason") or "")[:200]
+    from multiprocessing.connection import Client  # local import: Windows-only path
+
+    connection: Any = None
     deadline = time.monotonic() + max(0.0, float(timeout))
-    while time.monotonic() < deadline:
-        answered = _read_answer(answer_path, token)
-        if answered is not None:
-            for path in (request, answer_path):
-                with contextlib.suppress(OSError):
-                    path.unlink()
-            return answered
-        time.sleep(_ANSWER_POLL_SECONDS)
-    return {"ok": False, "answered": False, "error": "release_not_answered"}
+    while connection is None:
+        try:
+            connection = Client(release_pipe_name(directory), family="AF_PIPE")
+        except OSError:
+            if time.monotonic() >= deadline:
+                return {
+                    "ok": False,
+                    "answered": False,
+                    "error": "release_server_unavailable",
+                }
+            time.sleep(RELEASE_CONNECT_POLL_SECONDS)
+    try:
+        connection.send(body)
+        try:
+            answer = connection.recv()
+        except (EOFError, OSError):
+            return {"ok": False, "answered": False, "error": "release_not_answered"}
+    finally:
+        connection.close()
+    if not isinstance(answer, dict):
+        return {"ok": False, "answered": False, "error": "release_not_answered"}
+    return {**answer, "answered": True}
 
 
-def take_release_request(
+def serve_release_requests(
     directory: str | Path,
-) -> dict[str, Any] | None:
-    """Holder side: consume a pending release request and whether to honour it.
+    handler: Callable[[str, Mapping[str, Any]], Mapping[str, Any]],
+    *,
+    caller: Callable[[Any], Mapping[str, Any]] | None = None,
+    stop: threading.Event | None = None,
+) -> bool:
+    """Holder side: answer release requests on the local pipe until stopped.
 
-    The caller authenticates itself before writing the request -- the same check
-    the direct path runs, on facts its own process can read.  The holder repeats
-    that check on the facts the request carries, so a request that names a
-    service session, a service account, or an account other than the console user
-    is refused.
-
-    Ownership of the request file is not usable as the discriminator here: a
-    legitimate owner's process can create a file owned by its default owner group
-    (measured on this machine: a SYSTEM process's file came out owned by
-    BUILTIN\\Administrators), so comparing the file owner would refuse honest
-    callers.
+    ``handler(reason, identity)`` performs the release and returns the answer;
+    ``caller(connection)`` supplies the caller's identity and defaults to the
+    operating system's report for the connecting process.  Returns whether this
+    platform serves requests at all, so a caller can tell "not needed" from
+    "served until stopped".
     """
 
-    base = Path(directory)
-    request = base / RELEASE_REQUEST
-    try:
-        raw = request.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError):
-        return None
-    try:
-        parsed: Any = json.loads(raw)
-    except (TypeError, ValueError):
-        parsed = {}
-    with contextlib.suppress(OSError):
-        request.unlink()
-    payload = parsed if isinstance(parsed, dict) else {}
-    token = str(payload.get("token") or "")
-    if os.name != "nt":
-        # POSIX has no share-mode hold: the owner's own command writes directly,
-        # so a request never needs to be honoured.
-        return {"token": token, "granted": True, "reason": "", "payload": payload}
-    try:
-        age = time.time() - float(payload.get("at") or 0)
-    except (TypeError, ValueError):
-        age = RELEASE_FRESH_SECONDS + 1.0
-    if not -5.0 <= age <= RELEASE_FRESH_SECONDS:
-        return {
-            "token": token,
-            "granted": False,
-            "reason": "the request is stale",
-            "payload": payload,
-        }
-    claims = payload.get("identity")
-    detail = _owner_shaped(claims if isinstance(claims, dict) else {})
-    if detail:
-        return {
-            "token": token,
-            "granted": False,
-            "reason": f"the request does not describe a device owner: {detail}",
-            "payload": payload,
-        }
-    return {"token": token, "granted": True, "reason": "", "payload": payload}
-
-
-def post_release_result(
-    directory: str | Path, token: str, result: Mapping[str, Any]
-) -> bool:
-    """Holder side: answer a release request."""
-
-    body = {"token": str(token), **dict(result)}
-    try:
-        (Path(directory) / RELEASE_RESULT).write_text(
-            json.dumps(body), encoding="utf-8"
-        )
-    except OSError:
+    if not delegation_needed():
         return False
-    return True
+    identity_of = caller or release_caller
+    from multiprocessing.connection import Listener  # local import: Windows-only path
 
-
-def _read_answer(path: Path, token: str) -> dict[str, Any] | None:
+    listener = Listener(release_pipe_name(directory), family="AF_PIPE")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, TypeError, ValueError):
-        return None
-    if not isinstance(payload, dict) or str(payload.get("token") or "") != token:
-        return None
-    payload.pop("token", None)
-    payload["answered"] = True
-    return payload
+        while True:
+            if stop is not None and stop.is_set():
+                return True
+            try:
+                connection = listener.accept()
+            except (OSError, EOFError):
+                return True
+            try:
+                if stop is not None and stop.is_set():
+                    return True
+                connection.send(_answer_release(connection, handler, identity_of))
+            except (OSError, EOFError):
+                continue
+            finally:
+                connection.close()
+    finally:
+        with contextlib.suppress(OSError):
+            listener.close()
+
+
+def stop_release_server(
+    directory: str | Path, stop: threading.Event | None
+) -> None:
+    """Ask a serving holder to stop: raise its flag, then connect once to wake it."""
+
+    if stop is not None:
+        stop.set()
+    if not delegation_needed():
+        return
+    from multiprocessing.connection import Client
+
+    with contextlib.suppress(OSError, EOFError, ValueError):
+        connection = Client(release_pipe_name(directory), family="AF_PIPE")
+        connection.close()
+
+
+def _answer_release(
+    connection: Any,
+    handler: Callable[[str, Mapping[str, Any]], Mapping[str, Any]],
+    identity_of: Callable[[Any], Mapping[str, Any]],
+) -> dict[str, Any]:
+    """One request/answer exchange, judged on the caller the system reports."""
+
+    try:
+        request = connection.recv()
+    except (EOFError, OSError):
+        return {"ok": False, "error": "release_request_unreadable"}
+    payload = request if isinstance(request, dict) else {}
+    reason = str(payload.get("reason") or "")[:200]
+    try:
+        facts = dict(identity_of(connection) or {})
+    except (OSError, ValueError, TypeError):
+        facts = {}
+    if facts.get("session_id") is None or not str(facts.get("user_sid") or ""):
+        return {
+            "ok": False,
+            "error": WINDOW_REASON,
+            "message": (
+                "releasing this lock is a device-owner action: the operating "
+                "system did not identify the calling process, so it cannot be "
+                "the device owner"
+            ),
+        }
+    try:
+        return dict(handler(reason, facts) or {})
+    except Exception as exc:  # answer the caller instead of killing the server
+        return {
+            "ok": False,
+            "error": "release_failed",
+            "message": f"{type(exc).__name__}: {exc}",
+        }
