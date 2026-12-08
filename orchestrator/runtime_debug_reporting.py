@@ -3,6 +3,10 @@
 The source instance owns only the forwarding preference and one HChat send.
 Diagnosis, journal de-duplication, and journal updates belong to the receiving
 agent.  There is deliberately no source-side queue, retry, or receipt state.
+
+Two turns never produce a report, because either would answer a report with
+a report: a turn delivered over HChat (that is how our own reports arrive)
+and a turn that failed on the very agent the preference names as its target.
 """
 from __future__ import annotations
 
@@ -29,6 +33,7 @@ from orchestrator.hchat_delivery import (
 from orchestrator.bootstrap_logging import redact_log_text
 from orchestrator.request_diagnostics import projection_path
 from orchestrator.storage_profile import flush_projection
+from remote.internet_address import LocalAddress, parse_hchat_address
 
 
 _SETTINGS_VERSION = 1
@@ -420,7 +425,38 @@ def _is_reportable_failure(payload: dict[str, Any]) -> bool:
     if bool(payload.get("success")) or bool(payload.get("interrupted")):
         return False
     source = str(payload.get("source") or "").strip().casefold()
-    return not (source.startswith("bridge:hchat") or source.startswith("hchat-reply:"))
+    # ``hchat`` is the plain inbound HChat delivery source next to the reply and
+    # bridge variants above: all three carry turns we did not originate as a
+    # chat request.  Reporting the failure of one answers a report with another
+    # report, so the transport that delivers our diagnostics never reports.
+    return not (
+        source == "hchat"
+        or source.startswith("bridge:hchat")
+        or source.startswith("hchat-reply:")
+    )
+
+
+def _is_self_report(runtime: Any, settings: DebugReportingSettings) -> bool:
+    """Return whether the report destination is the agent that failed.
+
+    Reporting a failure back to its own producer answers one failure with
+    another, and the report's own failure produces the next one.
+    """
+
+    if not settings.target:
+        return False
+    try:
+        address = parse_hchat_address(settings.target)
+    except ValueError:
+        return False
+    if not isinstance(address, LocalAddress):
+        return False
+    if address.agent.casefold() != str(getattr(runtime, "name", "") or "").casefold():
+        return False
+    instance = str(address.instance_id or "")
+    if not instance:
+        return True
+    return instance.casefold() == _runtime_instance_id(runtime).casefold()
 
 
 async def forward_failure_once(
@@ -435,6 +471,8 @@ async def forward_failure_once(
     try:
         settings = load_settings(runtime, strict=True)
         if not settings.enabled:
+            return False
+        if _is_self_report(runtime, settings):
             return False
         draft = HChatDraft(
             target=settings.target,

@@ -447,3 +447,119 @@ async def test_local_command_preserves_windows_journal_path(
     assert result["ok"] is True
     assert result["args"][-1] == journal
     assert runtime_debug_reporting.load_settings(runtime).journal == journal
+
+
+@pytest.mark.asyncio
+async def test_a_failed_report_is_never_answered_by_another_report(tmp_path: Path):
+    """The 2026-12-08 storm: one failure, at most one report, no amplification."""
+
+    runtime = _runtime(tmp_path)
+    runtime.name = "angie"
+    runtime.global_config = SimpleNamespace(
+        bridge_home=tmp_path,
+        project_root=tmp_path,
+        instance_id="HASHI4",
+    )
+    runtime_debug_reporting.enable(
+        runtime,
+        target="zhaojun@HASHI4",
+        journal="journal.md",
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-angie-0001",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+    )
+
+    # Every later failure is the report itself failing after delivery: an
+    # inbound HChat turn whose failure must not spawn the next report.
+    for index in range(20):
+        assert not await runtime_debug_reporting.forward_failure_once(
+            runtime,
+            f"req-angie-{index:04d}",
+            {"success": False, "error": "shadow_offline", "source": "hchat"},
+        )
+
+    assert len(calls) == 1
+    assert calls[0][0] == "zhaojun@HASHI4"
+
+
+@pytest.mark.asyncio
+async def test_scheduling_never_queues_a_report_of_a_report(tmp_path: Path):
+    runtime = _runtime(tmp_path)
+    runtime.name = "angie"
+    runtime.global_config = SimpleNamespace(
+        bridge_home=tmp_path,
+        project_root=tmp_path,
+        instance_id="HASHI4",
+    )
+    runtime_debug_reporting.enable(
+        runtime,
+        target="zhaojun@HASHI4",
+        journal="journal.md",
+    )
+
+    scheduled = runtime_debug_reporting.schedule_failure_report(
+        runtime,
+        "req-angie-0002",
+        {"success": False, "error": "shadow_offline", "source": "hchat"},
+    )
+
+    assert scheduled is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["source@HASHI1", "source"])
+async def test_a_failure_is_never_reported_to_the_failing_agent_itself(
+    tmp_path: Path, target: str
+):
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(runtime, target=target, journal="journal.md")
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+
+    assert not await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-source-self",
+        {"success": False, "error": "backend failed", "source": "text"},
+    )
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_same_agent_name_on_another_instance_is_still_reported_to(
+    tmp_path: Path,
+):
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(
+        runtime,
+        target="source@A9_MAX",
+        journal="journal.md",
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-source-other-instance",
+        {"success": False, "error": "backend failed", "source": "text"},
+    )
+    assert [call[0] for call in calls] == ["source@A9_MAX"]
