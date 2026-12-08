@@ -96,15 +96,24 @@ def test_a_receipt_identifier_that_is_prose_stays_home() -> None:
 
 
 def test_applied_sections_must_be_labels_not_sentences() -> None:
-    kept = privacy.filter_payload("receipt", receipt_payload(), "l3")
-    assert kept["applied"] == ["settings", "policy.v3"]
+    kept = privacy.filter_payload(
+        "receipt", receipt_payload(applied=["agent", "model"]), "l3"
+    )
+    assert kept["applied"] == ["agent", "model"]
 
     dropped = privacy.filter_payload(
         "receipt",
-        receipt_payload(applied=["settings", "the chat where he asked about his leg"]),
+        receipt_payload(applied=["agent", "the chat where he asked about his leg"]),
         "l3",
     )
     assert "applied" not in dropped
+
+    # A tidy label is still a claim: applied items come from the fixed sections,
+    # so a section this host cannot write is dropped rather than reported.
+    invented = privacy.filter_payload(
+        "receipt", receipt_payload(applied=["agent", "widgets"]), "l3"
+    )
+    assert "applied" not in invented
 
 
 def test_event_times_must_be_a_timestamp_not_prose() -> None:

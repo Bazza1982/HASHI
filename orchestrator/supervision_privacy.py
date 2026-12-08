@@ -191,13 +191,23 @@ IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 #: Fields that promise *which sections were applied*: labels, never prose.
 _APPLIED_KEYS = frozenset({"applied", "applied_items", "applied_projects"})
 
+#: The only sections a managed instance may ever report as applied.  The
+#: orchestration module keeps ``SECTIONS`` in this order; a test asserts the
+#: two agree, so a caller can never invent an applied item that does not exist.
+APPLIED_ITEMS = frozenset({"model", "credentials", "compute_voice", "agent", "control"})
+
 
 def _is_hex64(value):
     return isinstance(value, str) and len(value) == 64 and set(value.lower()) <= _HEX_DIGITS
 
 
-def semantic_ok(name, value):
-    """True when ``value`` really is the kind of metadata ``name`` promises."""
+def semantic_ok(name, value, trusted_models=None):
+    """True when ``value`` really is the kind of metadata ``name`` promises.
+
+    ``trusted_models`` is the catalogue this host actually runs: when it is
+    given, a model field has to name a real model rather than merely look like
+    one.
+    """
 
     key = str(name).lower()
     if key in _TIMESTAMP_KEYS or key.endswith("_at_epoch"):
@@ -207,7 +217,16 @@ def semantic_ok(name, value):
     if key in _LABEL_KEYS:
         return isinstance(value, str) and bool(LABEL_RE.match(value))
     if key in _MODEL_KEYS:
-        return isinstance(value, str) and bool(MODEL_RE.match(value)) and not SECRET_VALUE_RE.search(value)
+        if not (
+            isinstance(value, str)
+            and MODEL_RE.match(value)
+            and not SECRET_VALUE_RE.search(value)
+        ):
+            return False
+        # Only a model this host actually runs may be named: otherwise any
+        # caller picks a plausible string and the report asserts a model that
+        # never ran here.
+        return trusted_models is None or value in trusted_models
     if key in _COUNT_KEYS or key.endswith(_COUNT_SUFFIXES):
         return type(value) in (int, float)
     if key in _TEXT_EPOCH_KEYS:
@@ -225,8 +244,14 @@ def semantic_ok(name, value):
     if key in _APPLIED_KEYS:
         if not isinstance(value, (list, tuple)):
             return False
+        # Applied items come from the fixed set of sections, never from prose:
+        # a label that merely looks tidy still claims a section that cannot be
+        # written here.
         return all(
-            isinstance(entry, str) and bool(LABEL_RE.match(entry)) for entry in value
+            isinstance(entry, str)
+            and bool(LABEL_RE.match(entry))
+            and entry in APPLIED_ITEMS
+            for entry in value
         )
     return True
 
@@ -468,6 +493,7 @@ def filter_payload(
     level: str,
     *,
     allow_snippet: bool = False,
+    trusted_models: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Return only what this report *kind* may carry at ``level``.
 
@@ -494,7 +520,7 @@ def filter_payload(
         value = _coerce(spec, source[name])
         if value is _MISS:
             continue
-        if not semantic_ok(name, value):
+        if not semantic_ok(name, value, trusted_models):
             continue
         clean[name] = value
     if level == LEVEL_L1:
@@ -514,6 +540,7 @@ def queue_entry(
     level: str,
     now: float,
     allow_snippet: bool = False,
+    trusted_models: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """The only shape a queued report takes: already filtered, already redacted.
 
@@ -532,7 +559,9 @@ def queue_entry(
         # The queued copy is projected exactly like the online one: re-filtering
         # without the administrator's snippet authorisation silently drops a snippet
         # that was allowed to travel while the peer was still reachable.
-        "payload": filter_payload(kind, payload, level, allow_snippet=allow_snippet),
+        "payload": filter_payload(
+        kind, payload, level, allow_snippet=allow_snippet, trusted_models=trusted_models
+    ),
     }
 def normalise_queue(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):

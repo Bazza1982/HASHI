@@ -121,6 +121,34 @@ EVENT_KINDS = (
 )
 SECTIONS = ("model", "credentials", "compute_voice", "agent", "control")
 
+
+#: ``(resolved, names)`` so an empty catalogue is cached too instead of being
+#: re-imported on every report.
+_MODEL_CATALOGUE: tuple[bool, frozenset[str] | None] = (False, None)
+
+
+def _trusted_models() -> frozenset[str] | None:
+    """The models this host actually runs, or ``None`` when that is unknowable.
+
+    A model name in an outbound report is a claim about what ran here, so it has
+    to come from the backend registry instead of merely looking like a model.  An
+    unreadable catalogue leaves the shape rule in place rather than silently
+    deleting every model name.
+    """
+
+    global _MODEL_CATALOGUE
+    ready, names = _MODEL_CATALOGUE
+    if not ready:
+        try:
+            from orchestrator.model_catalog import available_gateway_models
+
+            found = frozenset(str(m) for m in available_gateway_models() if str(m or ""))
+        except Exception:
+            found = frozenset()
+        names = found or None
+        _MODEL_CATALOGUE = (True, names)
+    return names
+
 CLOCK_SKEW_SECONDS = 120.0
 MAX_EVENTS = 50
 # One deferred departure notice per pairing this machine still owes an answer.
@@ -2329,7 +2357,11 @@ class SupervisionService:
         # its own allowlist, but this side owns the machine's data and decides
         # what may leave it at all.
         payload_value = supervision_privacy.filter_payload(
-            kind, payload_value, level, allow_snippet=bool(doc.get("snippets"))
+            kind,
+            payload_value,
+            level,
+            allow_snippet=bool(doc.get("snippets")),
+            trusted_models=_trusted_models(),
         )
         body = {
             "instance": self.instance,
@@ -2452,7 +2484,13 @@ class SupervisionService:
         """
 
         entry = supervision_privacy.queue_entry(
-            report_id, kind, payload, level, self._clock(), allow_snippet=allow_snippet
+            report_id,
+            kind,
+            payload,
+            level,
+            self._clock(),
+            allow_snippet=allow_snippet,
+            trusted_models=_trusted_models(),
         )
 
         def mutate(doc: ConfigDocument) -> dict[str, Any]:
