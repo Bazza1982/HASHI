@@ -571,3 +571,30 @@ def test_summary_counts_accepted_peer_activity(tmp_path, managed):
     aged = admin_service.summary()
     assert aged["event_counts"].get("agent.started", 0) == 0
     assert aged["received"] == {}
+
+def test_a_withdrawn_snippet_entry_is_discarded_instead_of_stalling_the_queue(
+    managed,
+) -> None:
+    """Permanent losses are dropped; a switched-off feature only holds."""
+
+    store, service, transport = managed
+    service.set_level({"level": "l2", "snippets": False})
+    endpoint = str((service._load()["administrator"] or {}).get("endpoint") or "")
+    snippet_entry = {
+        "report_id": "r-snippet",
+        "kind": "event",
+        "level": "l2",
+        "sent_at_epoch": 1,
+        "occurred_at_epoch": 1,
+        "payload": {"snippet": "private detail"},
+    }
+    plain_entry = dict(snippet_entry, report_id="r-plain", payload={"tokens": 7})
+
+    assert service._may_still_send(snippet_entry, endpoint, "l2") is False
+    assert service._entry_can_never_send(snippet_entry, endpoint) is True
+
+    # The feature switch being off is temporary: the entry stays queued.
+    doc = service._load()
+    doc["switches"]["supervision"] = False
+    assert service._entry_can_never_send(plain_entry, endpoint) is False
+    assert service._entry_can_never_send(plain_entry, endpoint + "/other") is True

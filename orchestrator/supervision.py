@@ -2355,6 +2355,9 @@ class SupervisionService:
                 payload_value,
                 level,
                 allow_snippet=bool(doc.get("snippets")),
+                # The pairing this report was generated under: a queue entry
+                # must never outlive the administrator that asked for it.
+                pairing=str((doc.get("administrator") or {}).get("endpoint") or ""),
             )
             return {
                 "ok": True,
@@ -2439,8 +2442,14 @@ class SupervisionService:
         payload: Mapping[str, Any],
         level: str,
         allow_snippet: bool = False,
+        pairing: str = "",
     ) -> int:
-        """Hold one already-filtered report; the queue only ever sees that form."""
+        """Hold one already-filtered report; the queue only ever sees that form.
+
+        ``pairing`` is the administrator endpoint the report was produced for.
+        A late failure callback that reaches this method after the instance was
+        re-paired must not push the old pairing's data into the new queue.
+        """
 
         entry = supervision_privacy.queue_entry(
             report_id, kind, payload, level, self._clock()
@@ -2453,6 +2462,10 @@ class SupervisionService:
             if doc["role"] != ROLE_MANAGED or not doc["administrator"]:
                 return {"depth": 0}
             if not doc["switches"].get("supervision"):
+                return {"depth": 0}
+            if pairing and str((doc["administrator"] or {}).get("endpoint") or "") != pairing:
+                # Generated under a pairing that has since been replaced: the
+                # report belongs to the old administrator, not this queue.
                 return {"depth": 0}
             if supervision_privacy.more_detailed_than(
                 level, supervision_privacy.normalise_level(doc.get("level"))
@@ -2490,6 +2503,27 @@ class SupervisionService:
                 return False
         return True
 
+    def _entry_can_never_send(self, item: Mapping[str, Any], endpoint: str) -> bool:
+        """True when the authorisation behind ``item`` can never come back.
+
+        A different pairing, an unpaired instance or a withdrawn snippet
+        permission are permanent: keeping such an entry would leave it at the
+        head of the queue and block every compliant report behind it forever.
+        The feature switch being off is only temporary and keeps the entry.
+        """
+
+        current = self._load()
+        administrator = current["administrator"] or {}
+        if current["role"] != ROLE_MANAGED or not administrator:
+            return True
+        if str(administrator.get("endpoint") or "") != endpoint:
+            return True
+        payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else {}
+        if any(name in payload for name in supervision_privacy.SNIPPET_KEYS):
+            if not current.get("snippets"):
+                return True
+        return False
+
     def flush_queue(self) -> dict[str, Any]:
         """Send what the queue holds, oldest first, and stop at the first refusal."""
 
@@ -2514,10 +2548,16 @@ class SupervisionService:
         delivered: list[str] = []
         refused: list[str] = []
         blocked = ""
+        discarded: list[str] = []
         for item in sendable:
             if not self._may_still_send(item, endpoint, level):
-                # Revoked, re-paired, switched off or downgraded while this
-                # batch was in flight: stop here, nothing else leaves.
+                if self._entry_can_never_send(item, endpoint):
+                    # The authorisation cannot return; drop the entry so it
+                    # stops blocking the compliant reports queued behind it.
+                    discarded.append(str(item.get("report_id") or ""))
+                    continue
+                # Switched off or downgraded while this batch was in flight:
+                # stop here, nothing else leaves.
                 blocked = "revoked"
                 break
             body = {
@@ -2549,7 +2589,7 @@ class SupervisionService:
             blocked = str(reply.get("error") or "report_rejected")
             break
 
-        handled = set(delivered) | set(refused)
+        handled = set(delivered) | set(refused) | set(discarded)
 
         def mutate(current: ConfigDocument) -> dict[str, Any]:
             # Persist the pruned queue so an expired entry stops being counted
