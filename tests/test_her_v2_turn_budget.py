@@ -594,3 +594,140 @@ async def test_a_lingering_teardown_stays_reachable_until_it_returns(
 
 
 # HASHI-Fingerprint: hfp_9af53b6aecd34d4297e0ef695c0b0347
+
+
+# --------------------------------------------------------------------------- #
+# Round 4: a budget stop must report the Tool calls it already made
+# --------------------------------------------------------------------------- #
+
+
+class _ProviderCounters:
+    """The Provider's own Tool counters, which a CLI backend reports as zero."""
+
+    def __init__(self, tool_call_count: int = 0, tool_loop_count: int = 0) -> None:
+        self.tool_call_count = tool_call_count
+        self.tool_loop_count = tool_loop_count
+
+
+@pytest.mark.asyncio
+async def test_a_budget_stop_carries_the_tool_calls_it_already_made(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """The result itself must carry the count, not only the stop reason."""
+
+    provider = _AlwaysNewResultProvider(tool_calls=50)
+    budget = TurnBudget(max_tool_calls=5, max_wall_seconds=600.0)
+
+    result = await _runtime(tmp_path, provider, turn_budget=budget).run_turn(
+        "Check the mail", "request-carried-count", turn_budget=budget
+    )
+
+    assert result.terminal_state is TerminalState.STOPPED
+    assert result.error == REASON_TOOL_BUDGET
+    assert result.tool_call_count == 5
+
+
+@pytest.mark.asyncio
+async def test_a_budget_stop_reports_its_count_in_the_terminal_fields(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """The terminal report must not claim zero calls and no side effects."""
+
+    from adapters.her_v2 import _turn_tool_evidence
+
+    provider = _AlwaysNewResultProvider(tool_calls=50)
+    budget = TurnBudget(max_tool_calls=5, max_wall_seconds=600.0)
+
+    result = await _runtime(tmp_path, provider, turn_budget=budget).run_turn(
+        "Check the mail", "request-reported-count", turn_budget=budget
+    )
+
+    assert result.terminal_state is TerminalState.STOPPED
+    assert result.error == REASON_TOOL_BUDGET
+    # The Turn's own counter is the only witness: the Provider reported none.
+    tool_call_count, _, side_effects_possible = _turn_tool_evidence(
+        result, _ProviderCounters(), result.primary_failure
+    )
+    assert tool_call_count == 5
+    assert side_effects_possible is True
+
+
+@pytest.mark.asyncio
+async def test_an_unbudgeted_turn_reports_no_tool_evidence_of_its_own(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """A Turn without a budget has no counter, so nothing is invented."""
+
+    from adapters.her_v2 import _turn_tool_evidence
+
+    provider = _AlwaysNewResultProvider(tool_calls=3)
+
+    result = await _runtime(tmp_path, provider).run_turn(
+        "Answer normally", "request-no-count"
+    )
+
+    assert result.terminal_state is TerminalState.COMPLETED
+    assert result.tool_call_count == 0
+    assert _turn_tool_evidence(result, _ProviderCounters(), {}) == (0, 0, False)
+
+
+@pytest.mark.asyncio
+async def test_the_highest_reported_count_wins(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """A provider that does count its calls must never be reported lower."""
+
+    from adapters.her_v2 import _turn_tool_evidence
+
+    provider = _AlwaysNewResultProvider(tool_calls=50)
+    budget = TurnBudget(max_tool_calls=4, max_wall_seconds=600.0)
+
+    result = await _runtime(tmp_path, provider, turn_budget=budget).run_turn(
+        "Check the mail", "request-max-count", turn_budget=budget
+    )
+
+    tool_call_count, _, side_effects_possible = _turn_tool_evidence(
+        result, _ProviderCounters(tool_call_count=7, tool_loop_count=2), {}
+    )
+    assert tool_call_count == 7
+    assert side_effects_possible is True
+
+
+@pytest.mark.asyncio
+async def test_a_budget_stop_is_never_offered_as_safe_to_replay(
+    tmp_path: pytest.TempPathFactory,
+) -> None:
+    """The same fields drive retry safety: counted calls must block replay."""
+
+    from adapters.her_v2 import _turn_tool_evidence
+    from orchestrator.runtime_debug_reporting import safe_retry_evidence
+
+    provider = _AlwaysNewResultProvider(tool_calls=50)
+    budget = TurnBudget(max_tool_calls=5, max_wall_seconds=600.0)
+
+    result = await _runtime(tmp_path, provider, turn_budget=budget).run_turn(
+        "Check the mail", "request-retry-safety", turn_budget=budget
+    )
+    tool_call_count, _, side_effects_possible = _turn_tool_evidence(
+        result, _ProviderCounters(), result.primary_failure
+    )
+
+    evidence = safe_retry_evidence(
+        {
+            "success": False,
+            "tool_call_count": tool_call_count,
+            "side_effects_possible": side_effects_possible,
+            "error_retryable": True,
+        }
+    )
+    assert evidence["status"] == "absent"
+    assert evidence["reasons"] == ["side_effects_possible"]
+    # The pre-fix reading (zero calls, no side effects) offered a safe replay.
+    assert safe_retry_evidence(
+        {
+            "success": False,
+            "tool_call_count": 0,
+            "side_effects_possible": False,
+            "error_retryable": True,
+        }
+    )["status"] == "present"

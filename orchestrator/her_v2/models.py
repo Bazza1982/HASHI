@@ -417,6 +417,11 @@ class TurnResult:
     content: tuple[Mapping[str, Any], ...] = ()
     stage_timings_s: Mapping[str, float] = field(default_factory=dict)
     strategy_handoff: Mapping[str, Any] = field(default_factory=dict)
+    # Tool calls this Turn itself counted (its task-layer counter). A
+    # budget stop ends with no provider failure to carry them, so the
+    # count travels with the result and the terminal report stays
+    # honest about work that already ran.
+    tool_call_count: int = 0
 
 
 def terminal_lifecycle(state: TerminalState) -> LifecycleState:

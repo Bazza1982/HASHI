@@ -624,6 +624,15 @@ class RuntimeSupportMixin:
         """
 
         message = budget_limited_message(budget, reason)
+        # The counter is the only witness of the Tool calls this Turn
+        # already made: a budget stop carries no provider failure, so
+        # the terminal report would otherwise claim zero calls and no
+        # side effects. Reporting them keeps retry safety honest.
+        counted_tool_calls = (
+            int(state.progress.budget.tool_calls)
+            if state.progress.budget is not None
+            else 0
+        )
         if not state.ledger.is_terminal:
             try:
                 await self._transition(
@@ -660,6 +669,7 @@ class RuntimeSupportMixin:
             text=message,
             error=reason,
             final_already_delivered=delivered,
+            tool_call_count=counted_tool_calls,
         )
 
     async def _error_result(
@@ -732,6 +742,7 @@ class RuntimeSupportMixin:
         final_was_immediate: bool = False,
         final_already_delivered: bool = False,
         content: tuple[Mapping[str, Any], ...] = (),
+        tool_call_count: int = 0,
     ) -> TurnResult:
         failure = state.terminal_failure or state.last_execution_failure
         primary_failure = (
@@ -795,6 +806,7 @@ class RuntimeSupportMixin:
                 if isinstance(state.strategy_handoff, Mapping)
                 else {}
             ),
+            tool_call_count=max(0, int(tool_call_count)),
         )
 
 

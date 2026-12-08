@@ -92,6 +92,44 @@ HER_V2_DISPLAY_NAME = "HASHI Engine Runtime v2"
 HER_V2_VERSION = "2.0.0-alpha.1"
 _HER_INTERNAL_CODEX_ENGINES = frozenset({"codex", "codex-cli", "codex-app-server"})
 
+
+def _turn_tool_evidence(
+    result: Any,
+    provider: Any,
+    primary_failure: Mapping[str, Any],
+) -> tuple[int, int, bool]:
+    """Merge the Tool evidence the Provider and the Turn itself report.
+
+    A Turn stopped by its task budget ends without any provider failure, and
+    CLI-backed Providers report no Tool counters, so both older sources read
+    zero for a Turn that already ran dozens of Tool calls. The Turn's own
+    counter is the third source: ``max`` of the three keeps the highest real
+    number, and any counted call means side effects are possible -- a Turn
+    stopped on its budget is never replay-safe.
+    """
+
+    details = (
+        dict(primary_failure.get("details") or {})
+        if isinstance(primary_failure.get("details"), Mapping)
+        else {}
+    )
+    turn_tool_calls = max(0, int(getattr(result, "tool_call_count", 0) or 0))
+    tool_call_count = max(
+        max(0, int(getattr(provider, "tool_call_count", 0) or 0)),
+        max(0, int(details.get("tool_call_count") or 0)),
+        turn_tool_calls,
+    )
+    tool_loop_count = max(
+        max(0, int(getattr(provider, "tool_loop_count", 0) or 0)),
+        max(0, int(details.get("tool_loop_count") or 0)),
+    )
+    return (
+        tool_call_count,
+        tool_loop_count,
+        bool(primary_failure.get("side_effects_possible")) or turn_tool_calls > 0,
+    )
+
+
 __all__ = [
     "HER_V2_DISPLAY_NAME",
     "HER_V2_VERSION",
@@ -3184,19 +3222,11 @@ class HERv2Adapter(BaseBackend):
                 if isinstance(result.primary_failure, Mapping)
                 else {}
             )
-            failure_details = (
-                dict(primary_failure.get("details") or {})
-                if isinstance(primary_failure.get("details"), Mapping)
-                else {}
-            )
-            tool_call_count = max(
-                int(getattr(provider, "tool_call_count", 0) or 0),
-                int(failure_details.get("tool_call_count") or 0),
-            )
-            tool_loop_count = max(
-                int(getattr(provider, "tool_loop_count", 0) or 0),
-                int(failure_details.get("tool_loop_count") or 0),
-            )
+            (
+                tool_call_count,
+                tool_loop_count,
+                side_effects_possible,
+            ) = _turn_tool_evidence(result, provider, primary_failure)
             raw_http_status = primary_failure.get("http_status")
             http_status = (
                 int(raw_http_status) if raw_http_status is not None else None
@@ -3223,9 +3253,7 @@ class HERv2Adapter(BaseBackend):
                     str(primary_failure.get("provider_request_id") or "") or None
                 ),
                 retry_after_s=retry_after_s,
-                side_effects_possible=bool(
-                    primary_failure.get("side_effects_possible")
-                ),
+                side_effects_possible=side_effects_possible,
                 content=tuple(result.content),
             )
         finally:
