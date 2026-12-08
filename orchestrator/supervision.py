@@ -518,6 +518,11 @@ class SupervisionStore:
             doc["peers"] = {
                 str(name): dict(entry) for name, entry in peers.items() if isinstance(entry, Mapping)
             }
+        notice = raw.get("rollback_notice")
+        if isinstance(notice, Mapping):
+            endpoint, token = notice.get("endpoint"), notice.get("token")
+            if isinstance(endpoint, str) and endpoint and isinstance(token, str) and token:
+                doc["rollback_notice"] = {"endpoint": endpoint, "token": token}
         doc["managed"] = True
         return ConfigDocument(doc, source=self.credential_path.resolve(), revision=raw.revision)
 
@@ -883,6 +888,13 @@ class SupervisionService:
         if not invitation:
             raise SupervisionError("invalid_field", "code is required")
         reachable = _endpoint(local_endpoint, field="local_endpoint", allow_empty=True)
+        if not self._finish_rollback_notice():
+            raise SupervisionError(
+                "pairing_rollback_incomplete",
+                "the previous pairing could not be removed from its administrator; "
+                "retry when that administrator is reachable",
+                status=502,
+            )
         status, payload = self.transport.post_json(
             origin + PEER_PAIR_CONFIRM,
             {"code": invitation, "instance": self.instance, "endpoint": reachable},
@@ -966,14 +978,12 @@ class SupervisionService:
             self._acknowledge_pairing(origin, token, administrator_name)
         except SupervisionError:
             with self._pairing_lock:
-                outcome = self._rollback_pairing(administrator_name, token)
+                outcome = self._rollback_pairing(origin, administrator_name, token)
                 actual = self._load() if outcome != ROLLBACK_DONE else None
             if outcome == ROLLBACK_DONE:
+                self._finish_rollback_notice()
                 raise
             if outcome == ROLLBACK_ALREADY:
-                # A local removal finished first and already reached the same
-                # terminal state on both ends; report that instead of an error for
-                # a pairing nobody holds.
                 return {"ok": True, "role": ROLE_STANDALONE, "administrator": None}
             # The pairing is still on disk: never answer Standalone for an instance
             # that is still Managed and still holds its credential.
@@ -1626,7 +1636,7 @@ class SupervisionService:
             status=409 if 400 <= status < 500 else 502,
         )
 
-    def _rollback_pairing(self, administrator: str, token: str) -> str:
+    def _rollback_pairing(self, endpoint: str, administrator: str, token: str) -> str:
         """Undo a pairing the administrator did not acknowledge (lock held).
 
         ``ROLLBACK_DONE`` means this call removed the pairing it had just written,
@@ -1647,16 +1657,52 @@ class SupervisionService:
             )
         except SupervisionError:
             return ROLLBACK_FAILED
-        if role == ROLE_STANDALONE:
+        if role == ROLE_STANDALONE and not credentials.get("self"):
             return ROLLBACK_ALREADY
         if not ours:
             return ROLLBACK_FAILED
         try:
+            # Save the old credential in the private document before changing
+            # the role. It is used only to retire this pairing on the peer.
+            self.store.update_credentials(
+                lambda doc: doc.__setitem__("rollback_notice", {"endpoint": endpoint, "token": token})
+            )
             self.store.transaction(self.instance, _unpaired_state)
             self.store.update_credentials(_clear_credentials)
-        except SupervisionError:
+        except (OSError, ValueError, SupervisionError):
             return ROLLBACK_FAILED
         return ROLLBACK_DONE
+
+    def _finish_rollback_notice(self) -> bool:
+        """Retire an unacknowledged pairing before sending another invitation."""
+
+        with self._pairing_lock:
+            notice = self.store.load_credentials().get("rollback_notice")
+            if not notice:
+                return True
+            if self._load()["role"] != ROLE_STANDALONE:
+                return False
+        if not self._notify_report(
+            notice["endpoint"],
+            notice["token"],
+            {"instance": self.instance, "kind": "unpair", "report_id": "unp_" + secrets.token_hex(8)},
+            accept_absent_pairing=True,
+        ):
+            return False
+
+        def forget(document: ConfigDocument) -> None:
+            if document.get("rollback_notice") == notice:
+                # An interrupted local clear may still have the same live slot.
+                if (document.get("self") or {}).get("token") == notice["token"]:
+                    document["self"] = {}
+                document.pop("rollback_notice")
+
+        try:
+            with self._pairing_lock:
+                self.store.update_credentials(forget)
+        except (OSError, ValueError, SupervisionError):
+            return False
+        return True
 
     def _notify_unpair(self, endpoint: str, token: str) -> bool:
         if not endpoint or not token:
@@ -1673,7 +1719,13 @@ class SupervisionService:
         )
 
     def _notify_report(
-        self, endpoint: str, token: str, payload: Mapping[str, Any], *, url_path: str = PEER_REPORT
+        self,
+        endpoint: str,
+        token: str,
+        payload: Mapping[str, Any],
+        *,
+        url_path: str = PEER_REPORT,
+        accept_absent_pairing: bool = False,
     ) -> bool:
         try:
             # Best effort, but never to a channel this instance no longer
@@ -1687,6 +1739,12 @@ class SupervisionService:
             )
         except SupervisionError:
             return False
+        if accept_absent_pairing and (status, reply.get("error")) in (
+            (401, "credential_rejected"),
+            (403, "unknown_instance"),
+            (409, "not_administrator"),
+        ):
+            return True  # the administrator no longer recognises this pairing
         return status == 200 and bool(reply.get("ok"))
 
     # -- managed side: reports (explicit; M1 has no scheduler) -------------

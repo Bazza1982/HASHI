@@ -1638,3 +1638,52 @@ def test_a_state_conflict_during_unmanage_keeps_what_the_retry_needs(tmp_path: P
         assert beta.status()["role"] == ROLE_STANDALONE
         assert beta.store.self_token() == ""
         assert alpha.status()["managed"] == []
+
+
+@pytest.mark.parametrize("fault", ["ack-timeout", "link-outage", "lost-unpair-receipt"])
+def test_pairing_recovers_after_an_acknowledgement_timeout(tmp_path: Path, monkeypatch, fault: str):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        alpha.switches(administration=True)
+        local_url = beta.endpoint + "/api/v1/supervision"
+        transport = beta.service.transport
+        send = transport.post_json
+        timed_out = False
+
+        def unavailable(url, payload, **kwargs):
+            nonlocal timed_out
+            if payload.get("kind") == "hello" and not timed_out:
+                timed_out = True
+                raise SupervisionError("peer_unreachable", "the acknowledgement timed out", status=502)
+            if fault == "link-outage" and timed_out:
+                raise SupervisionError("peer_unreachable", "the connection is still down", status=502)
+            response = send(url, payload, **kwargs)
+            if fault == "lost-unpair-receipt" and payload.get("kind") == "unpair":
+                assert response[0] == 200
+                raise SupervisionError("peer_unreachable", "the unpair receipt timed out", status=502)
+            return response
+
+        def pair(code):
+            return _http("POST", local_url + "/pair", {
+                "endpoint": alpha.endpoint, "code": code, "local_endpoint": beta.endpoint,
+            }, owner="tester")
+
+        with monkeypatch.context() as faults:
+            faults.setattr(transport, "post_json", unavailable)
+            status, reply = pair(alpha.invite())
+            assert timed_out
+            assert (status, reply.get("error")) == (502, "peer_unreachable")
+            assert beta.status()["role"] == ROLE_STANDALONE
+            assert not beta.status()["credential"]["present"]
+            if fault == "link-outage":
+                assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
+            else:
+                assert alpha.status()["managed"] == []
+                assert not alpha.store.credential_token("beta")
+
+        # The next HTTP request uses a fresh service and a fresh invite.
+        # Local recovery data must survive even if the previous process is gone.
+        beta.api.service = SupervisionService(SupervisionStore(beta.store.directory), "beta")
+        status, reply = pair(alpha.invite())
+        assert (status, reply.get("role")) == (200, ROLE_MANAGED)
+        assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
+        assert beta.store.self_token() == alpha.store.credential_token("beta")

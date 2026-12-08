@@ -43,6 +43,13 @@ and `kick` work with every switch off.
 3. Administrator verifies the digest, marks the invitation used and returns the
    pairing secret together with its policy version. The secret is stored on both
    sides in a separate, private document marked `managed`.
+4. The managed instance verifies the pairing against the administrator's
+   registry. When the acknowledgement fails and local rollback succeeds, it
+   sends an authenticated `unpair` for the old pairing. If the link is still
+   unavailable, the old credential is kept privately for that notice only.
+   The next pairing attempt finishes the old removal before submitting its
+   new invitation. An administrator that already removed the credential also
+   completes the cleanup.
 
 Direction is enforced by allowlists, not by key material:
 
@@ -125,7 +132,9 @@ The same backend serves every entry point (`/admin`, `/managed`,
 `<bridge_home>/state/supervision.json` — role, switches, pairing metadata,
 overlay, policy version, bounded replay window. No secret.
 `<bridge_home>/state/supervision_credential.json` — the pairing credential,
-marked `managed` and published private.
+marked `managed` and published private. A pending rollback notice in that file
+stores the administrator endpoint and the old pairing credential until the
+administrator confirms removal or no longer recognises the old pairing.
 
 ## M1 non-goals
 
@@ -141,7 +150,9 @@ pairing, upstream reports with allowlist filtering, duplicate-report
 suppression, reverse-access refusal, dispatch receipts including an unreachable
 instance, stale/duplicate policy rejection, pre-write validation, rollback of a
 failed publish, managed credential marking/redaction, unmanage preserving user
-data, kick, and offline autonomy.
+data, kick, and offline autonomy. A fresh invitation also succeeds after a
+pairing acknowledgement timeout, including when the cleanup connection is
+still down or the cleanup response is lost.
 
 ## Where a dispatch actually lands (round 2)
 
