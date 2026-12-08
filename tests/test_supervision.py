@@ -1687,3 +1687,50 @@ def test_pairing_recovers_after_an_acknowledgement_timeout(tmp_path: Path, monke
         assert (status, reply.get("role")) == (200, ROLE_MANAGED)
         assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
         assert beta.store.self_token() == alpha.store.credential_token("beta")
+
+
+def test_local_unmanage_can_leave_an_offline_administrator_and_pair_elsewhere(tmp_path: Path, monkeypatch):
+    with (
+        Instance(tmp_path / "a", "alpha") as alpha,
+        Instance(tmp_path / "b", "beta") as beta,
+        Instance(tmp_path / "c", "gamma") as gamma,
+    ):
+        alpha.switches(administration=True)
+        gamma.switches(administration=True)
+        local_url = beta.endpoint + "/api/v1/supervision"
+        send = beta.service.transport.post_json
+        attempts_to_alpha = 0
+        alpha_offline = False
+
+        def route(url, payload, **kwargs):
+            nonlocal attempts_to_alpha, alpha_offline
+            if url.startswith(alpha.endpoint + "/"):
+                attempts_to_alpha += 1
+                if payload.get("kind") == "hello":
+                    alpha_offline = True
+                if alpha_offline:
+                    raise SupervisionError("peer_unreachable", "old administrator is offline", status=502)
+            return send(url, payload, **kwargs)
+
+        def pair(admin, code):
+            return _http("POST", local_url + "/pair", {
+                "endpoint": admin.endpoint, "code": code, "local_endpoint": beta.endpoint,
+            }, owner="tester")
+
+        monkeypatch.setattr(beta.service.transport, "post_json", route)
+        status, reply = pair(alpha, alpha.invite())
+        assert (status, reply.get("error")) == (502, "peer_unreachable")
+        assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
+
+        status, reply = _http("DELETE", local_url + "/management", owner="tester")
+        assert (status, reply["role"], reply["notified"]) == (200, ROLE_STANDALONE, 0)
+        attempts_at_detach = attempts_to_alpha
+
+        status, reply = pair(gamma, gamma.invite())
+        assert (status, reply.get("role")) == (200, ROLE_MANAGED)
+        assert attempts_to_alpha == attempts_at_detach
+        assert beta.status()["administrator"]["instance"] == "gamma"
+        assert [row["instance"] for row in gamma.status()["managed"]] == ["beta"]
+        assert beta.store.self_token() == gamma.store.credential_token("beta")
+        assert "rollback_notice" not in beta.store.load_credentials()
+        assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]

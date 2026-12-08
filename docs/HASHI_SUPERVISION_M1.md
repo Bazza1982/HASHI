@@ -49,7 +49,8 @@ and `kick` work with every switch off.
    unavailable, the old credential is kept privately for that notice only.
    The next pairing attempt finishes the old removal before submitting its
    new invitation. An administrator that already removed the credential also
-   completes the cleanup.
+   completes the cleanup. Use the existing local unmanage operation to leave
+   the old administrator while it is offline and pair with another one.
 
 Direction is enforced by allowlists, not by key material:
 
@@ -97,7 +98,10 @@ byte-identical and no managed value can shadow it afterwards.
 
 * `DELETE /api/v1/supervision/management` (managed) — returns to Standalone,
   clears the pairing, the overlay and the policy version, and best-effort tells
-  the administrator. **Only** `supervision.json`,
+  the administrator. It also clears a pending rollback notice, including
+  when the instance is already Standalone. The old administrator may retain
+  its registry entry if it could not be reached. The local instance can then
+  pair with an online administrator. **Only** `supervision.json`,
   `supervision_credential.json` and the `supervision:` slots this instance
   wrote into `secrets.json` are touched: Agents, memory, chat history and the
   user's own credential slots are byte-identical afterwards. If that cleanup
@@ -134,7 +138,8 @@ overlay, policy version, bounded replay window. No secret.
 `<bridge_home>/state/supervision_credential.json` — the pairing credential,
 marked `managed` and published private. A pending rollback notice in that file
 stores the administrator endpoint and the old pairing credential until the
-administrator confirms removal or no longer recognises the old pairing.
+administrator confirms removal, no longer recognises the old pairing, or the
+local owner explicitly unmanages the instance.
 
 ## M1 non-goals
 

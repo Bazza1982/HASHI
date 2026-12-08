@@ -1496,8 +1496,12 @@ class SupervisionService:
             role = doc["role"]
             snapshot = _state_snapshot(doc)
             credentials = self.store.load_credentials()
-            administrator = doc["administrator"] or {}
-            self_token = str((credentials.get("self") or {}).get("token") or "")
+            departure = credentials.get("rollback_notice") or {}
+            if role == ROLE_MANAGED:
+                departure = {
+                    "endpoint": str((doc["administrator"] or {}).get("endpoint") or ""),
+                    "token": str((credentials.get("self") or {}).get("token") or ""),
+                }
             peers = dict(credentials.get("peers") or {})
             endpoints = {
                 name: str(row.get("endpoint") or "")
@@ -1516,7 +1520,7 @@ class SupervisionService:
             # administrator and compose the notice (clearing first lost it, and the
             # administrator kept listing an instance that had already left).
             self.store.transaction(self.instance, self._detach)
-            if not self._clear_pairing_credential():
+            if not self._clear_pairing_credential(forget_rollback_notice=True):
                 # Put the state back so the retry sees the same removal to finish.
                 self._restore_state(snapshot)
                 raise SupervisionError(
@@ -1525,10 +1529,10 @@ class SupervisionService:
                     "released; repeat the operation to finish the cleanup",
                     status=500,
                 )
-        if role == ROLE_MANAGED and administrator.get("endpoint") and self_token:
+        if departure.get("endpoint") and departure.get("token"):
             notified += self._notify_report(
-                str(administrator["endpoint"]),
-                self_token,
+                departure["endpoint"],
+                departure["token"],
                 {
                     "instance": self.instance,
                     "kind": "unpair",
@@ -1575,7 +1579,7 @@ class SupervisionService:
             return False
         return True
 
-    def _clear_pairing_credential(self) -> bool:
+    def _clear_pairing_credential(self, *, forget_rollback_notice: bool = False) -> bool:
         """Drop the pairing credential.
 
         Last of the cleanup steps, so any failure before it leaves the pairing
@@ -1583,8 +1587,14 @@ class SupervisionService:
         administrator, and a retry composes the notice from it.
         """
 
+        def clear(document: ConfigDocument) -> None:
+            _clear_credentials(document)
+            if forget_rollback_notice:
+                # Explicit local removal also discards any deferred notice.
+                document.pop("rollback_notice", None)
+
         try:
-            self.store.update_credentials(_clear_credentials)
+            self.store.update_credentials(clear)
         except SupervisionError:
             return False
         return True
