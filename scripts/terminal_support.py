@@ -234,10 +234,19 @@ def _lan_probe(root):
     report = {'bind_host': None, 'publishable_host': None, 'api_host': None,
               'api_loopback_only': None, 'target': None,
               'port': None, 'scheme': None, 'reachable': None, 'detail': ''}
+    # Configuration diagnostics are recorded before the settings load: an
+    # unusable config is exactly when doctor has to explain itself, so a
+    # failure here must not drop them.
+    report['config'] = _config_probe(root)
     try:
         settings = load_settings(root)
     except Exception as exc:
         report['detail'] = type(exc).__name__ + ': remote settings unavailable'
+        try:
+            report['api_host'] = _configured_api_host(root)
+        except Exception:
+            report['api_host'] = None
+        report['api_host_state'] = _api_host_state(report['api_host'])
         return report
     report['port'] = int(settings.port)
     report['scheme'] = 'https' if settings.use_tls else 'http'
@@ -303,16 +312,17 @@ def _profile_set(value):
 
 
 def _profiles_overlap(left, right):
-    """True when a block rule covers a profile that an allow rule also covers.
+    """Whether a block rule covers a profile an allow rule also covers.
 
-    An unreadable scope never proves the two are disjoint, so it counts as
-    overlapping rather than as a confirmed separation.
+    True when the two provably share a profile and False when they provably
+    do not. None means a scope could not be read: that is a possible
+    conflict, never a confirmed one.
     """
 
     known_left = [item for item in left if item]
     known_right = [item for item in right if item]
     if not known_left or not known_right:
-        return True
+        return None
     return any(a & b for a in known_left for b in known_right)
 _ENABLED_VALUES = {'yes', 'true', '是'}
 _ALLOW_VALUES = {'allow', '允许'}
@@ -429,14 +439,16 @@ def _firewall_probe(port):
             # The rule names no protocol, so it may or may not cover TCP: that
             # is not enough to report the port as blocked.
             uncertain = True
+    overlap = True if not allow else _profiles_overlap(allow_profiles, block_profiles)
+    if overlap is None:
+        uncertain = True
     report['rule_present'] = allow
     report['uncertain'] = uncertain
-    overlapping = (not allow) or _profiles_overlap(allow_profiles, block_profiles)
-    report['blocked'] = bool(block and overlapping)
-    if allow and block and overlapping:
+    report['blocked'] = bool(block and overlap is True)
+    if allow and block and overlap is True:
         report['detail'] = (f'port {wanted} has both Allow and Block inbound rules; '
                             'Block wins')
-    elif allow and block:
+    elif allow and block and overlap is False:
         report['detail'] = ('port ' + wanted + ' has an allow rule and a block rule for '
                             'different profiles; the port is not blocked there')
     elif allow and uncertain:
@@ -482,8 +494,41 @@ def _config_probe(root):
         report['state'] = 'invalid'
         report['error'] = 'config root is ' + type(parsed).__name__ + ', expected a mapping'
         return report
+    problem = _config_server_problem(parsed or {})
+    if problem:
+        report['state'] = 'invalid'
+        report['error'] = problem
+        return report
     report['state'] = 'valid'
     return report
+
+
+def _config_server_problem(config):
+    """Describe an unusable ``server`` section, or None when it is readable.
+
+    YAML parses ``server: 1`` into an int, so the file looks loadable while
+    load_settings cannot read it; doctor has to call that invalid.
+    """
+
+    server = config.get('server')
+    if server is None:
+        return None
+    if not isinstance(server, dict):
+        return 'server must be a mapping, found ' + type(server).__name__
+    port = server.get('port')
+    if port is not None and not isinstance(port, bool):
+        try:
+            number = int(port)
+        except (TypeError, ValueError):
+            return 'server.port is not a number: ' + repr(port)[:40]
+        if not 0 < number <= 65535:
+            return 'server.port is out of range: ' + repr(port)[:20]
+    use_tls = server.get('use_tls')
+    if use_tls is not None and not isinstance(use_tls, bool):
+        spelling = str(use_tls).strip().lower()
+        if spelling not in {'true', 'false', 'yes', 'no', 'on', 'off', '1', '0'}:
+            return 'server.use_tls is not a boolean: ' + repr(use_tls)[:40]
+    return None
 
 
 def _api_host_state(value):

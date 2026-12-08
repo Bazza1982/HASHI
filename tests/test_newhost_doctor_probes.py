@@ -323,6 +323,14 @@ NETSH_PRIVATE_ALLOW_PRIVATE_BLOCK = NETSH_PRIVATE_ALLOW_PUBLIC_BLOCK.replace(
 )
 
 
+# A private Allow plus a TCP Block that names no profile: the block scope
+# cannot be read, so it is a possible conflict rather than a confirmed block.
+NETSH_PRIVATE_ALLOW_UNSCOPED_BLOCK = NETSH_PRIVATE_ALLOW_PUBLIC_BLOCK.replace(
+    'Profiles:                             Public' + chr(10),
+    '',
+)
+
+
 class NewHostFirewallScopeTests(unittest.TestCase):
     """Round-5 review: an unconfirmed or disjoint scope is not a definite block."""
 
@@ -376,3 +384,31 @@ class NewHostConfigReportingTests(unittest.TestCase):
         self.assertTrue(_api_host_state('192.168.1.50'))
         self.assertFalse(_api_host_state('127.0.0.1:8766'))
         self.assertFalse(_api_host_state('http://127.0.0.1/'))
+
+
+class Round6DoctorGapTests(unittest.TestCase):
+    """The two gaps the round-5 review reproduced on 8e0036c."""
+
+    def test_a_parseable_but_wrong_config_shape_is_reported_not_crashed(self) -> None:
+        import tempfile
+
+        from scripts.terminal_support import _config_probe, _lan_probe
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            (root / 'remote').mkdir(parents=True, exist_ok=True)
+            (root / 'remote' / 'config.yaml').write_text(
+                'server: 1' + chr(10), encoding='utf-8')
+            self.assertEqual(_config_probe(root)['state'], 'invalid')
+            report = _lan_probe(root)
+            self.assertEqual(report['config']['state'], 'invalid')
+            self.assertIn('api_host_state', report)
+            self.assertNotEqual(report['detail'], '')
+
+    def test_a_block_without_a_readable_profile_is_only_a_possible_conflict(self) -> None:
+        report = _firewall_probe(NETSH_PRIVATE_ALLOW_UNSCOPED_BLOCK, 48255)
+        self.assertTrue(report['rule_present'])
+        self.assertFalse(report['blocked'])
+        self.assertTrue(report['uncertain'])
+        self.assertIn('possible conflict', report['detail'])
+        self.assertNotIn('Block wins', report['detail'])

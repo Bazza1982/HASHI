@@ -115,6 +115,7 @@ Rule Name:                            Block everything
 Enabled:                              Yes
 Direction:                            In
 Protocol:                             TCP
+Profiles:                             Private
 LocalPort:                            80,Any
 Action:                               Block
 
@@ -124,6 +125,7 @@ Rule Name:                            HASHI Remote
 Enabled:                              Yes
 Direction:                            In
 Protocol:                             TCP
+Profiles:                             Private
 LocalPort:                            48255
 Action:                               Allow"""
 
