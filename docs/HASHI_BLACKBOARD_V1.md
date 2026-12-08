@@ -82,6 +82,12 @@ catches anything unexpected and answers the same degraded shape instead of 500.
 and then requires the audio sidecar to name both that board and that owner. The
 audio cache is shared across boards, so the file alone is not proof of access.
 
+Board writes (`POST`, `PATCH`, `POST /state`) run in a worker thread
+(`asyncio.to_thread`). They take a cross-process file lock, and that wait is
+blocking: a Worker holding the lock while it writes would otherwise freeze the
+whole event loop, so every other Backend API request - chat included - would
+stall behind this optional module. Reads never wait on the lock and stay inline.
+
 ## Speech selection
 
 1. The Agent's own TTS provider and voice, taken **only when the Agent really
@@ -97,10 +103,18 @@ audio cache is shared across boards, so the file alone is not proof of access.
    the shared platform instead of a second private synthesizer.
 3. The audio is kept only if it reports the requested language (or none). The
    shared platform may answer in another language on its own; such an answer does
-   not pre-empt the contract voice.
+   not pre-empt the contract voice. The platform can also satisfy the language by
+   **switching voice** while reporting the requested language; the answer then
+   carries `adapted_from_voice` / `adaptation_reason`, which is the platform
+   admitting the Agent's own voice did not speak. That evidence falls back to the
+   contract voice too. An unadapted answer in the asked language is kept.
 4. Content-addressed cache under `<state>/blackboards/audio/<sha256[:32]>.ogg`
    plus a `.json` sidecar; a repeated line is never synthesized twice. The key
-   includes the owner, the board and the Agent's voice identity, and the sidecar
+   includes the owner, the board and the Agent's voice identity - the selected
+   provider **and voice** (`voice_provider` / `voice_name` from
+   `runtime.tui_voice_state`), never the semantic style profile: one profile can
+   be served by different voices, and a style-keyed cache replays audio recorded
+   in the voice the Agent no longer uses. The sidecar
    records the owner and the board, so cached audio stays attributable to the
    board that produced it. A hit requires a readable sidecar naming both, plus a
    non-empty file: audio whose sidecar was never published is a miss, so a retry

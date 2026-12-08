@@ -3926,6 +3926,18 @@ class FlexibleAgentRuntime:
                 exception=exc,
             )
 
+    def _explicit_selection(self) -> dict[str, Any] | None:
+        """The Agent's own voice choice, or None when only defaults apply."""
+
+        probe = getattr(self.voice_manager, "explicit_selection", None)
+        if not callable(probe):
+            return None
+        try:
+            chosen = probe()
+        except Exception:  # pragma: no cover - an unreadable voice file
+            return None
+        return dict(chosen) if isinstance(chosen, dict) else None
+
     def voice_selected(self) -> bool:
         """True when the Agent's own voice file names a provider.
 
@@ -3934,21 +3946,19 @@ class FlexibleAgentRuntime:
         merged ``get_state`` answer.
         """
 
-        probe = getattr(self.voice_manager, "explicit_selection", None)
-        if not callable(probe):
-            return False
-        try:
-            return bool(probe())
-        except Exception:  # pragma: no cover - an unreadable voice file
-            return False
+        return self._explicit_selection() is not None
 
     def tui_voice_state(self) -> dict[str, Any]:
         """Return the shared Agent voice identity without Telegram UI state."""
 
         policy = self.voice_manager.native_policy
+        selection = self._explicit_selection() or {}
         return {
             "profile": self.voice_manager.get_voice_profile_id(),
-            "voice_selected": self.voice_selected(),
+            "voice_selected": bool(selection),
+            # The profile above is a style; this is the voice that speaks.
+            "voice_provider": selection.get("provider"),
+            "voice_name": selection.get("voice_name"),
             "profiles": [
                 {"id": profile_id, "label": str(profile.get("label") or profile_id)}
                 for profile_id, profile in self.voice_manager.get_voice_profiles()

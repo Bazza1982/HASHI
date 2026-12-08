@@ -814,10 +814,17 @@ class FakeWorkerClient:
         self.selected = selected
         self.speech = list(speech)
         self.calls: list[dict] = []
+        self.voice_provider = "edge"
+        self.voice_name = "zh-CN-XiaoxiaoNeural"
 
     async def call(self, method, params=None, *, timeout=None):
         if method == "runtime.tui_voice_state":
-            return {"voice_selected": self.selected, "profile": "warm_female"}
+            return {
+                "voice_selected": self.selected,
+                "profile": "warm_female",
+                "voice_provider": self.voice_provider,
+                "voice_name": self.voice_name,
+            }
         if method == "runtime.tui_speech":
             self.calls.append(dict(params or {}))
             reply = self.speech.pop(0)
@@ -842,6 +849,8 @@ def _speech_result(
     provider: str = "edge",
     voice: str = "zh-CN-XiaoxiaoNeural",
     language: str = "zh",
+    adapted_from: str | None = None,
+    adaptation: str | None = None,
 ) -> dict:
     return {
         "content_b64": base64.b64encode(content).decode("ascii"),
@@ -852,6 +861,8 @@ def _speech_result(
         "voice_name": voice,
         "language": language,
         "notice": None,
+        "adapted_from_voice": adapted_from,
+        "adaptation_reason": adaptation,
     }
 
 
@@ -1160,3 +1171,197 @@ async def test_a_half_published_audio_is_not_a_cache_hit(
         )
     )
     assert played.status == 200
+
+
+# ---- round 3 review ------------------------------------------------------
+
+import asyncio
+import contextlib
+
+
+async def test_a_board_lock_wait_does_not_freeze_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A Worker holding the board lock must not stall every other request.
+
+    The write path waits on a cross-process file lock. That wait is blocking, so
+    it has to happen off the event loop: the probe below is answered by the same
+    loop while the write is still waiting for the lock.
+    """
+
+    import orchestrator.blackboard as module
+
+    api = _api(tmp_path)
+    board_id = await _board_for(api)
+    real_lock = module._board_file_lock
+    reached = threading.Event()
+    release = threading.Event()
+
+    @contextlib.contextmanager
+    def held_lock(root):
+        reached.set()  # the write is now waiting for the lock
+        release.wait(2.0)  # a Worker holding the lock, capped so a red cannot hang
+        with real_lock(root):
+            yield
+
+    monkeypatch.setattr(module, "_board_file_lock", held_lock)
+
+    write = asyncio.create_task(
+        api.handle_state(
+            FakeRequest(
+                match_info={"bb_id": board_id}, payload={"state": {"page": 2}}
+            )
+        )
+    )
+    try:
+        await asyncio.sleep(0.05)  # let the write reach the lock
+        assert reached.is_set(), "the write never reached the board lock"
+        answered = await asyncio.wait_for(
+            api.handle_get(FakeRequest(match_info={"bb_id": board_id})), timeout=2.0
+        )
+        assert not write.done(), "the read only ran once the write had finished"
+    finally:
+        release.set()
+    written = await write
+
+    assert answered.status == 200
+    assert _body(written)["version"] == 2
+    assert _body(answered)["state"] == {}
+
+
+async def test_the_audio_cache_follows_the_selected_voice(tmp_path: Path):
+    """Same style profile, another voice: the old audio must not replay."""
+
+    client = FakeWorkerClient(
+        "yun",
+        selected=True,
+        speech=[
+            _speech_result(b"OggS-voice-a", voice="zh-CN-A"),
+            _speech_result(b"OggS-voice-b", voice="zh-CN-B"),
+        ],
+    )
+    client.voice_name = "zh-CN-A"
+    api = _api(tmp_path, manager=_worker_handle(client))
+    board_id = await _board_for(api)
+    ask = FakeRequest(
+        match_info={"bb_id": board_id}, payload={"text": "你好，世界", "language": "zh"}
+    )
+
+    first = _body(await api.handle_tts(ask))
+    client.voice_name = "zh-CN-B"  # another voice inside the same profile
+    second = _body(
+        await api.handle_tts(
+            FakeRequest(
+                match_info={"bb_id": board_id},
+                payload={"text": "你好，世界", "language": "zh"},
+            )
+        )
+    )
+
+    assert len(client.calls) == 2, "the cache replayed audio from the previous voice"
+    assert second["cached"] is False
+    assert second["voice"] == "zh-CN-B"
+    assert second["audio_id"] != first["audio_id"]
+
+
+async def test_an_adapted_agent_voice_falls_back_to_the_contract_kokoro(
+    tmp_path: Path,
+):
+    """The platform switching voice is evidence, even when it reports the language."""
+
+    client = FakeWorkerClient(
+        "yun",
+        selected=True,
+        speech=[
+            _speech_result(
+                b"OggS-adapted",
+                provider="edge",
+                voice="zh-CN-YunxiNeural",
+                language="zh",
+                adapted_from="en-US-AriaNeural",
+                adaptation="selected_voice_language_unsupported",
+            ),
+            _speech_result(b"OggS-contract", provider="kokoro", voice="zf_xiaoxiao"),
+        ],
+    )
+    client.voice_name = "en-US-AriaNeural"
+    api = _api(tmp_path, manager=_worker_handle(client))
+    board_id = await _board_for(api)
+
+    payload = _body(
+        await api.handle_tts(
+            FakeRequest(
+                match_info={"bb_id": board_id},
+                payload={"text": "你好，世界", "language": "zh"},
+            )
+        )
+    )
+
+    assert payload["ok"] is True
+    assert payload["provider"] == "kokoro", "an adapted voice is not the Agent's choice"
+    assert len(client.calls) == 2
+    assert client.calls[1]["voice"] == {
+        "provider": "kokoro",
+        "voice_name": "zf_xiaoxiao",
+        "provider_options": {"lang_code": "z"},
+    }
+
+
+async def test_a_native_agent_voice_is_kept(tmp_path: Path):
+    """Control: an unadapted answer in the asked language stays the Agent's."""
+
+    client = FakeWorkerClient(
+        "yun",
+        selected=True,
+        speech=[_speech_result(b"OggS-native", provider="edge", voice="zh-CN-A")],
+    )
+    client.voice_name = "zh-CN-A"
+    api = _api(tmp_path, manager=_worker_handle(client))
+    board_id = await _board_for(api)
+
+    payload = _body(
+        await api.handle_tts(
+            FakeRequest(
+                match_info={"bb_id": board_id},
+                payload={"text": "你好，世界", "language": "zh"},
+            )
+        )
+    )
+
+    assert payload["provider"] == "edge"
+    assert payload["voice"] == "zh-CN-A"
+    assert len(client.calls) == 1
+
+
+def test_the_voice_state_rpc_reports_the_voice_that_speaks():
+    from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
+
+    manager = SimpleNamespace(
+        native_policy={},
+        get_voice_profile_id=lambda: "warm_female",
+        get_voice_profiles=lambda: [("warm_female", {"label": "Warm"})],
+        get_reply_mode=lambda: "audio_and_text",
+        get_performance=lambda: False,
+        get_manual_direction=lambda: {"enabled": False},
+        explicit_selection=lambda: {
+            "provider": "edge",
+            "voice_name": "zh-CN-B",
+            "provider_options": {},
+        },
+    )
+    class _Runtime:
+        """The real state accessors over a stub manager: no Worker needed."""
+
+        _explicit_selection = FlexibleAgentRuntime._explicit_selection
+        voice_selected = FlexibleAgentRuntime.voice_selected
+        tui_voice_state = FlexibleAgentRuntime.tui_voice_state
+
+        def __init__(self):
+            self.voice_manager = manager
+
+    state = _Runtime().tui_voice_state()
+
+    assert state["voice_selected"] is True
+    assert state["profile"] == "warm_female"
+    assert state["voice_provider"] == "edge"
+    assert state["voice_name"] == "zh-CN-B"

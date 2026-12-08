@@ -602,6 +602,21 @@ class BlackboardTts:
         }
 
     @classmethod
+    def _honours_selection(cls, meta: Mapping[str, Any], wanted: Any) -> bool:
+        """Did the Agent's own voice speak, unchanged, in the asked language?
+
+        The shared platform adapts a voice that cannot speak the requested
+        language by switching to another one and reporting the requested
+        language, so the reported language alone cannot prove that the Agent's
+        choice was honoured. An adaptation is the platform admitting it changed
+        voice, and that is the evidence the contract Kokoro fallback needs.
+        """
+
+        if meta.get("adapted_from_voice") or meta.get("adaptation_reason"):
+            return False
+        return cls._speaks(meta.get("language"), wanted)
+
+    @classmethod
     def _speaks(cls, reported: Any, wanted: Any) -> bool:
         """Does this audio actually speak the requested language?
 
@@ -626,6 +641,13 @@ class BlackboardTts:
             except Exception:  # pragma: no cover - a Worker that cannot answer
                 return False, "contract"
             if isinstance(state, Mapping) and state.get("voice_selected"):
+                # The cache must follow the voice that actually speaks. A
+                # semantic profile is a style: switching provider or voice
+                # inside one profile would otherwise replay the old audio.
+                provider = str(state.get("voice_provider") or "").strip()
+                voice = str(state.get("voice_name") or "").strip()
+                if provider or voice:
+                    return True, f"agent:{provider}:{voice}"
                 return True, f"agent:{state.get('profile') or 'default'}"
             return False, "contract"
         manager = self._manager(target)
@@ -719,6 +741,8 @@ class BlackboardTts:
             "provider": getattr(asset, "provider", None),
             "voice": getattr(asset, "voice_name", None),
             "notice": getattr(asset, "notice", None),
+            "adapted_from_voice": getattr(asset, "adapted_from_voice", None),
+            "adaptation_reason": getattr(asset, "adaptation_reason", None),
         }, ""
 
     @staticmethod
@@ -825,10 +849,15 @@ class BlackboardTts:
                     voice=None,
                     detail=safe_voice_error_detail,
                 )
-                if audio is not None and not self._speaks(meta.get("language"), lang):
+                if audio is not None and not self._honours_selection(meta, lang):
+                    switched = meta.get("adapted_from_voice")
+                    how = (
+                        f"switched from {switched}"
+                        if switched
+                        else meta.get("language") or "?"
+                    )
                     failure = (
-                        f"The Agent voice answered in {meta.get('language') or '?'}"
-                        f" instead of {lang}."
+                        f"The Agent voice could not speak {lang} as selected ({how})."
                     )
                     audio = None
                 if audio is not None:
@@ -872,6 +901,8 @@ def _speech_meta(result: Any, language: str) -> dict[str, Any]:
         "provider": source.get("provider"),
         "voice": source.get("voice_name") or source.get("voice"),
         "notice": source.get("notice"),
+        "adapted_from_voice": source.get("adapted_from_voice"),
+        "adaptation_reason": source.get("adaptation_reason"),
     }
 
 
@@ -953,7 +984,11 @@ class BlackboardApi:
         try:
             owner = self._owner(request)
             body = await self._body(request)
-            record = self.store.create(
+            # A write waits on the cross-process board lock, so it must not run
+            # on the event loop: one slow Worker holding that lock would freeze
+            # every other Backend API request. Reads never wait on the lock.
+            record = await asyncio.to_thread(
+                self.store.create,
                 owner,
                 instance=str(body.get("instance") or self.instance),
                 agent=str(body.get("agent") or ""),
@@ -985,7 +1020,8 @@ class BlackboardApi:
         try:
             owner = self._owner(request)
             body = await self._body(request)
-            record = self.store.update(
+            record = await asyncio.to_thread(
+                self.store.update,
                 owner,
                 request.match_info.get("bb_id", ""),
                 html=body.get("html"),
@@ -1005,7 +1041,8 @@ class BlackboardApi:
         try:
             owner = self._owner(request)
             body = await self._body(request)
-            record, added = self.store.record_state(
+            record, added = await asyncio.to_thread(
+                self.store.record_state,
                 owner,
                 request.match_info.get("bb_id", ""),
                 state=body.get("state"),
