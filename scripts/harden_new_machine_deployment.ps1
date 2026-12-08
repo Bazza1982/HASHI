@@ -53,6 +53,8 @@ param(
     [string]$WorkbenchUrl = 'http://127.0.0.1:5176/',
     [string]$PeerBaseUrl,
     [string]$PeerApiToken,
+    [string]$PeerAgentUrl,
+    [string]$PeerReceiptFile,
     [string[]]$InterpreterPaths
 )
 
@@ -100,6 +102,10 @@ function Test-OwnPortBlockRule {
     if ([string]$Rule['Protocol'] -ne 'TCP') { return $false }
     $profiles = [string]$Rule['Profiles']
     if (-not ($profiles -match 'Private' -or $profiles -match 'Any')) { return $false }
+    # A rule scoped to one program belongs to that program: an interpreter under -CodeRoot is flipped
+    # (Windows re-creates its Block), anyone else's is kept and reported. Only an unscoped port rule is
+    # ours to delete; the port alone never proves ownership when a program filter names another binary.
+    if (Get-RuleProgramPath -Rule $Rule) { return $false }
     $port = [string]$Rule['LocalPort']
     if (-not $port -or $port -eq 'Any') { return $false }
     foreach ($wanted in @('8766','18800'))
@@ -168,6 +174,21 @@ function Get-InterpreterList {
     return @($found)
 }
 
+function Test-ProgramAllowRule {
+    # An existing Allow replaces the plan only when it really admits this program inbound on a profile
+    # that covers Private, and is enabled: a Public-only Allow left the Private listener blocked.
+    param($Rule, [string]$Program)
+    if ([string]$Rule['Enabled'] -ne 'Yes') { return $false }
+    if ([string]$Rule['Action'] -ne 'Allow') { return $false }
+    if ([string]$Rule['Direction'] -ne 'In') { return $false }
+    if ((Get-RuleProgramPath -Rule $Rule) -ne $Program) { return $false }
+    $profiles = [string]$Rule['Profiles']
+    if (-not ($profiles -match 'Private' -or $profiles -match 'Any')) { return $false }
+    $protocol = [string]$Rule['Protocol']
+    if ($protocol -and $protocol -ne 'TCP' -and $protocol -ne 'Any') { return $false }
+    return $true
+}
+
 function Get-ProgramAllowPlan {
     # Card requirement: when no program-level rule exists for a deployment interpreter, create one. Windows
     # re-creates its own Block for python.exe/node.exe after a reboot, so an existing Block is flipped to
@@ -179,11 +200,7 @@ function Get-ProgramAllowPlan {
         if (-not (Test-Path -LiteralPath $program -PathType Leaf)) { continue }
         $seen = $false
         foreach ($rule in @($Rules)) {
-            $ruleProgram = Get-RuleProgramPath -Rule $rule
-            if (-not $ruleProgram) { continue }
-            if ($ruleProgram -ne $program) { continue }
-            $seen = $true
-            break
+            if (Test-ProgramAllowRule -Rule $rule -Program $program) { $seen = $true; break }
         }
         if (-not $seen) {
             [void]$allows.Add([pscustomobject]@{
@@ -254,10 +271,17 @@ function Get-FirewallPlan {
     }
 }
 
+function Get-AutostartWorkDir {
+    # The precheck and the registered task must resolve relative commands against the same directory,
+    # otherwise a dry-run reports configured for a file the task cannot find at run time.
+    if ($CodeRoot) { return $CodeRoot }
+    return (Get-Location).Path
+}
+
 function Resolve-AutostartProgram {
     # A tier is only 'configured' when its command starts with a program that actually exists; a command
     # pointing at a missing program used to report configured: true and then register a dead task.
-    param([string]$Command)
+    param([string]$Command, [string]$BaseDirectory)
     if (-not $Command) { return [pscustomobject]@{ program = ''; full = ''; ok = $false; reason = 'no command configured' } }
     $trimmed = $Command.Trim()
     $program = $trimmed
@@ -268,10 +292,14 @@ function Resolve-AutostartProgram {
         $space = $trimmed.IndexOf(' ')
         if ($space -gt 0) { $program = $trimmed.Substring(0, $space) }
     }
+    $rest = ''
+    if ($trimmed.StartsWith('"')) { if ($end -gt 1) { $rest = $trimmed.Substring($end + 1) } }
+    elseif ($trimmed.IndexOf(' ') -gt 0) { $rest = $trimmed.Substring($trimmed.IndexOf(' ')) }
+    if ($BaseDirectory -and -not [System.IO.Path]::IsPathRooted($program)) { $program = Join-Path $BaseDirectory $program }
     $full = ''
     try { $full = [System.IO.Path]::GetFullPath($program) } catch { return [pscustomobject]@{ program = $program; full = ''; ok = $false; reason = 'command does not start with a resolvable program path' } }
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return [pscustomobject]@{ program = $program; full = $full; ok = $false; reason = ('program not found: ' + $full) } }
-    return [pscustomobject]@{ program = $program; full = $full; ok = $true; reason = '' }
+    return [pscustomobject]@{ program = $program; full = $full; rest = $rest; ok = $true; reason = '' }
 }
 
 function Get-AutostartCommands {
@@ -290,14 +318,16 @@ function Get-AutostartCommands {
 function Get-AutostartPlan {
     $tasks = New-Object System.Collections.ArrayList
     $commands = Get-AutostartCommands
+    $workDir = Get-AutostartWorkDir
     foreach ($name in $AutostartTiers.Keys)
     {
         $level = $AutostartTiers[$name]
         $slug = (($name -replace '[^A-Za-z0-9]+','-').Trim('-')).ToLowerInvariant()
         $logFile = Join-Path $LogDir ($slug + '.out.log')
         $command = $commands[$name]
-        $resolved = Resolve-AutostartProgram -Command $command
-        $wrapper = if ($command) { 'cmd /c "' + $command + ' >> "' + $logFile + '" 2>&1"' } else { $null }
+        $resolved = Resolve-AutostartProgram -Command $command -BaseDirectory $workDir
+        $entry = if ($resolved.ok) { '"' + $resolved.full + '"' + $resolved.rest } else { $command }
+        $wrapper = if ($command) { 'cmd /c "' + $entry + ' >> "' + $logFile + '" 2>&1"' } else { $null }
         [void]$tasks.Add([pscustomobject]@{
             name                        = $name
             task_name                   = 'HASHI-' + $slug
@@ -308,8 +338,9 @@ function Get-AutostartPlan {
             disallow_start_if_batteries = $false
             stop_if_going_on_batteries  = $false
             wrapper                     = $wrapper
-            wrapper_command             = $command
+            wrapper_command             = $entry
             program                     = if ($resolved) { $resolved.full } else { '' }
+            working_directory           = $workDir
             problem                     = if ($resolved) { $resolved.reason } else { 'no command configured for this tier' }
             configured                  = [bool]($resolved -and $resolved.ok)
         })
@@ -424,7 +455,7 @@ function Invoke-Verify {
 
     # Peer evidence is required for a two-way LAN check; silence is not a pass.
     if (-not $PeerBaseUrl) {
-        [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail='no -PeerBaseUrl given; pass the peer instance URL to prove the reverse direction' })
+        [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='not_verified'; detail='no -PeerBaseUrl given; pass the peer instance URL to prove the reverse direction' })
     } else {
         $peerHost = ''
         try { $peerHost = ([uri]$PeerBaseUrl).Host } catch { $peerHost = '' }
@@ -432,30 +463,64 @@ function Invoke-Verify {
         try { $selfAddresses = @([System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) | ForEach-Object { $_.IPAddressToString }) } catch { $selfAddresses = @() }
         $peerIsSelf = ($peerHost -in @('127.0.0.1','localhost','::1')) -or ($selfAddresses -contains $peerHost)
         if ($peerIsSelf) {
-            [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail=('peer host ' + $peerHost + ' is this machine; a loopback /health probe proves no reverse LAN direction') })
+            [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='not_verified'; detail=('peer host ' + $peerHost + ' is this machine; a loopback /health probe proves no reverse LAN direction') })
         } elseif (-not $PeerApiToken) {
-            [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail='no -PeerApiToken given; /health alone cannot prove an authenticated reverse direction' })
+            [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='not_verified'; detail='no -PeerApiToken given; /health alone cannot prove an authenticated reverse direction' })
         } else {
         try {
             $peer = Invoke-WebRequest -Uri ($PeerBaseUrl.TrimEnd('/') + '/health') -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
             $peerId = ''
             try { $peerBody = $peer.Content | ConvertFrom-Json } catch { $peerBody = $null }
             if ($peerBody) { foreach ($key in @('instance_id','instance','hostname','host')) { if ($peerBody.$key) { $peerId = [string]$peerBody.$key; break } } }
-            if ([int]$peer.StatusCode -ne 200) { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='fail'; detail=('HTTP ' + [int]$peer.StatusCode) }) }
-            elseif (-not $peerId) { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail='peer answered HTTP 200 without identifying its instance' }) }
+            if ([int]$peer.StatusCode -ne 200) { [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='fail'; detail=('HTTP ' + [int]$peer.StatusCode) }) }
+            elseif (-not $peerId) { [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='not_verified'; detail='peer answered HTTP 200 without identifying its instance' }) }
             else {
-                $reverse = Invoke-RestMethod -Uri ($PeerBaseUrl.TrimEnd('/') + '/api/agents') -Headers @{ Authorization = ('Bearer ' + $PeerApiToken) } -TimeoutSec 5 -ErrorAction Stop
-                [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='pass'; detail=('HTTP 200 from peer ' + $peerId + ' with an authenticated agent list (reverse direction)') })
+                if (-not $PeerAgentUrl) {
+                    [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='not_verified'; detail='no -PeerAgentUrl given; the Agent API is a different endpoint from the Remote URL, so this probe is still one direction' })
+                } else {
+                    $agentBase = $PeerAgentUrl.TrimEnd('/')
+                    $reverse = Invoke-RestMethod -Uri ($agentBase + '/api/agents') -Headers @{ Authorization = ('Bearer ' + $PeerApiToken) } -TimeoutSec 5 -ErrorAction Stop
+                    $agentList = @()
+                    if ($reverse -is [System.Array]) { $agentList = @($reverse) } elseif ($reverse.agents) { $agentList = @($reverse.agents) }
+                    if ($agentList.Count -lt 1) {
+                        [void]$checks.Add([pscustomobject]@{ name='peer_agent_api'; status='fail'; detail='the peer agent endpoint answered but returned no agent list' })
+                    } else {
+                        [void]$checks.Add([pscustomobject]@{ name='peer_agent_api'; status='pass'; detail=('HTTP 200 from peer ' + $peerId + ' with ' + $agentList.Count + ' agents; same direction as the health probe') })
+                    }
+                }
             }
         } catch {
             $status = $null
             try { if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode } } catch { $status = $null }
-            if ($status -and $status -ge 400) { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='fail'; detail=('HTTP ' + $status) }) }
-            else { [void]$checks.Add([pscustomobject]@{ name='peer_lan_reachable'; status='not_verified'; detail=$_.Exception.Message }) }
+            if ($status -and $status -ge 400) { [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='fail'; detail=('HTTP ' + $status) }) }
+            else { [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='not_verified'; detail=$_.Exception.Message }) }
         }
         }
     }
 
+    # A probe from this host to the peer is one direction only; proof that the peer reaches back has to
+    # come from the peer itself. Without that receipt the reverse direction stays unverified.
+    if (-not $PeerReceiptFile) {
+        [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='not_verified'; detail='no -PeerReceiptFile given; the peer must report reaching this instance' })
+    } else {
+        try {
+            $receipt = Get-Content -LiteralPath $PeerReceiptFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $reached = [string]$receipt.reached_instance
+            $selfId = ''
+            try { $selfId = [string](Invoke-RestMethod -Uri ($BaseUrl.TrimEnd('/') + '/health') -TimeoutSec 5).instance_id } catch { $selfId = '' }
+            if (-not $reached) {
+                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail='receipt does not name the instance the peer reached' })
+            } elseif (-not $selfId) {
+                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='not_verified'; detail='could not read this instance id to compare the receipt against' })
+            } elseif ($reached -ne $selfId) {
+                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail=('receipt names ' + $reached + ' but this instance is ' + $selfId) })
+            } else {
+                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='pass'; detail=('peer ' + [string]$receipt.peer_instance + ' reported reaching ' + $reached) })
+            }
+        } catch {
+            [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail=('receipt unreadable: ' + $_.Exception.Message) })
+        }
+    }
     $failed = @($checks | Where-Object { $_.status -eq 'fail' })
     $unverified = @($checks | Where-Object { $_.status -eq 'not_verified' })
     $exitCode = 0
@@ -499,7 +564,7 @@ switch ($Action) {
                 throw ('refusing to register any task; fix every -CommandsFile entry first: ' + $why)
             }
             if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force -ErrorAction Stop | Out-Null }
-            $workDir = if ($CodeRoot) { $CodeRoot } else { (Get-Location).Path }
+            $workDir = Get-AutostartWorkDir
             $registered = New-Object System.Collections.ArrayList
             foreach ($task in $plan.tasks) {
                 $logFile = Join-Path $LogDir ($task.task_name + '.out.log')

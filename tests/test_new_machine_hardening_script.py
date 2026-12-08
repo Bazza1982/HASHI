@@ -256,7 +256,7 @@ class VerifyEvidenceTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         checks = {entry["name"]: entry for entry in payload["checks"]}
         self.assertEqual(checks["workbench_log_clean"]["status"], "not_verified")
-        self.assertEqual(checks["peer_lan_reachable"]["status"], "not_verified")
+        self.assertEqual(checks["peer_remote_health"]["status"], "not_verified")
         self.assertEqual(checks["api_agents_list"]["status"], "not_verified")
 
     def test_a_given_but_missing_log_is_a_failure(self):
@@ -450,6 +450,73 @@ class ReviewRoundThreeGuards(unittest.TestCase):
         self.assertEqual(len(plan["program_allows"]), 1)
         self.assertEqual(plan["program_allows"][0]["program"], interpreter)
 
+    def test_a_port_block_scoped_to_another_program_is_kept(self):
+        netsh = """\
+Rule Name:                            unrelated app block
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Private
+Protocol:                             TCP
+LocalPort:                            8766
+Program:                              C:\\Tools\\unrelated.exe
+Action:                               Block
+"""
+        plan = plan_from(netsh)
+        self.assertEqual(list(plan["deletes"]), [])
+        self.assertEqual([entry["name"] for entry in plan["ignored_blocks"]], ["unrelated app block"])
+
+    def test_a_public_only_allow_does_not_cover_the_private_listener(self):
+        interpreter = sys.executable
+        netsh = """\
+Rule Name:                            public only allow
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Public
+Protocol:                             TCP
+LocalPort:                            Any
+Program:                              {program}
+Action:                               Allow
+""".format(program=interpreter)
+        plan = plan_from(netsh, extra=["-CodeRoot", os.path.dirname(interpreter), "-InterpreterPaths", interpreter])
+        self.assertEqual(len(plan["program_allows"]), 1)
+        self.assertEqual(plan["program_allows"][0]["program"], interpreter)
+
+    def test_an_existing_private_allow_still_covers_the_listener(self):
+        interpreter = sys.executable
+        netsh = """\
+Rule Name:                            private allow
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Private, Domain
+Protocol:                             TCP
+LocalPort:                            Any
+Program:                              {program}
+Action:                               Allow
+""".format(program=interpreter)
+        plan = plan_from(netsh, extra=["-CodeRoot", os.path.dirname(interpreter), "-InterpreterPaths", interpreter])
+        self.assertEqual(list(plan["program_allows"]), [])
+
+
+    def test_the_precheck_and_the_task_use_the_same_entry_and_work_dir(self):
+        root = tempfile.mkdtemp(prefix="hashi-root-")
+        script = os.path.join(root, "fixture-start.cmd")
+        with open(script, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write("@echo off\n")
+        handle, path = tempfile.mkstemp(suffix=".json")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump({"HASHI": "./fixture-start.cmd"}, stream)
+            plan = plan_from("", action="autostart", extra=["-CommandsFile", path, "-CodeRoot", root])
+        finally:
+            os.unlink(path)
+        entry = {item["name"]: item for item in plan["tasks"]}["HASHI"]
+        self.assertTrue(entry["configured"])
+        self.assertIn(script, entry["wrapper_command"])
+        self.assertEqual(os.path.normcase(entry["working_directory"]), os.path.normcase(root))
+
 
 class _JsonHandler(BaseHTTPRequestHandler):
     agents_body = b"{}"
@@ -503,8 +570,21 @@ class VerifyHonestyTests(unittest.TestCase):
 
     def test_a_loopback_peer_is_not_accepted_as_the_reverse_direction(self):
         payload, checks = self._verify([], loopback_peer=True)
-        self.assertEqual(checks["peer_lan_reachable"]["status"], "not_verified")
-        self.assertIn("this machine", checks["peer_lan_reachable"]["detail"])
+        self.assertEqual(checks["peer_remote_health"]["status"], "not_verified")
+        self.assertIn("this machine", checks["peer_remote_health"]["detail"])
+
+    def test_a_peer_receipt_is_what_proves_the_reverse_direction(self):
+        _, without = self._verify([], loopback_peer=True)
+        self.assertEqual(without["peer_reverse_receipt"]["status"], "not_verified")
+        handle, path = tempfile.mkstemp(suffix=".json")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump({"peer_instance": "peer-x", "reached_instance": "self-instance"}, stream)
+            _, with_receipt = self._verify(["-PeerReceiptFile", path], loopback_peer=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(with_receipt["peer_reverse_receipt"]["status"], "pass")
+        self.assertIn("peer-x", with_receipt["peer_reverse_receipt"]["detail"])
 
     def test_a_residual_program_block_fails_the_firewall_check(self):
         root = os.path.join("C:" + os.sep, "Users", "x")
