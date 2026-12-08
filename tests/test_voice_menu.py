@@ -1214,8 +1214,8 @@ def test_simple_voice_chooser_offers_one_voice_per_everyday_language(
         button.callback_data
         for row in keyboard
         for button in row
-        if str(button.callback_data).startswith("voice:use:")
-    ] == [f"voice:use:{alias}" for alias in aliases]
+        if str(button.callback_data).startswith("voice:pick:")
+    ] == [f"voice:pick:{alias}" for alias in aliases]
     # No shortcut into the paginated catalogue: that stays in pro mode.
     assert all(
         str(button.callback_data) != "voice:view:voices"
@@ -1470,7 +1470,7 @@ async def test_a_simple_voice_choice_switches_to_tts_and_stays_in_the_simple_flo
         button
         for row in chooser
         for button in row
-        if str(button.callback_data).startswith("voice:use:")
+        if str(button.callback_data).startswith("voice:pick:")
     )
     chosen = _CallbackQuery(voice_button.callback_data)
     await runtime.callback_voice(
@@ -1495,3 +1495,94 @@ async def test_a_simple_voice_choice_switches_to_tts_and_stays_in_the_simple_flo
     await runtime.callback_voice(SimpleNamespace(callback_query=keep), SimpleNamespace())
     assert manager.get_reply_mode() == "native"
     assert keep.edits[0][0] == manager.voice_simple_menu_text()
+
+
+def _legacy_native_manager(tmp_path: Path, monkeypatch, voice: str = "ash") -> VoiceManager:
+    """A file written before ``resume_mode`` existed: native ash, no resume key."""
+
+    manager = _native_manager(tmp_path, monkeypatch, voice=voice)
+    payload = json.loads(manager.state_path.read_text(encoding="utf-8"))
+    payload.pop("resume_mode", None)
+    manager.state_path.write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_native_file_turns_back_on_native_after_the_simple_switch(
+    tmp_path, monkeypatch
+):
+    manager = _legacy_native_manager(tmp_path, monkeypatch)
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+    runtime._is_authorized_user = lambda _user_id: True
+    _prepare_runtime_for_fc(runtime, tmp_path)
+
+    # The pre-upgrade file names the effective mode only through native.mode.
+    assert manager.get_state().get("resume_mode") is None
+    assert manager.get_reply_mode() == "native"
+
+    off = _CallbackQuery("voice:mode:off")
+    await runtime.callback_voice(SimpleNamespace(callback_query=off), SimpleNamespace())
+    assert manager.get_reply_mode() == "off"
+
+    on = _CallbackQuery("voice:mode:on")
+    await runtime.callback_voice(SimpleNamespace(callback_query=on), SimpleNamespace())
+
+    assert manager.get_reply_mode() == "native"
+    assert manager.native_policy["voice"] == "ash"
+    assert "ash" in on.edits[0][0]
+
+
+@pytest.mark.asyncio
+async def test_an_old_catalogue_button_changes_the_preset_not_the_generation_mode(
+    tmp_path, monkeypatch
+):
+    manager = _native_manager(tmp_path, monkeypatch)
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+    runtime._is_authorized_user = lambda _user_id: True
+    _prepare_runtime_for_fc(runtime, tmp_path)
+
+    legacy = _CallbackQuery("voice:use:ecn")
+    await runtime.callback_voice(SimpleNamespace(callback_query=legacy), SimpleNamespace())
+
+    # Old menus only ever wrote the TTS preset; the native mode the user chose
+    # in pro mode must survive a tap on one of their buttons.
+    assert manager.get_active_preset_alias() == "ecn"
+    assert manager.get_reply_mode() == "native"
+    assert manager.native_policy["voice"] == "ash"
+    assert legacy.edits[0][0] == manager.voice_common_menu_text()
+
+
+@pytest.mark.asyncio
+async def test_a_stale_simple_choice_leaves_the_voice_and_the_mode_alone(
+    tmp_path, monkeypatch
+):
+    manager = _native_manager(tmp_path, monkeypatch)
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+    runtime._is_authorized_user = lambda _user_id: True
+    _prepare_runtime_for_fc(runtime, tmp_path)
+    before = manager.get_state()
+    before_alias = manager.get_active_preset_alias()
+
+    stale = _CallbackQuery("voice:pick:retired_alias")
+    await runtime.callback_voice(SimpleNamespace(callback_query=stale), SimpleNamespace())
+
+    assert stale.answers and stale.answers[0][1].get("show_alert") is True
+    assert "retired_alias" in str(stale.answers[0][0])
+    assert manager.get_reply_mode() == "native"
+    assert manager.native_policy["voice"] == "ash"
+    assert manager.get_active_preset_alias() == before_alias
+    after = manager.get_state()
+    for key in (
+        "provider",
+        "voice_name",
+        "provider_options",
+        "native",
+        "resume_mode",
+        "enabled",
+    ):
+        assert after.get(key) == before.get(key), key

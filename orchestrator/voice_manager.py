@@ -849,10 +849,21 @@ class VoiceManager:
             native = self._native_policy_from_state(state)
             target = normalized
             restoring = target == "on"
+            # The mode in effect before this callback. ``off`` rewrites
+            # ``native["mode"]`` below, so read it before we touch anything,
+            # and remember that voice state written before ``resume_mode``
+            # existed still names the mode the user had.
+            in_effect = str(native.get("mode") or "").strip().casefold()
+            if in_effect not in {"native", "tts"}:
+                in_effect = ""
             if restoring:
                 target = str(state.get("resume_mode") or "").strip().casefold()
                 if target not in {"native", "tts"}:
-                    target = "tts"
+                    target = in_effect or "tts"
+            if target == "off" and in_effect:
+                # Saving the effective mode before closing is what lets the
+                # simple switch turn voice back on the way it was left.
+                state["resume_mode"] = in_effect
             if target == "native" and (
                 not restoring
                 or not (native.get("provider") and native.get("model"))
@@ -1622,7 +1633,9 @@ class VoiceManager:
             )
         return "\n".join(lines) + "\n"
 
-    def apply_voice_preset(self, alias: str) -> str:
+    def _validated_preset(self, alias: str) -> dict:
+        """The catalogue payload for ``alias``; unknown and unready rows refuse."""
+
         preset = self._preset_payload(alias)
         if not preset:
             raise RuntimeError(f"Unknown voice preset: {alias}. Use /voice voices.")
@@ -1631,11 +1644,39 @@ class VoiceManager:
             service["adapter"] == "piper"
             and not Path(preset["voice_name"]).exists()
         ):
-            raise RuntimeError(f"Voice preset {alias} is not ready on disk: {preset['voice_name']}")
+            raise RuntimeError(
+                f"Voice preset {alias} is not ready on disk: {preset['voice_name']}"
+            )
+        return preset
+
+    def apply_voice_preset(self, alias: str) -> str:
+        preset = self._validated_preset(alias)
         def mutate(state: dict) -> None:
             state["provider"] = preset["provider"]
             state["voice_name"] = preset["voice_name"]
             state["provider_options"] = dict(preset.get("provider_options") or {})
+
+        self._update(mutate)
+        return f"Voice preset set to {alias}: {preset['label']}."
+
+    def apply_simple_voice(self, alias: str) -> str:
+        """Everyday voice from the simple chooser: preset and mode land together.
+
+        The preset is validated before the single atomic write, so a stale
+        callback leaves the current voice and the generation mode untouched.
+        """
+
+        preset = self._validated_preset(alias)
+
+        def mutate(state: dict) -> None:
+            state["provider"] = preset["provider"]
+            state["voice_name"] = preset["voice_name"]
+            state["provider_options"] = dict(preset.get("provider_options") or {})
+            native = self._native_policy_from_state(state)
+            native["mode"] = "tts"
+            state["native"] = native
+            state["resume_mode"] = "tts"
+            state["enabled"] = True
 
         self._update(mutate)
         return f"Voice preset set to {alias}: {preset['label']}."

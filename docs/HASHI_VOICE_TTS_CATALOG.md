@@ -127,8 +127,19 @@ mode to text + TTS. The simple button and the chooser hint say so before the tap
 and while native audio is in effect the chooser keeps a "keep native audio" choice
 that returns without changing anything. A simple selection stays in the simple
 chooser; the paginated catalogue is reachable only through pro mode. The simple
-on/off switch records the generation mode last chosen (native or TTS) and turns
-voice back on in that same mode instead of resetting it to TTS.
+on/off switch records the generation mode in effect before switching off (native or
+TTS, including voice state written before the resume field existed) and turns voice
+back on in that same mode instead of resetting it to TTS.
+
+Simple chooser buttons carry their own `voice:pick:<alias>` callback, so a selection
+made in the new flow is unambiguous. That callback validates the preset first and
+then writes the voice and the TTS mode in one atomic update: a stale or retired
+alias reports the error and leaves the current voice and generation mode untouched.
+
+The paginated catalogue (pro mode and pre-upgrade messages) keeps the legacy
+`voice:use:<alias>` callback, which only persists the TTS preset; the generation
+mode chosen in pro mode stands, so an old catalogue button never silently switches
+a native session to TTS.
 
 Controls shared by both views carry a `:pro` mark on their callback so an action
 replies in the view it came from; older untagged callbacks still open the simple

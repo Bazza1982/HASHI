@@ -5320,7 +5320,7 @@ class FlexibleAgentRuntime:
                             self.voice_manager.voice_preset_menu_label(alias),
                             alias == active_alias and mode != "native",
                         ),
-                        callback_data=f"voice:use:{alias}",
+                        callback_data=f"voice:pick:{alias}",
                     )
                 ]
                 for _language, alias in self.voice_manager.common_voice_aliases()
@@ -6196,18 +6196,20 @@ class FlexibleAgentRuntime:
                 message = self.voice_manager.set_reply_mode(
                     "tts" if value == "on" else "off"
                 )
+            elif action == "pick":
+                # The everyday chooser carries its own callback source, so a
+                # selection made here is unambiguously the new simple flow.
+                # The preset is validated before the single atomic write: a
+                # stale alias changes neither the voice nor the mode.
+                message = self.voice_manager.apply_simple_voice(value)
+                render_view = "common"
+                preview_preset = value
             elif action == "use":
-                simple_flow = not marked_pro
-                if simple_flow and self.voice_manager.get_reply_mode() != "tts":
-                    # The everyday voices are TTS voices; the simple button and
-                    # the chooser hint announce this switch before the tap.
-                    self.voice_manager.set_reply_mode("tts")
+                # Legacy (untagged) and pro catalogue buttons keep their own
+                # persistence semantics: only the TTS preset changes, so the
+                # generation mode chosen in pro mode stands.
                 message = self.voice_manager.apply_voice_preset(value)
-                if simple_flow:
-                    # A simple selection ends in the simple chooser; the full
-                    # catalogue is only reachable through pro mode.
-                    render_view = "common"
-                else:
+                if marked_pro:
                     aliases = [
                         alias
                         for alias, _preset, availability in self.voice_manager.get_voice_presets()
@@ -6218,6 +6220,10 @@ class FlexibleAgentRuntime:
                     except ValueError:
                         page = 0
                     render_view = f"pro:voices:{page}"
+                else:
+                    # Untagged callbacks from already-open older menus resolve
+                    # to the simple chooser.
+                    render_view = "common"
                 preview_preset = value
         except Exception as e:
             if action == "manual":
