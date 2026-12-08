@@ -1317,7 +1317,7 @@ class SupervisionService:
             label = str(clean.get("event") or clean.get("kind") or kind)[:40]
             # When the report *happened* versus when it landed: a replayed
             # offline report belongs to the day it occurred, not to today.
-            occurred = clean.get("occurred_at_epoch")
+            occurred = payload.get("occurred_at_epoch")
             if type(occurred) is not int:
                 occurred = int(now)
             doc["received"] = (
@@ -2452,7 +2452,7 @@ class SupervisionService:
         """
 
         entry = supervision_privacy.queue_entry(
-            report_id, kind, payload, level, self._clock()
+            report_id, kind, payload, level, self._clock(), allow_snippet=allow_snippet
         )
 
         def mutate(doc: ConfigDocument) -> dict[str, Any]:
@@ -2460,22 +2460,26 @@ class SupervisionService:
             # that produced this entry: a pairing can end, a switch can be
             # turned off and a level can drop between the two.
             if doc["role"] != ROLE_MANAGED or not doc["administrator"]:
-                return {"depth": 0}
+                return 0
             if not doc["switches"].get("supervision"):
-                return {"depth": 0}
+                return 0
             if pairing and str((doc["administrator"] or {}).get("endpoint") or "") != pairing:
                 # Generated under a pairing that has since been replaced: the
                 # report belongs to the old administrator, not this queue.
-                return {"depth": 0}
+                return 0
             if supervision_privacy.more_detailed_than(
                 level, supervision_privacy.normalise_level(doc.get("level"))
             ):
                 # A downgrade landed first; a richer report must not wait.
-                return {"depth": 0}
+                return 0
+            administrator = doc["administrator"] or {}
+            entry["pairing"] = str(administrator.get("endpoint") or "")
+            entry["pairing_stamp"] = str(administrator.get("paired_at") or "")
             doc["queue"] = supervision_privacy.enqueue(doc["queue"], entry)
             return {"depth": len(doc["queue"])}
 
-        return int(self.store.transaction(self.instance, mutate).get("depth") or 0)
+        result = self.store.transaction(self.instance, mutate)
+        return int(result.get("depth") or 0) if isinstance(result, dict) else int(result)
 
     def _may_still_send(
         self,
@@ -2499,6 +2503,10 @@ class SupervisionService:
         if str(administrator.get("endpoint") or "") != endpoint:
             # Re-paired with a different administrator: the queue belongs to
             # the old pairing.
+            return False
+        stamp = str(item.get("pairing_stamp") or "")
+        if stamp and stamp != str(administrator.get("paired_at") or ""):
+            # Same address, new pairing: the entry belongs to the old one.
             return False
         if not current["switches"].get("supervision"):
             return False
@@ -2549,9 +2557,21 @@ class SupervisionService:
         report_id = str(item.get("report_id") or "")
 
         def mutate(current: ConfigDocument) -> dict[str, Any]:
+            current_queue = list(current.get("queue") or [])
+            position = 0
+            for index, entry in enumerate(current_queue):
+                if str(entry.get("report_id") or "") == report_id:
+                    position = index
+                    break
+            else:
+                position = -1
+            if position < 0:
+                # Another commit already took or cleared this report: claiming
+                # it again would post the same report twice.
+                return {"claimed": False, "dead": False, "missing": True}
             queue = [
                 entry
-                for entry in (current.get("queue") or [])
+                for entry in current_queue
                 if str(entry.get("report_id") or "") != report_id
             ]
             if not self._may_still_send(item, endpoint, level, current=current):
@@ -2562,20 +2582,33 @@ class SupervisionService:
                     current["queue"] = queue
                 return {"claimed": False, "dead": dead}
             current["queue"] = queue
-            return {"claimed": True, "dead": False}
+            return {"claimed": True, "dead": False, "position": position}
 
         return self.store.transaction(self.instance, mutate)
 
-    def _requeue_for_send(self, item: Mapping[str, Any]) -> None:
-        """Put a claimed entry back when the post did not leave the machine."""
+    def _requeue_for_send(
+        self, item: Mapping[str, Any], endpoint: str, level: str, position: int = -1
+    ) -> None:
+        """Put a claimed entry back when the post did not leave the machine.
+
+        The same constraints the claim applied are re-read in the commit that
+        re-adds the entry: a revocation that landed during the post must not be
+        undone by putting the report back, and a report cleared from the queue
+        by that revocation must stay cleared.
+        """
 
         report_id = str(item.get("report_id") or "")
 
         def mutate(current: ConfigDocument) -> dict[str, Any]:
             queue = list(current.get("queue") or [])
+            if not self._may_still_send(item, endpoint, level, current=current):
+                return {"requeued": False}
             if any(str(entry.get("report_id") or "") == report_id for entry in queue):
                 return {"requeued": False}
-            queue.append(dict(item))
+            if 0 <= position <= len(queue):
+                queue.insert(position, dict(item))
+            else:
+                queue.append(dict(item))
             current["queue"] = queue
             return {"requeued": True}
 
@@ -2636,7 +2669,7 @@ class SupervisionService:
                 )
             except SupervisionError as exc:
                 # Stops here; everything not delivered stays queued in order.
-                self._requeue_for_send(item)
+                self._requeue_for_send(item, endpoint, level, int(claim.get("position") or -1))
                 blocked = exc.code
                 break
             if status == 200 and reply.get("ok"):
@@ -2646,7 +2679,7 @@ class SupervisionService:
                 # Permanently refused: keeping it would block the queue forever.
                 refused.append(str(item["report_id"]))
                 continue
-            self._requeue_for_send(item)
+            self._requeue_for_send(item, endpoint, level, int(claim.get("position") or -1))
             blocked = str(reply.get("error") or "report_rejected")
             break
 
