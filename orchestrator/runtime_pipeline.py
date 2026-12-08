@@ -3712,6 +3712,45 @@ async def handle_empty_success_response(runtime, item) -> None:
     )
 
 
+ONE_WAY_SILENT_COMPLETION_STOP_REASON = "oneway_silent_completion"
+
+
+def oneway_silent_completion_response(item: Any, response: Any) -> Any | None:
+    """Return a silent-success response for a one-way notice that answered nothing.
+
+    A one-way HChat notice tells the model not to answer, so an authoritative
+    completion with no text is the expected terminal state, not an upstream
+    empty response.  The provider has to say so itself (``completion_without_content``
+    on the failure) and the request has to carry the ``no_reply`` policy; every
+    other empty completion, and every real upstream failure, keeps its failure.
+    """
+
+    if bool(getattr(response, "is_success", False)):
+        return None
+    if str(getattr(response, "error_code", "") or "") != "PROVIDER_EMPTY_RESPONSE":
+        return None
+    metadata = getattr(response, "stream_metadata", None)
+    if not isinstance(metadata, Mapping) or metadata.get("completion_without_content") is not True:
+        return None
+    from orchestrator.hchat_reply_policy import REPLY_POLICY_NO_REPLY, inbound_reply_policy
+
+    if inbound_reply_policy(getattr(item, "request_metadata", None)) != REPLY_POLICY_NO_REPLY:
+        return None
+    settled = copy.copy(response)
+    settled.is_success = True
+    settled.error = None
+    settled.error_code = None
+    settled.error_retryable = False
+    settled.http_status = None
+    settled.stop_reason = ONE_WAY_SILENT_COMPLETION_STOP_REASON
+    settled.stream_metadata = {
+        **dict(metadata),
+        "oneway_silent_completion": True,
+        "completion_without_content": True,
+    }
+    return settled
+
+
 def is_shadow_inbox_delivery(response: Any) -> bool:
     """Return whether a successful response is a silent shadow-inbox hand-off."""
     return str(getattr(response, "stop_reason", "") or "") == "shadow_inbox_delivered"
@@ -3744,6 +3783,38 @@ async def handle_shadow_inbox_delivery(runtime, item, response=None) -> None:
             # Keep the Run terminal state successful without publishing a
             # chat bubble; the inbox file is the receipt.
             "shadow_inbox_delivered": True,
+        },
+    )
+
+
+async def handle_oneway_silent_completion(runtime, item, response) -> None:
+    """Settle a one-way notice silently: no answer was requested or given."""
+
+    from orchestrator import runtime_cancel
+
+    if not await runtime_cancel.claim_final_result(runtime, item):
+        await runtime_cancel.finish_queued_request(
+            runtime, item, error="Cancelled before final delivery"
+        )
+        return
+    await runtime_delivery_order.wait_for_turn(runtime, item.request_id)
+    runtime._mark_success()
+    runtime._log_maintenance(item, "oneway_silent_completion")
+    await runtime._notify_request_listeners(
+        item.request_id,
+        {
+            "request_id": item.request_id,
+            "success": True,
+            "text": None,
+            "source": item.source,
+            "summary": item.summary,
+            # The notice asked for no answer; keep the Run terminal state
+            # successful without publishing a bubble or a fault report.
+            "oneway_silent_completion": True,
+            # Staying silent must not erase what the turn actually did:
+            # a one-way notice can still run Tools, so carry the
+            # provider's own counts into the terminal diagnostics.
+            **backend_diagnostic_fields(response),
         },
     )
 

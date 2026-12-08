@@ -773,6 +773,16 @@ async def _process_single_item(runtime: Any, item: Any) -> None:
             await runtime_pipeline.handle_shadow_inbox_delivery(
                 runtime, item, response
             )
+        elif (
+            silent_completion
+            := runtime_pipeline.oneway_silent_completion_response(item, response)
+        ) is not None:
+            # A one-way HChat notice finished its work and answered nothing, as
+            # it was told to; silence is the receipt, not an empty provider
+            # response, so no error bubble and no automatic fault report.
+            await runtime_pipeline.handle_oneway_silent_completion(
+                runtime, item, silent_completion
+            )
         elif response.is_success and not has_deliverable_content:
             runtime._notify_right_brain_interrupted(
                 item,

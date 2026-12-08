@@ -13311,6 +13311,18 @@ class FlexibleAgentRuntime:
                     f"(total_s={total_s:.2f}, chunks={chunk_count}, send_s={send_elapsed_s:.2f})"
                 )
             else:
+                silent_completion = runtime_pipeline.oneway_silent_completion_response(
+                    item, response
+                )
+                if silent_completion is not None:
+                    # A one-way HChat notice finished its work and answered
+                    # nothing, as it was told to; settle it as silence.
+                    receipt_response = silent_completion
+                    receipt_disposition = "oneway_silent_completion"
+                    await runtime_pipeline.handle_oneway_silent_completion(
+                        self, item, silent_completion
+                    )
+                    return
                 err_msg = response.error or "Unknown error"
                 failure_fields = runtime_pipeline.backend_failure_fields(response)
                 receipt_error = err_msg
