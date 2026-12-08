@@ -499,6 +499,19 @@ class DesktopController:
             # the next small change is still a delta instead of a keyframe.
             if not baseline: return None
             with self.guard:
+                # A capture taken while the view was changing must not resurrect the
+                # frame of the monitor we left, so re-check at commit time as well.
+                if self.sessions.get(session_id) is not sess:
+                    raise DesktopError("desktop_session_expired", 410)
+                if view_revision != sess.view_revision:
+                    raise DesktopError("desktop_view_changed", 409)
+                # A still picture keeps its confirmed frame id, so the input path has
+                # to keep seeing that frame as fresh: refresh the history record, not
+                # only the capture clock, or a click three seconds into a static
+                # picture is refused as desktop_stale_frame.
+                sess.frame_history[baseline] = (capture_at, rect, view_revision, display_regions)
+                sess.frame_history.move_to_end(baseline)
+                while len(sess.frame_history) > 8: sess.frame_history.popitem(last=False)
                 sess.last_capture = capture_at
                 sess.last_profile = refresh_profile
                 sess.last_frame_bytes = 0
@@ -517,15 +530,23 @@ class DesktopController:
         if not entries or len(body) > MAX_FRAME_BYTES: return None
         # Only a frame that is known to be sendable becomes the baseline the next
         # frame is diffed against.
-        sess.tile_raw, sess.tile_size = current, size
-        sess.frames += 1
-        frame_id = f"frame-{view_revision}-{sess.frames}"
-        meta = {"protocol_version": 1, "frame_id": frame_id,
-                "view_revision": view_revision, "display_revision": sess.display_revision,
-                "display_ids": display_ids, "width": size[0], "height": size[1],
-                "rect": rect, "encoding": kind, "patches": entries,
-                "payload_length": len(body), "age_ms": round((self.clock() - capture_at) * 1000)}
         with self.guard:
+            # Encoding the tiles takes long enough for a monitor switch to land, and a
+            # capture of the monitor we left must never be published as the new view's
+            # frame. Re-run the session and view check the classic branch performs
+            # right before it commits, then write the baseline and the history.
+            if self.sessions.get(session_id) is not sess:
+                raise DesktopError("desktop_session_expired", 410)
+            if view_revision != sess.view_revision:
+                raise DesktopError("desktop_view_changed", 409)
+            sess.tile_raw, sess.tile_size = current, size
+            sess.frames += 1
+            frame_id = f"frame-{view_revision}-{sess.frames}"
+            meta = {"protocol_version": 1, "frame_id": frame_id,
+                    "view_revision": view_revision, "display_revision": sess.display_revision,
+                    "display_ids": display_ids, "width": size[0], "height": size[1],
+                    "rect": rect, "encoding": kind, "patches": entries,
+                    "payload_length": len(body), "age_ms": round((self.clock() - capture_at) * 1000)}
             sess.last_capture = capture_at
             sess.last_profile = refresh_profile
             sess.last_frame_bytes = len(body) if after != frame_id else 0

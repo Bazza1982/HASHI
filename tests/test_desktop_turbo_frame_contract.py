@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 from PIL import Image
@@ -40,6 +41,7 @@ class ScaledDesktop:
     """Two 1920x1080 monitors whose captures follow the requested fit size."""
 
     def __init__(self):
+        self.inputs = []
         self.rows = [
             {"id": "monitor-a", "x": 0, "y": 0, "width": 1920, "height": 1080, "primary": True},
             {"id": "monitor-b", "x": 1920, "y": 0, "width": 1920, "height": 1080, "primary": False},
@@ -63,6 +65,9 @@ class ScaledDesktop:
         for (left, top), colour in self.marks.items():
             image.paste(colour, (left, top, min(width, left + 8), min(height, top + 8)))
         return image
+
+    def inject(self, event):
+        self.inputs.append(dict(event))
 
     def cursor(self):
         return None
@@ -181,6 +186,77 @@ class TurboFrameContract(unittest.TestCase):
         third = self.frame(engine_mode="turbo_tiles", after_frame=second["meta"]["frame_id"])
         self.assertEqual(third["meta"]["encoding"], "tiles")
         self.assertEqual(third["meta"]["view_revision"], second["meta"]["view_revision"])
+
+    def test_a_view_switch_during_the_encode_is_never_published(self):
+        first = self.frame(engine_mode="turbo_tiles")
+        self.assertEqual(first["meta"]["encoding"], "keyframe")
+        history = dict(self.controller.sessions[SESSION].frame_history)
+
+        entered, release = threading.Event(), threading.Event()
+        original = session_module.jpeg_bytes
+
+        def slow_jpeg(image, **kwargs):
+            entered.set()
+            release.wait(5)
+            return original(image, **kwargs)
+
+        outcome = {}
+        session_module.jpeg_bytes = slow_jpeg
+        try:
+            self.native.marks[(9, 9)] = (0, 250, 0)
+
+            def encode():
+                try:
+                    outcome["frame"] = self.frame(
+                        engine_mode="turbo_tiles", after_frame=first["meta"]["frame_id"])
+                except session_module.DesktopError as error:
+                    outcome["error"] = error.code
+
+            worker = threading.Thread(target=encode)
+            worker.start()
+            self.assertTrue(entered.wait(5), "the JPEG encode was never entered")
+            # The desktop switches to the other monitor while the encode runs.
+            self.controller.sessions[SESSION].view_revision = "view-two"
+            release.set()
+            worker.join(5)
+        finally:
+            session_module.jpeg_bytes = original
+
+        self.assertEqual(outcome.get("error"), "desktop_view_changed")
+        self.assertNotIn("frame", outcome)
+        # The picture of the monitor we left never enters the new view's history.
+        self.assertEqual(dict(self.controller.sessions[SESSION].frame_history), history)
+
+    def test_a_static_picture_still_accepts_a_click_after_several_seconds(self):
+        now = [self.controller.clock()]
+        self.controller.clock = lambda: now[0]
+
+        # The first frame discovers the view (and releases a fresh lease), so the
+        # lease is taken once the picture is on screen, as the client does.
+        first = self.frame(engine_mode="turbo_tiles")
+        frame_id = first["meta"]["frame_id"]
+        self.assertEqual(first["meta"]["encoding"], "keyframe")
+        self.controller.lock_factory = threading.Lock
+        self.controller.handle(
+            "desktop_control", {"mode": "acquire", "lease_id": "lease-1"}, "tester", SESSION)
+
+        held = first
+        for step in range(4):
+            now[0] += 1.0
+            held = self.frame(engine_mode="turbo_tiles", after_frame=frame_id)
+            self.assertEqual(held["meta"]["encoding"], "unchanged")
+            self.assertEqual(held["meta"]["frame_id"], frame_id)
+            # The client heartbeats the lease with every refresh it sends.
+            self.controller.handle(
+                "desktop_control", {"mode": "heartbeat", "lease_id": "lease-1"}, "tester", SESSION)
+
+        receipt = self.controller.handle("desktop_input", {
+            "lease_id": "lease-1",
+            "event": {"seq": 1, "kind": "down", "x": 0.5, "y": 0.5, "button": "left",
+                      "frame_id": frame_id, "view_revision": held["meta"]["view_revision"]},
+        }, "tester", SESSION)
+        self.assertTrue(receipt["injected"])
+        self.assertEqual(self.native.inputs[-1]["kind"], "down")
 
     def _decode_with_workbench(self, results):
         node = _node_binary()
