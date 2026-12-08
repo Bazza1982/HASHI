@@ -2845,12 +2845,38 @@ class SupervisionApi:
         except SupervisionError as exc:
             return self.error_response(exc)
 
+    #: A caller may ask for its own window, but only inside these bounds.
+    SUMMARY_WINDOW_MIN_SECONDS = 60
+    SUMMARY_WINDOW_MAX_SECONDS = 30 * 24 * 60 * 60
+
+    def _summary_window(self, request) -> int | None:
+        """Read the caller's window; None keeps the daily default."""
+
+        raw = str(request.query.get("window") or "").strip()
+        if not raw:
+            return None
+        try:
+            seconds = int(raw)
+        except (TypeError, ValueError):
+            raise SupervisionError(
+                "invalid_window", "window has to be a whole number of seconds", status=400
+            ) from None
+        if not (self.SUMMARY_WINDOW_MIN_SECONDS <= seconds <= self.SUMMARY_WINDOW_MAX_SECONDS):
+            raise SupervisionError(
+                "invalid_window",
+                "window has to be between %d and %d seconds"
+                % (self.SUMMARY_WINDOW_MIN_SECONDS, self.SUMMARY_WINDOW_MAX_SECONDS),
+                status=400,
+            )
+        return seconds
+
     async def handle_summary(self, request):
         from aiohttp import web
 
         try:
             self._owner(request)
-            result = await asyncio_to_thread(self.service.summary)
+            window = self._summary_window(request)
+            result = await asyncio_to_thread(self.service.summary, window)
             return web.json_response(result)
         except SupervisionError as exc:
             return self.error_response(exc)
