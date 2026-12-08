@@ -147,7 +147,10 @@ def target_identity(binding: dict | None = None) -> str:
 
     if not isinstance(binding, dict):
         return ""
-    for key in ("instance_id", "device_id", "host", "address"):
+    # Most specific first: a binding that names both an instance and a device
+    # must be keyed by the device, otherwise every desktop target of one
+    # instance resolves to the same endpoint entry and shares its address.
+    for key in ("device_id", "instance_id", "host", "address"):
         value = binding.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
@@ -155,8 +158,13 @@ def target_identity(binding: dict | None = None) -> str:
 
 
 def _literal_host(url: str) -> str:
-    parsed = urlsplit(url)
-    if parsed.scheme != "wss" or not parsed.hostname:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        # A malformed endpoint (an unclosed IPv6 bracket, a bad port) must fall
+        # back like any other unusable entry instead of escaping as a 500.
+        parsed = None
+    if parsed is None or parsed.scheme != "wss" or not parsed.hostname:
         raise LanDirectError(
             "lan_direct_wss_unconfigured",
             "no TLS endpoint is configured for direct desktop",

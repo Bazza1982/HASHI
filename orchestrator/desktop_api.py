@@ -16,6 +16,7 @@ from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
 from orchestrator.desktop_lan_direct import (LAN_DIRECT_ENGINE_MODES, STREAM_PATH, LanDirectError, LanDirectPolicy, admit as admit_lan_direct, binding_key,
+    target_endpoint,
     target_identity,
     verify as verify_lan_direct,
                                                negotiate as negotiate_lan_direct)
@@ -96,6 +97,24 @@ def _trusted_proxies(api) -> set[str]:
         or ""
     )
     return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _lan_target_addresses(api, record) -> list:
+    """LAN basis for redemption: the target endpoint's host, as negotiation used.
+
+    Issuance decided membership from the address the session's *target* was
+    announced on; redemption used to ask the API machine's own addresses, so a
+    client that sits with the target but not with this box was refused.  Both
+    ends now resolve the same host.
+    """
+
+    try:
+        _endpoint, host = target_endpoint(
+            _lan_endpoints(api), target_identity(record.binding)
+        )
+        return [host]
+    except Exception:  # noqa: BLE001 - fall back to the local view, never fail closed here
+        return list(getattr(api, "lan_direct_addresses", None) or [])
 
 
 def _lan_endpoints(api) -> dict:
@@ -669,7 +688,7 @@ def register_desktop_api(api):
                 lan_direct, token=token, session_id=session_id,
                 target=binding_key(record.binding),
                 peer=peer,
-                addresses=getattr(api, "lan_direct_addresses", None),
+                addresses=_lan_target_addresses(api, record),
             )
         except LanDirectError as failure:
             status = 503 if failure.code == "lan_direct_capacity" else 401
