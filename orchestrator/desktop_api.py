@@ -285,11 +285,13 @@ class DesktopSessionService:
         return {"kind": "file", "name": name, "bytes": sent, "auto_paste": paste}
 
     async def clipboard_pull(self, owner, body):
-        """Read-only clipboard read; the session must exist, no lease is taken."""
-        b = fields(body, {"session_id", "client_id"}, {"session_id", "client_id"})
+        """Read the remote clipboard; the control lease gates it like any input."""
+        b = fields(body, {"session_id", "client_id", "lease_id"},
+                   {"session_id", "client_id", "lease_id"})
         sid, record = self._record(owner, identifier(b["client_id"], "client"), b["session_id"])
         return await self.broker().invoke_desktop(record.binding, actor_id=owner, session_id=sid,
-                                                  operation="desktop_clipboard_pull", args={})
+                                                  operation="desktop_clipboard_pull",
+                                                  args={"lease_id": identifier(b["lease_id"], "lease")})
 
     async def close(self):
         records, self.sessions = self.sessions, {}

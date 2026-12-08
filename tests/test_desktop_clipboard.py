@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import io
+import struct
 import time
 from types import SimpleNamespace
 
@@ -207,6 +208,22 @@ def test_a_broken_upload_never_leaves_a_file_behind(desktop, monkeypatch):
                           "owner-a", "session-a")
 
 
+def test_an_abandoned_upload_is_reclaimed_without_a_new_one(desktop):
+    """A dropped transfer is reclaimed by the periodic sweep, not by the next upload."""
+    controller, _native, _clipboard, now, _tmp = desktop
+    control(controller)
+    controller.handle("desktop_clipboard_file",
+                      {"upload_id": "up-abandoned", "name": "big.bin", "index": 0,
+                       "data_base64": base64.b64encode(b"half").decode(), "lease_id": "lease-a"},
+                      "owner-a", "session-a")
+    staged = controller.uploads["up-abandoned"]["directory"]
+    assert staged.exists()
+    now[0] += 601.0  # past CLIPBOARD_UPLOAD_TTL, and no further chunk arrives
+    controller.expire()
+    assert controller.uploads == {}
+    assert not staged.exists()
+
+
 @pytest.mark.parametrize("name", ["../escape.bin", "sub/dir.bin", "sub\\dir.bin", "CON", "trailing."])
 def test_a_dangerous_file_name_never_leaves_the_transfer_folder(desktop, name):
     controller, _native, clipboard, _now, tmp_path = desktop
@@ -236,10 +253,29 @@ def test_a_second_file_with_the_same_name_does_not_overwrite(desktop):
 
 def test_pull_returns_what_the_remote_clipboard_holds(desktop):
     controller, _native, clipboard, _now, _tmp = desktop
+    control(controller)
     clipboard.reading = {"kind": "text", "text": "from the remote"}
-    assert controller.handle("desktop_clipboard_pull", {}, "owner-a", "session-a") == clipboard.reading
+    assert controller.handle("desktop_clipboard_pull", {"lease_id": "lease-a"},
+                             "owner-a", "session-a") == clipboard.reading
     clipboard.reading = {"kind": "files", "files": ["a.txt"]}
-    assert controller.handle("desktop_clipboard_pull", {}, "owner-a", "session-a")["files"] == ["a.txt"]
+    assert controller.handle("desktop_clipboard_pull", {"lease_id": "lease-a"},
+                             "owner-a", "session-a")["files"] == ["a.txt"]
+
+
+def test_a_pull_needs_the_active_control_lease(desktop):
+    """The whiteboard binds clipboard reads to the same lease as remote input."""
+    controller, _native, clipboard, now, _tmp = desktop
+    clipboard.reading = {"kind": "text", "text": "private"}
+    with pytest.raises(DesktopError, match="desktop_control_expired"):
+        controller.handle("desktop_clipboard_pull", {"lease_id": "lease-a"}, "owner-a", "session-a")
+    control(controller)
+    assert controller.handle("desktop_clipboard_pull", {"lease_id": "lease-a"},
+                             "owner-a", "session-a")["text"] == "private"
+    with pytest.raises(DesktopError, match="desktop_control_expired"):
+        controller.handle("desktop_clipboard_pull", {"lease_id": "lease-b"}, "owner-a", "session-a")
+    now[0] += 31.0  # past CONTROL_TTL
+    with pytest.raises(DesktopError, match="desktop_control_expired"):
+        controller.handle("desktop_clipboard_pull", {"lease_id": "lease-a"}, "owner-a", "session-a")
 
 
 # --- Pure payload helpers (no Windows) -----------------------------------
@@ -264,11 +300,82 @@ def test_dib_round_trip_preserves_pixels():
         clipboard_bridge.dib_bytes(b"not a picture")
 
 
+def test_a_bitfields_bitmap_is_decoded_from_its_masks():
+    """A 40-byte BI_BITFIELDS header carries its masks before the pixels."""
+    header = clipboard_bridge.BITMAPINFOHEADER
+    masks = clipboard_bridge.CHANNEL_MASKS
+    dib = (header.pack(40, 1, 1, 1, 32, 3, 4, 0, 0, 0, 0)
+           + masks.pack(0x00FF0000, 0x0000FF00, 0x000000FF) + bytes([51, 34, 17, 0]))
+    png, width, height = clipboard_bridge.png_from_dib(dib)
+    assert (width, height) == (1, 1)
+    with Image.open(io.BytesIO(png)) as image:
+        assert image.convert("RGB").getpixel((0, 0)) == (17, 34, 51)
+    # The masks, not an assumption, decide the channel order.
+    swapped = (header.pack(40, 1, 1, 1, 32, 3, 4, 0, 0, 0, 0)
+               + masks.pack(0x000000FF, 0x0000FF00, 0x00FF0000) + bytes([17, 34, 51, 0]))
+    png, _width, _height = clipboard_bridge.png_from_dib(swapped)
+    with Image.open(io.BytesIO(png)) as image:
+        assert image.convert("RGB").getpixel((0, 0)) == (17, 34, 51)
+    # Sub-byte masks (10-bit HDR) are refused instead of being mis-read.
+    narrow = (header.pack(40, 1, 1, 1, 32, 3, 4, 0, 0, 0, 0)
+              + masks.pack(0x3FF00000, 0x000FFC00, 0x000003FF) + bytes(4))
+    with pytest.raises(DesktopError, match="desktop_clipboard_failed"):
+        clipboard_bridge.png_from_dib(narrow)
+
+
 def test_clipboard_names_are_plain_file_names():
     assert clipboard_name("报告 final.pdf") == "报告 final.pdf"
     for bad in ("", "  ", ".", "..", "a/b", "a\\b", "a:b", "x.", "NUL.txt".replace(".txt", "")):
         with pytest.raises(DesktopError):
             clipboard_name(bad)
+
+
+# --- Win32 clipboard ownership -------------------------------------------
+
+class _Fn:
+    def __init__(self, result=True):
+        self.result, self.calls = result, []
+        self.argtypes, self.restype = None, None
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        return self.result
+
+
+def test_the_clipboard_is_opened_on_a_window_this_process_owns(monkeypatch):
+    """EmptyClipboard(owner=NULL) makes every SetClipboardData fail."""
+    from tools.windows_helper import win32
+    opened, created = _Fn(True), _Fn(0x1234)
+    monkeypatch.setattr(win32, "_CLIPBOARD_OWNER", [], raising=False)
+    monkeypatch.setattr(win32, "AVAILABLE", True)
+    monkeypatch.setattr(win32, "user32", SimpleNamespace(OpenClipboard=opened, CloseClipboard=_Fn(True),
+                                                        CreateWindowExW=created))
+    with win32._open_clipboard():
+        pass
+    # Old code opened with NULL, which leaves SetClipboardData with no owner.
+    assert [call[0] for call in opened.calls] == [0x1234]
+
+
+def test_the_clipboard_owner_window_is_message_only_and_created_once(monkeypatch):
+    from tools.windows_helper import win32
+    created = _Fn(0x7777)
+    monkeypatch.setattr(win32, "_CLIPBOARD_OWNER", [], raising=False)
+    monkeypatch.setattr(win32, "AVAILABLE", True)
+    monkeypatch.setattr(win32, "user32", SimpleNamespace(CreateWindowExW=created))
+    assert win32.clipboard_owner() == 0x7777
+    assert win32.clipboard_owner() == 0x7777
+    assert len(created.calls) == 1
+    assert created.calls[0][8] is win32.HWND_MESSAGE
+
+
+def test_a_missing_owner_window_fails_instead_of_opening_null(monkeypatch):
+    from tools.windows_helper import win32
+    monkeypatch.setattr(win32, "_CLIPBOARD_OWNER", [], raising=False)
+    monkeypatch.setattr(win32, "AVAILABLE", True)
+    monkeypatch.setattr(win32, "user32", SimpleNamespace(CreateWindowExW=_Fn(None)))
+    with pytest.raises(Exception):
+        win32.clipboard_owner()
+    assert win32._CLIPBOARD_OWNER == []
 
 
 # --- Broker + Core routes ------------------------------------------------
@@ -311,8 +418,11 @@ async def test_the_service_pins_owner_and_client_for_clipboard(desktop, tmp_path
         await service.clipboard_push("owner-b", {**base, "kind": "text", "text": "x"})
     with pytest.raises(DesktopError, match="desktop_session_forbidden"):
         await service.clipboard_push("owner-a", {**base, "client_id": "other", "kind": "text", "text": "x"})
+    with pytest.raises(DesktopError, match="desktop_invalid_fields"):
+        await service.clipboard_pull("owner-a", {"session_id": sid, "client_id": "client-a"})
     with pytest.raises(DesktopError, match="desktop_session_expired"):
-        await service.clipboard_pull("owner-a", {"session_id": "session-nope", "client_id": "client-a"})
+        await service.clipboard_pull("owner-a", {"session_id": "session-nope", "client_id": "client-a",
+                                                "lease_id": "lease-a"})
     assert clipboard.writes == []
     result = await service.clipboard_push("owner-a", {**base, "kind": "text", "text": "pinned"})
     assert result == {"kind": "text", "text_length": 6, "auto_paste": False}
@@ -394,7 +504,8 @@ async def test_http_routes_push_text_pull_and_refuse_oversize(desktop, tmp_path,
 
         clipboard.reading = {"kind": "text", "text": "remote side"}
         pulled = await client.post("/api/v1/desktop/clipboard/pull",
-                                   json={"session_id": sid, "client_id": "client-a"}, headers=headers)
+                                   json={"session_id": sid, "client_id": "client-a", "lease_id": lease},
+                                   headers=headers)
         assert pulled.status == 200 and (await pulled.json())["text"] == "remote side"
 
         file_pushed = await client.post(

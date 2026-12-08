@@ -105,6 +105,11 @@ if AVAILABLE:
     kernel32.GlobalLock.restype = ctypes.c_void_p
     kernel32.GlobalUnlock.argtypes = [HGLOBAL]
     kernel32.GlobalUnlock.restype = wintypes.BOOL
+    user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                       wintypes.DWORD, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, wintypes.HWND,
+                                       wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.CreateWindowExW.restype = wintypes.HWND
 
 SW_RESTORE = 9
 SW_SHOW = 5
@@ -266,11 +271,36 @@ def _send_inputs(inputs: list[INPUT]) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+#: Parent handle that makes a window message-only, so the owner stays invisible.
+HWND_MESSAGE = ctypes.c_void_p(-3)
+_CLIPBOARD_OWNER: list[int] = []
+
+
+def clipboard_owner() -> int:
+    """A window this process owns, used to open the clipboard for writing.
+
+    ``EmptyClipboard`` hands the clipboard to the window passed to
+    ``OpenClipboard``; with a NULL window the owner stays NULL, so the data is
+    attributed to nobody. Writes therefore open on a message-only window, created
+    once and kept for the life of the Worker.
+    """
+    if not _CLIPBOARD_OWNER:
+        if not AVAILABLE:
+            raise OSError("the Windows clipboard is unavailable on this platform")
+        hwnd = user32.CreateWindowExW(0, "STATIC", "hashi-clipboard", 0, 0, 0, 0, 0,
+                                      HWND_MESSAGE, None, None, None)
+        if not hwnd:
+            raise ctypes.WinError(ctypes.get_last_error())
+        _CLIPBOARD_OWNER.append(int(hwnd))
+    return _CLIPBOARD_OWNER[0]
+
+
 @contextmanager
 def _open_clipboard(retries: int = 8, delay: float = 0.025):
+    owner = clipboard_owner()
     opened = False
     for _ in range(max(1, retries)):
-        if user32.OpenClipboard(None):
+        if user32.OpenClipboard(owner):
             opened = True
             break
         time.sleep(delay)

@@ -29,6 +29,11 @@ MAX_DIB_BYTES = 64 * 1024 * 1024
 MAX_DIB_SIDE = 8192
 MAX_HDROP_PATHS = 64
 BITMAPINFOHEADER = struct.Struct("<IiiHHIIiiII")
+#: A V4 header carries the colour masks inside itself; a 40-byte one does not.
+BITMAPV4_HEADER = 108
+CHANNEL_MASKS = struct.Struct("<III")
+#: Which band of a raw BGR/BGRA reading each byte offset lands in.
+_BYTE_BANDS = {3: {0: 2, 1: 1, 2: 0}, 4: {0: 2, 1: 1, 2: 0, 3: 3}}
 DROPFILES = struct.Struct("<IiiII")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 JPEG_MAGIC = b"\xff\xd8"
@@ -95,6 +100,29 @@ def hdrop_bytes(paths) -> bytes:
     return DROPFILES.pack(DROPFILES.size, 0, 0, 0, 1) + bytes(body)
 
 
+def _dib_layout(size: int, compression: int, bits: int, dib: bytes) -> tuple[int, tuple[int, int, int]]:
+    """Pixel offset and colour masks; BI_BITFIELDS keeps its masks outside a 40-byte header."""
+    if compression == 3 and size == BITMAPINFOHEADER.size:
+        if len(dib) < size + CHANNEL_MASKS.size:
+            raise DesktopError("desktop_clipboard_failed", 502)
+        return size + CHANNEL_MASKS.size, CHANNEL_MASKS.unpack_from(dib, size)
+    if compression == 3 and size >= BITMAPV4_HEADER:
+        return size, CHANNEL_MASKS.unpack_from(dib, 40)
+    if compression != 3:
+        # BI_RGB: no masks and BGR(X) bytes, which is what these masks name.
+        return size, (0x00FF0000, 0x0000FF00, 0x000000FF)
+    raise DesktopError("desktop_clipboard_failed", 502)
+
+
+def _channel_band(mask: int, bits: int) -> int:
+    """Which band of a BGR/BGRA reading holds the channel a mask names."""
+    shift = (mask & -mask).bit_length() - 1 if mask else 0
+    if not mask or shift % 8 or mask != 0xFF << shift or shift // 8 not in _BYTE_BANDS[bits // 8]:
+        # Sub-byte layouts (10-bit HDR and friends) are outside the contract.
+        raise DesktopError("desktop_clipboard_failed", 502)
+    return _BYTE_BANDS[bits // 8][shift // 8]
+
+
 def png_from_dib(dib: bytes) -> tuple[bytes, int, int]:
     """Re-encode a Windows DIB (24/32bpp, either row order) as PNG."""
     if not isinstance(dib, (bytes, bytearray)) or len(dib) < BITMAPINFOHEADER.size:
@@ -107,15 +135,18 @@ def png_from_dib(dib: bytes) -> tuple[bytes, int, int]:
     height = abs(height)
     if not 0 < width <= MAX_DIB_SIDE or not 0 < height <= MAX_DIB_SIDE or width * height * 4 > MAX_DIB_BYTES:
         raise DesktopError("desktop_clipboard_too_large", 413)
-    # 24/32bpp bitmaps carry no palette, so the pixels start right after the header.
-    offset = size
+    offset, masks = _dib_layout(size, compression, bits, dib)
     stride = ((width * bits + 31) // 32) * 4
-    if offset < 0 or offset + stride * height > len(dib):
+    if offset + stride * height > len(dib):
         raise DesktopError("desktop_clipboard_failed", 502)
     from PIL import Image
 
-    image = Image.frombuffer("RGB", (width, height), dib[offset:], "raw",
-                             "BGRX" if bits == 32 else "BGR", stride, 1 if top_down else -1)
+    # Read the bytes as an untouched band set, then pick each colour by its
+    # mask: BI_BITFIELDS may order the channels any way it likes.
+    image = Image.frombuffer("RGBA" if bits == 32 else "RGB", (width, height), dib[offset:], "raw",
+                             "BGRA" if bits == 32 else "BGR", stride, 1 if top_down else -1)
+    bands = image.split()
+    image = Image.merge("RGB", tuple(bands[_channel_band(mask, bits)] for mask in masks))
     out = io.BytesIO()
     image.save(out, format="PNG")
     return out.getvalue(), width, height

@@ -276,15 +276,30 @@ and no model call.
   appends chunks in order, and only on the last chunk moves the file to
   `%USERPROFILE%\Downloads\HASHI-Transfer\` and puts that absolute path on the
   clipboard as CF_HDROP, so Ctrl+V in any remote window pastes a real file.
-* `POST /api/v1/desktop/clipboard/pull` (`application/json`, `session_id` plus
-  `client_id`) reads the remote clipboard: picture first (PNG, <= 10 MB), then
-  text, then file **names** only, else `kind: "empty"`. Reading needs an open
-  session but no control lease, matching the existing read operations.
+* `POST /api/v1/desktop/clipboard/pull` (`application/json`, `session_id`,
+  `client_id` and `lease_id`) reads the remote clipboard: picture first (PNG,
+  <= 10 MB), then text, then file **names** only, else `kind: "empty"`. Reading
+  is movement of the remote desktop like typing is, so it is gated by the same
+  **active control lease**: a session without control cannot read the clipboard.
 
 Bounds and safety: one plain file name only (no separators, device names or
 trailing dot/space), a name collision gets a ` (1)` suffix instead of
 overwriting, oversized or mislabelled payloads are refused before anything is
 written, and a failed upload leaves neither a staged file nor a clipboard entry.
+Staging is reclaimed by the Worker's existing periodic sweep once an upload has
+been idle for `CLIPBOARD_UPLOAD_TTL`, so an abandoned transfer does not wait for
+the next one to arrive.
+
+Windows ownership: writes open the clipboard on a message-only window the Worker
+owns. `OpenClipboard(NULL)` followed by `EmptyClipboard` leaves the clipboard
+owner NULL (documented on MS Learn); an owned window keeps the data attributed to
+this process, which is what listener-based consumers such as RDP redirection and
+clipboard managers read.
+
+Pictures: a `BI_BITFIELDS` DIB keeps its three colour masks after a 40-byte header
+(or inside a V4/V5 header), so the header length is not the pixel offset. The
+decoder reads the masks, skips them and applies them, and refuses sub-byte layouts
+(10-bit HDR and friends) instead of guessing.
 A Worker that predates clipboard support advertises it through
 `supported_actions`, so the Broker answers `desktop_clipboard_unsupported` (501)
 instead of pretending the capability exists.

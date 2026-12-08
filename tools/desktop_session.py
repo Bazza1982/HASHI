@@ -80,6 +80,9 @@ class DesktopController:
     def expire(self):
         with self.guard:
             now = self.clock()
+            # Staged uploads are reclaimed here too, so an abandoned transfer
+            # never waits for the next one to arrive.
+            self._purge_uploads(now)
             if self.owner and now >= self.deadline:
                 self._release()
             elif self.owner and now - self.last_contact > IDLE_RESET_SECONDS:
@@ -269,8 +272,8 @@ class DesktopController:
                    {"upload_id", "index", "data_base64", "lease_id"})
             return self.clipboard_file(args, actor, session_id)
         if operation == "desktop_clipboard_pull":
-            fields(args, set())
-            return self.clipboard_pull(session_id)
+            fields(args, {"lease_id"}, {"lease_id"})
+            return self.clipboard_pull(args, actor, session_id)
         raise DesktopError("desktop_invalid_operation")
 
     def _preview_available(self):
@@ -496,7 +499,6 @@ class DesktopController:
         with self.guard:
             self._own(actor, session_id, args["lease_id"])
             self._get_session(session_id)
-            self._purge_uploads()
             upload_id = identifier(args["upload_id"], "upload")
             last, paste = args.get("last", False), args.get("auto_paste", False)
             if not isinstance(last, bool) or not isinstance(paste, bool):
@@ -539,9 +541,10 @@ class DesktopController:
             self.last_contact = self.clock()
         return {"kind": "file", "complete": True, "name": target.name, "path": str(target), "bytes": size}
 
-    def clipboard_pull(self, session_id):
-        """Read-only: the session must exist, but no control lease is taken."""
+    def clipboard_pull(self, args, actor, session_id):
+        """Reading is gated exactly like a keystroke: session plus control lease."""
         with self.guard:
+            self._own(actor, session_id, args["lease_id"])
             self._get_session(session_id)
             return self._clipboard().read()
 
@@ -560,8 +563,8 @@ class DesktopController:
         try: shutil.rmtree(upload["directory"], ignore_errors=True)
         except OSError: pass
 
-    def _purge_uploads(self):
-        cutoff = self.clock() - CLIPBOARD_UPLOAD_TTL
+    def _purge_uploads(self, now=None):
+        cutoff = (self.clock() if now is None else now) - CLIPBOARD_UPLOAD_TTL
         for upload_id in [key for key, value in self.uploads.items() if value["touched"] < cutoff]:
             self._discard_upload(upload_id)
 
