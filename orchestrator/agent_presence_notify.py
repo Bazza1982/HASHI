@@ -15,9 +15,11 @@ token or unreachable companion is fail-open for the originating operation.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hmac
 import json
 import os
+import socket
 import threading
 import time
 import urllib.error
@@ -141,9 +143,42 @@ def mirror_enabled(bridge_home: Any, owner_id: Any) -> bool:
         return False
 
 
-def _post(path: str, *, data: bytes | None = None, content_type: str = "",
-          caption_id: str = "", caption_producer: str = "") -> bool:
-    """POST to the companion; True only on an accepted response.  Never raises."""
+# Transport outcomes.  The mirror has to tell an explicit refusal apart from a
+# delivery whose result it never learned: a refused request was not played and
+# may be retried, while a timed-out one may already be playing and must not be
+# replayed.
+DELIVERY_DELIVERED = "delivered"
+DELIVERY_REFUSED = "refused"
+DELIVERY_UNREACHED = "unreached"
+DELIVERY_UNKNOWN = "unknown"
+
+# Failure codes that prove the request never reached the companion.
+_UNREACHED_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ECONNREFUSED", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "WSAECONNREFUSED", None),
+    )
+    if code is not None
+)
+
+
+def _transport_outcome(error: BaseException) -> str:
+    """Classify one transport failure.  Only a proven miss may be retried."""
+    if isinstance(error, (ConnectionRefusedError, socket.gaierror)):
+        return DELIVERY_UNREACHED
+    if isinstance(error, OSError) and getattr(error, "errno", None) in _UNREACHED_ERRNOS:
+        return DELIVERY_UNREACHED
+    # A timeout, a reset, or anything else raised after the request left the
+    # process: the companion may have received it, so the result is unknown.
+    return DELIVERY_UNKNOWN
+
+
+def _post_outcome(path: str, *, data: bytes | None = None, content_type: str = "",
+                  caption_id: str = "", caption_producer: str = "") -> str:
+    """POST to the companion and classify the outcome.  Never raises."""
     token = _token()
     headers = {
         "User-Agent": "hashi-agent-presence/1",
@@ -160,17 +195,45 @@ def _post(path: str, *, data: bytes | None = None, content_type: str = "",
     )
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-            return 200 <= int(response.status) < 300
-    except (OSError, ValueError, urllib.error.HTTPError, urllib.error.URLError):
-        return False
+            status = int(response.status)
+            return DELIVERY_DELIVERED if 200 <= status < 300 else DELIVERY_REFUSED
+    except urllib.error.HTTPError:
+        # An answer came back and it was a refusal: nothing was played.
+        return DELIVERY_REFUSED
+    except urllib.error.URLError as error:
+        return _transport_outcome(getattr(error, "reason", error))
+    except ValueError:
+        # Nothing was sent (bad URL or header material), so a retry is safe.
+        return DELIVERY_UNREACHED
+    except OSError as error:
+        return _transport_outcome(error)
 
 
-def _post_json(path: str, payload: dict[str, Any]) -> bool:
+def _post(path: str, *, data: bytes | None = None, content_type: str = "",
+          caption_id: str = "", caption_producer: str = "") -> bool:
+    """POST to the companion; True only when it accepted the request."""
+    return (
+        _post_outcome(
+            path,
+            data=data,
+            content_type=content_type,
+            caption_id=caption_id,
+            caption_producer=caption_producer,
+        )
+        == DELIVERY_DELIVERED
+    )
+
+
+def _post_json_outcome(path: str, payload: dict[str, Any]) -> str:
     try:
         body = json.dumps(payload).encode("utf-8")
     except (TypeError, ValueError):
-        return False
-    return _post(path, data=body, content_type="application/json")
+        return DELIVERY_UNREACHED
+    return _post_outcome(path, data=body, content_type="application/json")
+
+
+def _post_json(path: str, payload: dict[str, Any]) -> bool:
+    return _post_json_outcome(path, payload) == DELIVERY_DELIVERED
 
 
 def call_started(bridge_home: Any, owner_id: Any) -> bool:
@@ -375,6 +438,8 @@ MIRROR_DELIVERED = "delivered"
 MIRROR_PARTIAL = "partial"
 MIRROR_FAILED = "failed"
 MIRROR_SKIPPED = "skipped"
+# The companion may have played it; never replayed.
+MIRROR_UNKNOWN = "unknown"
 
 MIRROR_LEDGER_LIMIT = 256
 _MIRROR_LEDGER: dict[str, dict[str, Any]] = {}
@@ -385,6 +450,37 @@ def _receipt_of(entry: Mapping[str, Any], **extra: Any) -> dict[str, Any]:
     receipt = {key: value for key, value in entry.items() if key != "event"}
     receipt.update(extra)
     return receipt
+
+
+def _sink_state(outcome: str) -> str:
+    """Map one transport outcome onto the state reported for that sink.
+
+    A refused or unreachable request was not played, so it is a plain ``failed``
+    that a later attempt may retry.  An unknown outcome may already be playing,
+    so it is reported as ``unknown`` and the ledger never replays it.
+    """
+    if outcome == DELIVERY_DELIVERED:
+        return "delivered"
+    if outcome in (DELIVERY_REFUSED, DELIVERY_UNREACHED):
+        return "failed"
+    return MIRROR_UNKNOWN
+
+
+def _mirror_status(requested: list[str]) -> str:
+    """Settle the attempt from the sinks this call actually asked for.
+
+    A sink the request never asked for cannot demote it: a pure-audio mirror
+    (``caption: not_requested, speech: delivered``) is a full success, while a
+    caption that was asked for and refused still makes the attempt ``partial``.
+    """
+    delivered = sum(1 for state in requested if state == "delivered")
+    if requested and delivered == len(requested):
+        return MIRROR_DELIVERED
+    if delivered:
+        return MIRROR_PARTIAL
+    if MIRROR_UNKNOWN in requested:
+        return MIRROR_UNKNOWN
+    return MIRROR_FAILED
 
 
 def _record_mirror(
@@ -411,11 +507,32 @@ def _record_mirror(
         entry["updated_at"] = time.time()
         if state not in (MIRROR_ACCEPTED, MIRROR_PROCESSING):
             entry["event"].set()
-        overflow = len(_MIRROR_LEDGER) - MIRROR_LEDGER_LIMIT
-        if overflow > 0:
-            for stale in list(_MIRROR_LEDGER)[:overflow]:
-                _MIRROR_LEDGER.pop(stale, None)
+        _prune_ledger_locked()
         return _receipt_of(entry)
+
+
+def _prune_ledger_locked() -> None:
+    """Drop the oldest attempts; the caller holds the ledger lock."""
+    overflow = len(_MIRROR_LEDGER) - MIRROR_LEDGER_LIMIT
+    if overflow > 0:
+        for stale in list(_MIRROR_LEDGER)[:overflow]:
+            _MIRROR_LEDGER.pop(stale, None)
+
+
+def _claim_mirror_locked(key: str) -> dict[str, Any]:
+    """Take this publication for a new attempt; caller holds the ledger lock."""
+    entry = _MIRROR_LEDGER.get(key)
+    if entry is None:
+        entry = {"event": threading.Event()}
+        _MIRROR_LEDGER[key] = entry
+    entry["event"].clear()  # a retry waits for its own outcome, not the old one
+    entry["status"] = MIRROR_ACCEPTED
+    entry["caption"] = "pending"
+    entry["speech"] = "pending"
+    entry.pop("reason", None)
+    entry["updated_at"] = time.time()
+    _prune_ledger_locked()
+    return _receipt_of(entry)
 
 
 def mirror_receipt(caption_id: str) -> dict[str, Any] | None:
@@ -455,8 +572,13 @@ def start_mirror_notice(
         prior = _MIRROR_LEDGER.get(key)
         if prior is not None and prior.get("status") != MIRROR_FAILED:
             # A replay of the same publication must not play the audio again.
+            # That includes an attempt whose delivery outcome is unknown: the
+            # companion may already be playing it, so only a confirmed failure
+            # (`failed` = refused or unreachable) is retried.
             return _receipt_of(prior, deduplicated=True)
-    receipt = _record_mirror(key, MIRROR_ACCEPTED)
+        # Claim the publication in the same critical section as the lookup, so
+        # two replays racing on one publication cannot both start an attempt.
+        receipt = _claim_mirror_locked(key)
     threading.Thread(
         target=_run_mirror,
         args=(key, bridge_home, owner_id),
@@ -503,7 +625,8 @@ def mirror_notice(
     route, so this is the one direct caller.  Every sink stays best effort and
     this function never raises; the returned mapping reports each sink
     separately so a rejected caption with an accepted speech is ``partial``
-    rather than a full success.
+    rather than a full success, and only the sinks this call asked for decide
+    the overall state.
     """
     if not mirror_enabled(bridge_home, owner_id):
         return {"status": MIRROR_SKIPPED, "reason": "disabled"}
@@ -536,44 +659,42 @@ def mirror_notice(
         }
         # The caption is the subtitle record: post it even when speech follows,
         # so a companion that drops the audio still shows the text.
-        captioned = (
-            "delivered"
-            if _post_json(
+        captioned = _sink_state(
+            _post_json_outcome(
                 "/v1/captions/project", {"producer_id": producer, "caption": caption}
             )
-            else "failed"
         )
-    if not payload:
-        status = MIRROR_DELIVERED if captioned == "delivered" else MIRROR_FAILED
-        return {"status": status, "caption": captioned, "speech": "not_requested"}
-    headers = (
-        {"caption_id": str(caption["caption_id"]), "caption_producer": producer}
-        if caption
-        else {}
-    )
-    spoken = (
-        "delivered"
-        if _post(
-            "/v1/voice/speak",
-            data=payload,
-            content_type=str(mime_type or "audio/ogg").strip() or "audio/ogg",
-            **headers,
+    spoken = "not_requested"
+    if payload:
+        headers = (
+            {"caption_id": str(caption["caption_id"]), "caption_producer": producer}
+            if caption
+            else {}
         )
-        else "failed"
-    )
-    if captioned == "delivered" and spoken == "delivered":
-        status = MIRROR_DELIVERED
-    elif "delivered" in (captioned, spoken):
-        status = MIRROR_PARTIAL
-    else:
-        status = MIRROR_FAILED
-    return {"status": status, "caption": captioned, "speech": spoken}
+        spoken = _sink_state(
+            _post_outcome(
+                "/v1/voice/speak",
+                data=payload,
+                content_type=str(mime_type or "audio/ogg").strip() or "audio/ogg",
+                **headers,
+            )
+        )
+    requested = [state for state in (captioned, spoken) if state != "not_requested"]
+    return {
+        "status": _mirror_status(requested),
+        "caption": captioned,
+        "speech": spoken,
+    }
 
 
 __all__ = [
     "BASE_URL_ENV",
     "AgentPresenceConnectorAdapter",
     "CONNECTOR_ID",
+    "DELIVERY_DELIVERED",
+    "DELIVERY_REFUSED",
+    "DELIVERY_UNKNOWN",
+    "DELIVERY_UNREACHED",
     "DEFAULT_BASE_URL",
     "PREFERENCE_KEY",
     "TIMEOUT_SECONDS",
@@ -586,6 +707,7 @@ __all__ = [
     "await_mirror_receipt",
     "mirror_notice",
     "mirror_receipt",
+    "MIRROR_UNKNOWN",
     "start_mirror_notice",
     "token_matches",
     "voice_bytes",

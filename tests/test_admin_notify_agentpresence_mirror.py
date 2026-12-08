@@ -55,18 +55,19 @@ class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
         self.captions = []
         self.spoken = []
 
-        def post_json(path, payload):
+        def post_json_outcome(path, payload):
             self.captions.append((path, payload))
-            return True
+            return agent_presence_notify.DELIVERY_DELIVERED
 
-        def post(path, *, data=None, content_type="", caption_id="", caption_producer=""):
+        def post_outcome(path, *, data=None, content_type="", caption_id="",
+                         caption_producer=""):
             self.spoken.append((path, data, content_type, caption_id))
-            return True
+            return agent_presence_notify.DELIVERY_DELIVERED
 
-        self._original_post_json = agent_presence_notify._post_json
-        self._original_post = agent_presence_notify._post
-        agent_presence_notify._post_json = post_json
-        agent_presence_notify._post = post
+        self._original_post_json_outcome = agent_presence_notify._post_json_outcome
+        self._original_post_outcome = agent_presence_notify._post_outcome
+        agent_presence_notify._post_json_outcome = post_json_outcome
+        agent_presence_notify._post_outcome = post_outcome
 
         server = WorkbenchApiServer.__new__(WorkbenchApiServer)
         server.global_config = self.global_config
@@ -82,8 +83,8 @@ class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
         return app
 
     async def tearDownAsync(self):
-        agent_presence_notify._post_json = self._original_post_json
-        agent_presence_notify._post = self._original_post
+        agent_presence_notify._post_json_outcome = self._original_post_json_outcome
+        agent_presence_notify._post_outcome = self._original_post_outcome
         await super().tearDownAsync()
         self._tmp.cleanup()
 
@@ -211,8 +212,8 @@ class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
             raise OSError("companion is not running")
 
         # Exercise the real transport failure handling rather than the stub.
-        agent_presence_notify._post_json = self._original_post_json
-        agent_presence_notify._post = self._original_post
+        agent_presence_notify._post_json_outcome = self._original_post_json_outcome
+        agent_presence_notify._post_outcome = self._original_post_outcome
         original_urlopen = agent_presence_notify.urllib.request.urlopen
         agent_presence_notify.urllib.request.urlopen = offline
         try:
@@ -236,9 +237,9 @@ class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
         def hung_post_json(path, payload):
             blocked.append(path)
             gate.wait(10)
-            return True
+            return agent_presence_notify.DELIVERY_DELIVERED
 
-        agent_presence_notify._post_json = hung_post_json
+        agent_presence_notify._post_json_outcome = hung_post_json
         try:
             response = await asyncio.wait_for(
                 self._notify(self._audio_payload(mirror_agentpresence=True)),
@@ -297,9 +298,9 @@ class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
 
         def refuse_caption(path, payload):
             self.captions.append((path, payload))
-            return False
+            return agent_presence_notify.DELIVERY_REFUSED
 
-        agent_presence_notify._post_json = refuse_caption
+        agent_presence_notify._post_json_outcome = refuse_caption
 
         response = await self._notify(self._audio_payload(mirror_agentpresence=True))
         self.assertEqual(response.status, 200)
@@ -324,3 +325,129 @@ class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
         self.assertIn("mirror_agentpresence", body["error"])
         self.assertEqual(self.captions, [])
         self.assertEqual(self.spoken, [])
+
+    def test_a_concurrent_replay_starts_only_one_attempt(self):
+        """The lookup and the claim of a publication share one critical section."""
+        self._enable_mirror(True)
+        key = "notice:concurrent-replay"
+        barrier = threading.Barrier(2, timeout=5.0)
+        widened = []
+        original_record = agent_presence_notify._record_mirror
+
+        def widened_record(caption_key, state, **extra):
+            if state == agent_presence_notify.MIRROR_ACCEPTED:
+                # Widen the registration seam: both replays have already read
+                # "unknown" before either registers its attempt.
+                widened.append(caption_key)
+                try:
+                    barrier.wait(2.0)
+                except threading.BrokenBarrierError:
+                    pass
+            return original_record(caption_key, state, **extra)
+
+        receipts = []
+
+        def attempt():
+            receipts.append(
+                agent_presence_notify.start_mirror_notice(
+                    key,
+                    self.root,
+                    self.owner,
+                    instance_id="MSI-TEST",
+                    agent_id="agent7",
+                    session_id="ses-concurrent",
+                    context_generation=0,
+                    text="并发重放",
+                    caption_id=key,
+                    sequence=1,
+                    route_revision=1,
+                    audio=_minimal_wav_bytes(),
+                    mime_type="audio/wav",
+                )
+            )
+
+        agent_presence_notify._record_mirror = widened_record
+        try:
+            threads = [threading.Thread(target=attempt) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10.0)
+        finally:
+            agent_presence_notify._record_mirror = original_record
+
+        settled = agent_presence_notify.await_mirror_receipt(key, 5.0)
+        self.assertEqual((settled or {}).get("status"), "delivered")
+        self.assertEqual(len(receipts), 2)
+        # Exactly one of the two racing replays may claim the publication.
+        self.assertTrue(any(receipt.get("deduplicated") for receipt in receipts))
+        # One publication, one playback, however the two attempts interleaved.
+        self.assertEqual(len(self.spoken), 1)
+        self.assertEqual(len(self.captions), 1)
+
+    async def test_a_timed_out_delivery_is_never_replayed(self):
+        """The companion may already be playing, so an unknown result is final."""
+        self._enable_mirror(True)
+        calls = []
+        stub_json_outcome = agent_presence_notify._post_json_outcome
+        stub_outcome = agent_presence_notify._post_outcome
+
+        def timed_out_json(path, payload):
+            calls.append(path)
+            return agent_presence_notify.DELIVERY_UNKNOWN
+
+        def timed_out_bytes(path, *, data=None, content_type="", caption_id="",
+                            caption_producer=""):
+            calls.append(path)
+            return agent_presence_notify.DELIVERY_UNKNOWN
+
+        agent_presence_notify._post_json_outcome = timed_out_json
+        agent_presence_notify._post_outcome = timed_out_bytes
+        try:
+            payload = self._audio_payload(mirror_agentpresence=True)
+            first = await self._notify(payload)
+            first_body = await first.json()
+            second = await self._notify(payload)
+            second_body = await second.json()
+        finally:
+            agent_presence_notify._post_json_outcome = stub_json_outcome
+            agent_presence_notify._post_outcome = stub_outcome
+
+        self.assertEqual(first.status, 200)
+        self.assertTrue(first_body["ok"])
+        self.assertTrue(first_body["attachment_id"])
+        self.assertFalse(first_body["agentpresence_mirrored"])
+        # The companion already holds both payloads; a replay must not re-send.
+        self.assertEqual(calls, ["/v1/captions/project", "/v1/voice/speak"])
+        # The result never came back, so the attempt is final and unknown.
+        self.assertEqual(first_body["agentpresence_mirror"]["status"], "unknown")
+        self.assertEqual(first_body["agentpresence_mirror"]["caption"], "unknown")
+        self.assertEqual(first_body["agentpresence_mirror"]["speech"], "unknown")
+        self.assertEqual(second.status, 200)
+        self.assertTrue(second_body["agentpresence_mirror"]["deduplicated"])
+        self.assertEqual(second_body["agentpresence_mirror"]["status"], "unknown")
+
+    def test_a_pure_audio_mirror_is_a_full_success(self):
+        """A sink this call never asked for cannot demote the attempt."""
+        self._enable_mirror(True)
+
+        outcome = agent_presence_notify.mirror_notice(
+            self.root,
+            self.owner,
+            instance_id="MSI-TEST",
+            agent_id="agent7",
+            session_id="ses-pure-audio",
+            context_generation=0,
+            text="",
+            caption_id="notice:pure-audio",
+            sequence=0,
+            route_revision=1,
+            audio=_minimal_wav_bytes(),
+            mime_type="audio/wav",
+        )
+
+        self.assertEqual(outcome["status"], "delivered")
+        self.assertEqual(outcome["caption"], "not_requested")
+        self.assertEqual(outcome["speech"], "delivered")
+        self.assertEqual(self.captions, [])
+        self.assertEqual(len(self.spoken), 1)
