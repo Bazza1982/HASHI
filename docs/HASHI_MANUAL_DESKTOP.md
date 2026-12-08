@@ -92,6 +92,21 @@ approval:
 
 ## Protocol
 
+LAN Direct remains opt-in through the signing secret and the per-target
+`HASHI_LAN_DIRECT_TARGETS` table. Each entry is a private IP literal with a
+trusted TLS certificate at `wss://<address>[:port]/api/v1/desktop/lan-direct/stream`.
+Negotiation checks the caller against the target's subnet, then sends a bounded
+HTTPS `HEAD` challenge to that same URL path. The enabled stream route answers
+using a private key scoped to its desktop service. Negotiation only issues a
+short-lived direct token when the answer confirms that the listener reaches the
+service holding the live session. A different service, even with the same
+configured token-signing secret, falls back to relay, as do invalid or
+unreachable entries. A reverse proxy must route both `HEAD` and WebSocket
+upgrades on this path to the same desktop service.
+The WebSocket still requires the live session and its bound client, owner, and
+single-use token. Token verification and consumption both use the configured
+target address. Missing or invalid target configuration refuses the upgrade.
+
 `POST /api/v1/desktop/operation`, JSON, <=32 KiB. Loopback callers (the local
 Workbench) are admitted without the Backend API admin token; remote callers
 require it. A session ID alone grants no authority. Client ID is tab

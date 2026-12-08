@@ -6,6 +6,7 @@ import base64
 import hmac
 import json
 import logging
+import os
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -15,6 +16,12 @@ from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
 from orchestrator.desktop_video import ENGINE_GPU_VIDEO, FALLBACK_ENGINE, negotiate_engine
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
+from orchestrator.desktop_lan_direct import (
+    DIRECT_CHALLENGE_HEADER, DIRECT_READY_HEADER, LAN_DIRECT_ENGINE_MODES, STREAM_PATH,
+    LanDirectError, LanDirectPolicy, admit as admit_lan_direct, binding_key,
+    direct_ready_proof, negotiate as negotiate_lan_direct, probe_direct_endpoint, target_endpoint, target_identity,
+    verify as verify_lan_direct,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +38,115 @@ class DesktopSession:
 
 def _is_loopback(request) -> bool:
     return (getattr(request, "remote", None) or "") in {"127.0.0.1", "::1", "localhost"}
+
+
+def _forwarded_for_values(headers) -> list[str]:
+    """`for=` targets from the RFC 7239 Forwarded header, in header order."""
+    out: list[str] = []
+    for entry in str(headers.get("Forwarded") or "").split(","):
+        for part in entry.split(";"):
+            key, _, value = part.strip().partition("=")
+            if key.strip().lower() != "for":
+                continue
+            value = value.strip().strip('"')
+            if value.startswith("["):            # [::1]:443 / [2001:db8::1]
+                value = value[1:].split("]")[0]
+            elif value.count(":") == 1:          # 192.0.2.7:4431
+                value = value.split(":")[0]
+            if value:
+                out.append(value)
+    return out
+
+
+def _forwarded_chain(request) -> list[str]:
+    """The proxy-reported chain, or ``[]`` when it cannot be trusted as one.
+
+    Exactly one header format is honoured per request - ``X-Forwarded-For``,
+    else ``Forwarded``, else ``X-Real-IP``.  Concatenating the three (the
+    previous behaviour) let a caller prepend a private address into one format
+    while the proxy appended its own into another, and "take the last" then
+    depended on which format happened to be parsed last.  When two formats are
+    present and their last hop disagrees, the source is *unknown*: neither a
+    guess nor a merge is safe, so the caller is refused instead.
+    """
+    headers = getattr(request, "headers", None) or {}
+    formats = {
+        "x-forwarded-for": [
+            part.strip()
+            for part in str(headers.get("X-Forwarded-For") or "").split(",")
+            if part.strip()
+        ],
+        "forwarded": _forwarded_for_values(headers),
+        "x-real-ip": (
+            [str(headers.get("X-Real-IP") or "").strip()]
+            if str(headers.get("X-Real-IP") or "").strip()
+            else []
+        ),
+    }
+    present = {name: chain for name, chain in formats.items() if chain}
+    if not present:
+        return []
+    if len({chain[-1] for chain in present.values()}) > 1:
+        return []
+    return max(present.values(), key=len)
+
+
+def _trusted_proxies(api) -> set[str]:
+    """Configured addresses that are allowed to speak for a forwarded client."""
+    raw = str(
+        getattr(api, "lan_direct_trusted_proxies", "")
+        or os.environ.get("HASHI_LAN_DIRECT_TRUSTED_PROXIES", "")
+        or ""
+    )
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _lan_endpoints(api) -> dict:
+    """Per-target TLS endpoint table.
+
+    An endpoint is announced only for the target it is configured for; a target
+    without its own entry (or a table that is not a mapping) stays on the relay
+    rather than borrowing another target's address.
+    """
+
+    table = getattr(api, "lan_direct_endpoints", None)
+    if not isinstance(table, dict):
+        raw = os.environ.get("HASHI_LAN_DIRECT_TARGETS", "")
+        try:
+            loaded = json.loads(raw) if str(raw).strip() else {}
+        except ValueError:
+            loaded = {}
+        table = loaded if isinstance(loaded, dict) else {}
+    return {str(key): str(value) for key, value in table.items() if str(key).strip()}
+
+
+def _lan_peer(request, api=None) -> str:
+    """The address the direct-plane decision is made on, or ``""`` (unknown).
+
+    ``""`` means the source could not be established: a forwarding chain that
+    arrived from something other than a configured trusted proxy, no trusted
+    proxy configured at all, or two header formats that disagree.  Negotiate
+    turns that into a relay; the stream refuses it outright.  A request that
+    carries no forwarding headers is judged on its transport address, so a
+    loopback caller (this machine) is a LAN peer.
+    """
+    peer = str(getattr(request, "remote", "") or "")
+    headers = getattr(request, "headers", None) or {}
+    forwarded = any(
+        str(headers.get(name) or "").strip()
+        for name in ("X-Forwarded-For", "X-Real-IP", "Forwarded")
+    )
+    chain = _forwarded_chain(request)
+    if not chain:
+        # Headers arrived but could not be reconciled into one chain: that is
+        # an unknown source, not a request that carried no headers at all.
+        return "" if forwarded else peer
+    trusted = _trusted_proxies(api)
+    if not trusted or peer not in trusted:
+        # Unconfigured or unrecognised forwarder: the chain says nothing we can
+        # verify, so the source stays unknown rather than being assumed LAN.
+        return ""
+    return chain[-1]
 
 
 def _admit_and_resolve_owner(api, request) -> str:
@@ -377,6 +493,7 @@ class DesktopSessionService:
 
 def register_desktop_api(api):
     service = DesktopSessionService(lambda: getattr(api.orchestrator, "capability_broker", None))
+    api.desktop_service = service
 
     def unavailable(error, *, phase, dispatched, readonly, headers):
         from orchestrator import ui_language
@@ -568,5 +685,196 @@ def register_desktop_api(api):
     api.app.router.add_post("/api/v1/desktop/operation", handle)
     api.app.router.add_post("/api/v1/desktop/clipboard/push", clipboard_push)
     api.app.router.add_post("/api/v1/desktop/clipboard/pull", clipboard_pull)
+    lan_direct = LanDirectPolicy(secret=str(
+        getattr(api, "lan_direct_secret", "") or os.environ.get("HASHI_LAN_DIRECT_SECRET", "")
+    ))
+    # Session records belong to this service. A shared token-signing secret
+    # cannot prove that a different listener has access to those records.
+    readiness_key = os.urandom(32)
+
+    async def lan_direct_negotiate(request):
+        """Hand out a short-lived direct token, or say 'keep using the relay'."""
+
+        try:
+            owner = _admit_and_resolve_owner(api, request)
+            if request.content_type != "application/json":
+                raise DesktopError("desktop_json_required", 415)
+            body = await _read_json(request, 8192)
+            args = fields(
+                body, {"session_id", "target", "client_id", "probe_ok"},
+                {"session_id", "client_id"},
+            )
+            session_id = identifier(args["session_id"], "session")
+            identifier(args["client_id"], "client")
+        except DesktopError as failure:
+            status = getattr(failure, "status", None) or getattr(failure, "status_code", None) or 400
+            return web.json_response({"ok": False, "error": failure.code}, status=status)
+        # The token has to name the session's own desktop, not whatever the
+        # caller typed: resolve the live record first, so issuance is bound to
+        # a real session and to the target that session actually opened.
+        try:
+            client_id = identifier(args["client_id"], "client")
+            tracked = service.sessions.get(session_id)
+            # An expired session must not be revived by a renewal: refuse it
+            # here, before anything is issued or consumed.
+            if tracked is not None and service.clock() >= tracked.expires:
+                return web.json_response(
+                    {"ok": False, "error": "desktop_session_expired"}, status=410
+                )
+            _, record = service._record(owner, client_id, session_id)
+        except DesktopError as failure:
+            status = getattr(failure, "status", None) or 400
+            return web.json_response({"ok": False, "error": failure.code}, status=status)
+        endpoints = _lan_endpoints(api)
+        target_id = target_identity(record.binding)
+        peer = _lan_peer(request, api)
+        probe_ok = body.get("probe_ok", True) is not False
+        unreachable = ""
+        if lan_direct.enabled and lan_direct.secret and probe_ok:
+            unreachable = await probe_direct_endpoint(
+                endpoints, target_id, peer=peer, readiness_key=readiness_key,
+            )
+            if service.sessions.get(session_id) is not record or service.clock() >= record.expires:
+                return web.json_response(
+                    {"ok": False, "error": "desktop_session_expired"}, status=410
+                )
+        return web.json_response(negotiate_lan_direct(
+            lan_direct,
+            peer=peer,
+            session_id=session_id,
+            target=binding_key(record.binding),
+            owner=owner,
+            endpoints=endpoints,
+            target_id=target_id,
+            probe_ok=probe_ok,
+            endpoint_unreachable=unreachable,
+        ))
+
+    async def lan_direct_ready(request):
+        # The probe is independent of stream credentials and does not look up sessions.
+        if not lan_direct.enabled or not lan_direct.secret:
+            return web.Response(status=404)
+        proof = direct_ready_proof(readiness_key, request.headers.get(DIRECT_CHALLENGE_HEADER, ""))
+        if not proof:
+            return web.Response(status=404)
+        return web.Response(status=204, headers={
+            DIRECT_READY_HEADER: proof,
+            "Cache-Control": "no-store",
+        })
+
+    async def lan_direct_stream(request):
+        """Direct data plane: one token, one session, frames on one socket."""
+
+        token = str(request.query.get("token") or "")
+        session_id = str(request.query.get("session_id") or "")
+        client_id = str(request.query.get("client_id") or "")
+        # Same rule as issuance: the data plane serves the binding the named
+        # session opened.  Resolving it first also keeps a dead session from
+        # burning a good token.
+        record = service.sessions.get(session_id)
+        if record is not None and service.clock() >= record.expires:
+            record = None
+        if record is None:
+            return web.json_response(
+                {"ok": False, "error": "desktop_session_expired"}, status=410
+            )
+        peer = _lan_peer(request, api)
+        if not peer:
+            # An unverifiable source never gets a direct socket: the library's
+            # LAN check is optional (it exists for pure token tests), so the
+            # production entrance refuses before the token is even verified.
+            return web.json_response(
+                {"ok": False, "error": "lan_direct_source_unknown"}, status=403
+            )
+        try:
+            _, host = target_endpoint(_lan_endpoints(api), target_identity(record.binding))
+            target_addresses = [host]
+            claims = verify_lan_direct(
+                lan_direct, token=token, session_id=session_id,
+                target=binding_key(record.binding),
+                peer=peer,
+                addresses=target_addresses,
+            )
+        except LanDirectError as failure:
+            status = 503 if failure.code == "lan_direct_capacity" else 401
+            return web.json_response({"ok": False, "error": failure.code}, status=status)
+        owner = str(claims.get("o") or "")
+        # The session pins its client: no synthetic id here, the caller has to
+        # present the same one it opened the session with (service.run verifies).
+        if not client_id:
+            return web.json_response(
+                {"ok": False, "error": "lan_direct_client_required"}, status=401
+            )
+        try:
+            # The token names a session; the socket has to present the same
+            # owner and client the session was opened with.  This is the one
+            # gate every frame passes, so it is where the binding is proven.
+            _, record = service._record(owner, client_id, session_id)
+            served = binding_key(record.binding)
+            if served != str(claims.get("t") or ""):
+                raise DesktopError("desktop_target_mismatch", 403)
+        except DesktopError as failure:
+            # Nothing is upgraded yet: answer with the real status instead of
+            # closing a WebSocket that does not exist (that raised
+            # UnboundLocalError and turned a 410 into a 500).
+            code = getattr(failure, "status", None) or 403
+            return web.json_response({"ok": False, "error": failure.code}, status=code)
+        # Owner and client are proven above, so only now may the one-time
+        # token be spent: a caller refused by those checks keeps it.
+        try:
+            admit_lan_direct(
+                lan_direct, token=token, session_id=session_id,
+                target=served, peer=peer,
+                addresses=target_addresses,
+            )
+        except LanDirectError as failure:
+            status = 503 if failure.code == "lan_direct_capacity" else 401
+            return web.json_response(
+                {"ok": False, "error": failure.code}, status=status
+            )
+        stream = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8192)
+        await stream.prepare(request)
+        await stream.send_json({"type": "ready", "mode": "lan_direct",
+                                "engine_modes": list(LAN_DIRECT_ENGINE_MODES)})
+        after = ""
+        try:
+            while not stream.closed:
+                # ``service.run`` returns the JSON body shape the HTTP frame
+                # route already speaks: {"meta": ..., "patch_body_b64"|"jpeg": ...}.
+                # Reading it as a response object (.status/.headers/.body) closed
+                # the socket on the first successful Broker reply.
+                result = await service.run(owner, {
+                    "operation": "frame",
+                    "client_id": client_id,
+                    "session_id": session_id,
+                    "target": served,
+                    "engine_mode": "turbo_tiles",
+                    "after_frame": after,
+                })
+                frame = result if isinstance(result, dict) else {}
+                meta = frame.get("meta")
+                payload = str(frame.get("patch_body_b64") or frame.get("jpeg") or "")
+                if not payload:
+                    await stream.send_json({"type": "unchanged"})
+                else:
+                    data = base64.b64decode(payload)
+                    if not data.startswith(b"\xff\xd8"):
+                        raise DesktopError("desktop_invalid_frame", 502)
+                    await stream.send_json({"type": "frame", "meta": meta})
+                    await stream.send_bytes(data)
+                    if isinstance(meta, dict) and meta.get("frame_id"):
+                        after = str(meta["frame_id"])
+                await asyncio.sleep(1 / 30)
+        except (LanDirectError, DesktopError):
+            pass
+        except Exception:  # noqa: BLE001 - a closed stream must not kill the API
+            logger.warning("LAN direct stream ended", exc_info=True)
+        finally:
+            await stream.close()
+        return stream
+
+    api.app.router.add_post("/api/v1/desktop/lan-direct/negotiate", lan_direct_negotiate)
+    api.app.router.add_head(STREAM_PATH, lan_direct_ready)
+    api.app.router.add_get(STREAM_PATH, lan_direct_stream, allow_head=False)
     api.app.on_cleanup.append(cleanup)
 # HASHI-Fingerprint: hfp_a8af9118e2034e5782459ff2ccb89843
