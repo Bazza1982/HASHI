@@ -3926,12 +3926,39 @@ class FlexibleAgentRuntime:
                 exception=exc,
             )
 
+    def _explicit_selection(self) -> dict[str, Any] | None:
+        """The Agent's own voice choice, or None when only defaults apply."""
+
+        probe = getattr(self.voice_manager, "explicit_selection", None)
+        if not callable(probe):
+            return None
+        try:
+            chosen = probe()
+        except Exception:  # pragma: no cover - an unreadable voice file
+            return None
+        return dict(chosen) if isinstance(chosen, dict) else None
+
+    def voice_selected(self) -> bool:
+        """True when the Agent's own voice file names a provider.
+
+        The shared defaults always report a provider, so a caller that must fall
+        back to its own contract voice needs this distinction rather than the
+        merged ``get_state`` answer.
+        """
+
+        return self._explicit_selection() is not None
+
     def tui_voice_state(self) -> dict[str, Any]:
         """Return the shared Agent voice identity without Telegram UI state."""
 
         policy = self.voice_manager.native_policy
+        selection = self._explicit_selection() or {}
         return {
             "profile": self.voice_manager.get_voice_profile_id(),
+            "voice_selected": bool(selection),
+            # The profile above is a style; this is the voice that speaks.
+            "voice_provider": selection.get("provider"),
+            "voice_name": selection.get("voice_name"),
             "profiles": [
                 {"id": profile_id, "label": str(profile.get("label") or profile_id)}
                 for profile_id, profile in self.voice_manager.get_voice_profiles()
@@ -3962,6 +3989,8 @@ class FlexibleAgentRuntime:
         operation: str = "generate",
         performance_context: dict | None = None,
         retry_of: str | None = None,
+        voice: dict | None = None,
+        publish: bool = True,
     ) -> dict[str, Any]:
         """Generate a bounded local-presentation asset without any Bot send."""
         from orchestrator.speech_budget import ACTIVE_SPEECH_BUDGET
@@ -4008,16 +4037,34 @@ class FlexibleAgentRuntime:
         if len(spoken) > 20_000:
             raise ValueError("speech text is too long")
         resolved_request_id = str(request_id or f"tui-say-{uuid4().hex}")
-        asset = await self.voice_manager.synthesize_reply(
-            self.name,
-            resolved_request_id,
-            spoken,
-            force=True,
-            source_language=source_language or ui_language.preferred_locale(self),
-            source_surface="workbench",
-            **({"max_retries": 0} if ACTIVE_SPEECH_BUDGET.get() is not None else {}),
-            **({"performance_context": performance_context} if performance_context is not None else {}),
-        )
+        resolved_language = source_language or ui_language.preferred_locale(self)
+        if voice:
+            # An explicit selection (the Blackboard contract voice) runs through
+            # the same shared platform without touching the Agent's own choice.
+            configured = await self.voice_manager.synthesize_configured(
+                agent_name=self.name,
+                request_id=resolved_request_id,
+                text=spoken,
+                provider=str(voice.get("provider") or ""),
+                voice_name=voice.get("voice_name") or None,
+                provider_options=dict(voice.get("provider_options") or {}),
+                max_retries=0,
+                source_language=resolved_language,
+                source_surface="blackboard",
+                **({"performance_context": performance_context} if performance_context is not None else {}),
+            )
+            asset = configured.asset
+        else:
+            asset = await self.voice_manager.synthesize_reply(
+                self.name,
+                resolved_request_id,
+                spoken,
+                force=True,
+                source_language=resolved_language,
+                source_surface="workbench",
+                **({"max_retries": 0} if ACTIVE_SPEECH_BUDGET.get() is not None else {}),
+                **({"performance_context": performance_context} if performance_context is not None else {}),
+            )
         if asset is None:
             raise RuntimeError("TTS is unavailable for this Agent")
         try:
@@ -4032,26 +4079,27 @@ class FlexibleAgentRuntime:
         publication_key = hashlib.sha256(
             f"{resolved_request_id}\n{content_sha256}".encode("utf-8")
         ).hexdigest()
-        try:
-            runtime_session.publish_owner_mirror_media_notification(
-                self,
-                filename=f"voice-reply-{content_sha256[:16]}.ogg",
-                media_type="audio/ogg",
-                payload=content,
-                sha256=content_sha256,
-                caption="",
-                publication_id=f"tui-speech:{publication_key}",
-                semantic_role="voice_message",
-                presentation_role="voice",
-            )
-        except Exception as exc:
-            warning = getattr(getattr(self, "logger", None), "warning", None)
-            if callable(warning):
-                warning(
-                    "Optional owner-mirror speech delivery failed safely for %s (%s)",
-                    resolved_request_id,
-                    type(exc).__name__,
+        if publish:
+            try:
+                runtime_session.publish_owner_mirror_media_notification(
+                    self,
+                    filename=f"voice-reply-{content_sha256[:16]}.ogg",
+                    media_type="audio/ogg",
+                    payload=content,
+                    sha256=content_sha256,
+                    caption="",
+                    publication_id=f"tui-speech:{publication_key}",
+                    semantic_role="voice_message",
+                    presentation_role="voice",
                 )
+            except Exception as exc:
+                warning = getattr(getattr(self, "logger", None), "warning", None)
+                if callable(warning):
+                    warning(
+                        "Optional owner-mirror speech delivery failed safely for %s (%s)",
+                        resolved_request_id,
+                        type(exc).__name__,
+                    )
         return {
             "content_b64": base64.b64encode(content).decode("ascii"),
             "size_bytes": len(content),

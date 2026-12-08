@@ -2704,6 +2704,12 @@ TOOL_SCHEMAS.extend(office_tool_definitions())
 from tools.developer_toolkit_schemas import TOOLKIT_SCHEMAS
 TOOL_SCHEMAS.extend(TOOLKIT_SCHEMAS)
 
+# Optional Blackboard surface. Schemas are inert on their own: the PAO registry
+# still owns every allowlist, availability check and execution admission, and
+# the executor answers a clean error when the module is absent.
+from tools.blackboard_schemas import BLACKBOARD_SCHEMAS
+TOOL_SCHEMAS.extend(BLACKBOARD_SCHEMAS)
+
 TOOL_SCHEMA_MAP = {s["function"]["name"]: s for s in TOOL_SCHEMAS}
 
 ALL_TOOL_NAMES = list(TOOL_SCHEMA_MAP.keys())

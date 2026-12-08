@@ -1313,6 +1313,8 @@ class AgentRuntimeHandle:
         operation: str = "generate",
         performance_context: dict | None = None,
         retry_of: str | None = None,
+        voice: Mapping[str, Any] | None = None,
+        publish: bool = True,
     ) -> dict[str, Any]:
         from orchestrator.voice_synthesizer import VoiceSynthesisError
 
@@ -1325,6 +1327,11 @@ class AgentRuntimeHandle:
                 "operation": operation,
                 "performance_context": performance_context,
                 **({"retry_of": retry_of} if retry_of is not None else {}),
+                # An explicit selection and a silent synthesis are optional
+                # extensions of the same Worker speech call; omitting them keeps
+                # every existing caller on the original behaviour.
+                **({"voice": dict(voice)} if voice else {}),
+                **({"publish": False} if not publish else {}),
             },
             timeout=120,
         )

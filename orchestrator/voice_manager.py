@@ -1183,6 +1183,29 @@ class VoiceManager:
     def get_state(self) -> dict:
         return self._load()
 
+    def explicit_selection(self) -> dict | None:
+        """The Agent's own voice choice, or None when only defaults apply.
+
+        ``get_state`` always answers with a provider because the shipped
+        defaults and the instance catalogue seed one, so it cannot tell an
+        explicit choice apart from a default. ``_normalise_state`` already makes
+        that distinction: a provider written in the Agent's own voice file wins
+        over the seeded default. Only such a provider counts as a selection.
+        """
+        try:
+            data = dict(read_config_json(self.state_path))
+        except (FileNotFoundError, OSError, ValueError, TypeError):
+            return None
+        provider = str(data.get("provider") or "").strip()
+        if not provider:
+            return None
+        options = data.get("provider_options")
+        return {
+            "provider": provider,
+            "voice_name": str(data.get("voice_name") or "").strip() or None,
+            "provider_options": dict(options) if isinstance(options, dict) else {},
+        }
+
     @staticmethod
     def _retention_label(value: object) -> str:
         if str(value).strip().casefold() in {"indefinite", "forever"}:

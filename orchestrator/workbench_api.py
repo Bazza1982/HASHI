@@ -927,6 +927,19 @@ class WorkbenchApiServer:
             self.handle_admin_agent_deletion_status,
         )
         self.app.router.add_get("/api/v1/capabilities", self.handle_v1_capabilities)
+        # Blackboard is an optional, self-contained module: a failed import or
+        # store setup must never take chat, Telegram, HChat or the Backend API
+        # down. When it is unavailable its routes are simply absent.
+        try:
+            from orchestrator.blackboard import (
+                register_routes as _register_blackboard_routes,
+            )
+
+            _register_blackboard_routes(self)
+        except Exception as exc:  # pragma: no cover - optional module
+            logging.getLogger("HASHI.Workbench.Blackboard").warning(
+                "Blackboard module unavailable: %s", type(exc).__name__
+            )
         self.app.router.add_get(
             "/api/v2/frontend/capabilities",
             self.handle_v2_frontend_capabilities,
