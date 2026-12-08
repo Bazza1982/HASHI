@@ -39,6 +39,7 @@ class SessionState:
         self.frames = 0
         self.last_profile = None
         self.last_frame_bytes = 0
+        self.tile_frame_id = ""
         self.last_preview = -100.0
         self.last_work_seconds = 0.0
 
@@ -375,7 +376,8 @@ class DesktopController:
                 cached = sess.frame_cache
                 changed = not cached or cached["digest"] != digest or cached["meta"]["view_revision"] != view_revision or (cached["profile"] == "ultra_smooth") != (refresh_profile == "ultra_smooth")
             if changed and engine_mode == "turbo_tiles":
-                tiled = self._tile_payload(sess, image)
+                tiled = self._tile_payload(sess, image, after, capture_at, refresh_profile,
+                                           view_revision, display_ids, rect, display_regions)
                 if tiled is not None: return tiled
             data = jpeg_bytes(image, max_bytes=ULTRA_FRAME_BYTES if refresh_profile == "ultra_smooth" else MAX_FRAME_BYTES) if changed else cached["data"]
             if changed:
@@ -447,27 +449,49 @@ class DesktopController:
         return {"meta": meta, "jpeg": None if after == meta["frame_id"] else base64.b64encode(cached["data"]).decode("ascii")}
 
 
-    def _tile_payload(self, sess, image):
-        """Encode the changed tiles of ``image`` for the source-side transport.
+    def _tile_payload(self, sess, image, after, capture_at, refresh_profile,
+                      view_revision, display_ids, rect, display_regions):
+        """Encode changed tiles for the source-side transport.
 
-        Returns ``{"meta": ..., "patch_body": ...}`` or ``None`` when nothing
-        changed. Only reached when the viewer asked for ``engine_mode=turbo_tiles``;
-        the classic path never calls it, so its behaviour is unchanged.
+        Returns ``{"meta": ..., "patch_body_b64": ...}`` or ``None`` when the
+        picture is unchanged. Only reached for ``engine_mode=turbo_tiles``; the
+        classic path never calls it, so its behaviour is unchanged.
+
+        The delta baseline is the frame the viewer acknowledged in
+        ``after_frame``: an empty or unknown value (or another view) yields a
+        keyframe, so a viewer that never received the previous frame is not
+        handed a delta it cannot apply. The meta carries the same geometry and
+        identity fields as the classic frame, and the frame id is registered in
+        the session frame history so same-frame input mapping keeps working.
         """
         rgb = image.convert("RGB")
         size = rgb.size
         current = rgb.tobytes()
+        baseline = getattr(sess, "tile_frame_id", "")
         previous = getattr(sess, "tile_raw", None)
-        if getattr(sess, "tile_size", None) != size: previous = None
+        if not after or after != baseline or getattr(sess, "tile_size", None) != size:
+            previous = None
         kind, rects = tile_frame_plan(previous, current, size[0], size[1])
         sess.tile_raw, sess.tile_size = current, size
         if kind == "unchanged": return None
         body, entries = tile_pack(rgb, rects, lambda part: jpeg_bytes(part, max_bytes=MAX_FRAME_BYTES))
         if not entries: return None
-        sess.tile_frame = getattr(sess, "tile_frame", 0) + 1
-        meta = {"protocol_version": 1, "frame_id": "tiles-%d" % sess.tile_frame,
-                "encoding": kind, "patches": entries, "view_revision": sess.view_revision}
-        return {"meta": meta, "patch_body": body}
+        sess.frames += 1
+        frame_id = f"frame-{view_revision}-{sess.frames}"
+        meta = {"protocol_version": 1, "frame_id": frame_id,
+                "view_revision": view_revision, "display_revision": sess.display_revision,
+                "display_ids": display_ids, "width": rect["width"], "height": rect["height"],
+                "rect": rect, "encoding": kind, "patches": entries,
+                "payload_length": len(body)}
+        with self.guard:
+            sess.last_capture = capture_at
+            sess.last_profile = refresh_profile
+            sess.last_frame_bytes = len(body) if after != frame_id else 0
+            sess.tile_frame_id = frame_id
+            sess.frame_history[frame_id] = (capture_at, rect, view_revision, display_regions)
+            sess.frame_history.move_to_end(frame_id)
+            while len(sess.frame_history) > 8: sess.frame_history.popitem(last=False)
+        return {"meta": meta, "patch_body_b64": base64.b64encode(body).decode("ascii")}
 
     def _frame_interval(self, sess, profile, now):
         inactive = now - max(sess.last_changed, self.last_input)

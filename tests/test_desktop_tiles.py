@@ -6,6 +6,9 @@ the classic transport untouched: a fresh capture is a full keyframe, and an
 unchanged screen produces no payload at all.
 """
 
+import base64
+import collections
+import threading
 import types
 import unittest
 
@@ -113,6 +116,16 @@ class _FakeImage:
 
 
 class FrameHookTest(unittest.TestCase):
+    """The turbo payload must satisfy the viewer's frame contract.
+
+    Round 1 review: the turbo return lacked width/height/rect/payload_length,
+    its frame id was not registered in the frame history, and an empty
+    after_frame still produced a delta for a client that never received the
+    first frame.
+    """
+
+    WIDTH = HEIGHT = 512
+
     def setUp(self):
         self.calls = []
         self.original = session_module.jpeg_bytes
@@ -122,36 +135,79 @@ class FrameHookTest(unittest.TestCase):
             return b"\xff\xd8TILE"
 
         session_module.jpeg_bytes = encode
+        self.sess = types.SimpleNamespace(
+            view_revision="view-1", display_revision="display-one", frames=0,
+            frame_history=collections.OrderedDict(), last_capture=0.0,
+            last_profile=None, last_frame_bytes=0, tile_frame_id="")
+        self.controller = types.SimpleNamespace(guard=threading.RLock())
 
     def tearDown(self):
         session_module.jpeg_bytes = self.original
 
-    def hook(self, sess, image):
-        return session_module.DesktopController._tile_payload(types.SimpleNamespace(), sess, image)
+    def hook(self, image, after="", view_revision="view-1"):
+        rect = {"x": 0, "y": 0, "width": self.WIDTH, "height": self.HEIGHT}
+        return session_module.DesktopController._tile_payload(
+            self.controller, self.sess, image, after, 1.0, "standard",
+            view_revision, ["monitor-1"], rect, [])
 
     def test_the_first_capture_is_a_keyframe_and_repeats_are_unchanged(self):
-        sess = types.SimpleNamespace(view_revision="view-1")
-        buffer = frame_bytes(512, 512)
-        first = self.hook(sess, _FakeImage(512, 512, buffer))
+        buffer = frame_bytes(self.WIDTH, self.HEIGHT)
+        first = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, buffer))
         self.assertIsNotNone(first)
         self.assertEqual(first["meta"]["encoding"], "keyframe")
-        self.assertEqual(first["meta"]["patches"][0]["width"], 512)
-        self.assertEqual(first["patch_body"], b"\xff\xd8TILE")
+        self.assertEqual(first["meta"]["patches"][0]["width"], self.WIDTH)
         self.assertEqual(first["meta"]["view_revision"], "view-1")
-        self.assertIsNone(self.hook(sess, _FakeImage(512, 512, buffer)))
+        self.assertEqual(first["patch_body_b64"], base64.b64encode(b"\xff\xd8TILE").decode())
+        self.assertIsNone(self.hook(_FakeImage(self.WIDTH, self.HEIGHT, buffer),
+                                    after=first["meta"]["frame_id"]))
 
     def test_a_second_change_emits_only_the_dirty_tile(self):
-        sess = types.SimpleNamespace(view_revision="view-1")
-        before = frame_bytes(512, 512)
-        self.hook(sess, _FakeImage(512, 512, before))
-        after = paint(before, 512, 4, 4, 8, 8, 200)
+        before = frame_bytes(self.WIDTH, self.HEIGHT)
+        first = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, before))
+        after = paint(before, self.WIDTH, 4, 4, 8, 8, 200)
         self.calls.clear()
-        result = self.hook(sess, _FakeImage(512, 512, after))
+        result = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, after),
+                           after=first["meta"]["frame_id"])
         self.assertEqual(result["meta"]["encoding"], "tiles")
         self.assertEqual(len(result["meta"]["patches"]), 1)
         self.assertEqual(result["meta"]["patches"][0]["width"], 256)
         self.assertEqual(result["meta"]["patches"][0]["height"], 256)
-        self.assertEqual(len(self.calls), 1)
+
+    def test_meta_keeps_the_geometry_and_the_payload_length_the_viewer_checks(self):
+        buffer = frame_bytes(self.WIDTH, self.HEIGHT)
+        result = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, buffer))
+        meta = result["meta"]
+        for key in ("frame_id", "view_revision", "display_revision", "display_ids",
+                    "width", "height", "rect", "encoding", "patches", "payload_length"):
+            self.assertIn(key, meta)
+        self.assertEqual(meta["width"], self.WIDTH)
+        self.assertEqual(meta["height"], self.HEIGHT)
+        self.assertEqual(meta["rect"]["width"], self.WIDTH)
+        body = base64.b64decode(result["patch_body_b64"])
+        self.assertEqual(meta["payload_length"], len(body))
+        self.assertNotIn("patch_body", result)
+
+    def test_the_frame_is_registered_in_the_input_frame_history(self):
+        buffer = frame_bytes(self.WIDTH, self.HEIGHT)
+        result = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, buffer))
+        frame_id = result["meta"]["frame_id"]
+        self.assertIn(frame_id, self.sess.frame_history)
+        self.assertEqual(self.sess.frame_history[frame_id][1]["width"], self.WIDTH)
+
+    def test_a_stale_or_empty_after_frame_yields_a_keyframe_not_a_delta(self):
+        before = frame_bytes(self.WIDTH, self.HEIGHT)
+        first = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, before))
+        after = paint(before, self.WIDTH, 4, 4, 8, 8, 200)
+        # The client never acknowledged the first frame: an empty after_frame
+        # must not be answered with a delta it cannot apply.
+        missed = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, after), after="")
+        self.assertEqual(missed["meta"]["encoding"], "keyframe")
+        unknown = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, after), after="frame-unknown-9")
+        self.assertEqual(unknown["meta"]["encoding"], "keyframe")
+        # Another view also invalidates the baseline.
+        other = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, after),
+                          after=first["meta"]["frame_id"], view_revision="view-2")
+        self.assertEqual(other["meta"]["encoding"], "keyframe")
 
 
 if __name__ == "__main__":

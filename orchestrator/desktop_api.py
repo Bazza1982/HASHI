@@ -161,7 +161,7 @@ class DesktopSessionService:
         raise DesktopError("desktop_target_changed", 409)
 
     async def run(self, owner, body):
-        b = fields(body, {"operation", "client_id", "session_id", "target", "options", "after_frame", "refresh_profile", "mode", "lease_id", "event"}, {"operation", "client_id"})
+        b = fields(body, {"operation", "client_id", "session_id", "target", "options", "after_frame", "refresh_profile", "engine_mode", "mode", "lease_id", "event"}, {"operation", "client_id"})
         client = identifier(b["client_id"], "client")
         op = b["operation"]
         for key, record in list(self.sessions.items()):
@@ -190,6 +190,7 @@ class DesktopSessionService:
         if op == "frame":
             args = {"after_frame": str(b.get("after_frame", ""))[:160]}
             if "refresh_profile" in b: args["refresh_profile"] = b["refresh_profile"]
+            if "engine_mode" in b: args["engine_mode"] = str(b["engine_mode"])[:32]
         elif op == "previews": args = preview_options(b.get("options"))
         elif op == "view": args = view_options(b.get("options"))
         elif op == "input": args = {"lease_id": identifier(b.get("lease_id"), "lease"), "event": validate_input(b.get("event"))}
@@ -347,9 +348,10 @@ def register_desktop_api(api):
                 meta = result.get("meta")
                 headers["X-Desktop-Meta"] = json.dumps(meta, ensure_ascii=True, separators=(",", ":"))
                 if len(headers["X-Desktop-Meta"]) > 8192: raise DesktopError("desktop_invalid_frame", 502)
-                patch_body = result.pop("patch_body", None)
-                if patch_body is not None:
-                    return web.Response(body=patch_body, content_type="application/octet-stream", headers=headers)
+                patch_b64 = result.pop("patch_body_b64", None)
+                if patch_b64 is not None:
+                    return web.Response(body=base64.b64decode(patch_b64),
+                                        content_type="application/octet-stream", headers=headers)
                 jpeg = result.get("jpeg")
                 if jpeg is None: return web.Response(status=204, headers=headers)
                 if not isinstance(jpeg, str) or len(jpeg) > MAX_FRAME_BYTES*4//3+8:
