@@ -1633,8 +1633,13 @@ class VoiceManager:
             )
         return "\n".join(lines) + "\n"
 
-    def _validated_preset(self, alias: str) -> dict:
-        """The catalogue payload for ``alias``; unknown and unready rows refuse."""
+    def _validated_preset(self, alias: str, *, require_ready: bool = False) -> dict:
+        """The catalogue payload for ``alias``; unknown and unready rows refuse.
+
+        ``require_ready`` reuses the chooser's own availability predicate
+        (:meth:`get_voice_presets`), so a button rendered before a provider
+        went missing cannot switch the voice afterwards.
+        """
 
         preset = self._preset_payload(alias)
         if not preset:
@@ -1647,6 +1652,19 @@ class VoiceManager:
             raise RuntimeError(
                 f"Voice preset {alias} is not ready on disk: {preset['voice_name']}"
             )
+        if require_ready:
+            availability = next(
+                (
+                    available
+                    for row_alias, _payload, available in self.get_voice_presets()
+                    if row_alias == alias
+                ),
+                None,
+            )
+            if availability != "ready":
+                raise RuntimeError(
+                    f"Voice preset {alias} is not ready on this machine: {availability}"
+                )
         return preset
 
     def apply_voice_preset(self, alias: str) -> str:
@@ -1666,7 +1684,9 @@ class VoiceManager:
         callback leaves the current voice and the generation mode untouched.
         """
 
-        preset = self._validated_preset(alias)
+        # The chooser only renders voices that are ready right now, so a
+        # button from before a provider went missing must be refused here too.
+        preset = self._validated_preset(alias, require_ready=True)
 
         def mutate(state: dict) -> None:
             state["provider"] = preset["provider"]

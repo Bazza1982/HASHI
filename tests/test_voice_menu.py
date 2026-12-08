@@ -1586,3 +1586,51 @@ async def test_a_stale_simple_choice_leaves_the_voice_and_the_mode_alone(
         "enabled",
     ):
         assert after.get(key) == before.get(key), key
+
+@pytest.mark.asyncio
+async def test_a_simple_choice_for_a_voice_that_went_missing_keeps_the_native_mode(
+    tmp_path, monkeypatch
+):
+    manager = _native_manager(tmp_path, monkeypatch)
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+    runtime._is_authorized_user = lambda _user_id: True
+    _prepare_runtime_for_fc(runtime, tmp_path)
+
+    # The chooser rendered this button while Edge was installed...
+    status = {"edge": "installed"}
+    monkeypatch.setattr(
+        manager, "_provider_status", lambda provider: status.get(provider, "installed")
+    )
+    assert "ecn" in [alias for _language, alias in manager.common_voice_aliases()]
+    stale = _CallbackQuery("voice:pick:ecn")
+
+    # ...and the provider goes missing before the user taps it, so the
+    # refreshed chooser no longer offers it.
+    status["edge"] = "not installed"
+    assert "ecn" not in [alias for _language, alias in manager.common_voice_aliases()]
+    before = manager.get_state()
+
+    await runtime.callback_voice(SimpleNamespace(callback_query=stale), SimpleNamespace())
+
+    assert stale.answers and stale.answers[0][1].get("show_alert") is True
+    assert "ecn" in str(stale.answers[0][0])
+    assert not stale.edits
+    assert manager.get_reply_mode() == "native"
+    assert manager.native_policy["voice"] == "ash"
+    after = manager.get_state()
+    for key in (
+        "provider",
+        "voice_name",
+        "provider_options",
+        "native",
+        "resume_mode",
+        "enabled",
+    ):
+        assert after.get(key) == before.get(key), key
+
+    # Pro and legacy catalogue buttons keep their own semantics.
+    legacy = _CallbackQuery("voice:use:ecn")
+    await runtime.callback_voice(SimpleNamespace(callback_query=legacy), SimpleNamespace())
+    assert manager.get_active_preset_alias() == "ecn"
+    assert manager.get_reply_mode() == "native"

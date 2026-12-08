@@ -135,6 +135,10 @@ Simple chooser buttons carry their own `voice:pick:<alias>` callback, so a selec
 made in the new flow is unambiguous. That callback validates the preset first and
 then writes the voice and the TTS mode in one atomic update: a stale or retired
 alias reports the error and leaves the current voice and generation mode untouched.
+The check reuses the chooser's own readiness predicate, so a voice that is still in
+the catalogue but no longer usable on this machine (provider not installed, system
+voice or model gone) is refused as well. Pro and legacy catalogue buttons keep
+their previous semantics.
 
 The paginated catalogue (pro mode and pre-upgrade messages) keeps the legacy
 `voice:use:<alias>` callback, which only persists the TTS preset; the generation
