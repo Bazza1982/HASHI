@@ -138,8 +138,8 @@ class FrameHookTest(unittest.TestCase):
         self.sess = types.SimpleNamespace(
             view_revision="view-1", display_revision="display-one", frames=0,
             frame_history=collections.OrderedDict(), last_capture=0.0,
-            last_profile=None, last_frame_bytes=0, tile_frame_id="")
-        self.controller = types.SimpleNamespace(guard=threading.RLock())
+            last_profile=None, last_frame_bytes=0, tile_frame_id="", tile_view="view-1")
+        self.controller = types.SimpleNamespace(guard=threading.RLock(), clock=lambda: 1.5)
 
     def tearDown(self):
         session_module.jpeg_bytes = self.original

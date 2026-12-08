@@ -96,6 +96,6 @@ def pack(image, rects, encode):
         data = encode(image.crop(box))
         if not data:
             return None, []
-        entries.append(dict(item, offset=len(body), length=len(data)))
+        entries.append(dict(item, offset=len(body), length=len(data), mime="image/jpeg"))
         body.extend(data)
     return bytes(body), entries

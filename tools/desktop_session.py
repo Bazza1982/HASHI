@@ -40,6 +40,7 @@ class SessionState:
         self.last_profile = None
         self.last_frame_bytes = 0
         self.tile_frame_id = ""
+        self.tile_view = ""
         self.last_preview = -100.0
         self.last_work_seconds = 0.0
 
@@ -463,13 +464,19 @@ class DesktopController:
         handed a delta it cannot apply. The meta carries the same geometry and
         identity fields as the classic frame, and the frame id is registered in
         the session frame history so same-frame input mapping keeps working.
+        Frame dimensions and patch rectangles use the encoded picture (the
+        scaled capture), while ``rect`` stays physical for input mapping.
         """
         rgb = image.convert("RGB")
         size = rgb.size
         current = rgb.tobytes()
         baseline = getattr(sess, "tile_frame_id", "")
         previous = getattr(sess, "tile_raw", None)
-        if not after or after != baseline or getattr(sess, "tile_size", None) != size:
+        # The delta baseline belongs to one view: a different monitor (even of the
+        # same size) or a different crop gives a new view_revision, and its first
+        # frame has to be a keyframe so the viewer never splices old tiles.
+        if (not after or after != baseline or getattr(sess, "tile_size", None) != size
+                or getattr(sess, "tile_view", "") != view_revision):
             previous = None
         kind, rects = tile_frame_plan(previous, current, size[0], size[1])
         sess.tile_raw, sess.tile_size = current, size
@@ -480,14 +487,15 @@ class DesktopController:
         frame_id = f"frame-{view_revision}-{sess.frames}"
         meta = {"protocol_version": 1, "frame_id": frame_id,
                 "view_revision": view_revision, "display_revision": sess.display_revision,
-                "display_ids": display_ids, "width": rect["width"], "height": rect["height"],
+                "display_ids": display_ids, "width": size[0], "height": size[1],
                 "rect": rect, "encoding": kind, "patches": entries,
-                "payload_length": len(body)}
+                "payload_length": len(body), "age_ms": round((self.clock() - capture_at) * 1000)}
         with self.guard:
             sess.last_capture = capture_at
             sess.last_profile = refresh_profile
             sess.last_frame_bytes = len(body) if after != frame_id else 0
             sess.tile_frame_id = frame_id
+            sess.tile_view = view_revision
             sess.frame_history[frame_id] = (capture_at, rect, view_revision, display_regions)
             sess.frame_history.move_to_end(frame_id)
             while len(sess.frame_history) > 8: sess.frame_history.popitem(last=False)
