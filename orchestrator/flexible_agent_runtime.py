@@ -5311,35 +5311,48 @@ class FlexibleAgentRuntime:
             view = view[4:]
 
         if view == "common":
+            mode = self.voice_manager.get_reply_mode()
             active_alias = self.voice_manager.get_active_preset_alias()
             rows = [
                 [
                     InlineKeyboardButton(
                         selected_label(
                             self.voice_manager.voice_preset_menu_label(alias),
-                            alias == active_alias,
+                            alias == active_alias and mode != "native",
                         ),
                         callback_data=f"voice:use:{alias}",
                     )
                 ]
                 for _language, alias in self.voice_manager.common_voice_aliases()
             ]
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        ui_language.tr("voice.simple.more_voices"),
-                        callback_data="voice:view:voices",
-                    )
-                ]
-            )
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        ui_language.tr("voice.tts.back"),
-                        callback_data="voice:view:simple",
-                    )
-                ]
-            )
+            if mode == "native":
+                # Choosing an everyday voice moves voice replies to text + TTS;
+                # the native audio model stays one tap away and unchanged.  The
+                # full catalogue stays behind pro mode.
+                native_label = str(
+                    self.voice_manager.native_policy.get("voice") or ""
+                ).strip()
+                if not native_label:
+                    native_label = ui_language.tr("voice.mode.native")
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            ui_language.tr(
+                                "voice.simple.keep_native", voice=native_label
+                            ),
+                            callback_data="voice:view:simple",
+                        )
+                    ]
+                )
+            else:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            ui_language.tr("voice.tts.back"),
+                            callback_data="voice:view:simple",
+                        )
+                    ]
+                )
             return InlineKeyboardMarkup(rows)
 
         if view == "voices" or view.startswith("voices:"):
@@ -5407,15 +5420,22 @@ class FlexibleAgentRuntime:
                 if mode != "off"
                 else InlineKeyboardButton(
                     ui_language.tr("voice.simple.turn_on"),
-                    callback_data="voice:mode:tts",
+                    callback_data="voice:mode:on",
                 )
+            )
+            # Everyday voices are TTS voices, so the button says so up front
+            # while native audio is in effect.
+            change_voice = (
+                ui_language.tr("voice.simple.change_voice_native")
+                if mode == "native"
+                else ui_language.tr("voice.simple.change_voice")
             )
             return InlineKeyboardMarkup(
                 [
                     [toggle],
                     [
                         InlineKeyboardButton(
-                            ui_language.tr("voice.simple.change_voice"),
+                            change_voice,
                             callback_data="voice:view:common",
                         )
                     ],
@@ -6177,19 +6197,27 @@ class FlexibleAgentRuntime:
                     "tts" if value == "on" else "off"
                 )
             elif action == "use":
+                simple_flow = not marked_pro
+                if simple_flow and self.voice_manager.get_reply_mode() != "tts":
+                    # The everyday voices are TTS voices; the simple button and
+                    # the chooser hint announce this switch before the tap.
+                    self.voice_manager.set_reply_mode("tts")
                 message = self.voice_manager.apply_voice_preset(value)
-                aliases = [
-                    alias
-                    for alias, _preset, availability in self.voice_manager.get_voice_presets()
-                    if availability == "ready"
-                ]
-                try:
-                    page = aliases.index(value) // 12
-                except ValueError:
-                    page = 0
-                render_view = f"voices:{page}"
-                if marked_pro:
-                    render_view = f"pro:{render_view}"
+                if simple_flow:
+                    # A simple selection ends in the simple chooser; the full
+                    # catalogue is only reachable through pro mode.
+                    render_view = "common"
+                else:
+                    aliases = [
+                        alias
+                        for alias, _preset, availability in self.voice_manager.get_voice_presets()
+                        if availability == "ready"
+                    ]
+                    try:
+                        page = aliases.index(value) // 12
+                    except ValueError:
+                        page = 0
+                    render_view = f"pro:voices:{page}"
                 preview_preset = value
         except Exception as e:
             if action == "manual":

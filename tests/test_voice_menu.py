@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from orchestrator import ui_language
 from orchestrator import voice_manager as voice_manager_module
 from orchestrator.config_json import read_config_json, write_config_json
 from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
@@ -1184,11 +1185,13 @@ def test_voice_menu_defaults_to_a_three_button_simple_view(tmp_path):
 
     assert manager.voice_simple_menu_text().startswith("🔇")
     assert manager.voice_simple_menu_text().endswith("Off")
+    # The simple switch turns voice back on in the mode last chosen, so it
+    # asks for "on" rather than forcing TTS.
     assert [
         button.callback_data
         for row in runtime._voice_keyboard().inline_keyboard
         for button in row
-    ][0] == "voice:mode:tts"
+    ][0] == "voice:mode:on"
 
 
 def test_simple_voice_chooser_offers_one_voice_per_everyday_language(
@@ -1213,7 +1216,12 @@ def test_simple_voice_chooser_offers_one_voice_per_everyday_language(
         for button in row
         if str(button.callback_data).startswith("voice:use:")
     ] == [f"voice:use:{alias}" for alias in aliases]
-    assert keyboard[-2][0].callback_data == "voice:view:voices"
+    # No shortcut into the paginated catalogue: that stays in pro mode.
+    assert all(
+        str(button.callback_data) != "voice:view:voices"
+        for row in keyboard
+        for button in row
+    )
     assert keyboard[-1][0].callback_data == "voice:view:simple"
 
 
@@ -1246,10 +1254,10 @@ async def test_simple_toggle_saves_state_and_next_open_stays_simple(tmp_path):
     assert manager.get_reply_mode() == "off"
     assert off.edits[0][0] == manager.voice_simple_menu_text()
     assert off.edits[0][1]["reply_markup"].inline_keyboard[0][0].callback_data == (
-        "voice:mode:tts"
+        "voice:mode:on"
     )
 
-    on = Query("voice:mode:tts")
+    on = Query("voice:mode:on")
     await runtime.callback_voice(SimpleNamespace(callback_query=on), SimpleNamespace())
 
     assert manager.get_reply_mode() == "tts"
@@ -1344,3 +1352,146 @@ async def test_pro_marked_control_returns_to_the_pro_view(tmp_path):
     assert query.edits[0][0] == manager.voice_menu_text()
     assert "voice:performance:on" in row_callbacks
     assert "voice:view:simple" in row_callbacks
+
+
+class _CallbackQuery:
+    def __init__(self, data, user_id=7):
+        self.data = data
+        self.from_user = SimpleNamespace(id=user_id)
+        self.message = SimpleNamespace(chat_id=99)
+        self.edits = []
+        self.answers = []
+
+    async def edit_message_text(self, text, **kwargs):
+        self.edits.append((text, kwargs))
+
+    async def answer(self, text=None, **kwargs):
+        self.answers.append((text, kwargs))
+
+
+def _native_manager(tmp_path: Path, monkeypatch, voice: str = "ash") -> VoiceManager:
+    """Persist the state pro mode leaves behind when native audio is selected."""
+
+    manager = _manager(tmp_path)
+    monkeypatch.setattr(manager, "_provider_status", lambda _provider: "installed")
+
+    def mutate(state: dict) -> None:
+        native = dict(state["native"])
+        native.update(
+            mode="native",
+            provider="openrouter-api",
+            model="openai/gpt-audio-mini",
+            voice=voice,
+        )
+        state["native"] = native
+        state["resume_mode"] = "native"
+        state["enabled"] = False
+
+    manager._update(mutate)
+    # Voice previews are separate plumbing; keep this file on the menu contract.
+    monkeypatch.setattr(manager, "get_voice_preview_assets", lambda *a, **k: ())
+    monkeypatch.setattr(manager, "get_tts_voice_preview_assets", lambda *a, **k: ())
+    return manager
+
+
+def test_the_simple_status_reports_the_native_voice_that_actually_speaks(
+    tmp_path, monkeypatch
+):
+    manager = _native_manager(tmp_path, monkeypatch)
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+
+    text = manager.voice_simple_menu_text()
+    rows = runtime._voice_keyboard().inline_keyboard
+
+    assert manager.get_reply_mode() == "native"
+    assert text.startswith("🔊")
+    assert "ash" in text
+    assert ui_language.tr("voice.mode.native") in text
+    # The TTS default must not be reported as the voice in effect.
+    assert manager.active_tts_voice_label() not in text
+    assert [row[0].callback_data for row in rows] == [
+        "voice:mode:off",
+        "voice:view:common",
+        "voice:view:pro",
+    ]
+    assert rows[1][0].text == ui_language.tr("voice.simple.change_voice_native")
+
+
+@pytest.mark.asyncio
+async def test_the_simple_switch_returns_to_the_native_mode_it_turned_off(
+    tmp_path, monkeypatch
+):
+    manager = _native_manager(tmp_path, monkeypatch)
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+    runtime._is_authorized_user = lambda _user_id: True
+    _prepare_runtime_for_fc(runtime, tmp_path)
+
+    off = _CallbackQuery("voice:mode:off")
+    await runtime.callback_voice(
+        SimpleNamespace(callback_query=off), SimpleNamespace()
+    )
+
+    assert manager.get_reply_mode() == "off"
+    assert (
+        off.edits[0][1]["reply_markup"].inline_keyboard[0][0].callback_data
+        == "voice:mode:on"
+    )
+
+    on = _CallbackQuery("voice:mode:on")
+    await runtime.callback_voice(SimpleNamespace(callback_query=on), SimpleNamespace())
+
+    # Off then on keeps the native generation mode chosen in pro mode.
+    assert manager.get_reply_mode() == "native"
+    assert manager.native_policy["voice"] == "ash"
+    assert "ash" in on.edits[0][0]
+
+
+@pytest.mark.asyncio
+async def test_a_simple_voice_choice_switches_to_tts_and_stays_in_the_simple_flow(
+    tmp_path, monkeypatch
+):
+    manager = _native_manager(tmp_path, monkeypatch)
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+    runtime._is_authorized_user = lambda _user_id: True
+    _prepare_runtime_for_fc(runtime, tmp_path)
+
+    chooser = runtime._voice_keyboard("common").inline_keyboard
+    keep_native = [row[0] for row in chooser if row[0].callback_data == "voice:view:simple"]
+    assert len(keep_native) == 1
+    assert "ash" in keep_native[0].text
+    assert ui_language.tr("voice.simple.change_native_hint") in (
+        manager.voice_common_menu_text()
+    )
+
+    voice_button = next(
+        button
+        for row in chooser
+        for button in row
+        if str(button.callback_data).startswith("voice:use:")
+    )
+    chosen = _CallbackQuery(voice_button.callback_data)
+    await runtime.callback_voice(
+        SimpleNamespace(callback_query=chosen), SimpleNamespace()
+    )
+
+    # Choosing an everyday voice is a TTS choice: it turns TTS on and reports so.
+    assert manager.get_reply_mode() == "tts"
+    assert manager.get_active_preset_alias() is not None
+    assert chosen.edits[0][0] == manager.voice_common_menu_text()
+    callbacks = [
+        str(button.callback_data)
+        for row in chosen.edits[0][1]["reply_markup"].inline_keyboard
+        for button in row
+    ]
+    assert not any(callback.startswith("voice:page:") for callback in callbacks)
+    assert "voice:view:simple" in callbacks
+
+    # Keeping native audio stays one tap away and changes nothing.
+    manager.set_reply_mode("native")
+    keep = _CallbackQuery("voice:view:simple")
+    await runtime.callback_voice(SimpleNamespace(callback_query=keep), SimpleNamespace())
+    assert manager.get_reply_mode() == "native"
+    assert keep.edits[0][0] == manager.voice_simple_menu_text()

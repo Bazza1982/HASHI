@@ -116,9 +116,20 @@ exact service ID, voice alias, and declared per-voice options in the owning
 consumer only.
 
 The `/voice` panel opens in a simple view: one status line plus three buttons -
-voice on/off, change voice, and pro mode. "Change voice" offers one ready default
-for Chinese, English and Japanese; the full catalogue stays behind pro mode,
-which keeps every earlier control and adds the way back to the simple view.
+voice on/off, change voice, and pro mode. The status reports the voice actually in
+effect: the TTS voice in text + TTS, the native voice (for example `ash`) while the
+audio model answers. "Change voice" offers one ready default for Chinese, English
+and Japanese; the full catalogue stays behind pro mode, which keeps every earlier
+control and adds the way back to the simple view.
+
+Everyday voices are TTS voices, so choosing one from the simple flow switches reply
+mode to text + TTS. The simple button and the chooser hint say so before the tap,
+and while native audio is in effect the chooser keeps a "keep native audio" choice
+that returns without changing anything. A simple selection stays in the simple
+chooser; the paginated catalogue is reachable only through pro mode. The simple
+on/off switch records the generation mode last chosen (native or TTS) and turns
+voice back on in that same mode instead of resetting it to TTS.
+
 Controls shared by both views carry a `:pro` mark on their callback so an action
 replies in the view it came from; older untagged callbacks still open the simple
 view.
