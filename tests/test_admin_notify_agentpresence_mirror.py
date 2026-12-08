@@ -538,6 +538,110 @@ class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
         self.assertEqual(refused.get("reason"), "mirror_ledger_full")
         self.assertEqual((settled or {}).get("status"), "delivered")
 
+    def test_a_settled_slot_lets_a_new_publication_through(self):
+        """A settled record must be reclaimed so a new publication can start.
+
+        Pruning only ran once the ledger *exceeded* the limit, so a ledger of
+        exactly `MIRROR_LEDGER_LIMIT` settled records with nothing in flight
+        refused every new publication as `mirror_ledger_full` for good.
+        """
+        self._enable_mirror(True)
+        saved_ledger = dict(agent_presence_notify._MIRROR_LEDGER)
+        original_limit = agent_presence_notify.MIRROR_LEDGER_LIMIT
+        notice = dict(
+            instance_id="MSI-TEST",
+            agent_id="agent7",
+            session_id="ses-ledger-settled",
+            context_generation=0,
+            text="\u7ed3\u7b97\u540e\u7684\u65b0\u53d1\u5e03",
+            sequence=1,
+            route_revision=1,
+        )
+        agent_presence_notify._MIRROR_LEDGER.clear()
+        agent_presence_notify.MIRROR_LEDGER_LIMIT = 1
+        try:
+            agent_presence_notify.start_mirror_notice(
+                "notice:settled-a", self.root, self.owner,
+                caption_id="notice:settled-a", **notice,
+            )
+            first = agent_presence_notify.await_mirror_receipt("notice:settled-a", 5.0)
+            # The only slot now holds a settled (delivered) record: nothing is in
+            # flight, so the next publication has to be admitted.
+            accepted = agent_presence_notify.start_mirror_notice(
+                "notice:settled-b", self.root, self.owner,
+                caption_id="notice:settled-b", **notice,
+            )
+            settled = agent_presence_notify.await_mirror_receipt("notice:settled-b", 5.0)
+            calls = list(self.captions)
+        finally:
+            agent_presence_notify.MIRROR_LEDGER_LIMIT = original_limit
+            agent_presence_notify._MIRROR_LEDGER.clear()
+            agent_presence_notify._MIRROR_LEDGER.update(saved_ledger)
+
+        self.assertEqual((first or {}).get("status"), "delivered")
+        self.assertEqual(accepted.get("status"), "accepted")
+        self.assertNotIn("deduplicated", accepted)
+        self.assertNotEqual(accepted.get("reason"), "mirror_ledger_full")
+        self.assertEqual((settled or {}).get("status"), "delivered")
+        # Two publications, two captions: the new key really reached the sink.
+        self.assertEqual(len(calls), 2)
+
+    def test_a_full_ledger_of_settled_attempts_admits_the_next_publication(self):
+        """The reported repro: 256 delivered publications, then one more.
+
+        Every record was settled and nothing was in flight, yet the next
+        publication (and its retry) returned `failed / mirror_ledger_full` and no
+        new speech was requested at all — a process that lived long enough simply
+        stopped mirroring.
+        """
+        self._enable_mirror(True)
+        saved_ledger = dict(agent_presence_notify._MIRROR_LEDGER)
+        limit = agent_presence_notify.MIRROR_LEDGER_LIMIT
+        agent_presence_notify._MIRROR_LEDGER.clear()
+        try:
+            for index in range(limit):
+                key = "notice:sweep-%03d" % index
+                agent_presence_notify.start_mirror_notice(
+                    key,
+                    self.root,
+                    self.owner,
+                    caption_id=key,
+                    instance_id="MSI-TEST",
+                    agent_id="agent7",
+                    session_id="ses-sweep",
+                    context_generation=0,
+                    text="\u7b2c %d \u6761" % index,
+                    sequence=index,
+                    route_revision=1,
+                )
+                receipt = agent_presence_notify.await_mirror_receipt(key, 5.0)
+                self.assertEqual((receipt or {}).get("status"), "delivered")
+            self.assertEqual(len(agent_presence_notify._MIRROR_LEDGER), limit)
+            before = len(self.captions)
+            fresh = agent_presence_notify.start_mirror_notice(
+                "notice:sweep-fresh",
+                self.root,
+                self.owner,
+                caption_id="notice:sweep-fresh",
+                instance_id="MSI-TEST",
+                agent_id="agent7",
+                session_id="ses-sweep",
+                context_generation=0,
+                text="\u7b2c %d \u6761" % limit,
+                sequence=limit,
+                route_revision=1,
+            )
+            settled = agent_presence_notify.await_mirror_receipt("notice:sweep-fresh", 5.0)
+            delivered = len(self.captions) - before
+        finally:
+            agent_presence_notify._MIRROR_LEDGER.clear()
+            agent_presence_notify._MIRROR_LEDGER.update(saved_ledger)
+
+        self.assertEqual(fresh.get("status"), "accepted")
+        self.assertNotEqual(fresh.get("reason"), "mirror_ledger_full")
+        self.assertEqual((settled or {}).get("status"), "delivered")
+        self.assertEqual(delivered, 1)
+
     async def test_a_companion_5xx_is_unknown_not_a_confirmed_refusal(self):
         """A 5xx arrives after the request, so the audio may already be playing."""
         self._enable_mirror(True)

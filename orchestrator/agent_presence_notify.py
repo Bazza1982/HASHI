@@ -525,21 +525,32 @@ def _record_mirror(
         return _receipt_of(entry)
 
 
-def _prune_ledger_locked() -> None:
-    """Drop the oldest settled attempts; the caller holds the ledger lock.
+def _prune_ledger_locked(reserve: int = 0) -> None:
+    """Free ``reserve`` slots by dropping settled attempts; holds the ledger lock.
+
+    The claim path asks for one free slot.  Pruning only when the ledger already
+    *exceeded* the limit meant a ledger sitting exactly at the limit with every
+    record settled pruned nothing and then refused every new publication
+    forever, so no new audio was ever mirrored again.  Settled records have to be
+    reclaimed for a new key, oldest first.
 
     An attempt still ``accepted`` or ``processing`` is the de-duplication record a
     retry of the same publication reads, so it is never evicted to make room: a
-    replay would otherwise send the audio a second time.
+    replay would otherwise send the audio a second time.  ``failed`` records go
+    first, because a retry of a failed publication starts a fresh attempt anyway
+    and that record therefore protects nothing; ``delivered`` / ``unknown`` are
+    the ones that must keep a replay silent for as long as the ledger allows.
     """
-    overflow = len(_MIRROR_LEDGER) - MIRROR_LEDGER_LIMIT
+    overflow = len(_MIRROR_LEDGER) + max(0, reserve) - MIRROR_LEDGER_LIMIT
     if overflow <= 0:
         return
-    for stale in [
+    settled = [
         key
         for key, entry in _MIRROR_LEDGER.items()
         if entry.get("status") not in (MIRROR_ACCEPTED, MIRROR_PROCESSING)
-    ][:overflow]:
+    ]
+    settled.sort(key=lambda key: _MIRROR_LEDGER[key].get("status") != MIRROR_FAILED)
+    for stale in settled[:overflow]:
         _MIRROR_LEDGER.pop(stale, None)
 
 
@@ -549,10 +560,12 @@ def _claim_mirror_locked(key: str) -> dict[str, Any] | None:
     Returns ``None`` when every slot still belongs to an attempt in flight: those
     placeholders are not evictable, so the new attempt is refused instead.  It is
     reported as ``failed`` because nothing was sent, so a later retry is safe.
+    A settled record is reclaimed for the new key, otherwise a ledger that
+    reached the limit would refuse new publications for the rest of the process.
     """
     entry = _MIRROR_LEDGER.get(key)
     if entry is None:
-        _prune_ledger_locked()
+        _prune_ledger_locked(reserve=1)
         if len(_MIRROR_LEDGER) >= MIRROR_LEDGER_LIMIT:
             return None
         entry = {"event": threading.Event()}
