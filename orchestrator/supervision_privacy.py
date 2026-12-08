@@ -159,6 +159,71 @@ LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,39}$")
 
 #: A long opaque run (an API key, a token, a hash fragment).  Free text is never
 #: allowed to carry one, at any level.
+#: Metadata is not free text.  A field whose name promises a timestamp, a digest,
+#: a label, a model name or a count has to carry exactly that shape at every level:
+#: a type tag plus a length cap only proves the value is a string, not that it is
+#: metadata.  Unlisted names fall through -- the per-kind schema already decided
+#: whether the field may travel at all.
+EPOCH_MIN = 1_700_000_000  # 2023-11-14
+EPOCH_MAX = 4_102_444_800  # 2100-01-01
+_TIMESTAMP_KEYS = frozenset(
+    {"occurred_at_epoch", "sent_at_epoch", "reported_at_epoch", "queued_at_epoch", "epoch"}
+)
+_DIGEST_KEYS = frozenset({"state_digest", "digest", "content_digest", "sha256"})
+_LABEL_KEYS = frozenset({"event", "status", "kind", "role", "level", "activity"})
+_MODEL_KEYS = frozenset({"model", "preset", "voice", "engine", "provider"})
+_COUNT_KEYS = frozenset({"count", "total", "version", "policy_version", "sequence", "revision"})
+_COUNT_SUFFIXES = ("_count", "_seconds", "_ms", "_gb", "_pct", "_version", "_sequence")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/+-]{0,63}$")
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _is_hex64(value):
+    return isinstance(value, str) and len(value) == 64 and set(value.lower()) <= _HEX_DIGITS
+
+
+def semantic_ok(name, value):
+    """True when ``value`` really is the kind of metadata ``name`` promises."""
+
+    key = str(name).lower()
+    if key in _TIMESTAMP_KEYS or key.endswith("_at_epoch"):
+        return type(value) is int and EPOCH_MIN <= value <= EPOCH_MAX
+    if key in _DIGEST_KEYS or key.endswith("_digest") or key.endswith("_sha256"):
+        return _is_hex64(value)
+    if key in _LABEL_KEYS:
+        return isinstance(value, str) and bool(LABEL_RE.match(value))
+    if key in _MODEL_KEYS:
+        return isinstance(value, str) and bool(MODEL_RE.match(value)) and not SECRET_VALUE_RE.search(value)
+    if key in _COUNT_KEYS or key.endswith(_COUNT_SUFFIXES):
+        return type(value) in (int, float)
+    return True
+
+
+def project_content(text):
+    """The single safe projection for an L1 free-text field, or ``None``.
+
+    Free text may only originate from the locally built report (``CONTENT_FIELDS``);
+    this is the verifiable rule applied to it: scrub, then reject anything that
+    still looks like a credential or carries control bytes, then cap.
+    """
+
+    if not isinstance(text, str):
+        return None
+    cleaned = scrub(text, MAX_SNIPPET)
+    if not cleaned.strip():
+        return None
+    # Redaction happening at all means the text carried credential material:
+    # the zero-credential boundary is met by dropping the field, not by shipping
+    # a partly redacted sentence whose placement still hints at the secret.
+    if "[redacted]" in cleaned:
+        return None
+    if SECRET_VALUE_RE.search(cleaned):
+        return None
+    if any(char not in "\t\n " and not char.isprintable() for char in cleaned):
+        return None
+    return cleaned
+
+
 HIGH_ENTROPY_RE = re.compile(r"[A-Za-z0-9_\-]{32,}")
 
 #: Free bodies exist only in a report that carries content by definition (L1).
@@ -395,15 +460,19 @@ def filter_payload(
         if name not in source:
             continue
         value = _coerce(spec, source[name])
-        if value is not _MISS:
-            clean[name] = value
+        if value is _MISS:
+            continue
+        if not semantic_ok(name, value):
+            continue
+        clean[name] = value
     if level == LEVEL_L1:
         for name in CONTENT_FIELDS:
             value = source.get(name)
             if name in clean or not isinstance(value, str):
                 continue
-            if value.strip():
-                clean[name] = scrub(value, MAX_SNIPPET)
+            projected = project_content(value)
+            if projected:
+                clean[name] = projected
     return clean
 
 def queue_entry(

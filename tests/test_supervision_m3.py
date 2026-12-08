@@ -397,8 +397,10 @@ def test_l2_adds_names_but_never_content():
     assert "text" not in allowed
 
 
-def test_l1_keeps_free_text_but_bounds_and_scrubs_it():
-    clean = privacy.filter_payload(
+def test_l1_drops_free_text_that_carries_a_credential_and_caps_the_rest():
+    # Round-4 semantics: the zero-credential boundary is met by dropping the
+    # field, not by shipping a half-masked sentence.
+    dropped = privacy.filter_payload(
         "event",
         {
             "event": "agent.started",
@@ -406,18 +408,11 @@ def test_l1_keeps_free_text_but_bounds_and_scrubs_it():
         },
         "l1",
     )
-    assert "abcdefgh12345678" not in clean["text"]
-    assert "sk-livekey987654321" not in clean["text"]
-    capped = privacy.filter_payload("event", {"text": "x" * 900}, "l1")
-    assert len(capped["text"]) == privacy.MAX_SNIPPET
-    opaque = privacy.filter_payload("event", {"text": "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}, "l1")
-    assert opaque["text"] == "[redacted]"
-    # A digest is metadata, not a credential.
-    digest = "a" * 64
-    assert privacy.filter_payload("heartbeat", {"state_digest": digest}, "l3") == {
-        "state_digest": digest
-    }
+    assert dropped["event"] == "agent.started"
+    assert "text" not in dropped
 
+    capped = privacy.filter_payload("event", {"text": "x" * 900}, "l1")
+    assert capped["text"] == "x" * privacy.MAX_SNIPPET
 
 def test_an_unknown_report_kind_carries_nothing():
     assert privacy.filter_payload("mystery", {"tokens_in": 1, "text": "hi"}, "l1") == {}
@@ -567,7 +562,9 @@ def test_summary_counts_accepted_peer_activity(tmp_path, managed):
     assert "hermes" not in json.dumps(summary)
 
     def age(doc):
+        # Age both stamps: occurrence time is what the window counts.
         doc["received"][0]["at"] = NOW - 2 * 24 * 60 * 60
+        doc["received"][0]["occurred_at"] = NOW - 2 * 24 * 60 * 60
         return {}
 
     admin_store.transaction("admin", age)

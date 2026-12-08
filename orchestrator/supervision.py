@@ -167,6 +167,14 @@ class SupervisionError(Exception):
 # ---- primitives -----------------------------------------------------------
 
 
+def _epoch_or_none(value):
+    """A stored epoch second, or ``None`` when the entry carries no real stamp."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 def _iso(now: float) -> str:
     return datetime.fromtimestamp(float(now), timezone.utc).isoformat()
 
@@ -479,6 +487,9 @@ def _normalise_state(instance: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         doc["received"] = [
             {
                 "at": float(entry.get("at") or 0.0),
+                # When the report happened; ``None`` means "the arrival time is
+                # the only stamp we have" (older documents, local events).
+                "occurred_at": _epoch_or_none(entry.get("occurred_at")),
                 "kind": str(entry.get("kind") or "")[:32],
                 "label": str(entry.get("label") or "")[:40],
                 "instance": str(entry.get("instance") or "")[:64],
@@ -1304,11 +1315,17 @@ class SupervisionService:
             # An accepted report is supervision activity: record it so a daily
             # or weekly summary has real input, not just local boundary events.
             label = str(clean.get("event") or clean.get("kind") or kind)[:40]
+            # When the report *happened* versus when it landed: a replayed
+            # offline report belongs to the day it occurred, not to today.
+            occurred = clean.get("occurred_at_epoch")
+            if type(occurred) is not int:
+                occurred = int(now)
             doc["received"] = (
                 list(doc.get("received") or [])
                 + [
                     {
                         "at": now,
+                        "occurred_at": int(occurred),
                         "kind": str(kind)[:32],
                         "label": label,
                         "instance": instance,
@@ -2465,6 +2482,12 @@ class SupervisionService:
             supervision_privacy.normalise_level(current.get("level")),
         ):
             return False
+        # A snippet needs the administrator's authorisation at send time too:
+        # turning it off while a report waits must not leak the text later.
+        payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else {}
+        if any(name in payload for name in supervision_privacy.SNIPPET_KEYS):
+            if not current.get("snippets"):
+                return False
         return True
 
     def flush_queue(self) -> dict[str, Any]:
@@ -2551,24 +2574,43 @@ class SupervisionService:
 
         return self.store.transaction(self.instance, mutate)
 
-    def summary(self) -> dict[str, Any]:
-        """Metadata an existing Agent can turn into a report; never content."""
+    def summary(self, window: int | None = None) -> dict[str, Any]:
+        """Metadata an existing Agent can turn into a report; never content.
+
+        ``window`` is the aggregation window in seconds (default 24h); a weekly
+        report passes 7 days.  Received reports are counted by *occurrence*
+        time, so a late replay lands on the day it happened.
+        """
 
         doc = self._load()
         now = self._clock()
+        try:
+            window_seconds = int(window) if window is not None else RECEIVED_WINDOW_SECONDS
+        except (TypeError, ValueError):
+            window_seconds = RECEIVED_WINDOW_SECONDS
+        window_seconds = max(1, window_seconds)
         level = supervision_privacy.normalise_level(doc.get("level"))
         events = [entry for entry in (doc.get("events") or []) if isinstance(entry, Mapping)]
         counts: dict[str, int] = {}
         for entry in events:
             key = str(entry.get("kind") or "event")[:32]
             counts[key] = counts.get(key, 0) + 1
-        received = [
-            entry
-            for entry in (doc.get("received") or [])
-            if isinstance(entry, Mapping)
-            and isinstance(entry.get("at"), (int, float))
-            and 0 <= now - float(entry["at"]) <= RECEIVED_WINDOW_SECONDS
-        ]
+        received: list[Mapping] = []
+        occurred_epochs: list[float] = []
+        for entry in doc.get("received") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            stamp = entry.get("occurred_at")
+            if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+                stamp = entry.get("at")
+            if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+                continue
+            # Occurrence time wins; arrival time is only the fallback.  Future
+            # stamps are tolerated within the window (clock differences) but a
+            # long-past one falls outside and is not counted.
+            if 0 <= now - float(stamp) <= window_seconds or -60 <= now - float(stamp) < 0:
+                received.append(entry)
+                occurred_epochs.append(float(stamp))
         received_counts: dict[str, int] = {}
         for entry in received:
             key = str(entry.get("label") or "event")[:32]
@@ -2595,7 +2637,12 @@ class SupervisionService:
             },
             "managed_instances": len(managed) if isinstance(managed, Mapping) else 0,
             "received": received_counts,
-            "received_window_seconds": RECEIVED_WINDOW_SECONDS,
+            "received_window_seconds": window_seconds,
+            "received_coverage": {
+                "counted": len(received),
+                "window_seconds": window_seconds,
+                "oldest_epoch": int(min(occurred_epochs)) if occurred_epochs else None,
+            },
             # Counts, never payloads: safe to hand to an Agent that writes a
             # family or enterprise report from it.
             "redacted": True,
