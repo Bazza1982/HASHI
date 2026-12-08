@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 
+from orchestrator import supervision_guard
 from orchestrator.supervision import SupervisionService, SupervisionStore
 
 
@@ -38,7 +39,20 @@ def reset(
             instance=str(document.get("instance") or base.name or "local"),
             secrets_path=secrets_path,
         )
-    return service.escape_hatch(reason=reason, actor="local-owner", identity=identity)
+    try:
+        return service.escape_hatch(reason=reason, actor="local-owner", identity=identity)
+    except OSError:
+        # The running service keeps the documents open for writing, so only it can
+        # release them: leave a request and take its answer.  The owner check above
+        # already ran, so an unauthorised caller never reaches this.
+        # The attempt above re-applied this process's own hold on its way out; it
+        # must let go, or the holder could not perform the release either.
+        supervision_guard.release_write_denied(store.directory)
+        return supervision_guard.request_release(
+            store.directory,
+            reason=reason,
+            facts=supervision_guard.release_facts(identity),
+        )
 
 
 def flush(

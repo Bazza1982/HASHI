@@ -26,13 +26,16 @@ every way an Agent can touch a file, so the boundary is the operating system's:
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import stat
 import sys
 import threading
+import time
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 STATE_NAME = "supervision.json"
 CREDENTIAL_NAME = "supervision_credential.json"
@@ -622,3 +625,200 @@ def owner_authorised(
         )
     authorised, detail, _ = release_identity(**(identity or {}))
     return authorised, detail
+
+
+# ---- releasing a lock the running service holds ------------------------------
+
+RELEASE_REQUEST = "supervision_release.request.json"
+RELEASE_RESULT = "supervision_release.result.json"
+RELEASE_WAIT_SECONDS = 10.0
+RELEASE_FRESH_SECONDS = 60.0
+_ANSWER_POLL_SECONDS = 0.02
+# The facts a release is authenticated with, by their documented names.
+_IDENTITY_KEYS = ("session_id", "user_sid", "console_id", "console_sid")
+
+
+def release_facts(identity: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The facts a release is authenticated with, for the request to carry."""
+
+    supplied = {
+        key: value
+        for key, value in dict(identity or {}).items()
+        if key in _IDENTITY_KEYS
+    }
+    _, _, facts = release_identity(**supplied)
+    return {
+        "session_id": supplied.get("session_id", facts.get("session_id")),
+        "user_sid": supplied.get("user_sid", facts.get("user_sid")),
+        "console_session_id": supplied.get(
+            "console_id", facts.get("console_session_id")
+        ),
+        "console_user_sid": supplied.get("console_sid", facts.get("console_user_sid")),
+    }
+
+
+def _owner_shaped(facts: Mapping[str, Any]) -> str:
+    """Why these facts do not describe a device owner's session, or ``""``.
+
+    A shape check, not the authority check: the authority is the caller's own
+    authentication, which this process cannot repeat -- it runs as the service
+    subject, so the operating system reports the service's identity for it and
+    the caller's cannot be reconstructed from a file.
+    """
+
+    try:
+        session = int(facts.get("session_id"))
+    except (TypeError, ValueError):
+        return "the request names no calling session"
+    if session == 0:
+        return "the request names the service session"
+    caller = str(facts.get("user_sid") or "")
+    console = str(facts.get("console_user_sid") or "")
+    if not caller:
+        return "the request names no calling account"
+    if caller in SERVICE_SUBJECT_SIDS:
+        return "the request names a service account"
+    if not console or console != caller:
+        return "the request does not name the console owner"
+    return ""
+
+
+def request_release(
+    directory: str | Path,
+    *,
+    reason: str = "",
+    timeout: float = RELEASE_WAIT_SECONDS,
+    facts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Owner side: ask the process that holds the documents to release the lock.
+
+    The holder keeps them open for writing, so nothing else can write them while
+    it runs.  The request and its answer are separate files: the holder performs
+    the release itself and answers with the result.  The request carries the facts
+    this caller authenticated with, and the holder judges them with the same
+    predicate the direct path uses.
+    """
+
+    base = Path(directory)
+    token = uuid.uuid4().hex
+    request = base / RELEASE_REQUEST
+    answer_path = base / RELEASE_RESULT
+    for path in (request, answer_path):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return {
+                "ok": False,
+                "answered": False,
+                "error": "release_request_unavailable",
+            }
+    with contextlib.suppress(OSError):
+        base.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "token": token,
+        "at": time.time(),
+        "reason": str(reason or "")[:200],
+        "identity": dict(facts or {}),
+    }
+    try:
+        request.write_text(json.dumps(payload), encoding="utf-8")
+    except OSError:
+        return {"ok": False, "answered": False, "error": "release_request_unavailable"}
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while time.monotonic() < deadline:
+        answered = _read_answer(answer_path, token)
+        if answered is not None:
+            for path in (request, answer_path):
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            return answered
+        time.sleep(_ANSWER_POLL_SECONDS)
+    return {"ok": False, "answered": False, "error": "release_not_answered"}
+
+
+def take_release_request(
+    directory: str | Path,
+) -> dict[str, Any] | None:
+    """Holder side: consume a pending release request and whether to honour it.
+
+    The caller authenticates itself before writing the request -- the same check
+    the direct path runs, on facts its own process can read.  The holder repeats
+    that check on the facts the request carries, so a request that names a
+    service session, a service account, or an account other than the console user
+    is refused.
+
+    Ownership of the request file is not usable as the discriminator here: a
+    legitimate owner's process can create a file owned by its default owner group
+    (measured on this machine: a SYSTEM process's file came out owned by
+    BUILTIN\\Administrators), so comparing the file owner would refuse honest
+    callers.
+    """
+
+    base = Path(directory)
+    request = base / RELEASE_REQUEST
+    try:
+        raw = request.read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError):
+        return None
+    try:
+        parsed: Any = json.loads(raw)
+    except (TypeError, ValueError):
+        parsed = {}
+    with contextlib.suppress(OSError):
+        request.unlink()
+    payload = parsed if isinstance(parsed, dict) else {}
+    token = str(payload.get("token") or "")
+    if os.name != "nt":
+        # POSIX has no share-mode hold: the owner's own command writes directly,
+        # so a request never needs to be honoured.
+        return {"token": token, "granted": True, "reason": "", "payload": payload}
+    try:
+        age = time.time() - float(payload.get("at") or 0)
+    except (TypeError, ValueError):
+        age = RELEASE_FRESH_SECONDS + 1.0
+    if not -5.0 <= age <= RELEASE_FRESH_SECONDS:
+        return {
+            "token": token,
+            "granted": False,
+            "reason": "the request is stale",
+            "payload": payload,
+        }
+    claims = payload.get("identity")
+    detail = _owner_shaped(claims if isinstance(claims, dict) else {})
+    if detail:
+        return {
+            "token": token,
+            "granted": False,
+            "reason": f"the request does not describe a device owner: {detail}",
+            "payload": payload,
+        }
+    return {"token": token, "granted": True, "reason": "", "payload": payload}
+
+
+def post_release_result(
+    directory: str | Path, token: str, result: Mapping[str, Any]
+) -> bool:
+    """Holder side: answer a release request."""
+
+    body = {"token": str(token), **dict(result)}
+    try:
+        (Path(directory) / RELEASE_RESULT).write_text(
+            json.dumps(body), encoding="utf-8"
+        )
+    except OSError:
+        return False
+    return True
+
+
+def _read_answer(path: Path, token: str) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or str(payload.get("token") or "") != token:
+        return None
+    payload.pop("token", None)
+    payload["answered"] = True
+    return payload

@@ -408,25 +408,18 @@ def _her_v3_provider(manager: Any) -> str:
     return str(getattr(target, "provider", "") or getattr(target, "engine", "") or "")
 
 
-def _her_v2_provider(manager: Any) -> str:
-    getter = getattr(manager, "get_her_v2_configuration", None)
-    if not callable(getter):
-        return ""
-    try:
-        configuration = getter()
-    except (AttributeError, TypeError, ValueError):
-        return ""
-    # ``HERv2RuntimeConfiguration.provider`` is the engine that runs the turn.
-    return str(getattr(configuration, "provider", "") or "")
-
-
 def active_engines(runtime: Any) -> tuple[str, str]:
     """(backend engine, provider engine) as the runtime would use them now.
 
     Only a Provider-backed backend has a Provider target, so only those read one.
-    Reading the saved HER v3 target for every backend let a target this turn does
-    not use decide the locality: an Ollama turn was judged off-box by a stale
-    HERV3 target, and a cloud backend was let through by a saved local one.
+
+    The registered Provider backend is ``her-v2`` and the adapter it runs is
+    built from the HERV3 target -- ``_build_adapter_config`` reads
+    ``get_her_v3_target()`` for that engine -- so the target, not the older HER v2
+    selection in the artifact, names the engine that executes the turn.  Reading
+    the older selection let the two diverge: a saved on-box selection made the
+    policy believe the work stayed here while the target it actually ran sent it
+    off the box, and a saved off-box selection did the reverse.
     """
 
     engine = (
@@ -435,11 +428,7 @@ def active_engines(runtime: Any) -> tuple[str, str]:
         .lower()
     )
     manager = getattr(runtime, "backend_manager", None)
-    provider = ""
-    if engine == "her-v3":
-        provider = _her_v3_provider(manager)
-    elif engine == "her-v2":
-        provider = _her_v2_provider(manager)
+    provider = _her_v3_provider(manager) if engine in PROVIDER_BACKED_ENGINES else ""
     return engine, provider
 
 

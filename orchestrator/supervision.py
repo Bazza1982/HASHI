@@ -42,6 +42,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -530,7 +531,7 @@ class SupervisionStore:
             # two threads publishing here take turns.
             with supervision_guard.write_access(self.directory):
                 write_config_json(self.state_path, doc)
-            self._protect()
+            self.protect()
             return
         try:
             revision = read_config_json(self.state_path).revision
@@ -540,7 +541,7 @@ class SupervisionStore:
         payload["updated_at"] = _iso(time.time())
         with supervision_guard.write_access(self.directory):
             write_config_json(self.state_path, payload)
-        self._protect()
+        self.protect()
 
     def transaction(self, instance: str, mutate: Callable[[ConfigDocument], Any]) -> Any:
         """Read, check and publish one change; a lost race re-reads and retries."""
@@ -598,7 +599,7 @@ class SupervisionStore:
         doc["managed"] = True
         return ConfigDocument(doc, source=self.credential_path.resolve(), revision=raw.revision)
 
-    def _protect(self) -> None:
+    def protect(self) -> None:
         """Re-apply the boundary and the write holds after a publication.
 
         The boundary is what authorises a local release, so it must not decay
@@ -630,7 +631,7 @@ class SupervisionStore:
             os.chmod(self.credential_path, 0o600)
         except OSError:  # pragma: no cover - Windows ACLs are set by the publisher
             pass
-        self._protect()
+        self.protect()
 
     def update_credentials(self, mutate: Callable[[ConfigDocument], Any]) -> Any:
         """Compare-and-swap on the credential document, outside any state transaction.
@@ -660,6 +661,17 @@ class SupervisionStore:
 
     def self_token(self) -> str:
         return str((self.load_credentials().get("self") or {}).get("token") or "")
+
+
+def _release_authority(payload: Mapping[str, Any] | None) -> str:
+    """How a release request was judged, for the audit entry."""
+
+    facts = (payload or {}).get("identity") if isinstance(payload, Mapping) else None
+    facts = facts if isinstance(facts, Mapping) else {}
+    account = str(facts.get("user_sid") or "")
+    if not account:
+        return ""
+    return f"release request from {account} in session {facts.get('session_id')}"
 
 
 def store_for(global_config: Any) -> SupervisionStore:
@@ -1741,6 +1753,24 @@ class SupervisionService:
             "dropped": self._dropped_notices(),
         }
 
+    def adopt_boundary(self) -> dict[str, Any]:
+        """Protect the documents this process inherited, before any publication.
+
+        A restart loads a document that is already managed.  The write hold used
+        to be taken only after the next publish, so a machine locked before the
+        restart sat unprotected until something published again.
+        """
+
+        document = self._load()
+        role = str(document.get("role") or ROLE_STANDALONE)
+        if role != ROLE_MANAGED:
+            return {"role": role, "protected": False}
+        self.store.protect()
+        return {
+            "role": role,
+            "protected": supervision_guard.write_denied(self.store.directory),
+        }
+
     def escape_hatch(
         self,
         *,
@@ -1760,7 +1790,6 @@ class SupervisionService:
         therefore refused.
         """
 
-        text = str(reason or "").strip()[:200]
         before = self._load()
         role = str(before.get("role") or ROLE_STANDALONE)
         if role != ROLE_MANAGED:
@@ -1777,6 +1806,50 @@ class SupervisionService:
                 "device owner's own console session, and retry",
                 status=403,
             )
+        return self._release_locked_machine(reason=reason, actor=actor, authority=detail)
+
+    def serve_release_request(self) -> dict[str, Any] | None:
+        """Answer a device owner's release request: the holder does the write.
+
+        The owner's own command cannot write documents this process keeps open,
+        so it leaves a request and waits for the answer.  The authority is the
+        device-owner facts the caller authenticated with, which this process
+        re-checks with the same predicate.
+        """
+
+        pending = supervision_guard.take_release_request(self.store.directory)
+        if pending is None:
+            return None
+        token = str(pending.get("token") or "")
+        try:
+            if not pending.get("granted"):
+                raise SupervisionError(
+                    supervision_guard.WINDOW_REASON,
+                    "releasing this lock is a device-owner action: "
+                    f"{pending.get('reason')}",
+                    status=403,
+                )
+            payload = pending.get("payload") or {}
+            result = self._release_locked_machine(
+                reason=str(payload.get("reason") or ""),
+                actor="local-owner",
+                authority=_release_authority(pending.get("payload")),
+            )
+        except SupervisionError as exc:
+            result = {"ok": False, "error": exc.code, "message": str(exc)}
+        supervision_guard.post_release_result(self.store.directory, token, result)
+        return result
+
+    def _release_locked_machine(
+        self, *, reason: str, actor: str, authority: str = ""
+    ) -> dict[str, Any]:
+        """The release itself: the audit entry, then the M1 detach."""
+
+        text = str(reason or "").strip()[:200]
+        before = self._load()
+        role = str(before.get("role") or ROLE_STANDALONE)
+        if role != ROLE_MANAGED:
+            return {"ok": True, "role": role, "changed": False, "audit": None}
         entry = {
             "at": _iso(self._clock()),
             "actor": str(actor or "local-owner")[:80],
@@ -1785,6 +1858,8 @@ class SupervisionService:
             "role_before": role,
             "administrator": str((before.get("administrator") or {}).get("instance") or ""),
         }
+        if authority:
+            entry["authority"] = str(authority)[:200]
 
         def record(doc: ConfigDocument) -> dict[str, Any]:
             doc["audit"] = (list(doc.get("audit") or []) + [entry])[-MAX_AUDIT:]
@@ -2483,4 +2558,15 @@ def register_routes(server) -> SupervisionApi:
     router.add_post(PEER_REPORT, api.handle_peer_report)
     router.add_post(PEER_APPLY, api.handle_peer_apply)
     router.add_post(PEER_UNPAIR, api.handle_peer_unpair)
+    # The running process answers a device owner's release request, and protects
+    # the state it inherited before anything publishes.  A boundary that cannot be
+    # applied shows up in status() as write_denied false; it must not take the
+    # routes away, so a failure here is logged rather than raised.
+    server.supervision_api = api
+    try:
+        api.service.adopt_boundary()
+    except (OSError, ValueError):
+        logging.getLogger("HASHI.Workbench.Supervision").warning(
+            "Could not protect the inherited Supervision documents", exc_info=True
+        )
     return api

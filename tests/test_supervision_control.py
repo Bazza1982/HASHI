@@ -973,19 +973,30 @@ def test_a_saved_herv3_target_never_decides_another_backends_locality(
     assert _locality(cloud_locked, engine="ollama-api", saved_v3="hermes") is None
 
 
-def test_a_cloud_backend_is_judged_by_its_own_provider(tmp_path: Path):
-    """HER v2 on Hermes is cloud work even when the saved HERV3 target is local."""
+def test_the_registered_her_backend_is_judged_by_the_target_it_runs(
+    tmp_path: Path,
+):
+    """``her-v2`` runs the HERV3 adapter, so its target names the locality.
 
-    home = tmp_path / "herv2"
+    The older HER v2 selection in the artifact is not what executes the turn:
+    ``_build_adapter_config`` builds the adapter from ``get_her_v3_target()``.
+    Reading the older selection let a saved on-box answer hide off-box work, and
+    a saved off-box answer hide on-box work.
+    """
+
+    home = tmp_path / "herv2-cloud"
     _write_state(home, control={"enforce": True, "locked": ["model.cloud"]})
-    denial = _locality(home, engine="her-v2", provider="hermes", saved_v3="ollama-api")
+    # Saved selection says on-box; the target that runs is off-box.
+    denial = _locality(home, engine="her-v2", provider="ollama-api", saved_v3="hermes")
     assert denial is not None and denial[0] == "model.cloud"
 
-    # The same backend on a local provider is local work, so the cloud switch
-    # does not refuse it.
-    assert (
-        _locality(home, engine="her-v2", provider="ollama-api", saved_v3="hermes") is None
+    local_locked = tmp_path / "herv2-local"
+    _write_state(local_locked, control={"enforce": True, "locked": ["model.local"]})
+    # Saved selection says off-box; the target that runs is on-box.
+    denial = _locality(
+        local_locked, engine="her-v2", provider="hermes", saved_v3="ollama-api"
     )
+    assert denial is not None and denial[0] == "model.local"
 
 
 def test_another_process_cannot_write_the_locked_documents(tmp_path: Path):
@@ -1085,3 +1096,147 @@ def test_this_process_is_not_the_device_owner():
         assert facts["mechanism"] == "posix-tty"
         if _os.geteuid() == 0:
             assert authorised is False and "root" in detail
+
+# ---- round 4: the boundary a restart inherits, and releasing a held lock -----
+
+
+def test_a_restarting_server_protects_the_lock_it_inherits(tmp_path: Path):
+    """A process that loads managed state takes the boundary before publishing."""
+
+    home = tmp_path / "restart"
+    _write_state(home, control={"enforce": True, "locked": ["model.local"]})
+    store = SupervisionStore(home / "state")
+    # A fresh process holds nothing yet: this is the state right after a restart.
+    supervision_guard.release_write_denied(store.directory)
+    assert supervision_guard.write_denied(store.directory) is False
+
+    from orchestrator import supervision
+
+    server = SimpleNamespace(
+        global_config=SimpleNamespace(
+            bridge_home=home,
+            config_path=None,
+            secrets_path=None,
+            instance_id="wired-one",
+        ),
+        app=web.Application(),
+        _v1_owner_id=lambda request: "owner-one",
+        _check_admin_auth=lambda request: True,
+    )
+    supervision.register_routes(server)
+
+    assert getattr(server, "supervision_api", None) is not None
+    assert supervision_guard.write_denied(store.directory) is True
+    # The adopted state is still the managed one, not a fresh standalone.
+    assert store.load("local")["role"] == "managed"
+
+
+def test_a_standalone_process_adopts_nothing(tmp_path: Path):
+    """A restart with no lock stays out of the way (control for the adopt path)."""
+
+    home = tmp_path / "plain"
+    store = SupervisionStore(home / "state")
+    service = SupervisionService(store=store, instance="plain-one")
+    assert service.adopt_boundary() == {"role": "standalone", "protected": False}
+    assert supervision_guard.write_denied(store.directory) is False
+
+
+_HOLDER = "\n".join(
+    [
+        "import json, sys, time",
+        "from pathlib import Path",
+        "from orchestrator import supervision_guard",
+        "from orchestrator.supervision import SupervisionService, SupervisionStore",
+        "store = SupervisionStore(Path(sys.argv[1]) / 'state')",
+        "service = SupervisionService(store=store, instance='managed-one')",
+        "supervision_guard.hold_write_denied(store.directory)",
+        "print('holding', flush=True)",
+        "deadline = time.monotonic() + 30.0",
+        "while time.monotonic() < deadline:",
+        "    result = service.serve_release_request()",
+        "    if result is not None:",
+        "        print('answered ' + json.dumps(result), flush=True)",
+        "        break",
+        "    time.sleep(0.02)",
+    ]
+)
+
+
+def _holder(home: Path):
+    """A separate process that holds the documents and answers one request."""
+
+    import subprocess
+    import sys as _sys
+
+    process = subprocess.Popen(
+        [_sys.executable, "-c", _HOLDER, str(home)],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    line = process.stdout.readline().strip()
+    assert line == "holding", (line, process.stderr.read())
+    return process
+
+
+def test_the_owner_can_release_while_the_service_holds_the_documents(tmp_path: Path):
+    """The holder answers the owner's request instead of the owner writing."""
+
+    from orchestrator.supervision_cli import reset as release_from_this_machine
+
+    home = tmp_path / "held"
+    _write_state(home, control={"enforce": True, "locked": ["model.local"]})
+    store = SupervisionStore(home / "state")
+    # This process is not the writer: only the child holds the documents.
+    supervision_guard.release_write_denied(store.directory)
+
+    holder = _holder(home)
+    try:
+        result = release_from_this_machine(
+            home, reason="owner released the machine", identity=OWNER_IDENTITY
+        )
+        answered = holder.stdout.readline().strip()
+        holder.wait(timeout=20)
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+        supervision_guard.release_write_denied(store.directory)
+
+    assert answered.startswith("answered "), (answered, holder.stderr.read())
+    assert result.get("ok") is True, result
+    assert result.get("role") == "standalone", result
+    assert result.get("answered") is True, result
+    assert store.load("local")["role"] == "standalone"
+    audit = store.load("local").get("audit") or []
+    assert audit[-1]["actor"] == "local-owner"
+    assert audit[-1]["reason"] == "owner released the machine"
+
+
+def test_a_request_from_another_account_is_refused(tmp_path: Path):
+    """Only the device owner's own account may ask for the release."""
+
+    home = tmp_path / "foreign"
+    _write_state(home, control={"enforce": True, "locked": ["model.local"]})
+    store = SupervisionStore(home / "state")
+    service = SupervisionService(store=store, instance="managed-one")
+    other = {**OWNER_IDENTITY, "console_sid": "S-1-5-21-1-2-3-1001"}
+
+    # A request that names the service's own session, and one that names another
+    # account as the console user, are both refused.
+    for claimed in (SERVICE_IDENTITY, other):
+        supervision_guard.request_release(
+            store.directory, reason="not mine", timeout=0.1, facts=claimed
+        )
+        pending = supervision_guard.take_release_request(store.directory)
+        assert pending is not None and pending["granted"] is False, claimed
+        assert "does not describe a device owner" in pending["reason"]
+
+    # Through the holder the machine stays locked and the caller is told why.
+    supervision_guard.request_release(
+        store.directory, reason="not mine", timeout=0.1, facts=SERVICE_IDENTITY
+    )
+    result = service.serve_release_request()
+    assert result is not None and result.get("ok") is False
+    assert result.get("error") == supervision_guard.WINDOW_REASON
+    assert store.load("local")["role"] == "managed"

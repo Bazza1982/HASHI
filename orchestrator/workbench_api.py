@@ -3053,6 +3053,15 @@ class WorkbenchApiServer:
             self._listener_watchdog_loop(),
             name="hashi-workbench-listener-watchdog",
         )
+        supervision_api = getattr(self, "supervision_api", None)
+        self._supervision_release_task = (
+            asyncio.create_task(
+                self._supervision_release_loop(supervision_api),
+                name="hashi-supervision-release-watch",
+            )
+            if supervision_api is not None
+            else None
+        )
         try:
             from orchestrator.exchange_config import load_exchange_config
 
@@ -3143,6 +3152,27 @@ class WorkbenchApiServer:
                 self.bound_port,
             )
             return self.is_listener_alive()
+
+    async def _supervision_release_loop(self, api) -> None:
+        """Answer a device owner's release request while this process holds the lock.
+
+        The holder keeps the Supervision documents open, so the owner's own
+        command cannot write them; it leaves a request and waits for this answer.
+        """
+
+        try:
+            while True:
+                await asyncio.sleep(0.5)
+                try:
+                    await asyncio.to_thread(api.service.serve_release_request)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # one failed answer never stops the watch
+                    logging.getLogger("HASHI.Workbench.Supervision").warning(
+                        "Supervision release request failed", exc_info=True
+                    )
+        except asyncio.CancelledError:
+            return
 
     async def _listener_watchdog_loop(self) -> None:
         """Guard against silent listening-socket closure (e.g. Windows AcceptEx OSError)."""
@@ -3537,6 +3567,11 @@ class WorkbenchApiServer:
                 self._exchange_recovery_task, return_exceptions=True
             )
             self._exchange_recovery_task = None
+        release_watch = getattr(self, "_supervision_release_task", None)
+        if release_watch is not None:
+            release_watch.cancel()
+            await asyncio.gather(release_watch, return_exceptions=True)
+            self._supervision_release_task = None
         listener_watchdog = getattr(self, "_listener_watchdog_task", None)
         if listener_watchdog is not None:
             listener_watchdog.cancel()

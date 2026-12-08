@@ -298,3 +298,33 @@ reported as ``dropped`` by ``flush_pending_notice()``. ``delivered`` is a count 
 what that flush actually delivered, so an empty queue reports ``0`` instead of a
 success nobody earned. Boundary: the guarantee is "the last
 ``MAX_ROLLBACK_NOTICES`` administrators", not unbounded retention.
+
+
+## Round 4: the target that runs, and releasing a lock the service holds
+
+**The engine that runs a turn decides its locality.** A Provider-backed backend is
+registered as `her-v2`, and `_build_adapter_config` builds the adapter for that
+engine from `get_her_v3_target()`. `active_engines()` therefore reads that
+target, never the older HER v2 selection kept in the artifact: reading the older
+selection let the two diverge, so a saved on-box answer hid off-box work from
+`model.cloud` and a saved off-box answer hid on-box work from `model.local`.
+
+**The boundary covers a restart.** `register_routes()` calls
+`SupervisionService.adopt_boundary()`, which re-applies the owner-only boundary
+and takes the write hold whenever the document it loads is already managed. Before
+this, the hold existed only after the next publication, so a machine locked before
+a restart sat unprotected until something published again.
+
+**A device owner can release while the service runs.** The holder keeps both
+documents open for writing, so the owner's command cannot rename them
+(`WinError 5`). It leaves `supervision_release.request.json` with the facts it
+authenticated with and waits; the holder reads it, checks the request is fresh and
+describes a device-owner session (not the service session, not a service account,
+console owner named), performs the release with its own access and answers in
+`supervision_release.result.json`. The audit entry records those facts.
+Boundary: the authority is the caller's own check, which the holder cannot repeat
+-- it runs as the service subject, so the operating system reports the service's
+identity for it. A same-subject process could write such a request claiming an
+owner's facts; it could equally kill the holder and then write the documents. That
+is the same-subject boundary already stated above, not a new authority, and it is
+why the hold is described as isolation from other subjects.
