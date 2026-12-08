@@ -9,13 +9,15 @@ a report: a turn that *is* one of our own reports, delivered back over HChat
 (the reserved body marker is frozen into the Run's metadata where the message
 arrives), and a turn that failed on the very agent the preference names as
 its target.  An ordinary inbound HChat task is a real failure and is still
-reported.
+reported, and so is one that merely quotes the marker inside a sentence: the
+marker only counts where it stands on a line of its own.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -42,6 +44,13 @@ from remote.internet_address import LocalAddress, parse_hchat_address
 _SETTINGS_VERSION = 1
 _SETTINGS_NAME = "debug_reporting.json"
 _REPORT_MARKER = "[HASHI AUTOMATED DEBUG REPORT]"
+# The HChat display envelope every sent body is wrapped in, written as a literal
+# instead of importing the formatter so this module stays import-cycle free.  A
+# report's envelope carries the address block and nothing but the marker; a line
+# that keeps talking past the address block merely quotes the marker.
+_HCHAT_REPORT_ENVELOPE = re.compile(
+    r"^\[hchat from [^\]\n]+\]\s*" + re.escape(_REPORT_MARKER) + r"$"
+)
 # Frozen into an inbound Run's metadata when its body carries the marker.
 AUTOMATIC_REPORT_METADATA_KEY = "automatic_debug_report"
 
@@ -56,16 +65,29 @@ class DebugReportingSettings:
 def is_automatic_debug_report_message(message: object) -> bool:
     """Return whether one HChat body carries HASHI's reserved report marker.
 
-    The report we send starts with the marker line, so a receiving ingress sees
-    it suffixed to the HChat display envelope
-    (``[hchat from agent@INSTANCE] [HASHI AUTOMATED DEBUG REPORT]``).  Matching
-    the end of a line recognises both the raw body and the enveloped one.
+    Recognition is deliberately narrow.  The marker counts only when it stands
+    on a line of its own - the report we build starts with exactly that line,
+    and an enveloped report keeps it there under the autoreply instruction - or
+    when the display envelope carries nothing but the marker
+    (``[hchat from agent@INSTANCE] [HASHI AUTOMATED DEBUG REPORT]``), which is
+    how a renderer that drops the instruction paragraph presents it.
+
+    A normal task that merely quotes the marker inside a sentence is not a
+    report: its failure must still be reported, and its answer must still be
+    routed back.  Matching any line's tail would swallow both.
     """
 
-    return any(
-        line.strip().endswith(_REPORT_MARKER)
-        for line in str(message or "").splitlines()
-    )
+    first_non_empty = True
+    for raw in str(message or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line == _REPORT_MARKER:
+            return True
+        if first_non_empty and _HCHAT_REPORT_ENVELOPE.match(line):
+            return True
+        first_non_empty = False
+    return False
 
 
 def record_automatic_report_metadata(

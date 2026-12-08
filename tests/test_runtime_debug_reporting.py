@@ -708,6 +708,111 @@ def test_an_enveloped_report_body_is_still_recognised(tmp_path: Path):
     )
 
 
+QUOTED_MARKER_BODY = (
+    "[hchat from angie@HASHI4] please check the task that carries this marker "
+    "[HASHI AUTOMATED DEBUG REPORT]"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # A normal sentence that merely quotes the marker at its end.
+        QUOTED_MARKER_BODY,
+        "请检查带这个日志标记的任务 [HASHI AUTOMATED DEBUG REPORT]",
+        # The marker inside a sentence, not standing on a line of its own.
+        "[hchat from angie@HASHI4] the run logged [HASHI AUTOMATED DEBUG REPORT]\n"
+        "and then went quiet",
+    ],
+)
+def test_a_body_that_only_quotes_the_marker_is_not_a_report(body: str) -> None:
+    """Quoting the marker inside a sentence must not look like our report."""
+
+    assert not runtime_debug_reporting.is_automatic_debug_report_message(body)
+
+
+def test_our_own_report_is_still_recognised_in_every_shape(tmp_path: Path) -> None:
+    """Control: the raw body, the enveloped body and the envelope-line form match."""
+
+    from tools.hchat_send import format_hchat_message
+
+    runtime = _runtime(tmp_path)
+    raw = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-source-0320",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.DebugReportingSettings(
+            enabled=True, target="zhaojun@HASHI1", journal="journal.md"
+        ),
+    )
+    assert runtime_debug_reporting.is_automatic_debug_report_message(raw)
+    assert runtime_debug_reporting.is_automatic_debug_report_message(
+        format_hchat_message("angie", "HASHI4", raw)
+    )
+    assert runtime_debug_reporting.is_automatic_debug_report_message(
+        format_hchat_message(
+            "angie", "HASHI4", raw, include_autoreply_instruction=False
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["hchat", "protocol:message", "hchat-exchange"])
+async def test_a_task_quoting_the_marker_still_reports_its_failure(
+    tmp_path: Path, source: str
+) -> None:
+    """A normal task that quoted the marker keeps its failure report."""
+
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(
+        runtime, target="zhaojun@HASHI1", journal="journal.md"
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+    _freeze_inbound_body(runtime, "req-quoted", QUOTED_MARKER_BODY)
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-quoted",
+        {"success": False, "error": "shadow_offline", "source": source},
+    )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_task_quoting_the_marker_is_still_replied_to() -> None:
+    """The same predicate gates replies; a quoting task reaches the reply path."""
+
+    receiver = object.__new__(FlexibleAgentRuntime)
+    receiver.name = "zhaojun"
+    receiver.logger = _Logger()
+    item = SimpleNamespace(
+        request_id="req-quoted-reply",
+        prompt=QUOTED_MARKER_BODY,
+        # A one-way request answers this deterministically, right after the
+        # marker guard, so the test never touches a transport.
+        request_metadata={"_hchat_context": {"reply_policy": "no_reply"}},
+    )
+
+    outcome = await FlexibleAgentRuntime._hchat_route_reply(
+        receiver, item, "here is the check you asked for"
+    )
+
+    assert outcome is None
+    assert not any(
+        "Automatic debug report reply suppressed" in line
+        for line in receiver.logger.messages
+    )
+    assert any(
+        "one-way (DO NOT REPLY) request" in line for line in receiver.logger.messages
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["hchat", "protocol:message", "hchat-exchange"])
 async def test_every_ingress_skips_reporting_a_report(tmp_path: Path, source: str):
