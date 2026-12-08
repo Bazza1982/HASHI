@@ -30,6 +30,14 @@ On Windows use Get-Command hashi -All in PowerShell or where hashi in CMD.
 On Linux/macOS/WSL use command -v hashi. Keep native Windows and WSL
 installations in their intended OS environment.
 
+### Remote LAN diagnostics
+
+`hashi doctor` reports Remote configuration validity separately from endpoint
+reachability. Correct an invalid `remote/config.yaml` port even when the probe
+can reach an endpoint selected by fallback. On Windows, an Allow rule by itself
+reports no rule conflict. A matching Block with an unreadable firewall profile
+or protocol is a possible conflict. A confirmed Block requires a readable scope.
+
 ## Runtime setup is incomplete
 
 The current runtime requires the approved CPython patch and locked dependency

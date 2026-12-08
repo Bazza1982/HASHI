@@ -56,7 +56,7 @@ def _usable_port(value: Any) -> int | None:
 
     try:
         resolved = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return resolved if 0 < resolved <= 65535 else None
 

@@ -334,6 +334,27 @@ NETSH_PRIVATE_ALLOW_UNSCOPED_BLOCK = NETSH_PRIVATE_ALLOW_PUBLIC_BLOCK.replace(
 class NewHostFirewallScopeTests(unittest.TestCase):
     """Round-5 review: an unconfirmed or disjoint scope is not a definite block."""
 
+    def test_a_private_allow_without_a_block_reports_no_conflict(self) -> None:
+        allow, _, _ = NETSH_PRIVATE_ALLOW_PUBLIC_BLOCK.partition("Rule Name:                            block-public")
+        report = _firewall_probe(allow, 48255)
+        self.assertTrue(report["rule_present"])
+        self.assertFalse(report["blocked"])
+        self.assertFalse(report["uncertain"])
+        self.assertIn("inbound allow rule", report["detail"])
+
+    def test_a_lone_tcp_block_with_missing_profiles_is_uncertain(self) -> None:
+        block = """Rule Name: Unscoped block
+Enabled: Yes
+Protocol: TCP
+LocalPort: 48255
+Action: Block
+"""
+        report = _firewall_probe(block, 48255)
+        self.assertFalse(report["rule_present"])
+        self.assertFalse(report["blocked"])
+        self.assertTrue(report["uncertain"])
+        self.assertIn("scope is unconfirmed", report["detail"])
+
     def test_a_block_without_a_protocol_is_reported_as_a_possible_conflict(self) -> None:
         report = _firewall_probe(NETSH_TCP_ALLOW_PLUS_PROTOCOLLESS_BLOCK, 48255)
         self.assertTrue(report['rule_present'])
@@ -388,6 +409,22 @@ class NewHostConfigReportingTests(unittest.TestCase):
 
 class Round6DoctorGapTests(unittest.TestCase):
     """The two gaps the round-5 review reproduced on 8e0036c."""
+
+    def test_nonfinite_server_ports_leave_a_readable_lan_report(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            _write(root / "agents.json", json.dumps({"global": {"api_host": "127.0.0.1"}}))
+            for port in (".inf", "-.inf", ".nan"):
+                with self.subTest(port=port):
+                    _write(root / "remote" / "config.yaml", f"server:\n  host: 127.0.0.1\n  port: {port}\n")
+                    with mock.patch.object(service_endpoints, "discover_local_hosts", return_value=[]):
+                        with mock.patch.object(terminal_support, "_health_status", return_value=(False, "")):
+                            report = terminal_support._lan_probe(root)
+                    self.assertEqual(report["config"]["state"], "invalid")
+                    self.assertIn("server.port", report["config"]["error"])
+                    self.assertEqual(report["api_host"], "127.0.0.1")
+                    self.assertIs(report["api_host_state"], True)
+                    self.assertEqual(report["port"], remote_endpoint_config.DEFAULT_HASHI_REMOTE_PORT)
 
     def test_a_parseable_but_wrong_config_shape_is_reported_not_crashed(self) -> None:
         import tempfile

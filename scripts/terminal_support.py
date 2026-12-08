@@ -305,25 +305,27 @@ def _profile_set(value):
     if not text:
         return None
     names = {part.strip().lower() for part in text.replace('，', ',').split(',') if part.strip()}
-    mapped = {_PROFILE_ALIASES.get(name, name) for name in names}
+    mapped = {_PROFILE_ALIASES.get(name) for name in names}
     if 'any' in mapped:
         return set(_ALL_PROFILES)
-    return mapped
+    return mapped if mapped and None not in mapped else None
 
 
-def _profiles_overlap(left, right):
-    """Whether a block rule covers a profile an allow rule also covers.
+def _profiles_overlap(allow_profiles, block_profiles):
+    """Return True for a confirmed block, False for none, or None for unknown scope."""
 
-    True when the two provably share a profile and False when they provably
-    do not. None means a scope could not be read: that is a possible
-    conflict, never a confirmed one.
-    """
-
-    known_left = [item for item in left if item]
-    known_right = [item for item in right if item]
-    if not known_left or not known_right:
+    if not block_profiles:
+        return False
+    if not allow_profiles:
+        return True if any(block_profiles) else None
+    if any(allow & block for allow in allow_profiles if allow
+           for block in block_profiles if block):
+        return True
+    if None in allow_profiles or None in block_profiles:
         return None
-    return any(a & b for a in known_left for b in known_right)
+    return False
+
+
 _ENABLED_VALUES = {'yes', 'true', '是'}
 _ALLOW_VALUES = {'allow', '允许'}
 _BLOCK_VALUES = {'block', '阻止'}
@@ -413,7 +415,7 @@ def _firewall_probe(port):
                             + '); firewall state unknown')
         return report
     wanted = str(int(port or 0))
-    allow = block = uncertain = False
+    uncertain = False
     allow_profiles = []
     block_profiles = []
     for rule in _netsh_rule_blocks((completed.stdout or '').splitlines()):
@@ -430,16 +432,16 @@ def _firewall_probe(port):
             continue
         profiles = _profile_set(_netsh_field(rule, 'profile'))
         if action in _ALLOW_VALUES:
-            allow = True
             allow_profiles.append(profiles)
-        elif protocol in {'tcp', 'any'}:
-            block = True
+        elif protocol in _TCP_CAPABLE_PROTOCOLS:
             block_profiles.append(profiles)
         else:
             # The rule names no protocol, so it may or may not cover TCP: that
             # is not enough to report the port as blocked.
             uncertain = True
-    overlap = True if not allow else _profiles_overlap(allow_profiles, block_profiles)
+    allow = bool(allow_profiles)
+    block = bool(block_profiles)
+    overlap = _profiles_overlap(allow_profiles, block_profiles)
     if overlap is None:
         uncertain = True
     report['rule_present'] = allow
@@ -448,22 +450,15 @@ def _firewall_probe(port):
     if allow and block and overlap is True:
         report['detail'] = (f'port {wanted} has both Allow and Block inbound rules; '
                             'Block wins')
-    elif allow and block and overlap is False:
-        report['detail'] = ('port ' + wanted + ' has an allow rule and a block rule for '
-                            'different profiles; the port is not blocked there')
-    elif allow and uncertain:
-        report['detail'] = ('port ' + wanted + ' has an allow rule and a block rule whose '
-                            'scope is unconfirmed; possible conflict')
+    elif uncertain:
+        report['detail'] = (f'an inbound Block rule may cover port {wanted}. '
+                            'Its scope is unconfirmed; possible conflict')
+    elif allow and block:
+        report['detail'] = (f'port {wanted} has Allow and Block rules for different profiles')
     elif allow:
         report['detail'] = 'inbound allow rule mentions port ' + wanted
-    elif block and uncertain:
-        report['detail'] = ('inbound block rule mentions port ' + wanted
-                            + '; a rule without a protocol leaves the scope unconfirmed')
     elif block:
-        report['detail'] = 'inbound block rule mentions port ' + wanted + '; no allow rule'
-    elif uncertain:
-        report['detail'] = ('a block rule without a protocol may mention port ' + wanted
-                            + '; possible conflict')
+        report['detail'] = f'inbound Block rule mentions port {wanted} with no Allow rule'
     else:
         report['detail'] = 'no enabled inbound rule mentions port ' + wanted
     return report
@@ -519,8 +514,8 @@ def _config_server_problem(config):
     if port is not None and not isinstance(port, bool):
         try:
             number = int(port)
-        except (TypeError, ValueError):
-            return 'server.port is not a number: ' + repr(port)[:40]
+        except (TypeError, ValueError, OverflowError):
+            return 'server.port is not a finite number: ' + repr(port)[:40]
         if not 0 < number <= 65535:
             return 'server.port is out of range: ' + repr(port)[:20]
     use_tls = server.get('use_tls')
