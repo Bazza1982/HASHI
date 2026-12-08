@@ -27,6 +27,7 @@ import os
 import socket
 import time
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 from typing import Callable, Sequence
 
 LAN_DIRECT = "lan_direct"
@@ -137,22 +138,60 @@ def lan_endpoint(addresses: Sequence[str], port: int) -> str:
     raise LanDirectError("lan_direct_no_address", "no private IPv4 address to advertise")
 
 
-def published_endpoint(configured: str = "") -> str:
-    """Only advertise an endpoint that really terminates TLS for us.
+def target_identity(binding: dict | None = None) -> str:
+    """Identity of the desktop target a session is bound to.
 
-    The data plane is a WebSocket; announcing ``wss://<lan-ip>:<http-port>``
-    points the caller at a listener that speaks no TLS at all, so the direct
-    path could never connect.  The endpoint therefore comes from operator
-    configuration and nowhere else -- no configuration means relay.
+    Two different Broker/Sidecar targets must never receive the same advertised
+    address, so the endpoint table is keyed by this identity and nothing else.
     """
 
-    text = str(configured or "").strip()
-    if not text.lower().startswith("wss://"):
+    if not isinstance(binding, dict):
+        return ""
+    for key in ("instance_id", "device_id", "host", "address"):
+        value = binding.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _literal_host(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme != "wss" or not parsed.hostname:
         raise LanDirectError(
             "lan_direct_wss_unconfigured",
             "no TLS endpoint is configured for direct desktop",
         )
-    return text
+    return parsed.hostname
+
+
+def target_endpoint(endpoints, target_id: str) -> tuple[str, str]:
+    """The verified endpoint of *this* target, plus the address it lives on.
+
+    An endpoint is only announced when it belongs to the target the session
+    actually opened: one instance-wide address would send two different targets
+    to the same listener, and a hostname cannot be confirmed to sit on this LAN.
+    Anything unconfirmed falls back to the relay.
+    """
+
+    if not target_id:
+        raise LanDirectError(
+            "lan_direct_target_unidentified",
+            "the session does not name a target to connect to directly",
+        )
+    table = endpoints if isinstance(endpoints, dict) else {}
+    text = str(table.get(target_id) or "").strip()
+    if not text:
+        raise LanDirectError(
+            "lan_direct_target_unconfigured",
+            "this target has no TLS endpoint for direct desktop",
+        )
+    host = _literal_host(text)
+    if not (_is_private(host) or _is_loopback(host)):
+        raise LanDirectError(
+            "lan_direct_target_unconfirmed",
+            "the advertised host is not an address on this LAN",
+        )
+    return text, host
 
 
 @dataclass
@@ -272,11 +311,12 @@ def negotiate(
     peer: str,
     session_id: str,
     target: str,
-    port: int,
+    port: int = 0,
     owner: str = "",
-    addresses: Sequence[str] | None = None,
     probe_ok: bool = True,
-    wss_url: str = "",
+    endpoints=None,
+    target_id: str = "",
+    addresses: Sequence[str] | None = None,
 ) -> dict:
     """Decide the transport for one caller.  Never raises: falls back to relay."""
 
@@ -284,11 +324,13 @@ def negotiate(
         return relay_result("disabled")
     if not probe_ok:
         return relay_result("probe_failed")
-    local = list(addresses) if addresses is not None else private_addresses()
-    if not same_lan(peer, local):
+    try:
+        endpoint, host = target_endpoint(endpoints, target_id)
+    except LanDirectError as failure:
+        return relay_result(failure.code)
+    if not same_lan(peer, [host]):
         return relay_result("not_same_lan")
     try:
-        endpoint = published_endpoint(wss_url)
         token, ttl = policy.mint(session_id=session_id, target=target, owner=owner)
     except LanDirectError as failure:
         return relay_result(failure.code)

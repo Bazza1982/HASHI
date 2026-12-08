@@ -34,18 +34,18 @@ def test_negotiate_falls_back_when_no_tls_listener_is_configured():
     )
 
     assert result["mode"] == lan.RELAY
-    assert result["reason"] == "lan_direct_wss_unconfigured"
+    assert result["reason"] == "lan_direct_target_unidentified"
     assert "endpoint" not in result and "token" not in result, (
         "a relay answer must carry no direct endpoint or token"
     )
 
 
 def test_negotiate_advertises_the_configured_tls_endpoint_verbatim():
-    endpoint = "wss://hashi.lan.example:9443" + lan.STREAM_PATH
+    endpoint = "wss://192.168.1.10:9443" + lan.STREAM_PATH
 
     result = lan.negotiate(
         policy(), peer="192.168.1.50", session_id="s1", target="pc",
-        port=8765, addresses=["192.168.1.10"], wss_url=endpoint,
+        port=8765, addresses=["192.168.1.10"], endpoints={"pc": endpoint}, target_id="pc",
     )
 
     assert result["mode"] == lan.LAN_DIRECT
@@ -57,7 +57,7 @@ def test_a_plain_ws_or_bare_host_is_not_treated_as_a_tls_endpoint():
     for bad in ("ws://192.168.1.10:8765" + lan.STREAM_PATH, "192.168.1.10:9443"):
         result = lan.negotiate(
             policy(), peer="192.168.1.50", session_id="s1", target="pc",
-            port=8765, addresses=["192.168.1.10"], wss_url=bad,
+            port=8765, addresses=["192.168.1.10"], endpoints={"pc": bad}, target_id="pc",
         )
         assert result["mode"] == lan.RELAY, bad
 
@@ -153,12 +153,22 @@ def test_the_socket_proves_the_session_binding_and_negotiation_asks_for_it():
     )
     assert '{"session_id", "client_id"}' in negotiate
     assert 'identifier(args["client_id"], "client")' in negotiate
-    assert "HASHI_LAN_DIRECT_WSS" in negotiate
+    assert "_lan_endpoints(api)" in negotiate and "HASHI_LAN_DIRECT_WSS" not in negotiate
     assert "lan_direct_wss_unconfigured" not in negotiate or True
 
 
-def test_published_endpoint_rejects_empty_configuration():
-    with pytest.raises(lan.LanDirectError) as failure:
-        lan.published_endpoint("")
-    assert failure.value.code == "lan_direct_wss_unconfigured"
-    assert lan.published_endpoint("wss://x:1/y") == "wss://x:1/y"
+def test_target_endpoint_requires_this_targets_own_verified_address():
+    with pytest.raises(lan.LanDirectError) as unidentified:
+        lan.target_endpoint({}, "")
+    assert unidentified.value.code == "lan_direct_target_unidentified"
+    with pytest.raises(lan.LanDirectError) as unconfigured:
+        lan.target_endpoint({"other": "wss://192.168.1.10:9443/x"}, "pc")
+    assert unconfigured.value.code == "lan_direct_target_unconfigured"
+    with pytest.raises(lan.LanDirectError) as plain:
+        lan.target_endpoint({"pc": "http://192.168.1.10:9443/x"}, "pc")
+    assert plain.value.code == "lan_direct_wss_unconfigured"
+    with pytest.raises(lan.LanDirectError) as named:
+        lan.target_endpoint({"pc": "wss://hashi.lan.example:9443/x"}, "pc")
+    assert named.value.code == "lan_direct_target_unconfirmed"
+    assert lan.target_endpoint({"pc": "wss://192.168.1.10:9443/x"}, "pc") == (
+        "wss://192.168.1.10:9443/x", "192.168.1.10")

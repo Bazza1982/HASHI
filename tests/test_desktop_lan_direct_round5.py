@@ -34,7 +34,7 @@ def _issue(policy):
         target="desk-1",
         port=8730,
         addresses=LAN,
-        wss_url="wss://hashi.local:8730/api/v1/desktop/lan-direct/stream",
+        endpoints={"pc": "wss://192.168.1.10:8730/api/v1/desktop/lan-direct/stream"}, target_id="pc",
     )
     if answer.get("mode") != "lan_direct":
         raise AssertionError("expected a direct token, got %r" % (answer,))

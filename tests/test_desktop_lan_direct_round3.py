@@ -50,7 +50,7 @@ class _Api:
         self.app = web.Application()
         self.lan_direct_secret = "s3cret"
         self.lan_direct_addresses = ["192.168.1.10"]
-        self.lan_direct_wss_url = "wss://hashi.lan.example:9443" + lan.STREAM_PATH
+        self.lan_direct_endpoints = {"pc-1": "wss://192.168.1.10:9443" + lan.STREAM_PATH}
 
 
 def _client(*, seed=True):

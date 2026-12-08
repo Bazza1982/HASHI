@@ -16,6 +16,7 @@ from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
 from orchestrator.desktop_lan_direct import (LAN_DIRECT_ENGINE_MODES, STREAM_PATH, LanDirectError, LanDirectPolicy, admit as admit_lan_direct, binding_key,
+    target_identity,
     verify as verify_lan_direct,
                                                negotiate as negotiate_lan_direct)
 
@@ -95,6 +96,25 @@ def _trusted_proxies(api) -> set[str]:
         or ""
     )
     return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _lan_endpoints(api) -> dict:
+    """Per-target TLS endpoint table.
+
+    An endpoint is announced only for the target it is configured for; a target
+    without its own entry (or a table that is not a mapping) stays on the relay
+    rather than borrowing another target's address.
+    """
+
+    table = getattr(api, "lan_direct_endpoints", None)
+    if not isinstance(table, dict):
+        raw = os.environ.get("HASHI_LAN_DIRECT_TARGETS", "")
+        try:
+            loaded = json.loads(raw) if str(raw).strip() else {}
+        except ValueError:
+            loaded = {}
+        table = loaded if isinstance(loaded, dict) else {}
+    return {str(key): str(value) for key, value in table.items() if str(key).strip()}
 
 
 def _lan_peer(request, api=None) -> str:
@@ -612,15 +632,11 @@ def register_desktop_api(api):
         return web.json_response(negotiate_lan_direct(
             lan_direct,
             peer=_lan_peer(request, api),
-            wss_url=str(
-                getattr(api, "lan_direct_wss_url", "")
-                or os.environ.get("HASHI_LAN_DIRECT_WSS", "")
-            ),
             session_id=session_id,
             target=binding_key(record.binding),
             owner=owner,
-            port=_lan_port(request),
-            addresses=getattr(api, "lan_direct_addresses", None),
+            endpoints=_lan_endpoints(api),
+            target_id=target_identity(record.binding),
             probe_ok=body.get("probe_ok", True) is not False,
         ))
 

@@ -99,9 +99,9 @@ def test_negotiate_matrix_falls_back_to_relay():
 
     direct = lan.negotiate(policy, peer="192.168.1.50", session_id="s1", target="pc",
                            port=8765, addresses=addresses,
-                           wss_url="wss://hashi.lan.example:9443" + lan.STREAM_PATH)
+                           endpoints={"pc": "wss://192.168.1.10:9443" + lan.STREAM_PATH}, target_id="pc")
     assert direct["mode"] == lan.LAN_DIRECT
-    assert direct["endpoint"] == "wss://hashi.lan.example:9443" + lan.STREAM_PATH, (
+    assert direct["endpoint"] == "wss://192.168.1.10:9443" + lan.STREAM_PATH, (
         "only an endpoint that really terminates TLS may be announced"
     )
     assert direct["expires_in_seconds"] == lan.DEFAULT_TTL_SECONDS
@@ -117,7 +117,7 @@ def test_negotiate_matrix_falls_back_to_relay():
         chosen = case.pop("policy", policy)
         result = lan.negotiate(
             chosen, session_id="s1", target="pc", port=8765, **case,
-            wss_url="wss://hashi.lan.example:9443" + lan.STREAM_PATH,
+            endpoints={"pc": "wss://192.168.1.10:9443" + lan.STREAM_PATH}, target_id="pc",
         )
         assert result["mode"] == lan.RELAY, (expected, result)
         assert result["reason"] == expected, (expected, result)
@@ -125,8 +125,9 @@ def test_negotiate_matrix_falls_back_to_relay():
         assert result["engine_modes"] == list(lan.LAN_DIRECT_ENGINE_MODES)
 
     assert lan.negotiate(
-        policy, peer="192.168.1.50", session_id="s1", target="pc", port=8765, addresses=[]
-    )["reason"] == "not_same_lan", "no LAN address means the relay path, not a direct one"
+        policy, peer="192.168.1.50", session_id="s1", target="pc",
+        endpoints={"pc": "wss://10.9.9.9:9443" + lan.STREAM_PATH}, target_id="pc",
+    )["mode"] == lan.RELAY, "a target on another subnet means the relay path, not a direct one"
 
 
 # --------------------------------------------------------------------------- #
@@ -142,7 +143,7 @@ class _Api:
         self.app = web.Application()
         self.lan_direct_secret = "s3cret"
         self.lan_direct_addresses = ["192.168.1.10"]
-        self.lan_direct_wss_url = "wss://hashi.lan.example:9443" + lan.STREAM_PATH
+        self.lan_direct_endpoints = {"pc-1": "wss://192.168.1.10:9443" + lan.STREAM_PATH}
         self._v1_owner_id = lambda request: "kqs"
 
 
