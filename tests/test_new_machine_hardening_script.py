@@ -523,7 +523,7 @@ class _JsonHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            body = b'{"status":"ok","instance_id":"self-instance"}'
+            body = b'{"status":"ok","instance":{"instance_id":"self-instance"}}'
         elif self.path == "/api/agents":
             body = self.agents_body
         elif self.path == "/api/hashi/connections":
@@ -579,15 +579,106 @@ class VerifyHonestyTests(unittest.TestCase):
         handle, path = tempfile.mkstemp(suffix=".json")
         try:
             with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-                json.dump({"peer_instance": "peer-x", "reached_instance": "self-instance"}, stream)
+                json.dump({"peer_instance": "self-instance", "reached_instance": "self-instance", "authenticated": True}, stream)
             _, with_receipt = self._verify(["-PeerReceiptFile", path], loopback_peer=True)
         finally:
             os.unlink(path)
         self.assertEqual(with_receipt["peer_reverse_receipt"]["status"], "pass")
-        self.assertIn("peer-x", with_receipt["peer_reverse_receipt"]["detail"])
+        self.assertIn("authenticated", with_receipt["peer_reverse_receipt"]["detail"])
 
     def test_a_residual_program_block_fails_the_firewall_check(self):
         root = os.path.join("C:" + os.sep, "Users", "x")
         payload, checks = self._verify(["-CodeRoot", root], netsh_text=PRIVATE_PYTHON_BLOCK)
         self.assertEqual(checks["firewall_no_conflicting_block"]["status"], "fail")
         self.assertIn("python.exe", checks["firewall_no_conflicting_block"]["detail"])
+
+def _netsh_rule(name, **fields):
+    values = {
+        "Enabled": "Yes",
+        "Direction": "In",
+        "Profiles": "Private",
+        "Protocol": "TCP",
+        "Action": "Block",
+    }
+    values.update({k: v for k, v in fields.items() if v is not None})
+    lines = ["Rule Name:                            " + name, "-" * 70]
+    for key in ["Enabled", "Direction", "Profiles", "Protocol", "LocalPort", "RemoteIP", "Program", "Action"]:
+        if values.get(key):
+            lines.append("%-37s%s" % (key + ":", values[key]))
+    return "\n".join(lines) + "\n"
+
+
+class RoundFiveRuleOwnershipTests(unittest.TestCase):
+    """Round 5: a Block is only ours to delete when ownership is proven."""
+
+    def test_a_remote_scoped_block_on_our_port_is_kept_and_reported(self):
+        text = _netsh_rule("operator peer block", LocalPort="8766", RemoteIP="10.9.8.7")
+        plan = plan_from(text)
+        self.assertEqual(list(plan["deletes"]), [])
+        self.assertEqual([entry["name"] for entry in plan["unclear_blocks"]], ["operator peer block"])
+
+    def test_a_universal_program_block_is_not_silently_ignored(self):
+        text = _netsh_rule("devtools blanket block", LocalPort="8766", Program="Any")
+        plan = plan_from(text)
+        self.assertEqual(list(plan["deletes"]), ["devtools blanket block"])
+        self.assertEqual(list(plan["unclear_blocks"]), [])
+
+    def test_an_allow_on_another_port_does_not_cover_our_listener(self):
+        root = tempfile.mkdtemp(prefix="hashi-root-")
+        program = os.path.join(root, "python.exe")
+        with open(program, "wb") as stream:
+            stream.write(b"MZ")
+        text = "Rule Name:                            half open\n"
+        text += "-" * 70 + "\n"
+        for key in ["Enabled", "Direction", "Profiles", "Protocol", "LocalPort", "Program", "Action"]:
+            value = {
+                "Enabled": "Yes", "Direction": "In", "Profiles": "Private",
+                "Protocol": "TCP", "LocalPort": "12345", "Program": program, "Action": "Allow",
+            }[key]
+            text += "%-37s%s\n" % (key + ":", value)
+        plan = plan_from(text, extra=["-CodeRoot", root, "-InterpreterPaths", program])
+        self.assertEqual([entry["program"] for entry in plan["program_allows"]], [program])
+
+    def test_the_task_log_path_is_absolute_and_shared(self):
+        root = tempfile.mkdtemp(prefix="hashi-root-")
+        script = os.path.join(root, "fixture-start.cmd")
+        with open(script, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write("@echo off\n")
+        handle, path = tempfile.mkstemp(suffix=".json")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump({"HASHI": "./fixture-start.cmd"}, stream)
+            plan = plan_from("", action="autostart", extra=["-CommandsFile", path, "-CodeRoot", root])
+        finally:
+            os.unlink(path)
+        entry = {item["name"]: item for item in plan["tasks"]}["HASHI"]
+        self.assertTrue(entry["configured"])
+        self.assertIn(os.path.join(root, "logs", "hashi.out.log"), entry["wrapper"])
+
+
+class RoundFiveReceiptTests(VerifyHonestyTests):
+    """Round 5: the reverse-direction receipt must carry peer identity and authentication."""
+
+    def _receipt(self, payload):
+        handle, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream)
+        return path
+
+    def test_a_receipt_from_another_peer_is_refused(self):
+        path = self._receipt({"peer_instance": "peer-x", "reached_instance": "self-instance", "authenticated": True})
+        try:
+            _payload, checks = self._verify(["-PeerReceiptFile", path], loopback_peer=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(checks["peer_reverse_receipt"]["status"], "fail")
+        self.assertIn("peer-x", checks["peer_reverse_receipt"]["detail"])
+
+    def test_a_receipt_without_authentication_is_refused(self):
+        path = self._receipt({"peer_instance": "self-instance", "reached_instance": "self-instance"})
+        try:
+            _payload, checks = self._verify(["-PeerReceiptFile", path], loopback_peer=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(checks["peer_reverse_receipt"]["status"], "fail")
+        self.assertIn("authenticated", checks["peer_reverse_receipt"]["detail"])

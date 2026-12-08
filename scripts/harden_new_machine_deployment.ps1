@@ -106,6 +106,7 @@ function Test-OwnPortBlockRule {
     # (Windows re-creates its Block), anyone else's is kept and reported. Only an unscoped port rule is
     # ours to delete; the port alone never proves ownership when a program filter names another binary.
     if (Get-RuleProgramPath -Rule $Rule) { return $false }
+    if (Test-RuleRemoteScoped -Rule $Rule) { return $false }
     $port = [string]$Rule['LocalPort']
     if (-not $port -or $port -eq 'Any') { return $false }
     foreach ($wanted in @('8766','18800'))
@@ -119,8 +120,31 @@ function Get-RuleProgramPath {
     param($Rule)
     $program = [string]$Rule['Program']
     if (-not $program) { return '' }
+    # "Any"/"*" is a universal filter, not a program scope: treat it as unscoped so a universal
+    # Block on our port is handled like any other port-level Block instead of vanishing into ignored.
+    if ($program -eq 'Any' -or $program -eq '*') { return '' }
     if ($program -match '^%(.+)%\\(.+)$') { return ($program -replace '^%(.+)%\\(.+)$', '') }
     return $program
+}
+
+function Test-RuleRemoteScoped {
+    param($Rule)
+    # A rule that limits which remote hosts it applies to was authored for that peer; naming one of
+    # our ports does not prove it is ours to delete, so it is kept and reported instead.
+    $remote = [string]$Rule['RemoteIP']
+    if (-not $remote) { $remote = [string]$Rule['RemoteAddress'] }
+    if (-not $remote) { return $false }
+    return (-not ($remote -eq 'Any' -or $remote -eq '*'))
+}
+
+function Resolve-LogDirectory {
+    # One absolute log directory for the plan, the directory creation and the scheduled-task
+    # argument: a relative -LogDir resolved twice against different working directories diverges.
+    param([string]$Path, [string]$Base)
+    if (-not $Path) { return '' }
+    if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
+    $root = if ($Base) { $Base } else { (Get-Location).Path }
+    return (Join-Path $root $Path)
 }
 
 function Test-ProgramBlockRule {
@@ -186,6 +210,12 @@ function Test-ProgramAllowRule {
     if (-not ($profiles -match 'Private' -or $profiles -match 'Any')) { return $false }
     $protocol = [string]$Rule['Protocol']
     if ($protocol -and $protocol -ne 'TCP' -and $protocol -ne 'Any') { return $false }
+    $port = [string]$Rule['LocalPort']
+    if ($port -and $port -ne 'Any') {
+        $covers = $false
+        foreach ($wanted in @('8766','18800')) { if ($port -match "(^|,)\s*$wanted(\s*,|$)") { $covers = $true } }
+        if (-not $covers) { return $false }
+    }
     return $true
 }
 
@@ -223,6 +253,7 @@ function Get-FirewallPlan {
     $deletes = New-Object System.Collections.ArrayList
     $flips = New-Object System.Collections.ArrayList
     $ignored = New-Object System.Collections.ArrayList
+    $unclear = New-Object System.Collections.ArrayList
     $allRules = @(Get-NetshRuleBlocks -Lines $lines)
     foreach ($rule in $allRules)
     {
@@ -247,7 +278,9 @@ function Get-FirewallPlan {
             $ruleProgram = Get-RuleProgramPath -Rule $rule
             $ruleProfiles = [string]$rule['Profiles']
             $inPrivateScope = ($ruleProfiles -match 'Private' -or $ruleProfiles -match 'Any')
-            if ($inPrivateScope -and ($namesOurPort -or ($ruleProgram -match '(python|node)\.exe$'))) {
+            if ($inPrivateScope -and $namesOurPort -and (-not $ruleProgram) -and ([string]$rule['Protocol'] -eq 'TCP')) {
+            [void]$unclear.Add([pscustomobject]@{ name = $name; reason = 'remote-scoped Block on our port; ownership not proven' })
+            } elseif ($inPrivateScope -and ($namesOurPort -or ($ruleProgram -match '(python|node)\.exe$'))) {
                 [void]$ignored.Add([pscustomobject]@{ name = $name; program = $ruleProgram; reason = 'scope unclear (protocol or ownership not proven)' })
             }
         }
@@ -262,12 +295,13 @@ function Get-FirewallPlan {
         deletes             = @($deletes)
         flips               = @($flips)
         ignored_blocks      = @($ignored)
+        unclear_blocks      = @($unclear)
         code_root           = $CodeRoot
         adds                = @($FirewallAllow)
         program_allows      = @($programAllows)
         interpreter_paths   = @(Get-InterpreterList)
         operator_step       = 'Set-NetConnectionProfile -NetworkCategory Private'
-        note                = 'Only Block rules that name port 8766/18800 are deleted; Windows own program-level python/node Blocks are flipped to Allow by Name (they come back after a reboot, deleting them is undone) and only when their interpreter lives under -CodeRoot. Every other Block rule is left untouched and listed in ignored_blocks.'
+        note                = 'Only Block rules that name port 8766/18800 are deleted; Windows own program-level python/node Blocks are flipped to Allow by Name (they come back after a reboot, deleting them is undone) and only when their interpreter lives under -CodeRoot. Every other Block rule is left untouched and listed in ignored_blocks; an unscoped TCP Block on our ports that is limited to specific remote hosts stays in unclear_blocks because its ownership is not proven.'
     }
 }
 
@@ -323,7 +357,8 @@ function Get-AutostartPlan {
     {
         $level = $AutostartTiers[$name]
         $slug = (($name -replace '[^A-Za-z0-9]+','-').Trim('-')).ToLowerInvariant()
-        $logFile = Join-Path $LogDir ($slug + '.out.log')
+        $logDirResolved = Resolve-LogDirectory -Path $LogDir -Base $workDir
+        $logFile = Join-Path $logDirResolved ($slug + '.out.log')
         $command = $commands[$name]
         $resolved = Resolve-AutostartProgram -Command $command -BaseDirectory $workDir
         $entry = if ($resolved.ok) { '"' + $resolved.full + '"' + $resolved.rest } else { $command }
@@ -403,6 +438,9 @@ function Invoke-Verify {
         [void]$checks.Add([pscustomobject]@{ name='firewall_no_conflicting_block'; status='fail'; detail=('still blocked by: ' + ($residualBlockRules -join ', ')) })
     } else {
         [void]$checks.Add([pscustomobject]@{ name='firewall_no_conflicting_block'; status='pass'; detail='no Private inbound Block rule covers 8766/18800 and no in-scope python/node Block is left' })
+        if (@($firewall.unclear_blocks).Count -gt 0) {
+        [void]$checks.Add([pscustomobject]@{ name='firewall_unclear_block'; status='not_verified'; detail=('kept, ownership unclear: ' + ((@($firewall.unclear_blocks) | ForEach-Object { $_.name }) -join ', ')) })
+        }
     }
 
     # Log evidence is required: an absent -LogPath, or a path that does not exist, must not read as a pass.
@@ -463,6 +501,15 @@ function Invoke-Verify {
         try { $selfAddresses = @([System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) | ForEach-Object { $_.IPAddressToString }) } catch { $selfAddresses = @() }
         $peerIsSelf = ($peerHost -in @('127.0.0.1','localhost','::1')) -or ($selfAddresses -contains $peerHost)
         if ($peerIsSelf) {
+            $peerId = ''
+            # A loopback peer is never evidence of reachability, but its id is still needed to check a
+            # receipt against this peer rather than against nothing.
+            try {
+                $idProbe = Invoke-WebRequest -Uri ($PeerBaseUrl.TrimEnd('/') + '/health') -TimeoutSec 5 -UseBasicParsing
+                $idBody = $idProbe.Content | ConvertFrom-Json
+                if ($idBody.instance -and $idBody.instance.instance_id) { $peerId = [string]$idBody.instance.instance_id }
+                elseif ($idBody.instance_id) { $peerId = [string]$idBody.instance_id }
+            } catch { $peerId = '' }
             [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='not_verified'; detail=('peer host ' + $peerHost + ' is this machine; a loopback /health probe proves no reverse LAN direction') })
         } elseif (-not $PeerApiToken) {
             [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='not_verified'; detail='no -PeerApiToken given; /health alone cannot prove an authenticated reverse direction' })
@@ -470,8 +517,20 @@ function Invoke-Verify {
         try {
             $peer = Invoke-WebRequest -Uri ($PeerBaseUrl.TrimEnd('/') + '/health') -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
             $peerId = ''
+            # Read the peer id even when the peer is this host: the receipt cannot be checked against a
+            # comparator we chose not to read, and loopback still never counts as reachability evidence.
+            try {
+                $idProbe = Invoke-WebRequest -Uri ($PeerBaseUrl.TrimEnd('/') + '/health') -TimeoutSec 5 -UseBasicParsing
+                $idBody = $idProbe.Content | ConvertFrom-Json
+                if ($idBody.instance -and $idBody.instance.instance_id) { $peerId = [string]$idBody.instance.instance_id }
+                elseif ($idBody.instance_id) { $peerId = [string]$idBody.instance_id }
+            } catch { $peerId = '' }
             try { $peerBody = $peer.Content | ConvertFrom-Json } catch { $peerBody = $null }
-            if ($peerBody) { foreach ($key in @('instance_id','instance','hostname','host')) { if ($peerBody.$key) { $peerId = [string]$peerBody.$key; break } } }
+            if ($peerBody) {
+            # The real Remote /health nests its id under instance.instance_id; top-level keys are a fallback.
+            if ($peerBody.instance -and $peerBody.instance.instance_id) { $peerId = [string]$peerBody.instance.instance_id }
+            if (-not $peerId) { foreach ($key in @('instance_id','hostname','host')) { if ($peerBody.$key) { $peerId = [string]$peerBody.$key; break } } }
+            }
             if ([int]$peer.StatusCode -ne 200) { [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='fail'; detail=('HTTP ' + [int]$peer.StatusCode) }) }
             elseif (-not $peerId) { [void]$checks.Add([pscustomobject]@{ name='peer_remote_health'; status='not_verified'; detail='peer answered HTTP 200 without identifying its instance' }) }
             else {
@@ -507,7 +566,12 @@ function Invoke-Verify {
             $receipt = Get-Content -LiteralPath $PeerReceiptFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $reached = [string]$receipt.reached_instance
             $selfId = ''
-            try { $selfId = [string](Invoke-RestMethod -Uri ($BaseUrl.TrimEnd('/') + '/health') -TimeoutSec 5).instance_id } catch { $selfId = '' }
+            try {
+            $healthBody = Invoke-RestMethod -Uri ($BaseUrl.TrimEnd('/') + '/health') -TimeoutSec 5
+            $selfId = ''
+            if ($healthBody.instance -and $healthBody.instance.instance_id) { $selfId = [string]$healthBody.instance.instance_id }
+            elseif ($healthBody.instance_id) { $selfId = [string]$healthBody.instance_id }
+            } catch { $selfId = '' }
             if (-not $reached) {
                 [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail='receipt does not name the instance the peer reached' })
             } elseif (-not $selfId) {
@@ -515,7 +579,14 @@ function Invoke-Verify {
             } elseif ($reached -ne $selfId) {
                 [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail=('receipt names ' + $reached + ' but this instance is ' + $selfId) })
             } else {
-                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='pass'; detail=('peer ' + [string]$receipt.peer_instance + ' reported reaching ' + $reached) })
+                $authOk = ($receipt.authenticated -eq $true) -or ($receipt.auth_ok -eq $true) -or ($receipt.reached_authenticated -eq $true)
+                if ($peerId -and $receipt.peer_instance -and ([string]$receipt.peer_instance -ne $peerId)) {
+                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail=('receipt came from ' + [string]$receipt.peer_instance + ' but the peer is ' + $peerId) })
+                } elseif (-not $authOk) {
+                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail='receipt does not record a successful authenticated reach-back' })
+                } else {
+                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='pass'; detail=('peer ' + [string]$receipt.peer_instance + ' reported an authenticated reach of ' + $reached) })
+                }
             }
         } catch {
             [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail=('receipt unreadable: ' + $_.Exception.Message) })
@@ -563,11 +634,13 @@ switch ($Action) {
                 $why = @($blocked | ForEach-Object { $_.task_name + ': ' + $_.problem }) -join '; '
                 throw ('refusing to register any task; fix every -CommandsFile entry first: ' + $why)
             }
-            if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force -ErrorAction Stop | Out-Null }
+            $workDir = Get-AutostartWorkDir
+            $logDirResolved = Resolve-LogDirectory -Path $LogDir -Base $workDir
+            if (-not (Test-Path -LiteralPath $logDirResolved)) { New-Item -ItemType Directory -Path $logDirResolved -Force -ErrorAction Stop | Out-Null }
             $workDir = Get-AutostartWorkDir
             $registered = New-Object System.Collections.ArrayList
             foreach ($task in $plan.tasks) {
-                $logFile = Join-Path $LogDir ($task.task_name + '.out.log')
+                $logFile = Join-Path $logDirResolved ($task.task_name + '.out.log')
                 try {
                     $argument = '/c ""' + $task.wrapper_command + ' >> ""' + $logFile + '"" 2>&1""'
                     $taskAction = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $argument -WorkingDirectory $workDir
