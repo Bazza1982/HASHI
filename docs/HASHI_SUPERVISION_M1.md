@@ -202,3 +202,29 @@ names, and HASHI has no GPU-preference entry outside Hashi Compute.
   keeps receipts in target order, and a hung instance only costs its own
   timeout. A dispatch that no instance accepted does not consume a policy
   version.
+
+### Round 4: one file, two slot identities, one lifecycle, no redirects
+
+* **The supervised slots live where the dispatch wrote them.** secrets.json
+  may sit outside the bridge home (global_config.secrets_path). The service
+  now carries that path, and cleanup removes supervision:<slot> from it, so
+  unmanaging hands the user's own key back instead of leaving the override in
+  place. An inbound unpair that cannot finish the cleanup answers
+  supervision_unmanage_incomplete (500) rather than unpaired.
+* **The two credentials bind separately.** A batch job is bound to the slot it
+  was admitted against: the user's slot hashes the bare name, the supervised
+  slot hashes supervision:<name>. A job admitted with the user's key keeps
+  the user's key even after a dispatch lands a supervised value under the same
+  name, and a job admitted with a supervised key fails with
+  "The original credential for this batch is unavailable" once the
+  administrator withdraws it, instead of silently spending the user's key.
+* **Confirmation, removal and the credential publication are one lifecycle.**
+  peer_pair_confirm, kick, the upstream unpair report and the detach step
+  of unmanage share one lock, so a removal can no longer land between the
+  managed row commit and the credential write and leave an orphan credential.
+  kick reports credential_released.
+* **A redirect is never followed.** The transport installs a redirect handler
+  that refuses to build the follow-up request: urlopen would replay the whole
+  request, pairing credential header included, at an origin that never passed
+  the trusted-endpoint check. A 3xx now surfaces as peer_redirect_refused
+  (502) and the redirect target receives nothing.

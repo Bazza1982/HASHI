@@ -8,6 +8,8 @@ rather than an in-process fake transport.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import http.server
 import json
 import logging
 import socket
@@ -26,6 +28,7 @@ from orchestrator.supervision import (
     SWITCHES,
     SupervisionApi,
     SupervisionError,
+    SupervisionService,
     SupervisionStore,
     register_routes,
 )
@@ -1136,3 +1139,215 @@ def test_a_dispatch_rejects_a_peer_that_answers_as_another_instance(tmp_path: Pa
         assert result["receipts"][0]["error"] == "peer_identity_mismatch"
         assert beta.status()["overlay"] == {}
         assert beta.status()["policy_version"] == 0
+
+
+# ---- round 4: shared secrets path, slot identity, lifecycle, redirects ----
+
+
+def _stub_origin(handler_class):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_class)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_unmanaging_clears_the_supervised_slots_in_the_configured_file(tmp_path: Path):
+    """Apply and cleanup must read the same secrets.json, wherever it lives."""
+
+    from orchestrator.config_json import read_config_json
+    from orchestrator.flexible_backend_registry import get_secret_lookup_order
+    from orchestrator.supervision_credentials import managed_slot
+
+    home = tmp_path / "beta"
+    _write_runtime_config(home, instance="beta")
+    key = get_secret_lookup_order("openrouter", "")[0]
+    configured = tmp_path / "profile" / "secrets.json"
+    configured.parent.mkdir(parents=True, exist_ok=True)
+    configured.write_text(
+        json.dumps({key: "sk-user", managed_slot(key): "sk-managed"}), encoding="utf-8"
+    )
+
+    store = SupervisionStore(home / "state")
+
+    def adopt(document):
+        document["role"] = ROLE_MANAGED
+        document["administrator"] = {"instance": "alpha", "endpoint": ""}
+
+    store.transaction("beta", adopt)
+    service = SupervisionService(store, "beta", secrets_path=configured)
+
+    assert service.unmanage()["role"] == ROLE_STANDALONE
+
+    secrets = read_config_json(configured)
+    assert managed_slot(key) not in secrets  # the supervised override is gone
+    assert secrets[key] == "sk-user"  # the user's own key survived
+    assert _credential_resolver(secrets)._resolve_api_key_and_slot("openrouter")[0] == "sk-user"
+    # Cleanup never touched a file the dispatch did not write to.
+    assert not (home / "secrets.json").exists()
+
+
+def test_an_inbound_unpair_reports_a_cleanup_it_could_not_finish(tmp_path: Path, monkeypatch):
+    """Leaving the pairing must not claim success while a supervised key stays."""
+
+    import orchestrator.supervision_apply as apply_module
+
+    from orchestrator.supervision_credentials import managed_slot
+
+    home = tmp_path / "beta"
+    _write_runtime_config(home, instance="beta")
+    configured = tmp_path / "profile" / "secrets.json"
+    configured.parent.mkdir(parents=True, exist_ok=True)
+    configured.write_text(
+        json.dumps({"openrouter": "sk-user", managed_slot("openrouter"): "sk-managed"}),
+        encoding="utf-8",
+    )
+    store = SupervisionStore(home / "state")
+
+    def adopt(document):
+        document["role"] = ROLE_MANAGED
+        document["administrator"] = {"instance": "alpha", "endpoint": ""}
+
+    store.transaction("beta", adopt)
+    store.update_credentials(
+        lambda document: document.__setitem__(
+            "self", {"instance": "beta", "token": "t" * 48, "managed": True}
+        )
+    )
+    service = SupervisionService(store, "beta", secrets_path=configured)
+
+    def refuse(*args, **kwargs):
+        raise OSError("the secrets file is read-only")
+
+    monkeypatch.setattr(apply_module, "write_secrets_json", refuse)
+
+    failure = _as_error(service.peer_unpair, "t" * 48, {"instance": "alpha"})
+    assert (failure.code, failure.status) == ("supervision_unmanage_incomplete", 500)
+    # The user's own slot is still there: reporting "unpaired" would be a lie.
+    assert json.loads(configured.read_text(encoding="utf-8"))["openrouter"] == "sk-user"
+
+
+def test_a_batch_bound_to_the_user_slot_never_spends_the_supervised_key(tmp_path: Path):
+    """The two credentials live in two slots, so they bind separately."""
+
+    from orchestrator.flexible_backend_registry import get_secret_lookup_order
+    from orchestrator.supervision_credentials import managed_slot
+
+    key = get_secret_lookup_order("openrouter", "")[0]
+    manager = _credential_resolver({key: "sk-user"})
+    value, slot_id = manager._resolve_api_key_and_slot("openrouter")
+    assert value == "sk-user"
+    assert slot_id == hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    # A dispatch lands a supervised key under the same name while the job runs.
+    manager.secrets = {key: "sk-user", managed_slot(key): "sk-managed"}
+    assert manager._resolve_api_key_and_slot("openrouter")[0] == "sk-managed"
+    # The job admitted against the user's key keeps the user's key.
+    assert manager._resolve_api_key_and_slot("openrouter", bound_slot_id=slot_id)[0] == "sk-user"
+
+    supervised_slot_id = hashlib.sha256(managed_slot(key).encode("utf-8")).hexdigest()
+    assert supervised_slot_id != slot_id
+    assert (
+        manager._resolve_api_key_and_slot("openrouter", bound_slot_id=supervised_slot_id)[0]
+        == "sk-managed"
+    )
+
+    # The supervisor withdraws the key: the bound slot is gone, so say so
+    # rather than silently spending the user's own key.
+    manager.secrets = {key: "sk-user"}
+    with pytest.raises(ValueError):
+        manager._resolve_api_key_and_slot("openrouter", bound_slot_id=supervised_slot_id)
+
+
+def test_a_removal_during_the_credential_write_leaves_no_orphan(tmp_path: Path):
+    """Confirmation, removal and the credential write are one lifecycle."""
+
+    with Instance(tmp_path / "a", "alpha") as alpha:
+        alpha.switches(administration=True)
+        code = alpha.invite()
+        real = alpha.store.update_credentials
+        entered = threading.Event()
+        removed = threading.Event()
+
+        def slow(mutate):
+            if not entered.is_set():
+                entered.set()
+                removed.wait(0.8)  # the removal window sits exactly here
+            return real(mutate)
+
+        alpha.store.update_credentials = slow
+        outcome: dict = {}
+
+        def confirm():
+            try:
+                outcome["value"] = alpha.service.peer_pair_confirm(
+                    {"code": code, "instance": "beta", "endpoint": ""}
+                )
+            except BaseException as exc:  # surfaced by the assertions below
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=confirm)
+        worker.start()
+        try:
+            assert entered.wait(5), "the pairing never reached its credential write"
+            kick = alpha.service.kick("beta")
+            removed.set()
+        finally:
+            worker.join(15)
+            alpha.store.update_credentials = real
+
+        assert "error" not in outcome, outcome.get("error")
+        assert outcome["value"]["ok"] and kick["ok"]
+        # The removal won: no row, and therefore no credential for one.
+        assert alpha.status()["managed"] == []
+        assert alpha.store.credential_token("beta") == ""
+
+
+def test_a_redirect_never_carries_the_pairing_credential(tmp_path: Path):
+    """An authorised origin that answers 3xx must not be followed anywhere."""
+
+    seen: list[str] = []
+
+    class _Trap(http.server.BaseHTTPRequestHandler):
+        def _record(self):
+            seen.append(f"{self.command} {self.path}")
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):  # noqa: N802 - stdlib naming
+            self._record()
+
+        def do_GET(self):  # noqa: N802 - a followed 302 replays the request as GET
+            self._record()
+
+        def log_message(self, *args):
+            pass
+
+    trap = _stub_origin(_Trap)
+    trap_origin = f"http://127.0.0.1:{trap.server_address[1]}"
+
+    class _Redirect(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - stdlib naming
+            self.send_response(302)
+            self.send_header("Location", trap_origin + "/api/v1/supervision/peer/pair/confirm")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    origin = _stub_origin(_Redirect)
+    origin_url = f"http://127.0.0.1:{origin.server_address[1]}"
+    try:
+        service = SupervisionService(SupervisionStore(tmp_path / "state"), "beta")
+        failure = _as_error(service.pair, origin_url, "invite-code")
+        # Red shows the leak: the trap records the replayed request (and its
+        # credential header) the moment the redirect is followed.
+        assert seen == []
+        assert failure.code == "peer_redirect_refused"
+    finally:
+        for server in (origin, trap):
+            server.shutdown()
+            server.server_close()

@@ -44,6 +44,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -583,8 +584,24 @@ def _decode(raw: str) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"ok": False, "error": "invalid_response"}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an unauthorised destination, never a hop.
+
+    ``urlopen`` follows a 3xx by default and replays the whole request,
+    pairing credential header included, at the new location. That location
+    never passed the trusted-endpoint check, so no redirect request is ever
+    built: the 3xx surfaces as an HTTPError and nothing is sent twice.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class HttpTransport:
     """One bounded JSON POST. A peer's own error response is returned, not raised."""
+
+    # One opener, built once: the redirect refusal lives here and nowhere else.
+    _OPENER = urllib.request.build_opener(_NoRedirect)
 
     def post_json(
         self,
@@ -603,9 +620,16 @@ class HttpTransport:
         if token:
             request.add_header(TOKEN_HEADER, token)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with self._OPENER.open(request, timeout=timeout) as response:
                 return int(response.status), _decode(response.read(1_000_000).decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
+            if 300 <= int(exc.code) < 400:
+                raise SupervisionError(
+                    "peer_redirect_refused",
+                    f"the peer answered {int(exc.code)} towards another origin; a "
+                    "redirect never carries the pairing credential",
+                    status=502,
+                ) from exc
             return int(exc.code), _decode(exc.read(500_000).decode("utf-8", "replace"))
         except Exception as exc:  # offline, DNS, refused, timeout
             raise SupervisionError(
@@ -627,12 +651,24 @@ class SupervisionService:
         transport: HttpTransport | None = None,
         clock: Callable[[], float] = time.time,
         application: Any = None,
+        secrets_path: str | Path | None = None,
     ):
         self.store = store
         self.instance = instance
         self.transport = transport or HttpTransport()
         self._clock = clock
         self.application = application
+        # Applying and cleaning up must read the same file: a profile may put
+        # secrets.json outside the bridge home, and cleanup used to guess the
+        # default path, leaving the supervised slots behind.
+        configured = secrets_path or getattr(application, "secrets_path", None)
+        self.secrets_path = (
+            Path(configured) if configured else store.directory.parent / "secrets.json"
+        )
+        # Confirmation, removal and the credential publication are one pairing
+        # lifecycle: a removal landing between the row commit and the credential
+        # write would otherwise leave a credential for a row that is gone.
+        self._pairing_lock = threading.Lock()
 
     # -- helpers ---------------------------------------------------------
     def _load(self) -> dict[str, Any]:
@@ -962,20 +998,22 @@ class SupervisionService:
         # Publish the credential only once the managed row exists, so a
         # conflicted or retried transaction never leaves a credential for a
         # pairing that never happened.
-        result = self.store.transaction(self.instance, mutate)
-        try:
-            self.store.update_credentials(
-                lambda document: document.setdefault("peers", {}).__setitem__(
-                    instance, {"token": token, "managed": True}
+        with self._pairing_lock:
+            result = self.store.transaction(self.instance, mutate)
+            try:
+                self.store.update_credentials(
+                    lambda document: document.setdefault("peers", {}).__setitem__(
+                        instance, {"token": token, "managed": True}
+                    )
                 )
-            )
-        except BaseException as exc:
-            self._release_pairing(instance, str(result.get("invite") or ""))
-            raise SupervisionError(
-                "supervision_pairing_incomplete",
-                f"the credential for {instance} could not be stored; the pairing was released",
-                status=500,
-            ) from exc
+            except BaseException as exc:
+                self._release_pairing(instance, str(result.get("invite") or ""))
+                raise SupervisionError(
+                    "supervision_pairing_incomplete",
+                    f"the credential for {instance} could not be stored; the pairing "
+                    "was released",
+                    status=500,
+                ) from exc
         result.pop("invite", None)
         return result
 
@@ -1048,14 +1086,15 @@ class SupervisionService:
                 }
             return {"ok": True, "duplicate": False, "received": clean}
 
-        result = self.store.transaction(self.instance, mutate)
-        if kind == "unpair":
-            try:
-                self.store.update_credentials(
-                    lambda document: (document.get("peers") or {}).pop(instance, None)
-                )
-            except SupervisionError:
-                pass
+        with self._pairing_lock:
+            result = self.store.transaction(self.instance, mutate)
+            if kind == "unpair":
+                try:
+                    self.store.update_credentials(
+                        lambda document: (document.get("peers") or {}).pop(instance, None)
+                    )
+                except SupervisionError:
+                    pass
         return {**result, "instance": self.instance}
 
     # -- managed side: inbound apply / unpair -----------------------------
@@ -1158,8 +1197,19 @@ class SupervisionService:
         if doc["role"] != ROLE_MANAGED:
             raise SupervisionError("not_managed", "this instance is not Managed", status=409)
         self._authenticate_self(self.store.load_credentials(), token)
-        self.store.transaction(self.instance, self._detach)
-        self._release_credentials()
+        with self._pairing_lock:
+            self.store.transaction(self.instance, self._detach)
+            released = self._release_credentials()
+        if not released:
+            # The peer asked to leave; answering "unpaired" while a supervised
+            # key survives would keep the administrator's credential in use.
+            raise SupervisionError(
+                "supervision_unmanage_incomplete",
+                "this instance is Standalone, but its pairing credential or a "
+                "supervised key could not be released; repeat the operation to "
+                "finish the cleanup",
+                status=500,
+            )
         return {
             "ok": True,
             "role": ROLE_STANDALONE,
@@ -1321,13 +1371,16 @@ class SupervisionService:
         removed["token"] = str(
             (credentials.get("peers", {}).get(name) or {}).get("token") or ""
         )
-        result = self.store.transaction(self.instance, mutate)
-        try:
-            self.store.update_credentials(
-                lambda document: (document.get("peers") or {}).pop(name, None)
-            )
-        except SupervisionError:
-            pass  # the row is gone, so a leftover token can never be used
+        with self._pairing_lock:
+            result = self.store.transaction(self.instance, mutate)
+            try:
+                self.store.update_credentials(
+                    lambda document: (document.get("peers") or {}).pop(name, None)
+                )
+                released = True
+            except SupervisionError:
+                released = False  # the row is gone, so a leftover token is unusable
+        result["credential_released"] = released
         result["notified"] = self._notify_unpair(
             removed.get("endpoint", ""), removed.get("token", "")
         )
@@ -1358,8 +1411,10 @@ class SupervisionService:
             for name, _endpoint_value in endpoints.items():
                 token = str((peers.get(name) or {}).get("token") or "")
                 notified += self._notify_unpair(endpoints[name], token)
-        self.store.transaction(self.instance, self._detach)
-        if not self._release_credentials():
+        with self._pairing_lock:
+            self.store.transaction(self.instance, self._detach)
+            released = self._release_credentials()
+        if not released:
             raise SupervisionError(
                 "supervision_unmanage_incomplete",
                 "this instance is Standalone, but its pairing credential or a supervised "
@@ -1398,7 +1453,11 @@ class SupervisionService:
         except SupervisionError:
             released = False
         try:
-            purge_managed_credentials(self.store.directory.parent, instance_id=self.instance)
+            purge_managed_credentials(
+                self.store.directory.parent,
+                self.secrets_path,
+                instance_id=self.instance,
+            )
         except (OSError, ValueError):
             released = False
         return released
@@ -1753,6 +1812,7 @@ def register_routes(server) -> SupervisionApi:
         store_for(global_config),
         instance_name(global_config),
         application=_overlay_application(global_config),
+        secrets_path=getattr(global_config, "secrets_path", None),
     )
     owner_for = getattr(server, "_strict_authenticated_owner", None) or server._v1_owner_id
     # A server without an administrator predicate is the personal profile,

@@ -2075,18 +2075,35 @@ class FlexibleBackendManager:
         slots = [explicit_secret] if explicit_secret else []
         if not provider_id:
             slots.extend(get_secret_lookup_order(engine, self.config.name))
+        from orchestrator.supervision_credentials import managed_slot, managed_value
+
         for name in slots:
             # The fingerprint is of the slot name. A new value in the same
             # slot keeps the binding, and credential material stays in memory.
-            slot_id = hashlib.sha256(name.encode("utf-8")).hexdigest()
-            if bound_slot_id and slot_id != bound_slot_id:
-                continue
-            # A supervised value shadows only its own slot, so the user's
-            # own key stays in the file and comes back when the instance is
-            # unmanaged.
-            from orchestrator.supervision_credentials import managed_value
-
-            api_key, supervised = managed_value(self.secrets, name)
+            # The supervised value lives in its own slot, so the two bind
+            # separately: a job admitted against the user's own key must never
+            # start spending a supervised key that appeared later, and a job
+            # admitted against a supervised key fails once it is withdrawn
+            # instead of silently falling back to the user's.
+            user_slot = hashlib.sha256(name.encode("utf-8")).hexdigest()
+            supervised_slot = hashlib.sha256(
+                managed_slot(name).encode("utf-8")
+            ).hexdigest()
+            if bound_slot_id:
+                if bound_slot_id == supervised_slot:
+                    api_key = self.secrets.get(managed_slot(name))
+                    slot_id, supervised = supervised_slot, True
+                elif bound_slot_id == user_slot:
+                    api_key = self.secrets.get(name)
+                    slot_id, supervised = user_slot, False
+                else:
+                    continue
+            else:
+                # A supervised value shadows only its own slot, so the user's
+                # own key stays in the file and comes back when the instance
+                # is unmanaged.
+                api_key, supervised = managed_value(self.secrets, name)
+                slot_id = supervised_slot if supervised else user_slot
             if api_key:
                 self.logger.info(
                     "Resolved API key for %s via '%s'%s",
