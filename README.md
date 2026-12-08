@@ -41,6 +41,8 @@ adapts, and verifies in a continuous loop.
 | Repeatable multi-step work | [HAL event automation](docs/HAL_RUNTIME_v0.1.md), Nagare workflows, scheduled jobs |
 | Long-running coordination | Superloop taskboards, explicit waits, HChat across trusted instances |
 | Client integrations | Authenticated Backend APIs and an optional model API Gateway |
+| Interactive explanations | [Blackboard](docs/HASHI_BLACKBOARD_V1.md) lets an Agent hand off an interactive board to a compatible Workbench. |
+| Pair and manage instances | Optional [Supervision](docs/HASHI_SUPERVISION_M1.md) separates administration, control and reporting. See [report visibility](docs/HASHI_SUPERVISION_M3.md) for what leaves a managed instance. |
 
 Capabilities depend on the selected engine, permissions, installed extras,
 and connected services. See the [integration guide](docs/INTEGRATIONS.md).
