@@ -106,7 +106,7 @@ function Test-OwnPortBlockRule {
     # (Windows re-creates its Block), anyone else's is kept and reported. Only an unscoped port rule is
     # ours to delete; the port alone never proves ownership when a program filter names another binary.
     if (Get-RuleProgramPath -Rule $Rule) { return $false }
-    if (Test-RuleRemoteScoped -Rule $Rule) { return $false }
+    if (Test-RuleAddressScoped -Rule $Rule) { return $false }
     $port = [string]$Rule['LocalPort']
     if (-not $port -or $port -eq 'Any') { return $false }
     foreach ($wanted in @('8766','18800'))
@@ -127,14 +127,18 @@ function Get-RuleProgramPath {
     return $program
 }
 
-function Test-RuleRemoteScoped {
+function Test-RuleAddressScoped {
     param($Rule)
-    # A rule that limits which remote hosts it applies to was authored for that peer; naming one of
-    # our ports does not prove it is ours to delete, so it is kept and reported instead.
+    # A rule that limits the remote hosts or the local address it applies to was authored for that scope;
+    # naming one of our ports does not prove it is ours to delete, so it is kept and reported.
     $remote = [string]$Rule['RemoteIP']
     if (-not $remote) { $remote = [string]$Rule['RemoteAddress'] }
-    if (-not $remote) { return $false }
-    return (-not ($remote -eq 'Any' -or $remote -eq '*'))
+    if (-not $remote) { $remote = 'Any' }
+    if ($remote -and (-not ($remote -eq 'Any' -or $remote -eq '*'))) { return $true }
+    $local = [string]$Rule['LocalIP']
+    if (-not $local) { $local = [string]$Rule['LocalAddress'] }
+    if (-not $local) { return $false }
+    return (-not ($local -eq 'Any' -or $local -eq '*'))
 }
 
 function Resolve-LogDirectory {
@@ -166,7 +170,7 @@ function Test-ProgramBlockRule {
     return [pscustomobject]@{
         program       = $program
         in_scope      = (Test-ProgramInScope -Program $program)
-        remote_scoped = (Test-RuleRemoteScoped -Rule $Rule)
+        address_scoped = (Test-RuleAddressScoped -Rule $Rule)
     }
 }
 
@@ -272,7 +276,7 @@ function Get-FirewallPlan {
         $programBlock = Test-ProgramBlockRule -Rule $rule
         if ($programBlock)
         {
-            if ($programBlock.remote_scoped -and $name) { [void]$unclear.Add([pscustomobject]@{ name = $name; reason = 'address scope not proven (remote-scoped Block on our interpreter)' }) }
+            if ($programBlock.address_scoped -and $name) { [void]$unclear.Add([pscustomobject]@{ name = $name; reason = 'address scope not proven (address-scoped Block on our interpreter)' }) }
             elseif ($programBlock.in_scope -and $name -and -not $flips.Contains($name)) { [void]$flips.Add($name) }
             elseif ($name) { [void]$ignored.Add([pscustomobject]@{ name = $name; program = $programBlock.program; reason = 'interpreter outside -CodeRoot' }) }
         }
@@ -286,7 +290,7 @@ function Get-FirewallPlan {
             $ruleProfiles = [string]$rule['Profiles']
             $inPrivateScope = ($ruleProfiles -match 'Private' -or $ruleProfiles -match 'Any')
             if ($inPrivateScope -and $namesOurPort -and (-not $ruleProgram) -and ([string]$rule['Protocol'] -eq 'TCP')) {
-            [void]$unclear.Add([pscustomobject]@{ name = $name; reason = 'remote-scoped Block on our port; ownership not proven' })
+            [void]$unclear.Add([pscustomobject]@{ name = $name; reason = 'address-scoped Block on our port; ownership not proven' })
             } elseif ($inPrivateScope -and ($namesOurPort -or ($ruleProgram -match '(python|node)\.exe$'))) {
                 [void]$ignored.Add([pscustomobject]@{ name = $name; program = $ruleProgram; reason = 'scope unclear (protocol or ownership not proven)' })
             }

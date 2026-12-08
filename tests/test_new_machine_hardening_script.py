@@ -602,7 +602,7 @@ def _netsh_rule(name, **fields):
     }
     values.update({k: v for k, v in fields.items() if v is not None})
     lines = ["Rule Name:                            " + name, "-" * 70]
-    for key in ["Enabled", "Direction", "Profiles", "Protocol", "LocalPort", "RemoteIP", "Program", "Action"]:
+    for key in ["Enabled", "Direction", "Profiles", "Protocol", "LocalPort", "RemoteIP", "LocalIP", "Program", "Action"]:
         if values.get(key):
             lines.append("%-37s%s" % (key + ":", values[key]))
     return "\n".join(lines) + "\n"
@@ -616,6 +616,15 @@ class RoundFiveRuleOwnershipTests(unittest.TestCase):
         plan = plan_from(text)
         self.assertEqual(list(plan["deletes"]), [])
         self.assertEqual([entry["name"] for entry in plan["unclear_blocks"]], ["operator peer block"])
+
+    def test_a_local_ip_scoped_block_on_our_port_is_kept_and_reported(self):
+        # A Block narrowed to one local address is operator authored for that scope; naming 8766 does
+        # not prove it is ours to delete, so it is kept and reported as unclear instead.
+        text = _netsh_rule("operator local block", LocalPort="8766", LocalIP="192.168.1.50")
+        plan = plan_from(text)
+        self.assertEqual(list(plan["deletes"]), [])
+        self.assertEqual([entry["name"] for entry in plan["unclear_blocks"]], ["operator local block"])
+        self.assertIn("address-scoped", plan["unclear_blocks"][0]["reason"])
 
     def test_a_universal_program_block_is_not_silently_ignored(self):
         text = _netsh_rule("devtools blanket block", LocalPort="8766", Program="Any")

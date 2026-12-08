@@ -31,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\harden_new_machine_d
 - `-ApiToken` 缺失 ⇒ `api_agents_list` 记「未验证」；返回空对象 `{}` 判 **fail**（不是一个 agent）。
 - `-PeerBaseUrl` 指向**另一台机器**的 HASHI Remote（`8766`），`-PeerAgentUrl` 指向**同一台机器**的 Agent API（`18800`）—— 两者是不同端点。脚本要求对端 `/health` 200 且自报 instance，再用 Token 拉一次 `-PeerAgentUrl/api/agents`，并校验响应确实是 agent 列表（`{}` 不算）。
 - 但上面两次请求**都从本机发出**，只证明「本机能到对端」，不构成反向证据。反向方向必须由对端自己留下回执：`-PeerReceiptFile` 指向对端写下的 JSON（至少含 `peer_instance` 与 `reached_instance`），只有 `reached_instance` 等于本实例 id 才判 `peer_reverse_receipt: pass`；缺回执＝未验证、本机读不到自身 id＝未验证、名字不符＝fail。回环地址或缺 Token 同样只能记「未验证」。
-- `firewall_no_conflicting_block` 同时检查**待删除的端口 Block** 与**待翻转的本部署程序 Block**，两者任一残留都判 fail；归属不明的 Block（例如同样写 8766/18800 但**限定了 `RemoteIP`** 的操作员规则）不会被删除，它被列入 `unclear_blocks` 并由 `firewall_unclear_block` 报 `not_verified`（退出码 2），绝不静默通过。
+- `firewall_no_conflicting_block` 同时检查**待删除的端口 Block** 与**待翻转的本部署程序 Block**，两者任一残留都判 fail；归属不明的 Block（例如同样写 8766/18800 但**限定了 `RemoteIP` 或 `LocalIP`** 的操作员规则）不会被删除，它被列入 `unclear_blocks` 并由 `firewall_unclear_block` 报 `not_verified`（退出码 2），绝不静默通过。
 
 `-Apply` 才会真正改主机（需要管理员）。**脚本本身不做任何写入，除非你显式 `-Apply`。**
 
