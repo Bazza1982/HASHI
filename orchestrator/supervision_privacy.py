@@ -178,6 +178,20 @@ MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/+-]{0,63}$")
 _HEX_DIGITS = frozenset("0123456789abcdef")
 
 
+#: Fields that promise a *time* while the schema types them as text: a string
+#: in one of these is somebody's sentence, not a timestamp, so it stays home.
+_TEXT_EPOCH_KEYS = frozenset(
+    {"at", "started_at", "finished_at", "queued_at", "reported_at", "sent_at"}
+)
+
+#: Fields that promise an identifier: a receipt, a report, an acknowledgement.
+_IDENTIFIER_KEYS = frozenset({"receipt_id", "report_id", "request_id", "ack_id"})
+IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+
+#: Fields that promise *which sections were applied*: labels, never prose.
+_APPLIED_KEYS = frozenset({"applied", "applied_items", "applied_projects"})
+
+
 def _is_hex64(value):
     return isinstance(value, str) and len(value) == 64 and set(value.lower()) <= _HEX_DIGITS
 
@@ -196,6 +210,24 @@ def semantic_ok(name, value):
         return isinstance(value, str) and bool(MODEL_RE.match(value)) and not SECRET_VALUE_RE.search(value)
     if key in _COUNT_KEYS or key.endswith(_COUNT_SUFFIXES):
         return type(value) in (int, float)
+    if key in _TEXT_EPOCH_KEYS:
+        # Declared as text, but a time is an epoch or it is prose: accept the
+        # integer and its digit-only serialisation, nothing else.
+        if type(value) is int:
+            return EPOCH_MIN <= value <= EPOCH_MAX
+        return (
+            isinstance(value, str)
+            and value.isdigit()
+            and EPOCH_MIN <= int(value) <= EPOCH_MAX
+        )
+    if key in _IDENTIFIER_KEYS:
+        return isinstance(value, str) and bool(IDENTIFIER_RE.match(value))
+    if key in _APPLIED_KEYS:
+        if not isinstance(value, (list, tuple)):
+            return False
+        return all(
+            isinstance(entry, str) and bool(LABEL_RE.match(entry)) for entry in value
+        )
     return True
 
 

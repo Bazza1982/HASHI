@@ -2477,10 +2477,22 @@ class SupervisionService:
 
         return int(self.store.transaction(self.instance, mutate).get("depth") or 0)
 
-    def _may_still_send(self, item: Mapping[str, Any], endpoint: str, level: str) -> bool:
-        """True when the authorisation that produced ``item`` is still in force."""
+    def _may_still_send(
+        self,
+        item: Mapping[str, Any],
+        endpoint: str,
+        level: str,
+        *,
+        current: ConfigDocument | None = None,
+    ) -> bool:
+        """True when the authorisation that produced ``item`` is still in force.
 
-        current = self._load()
+        ``current`` lets a caller that already holds a document inside a
+        transaction judge the *same* revision it is about to publish, so the
+        decision and the queue change happen at one commit.
+        """
+
+        current = self._load() if current is None else current
         administrator = current["administrator"] or {}
         if current["role"] != ROLE_MANAGED or not administrator:
             return False
@@ -2524,6 +2536,51 @@ class SupervisionService:
                 return True
         return False
 
+    def _claim_for_send(
+        self, item: Mapping[str, Any], endpoint: str, level: str
+    ) -> dict[str, Any]:
+        """Re-check the authorisation and take the entry out of the queue together.
+
+        The post happens after this commit, so a revocation that lands while the
+        report is in flight cannot be interleaved with the decision to send it,
+        and a second flush cannot post the same entry again.
+        """
+
+        report_id = str(item.get("report_id") or "")
+
+        def mutate(current: ConfigDocument) -> dict[str, Any]:
+            queue = [
+                entry
+                for entry in (current.get("queue") or [])
+                if str(entry.get("report_id") or "") != report_id
+            ]
+            if not self._may_still_send(item, endpoint, level, current=current):
+                dead = self._entry_can_never_send(item, endpoint)
+                if dead:
+                    # Nothing can authorise this entry again; leaving it in the
+                    # queue would block every compliant report behind it.
+                    current["queue"] = queue
+                return {"claimed": False, "dead": dead}
+            current["queue"] = queue
+            return {"claimed": True, "dead": False}
+
+        return self.store.transaction(self.instance, mutate)
+
+    def _requeue_for_send(self, item: Mapping[str, Any]) -> None:
+        """Put a claimed entry back when the post did not leave the machine."""
+
+        report_id = str(item.get("report_id") or "")
+
+        def mutate(current: ConfigDocument) -> dict[str, Any]:
+            queue = list(current.get("queue") or [])
+            if any(str(entry.get("report_id") or "") == report_id for entry in queue):
+                return {"requeued": False}
+            queue.append(dict(item))
+            current["queue"] = queue
+            return {"requeued": True}
+
+        self.store.transaction(self.instance, mutate)
+
     def flush_queue(self) -> dict[str, Any]:
         """Send what the queue holds, oldest first, and stop at the first refusal."""
 
@@ -2550,10 +2607,12 @@ class SupervisionService:
         blocked = ""
         discarded: list[str] = []
         for item in sendable:
-            if not self._may_still_send(item, endpoint, level):
-                if self._entry_can_never_send(item, endpoint):
-                    # The authorisation cannot return; drop the entry so it
-                    # stops blocking the compliant reports queued behind it.
+            # The claim is the send decision: the entry leaves the queue in the
+            # same commit that re-checks the authorisation, so nothing that
+            # happens during the post can revive or duplicate it.
+            claim = self._claim_for_send(item, endpoint, level)
+            if not claim["claimed"]:
+                if claim["dead"]:
                     discarded.append(str(item.get("report_id") or ""))
                     continue
                 # Switched off or downgraded while this batch was in flight:
@@ -2577,6 +2636,7 @@ class SupervisionService:
                 )
             except SupervisionError as exc:
                 # Stops here; everything not delivered stays queued in order.
+                self._requeue_for_send(item)
                 blocked = exc.code
                 break
             if status == 200 and reply.get("ok"):
@@ -2586,6 +2646,7 @@ class SupervisionService:
                 # Permanently refused: keeping it would block the queue forever.
                 refused.append(str(item["report_id"]))
                 continue
+            self._requeue_for_send(item)
             blocked = str(reply.get("error") or "report_rejected")
             break
 
