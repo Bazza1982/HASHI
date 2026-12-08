@@ -132,13 +132,37 @@ def expand_browser_call(
     return f"Error: unknown compact browser tool '{name}'"
 
 
-_ACT_DESCRIPTION = (
-    "Act on a web page with a real browser on one call. Pick the action: "
-    "click | fill | type | scroll | key | wait | select | hover. "
-    "'fill' sets an input value; 'type' drives a rich editor "
-    "(contenteditable). 'wait' waits for a selector to appear. "
-    "Supply url, then selector, plus text/key/value for the chosen action."
-)
+def act_description(actions=None) -> str:
+    """The act facade's help text for one route's supported action set.
+
+    The published enum and this sentence come from the same set: a route that
+    cannot run an action must not name it in prose either, or a small model
+    reads the sentence and sends a call that can only fail.
+    """
+
+    names = [
+        name for name in _ACT_TARGETS if actions is None or name in actions
+    ]
+    notes = []
+    if "fill" in names:
+        notes.append("'fill' sets an input value")
+    if "type" in names:
+        notes.append("'type' drives a rich editor (contenteditable)")
+    if "wait" in names:
+        notes.append("'wait' waits for a selector to appear")
+    text = (
+        "Act on a web page with a real browser on one call. Pick the action: "
+        + " | ".join(names)
+        + ". "
+    )
+    if notes:
+        text += "; ".join(notes) + ". "
+    return text + (
+        "Supply url, then selector, plus text/key/value for the chosen action."
+    )
+
+
+_ACT_DESCRIPTION = act_description()
 
 COMPACT_BROWSER_SCHEMAS: list[dict] = [
     {
@@ -197,7 +221,7 @@ COMPACT_BROWSER_SCHEMAS: list[dict] = [
                     "action": {
                         "type": "string",
                         "enum": list(_ACT_TARGETS),
-                        "description": "click | fill | type | scroll | key | wait | select | hover.",
+                        "description": " | ".join(_ACT_TARGETS) + ".",
                     },
                     "selector": {
                         "type": "string",

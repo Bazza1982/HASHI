@@ -162,7 +162,9 @@ connection parameters:
   `browser_play` and `browser_open_play_verify` are extension contracts
   (`headless_action_unsupported`), so they are absent from the schemas, from
   `tool_find` and from admission on route 1, and `browser_act` offers
-  click | fill | scroll | key | wait | select | hover there. Refusal happens
+  click | fill | scroll | key | wait | select | hover there — in the enum and
+  in the help text alike, so the sentence a small model reads never names an
+  action the route cannot run. Refusal happens
   before execution, which matters for the media-verification tool: it probes
   the extension and may launch a desktop browser, so route 1 must answer
   first.
@@ -175,7 +177,11 @@ connection parameters:
   the advertised choices, from the automatic single-browser selection, from
   capability availability (`extension_bridge_not_connected`) and from
   dispatch, which states `provider=extension` instead of relying on a
-  browser name that both providers could share.
+  browser name that both providers could share. That stated transport
+  outranks the model's `browser_target` at every entry: the target only
+  chooses among browsers registered under it, and a target that names the
+  other transport (`embedded`) is refused
+  (`browser_target_conflicts_with_route`) rather than moving the call.
 - `/browser 3` (Brave `web_search` + `web_fetch`) is unchanged.
 
 The route is read when each model payload is assembled, not when the tool view

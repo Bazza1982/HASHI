@@ -25,6 +25,7 @@ from orchestrator.background_job_policy import background_job_start_authorized
 from tools.browser_compact import (
     COMPACT_BROWSER_TOOLS,
     HEADLESS_ACT_TARGETS,
+    act_description,
     expand_browser_call,
 )
 from tools.schemas import TOOL_SCHEMA_MAP, ALL_TOOL_NAMES
@@ -691,8 +692,14 @@ class ToolRegistry:
                                 if item in HEADLESS_ACT_TARGETS
                             ]
                             action_schema["description"] = (
-                                "click | fill | scroll | key | wait | select | hover."
+                                " | ".join(HEADLESS_ACT_TARGETS) + "."
                             )
+                        # The help text must name the same set as the enum, or
+                        # a small model reads 'type' in the sentence and sends
+                        # an action this route cannot run.
+                        function["description"] = act_description(
+                            HEADLESS_ACT_TARGETS
+                        )
                     function["description"] = (
                         str(function.get("description") or "").rstrip()
                         + " Runs the standalone HASHI headless browser (route 1);"
@@ -2234,8 +2241,10 @@ class ToolRegistry:
         relay_arguments = dict(arguments)
         if self.browser_route() == "extension":
             # The Worker that receives this relay dispatches to the broker on
-            # our behalf, so the transport travels with the call.
-            relay_arguments.setdefault("_browser_provider", "extension")
+            # our behalf, so the transport travels with the call. It is stated
+            # outright: a value of the same name comes from the caller, and a
+            # route's transport is not the caller's to override.
+            relay_arguments["_browser_provider"] = "extension"
         payload = json.dumps(
             {
                 "tool_name": tool_name,

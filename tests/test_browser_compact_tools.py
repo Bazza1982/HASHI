@@ -953,3 +953,221 @@ async def test_the_transport_marker_never_reaches_the_extension_bridge(monkeypat
     )
     assert output == "page text"
     assert "_browser_provider" not in sent
+
+
+# -- the route's transport outranks the model's target ----------------------
+
+
+def _broker(tmp_path):
+    """A real broker with a recording transport and a registration helper."""
+
+    from orchestrator.capability_broker import (
+        CapabilityBroker,
+        CapabilityRegistration,
+    )
+
+    broker = CapabilityBroker(
+        SimpleNamespace(
+            global_cfg=SimpleNamespace(instance_id="MSI"),
+            paths=SimpleNamespace(bridge_home=tmp_path, instance_id="MSI"),
+        )
+    )
+    calls: list = []
+
+    def register(capability_id: str, provider: str, name: str = "Chrome"):
+        registration = CapabilityRegistration(
+            capability_id,
+            "browser_control",
+            "MSI",
+            "device-a",
+            "user-a",
+            "windows",
+            "http",
+            "http://127.0.0.1:19111",
+            1,
+            ("get_text",),
+            123,
+            "generation-a",
+            "key-a",
+            time.time(),
+            time.time() + 60,
+            browser_id=capability_id,
+            browser_name=name,
+            provider_id=provider,
+        )
+        broker._records[registration.capability_id] = (registration, "private")
+        return registration
+
+    async def transport(registration, token, payload, timeout):
+        calls.append(registration.capability_id)
+        return {
+            "ok": True,
+            "identity": payload["identity"],
+            "worker_generation": registration.worker_generation,
+            "result": "page text",
+        }
+
+    broker.set_transport_for_testing(transport)
+    return broker, register, calls
+
+
+@pytest.mark.asyncio
+async def test_the_route_transport_is_not_overridden_by_the_model_target(tmp_path):
+    from orchestrator.capability_broker import CapabilityUnavailableError
+
+    broker, register, calls = _broker(tmp_path)
+    register("cap-embedded", "embedded")
+    register("cap-external", "extension")
+
+    with pytest.raises(CapabilityUnavailableError) as conflict:
+        await broker.invoke(
+            "browser_control",
+            "get_text",
+            {"_browser_provider": "extension", "browser_target": "embedded"},
+            agent_id="agent-a",
+            task_id="task-a",
+        )
+    assert conflict.value.reason == "browser_target_conflicts_with_route"
+    assert calls == [], "a target overriding the route still reached a worker"
+
+    assert (
+        await broker.invoke(
+            "browser_control",
+            "get_text",
+            {"_browser_provider": "extension"},
+            agent_id="agent-a",
+            task_id="task-a",
+        )
+        == "page text"
+    )
+    assert calls == ["cap-external"]
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_target_selects_only_browsers_on_the_route_transport(
+    tmp_path,
+):
+    from orchestrator.capability_broker import CapabilityUnavailableError
+
+    broker, register, calls = _broker(tmp_path)
+    register("chrome-desktop", "embedded", name="Chrome")
+    register("edge-work", "extension", name="Edge")
+
+    with pytest.raises(CapabilityUnavailableError) as missing:
+        await broker.invoke(
+            "browser_control",
+            "get_text",
+            {"_browser_provider": "extension", "browser_target": "chrome"},
+            agent_id="agent-a",
+            task_id="task-a",
+        )
+    assert missing.value.reason == "requested_browser_not_connected"
+    assert calls == [], "the embedded Chrome answered a route 4 call"
+
+    assert (
+        await broker.invoke(
+            "browser_control",
+            "get_text",
+            {"_browser_provider": "extension", "browser_target": "edge"},
+            agent_id="agent-a",
+            task_id="task-a",
+        )
+        == "page text"
+    )
+    assert calls == ["edge-work"]
+
+
+@pytest.mark.asyncio
+async def test_the_route_still_honours_an_explicit_extension_browser(tmp_path):
+    broker, register, calls = _broker(tmp_path)
+    register("chrome-main", "extension", name="Chrome")
+    register("edge-work", "extension", name="Edge")
+
+    await broker.invoke(
+        "browser_control",
+        "get_text",
+        {"_browser_provider": "extension", "browser_target": "edge-work"},
+        agent_id="agent-a",
+        task_id="task-a",
+    )
+    assert calls == ["edge-work"], "the explicit extension browser was ignored"
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_marker_is_not_the_callers_to_set(tmp_path, monkeypatch):
+    from tools import registry as registry_module
+
+    seen: dict = {}
+
+    class _Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, limit=-1):
+            return b'{"output": "page text", "is_error": false}'
+
+    def fake_urlopen(request, timeout=None):
+        seen["body"] = json.loads(request.data.decode("utf-8"))
+        return _Response()
+
+    monkeypatch.setattr(registry_module.urllib_request, "urlopen", fake_urlopen)
+    registry = ToolRegistry(
+        allowed_tools=["*"],
+        access_root=tmp_path,
+        workspace_dir=tmp_path,
+        secrets={},
+        audit_context={
+            "request_source": "browser:extension",
+            "browser_gateway_proxy": {
+                "url": "http://127.0.0.1:9/browser-tool",
+                "token": "t",
+            },
+        },
+    )
+    registry.tool_availability = lambda name: {"available": True}
+    result = await registry.execute(
+        "browser_get_text",
+        {"url": "https://example.test", "_browser_provider": "embedded"},
+    )
+    assert result.output == "page text"
+    assert seen["body"]["arguments"]["_browser_provider"] == "extension"
+
+
+def test_the_headless_act_help_names_only_the_actions_it_can_run(
+    tmp_path, monkeypatch
+):
+    from tools import registry as registry_module
+
+    monkeypatch.setattr(registry_module, "_standalone_headless_ready", lambda: True)
+    registry = _registry(
+        tmp_path,
+        source="browser:headless",
+        facade=_CapabilityFacade([]),
+        real_availability=True,
+    )
+    function = _definitions(registry)["browser_act"]["function"]
+    action_schema = function["parameters"]["properties"]["action"]
+    assert action_schema["enum"] == [
+        "click",
+        "fill",
+        "scroll",
+        "key",
+        "wait",
+        "select",
+        "hover",
+    ]
+    assert "type" not in function["description"], (
+        "the help still recommends an action this route cannot run"
+    )
+    assert "type" not in action_schema["description"]
+    for name in action_schema["enum"]:
+        assert name in function["description"]
+
+    open_turn = _definitions(
+        _registry(tmp_path, browsers=[_browser_row("chrome-main")])
+    )["browser_act"]["function"]
+    assert "type" in open_turn["parameters"]["properties"]["action"]["enum"]
+    assert "type" in open_turn["description"], "the extension route lost 'type'"
