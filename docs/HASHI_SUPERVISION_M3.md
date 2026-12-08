@@ -97,7 +97,7 @@ stored queue during flush.
 | `GET /api/v1/supervision` | Status, now including `level`, `snippets`, `queued`, `queue_max` |
 | `POST /api/v1/supervision/level` | `{"level": "l1"\|"l2"\|"l3", "snippets": bool}` |
 | `POST /api/v1/supervision/queue/flush` | Deliver the held reports |
-| `GET /api/v1/supervision/summary` | Counts only, safe to hand to an Agent |
+| `GET /api/v1/supervision/summary?window=<seconds>` | Redacted report counts and coverage for the requested occurrence window. The default is 86,400 seconds and the accepted range is 60 seconds to 30 days. |
 
 All of them are owner-authenticated; the mutating ones also require the
 administrator, like every other instance-level operation.
@@ -119,10 +119,15 @@ Agent or HAL report can turn into prose:
 }
 ```
 
-It carries counts, never payloads, so a family daily report, an enterprise weekly
-report or a violation alert can be written from it by the operator's own Agent.
-The Workbench `Activity & Reports` integration and its acceptance scope are
-tracked separately.
+The HASHI backend acceptance covers local filtering, offline delivery, and the
+owner-authenticated summary. Use `received` and `received_coverage` for the
+requested time window. Use `event_counts` for combined local and received counts.
+
+Workbench tracks the Administrator's `Activity & Reports` entries under
+`workbench/supervision/m3-activity-and-reports`. The daily and weekly entries
+request 86,400 and 604,800 seconds respectively. The violation-alert entry needs
+an authorised source of identifiable policy events. The summary supplies
+aggregate counts. Report generation reuses the existing Agent or HAL flow.
 
 ## Tests
 

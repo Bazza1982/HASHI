@@ -819,11 +819,20 @@ def test_offline_reports_keep_fractional_occurrence_times_over_http(tmp_path, mo
         assert [row["occurred_at"] for row in reports] == [first_occurrence, first_occurrence + 0.5]
         assert [row["at"] for row in reports] == [now, now]
 
+        summary = alpha.endpoint + "/api/v1/supervision/summary"
         now = first_occurrence + 86_400.25
-        assert alpha.service.summary()["received"] == {"event": 1}
+        status, daily = _http("GET", summary, owner="alpha")
+        assert status == 200 and daily["received"] == {"event": 1}
+
         now = first_occurrence + 86_400.75
-        assert alpha.service.summary()["received"] == {}
-        assert alpha.service.summary(7 * 86_400)["received"] == {"event": 2}
+        status, daily = _http("GET", summary, owner="alpha")
+        assert status == 200 and daily["received"] == {}
+        assert daily["received_window_seconds"] == 86_400
+        status, weekly = _http("GET", summary + "?window=604800", owner="alpha")
+        assert status == 200 and weekly["received"] == {"event": 2}
+        assert weekly["received_coverage"]["window_seconds"] == 604_800
+        assert weekly["redacted"] is True
+        assert _http("GET", summary)[0] == 401
 
         status, reply = _http(
             "POST",
