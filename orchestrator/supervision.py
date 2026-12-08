@@ -144,7 +144,10 @@ def _trusted_models() -> frozenset[str] | None:
 
             found = frozenset(str(m) for m in available_gateway_models() if str(m or ""))
         except Exception:
-            found = frozenset()
+            # Not cached: a transient catalogue failure must be retried on the
+            # next report instead of pinning this process to the shape rule.
+            _MODEL_CATALOGUE = (False, None)
+            return None
         names = found or None
         _MODEL_CATALOGUE = (True, names)
     return names
@@ -2361,7 +2364,7 @@ class SupervisionService:
             payload_value,
             level,
             allow_snippet=bool(doc.get("snippets")),
-            trusted_models=_trusted_models(),
+            trusted_models=(_trusted_models() or frozenset()),
         )
         body = {
             "instance": self.instance,
@@ -2490,7 +2493,7 @@ class SupervisionService:
             level,
             self._clock(),
             allow_snippet=allow_snippet,
-            trusted_models=_trusted_models(),
+            trusted_models=(_trusted_models() or frozenset()),
         )
 
         def mutate(doc: ConfigDocument) -> dict[str, Any]:
@@ -2543,7 +2546,7 @@ class SupervisionService:
             # the old pairing.
             return False
         stamp = str(item.get("pairing_stamp") or "")
-        if stamp and stamp != str(administrator.get("paired_at") or ""):
+        if stamp != str(administrator.get("paired_at") or ""):
             # Same address, new pairing: the entry belongs to the old one.
             return False
         if not current["switches"].get("supervision"):
@@ -2707,7 +2710,7 @@ class SupervisionService:
                 )
             except SupervisionError as exc:
                 # Stops here; everything not delivered stays queued in order.
-                self._requeue_for_send(item, endpoint, level, int(claim.get("position") or -1))
+                self._requeue_for_send(item, endpoint, level, (-1 if claim.get("position") is None else int(claim.get("position"))))
                 blocked = exc.code
                 break
             if status == 200 and reply.get("ok"):
@@ -2717,7 +2720,7 @@ class SupervisionService:
                 # Permanently refused: keeping it would block the queue forever.
                 refused.append(str(item["report_id"]))
                 continue
-            self._requeue_for_send(item, endpoint, level, int(claim.get("position") or -1))
+            self._requeue_for_send(item, endpoint, level, (-1 if claim.get("position") is None else int(claim.get("position"))))
             blocked = str(reply.get("error") or "report_rejected")
             break
 

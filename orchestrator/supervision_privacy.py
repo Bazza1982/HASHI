@@ -211,6 +211,10 @@ def semantic_ok(name, value, trusted_models=None):
 
     key = str(name).lower()
     if key in _TIMESTAMP_KEYS or key.endswith("_at_epoch"):
+        if type(value) is float:
+            # The queue serialises epochs as float; an integral one is still a
+            # real stamp and must not be replaced by the arrival time.
+            return value.is_integer() and EPOCH_MIN <= value <= EPOCH_MAX
         return type(value) is int and EPOCH_MIN <= value <= EPOCH_MAX
     if key in _DIGEST_KEYS or key.endswith("_digest") or key.endswith("_sha256"):
         return _is_hex64(value)
@@ -226,6 +230,8 @@ def semantic_ok(name, value, trusted_models=None):
         # Only a model this host actually runs may be named: otherwise any
         # caller picks a plausible string and the report asserts a model that
         # never ran here.
+        # An empty catalogue means nothing can be confirmed: the caller passes
+        # the empty set to get fail-closed behaviour.
         return trusted_models is None or value in trusted_models
     if key in _COUNT_KEYS or key.endswith(_COUNT_SUFFIXES):
         return type(value) in (int, float)
@@ -234,6 +240,10 @@ def semantic_ok(name, value, trusted_models=None):
         # integer and its digit-only serialisation, nothing else.
         if type(value) is int:
             return EPOCH_MIN <= value <= EPOCH_MAX
+        if type(value) is float:
+            # The queue stores epochs as float; an integral one is still a real
+            # stamp, and dropping it made the peer fall back to arrival time.
+            return value.is_integer() and EPOCH_MIN <= value <= EPOCH_MAX
         return (
             isinstance(value, str)
             and value.isdigit()
@@ -580,6 +590,10 @@ def normalise_queue(raw: Any) -> list[dict[str, Any]]:
             ),
             "sent_at_epoch": float(item.get("sent_at_epoch") or 0.0),
             "payload": dict(payload) if isinstance(payload, Mapping) else {},
+            # The pairing a report was queued under survives the round trip: a
+            # reload that dropped it let an unpaired entry pass the send check.
+            "pairing": str(item.get("pairing") or "")[:256],
+            "pairing_stamp": str(item.get("pairing_stamp") or "")[:64],
         }
         if entry["kind"]:
             entries.append(entry)
