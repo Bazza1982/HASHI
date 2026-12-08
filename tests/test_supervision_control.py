@@ -1546,3 +1546,118 @@ def test_release_transport_bounds_message_size_in_both_directions(monkeypatch):
     assert requested == [supervision_guard.RELEASE_FRAME_BYTES]
     with pytest.raises(ValueError, match="oversized release frame"):
         supervision_guard._send_release(0, {"reason": "x" * supervision_guard.RELEASE_FRAME_BYTES}, deadline)
+
+
+@_windows_only
+def test_a_successor_listener_recovers_after_an_admitted_release_outlives_the_stop_wait(
+    tmp_path: Path,
+):
+    """A release still settling at stop must not cost the owner its way back in."""
+
+    store = _write_state(
+        tmp_path / "successor", control={"enforce": True, "locked": ["model.local"]}
+    )
+    service = SupervisionService(store=store, instance="managed-one")
+    entered = threading.Event()
+    let_handler_finish = threading.Event()
+
+    def slow_answer(reason, facts):
+        entered.set()
+        let_handler_finish.wait(20)
+        return service._answer_release(reason, facts)
+
+    first_stop = threading.Event()
+    first = threading.Thread(
+        target=supervision_guard.serve_release_requests,
+        args=(store.directory, slow_answer),
+        kwargs={"caller": lambda process_id: dict(OWNER_IDENTITY), "stop": first_stop},
+        daemon=True,
+    )
+    first.start()
+
+    first_answer: dict = {}
+
+    def owner_asks():
+        first_answer.update(
+            supervision_guard.request_release(store.directory, reason="owner asks", timeout=10.0)
+        )
+
+    call = threading.Thread(target=owner_asks, daemon=True)
+    call.start()
+    assert entered.wait(5), "the admitted release never reached the handler"
+
+    # The stop wait expires while the handler is still settling the release: the
+    # retiring listener is alive and keeps the pipe name (reviewer's fixture).
+    first_stop.set()
+    first.join(0.5)
+    assert first.is_alive(), "the fixture must keep the old listener past the stop wait"
+
+    successor_stop = threading.Event()
+    served: list = []
+
+    def answer(reason, facts):
+        served.append(reason)
+        return {"ok": True, "role": "standalone", "changed": False, "audit": None}
+
+    successor = threading.Thread(
+        target=supervision_guard.serve_release_requests,
+        args=(store.directory, answer),
+        kwargs={"caller": lambda process_id: dict(OWNER_IDENTITY), "stop": successor_stop},
+        daemon=True,
+    )
+    successor.start()
+    try:
+        let_handler_finish.set()
+        call.join(15)
+        deadline = clock_module.monotonic() + 15
+        second: dict = {}
+        while clock_module.monotonic() < deadline:
+            second = supervision_guard.request_release(
+                store.directory, reason="after restart", timeout=2.0
+            )
+            if second.get("answered"):
+                break
+    finally:
+        let_handler_finish.set()
+        successor_stop.set()
+        first_stop.set()
+        successor.join(15)
+        first.join(15)
+
+    assert first_answer.get("answered") is True, first_answer
+    assert first_answer.get("ok") is True, first_answer
+    assert second.get("answered") is True, second
+    assert second.get("ok") is True, second
+    assert served == ["after restart"], served
+    assert not successor.is_alive()
+
+
+def test_a_restart_keeps_the_retiring_listener_and_its_own_stop_event():
+    """A successor must not adopt a settling listener or hand it the new event."""
+
+    from orchestrator.workbench_api import WorkbenchApiServer
+
+    api = WorkbenchApiServer.__new__(WorkbenchApiServer)
+    retirement = threading.Event()
+    retiring = threading.Thread(target=lambda: retirement.wait(20), daemon=True)
+    retiring.start()
+    api._supervision_release_thread = retiring
+    api._supervision_release_stop = threading.Event()
+    old_stop = api._supervision_release_stop
+    try:
+        api._start_supervision_release_listener(None)
+        assert api._supervision_release_settling is retiring
+        assert api._supervision_release_stop is not old_stop
+        assert api._supervision_release_thread is None
+        assert api.supervision_release_status() == {"listening": False, "settling": True}
+        retirement.set()
+        retiring.join(10)
+        deadline = clock_module.monotonic() + 10
+        while clock_module.monotonic() < deadline:
+            if not api.supervision_release_status()["settling"]:
+                break
+            clock_module.sleep(0.02)
+        assert api.supervision_release_status()["settling"] is False
+    finally:
+        retirement.set()
+        retiring.join(10)

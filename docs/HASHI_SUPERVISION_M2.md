@@ -354,3 +354,21 @@ above, not authorization to ask for a release.
 share-mode hold on the documents; elsewhere the owner writes them directly. The
 release server is not started and no request is ever waited for there, so nothing
 idles on a platform that has no delegation to do.
+
+### Round 3 — a settling release keeps the owner's way back in
+
+The release listener owns a process-wide pipe name. When an admitted release is
+still settling past `RELEASE_SETTLE_SECONDS`, the retiring listener keeps that
+name; a restart used to register once, fail, log a warning, and leave the
+process with no owner release entry for the rest of its life.
+
+- `serve_release_requests` now registers through `_listen_release_when_free`:
+  bounded retry (`RELEASE_REGISTER_SECONDS`, 0.2s poll) until a predecessor lets
+  go of the name. It stops retrying as soon as this listener is asked to stop.
+- Each lifecycle owns its own stop event (`_start_supervision_release_listener`);
+  a retiring thread keeps the event it was started with instead of silently
+  adopting the new one.
+- A listener that outlives the stop wait is recorded as `settling`
+  (`supervision_release_status()` → `{listening, settling}`) and cleared when it
+  exits, so a restart neither pretends the abandoned operation finished nor
+  forgets it.

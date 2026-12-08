@@ -3055,19 +3055,7 @@ class WorkbenchApiServer:
             name="hashi-workbench-listener-watchdog",
         )
         supervision_api = getattr(self, "supervision_api", None)
-        self._supervision_release_stop = threading.Event()
-        self._supervision_release_thread = (
-            threading.Thread(
-                target=self._serve_supervision_releases,
-                args=(supervision_api,),
-                name="hashi-supervision-release-pipe",
-                daemon=True,
-            )
-            if supervision_api is not None
-            else None
-        )
-        if self._supervision_release_thread is not None:
-            self._supervision_release_thread.start()
+        self._start_supervision_release_listener(supervision_api)
         try:
             from orchestrator.exchange_config import load_exchange_config
 
@@ -3159,7 +3147,64 @@ class WorkbenchApiServer:
             )
             return self.is_listener_alive()
 
-    def _serve_supervision_releases(self, api) -> None:
+    def _start_supervision_release_listener(self, api) -> None:
+        """Start this lifecycle's listener without losing a settling one.
+
+        A listener from the previous lifecycle can still be settling a release
+        it admitted before the last stop, and it holds the pipe name.  This
+        start therefore keeps the retiring thread and its stop event untouched
+        (each lifecycle owns its own event), records it as `settling` until it
+        exits, and lets the new listener wait for the name -- the guard
+        registers with a bounded retry -- instead of failing once and leaving
+        the process with no owner release entry.
+        """
+
+        previous = getattr(self, "_supervision_release_thread", None)
+        if previous is not None and previous.is_alive():
+            self._note_settling_release(previous)
+        stop = threading.Event()
+        thread = (
+            threading.Thread(
+                target=self._serve_supervision_releases,
+                args=(api, stop),
+                name="hashi-supervision-release-pipe",
+                daemon=True,
+            )
+            if api is not None
+            else None
+        )
+        self._supervision_release_stop = stop
+        self._supervision_release_thread = thread
+        if thread is not None:
+            thread.start()
+
+    def _note_settling_release(self, thread: threading.Thread) -> None:
+        """Record an admitted release still settling, until its listener exits."""
+
+        self._supervision_release_settling = thread
+        threading.Thread(
+            target=self._clear_settling_release,
+            args=(thread,),
+            name="hashi-supervision-release-settling",
+            daemon=True,
+        ).start()
+
+    def _clear_settling_release(self, thread: threading.Thread) -> None:
+        thread.join()
+        if getattr(self, "_supervision_release_settling", None) is thread:
+            self._supervision_release_settling = None
+
+    def supervision_release_status(self) -> dict:
+        """Whether this process can serve an owner release right now."""
+
+        thread = getattr(self, "_supervision_release_thread", None)
+        return {
+            "listening": bool(thread is not None and thread.is_alive()),
+            "settling": getattr(self, "_supervision_release_settling", None)
+            is not None,
+        }
+
+    def _serve_supervision_releases(self, api, stop) -> None:
         """Answer a device owner's release request while this process holds the lock.
 
         The holder keeps the Supervision documents open, so the owner's own
@@ -3171,7 +3216,7 @@ class WorkbenchApiServer:
         """
 
         try:
-            api.service.serve_release_requests(stop=self._supervision_release_stop)
+            api.service.serve_release_requests(stop=stop)
         except Exception:  # a stopped server must not take the API down with it
             logging.getLogger("HASHI.Workbench.Supervision").warning(
                 "Supervision release server stopped", exc_info=True
@@ -3586,7 +3631,9 @@ class WorkbenchApiServer:
                 self._supervision_release_thread = None
             else:
                 # An admitted release is still settling: keep the reference so
-                # nothing believes the operation given up on is finished.
+                # nothing believes the operation given up on is finished, and
+                # record it until it exits so a restart can see it.
+                self._note_settling_release(release_server)
                 logging.getLogger("HASHI.Workbench.Supervision").warning(
                     "Supervision release server still settling after %ss", settle
                 )

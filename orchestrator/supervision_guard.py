@@ -645,6 +645,12 @@ RELEASE_FRAME_BYTES = 4096
 # thread reference is kept while it is still running, so shutdown never pretends
 # an operation it abandoned is gone.
 RELEASE_SETTLE_SECONDS = 10.0
+# How long a successor listener keeps trying to claim the pipe name.  A
+# predecessor that admitted a release before it was asked to stop keeps the
+# name until that release finishes; giving up on the first refusal would leave
+# the process with no owner release entry for the rest of its life.
+RELEASE_REGISTER_SECONDS = 120.0
+RELEASE_REGISTER_POLL_SECONDS = 0.2
 
 
 def delegation_needed() -> bool:
@@ -904,6 +910,30 @@ def _listen_release(name: str, *, first: bool = False) -> int:
     )
 
 
+def _listen_release_when_free(
+    name: str, stop: threading.Event | None = None
+) -> int:
+    """Claim the first pipe instance, waiting for a predecessor to let go.
+
+    The name is process-wide, so a listener still settling a release it
+    admitted before the last stop holds it.  Registering once and giving up
+    would leave this process with no owner release entry at all, so wait
+    (bounded, and only while this listener is meant to run) for the
+    predecessor to exit and its instances to close.
+    """
+
+    deadline = time.monotonic() + RELEASE_REGISTER_SECONDS
+    while True:
+        try:
+            return _listen_release(name, first=True)
+        except OSError:
+            if stop is not None and stop.is_set():
+                raise
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(RELEASE_REGISTER_POLL_SECONDS)
+
+
 def serve_release_requests(
     directory: str | Path,
     handler: Callable[[str, Mapping[str, Any]], Mapping[str, Any]],
@@ -919,7 +949,7 @@ def serve_release_requests(
 
     identity_of = caller or release_caller
     name = release_pipe_name(directory)
-    pending = _listen_release(name, first=True)
+    pending = _listen_release_when_free(name, stop)
     try:
         while stop is None or not stop.is_set():
             handle = pending
