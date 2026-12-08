@@ -707,6 +707,7 @@ def test_the_routes_attach_to_the_existing_listener(tmp_path: Path):
         "/api/v1/supervision/pair",
         "/api/v1/supervision/dispatch",
         "/api/v1/supervision/report",
+        "/api/v1/supervision/notice/flush",
         "/api/v1/supervision/management",
         "/api/v1/supervision/managed/{instance}/removal",
         "/api/v1/supervision/peer/pair-confirm",
@@ -1732,5 +1733,155 @@ def test_local_unmanage_can_leave_an_offline_administrator_and_pair_elsewhere(tm
         assert beta.status()["administrator"]["instance"] == "gamma"
         assert [row["instance"] for row in gamma.status()["managed"]] == ["beta"]
         assert beta.store.self_token() == gamma.store.credential_token("beta")
-        assert "rollback_notice" not in beta.store.load_credentials()
+        # The notice the offline administrator never received is still bound to
+        # that departure, and the explicit flush finishes the handover.
+        assert beta.store.load_credentials()["rollback_notices"]
+        alpha_offline = False  # the old administrator is reachable again
+        assert beta.service.flush_pending_notice()["delivered"] >= 1
+        assert not beta.store.load_credentials()["rollback_notices"]
+        assert [row["instance"] for row in alpha.status()["managed"]] == []
+
+
+def test_an_offline_administrator_still_learns_about_the_release(tmp_path: Path):
+    """A release that could not be reported keeps its notice and flushes later."""
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        real = beta.service.transport.post_json
+
+        def offline(url, payload, **kwargs):
+            raise SupervisionError("peer_unreachable", "administrator offline", status=502)
+
+        beta.service.transport.post_json = offline
+        try:
+            result = beta.service.unmanage()
+        finally:
+            beta.service.transport.post_json = real
+
+        assert result["role"] == ROLE_STANDALONE
+        assert result["notified"] == 0
+        # the notice is the only record that still names the administrator
+        assert beta.store.load_credentials()["rollback_notices"]
+        assert beta.status()["pending_notice"] is True
         assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
+
+        # the administrator is reachable again: the flush finishes the handover
+        flushed = beta.service.flush_pending_notice()
+        assert flushed["delivered"] == 1
+        assert not beta.store.load_credentials()["rollback_notices"]
+        assert beta.status()["pending_notice"] is False
+        assert [row["instance"] for row in alpha.status()["managed"]] == []
+
+
+def test_two_offline_departures_keep_their_own_notice(tmp_path: Path, monkeypatch):
+    """Releasing twice must not overwrite the first administrator's departure."""
+
+    with (
+        Instance(tmp_path / "a", "alpha") as alpha,
+        Instance(tmp_path / "b", "beta") as beta,
+        Instance(tmp_path / "c", "gamma") as gamma,
+    ):
+        alpha.switches(administration=True)
+        gamma.switches(administration=True)
+        offline = {"alpha": False, "gamma": False}
+        real = beta.service.transport.post_json
+
+        def route(url, payload, **kwargs):
+            if payload.get("kind") == "unpair":
+                for name, instance in (("alpha", alpha), ("gamma", gamma)):
+                    if offline[name] and str(url).startswith(instance.endpoint):
+                        raise SupervisionError(
+                            "peer_unreachable", f"{name} offline", status=502
+                        )
+            return real(url, payload, **kwargs)
+
+        monkeypatch.setattr(beta.service.transport, "post_json", route)
+
+        _pair(alpha, beta)
+        offline["alpha"] = True
+        first = beta.service.unmanage()
+        assert first["role"] == "standalone" and first["notified"] == 0
+
+        _pair(gamma, beta)
+        offline["gamma"] = True
+        second = beta.service.unmanage()
+        assert second["role"] == "standalone" and second["notified"] == 0
+
+        notices = beta.store.load_credentials()["rollback_notices"]
+        assert [item["endpoint"] for item in notices] == [
+            alpha.endpoint,
+            gamma.endpoint,
+        ]
+
+        # A flush retires only the administrator it could reach.
+        offline["alpha"] = False
+        assert beta.service.flush_pending_notice()["delivered"] >= 1
+        assert [
+            item["endpoint"] for item in beta.store.load_credentials()["rollback_notices"]
+        ] == [gamma.endpoint]
+        assert [row["instance"] for row in alpha.status()["managed"]] == []
+
+        offline["gamma"] = False
+        assert beta.service.flush_pending_notice()["delivered"] >= 1
+        assert beta.store.load_credentials()["rollback_notices"] == []
+        assert [row["instance"] for row in gamma.status()["managed"]] == []
+        assert beta.status()["pending_notice"] is False
+
+
+# ---- round 3: the notice queue is bounded, and never silently short ---------
+
+
+def test_the_notice_queue_keeps_owed_handovers_and_counts_the_overflow(
+    tmp_path: Path,
+):
+    """Nine offline administrators keep eight records and report the ninth."""
+
+    from orchestrator.supervision import MAX_ROLLBACK_NOTICES
+
+    home = tmp_path / "overflow"
+    store = SupervisionStore(home / "state")
+    service = SupervisionService(store=store, instance="beta")
+    store.load_credentials()  # make sure the private document exists
+
+    for index in range(MAX_ROLLBACK_NOTICES + 1):
+        service._remember_rollback_notice(f"http://10.9.0.{index}:1", f"tok_{index}")
+
+    credentials = store.load_credentials()
+    assert len(credentials["rollback_notices"]) == MAX_ROLLBACK_NOTICES
+    # The one that could not be kept is counted, not silently thrown away.
+    assert credentials["rollback_notices_dropped"] == 1
+    assert service.status()["pending_notice_dropped"] == 1
+
+    # Releasing twice towards the same administrator is the same handover, so a
+    # repeat replaces its own record instead of consuming another slot.
+    service._remember_rollback_notice("http://10.9.0.0:1", "tok_again")
+    credentials = store.load_credentials()
+    assert len(credentials["rollback_notices"]) == MAX_ROLLBACK_NOTICES
+    assert credentials["rollback_notices_dropped"] == 1
+
+
+def test_a_flush_reports_what_it_delivered_not_that_it_ran(tmp_path: Path):
+    """An empty queue reports zero deliveries; a full one counts its handovers."""
+
+    home = tmp_path / "flush-receipt"
+    store = SupervisionStore(home / "state")
+    service = SupervisionService(store=store, instance="beta")
+    store.load_credentials()
+
+    sent: list[str] = []
+    service._notify_report = lambda endpoint, token, payload, **kwargs: (
+        sent.append(endpoint) or True
+    )
+
+    empty = service.flush_pending_notice()
+    assert (empty["pending"], empty["delivered"], empty["remaining"]) == (0, 0, 0)
+    assert sent == [], "an empty queue must not report a delivery"
+    assert empty["dropped"] == 0
+
+    for index in range(3):
+        service._remember_rollback_notice(f"http://10.9.1.{index}:1", f"tok_{index}")
+
+    flushed = service.flush_pending_notice()
+    assert flushed["delivered"] == 3
+    assert flushed["remaining"] == 0
+    assert len(sent) == 3

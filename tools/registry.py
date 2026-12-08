@@ -1143,6 +1143,13 @@ class ToolRegistry:
         )
         if denial is not None:
             return denial
+        denial = self._check_supervision_control_gate(
+            tool_name,
+            arguments,
+            tool_call_id=tool_call_id,
+        )
+        if denial is not None:
+            return denial
         denial = self._check_enterprise_path_gate(
             tool_name, arguments, tool_call_id=tool_call_id
         )
@@ -1823,6 +1830,56 @@ class ToolRegistry:
             is_error=result.is_error or outcome.status in {"failed", "unavailable", "needs_replan"},
             content=result.content,
             details=details,
+        )
+
+    def _check_supervision_control_gate(
+        self,
+        tool_name: str,
+        arguments: dict,
+        *,
+        tool_call_id: str,
+    ) -> ToolResult | None:
+        """Refuse a tool a dispatch has locked, and never the policy it obeys.
+
+        The policy is read from the instance's own state document on every call
+        (cached by file stat), so an offline instance keeps the last policy it
+        received and a delivered change applies without a restart.
+        """
+
+        context = self._effective_audit_context()
+        global_config = context.get("global_config")
+        if global_config is None:
+            return None
+        from orchestrator.supervision_control import (
+            load_policy,
+            protected_write_denial,
+            tool_capability,
+        )
+
+        policy = load_policy(global_config)
+        if not policy.active:
+            return None
+        capability = tool_capability(tool_name)
+        reason = policy.denial(capability) or protected_write_denial(
+            policy,
+            global_config,
+            tool_name,
+            arguments,
+            getattr(self, "workspace_dir", None),
+        )
+        if reason is None:
+            return None
+        return ToolResult(
+            tool_call_id=tool_call_id,
+            output=f"Error: supervision control denied: {reason}",
+            is_error=True,
+            details={
+                "control_disposition": "denied",
+                "reason": reason,
+                "capability": capability or "usage.window",
+                "policy_version": policy.policy_version,
+                "retryable": False,
+            },
         )
 
     def _check_enterprise_path_gate(

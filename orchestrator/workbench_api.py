@@ -11,6 +11,7 @@ import mimetypes
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Mapping
 from datetime import datetime
@@ -715,8 +716,16 @@ class WorkbenchApiServer:
                     if owner._handoff_requests == 0 and request_idle is not None:
                         request_idle.set()
 
+        from orchestrator.supervision_control import control_middleware, load_policy
+
+        # Supervision M2: a dispatched control policy is enforced here, before a
+        # handler runs, so no Agent relies on a hidden frontend button.
+        supervision_control = control_middleware(
+            lambda: load_policy(self.global_config)
+        )
+
         self.app = web.Application(client_max_size=64 * 1024 * 1024,
-                                   middlewares=[runtime_admission])
+                                   middlewares=[runtime_admission, supervision_control])
 
         async def _close_sse_on_shutdown(_app):
             self.close_frontend_event_streams()
@@ -3045,6 +3054,8 @@ class WorkbenchApiServer:
             self._listener_watchdog_loop(),
             name="hashi-workbench-listener-watchdog",
         )
+        supervision_api = getattr(self, "supervision_api", None)
+        self._start_supervision_release_listener(supervision_api)
         try:
             from orchestrator.exchange_config import load_exchange_config
 
@@ -3135,6 +3146,82 @@ class WorkbenchApiServer:
                 self.bound_port,
             )
             return self.is_listener_alive()
+
+    def _start_supervision_release_listener(self, api) -> None:
+        """Start this lifecycle's listener without losing a settling one.
+
+        A listener from the previous lifecycle can still be settling a release
+        it admitted before the last stop, and it holds the pipe name.  This
+        start therefore keeps the retiring thread and its stop event untouched
+        (each lifecycle owns its own event), records it as `settling` until it
+        exits. The new listener can wait for the pipe name while that release
+        settles.
+        """
+
+        previous = getattr(self, "_supervision_release_thread", None)
+        if previous is not None and previous.is_alive():
+            self._note_settling_release(previous)
+        stop = threading.Event()
+        thread = (
+            threading.Thread(
+                target=self._serve_supervision_releases,
+                args=(api, stop),
+                name="hashi-supervision-release-pipe",
+                daemon=True,
+            )
+            if api is not None
+            else None
+        )
+        self._supervision_release_stop = stop
+        self._supervision_release_thread = thread
+        if thread is not None:
+            thread.start()
+
+    def _note_settling_release(self, thread: threading.Thread) -> None:
+        """Record an admitted release still settling, until its listener exits."""
+
+        if getattr(self, "_supervision_release_settling", None) is thread:
+            return
+        self._supervision_release_settling = thread
+        threading.Thread(
+            target=self._clear_settling_release,
+            args=(thread,),
+            name="hashi-supervision-release-settling",
+            daemon=True,
+        ).start()
+
+    def _clear_settling_release(self, thread: threading.Thread) -> None:
+        thread.join()
+        if getattr(self, "_supervision_release_settling", None) is thread:
+            self._supervision_release_settling = None
+
+    def supervision_release_status(self) -> dict:
+        """Whether this process can serve an owner release right now."""
+
+        thread = getattr(self, "_supervision_release_thread", None)
+        return {
+            "listening": bool(thread is not None and thread.is_alive()),
+            "settling": getattr(self, "_supervision_release_settling", None)
+            is not None,
+        }
+
+    def _serve_supervision_releases(self, api, stop) -> None:
+        """Answer a device owner's release request while this process holds the lock.
+
+        The holder keeps the Supervision documents open, so the owner's own
+        command cannot write them: it asks over the local pipe and this process
+        performs the write.  The caller is identified by the operating system for
+        the process at the other end of that pipe, so a request cannot describe
+        itself as the device owner.  Platforms that need no release server return
+        immediately, so nothing idles there.
+        """
+
+        try:
+            api.service.serve_release_requests(stop=stop)
+        except Exception:  # a stopped server must not take the API down with it
+            logging.getLogger("HASHI.Workbench.Supervision").warning(
+                "Supervision release server stopped", exc_info=True
+            )
 
     async def _listener_watchdog_loop(self) -> None:
         """Guard against silent listening-socket closure (e.g. Windows AcceptEx OSError)."""
@@ -3501,6 +3588,10 @@ class WorkbenchApiServer:
         )
 
     async def shutdown(self):
+        release_server = getattr(self, "_supervision_release_thread", None)
+        release_stop = getattr(self, "_supervision_release_stop", None)
+        if release_stop is not None:
+            release_stop.set()
         await self.telegram_activation.close()
         permission_endpoint = getattr(self, "_permission_transition_endpoint", None)
         if permission_endpoint is not None:
@@ -3555,6 +3646,17 @@ class WorkbenchApiServer:
         close_transfer_store = getattr(transfer_store, "close", None)
         if callable(close_transfer_store):
             await asyncio.to_thread(close_transfer_store)
+        if release_server is not None:
+            # Close the frontend before draining the admitted local release.
+            # A replacement can bind while its release pipe waits for ownership.
+            try:
+                await asyncio.to_thread(release_server.join)
+            except asyncio.CancelledError:
+                if release_server.is_alive():
+                    self._note_settling_release(release_server)
+                raise
+            if self._supervision_release_thread is release_server:
+                self._supervision_release_thread = None
 
     async def handle_auth_login(self, request):
         if not self._is_governed_profile() and getattr(self, "permission_control", None) is not None:

@@ -102,6 +102,21 @@ async def _claim_queue_item_waiting_for_writer(runtime: Any, item: Any) -> Any:
                     if not item.prompt or not item.prompt.strip():
                         runtime.logger.debug(f"Skipping empty prompt in queue (source={item.source}, id={item.request_id})")
                         return None
+                    refusal = runtime_pipeline.turn_admission_refusal(runtime)
+                    if refusal:
+                        # Every enqueue path (user turn, Remote, bridge,
+                        # scheduler) is claimed here, so a dispatched policy is
+                        # consulted once, where the work would actually start.
+                        runtime.logger.info(
+                            "Refusing a new turn by policy (source=%s, id=%s): %s",
+                            item.source,
+                            item.request_id,
+                            refusal,
+                        )
+                        await runtime_cancel.finish_queued_request(
+                            runtime, item, error=refusal
+                        )
+                        return None
                     return runtime_pipeline.begin_queue_item(runtime, item)
             except WriteReservationBusy:
                 attempt += 1
