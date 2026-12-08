@@ -1850,11 +1850,12 @@ class SupervisionService:
             )
         except SupervisionError as exc:
             return {"ok": False, "error": exc.code, "message": str(exc)}
-        # The removal is the receipt.  The departure notice is a separate
-        # obligation: delivering it inline would let an offline administrator
-        # hold a legitimate owner's answer for seconds, so it runs on its own
-        # thread and `notice_pending` says whether anything is still owed.
-        threading.Thread(target=self._deliver_notice_quietly, daemon=True).start()
+        if result.get("notice_pending"):
+            try:
+                threading.Thread(target=self._deliver_notice_quietly, daemon=True).start()
+            except RuntimeError:
+                # The local release is complete. The durable notice can be flushed later.
+                pass
         return result
 
     def _deliver_notice_quietly(self) -> None:

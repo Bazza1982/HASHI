@@ -3154,9 +3154,8 @@ class WorkbenchApiServer:
         it admitted before the last stop, and it holds the pipe name.  This
         start therefore keeps the retiring thread and its stop event untouched
         (each lifecycle owns its own event), records it as `settling` until it
-        exits, and lets the new listener wait for the name -- the guard
-        registers with a bounded retry -- instead of failing once and leaving
-        the process with no owner release entry.
+        exits. The new listener can wait for the pipe name while that release
+        settles.
         """
 
         previous = getattr(self, "_supervision_release_thread", None)
@@ -3181,6 +3180,8 @@ class WorkbenchApiServer:
     def _note_settling_release(self, thread: threading.Thread) -> None:
         """Record an admitted release still settling, until its listener exits."""
 
+        if getattr(self, "_supervision_release_settling", None) is thread:
+            return
         self._supervision_release_settling = thread
         threading.Thread(
             target=self._clear_settling_release,
@@ -3587,6 +3588,10 @@ class WorkbenchApiServer:
         )
 
     async def shutdown(self):
+        release_server = getattr(self, "_supervision_release_thread", None)
+        release_stop = getattr(self, "_supervision_release_stop", None)
+        if release_stop is not None:
+            release_stop.set()
         await self.telegram_activation.close()
         permission_endpoint = getattr(self, "_permission_transition_endpoint", None)
         if permission_endpoint is not None:
@@ -3615,28 +3620,6 @@ class WorkbenchApiServer:
                 self._exchange_recovery_task, return_exceptions=True
             )
             self._exchange_recovery_task = None
-        release_server = getattr(self, "_supervision_release_thread", None)
-        if release_server is not None:
-            stop = getattr(self, "_supervision_release_stop", None)
-            if stop is not None:
-                stop.set()
-            try:
-                from orchestrator.supervision_guard import RELEASE_SETTLE_SECONDS
-
-                settle = RELEASE_SETTLE_SECONDS
-            except ImportError:  # supervision is optional; keep the old bound
-                settle = 2.0
-            await asyncio.to_thread(release_server.join, settle)
-            if not release_server.is_alive():
-                self._supervision_release_thread = None
-            else:
-                # An admitted release is still settling: keep the reference so
-                # nothing believes the operation given up on is finished, and
-                # record it until it exits so a restart can see it.
-                self._note_settling_release(release_server)
-                logging.getLogger("HASHI.Workbench.Supervision").warning(
-                    "Supervision release server still settling after %ss", settle
-                )
         listener_watchdog = getattr(self, "_listener_watchdog_task", None)
         if listener_watchdog is not None:
             listener_watchdog.cancel()
@@ -3663,6 +3646,17 @@ class WorkbenchApiServer:
         close_transfer_store = getattr(transfer_store, "close", None)
         if callable(close_transfer_store):
             await asyncio.to_thread(close_transfer_store)
+        if release_server is not None:
+            # Close the frontend before draining the admitted local release.
+            # A replacement can bind while its release pipe waits for ownership.
+            try:
+                await asyncio.to_thread(release_server.join)
+            except asyncio.CancelledError:
+                if release_server.is_alive():
+                    self._note_settling_release(release_server)
+                raise
+            if self._supervision_release_thread is release_server:
+                self._supervision_release_thread = None
 
     async def handle_auth_login(self, request):
         if not self._is_governed_profile() and getattr(self, "permission_control", None) is not None:

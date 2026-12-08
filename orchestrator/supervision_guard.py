@@ -641,15 +641,6 @@ RELEASE_PIPE_PREFIX = r"\\.\pipe\hashi-supervision-release-"
 RELEASE_WAIT_SECONDS = 10.0
 RELEASE_CONNECT_POLL_SECONDS = 0.05
 RELEASE_FRAME_BYTES = 4096
-# How long the service waits for an admitted release to settle on shutdown.  The
-# thread reference is kept while it is still running, so shutdown never pretends
-# an operation it abandoned is gone.
-RELEASE_SETTLE_SECONDS = 10.0
-# How long a successor listener keeps trying to claim the pipe name.  A
-# predecessor that admitted a release before it was asked to stop keeps the
-# name until that release finishes; giving up on the first refusal would leave
-# the process with no owner release entry for the rest of its life.
-RELEASE_REGISTER_SECONDS = 120.0
 RELEASE_REGISTER_POLL_SECONDS = 0.2
 
 
@@ -881,9 +872,11 @@ def request_release(
         handle = _connect_release(release_pipe_name(directory), deadline)
     except OSError:
         return {"ok": False, "answered": False, "error": "release_server_unavailable"}
+    submission_started = False
     try:
         answer = _receive_release(handle, deadline)
         if answer.keys() == {"ready"} and answer["ready"] is True:
+            submission_started = True
             _send_release(handle, {"reason": str(reason or "")[:200]}, deadline)
             answer = _receive_release(handle, deadline)
         elif answer.get("ok") is not False:
@@ -891,6 +884,13 @@ def request_release(
         if not _valid_release_reply(answer):
             raise ValueError("invalid release reply")
     except (OSError, ValueError):
+        if submission_started:
+            return {
+                "ok": False,
+                "answered": False,
+                "error": "release_outcome_unknown",
+                "message": "The release may still complete. Check the local role and audit before retrying.",
+            }
         return {"ok": False, "answered": False, "error": "release_not_answered"}
     finally:
         _winapi.CloseHandle(handle)
@@ -910,28 +910,21 @@ def _listen_release(name: str, *, first: bool = False) -> int:
     )
 
 
-def _listen_release_when_free(
-    name: str, stop: threading.Event | None = None
-) -> int:
-    """Claim the first pipe instance, waiting for a predecessor to let go.
+def _listen_release_when_free(name: str, stop: threading.Event | None) -> int | None:
+    """Wait for the preceding listener to release the first pipe instance."""
 
-    The name is process-wide, so a listener still settling a release it
-    admitted before the last stop holds it.  Registering once and giving up
-    would leave this process with no owner release entry at all, so wait
-    (bounded, and only while this listener is meant to run) for the
-    predecessor to exit and its instances to close.
-    """
+    import _winapi
 
-    deadline = time.monotonic() + RELEASE_REGISTER_SECONDS
-    while True:
+    while stop is None or not stop.is_set():
         try:
             return _listen_release(name, first=True)
-        except OSError:
-            if stop is not None and stop.is_set():
+        except OSError as exc:
+            # First-instance ownership can report access denied or busy while
+            # the previous holder still owns the pipe name.
+            if stop is None or exc.winerror not in (5, _winapi.ERROR_PIPE_BUSY):
                 raise
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(RELEASE_REGISTER_POLL_SECONDS)
+            stop.wait(RELEASE_REGISTER_POLL_SECONDS)
+    return None
 
 
 def serve_release_requests(
@@ -950,6 +943,8 @@ def serve_release_requests(
     identity_of = caller or release_caller
     name = release_pipe_name(directory)
     pending = _listen_release_when_free(name, stop)
+    if pending is None:
+        return True
     try:
         while stop is None or not stop.is_set():
             handle = pending
@@ -1012,12 +1007,14 @@ def _serve_release_client(
     except ValueError:
         _send_release(handle, {"ok": False, "error": "release_request_unreadable"}, deadline, stop)
         return
-    if stop is not None and stop.is_set():
+    if (stop is not None and stop.is_set()) or time.monotonic() >= deadline:
         return
+    # An admitted local release completes during shutdown and can still reply
+    # within this connection's I/O deadline.
     try:
         reply = dict(handler(reason, resolved) or {})
     except Exception:
         reply = {"ok": False, "error": "release_failed"}
     if not _valid_release_reply(reply):
         reply = {"ok": False, "error": "release_failed"}
-    _send_release(handle, reply, deadline, stop)
+    _send_release(handle, reply, deadline)

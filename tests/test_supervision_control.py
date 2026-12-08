@@ -1489,7 +1489,7 @@ def test_stalled_owner_connection_does_not_block_the_next_release(tmp_path: Path
 
 @_windows_only
 @pytest.mark.parametrize("silent", [True, False], ids=["silent", "invalid-reply"])
-def test_release_client_refuses_an_unanswered_or_invalid_exchange(tmp_path: Path, silent: bool):
+def test_release_client_reports_an_unknown_outcome_without_a_valid_reply(tmp_path: Path, silent: bool):
     import _winapi
     import time
 
@@ -1506,7 +1506,7 @@ def test_release_client_refuses_an_unanswered_or_invalid_exchange(tmp_path: Path
             if supervision_guard._receive_release(handle, deadline, stop) == {"reason": "owner request"}:
                 read.set()
             if not silent:
-                supervision_guard._send_release(handle, {"ok": True, "role": "standalone"}, deadline, stop)
+                supervision_guard._send_release(handle, {"ok": True, "role": "standalone"}, deadline)
             stop.wait(3)
         finally:
             _winapi.CloseHandle(handle)
@@ -1516,12 +1516,132 @@ def test_release_client_refuses_an_unanswered_or_invalid_exchange(tmp_path: Path
     try:
         result = supervision_guard.request_release(tmp_path, reason="owner request", timeout=0.5)
         assert read.is_set(), "the holder received the request before it stalled"
-        assert result == {"ok": False, "answered": False, "error": "release_not_answered"}
+        assert result["ok"] is False
+        assert result["answered"] is False
+        assert result["error"] == "release_outcome_unknown"
+        assert "check" in result["message"].lower()
         assert thread.is_alive()
     finally:
         stop.set()
         thread.join(3)
     assert not thread.is_alive()
+
+
+@_windows_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_timeout", [0.75, 8.0], ids=["cli-timeout", "cli-receives-result"])
+async def test_shutdown_waits_for_an_admitted_owner_release(
+    tmp_path: Path, monkeypatch, client_timeout: float,
+):
+    from orchestrator.workbench_api import WorkbenchApiServer
+
+    store = _write_state(tmp_path, control={"enforce": True, "locked": ["model.local"]})
+    service = SupervisionService(store=store, instance="managed-one")
+    config_path = tmp_path / "agents.json"
+    config_path.write_text('{"agents": []}', encoding="utf-8")
+    config = SimpleNamespace(bridge_home=str(tmp_path), api_host="127.0.0.1", workbench_port=0)
+    api = WorkbenchApiServer(
+        config_path=config_path, global_config=config, reconcile_session_runs=False,
+    )
+    admitted = threading.Event()
+    finish = threading.Event()
+    notices = []
+    notice_attempted = threading.Event()
+
+    def notify(endpoint, token, payload, **kwargs):
+        delivered = bool(notices)
+        notices.append((endpoint, payload["kind"]))
+        notice_attempted.set()
+        return delivered
+
+    monkeypatch.setattr(service, "_notify_report", notify)
+
+    def answer(reason, facts):
+        admitted.set()
+        assert finish.wait(20)
+        return service._answer_release(reason, facts)
+
+    def serve_holder(*, stop):
+        return supervision_guard.serve_release_requests(
+            store.directory, answer, caller=lambda handle: OWNER_IDENTITY, stop=stop,
+        )
+
+    api.supervision_api = SimpleNamespace(service=SimpleNamespace(serve_release_requests=serve_holder))
+    await api.start()
+    holder = api._supervision_release_thread
+    stop = api._supervision_release_stop
+    client = asyncio.create_task(asyncio.to_thread(
+        supervision_guard.request_release, store.directory, reason="owner release",
+        timeout=client_timeout,
+    ))
+    successor = None
+    shutdown = None
+    try:
+        assert await asyncio.to_thread(admitted.wait, 5)
+        shutdown = asyncio.create_task(api.shutdown())
+        assert await asyncio.to_thread(stop.wait, 5)
+        settle_window = 10.5 if client_timeout < 1 else 0.25
+        done, _ = await asyncio.wait({shutdown}, timeout=settle_window)
+        assert not done, "shutdown returned while an admitted release still owned writes"
+        assert api._supervision_release_thread is holder
+        assert not api.is_listener_alive()
+        if client_timeout < 1:
+            assert (await client)["error"] == "release_outcome_unknown"
+            contended = threading.Event()
+            listen = supervision_guard._listen_release
+
+            def observe_listener(name, *, first=False):
+                try:
+                    return listen(name, first=first)
+                except OSError:
+                    contended.set()
+                    raise
+
+            monkeypatch.setattr(supervision_guard, "_listen_release", observe_listener)
+            successor = WorkbenchApiServer(
+                config_path=config_path,
+                global_config=SimpleNamespace(
+                    bridge_home=str(tmp_path), api_host="127.0.0.1", workbench_port=api.bound_port,
+                ),
+                reconcile_session_runs=False,
+            )
+            serve = service.serve_release_requests
+            monkeypatch.setattr(service, "serve_release_requests", lambda *, stop: serve(
+                stop=stop, caller=lambda handle: OWNER_IDENTITY,
+            ))
+            successor.supervision_api = SimpleNamespace(service=service)
+            await successor.start()
+            assert await asyncio.to_thread(contended.wait, 5)
+        finish.set()
+        await asyncio.wait_for(shutdown, 5)
+        result = await client
+        if successor is not None:
+            recovered = await asyncio.to_thread(
+                supervision_guard.request_release, store.directory, reason="confirm result", timeout=5,
+            )
+            assert recovered["ok"] is True, recovered
+            assert (recovered["answered"], recovered["role"], recovered["changed"]) == (
+                True, "standalone", False,
+            )
+    finally:
+        finish.set()
+        stop.set()
+        await asyncio.to_thread(holder.join, 5)
+        await asyncio.gather(client, *(task for task in (shutdown,) if task is not None))
+        if successor is not None:
+            await asyncio.wait_for(successor.shutdown(), 5)
+
+    assert not holder.is_alive()
+    assert api._supervision_release_thread is None
+    if client_timeout > 1:
+        assert (result["ok"], result["answered"], result["role"]) == (True, True, "standalone")
+    document = store.load("managed-one")
+    assert document["role"] == "standalone"
+    assert [entry["reason"] for entry in document["audit"]] == ["owner release"]
+    assert store.credential_token("admin-one") == ""
+    assert await asyncio.to_thread(notice_attempted.wait, 5)
+    assert service.flush_pending_notice()["delivered"] == 1
+    assert notices == [(ADMINISTRATOR["endpoint"], "unpair")] * 2
 
 
 @_windows_only

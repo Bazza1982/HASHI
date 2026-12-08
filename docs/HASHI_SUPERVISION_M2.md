@@ -324,10 +324,10 @@ Windows session and token for console-owner authority before accepting any
 request data. The kernel rejects remote clients. After admission, the caller
 sends one UTF-8 JSON object containing only a reason of at most 200 characters.
 Both directions validate fields and cap messages at 4 KiB. The CLI deadline
-covers connecting, admission, request and reply. The server bounds I/O per
-connection, cancels waiting I/O on shutdown and continues serving after a
-timeout or disconnect. The audit entry records the OS-reported session and
-account.
+covers connecting, admission, request and reply. When submission started and
+the CLI received no valid final reply, it reports `release_outcome_unknown`.
+Check the persisted role and audit before retrying. The audit entry records the
+OS-reported session and account.
 
 **The caller is settled before its frame is decoded.** The refusal is made on
 the kernel's identity alone -- before the holder reads, let alone parses, a
@@ -336,12 +336,9 @@ earns the identity refusal, not a frame error
 (`test_a_caller_that_cannot_be_the_owner_is_refused_before_its_frame_is_read`).
 
 **The removal is the receipt; the notice is a separate obligation.** A release
-that succeeds answers at once with `notice_pending`, and the departure notice is
-delivered on its own thread, so an administrator that cannot be reached costs the
-owner nothing. On shutdown the release server is waited for up to
-`RELEASE_SETTLE_SECONDS`; a thread that is still settling keeps its reference
-instead of being written off
-(`test_a_release_answers_before_its_departure_notice_finishes`).
+that succeeds answers with `notice_pending` once the local change has settled.
+Delivery runs on a separate thread. A notice still owed after shutdown remains
+in the queue for a later flush.
 
 Boundary: the authority is the operating system's statement about the calling
 process, not a belief about a file. A process running as the service subject is
@@ -357,18 +354,14 @@ idles on a platform that has no delegation to do.
 
 ### Round 3 — a settling release keeps the owner's way back in
 
-The release listener owns a process-wide pipe name. When an admitted release is
-still settling past `RELEASE_SETTLE_SECONDS`, the retiring listener keeps that
-name; a restart used to register once, fail, log a warning, and leave the
-process with no owner release entry for the rest of its life.
+Shutdown stops new requests, closes the HTTP listener and waits for admitted
+releases to finish their local writes. The retiring release listener can send a
+final reply within the original pipe deadline. If an outer shutdown deadline
+interrupts the wait, the listener is recorded as `settling` until it exits.
 
-- `serve_release_requests` now registers through `_listen_release_when_free`:
-  bounded retry (`RELEASE_REGISTER_SECONDS`, 0.2s poll) until a predecessor lets
-  go of the name. It stops retrying as soon as this listener is asked to stop.
-- Each lifecycle owns its own stop event (`_start_supervision_release_listener`);
-  a retiring thread keeps the event it was started with instead of silently
-  adopting the new one.
-- A listener that outlives the stop wait is recorded as `settling`
-  (`supervision_release_status()` → `{listening, settling}`) and cleared when it
-  exits, so a restart neither pretends the abandoned operation finished nor
-  forgets it.
+Each lifecycle owns its own stop event. A replacement can bind HTTP while the
+retiring listener still owns the pipe. It retries the Windows pipe registration
+on ownership conflicts until the previous holder closes its handles or the
+replacement itself stops. The Windows regression starts two API lifecycles on
+the same HTTP port and checks that the owner can confirm the settled result
+through the replacement pipe.
