@@ -143,6 +143,160 @@ SUMMARY_TEXT_KEYS = frozenset(
 #: at L1, where content is allowed by definition).
 SNIPPET_KEYS = frozenset({"snippet", "violation_snippet"})
 
+#: Bounded types a report field may carry.  A field the schema for its kind does
+#: not describe never leaves the machine, whatever it happens to be called, and
+#: every described field is coerced to its declared type (or enumeration).
+T_INT = "int"
+T_NUMBER = "number"
+T_BOOL = "bool"
+T_TEXT = "text"
+T_LABEL = "label"
+T_ENUM = "enum"
+T_TEXT_LIST = "text-list"
+
+#: A same-shaped label: ``agent.started``, ``policy.denied``.  Never free text.
+LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,39}$")
+
+#: A long opaque run (an API key, a token, a hash fragment).  Free text is never
+#: allowed to carry one, at any level.
+HIGH_ENTROPY_RE = re.compile(r"[A-Za-z0-9_\-]{32,}")
+
+#: Free bodies exist only in a report that carries content by definition (L1).
+CONTENT_FIELDS = (
+    "text",
+    "content",
+    "message",
+    "prompt",
+    "body",
+    "input",
+    "query",
+    "reason",
+    "detail",
+)
+
+#: field name -> (type, constraint, most private level that may still carry it).
+#: L3 is metadata only: counters, timestamps, model names, activity counts and
+#: content-free event statistics.  L2 adds names of things.  Content is L1.
+REPORT_SCHEMAS: dict[str, dict[str, tuple[str, Any, str]]] = {
+    "heartbeat": {
+        "policy_version": (T_INT, None, LEVEL_L3),
+        "role": (
+            T_ENUM,
+            frozenset({"standalone", "administrator", "managed"}),
+            LEVEL_L3,
+        ),
+        "owner_only": (T_BOOL, None, LEVEL_L3),
+        "state_digest": (T_TEXT, 64, LEVEL_L3),
+        "level": (T_ENUM, frozenset(LEVELS), LEVEL_L3),
+    },
+    "receipt": {
+        "policy_version": (T_INT, None, LEVEL_L3),
+        "ok": (T_BOOL, None, LEVEL_L3),
+        "receipt_id": (T_TEXT, 64, LEVEL_L3),
+        "applied": (T_TEXT_LIST, 8, LEVEL_L3),
+        "status": (T_LABEL, 32, LEVEL_L2),
+    },
+    "event": {
+        # Metadata: counters, timestamps, model names, event statistics.
+        "event": (T_LABEL, 40, LEVEL_L3),
+        "kind": (T_LABEL, 40, LEVEL_L3),
+        "at": (T_TEXT, 40, LEVEL_L3),
+        "started_at": (T_TEXT, 40, LEVEL_L3),
+        "finished_at": (T_TEXT, 40, LEVEL_L3),
+        "window": (T_TEXT, 32, LEVEL_L3),
+        "count": (T_INT, None, LEVEL_L3),
+        "counts": (T_INT, None, LEVEL_L3),
+        "tokens": (T_INT, None, LEVEL_L3),
+        "tokens_in": (T_INT, None, LEVEL_L3),
+        "tokens_out": (T_INT, None, LEVEL_L3),
+        "token_count": (T_INT, None, LEVEL_L3),
+        "cost_usd": (T_NUMBER, None, LEVEL_L3),
+        "cost_credits": (T_NUMBER, None, LEVEL_L3),
+        "latency_ms": (T_NUMBER, None, LEVEL_L3),
+        "duration_ms": (T_NUMBER, None, LEVEL_L3),
+        "retries": (T_INT, None, LEVEL_L3),
+        "model": (T_TEXT, 64, LEVEL_L3),
+        "status": (T_LABEL, 40, LEVEL_L3),
+        # L2: which agent or tool, never what it said.
+        "agent": (T_TEXT, 64, LEVEL_L2),
+        "agents": (T_TEXT_LIST, 8, LEVEL_L2),
+        "tool": (T_TEXT, 64, LEVEL_L2),
+        "tools": (T_TEXT_LIST, 8, LEVEL_L2),
+        "violation": (T_LABEL, 40, LEVEL_L2),
+        "violations": (T_TEXT_LIST, 8, LEVEL_L2),
+        "policy_event": (T_LABEL, 40, LEVEL_L2),
+        # L2 only with an explicit snippet authorisation.
+        "snippet": (T_TEXT, MAX_SNIPPET, LEVEL_L2),
+        "violation_snippet": (T_TEXT, MAX_SNIPPET, LEVEL_L2),
+    },
+    # A departure notice carries the machine's identity and nothing else.
+    "unpair": {},
+}
+
+_MISS = object()
+
+
+def _scrub_run(match: "re.Match[str]") -> str:
+    """A long hex run is a digest; a long run mixing character classes is opaque
+    enough to be a credential.  Prose (one repeated kind of character) is not."""
+
+    token = match.group(0)
+    if len(token) <= 64 and all(char in "0123456789abcdefABCDEF" for char in token):
+        return token
+    classes = sum(
+        (
+            any(char.islower() for char in token),
+            any(char.isupper() for char in token),
+            any(char.isdigit() for char in token),
+        )
+    )
+    if classes < 2:
+        return token
+    return "[redacted]"
+
+
+def scrub(text: str, limit: int) -> str:
+    """Bounded handling for free text: redact, drop control bytes, then cap."""
+
+    cleaned = SECRET_VALUE_RE.sub("[redacted]", text)
+    cleaned = HIGH_ENTROPY_RE.sub(_scrub_run, cleaned)
+    cleaned = "".join(char for char in cleaned if char.isprintable() or char in "\t\n ")
+    return cleaned[:limit]
+
+
+def _coerce(spec: tuple[str, Any, str], value: Any) -> Any:
+    tag, rule, _level = spec
+    if tag == T_INT:
+        return value if type(value) is int else _MISS
+    if tag == T_NUMBER:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return _MISS
+        return float(value)
+    if tag == T_BOOL:
+        return value if isinstance(value, bool) else _MISS
+    if tag == T_LABEL:
+        if not isinstance(value, str):
+            return _MISS
+        text = value.strip().lower()
+        if not text or len(text) > int(rule) or not LABEL_RE.match(text):
+            return _MISS
+        return text
+    if tag == T_ENUM:
+        if isinstance(value, str) and value in rule:
+            return value
+        return _MISS
+    if tag == T_TEXT:
+        if not isinstance(value, str):
+            return _MISS
+        return scrub(value, int(rule) if rule else MAX_STRING)
+    if tag == T_TEXT_LIST:
+        if not isinstance(value, list):
+            return _MISS
+        limit = int(rule) if rule else MAX_ITEMS_PER_LIST
+        items = [scrub(str(entry), 64) for entry in value if isinstance(entry, str)]
+        return items[:limit]
+    return _MISS
+
 
 def parse_level(value: Any) -> str | None:
     """Return the canonical level for ``value``, or ``None`` when unrecognised."""
@@ -210,6 +364,7 @@ def _scalar(value: Any) -> bool:
     return isinstance(value, (bool, int, float))
 
 
+
 def filter_payload(
     kind: str,
     payload: Mapping[str, Any] | None,
@@ -217,47 +372,39 @@ def filter_payload(
     *,
     allow_snippet: bool = False,
 ) -> dict[str, Any]:
-    """Return the payload that may leave this machine at ``level``.
+    """Return only what this report *kind* may carry at ``level``.
 
-    The levels differ only in *which keys* survive; redaction applies to all of
-    them, so a credential never leaves at any level.
+    The schema is explicit per kind, so a field name alone never qualifies: it
+    must be described for the kind, accepted at the level and coerced to the
+    declared type or enumeration.  Free text exists only at L1 (capped and
+    scrubbed); an L2 snippet needs the administrator's explicit authorisation.
     """
 
     level = normalise_level(level)
-    source = redact(dict(payload or {}))
-    if not isinstance(source, Mapping):
+    schema = REPORT_SCHEMAS.get(str(kind))
+    if not schema:
         return {}
-    if level == LEVEL_L1:
-        return dict(source)
-
-    allowed_text = METADATA_TEXT_KEYS
-    snippet_ok = False
-    if level == LEVEL_L2:
-        allowed_text = METADATA_TEXT_KEYS | SUMMARY_TEXT_KEYS
-        snippet_ok = bool(allow_snippet)
-        if snippet_ok:
-            allowed_text = allowed_text | SNIPPET_KEYS
-
+    source: Mapping[str, Any] = payload if isinstance(payload, Mapping) else {}
     clean: dict[str, Any] = {}
-    for key, value in source.items():
-        name = str(key)
-        lowered = name.lower()
-        if lowered in SNIPPET_KEYS and not snippet_ok:
+    for name, spec in schema.items():
+        if rank(level) > rank(spec[2]):
+            # This level is more private than the field allows.
             continue
-        if lowered in CONTENT_KEYS:
+        if name in SNIPPET_KEYS and level == LEVEL_L2 and not allow_snippet:
             continue
-        if _scalar(value):
+        if name not in source:
+            continue
+        value = _coerce(spec, source[name])
+        if value is not _MISS:
             clean[name] = value
-            continue
-        if isinstance(value, str) and name in allowed_text:
-            limit = MAX_SNIPPET if name in SNIPPET_KEYS else 64
-            clean[name] = value[:limit]
-            continue
-        if isinstance(value, list) and name in allowed_text:
-            if all(isinstance(item, str) for item in value):
-                clean[name] = [item[:64] for item in value[:8]]
+    if level == LEVEL_L1:
+        for name in CONTENT_FIELDS:
+            value = source.get(name)
+            if name in clean or not isinstance(value, str):
+                continue
+            if value.strip():
+                clean[name] = scrub(value, MAX_SNIPPET)
     return clean
-
 
 def queue_entry(
     report_id: str,
@@ -266,17 +413,22 @@ def queue_entry(
     level: str,
     now: float,
 ) -> dict[str, Any]:
-    """The only shape a queued report takes: already filtered, already redacted."""
+    """The only shape a queued report takes: already filtered, already redacted.
 
+    The entry keeps *when the report happened*; the moment it is finally posted
+    is decided by the send, so a report held offline for a day is not reported
+    as a clock skew.
+    """
+
+    occurred = float(now)
     return {
         "report_id": str(report_id)[:64],
-        "kind": str(kind),
+        "kind": str(kind)[:32],
         "level": normalise_level(level),
-        "sent_at_epoch": float(now),
+        "occurred_at_epoch": occurred,
+        "sent_at_epoch": occurred,
         "payload": filter_payload(kind, payload, level),
     }
-
-
 def normalise_queue(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
@@ -289,6 +441,9 @@ def normalise_queue(raw: Any) -> list[dict[str, Any]]:
             "report_id": str(item.get("report_id") or "")[:64],
             "kind": str(item.get("kind") or "")[:32],
             "level": normalise_level(item.get("level")),
+            "occurred_at_epoch": float(
+                item.get("occurred_at_epoch") or item.get("sent_at_epoch") or 0.0
+            ),
             "sent_at_epoch": float(item.get("sent_at_epoch") or 0.0),
             "payload": dict(payload) if isinstance(payload, Mapping) else {},
         }
@@ -308,19 +463,21 @@ def enqueue(
     return items[-QUEUE_MAX_ITEMS:]
 
 
-def drainable(
+
+def prune(
     queue: Iterable[Mapping[str, Any]],
     level: str,
     now: float,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Split the queue into what may be sent now and how many entries are dropped.
+    """What stays in the queue, and how many entries were dropped.
 
     An entry is dropped when it is older than ``QUEUE_TTL_SECONDS`` or carries
-    more detail than the level currently allows.
+    more detail than the level now allows.  The kept list is what the caller
+    must persist: a dropped entry has to stop being counted as remaining.
     """
 
     level = normalise_level(level)
-    sendable: list[dict[str, Any]] = []
+    keep: list[dict[str, Any]] = []
     dropped = 0
     for item in normalise_queue(list(queue)):
         captured = float(item.get("sent_at_epoch") or 0.0)
@@ -330,10 +487,18 @@ def drainable(
         if more_detailed_than(str(item.get("level")), level):
             dropped += 1
             continue
-        sendable.append(item)
-    return sendable, dropped
+        keep.append(item)
+    return keep, dropped
 
 
+def drainable(
+    queue: Iterable[Mapping[str, Any]],
+    level: str,
+    now: float,
+) -> tuple[list[dict[str, Any]], int]:
+    """Split the queue into what may be sent now and how many entries are dropped."""
+
+    return prune(queue, level, now)
 def clear_beyond(
     queue: Iterable[Mapping[str, Any]],
     level: str | None,

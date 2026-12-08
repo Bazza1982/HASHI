@@ -15,15 +15,27 @@ never receives data the Managed owner did not allow — the receiver's allowlist
 |---|---|---|
 | `l3` (default) | Metadata only: instance, role, state digest, model, timestamps, token/cost counters, agent activity counts, content-free event names and counts | Always-on supervision of a family machine |
 | `l2` | L3 plus names (agent, tool), policy event identifiers, and a violation snippet **only** when `snippets` is on | School/enterprise oversight without transcripts |
-| `l1` | The full report the caller produced, minus credentials | An explicit, time-boxed deep check |
+| `l1` | The report's declared fields plus its free text, scrubbed and capped | An explicit, time-boxed deep check |
 
-Redaction is not a level: credential-shaped keys (`api_key`, `password`,
-`token`, `authorization`, `cookie`, …) and inline bearer tokens are dropped at
-**every** level. Token *counters* (`tokens`, `tokens_in`, `tokens_out`) are
-measurements and survive redaction.
+A level does not decide by field *name* alone: every report kind has an explicit
+schema (`REPORT_SCHEMAS` in `orchestrator/supervision_privacy.py`) naming the
+fields it may carry, each with a type or an enumeration and the most private
+level that may still carry it. A field the schema does not describe never
+leaves the machine — a numeric counter called `widget_count` is dropped as
+firmly as free text. Values of the wrong type are dropped, never coerced, and
+labels such as `event` must match `^[a-z0-9][a-z0-9_.:-]{0,39}$`, so an event
+name cannot smuggle a sentence.
 
-Content keys (`text`, `prompt`, `messages`, `args`, `path`, `stdout`, …) never
-survive `l3`, and survive `l2` only as an authorised `snippet`.
+Redaction is not a level either, and it is not a single pattern: credential-shaped
+keys (`api_key`, `password`, `token`, `authorization`, `cookie`, …) and inline
+bearer tokens are dropped at **every** level, token *counters* (`tokens`,
+`tokens_in`, `tokens_out`) are measurements and survive, and free text is bounded
+— inline secrets and long opaque runs are replaced, control bytes dropped, and
+the result capped at `MAX_SNIPPET`. A digest (a long hex run) is metadata and is
+kept.
+
+Content lives only at `l1`. `l3` carries no content at all; `l2` carries an
+authorised `snippet` and nothing else from the body.
 
 ## Bounded offline queue
 
@@ -48,6 +60,23 @@ Lowering the level (`set_level`) and switching `supervision` off (`set_switches`
 both prune the queue: entries captured at a more detailed level are dropped, so a
 downgrade never leaves richer data waiting to be sent. With `supervision` off,
 nothing new is queued either.
+
+### The queue belongs to the pairing that produced it
+
+Queueing re-reads the authorisation inside the transaction — role, administrator,
+switch and level — instead of inheriting the decision taken when the report was
+produced, so a pairing that ended in between never receives an entry. A flush
+re-checks the same four conditions before each send: a revoke, a re-pairing to a
+different administrator or a downgrade stops the batch where it stands
+(`blocked: "revoked"`), and what is left is pruned. Returning to Standalone
+(`unmanage`) clears the queue, the level and the snippet authorisation with the
+pairing itself.
+
+An entry keeps **when the report happened** (`occurred_at_epoch`) and is stamped
+with **when it is actually posted** (`sent_at_epoch`) at send time, so a report
+held offline for two hours is late, not a clock skew. Expired entries are
+removed from the stored queue, so `dropped`/`remaining` and the `queued` status
+agree with reality instead of reporting the same drop on every flush.
 
 ## Routes
 

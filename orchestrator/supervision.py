@@ -131,6 +131,10 @@ INVITE_TTL_SECONDS = 900.0
 MAX_INVITES = 8
 MAX_MANAGED = 32
 MAX_SEEN_REPORTS = 50
+#: How many accepted peer events may inform the administrator's summary.
+MAX_RECEIVED = 200
+#: Only activity inside this window is counted; a daily report asks for a day.
+RECEIVED_WINDOW_SECONDS = 24 * 60 * 60
 MAX_SEEN_COMMANDS = 100
 MAX_EVENT_FIELDS = 10
 # Bounded fan-out: one hung instance costs its own timeout only.
@@ -422,6 +426,7 @@ def _default_state(instance: str) -> dict[str, Any]:
         "level": supervision_privacy.DEFAULT_LEVEL,
         "snippets": False,
         "queue": [],
+        "received": [],
     }
 
 
@@ -469,6 +474,18 @@ def _normalise_state(instance: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     doc["level"] = supervision_privacy.normalise_level(raw.get("level"))
     doc["snippets"] = raw.get("snippets") is True
     doc["queue"] = supervision_privacy.normalise_queue(raw.get("queue"))
+    received = raw.get("received")
+    if isinstance(received, list):
+        doc["received"] = [
+            {
+                "at": float(entry.get("at") or 0.0),
+                "kind": str(entry.get("kind") or "")[:32],
+                "label": str(entry.get("label") or "")[:40],
+                "instance": str(entry.get("instance") or "")[:64],
+            }
+            for entry in received
+            if isinstance(entry, Mapping)
+        ][-MAX_RECEIVED:]
     trusted = raw.get("trusted_endpoints")
     if isinstance(trusted, list):
         doc["trusted_endpoints"] = [
@@ -1284,6 +1301,20 @@ class SupervisionService:
                 doc["managed"].pop(instance, None)
                 return {"ok": True, "duplicate": False, "unpaired": instance}
             clean = _filter_report(kind, payload.get("payload"))
+            # An accepted report is supervision activity: record it so a daily
+            # or weekly summary has real input, not just local boundary events.
+            label = str(clean.get("event") or clean.get("kind") or kind)[:40]
+            doc["received"] = (
+                list(doc.get("received") or [])
+                + [
+                    {
+                        "at": now,
+                        "kind": str(kind)[:32],
+                        "label": label,
+                        "instance": instance,
+                    }
+                ]
+            )[-MAX_RECEIVED:]
             row["seen_reports"] = (seen + [report_id])[-MAX_SEEN_REPORTS:]
             row["last_report_at"] = _iso(now)
             row["health"] = "online"
@@ -1935,6 +1966,13 @@ class SupervisionService:
         doc["policy_version"] = 0
         doc["seen_commands"] = []
         doc["last_apply"] = None
+        # Nothing produced under the old pairing may outlive it: the queue, the
+        # level it was filtered at and a snippet authorisation all belong to
+        # that administrator.
+        doc["queue"] = []
+        doc["level"] = supervision_privacy.DEFAULT_LEVEL
+        doc["snippets"] = False
+        doc["received"] = []
         return {"ok": True, "role": ROLE_STANDALONE}
 
     def _purge_supervised_slots(self) -> bool:
@@ -2359,7 +2397,9 @@ class SupervisionService:
             if snippets is not None:
                 doc["snippets"] = bool(snippets)
             # A downgrade must never leave richer data waiting to be sent.
-            doc["queue"], dropped = supervision_privacy.clear_beyond(doc["queue"], level)
+            doc["queue"], dropped = supervision_privacy.prune(
+                doc["queue"], level, self._clock()
+            )
             return {
                 "ok": True,
                 "level": level,
@@ -2379,12 +2419,42 @@ class SupervisionService:
         )
 
         def mutate(doc: ConfigDocument) -> dict[str, Any]:
+            # The authorisation is re-read here, not inherited from the report
+            # that produced this entry: a pairing can end, a switch can be
+            # turned off and a level can drop between the two.
+            if doc["role"] != ROLE_MANAGED or not doc["administrator"]:
+                return {"depth": 0}
             if not doc["switches"].get("supervision"):
+                return {"depth": 0}
+            if supervision_privacy.more_detailed_than(
+                level, supervision_privacy.normalise_level(doc.get("level"))
+            ):
+                # A downgrade landed first; a richer report must not wait.
                 return {"depth": 0}
             doc["queue"] = supervision_privacy.enqueue(doc["queue"], entry)
             return {"depth": len(doc["queue"])}
 
         return int(self.store.transaction(self.instance, mutate).get("depth") or 0)
+
+    def _may_still_send(self, item: Mapping[str, Any], endpoint: str, level: str) -> bool:
+        """True when the authorisation that produced ``item`` is still in force."""
+
+        current = self._load()
+        administrator = current["administrator"] or {}
+        if current["role"] != ROLE_MANAGED or not administrator:
+            return False
+        if str(administrator.get("endpoint") or "") != endpoint:
+            # Re-paired with a different administrator: the queue belongs to
+            # the old pairing.
+            return False
+        if not current["switches"].get("supervision"):
+            return False
+        if supervision_privacy.more_detailed_than(
+            str(item.get("level") or level),
+            supervision_privacy.normalise_level(current.get("level")),
+        ):
+            return False
+        return True
 
     def flush_queue(self) -> dict[str, Any]:
         """Send what the queue holds, oldest first, and stop at the first refusal."""
@@ -2404,18 +2474,27 @@ class SupervisionService:
             authorise=True,
         )
         level = supervision_privacy.normalise_level(doc.get("level"))
-        sendable, dropped = supervision_privacy.drainable(
+        sendable, _ = supervision_privacy.drainable(
             doc.get("queue") or [], level, self._clock()
         )
         delivered: list[str] = []
         refused: list[str] = []
         blocked = ""
         for item in sendable:
+            if not self._may_still_send(item, endpoint, level):
+                # Revoked, re-paired, switched off or downgraded while this
+                # batch was in flight: stop here, nothing else leaves.
+                blocked = "revoked"
+                break
             body = {
                 "instance": self.instance,
                 "kind": item["kind"],
                 "report_id": item["report_id"],
-                "sent_at_epoch": item["sent_at_epoch"],
+                # When this report is actually posted, not when it was queued:
+                # an entry held offline for a day is not a clock skew.
+                "sent_at_epoch": self._clock(),
+                "occurred_at_epoch": item.get("occurred_at_epoch")
+                or item["sent_at_epoch"],
                 "payload": item["payload"],
             }
             try:
@@ -2439,17 +2518,23 @@ class SupervisionService:
         handled = set(delivered) | set(refused)
 
         def mutate(current: ConfigDocument) -> dict[str, Any]:
-            remaining, pruned = supervision_privacy.clear_beyond(
-                current.get("queue") or [], level
+            # Persist the pruned queue so an expired entry stops being counted
+            # as remaining on the next call.
+            remaining, pruned = supervision_privacy.prune(
+                current.get("queue") or [], current.get("level"), self._clock()
             )
             keep = [item for item in remaining if str(item.get("report_id")) not in handled]
+            if current["role"] != ROLE_MANAGED or not current["administrator"]:
+                # The pairing ended: nothing that was produced under it stays.
+                keep = []
             current["queue"] = keep
             return {
                 "ok": True,
                 "sent": len(delivered),
                 "refused": len(refused),
                 "remaining": len(keep),
-                "dropped": dropped + pruned,
+                # Counted once, from the queue that was actually committed.
+                "dropped": pruned,
                 "blocked": blocked,
             }
 
@@ -2466,6 +2551,19 @@ class SupervisionService:
         for entry in events:
             key = str(entry.get("kind") or "event")[:32]
             counts[key] = counts.get(key, 0) + 1
+        received = [
+            entry
+            for entry in (doc.get("received") or [])
+            if isinstance(entry, Mapping)
+            and isinstance(entry.get("at"), (int, float))
+            and 0 <= now - float(entry["at"]) <= RECEIVED_WINDOW_SECONDS
+        ]
+        received_counts: dict[str, int] = {}
+        for entry in received:
+            key = str(entry.get("label") or "event")[:32]
+            counts[key] = counts.get(key, 0) + 1
+            scope = str(entry.get("kind") or "report")[:32]
+            received_counts[scope] = received_counts.get(scope, 0) + 1
         queue = supervision_privacy.normalise_queue(doc.get("queue"))
         oldest = min(
             (float(item.get("sent_at_epoch") or 0.0) for item in queue), default=0.0
@@ -2485,6 +2583,8 @@ class SupervisionService:
                 "ttl_seconds": supervision_privacy.QUEUE_TTL_SECONDS,
             },
             "managed_instances": len(managed) if isinstance(managed, Mapping) else 0,
+            "received": received_counts,
+            "received_window_seconds": RECEIVED_WINDOW_SECONDS,
             # Counts, never payloads: safe to hand to an Agent that writes a
             # family or enterprise report from it.
             "redacted": True,

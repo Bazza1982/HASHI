@@ -335,3 +335,242 @@ def test_the_administrator_allowlist_still_applies(managed) -> None:
         _filter_report("event", {"event": "made.up", "text": "chat"})
     kept = _filter_report("event", {"event": "agent.started", "agent": "helper"})
     assert kept == {"event": "agent.started", "agent": "helper"}
+
+
+# -- round 2: the outbound shape is a per-kind schema ---------------------
+
+
+def test_l3_sends_only_the_fields_its_kind_declares():
+    """An undeclared name never leaves, even when its value is a plain number."""
+
+    payload = {
+        "tokens_in": 10,
+        "tokens_out": 5,
+        "model": "qwen3.5-9b",
+        "cost_usd": 0.5,
+        "latency_ms": 1200,
+        "agent": "hermes",
+        "secret_counter": 99,
+        "widget_count": 7,
+        "text": "hello",
+        "reason": "user asked",
+    }
+    assert privacy.filter_payload("event", payload, "l3") == {
+        "tokens_in": 10,
+        "tokens_out": 5,
+        "model": "qwen3.5-9b",
+        "cost_usd": 0.5,
+        "latency_ms": 1200,
+    }
+
+
+def test_a_field_of_the_wrong_type_is_dropped_not_coerced():
+    clean = privacy.filter_payload(
+        "event", {"count": "12", "tokens_in": True, "cost_usd": "1.5"}, "l3"
+    )
+    assert clean == {}
+
+
+def test_an_event_label_must_be_a_label():
+    assert privacy.filter_payload("event", {"event": "my password is hunter2"}, "l3") == {}
+    assert privacy.filter_payload("event", {"event": "agent.started"}, "l3") == {
+        "event": "agent.started"
+    }
+
+
+def test_l2_adds_names_but_never_content():
+    payload = {
+        "event": "tool.denied",
+        "agent": "hermes",
+        "tool": "bash",
+        "snippet": "rm -rf /home/x",
+        "widget_count": 7,
+        "text": "the whole prompt",
+    }
+    assert privacy.filter_payload("event", payload, "l2") == {
+        "event": "tool.denied",
+        "agent": "hermes",
+        "tool": "bash",
+    }
+    allowed = privacy.filter_payload("event", payload, "l2", allow_snippet=True)
+    assert allowed["snippet"] == "rm -rf /home/x"
+    assert "text" not in allowed
+
+
+def test_l1_keeps_free_text_but_bounds_and_scrubs_it():
+    clean = privacy.filter_payload(
+        "event",
+        {
+            "event": "agent.started",
+            "text": "auth Bearer abcdefgh12345678 and sk-livekey987654321",
+        },
+        "l1",
+    )
+    assert "abcdefgh12345678" not in clean["text"]
+    assert "sk-livekey987654321" not in clean["text"]
+    capped = privacy.filter_payload("event", {"text": "x" * 900}, "l1")
+    assert len(capped["text"]) == privacy.MAX_SNIPPET
+    opaque = privacy.filter_payload("event", {"text": "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}, "l1")
+    assert opaque["text"] == "[redacted]"
+    # A digest is metadata, not a credential.
+    digest = "a" * 64
+    assert privacy.filter_payload("heartbeat", {"state_digest": digest}, "l3") == {
+        "state_digest": digest
+    }
+
+
+def test_an_unknown_report_kind_carries_nothing():
+    assert privacy.filter_payload("mystery", {"tokens_in": 1, "text": "hi"}, "l1") == {}
+
+
+# -- round 2: the queue is bound to the pairing it was produced under -----
+
+
+def test_an_expired_entry_is_removed_instead_of_counted_forever(managed):
+    store, service, transport = managed
+    transport.failure = offline()
+    service.report("event", {"event": "agent.started"})
+    assert len(queued(store)) == 1
+
+    service._clock = lambda: NOW + privacy.QUEUE_TTL_SECONDS + 1  # type: ignore[assignment]
+    first = service.flush_queue()
+    assert first["dropped"] == 1
+    assert first["remaining"] == 0
+    assert queued(store) == []
+    assert service.status()["queued"] == 0
+
+    second = service.flush_queue()
+    assert second["dropped"] == 0
+    assert second["remaining"] == 0
+
+
+def test_a_queued_report_is_not_reported_as_a_clock_skew(tmp_path, managed):
+    """A report held offline for two hours is late, not skewed."""
+
+    store, service, transport = managed
+    admin_store = SupervisionStore(Path(tmp_path) / "admin")
+    admin_service = SupervisionService(
+        admin_store, "admin", transport=transport, clock=lambda: NOW + 7200
+    )
+
+    def admin_doc(doc):
+        doc["role"] = "administrator"
+        doc["switches"]["supervision"] = True
+        doc["managed"]["beta"] = {
+            "instance": "beta",
+            "token": "",
+            "health": "unknown",
+            "seen_reports": [],
+            "last_report_at": "",
+        }
+        return {}
+
+    admin_store.transaction("admin", admin_doc)
+    admin_store.load_credentials = lambda: {  # type: ignore[assignment]
+        "peers": {"beta": {"token": "tok-beta"}}
+    }
+
+    transport.failure = offline()
+    service.report("event", {"event": "agent.started"})
+    assert len(queued(store)) == 1
+
+    service._clock = lambda: NOW + 7200  # type: ignore[assignment]
+
+    class Forward:
+        def post_json(self, url, payload, token="", *, timeout):
+            admin_service.peer_report("tok-beta", payload)
+            return 200, {"ok": True, "instance": "admin"}
+
+    service.transport = Forward()  # type: ignore[assignment]
+    flushed = service.flush_queue()
+    assert flushed["sent"] == 1
+
+    row = admin_store.load("admin")["managed"]["beta"]
+    assert "clock_skew_seconds" not in row
+    doc = admin_store.load("admin")
+    assert not [entry for entry in doc["events"] if entry.get("kind") == "clock_skew"]
+
+
+def test_unpairing_clears_the_queue_and_the_authorisation(managed):
+    store, service, transport = managed
+    service.set_level({"level": "l2", "snippets": True})
+    transport.failure = offline()
+    service.report("event", {"event": "agent.started", "agent": "hermes"})
+    assert len(queued(store)) == 1
+
+    service.unmanage(notify=False)
+
+    doc = store.load("beta")
+    assert doc["queue"] == []
+    assert doc["level"] == privacy.DEFAULT_LEVEL
+    assert doc["snippets"] is False
+    assert doc["role"] != ROLE_MANAGED
+    # Nothing may be queued for a pairing that no longer exists.
+    assert service._queue_report("event", "rep_late", {"event": "agent.started"}, "l3") == 0
+    assert queued(store) == []
+
+
+def test_a_downgrade_drops_what_the_richer_level_already_queued(managed):
+    store, service, transport = managed
+    service.set_level({"level": "l2"})
+    transport.failure = offline()
+    service.report("event", {"event": "tool.denied", "agent": "hermes"})
+    assert len(queued(store)) == 1
+
+    service.set_level({"level": "l3"})
+
+    assert store.load("beta")["queue"] == []
+
+
+# -- round 2: an accepted report is activity the summary can count --------
+
+
+def test_summary_counts_accepted_peer_activity(tmp_path, managed):
+    store, service, transport = managed
+    admin_store = SupervisionStore(Path(tmp_path) / "admin")
+    admin_service = SupervisionService(
+        admin_store, "admin", transport=transport, clock=lambda: NOW
+    )
+
+    def admin_doc(doc):
+        doc["role"] = "administrator"
+        doc["switches"]["supervision"] = True
+        doc["managed"]["beta"] = {
+            "instance": "beta",
+            "token": "",
+            "health": "unknown",
+            "seen_reports": [],
+            "last_report_at": "",
+        }
+        return {}
+
+    admin_store.transaction("admin", admin_doc)
+    admin_store.load_credentials = lambda: {  # type: ignore[assignment]
+        "peers": {"beta": {"token": "tok-beta"}}
+    }
+
+    body = {
+        "instance": "beta",
+        "kind": "event",
+        "report_id": "rep_one",
+        "sent_at_epoch": NOW,
+        "payload": {"event": "agent.started", "agent": "hermes"},
+    }
+    assert admin_service.peer_report("tok-beta", body)["ok"] is True
+    # A duplicate is acknowledged, never counted twice.
+    admin_service.peer_report("tok-beta", body)
+
+    summary = admin_service.summary()
+    assert summary["event_counts"]["agent.started"] == 1
+    assert summary["received"] == {"event": 1}
+    assert summary["redacted"] is True
+    assert "hermes" not in json.dumps(summary)
+
+    def age(doc):
+        doc["received"][0]["at"] = NOW - 2 * 24 * 60 * 60
+        return {}
+
+    admin_store.transaction("admin", age)
+    aged = admin_service.summary()
+    assert aged["event_counts"].get("agent.started", 0) == 0
+    assert aged["received"] == {}
