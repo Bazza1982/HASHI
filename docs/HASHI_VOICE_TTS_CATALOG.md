@@ -115,6 +115,14 @@ merged catalogue and paginate large catalogues. Selecting a voice persists the
 exact service ID, voice alias, and declared per-voice options in the owning
 consumer only.
 
+The `/voice` panel opens in a simple view: one status line plus three buttons -
+voice on/off, change voice, and pro mode. "Change voice" offers one ready default
+for Chinese, English and Japanese; the full catalogue stays behind pro mode,
+which keeps every earlier control and adds the way back to the simple view.
+Controls shared by both views carry a `:pro` mark on their callback so an action
+replies in the view it came from; older untagged callbacks still open the simple
+view.
+
 Call evaluates the selected service followed by its configured fallback IDs.
 Cloud candidates are skipped when the current privacy level disallows them.
 After one segment falls back, the call keeps that effective service for later

@@ -899,6 +899,45 @@ class VoiceManager:
             action=ui_language.tr("voice.tts.action"),
         )
 
+    COMMON_VOICE_LANGUAGES = ("zh", "en", "ja")
+
+    def common_voice_aliases(self) -> list[tuple[str, str]]:
+        """One ready preset per everyday language, in menu order."""
+        picks: dict[str, str] = {}
+        for alias, preset, availability in self.get_voice_presets():
+            if availability != "ready":
+                continue
+            language = normalize_language(preset.get("language"))
+            if language in self.COMMON_VOICE_LANGUAGES and language not in picks:
+                picks[language] = alias
+        return [
+            (language, picks[language])
+            for language in self.COMMON_VOICE_LANGUAGES
+            if language in picks
+        ]
+
+    def voice_simple_menu_text(self) -> str:
+        """One line: whether voice replies are on, and which voice speaks."""
+        enabled = self.get_reply_mode() != "off"
+        status = (
+            ui_language.tr("voice.simple.on", voice=self.active_tts_voice_label())
+            if enabled
+            else ui_language.tr("voice.simple.off")
+        )
+        icon = "🔊" if enabled else "🔇"
+        return (
+            f"{icon} <b>{html.escape(ui_language.tr('voice.simple.title'))}</b>"
+            f" · {html.escape(status)}"
+        )
+
+    def voice_common_menu_text(self) -> str:
+        return setting_card(
+            "🗣️",
+            ui_language.tr("voice.tts.title"),
+            current=html.escape(self.active_tts_voice_label()),
+            facts=[html.escape(ui_language.tr("voice.simple.change_hint"))],
+        )
+
     def get_performance(self) -> bool:
         return self._load().get("performance") is True
 

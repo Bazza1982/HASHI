@@ -480,7 +480,7 @@ def test_voice_menu_explains_generation_and_separates_native_reply_format(tmp_pa
     runtime.voice_manager = manager
 
     menu = manager.voice_menu_text()
-    keyboard = runtime._voice_keyboard().inline_keyboard
+    keyboard = runtime._voice_keyboard("pro").inline_keyboard
 
     assert "<b>Current</b> · <b>NATIVE</b>" in menu
     assert "<b>Voice generation</b>" in menu
@@ -498,6 +498,7 @@ def test_voice_menu_explains_generation_and_separates_native_reply_format(tmp_pa
     }
     assert all(1 <= len(row) <= 2 for row in keyboard)
     assert [[button.text for button in row] for row in keyboard] == [
+        ["← Simple mode"],
         ["✓ Native audio model", "Text model + TTS"],
         ["Voice off"],
         ["✓ Audio + text", "Audio only"],
@@ -509,10 +510,11 @@ def test_voice_menu_explains_generation_and_separates_native_reply_format(tmp_pa
         ["👨 Warm", "👨 Calm"],
     ]
     assert [[button.callback_data for button in row] for row in keyboard] == [
-        ["voice:mode:native", "voice:mode:tts"],
-        ["voice:mode:off"],
+        ["voice:view:simple"],
+        ["voice:mode:native:pro", "voice:mode:tts:pro"],
+        ["voice:mode:off:pro"],
         ["voice:content:both", "voice:content:audio"],
-        ["voice:view:voices"],
+        ["voice:view:voices:pro"],
         ["voice:performance:on", "voice:performance:off"],
         ["voice:manual:save"],
         ["voice:manual:on", "voice:manual:off"],
@@ -1158,3 +1160,187 @@ async def test_voice_failure_reports_primary_and_windows_fallback_without_secret
     assert getattr(error, "code", None) == "tts_all_providers_failed"
     assert "Edge TTS" in str(error)
     assert "HTTP 403" in str(error)
+
+
+def test_voice_menu_defaults_to_a_three_button_simple_view(tmp_path):
+    manager = _manager(tmp_path)
+    manager.set_reply_mode("tts")
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+
+    text = manager.voice_simple_menu_text()
+    keyboard = runtime._voice_keyboard().inline_keyboard
+
+    assert text.startswith("🔊")
+    assert " · On (" in text
+    assert [[button.callback_data for button in row] for row in keyboard] == [
+        ["voice:mode:off"],
+        ["voice:view:common"],
+        ["voice:view:pro"],
+    ]
+    assert all(len(row) == 1 for row in keyboard)
+
+    manager.set_reply_mode("off")
+
+    assert manager.voice_simple_menu_text().startswith("🔇")
+    assert manager.voice_simple_menu_text().endswith("Off")
+    assert [
+        button.callback_data
+        for row in runtime._voice_keyboard().inline_keyboard
+        for button in row
+    ][0] == "voice:mode:tts"
+
+
+def test_simple_voice_chooser_offers_one_voice_per_everyday_language(
+    tmp_path, monkeypatch
+):
+    manager = _manager(tmp_path)
+    monkeypatch.setattr(manager, "_provider_status", lambda _provider: "installed")
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+
+    aliases = [alias for _language, alias in manager.common_voice_aliases()]
+    keyboard = runtime._voice_keyboard("common").inline_keyboard
+
+    assert [language for language, _alias in manager.common_voice_aliases()] == [
+        "zh",
+        "en",
+        "ja",
+    ]
+    assert [
+        button.callback_data
+        for row in keyboard
+        for button in row
+        if str(button.callback_data).startswith("voice:use:")
+    ] == [f"voice:use:{alias}" for alias in aliases]
+    assert keyboard[-2][0].callback_data == "voice:view:voices"
+    assert keyboard[-1][0].callback_data == "voice:view:simple"
+
+
+@pytest.mark.asyncio
+async def test_simple_toggle_saves_state_and_next_open_stays_simple(tmp_path):
+    manager = _manager(tmp_path)
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+    runtime._is_authorized_user = lambda _user_id: True
+    _prepare_runtime_for_fc(runtime, tmp_path)
+
+    class Query:
+        from_user = SimpleNamespace(id=7)
+        message = SimpleNamespace(chat_id=99)
+
+        def __init__(self, data):
+            self.data = data
+            self.edits = []
+            self.answers = []
+
+        async def edit_message_text(self, text, **kwargs):
+            self.edits.append((text, kwargs))
+
+        async def answer(self, text=None, **kwargs):
+            self.answers.append((text, kwargs))
+
+    off = Query("voice:mode:off")
+    await runtime.callback_voice(SimpleNamespace(callback_query=off), SimpleNamespace())
+
+    assert manager.get_reply_mode() == "off"
+    assert off.edits[0][0] == manager.voice_simple_menu_text()
+    assert off.edits[0][1]["reply_markup"].inline_keyboard[0][0].callback_data == (
+        "voice:mode:tts"
+    )
+
+    on = Query("voice:mode:tts")
+    await runtime.callback_voice(SimpleNamespace(callback_query=on), SimpleNamespace())
+
+    assert manager.get_reply_mode() == "tts"
+    assert on.edits[0][0].startswith("🔊")
+    assert on.edits[0][1]["reply_markup"].inline_keyboard[0][0].callback_data == (
+        "voice:mode:off"
+    )
+
+
+@pytest.mark.asyncio
+async def test_pro_mode_keeps_every_control_and_returns_to_simple(tmp_path):
+    manager = _manager(tmp_path)
+    monkeypatch_ready = manager
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = monkeypatch_ready
+    runtime._is_authorized_user = lambda _user_id: True
+    _prepare_runtime_for_fc(runtime, tmp_path)
+
+    class Query:
+        from_user = SimpleNamespace(id=7)
+        message = SimpleNamespace(chat_id=99)
+
+        def __init__(self, data):
+            self.data = data
+            self.edits = []
+            self.answers = []
+
+        async def edit_message_text(self, text, **kwargs):
+            self.edits.append((text, kwargs))
+
+        async def answer(self, text=None, **kwargs):
+            self.answers.append((text, kwargs))
+
+    pro = Query("voice:view:pro")
+    await runtime.callback_voice(SimpleNamespace(callback_query=pro), SimpleNamespace())
+
+    pro_rows = pro.edits[0][1]["reply_markup"].inline_keyboard
+    callbacks = {button.callback_data for row in pro_rows for button in row}
+    assert pro.edits[0][0] == manager.voice_menu_text()
+    assert {
+        "voice:performance:on",
+        "voice:performance:off",
+        "voice:manual:on",
+        "voice:manual:off",
+        "voice:manual:save",
+        "voice:content:both",
+        "voice:content:audio",
+        "voice:view:voices:pro",
+    } <= callbacks
+    assert {"voice:profile:warm_female", "voice:profile:calm_male"} <= callbacks
+
+    back = Query("voice:view:simple")
+    await runtime.callback_voice(SimpleNamespace(callback_query=back), SimpleNamespace())
+
+    assert back.edits[0][0] == manager.voice_simple_menu_text()
+    assert len(back.edits[0][1]["reply_markup"].inline_keyboard) == 3
+
+
+@pytest.mark.asyncio
+async def test_pro_marked_control_returns_to_the_pro_view(tmp_path):
+    manager = _manager(tmp_path)
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.voice_manager = manager
+    runtime._is_authorized_user = lambda _user_id: True
+    _prepare_runtime_for_fc(runtime, tmp_path)
+
+    class Query:
+        data = "voice:mode:tts:pro"
+        from_user = SimpleNamespace(id=7)
+        message = SimpleNamespace(chat_id=99)
+
+        def __init__(self):
+            self.edits = []
+            self.answers = []
+
+        async def edit_message_text(self, text, **kwargs):
+            self.edits.append((text, kwargs))
+
+        async def answer(self, text=None, **kwargs):
+            self.answers.append((text, kwargs))
+
+    query = Query()
+    await runtime.callback_voice(
+        SimpleNamespace(callback_query=query), SimpleNamespace()
+    )
+
+    row_callbacks = [
+        button.callback_data
+        for row in query.edits[0][1]["reply_markup"].inline_keyboard
+        for button in row
+    ]
+    assert query.edits[0][0] == manager.voice_menu_text()
+    assert "voice:performance:on" in row_callbacks
+    assert "voice:view:simple" in row_callbacks

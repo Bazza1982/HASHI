@@ -120,7 +120,7 @@ def test_chinese_menu_bodies_and_buttons_render_from_the_catalog(tmp_path) -> No
         sys_text = runtime_menu_views.sys_slots_text(Slots())
         group_text, group_keyboard = runtime_groups.group_list_view(Directory())
         voice_text = voice.voice_menu_text()
-        voice_keyboard = runtime._voice_keyboard().inline_keyboard
+        voice_keyboard = runtime._voice_keyboard("pro").inline_keyboard
 
     assert "<b>" in sys_text and "</b>" in sys_text and "<code>" in sys_text
     for key in (
@@ -136,8 +136,10 @@ def test_chinese_menu_bodies_and_buttons_render_from_the_catalog(tmp_path) -> No
     assert group_keyboard.inline_keyboard[-1][0].text
 
     assert "<b>" in voice_text
-    assert len(voice_keyboard[0]) == 2
-    assert all(button.text.strip() for button in voice_keyboard[0])
+    assert voice_keyboard[0][0].text == ui_language.tr("voice.simple.back", locale="zh-CN")
+    assert all(
+        button.text.strip() for row in voice_keyboard for button in row
+    )
 
 
 def test_help_and_telegram_command_menu_use_chinese_catalog(tmp_path) -> None:
