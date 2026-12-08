@@ -192,14 +192,17 @@ class FirewallProbeTests(unittest.TestCase):
         self.assertTrue(report["rule_present"])
         self.assertFalse(report["blocked"])
 
-    def test_a_block_for_the_port_without_an_allow_is_reported(self) -> None:
+    def test_a_block_without_a_protocol_is_not_a_definite_block(self) -> None:
         report = _firewall_probe(NETSH_TWO_RULES.split("Rule Name:                            HASHI Remote (allow)")[0]
                                  + "Rule Name:                            HASHI Remote (block)\n"
                                  + "Enabled:                              Yes\n"
                                  + "LocalPort:                            48255\n"
                                  + "Action:                               Block\n", 48255)
         self.assertFalse(report["rule_present"])
-        self.assertTrue(report["blocked"])
+        # An unconfirmed scope is not evidence that the port is blocked.
+        self.assertFalse(report["blocked"])
+        self.assertTrue(report["uncertain"])
+        self.assertIn("possible conflict", report["detail"])
 
     def test_a_disabled_rule_does_not_count(self) -> None:
         report = _firewall_probe(NETSH_DISABLED_ALLOW, 48255)
@@ -279,3 +282,97 @@ class WildcardPublishOrderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+NETSH_TCP_ALLOW_PLUS_PROTOCOLLESS_BLOCK = (
+    'Rule Name:                            allow-remote' + chr(10)
+    + '-' * 70 + chr(10)
+    + 'Enabled:                              Yes' + chr(10)
+    + 'Profiles:                             Any' + chr(10)
+    + 'LocalPort:                            48255' + chr(10)
+    + 'Protocol:                             TCP' + chr(10)
+    + 'Action:                               Allow' + chr(10)
+    + 'Rule Name:                            block-remote' + chr(10)
+    + '-' * 70 + chr(10)
+    + 'Enabled:                              Yes' + chr(10)
+    + 'Profiles:                             Any' + chr(10)
+    + 'LocalPort:                            48255' + chr(10)
+    + 'Action:                               Block' + chr(10)
+)
+
+NETSH_PRIVATE_ALLOW_PUBLIC_BLOCK = (
+    'Rule Name:                            allow-private' + chr(10)
+    + '-' * 70 + chr(10)
+    + 'Enabled:                              Yes' + chr(10)
+    + 'Profiles:                             Private' + chr(10)
+    + 'LocalPort:                            48255' + chr(10)
+    + 'Protocol:                             TCP' + chr(10)
+    + 'Action:                               Allow' + chr(10)
+    + 'Rule Name:                            block-public' + chr(10)
+    + '-' * 70 + chr(10)
+    + 'Enabled:                              Yes' + chr(10)
+    + 'Profiles:                             Public' + chr(10)
+    + 'LocalPort:                            48255' + chr(10)
+    + 'Protocol:                             TCP' + chr(10)
+    + 'Action:                               Block' + chr(10)
+)
+
+NETSH_PRIVATE_ALLOW_PRIVATE_BLOCK = NETSH_PRIVATE_ALLOW_PUBLIC_BLOCK.replace(
+    'Profiles:                             Public',
+    'Profiles:                             Private',
+)
+
+
+class NewHostFirewallScopeTests(unittest.TestCase):
+    """Round-5 review: an unconfirmed or disjoint scope is not a definite block."""
+
+    def test_a_block_without_a_protocol_is_reported_as_a_possible_conflict(self) -> None:
+        report = _firewall_probe(NETSH_TCP_ALLOW_PLUS_PROTOCOLLESS_BLOCK, 48255)
+        self.assertTrue(report['rule_present'])
+        self.assertFalse(report['blocked'])
+        self.assertTrue(report['uncertain'])
+        self.assertIn('possible conflict', report['detail'])
+        self.assertNotIn('Block wins', report['detail'])
+
+    def test_a_block_for_another_profile_does_not_block_the_allowed_one(self) -> None:
+        report = _firewall_probe(NETSH_PRIVATE_ALLOW_PUBLIC_BLOCK, 48255)
+        self.assertTrue(report['rule_present'])
+        self.assertFalse(report['blocked'])
+        self.assertIn('different profiles', report['detail'])
+
+    def test_a_block_on_the_same_profile_is_still_a_conflict(self) -> None:
+        report = _firewall_probe(NETSH_PRIVATE_ALLOW_PRIVATE_BLOCK, 48255)
+        self.assertTrue(report['rule_present'])
+        self.assertTrue(report['blocked'])
+        self.assertIn('Block wins', report['detail'])
+
+
+class NewHostConfigReportingTests(unittest.TestCase):
+    """Round-5 review: report config state and api_host validity on their own."""
+
+    def test_the_config_state_is_reported_separately_from_reachability(self) -> None:
+        import tempfile
+        from pathlib import Path as _Path
+
+        from scripts.terminal_support import _config_probe
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = _Path(raw)
+            self.assertEqual(_config_probe(root)['state'], 'missing')
+            (root / 'remote').mkdir()
+            broken = root / 'remote' / 'config.yaml'
+            broken.write_text('server: [unclosed' + chr(10), encoding='utf-8')
+            invalid = _config_probe(root)
+            self.assertEqual(invalid['state'], 'invalid')
+            self.assertTrue(invalid['error'])
+            broken.write_text('server:' + chr(10) + '  port: 48255' + chr(10), encoding='utf-8')
+            self.assertEqual(_config_probe(root)['state'], 'valid')
+
+    def test_a_malformed_api_host_is_flagged_independently(self) -> None:
+        from scripts.terminal_support import _api_host_state
+
+        self.assertIsNone(_api_host_state(None))
+        self.assertIsNone(_api_host_state(''))
+        self.assertTrue(_api_host_state('192.168.1.50'))
+        self.assertFalse(_api_host_state('127.0.0.1:8766'))
+        self.assertFalse(_api_host_state('http://127.0.0.1/'))

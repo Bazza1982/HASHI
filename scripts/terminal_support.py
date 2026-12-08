@@ -268,6 +268,8 @@ def _lan_probe(root):
     report['reachable'] = reachable
     if detail:
         report['detail'] = detail
+    report['config'] = _config_probe(root)
+    report['api_host_state'] = _api_host_state(report.get('api_host'))
     return report
 
 
@@ -276,9 +278,42 @@ _FIREWALL_FIELDS = {
     'action': ('action', '操作'),
     'port': ('localport', '本地端口'),
     'protocol': ('protocol', '协议'),
+    'profile': ('profiles', '配置文件'),
 }
 
 _TCP_CAPABLE_PROTOCOLS = {'tcp', 'any'}
+_PROFILE_ALIASES = {
+    'domain': 'domain', 'private': 'private', 'public': 'public', 'any': 'any',
+    '域': 'domain', '专用': 'private', '公用': 'public', '任何': 'any',
+}
+_ALL_PROFILES = {'domain', 'private', 'public'}
+
+
+def _profile_set(value):
+    """Return the profiles a rule covers, or None when its scope is unreadable."""
+
+    text = str(value or '').strip()
+    if not text:
+        return None
+    names = {part.strip().lower() for part in text.replace('，', ',').split(',') if part.strip()}
+    mapped = {_PROFILE_ALIASES.get(name, name) for name in names}
+    if 'any' in mapped:
+        return set(_ALL_PROFILES)
+    return mapped
+
+
+def _profiles_overlap(left, right):
+    """True when a block rule covers a profile that an allow rule also covers.
+
+    An unreadable scope never proves the two are disjoint, so it counts as
+    overlapping rather than as a confirmed separation.
+    """
+
+    known_left = [item for item in left if item]
+    known_right = [item for item in right if item]
+    if not known_left or not known_right:
+        return True
+    return any(a & b for a in known_left for b in known_right)
 _ENABLED_VALUES = {'yes', 'true', '是'}
 _ALLOW_VALUES = {'allow', '允许'}
 _BLOCK_VALUES = {'block', '阻止'}
@@ -369,6 +404,8 @@ def _firewall_probe(port):
         return report
     wanted = str(int(port or 0))
     allow = block = uncertain = False
+    allow_profiles = []
+    block_profiles = []
     for rule in _netsh_rule_blocks((completed.stdout or '').splitlines()):
         if _netsh_field(rule, 'enabled').lower() not in _ENABLED_VALUES:
             continue
@@ -381,19 +418,27 @@ def _firewall_probe(port):
             continue
         if not _port_in_localports(_netsh_field(rule, 'port'), wanted):
             continue
-        if action in _BLOCK_VALUES and protocol not in {'tcp', 'any'}:
-            # The rule names no protocol, so it may or may not cover TCP.
-            uncertain = True
+        profiles = _profile_set(_netsh_field(rule, 'profile'))
         if action in _ALLOW_VALUES:
             allow = True
-        else:
+            allow_profiles.append(profiles)
+        elif protocol in {'tcp', 'any'}:
             block = True
+            block_profiles.append(profiles)
+        else:
+            # The rule names no protocol, so it may or may not cover TCP: that
+            # is not enough to report the port as blocked.
+            uncertain = True
     report['rule_present'] = allow
-    report['blocked'] = block
     report['uncertain'] = uncertain
-    if allow and block:
+    overlapping = (not allow) or _profiles_overlap(allow_profiles, block_profiles)
+    report['blocked'] = bool(block and overlapping)
+    if allow and block and overlapping:
         report['detail'] = (f'port {wanted} has both Allow and Block inbound rules; '
                             'Block wins')
+    elif allow and block:
+        report['detail'] = ('port ' + wanted + ' has an allow rule and a block rule for '
+                            'different profiles; the port is not blocked there')
     elif allow and uncertain:
         report['detail'] = ('port ' + wanted + ' has an allow rule and a block rule whose '
                             'scope is unconfirmed; possible conflict')
@@ -404,9 +449,54 @@ def _firewall_probe(port):
                             + '; a rule without a protocol leaves the scope unconfirmed')
     elif block:
         report['detail'] = 'inbound block rule mentions port ' + wanted + '; no allow rule'
+    elif uncertain:
+        report['detail'] = ('a block rule without a protocol may mention port ' + wanted
+                            + '; possible conflict')
     else:
         report['detail'] = 'no enabled inbound rule mentions port ' + wanted
     return report
+
+
+def _config_probe(root):
+    """Report whether the Remote config file is missing, unusable or fine.
+
+    load_settings falls back to defaults, so a broken remote/config.yaml
+    produces a healthy probe outcome on its own.
+    """
+
+    path = Path(root) / 'remote' / 'config.yaml'
+    report = {'path': str(path), 'state': 'missing', 'error': None}
+    if not path.is_file():
+        return report
+    try:
+        import yaml
+
+        parsed = yaml.safe_load(path.read_text(encoding='utf-8-sig'))
+    except ImportError:
+        parsed = {}
+    except Exception as exc:
+        report['state'] = 'invalid'
+        report['error'] = type(exc).__name__ + ': ' + str(exc)[:160]
+        return report
+    if parsed is not None and not isinstance(parsed, dict):
+        report['state'] = 'invalid'
+        report['error'] = 'config root is ' + type(parsed).__name__ + ', expected a mapping'
+        return report
+    report['state'] = 'valid'
+    return report
+
+
+def _api_host_state(value):
+    """True for a bare bind address, False for a malformed one, None when unset."""
+
+    text = str(value or '').strip()
+    if not text:
+        return None
+    if '://' in text or '/' in text or ' ' in text or '\\' in text:
+        return False
+    if text.count(':') == 1:
+        return False
+    return True
 
 
 def doctor(registry, inspect):

@@ -161,9 +161,10 @@ class FirewallJudgeTests(unittest.TestCase):
 
     def test_a_block_without_a_protocol_is_flagged_as_unconfirmed(self) -> None:
         report = self._probe(_netsh(NETSH_BLOCK_WITHOUT_PROTOCOL))
-        self.assertTrue(report["blocked"])
+        # Unconfirmed scope: a possible conflict, never a definite block.
+        self.assertFalse(report["blocked"])
         self.assertTrue(report["uncertain"])
-        self.assertIn("unconfirmed", report["detail"])
+        self.assertIn("possible conflict", report["detail"])
 
     def test_a_failed_query_is_unknown_not_an_empty_rule_set(self) -> None:
         report = self._probe(_netsh("", returncode=1))
