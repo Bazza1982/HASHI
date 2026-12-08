@@ -68,6 +68,15 @@ def _is_link_local(host: str) -> bool:
         return False
 
 
+def _is_loopback(host: str) -> bool:
+    """Loopback is reachable only on this machine, so it is a last resort publish."""
+
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host in _LOOPBACK_NAMES
+
+
 def _add_host(values: list[str], value: Any) -> None:
     host = _valid_host(value)
     if host is None or host in _WILDCARD_HOSTS or host in values:
@@ -203,14 +212,34 @@ def connectable_host_for_bind(
     *,
     candidates: Iterable[str] | None = None,
 ) -> str:
+    """Pick the address peers should use for a bind host.
+
+    A wildcard listener is reachable on every interface, so publish a usable LAN
+    address rather than whatever the interface list happens to yield first.  A
+    loopback publish is unreachable from another host, so it is only returned
+    when the machine genuinely has nothing else (offline laptop).
+    """
+
     host = _valid_host(bind_host)
     if host is None:
         raise ServiceEndpointError("service bind host is malformed")
     if host not in _WILDCARD_HOSTS:
         return "127.0.0.1" if host == "localhost" else host
+    usable: list[str] = []
     for candidate in candidates if candidates is not None else discover_local_hosts():
         resolved = _valid_host(candidate)
-        if resolved and resolved not in _WILDCARD_HOSTS:
+        if (
+            resolved
+            and resolved not in _WILDCARD_HOSTS
+            and not _is_link_local(resolved)
+            and resolved not in usable
+        ):
+            usable.append(resolved)
+    for resolved in usable:
+        if not _is_loopback(resolved):
+            return resolved
+    for resolved in usable:
+        if _is_loopback(resolved):
             return resolved
     return "::1" if host == "::" else "127.0.0.1"
 
@@ -435,7 +464,7 @@ def load_service_endpoint(
     """Load one persisted live receipt with the same identity checks as Core."""
 
     try:
-        payload = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        payload = json.loads(Path(state_path).read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ServiceEndpointError(
             f"service endpoint state is unavailable: {state_path}"

@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import socket
+import subprocess
 import time
 from contextvars import ContextVar
 
@@ -164,6 +166,69 @@ def _command(argv):
     return 'tui'
 
 
+def _lan_probe(root):
+    """Report the address a peer would use, and whether it answers right now."""
+
+    from orchestrator import service_endpoints
+    from orchestrator.remote_lifecycle import load_settings
+
+    report = {'bind_host': None, 'publishable_host': None, 'port': None,
+              'scheme': None, 'reachable': None, 'detail': ''}
+    try:
+        settings = load_settings(root)
+    except Exception as exc:
+        report['detail'] = type(exc).__name__ + ': remote settings unavailable'
+        return report
+    report['port'] = int(settings.port)
+    report['scheme'] = 'https' if settings.use_tls else 'http'
+    try:
+        hosts = list(service_endpoints.discover_local_hosts())
+    except Exception as exc:
+        report['detail'] = type(exc).__name__ + ': interface discovery unavailable'
+        hosts = []
+    publishable = [h for h in hosts if h not in {'127.0.0.1', '::1'}]
+    report['publishable_host'] = publishable[0] if publishable else (hosts[0] if hosts else None)
+    target = report['publishable_host'] or '127.0.0.1'
+    try:
+        with socket.create_connection((target, report['port']), timeout=1.0):
+            report['reachable'] = True
+    except OSError as exc:
+        report['reachable'] = False
+        report['detail'] = type(exc).__name__
+    return report
+
+
+def _firewall_probe(port):
+    """Read-only Windows inbound-rule check for the Remote port."""
+
+    report = {'checked': False, 'rule_present': None, 'detail': 'not a Windows host'}
+    if os.name != 'nt':
+        return report
+    try:
+        completed = subprocess.run(
+            ['netsh', 'advfirewall', 'firewall', 'show', 'rule', 'name=all', 'dir=in'],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        report.update(checked=True, detail=type(exc).__name__)
+        return report
+    report['checked'] = True
+    wanted = str(int(port or 0))
+    lines = (completed.stdout or '').splitlines()
+    present = False
+    for index, line in enumerate(lines):
+        if wanted and wanted in line and ('LocalPort' in line or '本地端口' in line):
+            window = '\n'.join(lines[index:index + 18])
+            if 'Allow' in window or '允许' in window:
+                present = True
+                break
+    report['rule_present'] = present
+    report['detail'] = ('inbound allow rule mentions port ' + wanted) if present else (
+        'no inbound allow rule mentions port ' + wanted)
+    return report
+
+
+
 def doctor(registry, inspect):
     entries = []
     for folder in os.get_exec_path():
@@ -178,9 +243,13 @@ def doctor(registry, inspect):
     except Exception as exc:
         runtime = None
         missing = [type(exc).__name__ + ': approved runtime/dependencies unavailable']
+    records = registry.records()
+    probe_root = registry.resolved_code_root(records[0]) if records else registry.program_root
+    lan = _lan_probe(probe_root)
     return {'environment':registry.environment_id, 'entry':str(registry.program_root / 'cli.js'),
             'path_entries':entries,'runtime':runtime,'missing':missing,
-            'instances':[inspect(r, registry.resolved_code_root(r)) for r in registry.records()],
+            'instances':[inspect(r, registry.resolved_code_root(r)) for r in records],
+            'lan':lan,'firewall':_firewall_probe(lan.get('port')),
             'effects':[]}
 
 

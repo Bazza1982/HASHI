@@ -21,6 +21,7 @@ except Exception:  # pragma: no cover - optional dependency fallback
     yaml = None
 
 from orchestrator.runtime_defaults import DEFAULT_HASHI_REMOTE_PORT
+from orchestrator.remote_endpoint_config import as_bool, resolve_remote_endpoint
 from remote.local_http import local_http_hosts
 from remote.runtime_identity import (
     configured_instance_id,
@@ -415,18 +416,40 @@ def _load_remote_config(root: Path) -> dict[str, Any]:
 
 
 def _as_bool(value: Any, default: bool) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    text = str(value).strip().lower()
-    if text in {"1", "true", "yes", "on", "enabled"}:
-        return True
-    if text in {"0", "false", "no", "off", "disabled"}:
-        return False
-    return default
+    """Thin alias: ``orchestrator.remote_endpoint_config.as_bool`` owns the rule."""
+
+    return as_bool(value, default)
+
+
+DEFAULT_REMOTE_CONFIG = """# HASHI Remote - written once on the first start of a machine.
+# Plain HTTP on the LAN by default: a self-signed TLS listener makes Workbench's
+# HTTP probe fail the handshake, which reads as "Remote is down" on a new host.
+# Turn use_tls on only after a certificate is actually deployed.
+server:
+  port: %d
+  use_tls: false
+discovery:
+  backend: lan
+lifecycle:
+  remote_enabled: true
+  remote_supervised: true
+"""
+
+
+def ensure_default_remote_config(root: Path | str | None = None) -> Path | None:
+    """Write the standard ``remote/config.yaml`` once; never touch an existing one."""
+
+    base = resolve_hashi_root(root)
+    path = base / "remote" / "config.yaml"
+    if path.exists() or yaml is None:
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(DEFAULT_REMOTE_CONFIG % DEFAULT_HASHI_REMOTE_PORT, encoding="utf-8")
+    except OSError:
+        return None
+    return path
+
 
 
 def _load_agents_config(root: Path) -> dict[str, Any]:
@@ -441,32 +464,9 @@ def _load_agents_config(root: Path) -> dict[str, Any]:
 
 
 def _resolve_remote_port(root: Path, data: dict[str, Any]) -> int:
-    agents = _load_agents_config(root)
-    global_cfg = agents.get("global") or {}
-    instance_id = str(global_cfg.get("instance_id") or "").strip().lower()
-    instances_path = root / "instances.json"
-    if instance_id and instances_path.exists():
-        try:
-            instances = json.loads(instances_path.read_text(encoding="utf-8")).get("instances", {}) or {}
-        except Exception:
-            instances = {}
-        value = (instances.get(instance_id) or {}).get("remote_port")
-        if value:
-            try:
-                return int(value)
-            except Exception:
-                pass
-    value = global_cfg.get("remote_port")
-    if value:
-        try:
-            return int(value)
-        except Exception:
-            pass
-    server = data.get("server") or {}
-    try:
-        return int(server.get("port") or DEFAULT_HASHI_REMOTE_PORT)
-    except Exception:
-        return DEFAULT_HASHI_REMOTE_PORT
+    """Kept for callers that only want the port; the resolver owns the reading."""
+
+    return int(resolve_remote_endpoint(root, data)["port"])
 
 
 def load_settings(root: Path | str | None = None) -> RemoteLifecycleSettings:
@@ -709,6 +709,10 @@ async def ensure_remote_started(
         return {"ok": False, "action": "skipped", "reason": "remote_enabled=false", "settings": settings}
     if disabled:
         return {"ok": False, "action": "skipped", "reason": "remote explicitly disabled", "disabled": disabled, "settings": settings}
+    created = ensure_default_remote_config(settings.root)
+    if created is not None:
+        # Re-read so the file just written is the one this start uses.
+        settings = load_settings(root)
     owned = await _find_owned_remote(settings)
     if owned:
         result = {"ok": True, "action": "already_running", "settings": settings, **owned}
