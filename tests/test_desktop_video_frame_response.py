@@ -160,3 +160,29 @@ async def test_a_string_keyframe_flag_is_not_a_keyframe(monkeypatch):
     assert response.status == 200 and response.content_type == "image/jpeg"
     assert "X-Desktop-Keyframe" not in response.headers
     assert report(response)["fallback_reason"] == "encoder_frame_mismatch"
+
+async def test_a_tile_patch_never_wins_over_the_frame_the_headers_announce(monkeypatch):
+    """A worker that answers with both must not get its patch served under video headers."""
+    grant(monkeypatch)
+    patch = base64.b64encode(b"tiles-patch-bytes").decode()
+    api, _broker = build({"video": {"data_b64": KEYFRAME, "codec": "h264", "keyframe": True},
+                          "patch_body_b64": patch})
+    response, body = await frame(api, engine_mode="gpu_video", video={"decoders": ["avc1"]})
+
+    assert response.status == 200
+    assert response.content_type == "video/h264"
+    assert body == base64.b64decode(KEYFRAME)
+    assert b"tiles-patch-bytes" not in body
+    assert report(response)["engine"] == "gpu_video"
+
+
+async def test_a_tile_patch_still_ships_when_no_frame_was_produced(monkeypatch):
+    """The patch path itself is untouched: no frame means tiles, and the report says so."""
+    grant(monkeypatch)
+    patch = base64.b64encode(b"tiles-patch-bytes").decode()
+    api, _broker = build({"patch_body_b64": patch})
+    response, body = await frame(api, engine_mode="gpu_video", video={"decoders": ["avc1"]})
+
+    assert response.status == 200 and response.content_type == "application/octet-stream"
+    assert body == b"tiles-patch-bytes"
+    assert report(response)["engine"] == "turbo_tiles"

@@ -434,12 +434,16 @@ def register_desktop_api(api):
                     meta = {**(meta if isinstance(meta, dict) else {}), "engine": engine}
                 headers["X-Desktop-Meta"] = json.dumps(meta, ensure_ascii=True, separators=(",", ":"))
                 if len(headers["X-Desktop-Meta"]) > 8192: raise DesktopError("desktop_invalid_frame", 502)
+                # The granted stream wins over a tile patch when the worker sends both:
+                # meta already reports the negotiated codec, so the body has to be that
+                # frame. Serving the patch first made the header claim H.264 while the
+                # body was tiles -- a viewer cannot decode that, and the report lied.
+                if video is not None:
+                    return _video_frame(video, headers)
                 patch_b64 = result.pop("patch_body_b64", None)
                 if patch_b64 is not None:
                     return web.Response(body=base64.b64decode(patch_b64),
                                         content_type="application/octet-stream", headers=headers)
-                if video is not None:
-                    return _video_frame(video, headers)
                 jpeg = result.get("jpeg")
                 if jpeg is None:
                     if reason == "encoder_frame_mismatch":
