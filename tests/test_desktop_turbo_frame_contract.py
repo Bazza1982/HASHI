@@ -258,6 +258,28 @@ class TurboFrameContract(unittest.TestCase):
         self.assertTrue(receipt["injected"])
         self.assertEqual(self.native.inputs[-1]["kind"], "down")
 
+    def test_an_immediate_classic_fallback_has_its_own_frame_id(self):
+        now = [self.controller.clock()]
+        self.controller.clock = lambda: now[0]
+        classic = self.frame()
+        turbo = self.frame(engine_mode="turbo_tiles")
+        captures = self.native.captures
+
+        result = self.frame(engine_mode="gpu_video", after_frame=turbo["meta"]["frame_id"])
+
+        self.assertEqual(self.native.captures, captures + 1)
+        self.assertTrue(result["jpeg"])
+        self.assertNotIn(result["meta"]["frame_id"],
+                         {classic["meta"]["frame_id"], turbo["meta"]["frame_id"]})
+        self.assertEqual(result["meta"]["age_ms"], 0)
+
+        now[0] += 0.1
+        cached = self.frame(after_frame=result["meta"]["frame_id"])
+        self.assertEqual(self.native.captures, captures + 1)
+        self.assertEqual(cached["meta"]["frame_id"], result["meta"]["frame_id"])
+        self.assertEqual(cached["meta"]["age_ms"], 100)
+        self.assertIsNone(cached["jpeg"])
+
     def _decode_with_workbench(self, results):
         node = _node_binary()
         payloads = [

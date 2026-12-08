@@ -34,7 +34,6 @@ class SessionState:
         self.display_revision = ""
         self.frame_cache = None
         self.frame_history = OrderedDict()
-        self.last_capture = -100.0
         self.last_changed = -100.0
         self.frames = 0
         self.last_profile = None
@@ -154,7 +153,6 @@ class DesktopController:
             sess.view_revision = self._view_id(session_id, view, rev)
             sess.frame_cache = None
             sess.frame_history.clear()
-            sess.last_capture = -100.0
             return {"view_revision": sess.view_revision}
 
     def _view_id(self, session_id, view, revision):
@@ -352,11 +350,7 @@ class DesktopController:
                 # turbo frame id, so reusing the cache answers with an unmarked JPEG and a
                 # static picture would never switch engines. Turbo always goes through
                 # _tile_payload, which answers a keyframe while the viewer has no baseline.
-                # The cache carries its own capture time: every turbo answer refreshes the shared
-                # last_capture, so measuring a cached classic frame against it reported a
-                # seven-second-old picture as age_ms=0 and handed out an old frame_id that
-                # the input path then refused as desktop_stale_frame.
-                if cached and not size_profile_changed and not turbo and now-cached["captured_at"] < interval:
+                if cached and not size_profile_changed and not turbo and now - cached["captured_at"] < interval:
                     if refresh_profile == "ultra_smooth" and after != cached["meta"]["frame_id"]:
                         raise DesktopError("desktop_capture_busy", 429)
                     return self._project(cached, after, sess, refresh_profile)
@@ -381,14 +375,15 @@ class DesktopController:
             image = self.native.capture(rect, fit_size(rect["width"], rect["height"], view["small"] or refresh_profile == "ultra_smooth"))
             if len(selected) > 1:
                 image = self._mask_unselected(image, rect, display_regions)
+            if turbo:
+                tiled = self._tile_payload(session_id, sess, image, after, capture_at, refresh_profile,
+                                           view_revision, display_ids, rect, display_regions)
+                if tiled is not None:
+                    return tiled
             digest = hashlib.blake2b(image.tobytes(), digest_size=16).hexdigest()
             with self.guard:
                 cached = sess.frame_cache
                 changed = not cached or cached["digest"] != digest or cached["meta"]["view_revision"] != view_revision or (cached["profile"] == "ultra_smooth") != (refresh_profile == "ultra_smooth")
-            if turbo:
-                tiled = self._tile_payload(session_id, sess, image, after, capture_at, refresh_profile,
-                                           view_revision, display_ids, rect, display_regions)
-                if tiled is not None: return tiled
             data = jpeg_bytes(image, max_bytes=ULTRA_FRAME_BYTES if refresh_profile == "ultra_smooth" else MAX_FRAME_BYTES) if changed else cached["data"]
             if changed:
                 from PIL import Image
@@ -400,7 +395,6 @@ class DesktopController:
                     raise DesktopError("desktop_session_expired", 410)
                 if view_revision != sess.view_revision:
                     raise DesktopError("desktop_view_changed", 409)
-                sess.last_capture = capture_at
                 sess.last_profile = refresh_profile
                 sess.last_work_seconds = work_seconds
                 if changed:
@@ -420,10 +414,11 @@ class DesktopController:
                     status = self.native.desktop_state()
                     meta['windows_locked'] = bool(status.get('locked'))
                     meta['secure_desktop'] = bool(status.get('secure_desktop'))
-                sess.frame_history[frame_id] = (sess.last_capture, rect, view_revision, display_regions)
+                sess.frame_history[frame_id] = (capture_at, rect, view_revision, display_regions)
                 sess.frame_history.move_to_end(frame_id)
                 while len(sess.frame_history) > 8: sess.frame_history.popitem(last=False)
-                sess.frame_cache = {"meta": meta, "digest": digest, "data": data, "profile": refresh_profile, "captured_at": capture_at}
+                sess.frame_cache = {"meta": meta, "digest": digest, "data": data,
+                                    "profile": refresh_profile, "captured_at": capture_at}
                 return self._project(sess.frame_cache, after, sess, refresh_profile)
         finally:
             self.capture_guard.release()
@@ -446,7 +441,7 @@ class DesktopController:
     def _project(self, cached, after, sess, refresh_profile):
         meta = dict(cached["meta"])
         now = self.clock()
-        elapsed = max(0.0, now - cached.get("captured_at", sess.last_capture))
+        elapsed = max(0.0, now - cached["captured_at"])
         meta["age_ms"] = round(elapsed * 1000)
         meta["cursor"] = self.native.cursor()
         meta["control_active"] = self.owner is not None
@@ -521,7 +516,7 @@ class DesktopController:
                 sess.frame_history[baseline] = (capture_at, rect, view_revision, display_regions)
                 sess.frame_history.move_to_end(baseline)
                 while len(sess.frame_history) > 8: sess.frame_history.popitem(last=False)
-                sess.last_capture = capture_at
+                sess.frame_cache = None
                 sess.last_profile = refresh_profile
                 sess.last_frame_bytes = 0
             return {"meta": {"protocol_version": 1, "frame_id": baseline,
@@ -556,7 +551,9 @@ class DesktopController:
                     "display_ids": display_ids, "width": size[0], "height": size[1],
                     "rect": rect, "encoding": kind, "patches": entries,
                     "payload_length": len(body), "age_ms": round((self.clock() - capture_at) * 1000)}
-            sess.last_capture = capture_at
+            # A Classic fallback must capture its own first frame and publish
+            # a new frame ID. Discard the JPEG from before Turbo took over.
+            sess.frame_cache = None
             sess.last_profile = refresh_profile
             sess.last_frame_bytes = len(body) if after != frame_id else 0
             sess.tile_frame_id = frame_id
