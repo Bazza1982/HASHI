@@ -15,12 +15,12 @@ from uuid import uuid4
 from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
-from orchestrator.desktop_lan_direct import (LAN_DIRECT_ENGINE_MODES, STREAM_PATH, LanDirectError, LanDirectPolicy, admit as admit_lan_direct, binding_key,
-    target_endpoint,
-    target_identity,
-    probe_direct_endpoint,
+from orchestrator.desktop_lan_direct import (
+    DIRECT_READY_HEADER, DIRECT_READY_VERSION, LAN_DIRECT_ENGINE_MODES, STREAM_PATH,
+    LanDirectError, LanDirectPolicy, admit as admit_lan_direct, binding_key,
+    negotiate as negotiate_lan_direct, probe_direct_endpoint, target_endpoint, target_identity,
     verify as verify_lan_direct,
-                                               negotiate as negotiate_lan_direct)
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,24 +98,6 @@ def _trusted_proxies(api) -> set[str]:
         or ""
     )
     return {item.strip() for item in raw.split(",") if item.strip()}
-
-
-def _lan_target_addresses(api, record) -> list:
-    """LAN basis for redemption: the target endpoint's host, as negotiation used.
-
-    Issuance decided membership from the address the session's *target* was
-    announced on; redemption used to ask the API machine's own addresses, so a
-    client that sits with the target but not with this box was refused.  Both
-    ends now resolve the same host.
-    """
-
-    try:
-        _endpoint, host = target_endpoint(
-            _lan_endpoints(api), target_identity(record.binding)
-        )
-        return [host]
-    except Exception:  # noqa: BLE001 - fall back to the local view, never fail closed here
-        return list(getattr(api, "lan_direct_addresses", None) or [])
 
 
 def _lan_endpoints(api) -> dict:
@@ -610,12 +592,6 @@ def register_desktop_api(api):
         getattr(api, "lan_direct_secret", "") or os.environ.get("HASHI_LAN_DIRECT_SECRET", "")
     ))
 
-    def _lan_port(request) -> int:
-        try:
-            return int(request.transport.get_extra_info("sockname")[1])
-        except (TypeError, ValueError, IndexError, AttributeError):
-            return int(getattr(request.url, "port", 0) or 0)
-
     async def lan_direct_negotiate(request):
         """Hand out a short-lived direct token, or say 'keep using the relay'."""
 
@@ -651,21 +627,31 @@ def register_desktop_api(api):
             return web.json_response({"ok": False, "error": failure.code}, status=status)
         endpoints = _lan_endpoints(api)
         target_id = target_identity(record.binding)
-        # The table only records what an operator wrote: probe the endpoint over
-        # TLS before announcing it, so a listener without TLS (or without our
-        # frame entry) falls back to the relay instead of advertising a dead URL.
-        unreachable = await probe_direct_endpoint(endpoints, target_id)
+        peer = _lan_peer(request, api)
+        probe_ok = body.get("probe_ok", True) is not False
+        unreachable = ""
+        if lan_direct.enabled and lan_direct.secret and probe_ok:
+            unreachable = await probe_direct_endpoint(endpoints, target_id, peer=peer)
         return web.json_response(negotiate_lan_direct(
             lan_direct,
-            peer=_lan_peer(request, api),
+            peer=peer,
             session_id=session_id,
             target=binding_key(record.binding),
             owner=owner,
             endpoints=endpoints,
             target_id=target_id,
-            probe_ok=body.get("probe_ok", True) is not False,
+            probe_ok=probe_ok,
             endpoint_unreachable=unreachable,
         ))
+
+    async def lan_direct_ready(_request):
+        # A reachability probe has no session and cannot redeem a token or see frames.
+        if not lan_direct.enabled or not lan_direct.secret:
+            return web.Response(status=404)
+        return web.Response(status=204, headers={
+            DIRECT_READY_HEADER: DIRECT_READY_VERSION,
+            "Cache-Control": "no-store",
+        })
 
     async def lan_direct_stream(request):
         """Direct data plane: one token, one session, frames on one socket."""
@@ -692,11 +678,13 @@ def register_desktop_api(api):
                 {"ok": False, "error": "lan_direct_source_unknown"}, status=403
             )
         try:
+            _, host = target_endpoint(_lan_endpoints(api), target_identity(record.binding))
+            target_addresses = [host]
             claims = verify_lan_direct(
                 lan_direct, token=token, session_id=session_id,
                 target=binding_key(record.binding),
                 peer=peer,
-                addresses=_lan_target_addresses(api, record),
+                addresses=target_addresses,
             )
         except LanDirectError as failure:
             status = 503 if failure.code == "lan_direct_capacity" else 401
@@ -728,7 +716,7 @@ def register_desktop_api(api):
             admit_lan_direct(
                 lan_direct, token=token, session_id=session_id,
                 target=served, peer=peer,
-                addresses=getattr(api, "lan_direct_addresses", None),
+                addresses=target_addresses,
             )
         except LanDirectError as failure:
             status = 503 if failure.code == "lan_direct_capacity" else 401
@@ -777,6 +765,7 @@ def register_desktop_api(api):
         return stream
 
     api.app.router.add_post("/api/v1/desktop/lan-direct/negotiate", lan_direct_negotiate)
-    api.app.router.add_get(STREAM_PATH, lan_direct_stream)
+    api.app.router.add_head(STREAM_PATH, lan_direct_ready)
+    api.app.router.add_get(STREAM_PATH, lan_direct_stream, allow_head=False)
     api.app.on_cleanup.append(cleanup)
 # HASHI-Fingerprint: hfp_a8af9118e2034e5782459ff2ccb89843

@@ -168,7 +168,7 @@ def test_target_endpoint_requires_this_targets_own_verified_address():
         lan.target_endpoint({"pc": "http://192.168.1.10:9443/x"}, "pc")
     assert plain.value.code == "lan_direct_wss_unconfigured"
     with pytest.raises(lan.LanDirectError) as named:
-        lan.target_endpoint({"pc": "wss://hashi.lan.example:9443/x"}, "pc")
+        lan.target_endpoint({"pc": "wss://hashi.lan.example:9443" + lan.STREAM_PATH}, "pc")
     assert named.value.code == "lan_direct_target_unconfirmed"
-    assert lan.target_endpoint({"pc": "wss://192.168.1.10:9443/x"}, "pc") == (
-        "wss://192.168.1.10:9443/x", "192.168.1.10")
+    endpoint = "wss://192.168.1.10:9443" + lan.STREAM_PATH
+    assert lan.target_endpoint({"pc": endpoint}, "pc") == (endpoint, "192.168.1.10")

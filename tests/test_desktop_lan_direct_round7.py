@@ -1,10 +1,9 @@
 """Round-7 regressions: per-device endpoint identity, one LAN basis, safe URLs."""
 
 import unittest
-from types import SimpleNamespace
 
-from orchestrator.desktop_api import _lan_target_addresses
 from orchestrator.desktop_lan_direct import (
+    STREAM_PATH,
     LanDirectError,
     LanDirectPolicy,
     negotiate,
@@ -14,13 +13,9 @@ from orchestrator.desktop_lan_direct import (
 )
 
 TWO_DEVICES = {
-    "dev-a": "wss://10.0.0.5:8443/ws",
-    "dev-b": "wss://10.0.0.6:8443/ws",
+    "dev-a": "wss://10.0.0.5:8443" + STREAM_PATH,
+    "dev-b": "wss://10.0.0.6:8443" + STREAM_PATH,
 }
-
-
-def api_with(table, addresses):
-    return SimpleNamespace(lan_direct_endpoints=table, lan_direct_addresses=list(addresses))
 
 
 class TargetIdentity(unittest.TestCase):
@@ -35,7 +30,7 @@ class TargetIdentity(unittest.TestCase):
 
         table = dict(TWO_DEVICES)
         self.assertNotEqual(target_endpoint(table, first), target_endpoint(table, second))
-        self.assertEqual(target_endpoint(table, second)[0], "wss://10.0.0.6:8443/ws")
+        self.assertEqual(target_endpoint(table, second), (TWO_DEVICES["dev-b"], "10.0.0.6"))
 
     def test_an_instance_only_binding_still_resolves(self):
         self.assertEqual(target_identity({"instance_id": "inst-1"}), "inst-1")
@@ -64,16 +59,6 @@ class EndpointUrls(unittest.TestCase):
 
 
 class RedemptionBasis(unittest.TestCase):
-    def test_redemption_resolves_the_same_host_negotiation_used(self):
-        api = api_with(TWO_DEVICES, ["10.9.9.9"])
-        record = SimpleNamespace(binding={"instance_id": "inst-1", "device_id": "dev-b"})
-        self.assertEqual(_lan_target_addresses(api, record), ["10.0.0.6"])
-
-    def test_redemption_falls_back_to_the_local_view(self):
-        api = api_with({}, ["10.9.9.9"])
-        record = SimpleNamespace(binding={"device_id": "dev-a"})
-        self.assertEqual(_lan_target_addresses(api, record), ["10.9.9.9"])
-
     def test_a_client_next_to_the_target_passes_verification(self):
         policy = LanDirectPolicy(secret="s3cret-for-tests")
         token, _ttl = policy.mint(session_id="sess-1", target="tgt-1", owner="alice")

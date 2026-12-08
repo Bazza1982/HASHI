@@ -11,6 +11,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from orchestrator import desktop_lan_direct as lan
 from orchestrator.desktop_api import DesktopSession, register_desktop_api
 
+pytestmark = pytest.mark.usefixtures("_lan_direct_endpoint_reachable")
+
 
 POLICY = lan.LanDirectPolicy(secret="s3cret", ttl_seconds=20)
 # ``binding_key`` is part of this round; keep the module importable against

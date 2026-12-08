@@ -29,8 +29,10 @@ import time
 import asyncio
 import ssl
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 from typing import Callable, Sequence
+
+from aiohttp import ClientError, ClientSession, ClientTimeout
 
 LAN_DIRECT = "lan_direct"
 RELAY = "relay"
@@ -44,6 +46,8 @@ MAX_TTL_SECONDS = 60
 MAX_TRACKED_TOKENS = 512
 TOKEN_PREFIX = "hld1"
 STREAM_PATH = "/api/v1/desktop/lan-direct/stream"
+DIRECT_READY_HEADER = "X-HASHI-LAN-Direct"
+DIRECT_READY_VERSION = "1"
 
 
 class LanDirectError(Exception):
@@ -162,11 +166,17 @@ def target_identity(binding: dict | None = None) -> str:
 def _literal_host(url: str) -> str:
     try:
         parsed = urlsplit(url)
+        port = parsed.port
     except ValueError:
-        # A malformed endpoint (an unclosed IPv6 bracket, a bad port) must fall
-        # back like any other unusable entry instead of escaping as a 500.
         parsed = None
-    if parsed is None or parsed.scheme != "wss" or not parsed.hostname:
+        port = None
+    if (
+        parsed is None or parsed.scheme != "wss" or not parsed.hostname
+        or parsed.path != STREAM_PATH or parsed.username is not None
+        or parsed.netloc.endswith(":") or port == 0
+        or any(char in url for char in "?#\\%")
+        or not url.isascii() or any(ord(char) <= 32 or ord(char) == 127 for char in url)
+    ):
         raise LanDirectError(
             "lan_direct_wss_unconfigured",
             "no TLS endpoint is configured for direct desktop",
@@ -339,10 +349,10 @@ def negotiate(
         endpoint, host = target_endpoint(endpoints, target_id)
     except LanDirectError as failure:
         return relay_result(failure.code)
-    if endpoint_unreachable:
-        return relay_result(endpoint_unreachable)
     if not same_lan(peer, [host]):
         return relay_result("not_same_lan")
+    if endpoint_unreachable:
+        return relay_result(endpoint_unreachable)
     try:
         token, ttl = policy.mint(session_id=session_id, target=target, owner=owner)
     except LanDirectError as failure:
@@ -413,72 +423,32 @@ def admit(
 
 
 DIRECT_PROBE_TIMEOUT_SECONDS = 0.4
-_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 async def probe_direct_endpoint(
     endpoints,
     target_id: str,
     *,
+    peer: str | None = None,
     timeout: float = DIRECT_PROBE_TIMEOUT_SECONDS,
-    ssl_context=None,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> str:
-    """Contact the advertised endpoint over TLS before it is announced.
-
-    A ``wss://`` entry in the table only proves that somebody wrote a URL: the
-    data plane stays useless unless that listener terminates TLS and answers our
-    frame entry, so the endpoint is actually contacted (TLS handshake plus a
-    WebSocket upgrade for ``STREAM_PATH``). Returns "" when the endpoint is
-    usable, otherwise the relay reason to fall back with.
-    """
+    """Check TLS and readiness on the exact stream URL before issuing a token."""
 
     try:
-        url, _host = target_endpoint(endpoints, target_id)
+        url, host = target_endpoint(endpoints, target_id)
     except LanDirectError:
-        # Resolution already fails closed; negotiate() reports its own reason.
+        # Negotiation reports the configuration or network reason directly.
+        return ""
+    if peer is not None and not same_lan(peer, [host]):
         return ""
     parts = urlsplit(url)
-    host = parts.hostname or ""
-    if not host:
-        return "lan_direct_target_unreachable"
-    port = parts.port or 443
-    context = ssl_context or ssl.create_default_context()
-    key = base64.b64encode(os.urandom(16)).decode("ascii")
-    accept = base64.b64encode(
-        hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
-    ).decode("ascii")
-    request = (
-        "GET " + STREAM_PATH + " HTTP/1.1\r\n"
-        + "Host: " + host + ":" + str(port) + "\r\n"
-        + "Upgrade: websocket\r\n"
-        + "Connection: Upgrade\r\n"
-        + "Sec-WebSocket-Key: " + key + "\r\n"
-        + "Sec-WebSocket-Version: 13\r\n\r\n"
-    ).encode("ascii")
-    writer = None
+    https_url = urlunsplit(("https", parts.netloc, parts.path, "", ""))
     try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=context, server_hostname=host),
-            timeout,
-        )
-        writer.write(request)
-        await asyncio.wait_for(writer.drain(), timeout)
-        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
-    except (OSError, ssl.SSLError, asyncio.TimeoutError, asyncio.IncompleteReadError,
-            asyncio.LimitOverrunError, ValueError):
-        return "lan_direct_target_unreachable"
-    finally:
-        if writer is not None:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except (OSError, ssl.SSLError):
-                pass
-    text = head.decode("latin-1", "replace")
-    status = text.split("\r\n", 1)[0]
-    lowered = text.lower()
-    if " 101" not in status:
-        return "lan_direct_target_unreachable"
-    if "upgrade: websocket" not in lowered or accept.lower() not in lowered:
-        return "lan_direct_target_unreachable"
-    return ""
+        async with ClientSession(timeout=ClientTimeout(total=timeout)) as session:
+            async with session.head(https_url, ssl=ssl_context or True, allow_redirects=False) as response:
+                if response.status == 204 and response.headers.get(DIRECT_READY_HEADER) == DIRECT_READY_VERSION:
+                    return ""
+    except (ClientError, OSError, asyncio.TimeoutError, ValueError):
+        pass
+    return "lan_direct_target_unreachable"

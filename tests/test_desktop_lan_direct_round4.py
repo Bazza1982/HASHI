@@ -14,6 +14,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from orchestrator import desktop_lan_direct as lan
 from orchestrator.desktop_api import DesktopSession, register_desktop_api
 
+pytestmark = pytest.mark.usefixtures("_lan_direct_endpoint_reachable")
+
 NEGOTIATE = "/api/v1/desktop/lan-direct/negotiate"
 JPEG = b"\xff\xd8\xff\xe0" + b"payload" * 4 + b"\xff\xd9"
 BOUND = lan.binding_key({"host": "pc-1"})
@@ -110,6 +112,39 @@ def test_an_expired_session_is_refused_before_a_token_is_issued():
             assert status == 410, data
             assert data["error"] == "desktop_session_expired", data
             assert "token" not in data
+
+    asyncio.run(scenario())
+
+
+def test_stream_checks_the_targets_subnet_and_refuses_a_removed_endpoint():
+    async def scenario():
+        api, _service, client = _client()
+        api.lan_direct_addresses = ["10.9.9.10"]
+        api.lan_direct_trusted_proxies = "127.0.0.1"
+        endpoint = api.lan_direct_endpoints["pc-1"]
+        target_peer = {"X-Forwarded-For": "192.168.1.20"}
+        api_peer = {"X-Forwarded-For": "10.9.9.20"}
+        async with client:
+            response = await client.post(NEGOTIATE, headers=target_peer, json={"session_id": "sess-1", "client_id": "cli-1"})
+            assert response.status == 200, await response.text()
+            data = await response.json()
+            assert data["mode"] == "lan_direct", data
+            params = _params(data["token"])
+
+            with pytest.raises(WSServerHandshakeError) as outside:
+                async with client.ws_connect(lan.STREAM_PATH, params=params, headers=api_peer):
+                    pytest.fail("a peer on the API-only subnet upgraded")
+            assert outside.value.status == 401
+
+            api.lan_direct_endpoints.clear()
+            with pytest.raises(WSServerHandshakeError) as unconfigured:
+                async with client.ws_connect(lan.STREAM_PATH, params=params, headers=api_peer):
+                    pytest.fail("an API address substituted for a removed target")
+            assert unconfigured.value.status == 401
+
+            api.lan_direct_endpoints["pc-1"] = endpoint
+            async with client.ws_connect(lan.STREAM_PATH, params=params, headers=target_peer) as stream:
+                assert (await stream.receive_json())["type"] == "ready"
 
     asyncio.run(scenario())
 

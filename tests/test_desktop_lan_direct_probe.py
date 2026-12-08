@@ -1,16 +1,103 @@
-import asyncio, base64, hashlib, os, ssl, unittest
+import asyncio
+import base64
+import os
+import ssl
+import unittest
+from functools import partial
+from types import SimpleNamespace
+
+import pytest
+from aiohttp import TCPConnector, web, WSServerHandshakeError
+from aiohttp.test_utils import TestClient, TestServer
 
 from orchestrator import desktop_lan_direct as lan
+from orchestrator import desktop_api
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CERT = os.path.join(HERE, "fixtures", "lan_direct_test_cert.pem")
 KEY = os.path.join(HERE, "fixtures", "lan_direct_test_key.pem")
-GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 def client_context():
     ctx = ssl.create_default_context(cafile=CERT)
     return ctx
+
+
+async def test_real_tls_negotiation_reaches_the_bound_first_frame(monkeypatch):
+    target = {"instance_id": "desktop-fixture", "device_id": "pc", "user_session_id": "1"}
+    jpeg = b"\xff\xd8fixture\xff\xd9"
+    calls = []
+
+    class Broker:
+        def desktop_targets(self):
+            return [target]
+
+        async def invoke_desktop(self, binding, *, actor_id, session_id, operation, args):
+            assert binding == target
+            assert actor_id == "fixture-owner"
+            calls.append((operation, session_id))
+            if operation == "desktop_frame":
+                if args["after_frame"]:
+                    raise desktop_api.DesktopError("desktop_worker_unavailable", 503)
+                return {"meta": {"frame_id": "frame-1"}, "jpeg": base64.b64encode(jpeg).decode("ascii")}
+            return {}
+
+    api = SimpleNamespace(
+        app=web.Application(),
+        orchestrator=SimpleNamespace(capability_broker=Broker()),
+        _v1_owner_id=lambda request: "fixture-owner",
+        lan_direct_secret="test-direct-secret",
+        lan_direct_endpoints={},
+    )
+    desktop_api.register_desktop_api(api)
+    trust = client_context()
+    monkeypatch.setattr(desktop_api, "probe_direct_endpoint", partial(lan.probe_direct_endpoint, ssl_context=trust))
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(CERT, KEY)
+    server = TestServer(api.app)
+    await server.start_server(ssl=tls)
+    async with TestClient(server, connector=TCPConnector(ssl=trust)) as client:
+        endpoint = str(server.make_url(lan.STREAM_PATH).with_scheme("wss"))
+        api.lan_direct_endpoints["pc"] = endpoint
+        opened = await client.post("/api/v1/desktop/operation", json={
+            "operation": "open", "client_id": "fixture-client", "target": target,
+        })
+        assert opened.status == 200, await opened.text()
+        session_id = (await opened.json())["session_id"]
+        session = {"session_id": session_id, "client_id": "fixture-client"}
+
+        with pytest.raises(WSServerHandshakeError) as unauthorized:
+            async with client.session.ws_connect(endpoint, params=session):
+                pytest.fail("a tokenless stream upgraded")
+        assert unauthorized.value.status == 401
+        assert calls == [("desktop_info", session_id)]
+
+        route = "/api/v1/desktop/lan-direct/negotiate"
+        response = await client.post(route, json=session)
+        assert response.status == 200, await response.text()
+        result = await response.json()
+        assert result["mode"] == "lan_direct", result
+        assert result["endpoint"] == endpoint
+        assert calls == [("desktop_info", session_id)]
+        async with client.session.ws_connect(result["endpoint"], params={**session, "token": result["token"]}) as stream:
+            assert (await stream.receive_json(timeout=2))["type"] == "ready"
+            assert (await stream.receive_json(timeout=2))["meta"]["frame_id"] == "frame-1"
+            assert await stream.receive_bytes(timeout=2) == jpeg
+        assert ("desktop_frame", session_id) in calls
+
+        for invalid in (
+            f"wss://127.0.0.1:invalid{lan.STREAM_PATH}",
+            endpoint.replace(lan.STREAM_PATH, "/wrong-stream"),
+            endpoint + "?token=preconfigured",
+            endpoint + "#fragment",
+        ):
+            api.lan_direct_endpoints["pc"] = invalid
+            response = await client.post(route, json=session)
+            assert response.status == 200, await response.text()
+            result = await response.json()
+            assert result["mode"] == "relay"
+            assert result["reason"] == "lan_direct_wss_unconfigured"
+            assert "token" not in result and "endpoint" not in result
 
 
 async def _read_head(reader):
@@ -68,26 +155,17 @@ class EndpointProbeTest(unittest.IsolatedAsyncioTestCase):
             self._table(port), "pc", ssl_context=client_context())
         self.assertEqual(reason, "lan_direct_target_unreachable")
 
-    async def test_a_tls_endpoint_that_upgrades_its_frame_entry_is_announced(self):
+    async def test_a_generic_tls_health_response_does_not_prove_the_stream_route(self):
         async def handler(reader, writer):
-            head = (await _read_head(reader)).decode("latin-1")
-            key = ""
-            for line in head.split("\r\n"):
-                if line.lower().startswith("sec-websocket-key:"):
-                    key = line.split(":", 1)[1].strip()
-            digest = base64.b64encode(
-                hashlib.sha1((key + GUID).encode("ascii")).digest()).decode("ascii")
-            writer.write((
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                "Sec-WebSocket-Accept: " + digest + "\r\n\r\n").encode("ascii"))
+            await _read_head(reader)
+            writer.write(b"HTTP/1.1 204 No Content\r\n\r\n")
             await writer.drain()
             writer.close()
 
         port = await self._serve(handler, tls=True)
         reason = await lan.probe_direct_endpoint(
             self._table(port), "pc", ssl_context=client_context())
-        self.assertEqual(reason, "")
+        self.assertEqual(reason, "lan_direct_target_unreachable")
 
     async def test_a_closed_port_falls_back_to_the_relay(self):
         port = 1  # nothing listens there

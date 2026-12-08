@@ -9,6 +9,7 @@ the single-use rule only.
 import asyncio
 import json
 
+import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from aiohttp import WSServerHandshakeError
@@ -16,6 +17,8 @@ from aiohttp import WSServerHandshakeError
 from orchestrator import desktop_lan_direct as lan
 from orchestrator.desktop_api import DesktopSession
 from orchestrator.desktop_api import register_desktop_api
+
+pytestmark = pytest.mark.usefixtures("_lan_direct_endpoint_reachable")
 
 
 # --------------------------------------------------------------------------- #

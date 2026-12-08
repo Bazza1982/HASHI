@@ -45,7 +45,7 @@ def permission_clock() -> float:
 # HASHI-Fingerprint: hfp_94702ec91de742a1937e7aafc4a3aa25
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _lan_direct_endpoint_reachable(monkeypatch):
     """Keep HTTP fixtures on the trusted path of the LAN Direct probe.
 
