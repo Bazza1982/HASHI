@@ -823,12 +823,15 @@ class VoiceManager:
             f"(native {native['voice']}; unsupported TTS style controls are ignored safely)."
         )
 
-    def get_reply_mode(self) -> str:
-        state = self._load()
-        native_mode = self._native_policy_from_state(state)["mode"]
+    @classmethod
+    def _reply_mode_from_state(cls, state: dict) -> str:
+        native_mode = cls._native_policy_from_state(state)["mode"]
         if native_mode in {"native", "tts"}:
             return native_mode
         return "tts" if state.get("enabled") else "off"
+
+    def get_reply_mode(self) -> str:
+        return self._reply_mode_from_state(self._load())
 
     def set_reply_mode(self, mode: str) -> str:
         normalized = str(mode or "").strip().casefold()
@@ -837,18 +840,46 @@ class VoiceManager:
         # already-open Telegram keyboards migrate without an error.
         if normalized == "auto":
             normalized = "native"
-        if normalized not in {"off", "tts", "native"}:
-            raise RuntimeError("Voice mode must be off, tts, or native.")
+        # ``on`` is the simple switch: it turns voice back on in the
+        # generation mode the user chose last, instead of forcing TTS.
+        if normalized not in {"off", "tts", "native", "on"}:
+            raise RuntimeError("Voice mode must be off, tts, native, or on.")
+        applied = {"mode": normalized}
         def mutate(state: dict) -> None:
             native = self._native_policy_from_state(state)
-            if normalized == "native":
+            target = normalized
+            restoring = target == "on"
+            # The mode in effect before this callback. ``off`` rewrites
+            # ``native["mode"]`` below, so read it before we touch anything,
+            # and remember that voice state written before ``resume_mode``
+            # existed still names the mode the user had.
+            in_effect = str(native.get("mode") or "").strip().casefold()
+            if in_effect not in {"native", "tts"}:
+                in_effect = ""
+            if restoring:
+                target = str(state.get("resume_mode") or "").strip().casefold()
+                if target not in {"native", "tts"}:
+                    target = in_effect or "tts"
+            if target == "off" and in_effect:
+                # Saving the effective mode before closing is what lets the
+                # simple switch turn voice back on the way it was left.
+                state["resume_mode"] = in_effect
+            if target == "native" and (
+                not restoring
+                or not (native.get("provider") and native.get("model"))
+            ):
+                # Restoring keeps the target and voice pro mode saved; only a
+                # fresh selection (or an incomplete stored target) resolves one.
                 self._prepare_native_mode(state, native)
-            native["mode"] = normalized
+            if target in {"native", "tts"}:
+                state["resume_mode"] = target
+            applied["mode"] = target
+            native["mode"] = target
             state["native"] = native
-            state["enabled"] = normalized == "tts"
+            state["enabled"] = target == "tts"
 
         self._update(mutate)
-        return f"Voice mode set to {normalized.upper()}."
+        return f"Voice mode set to {str(applied['mode']).upper()}."
 
     def voice_preset_menu_label(self, alias: str, *, locale: str | None = None) -> str:
         self._require_voice_catalog()
@@ -897,6 +928,66 @@ class VoiceManager:
                 html.escape(ui_language.tr("voice.tts.temporary_rule")),
             ],
             action=ui_language.tr("voice.tts.action"),
+        )
+
+    COMMON_VOICE_LANGUAGES = ("zh", "en", "ja")
+
+    def common_voice_aliases(self) -> list[tuple[str, str]]:
+        """One ready preset per everyday language, in menu order."""
+        picks: dict[str, str] = {}
+        for alias, preset, availability in self.get_voice_presets():
+            if availability != "ready":
+                continue
+            language = normalize_language(preset.get("language"))
+            if language in self.COMMON_VOICE_LANGUAGES and language not in picks:
+                picks[language] = alias
+        return [
+            (language, picks[language])
+            for language in self.COMMON_VOICE_LANGUAGES
+            if language in picks
+        ]
+
+    def voice_simple_menu_text(self) -> str:
+        """One line: whether voice replies are on, and which voice speaks."""
+        mode = self.get_reply_mode()
+        enabled = mode != "off"
+        if mode == "native":
+            # Native replies speak through the audio model, so reporting the
+            # TTS voice here would claim a change that never took effect.
+            label = ui_language.tr("voice.mode.native")
+            voice = str(self.native_policy.get("voice") or "").strip()
+            status = ui_language.tr(
+                "voice.simple.on",
+                voice=f"{label} · {voice}" if voice else label,
+            )
+        else:
+            status = (
+                ui_language.tr("voice.simple.on", voice=self.active_tts_voice_label())
+                if enabled
+                else ui_language.tr("voice.simple.off")
+            )
+        icon = "🔊" if enabled else "🔇"
+        return (
+            f"{icon} <b>{html.escape(ui_language.tr('voice.simple.title'))}</b>"
+            f" · {html.escape(status)}"
+        )
+
+    def voice_common_menu_text(self) -> str:
+        # The chooser lists TTS voices: say so plainly while native audio is
+        # the voice actually in effect, instead of reporting the TTS default.
+        if self.get_reply_mode() == "native":
+            label = ui_language.tr("voice.mode.native")
+            voice = str(self.native_policy.get("voice") or "").strip()
+            current = f"{label} · {voice}" if voice else label
+            hint = ui_language.tr("voice.simple.change_native_hint")
+        else:
+            current = self.active_tts_voice_label()
+            hint = ui_language.tr("voice.simple.change_hint")
+        return setting_card(
+            "🗣️",
+            ui_language.tr("voice.tts.title"),
+            current=html.escape(current),
+            facts=[html.escape(hint)],
         )
 
     def get_performance(self) -> bool:
@@ -1134,6 +1225,10 @@ class VoiceManager:
         voice_profile = str(merged.get("voice_profile") or "").strip().casefold()
         merged["voice_profile"] = (
             voice_profile if voice_profile in self.VOICE_PROFILES else None
+        )
+        resume_mode = str(merged.get("resume_mode") or "").strip().casefold()
+        merged["resume_mode"] = (
+            resume_mode if resume_mode in {"native", "tts"} else None
         )
         raw_native = data.get("native")
         native = copy.deepcopy(self.DEFAULT_STATE["native"])
@@ -1538,7 +1633,14 @@ class VoiceManager:
             )
         return "\n".join(lines) + "\n"
 
-    def apply_voice_preset(self, alias: str) -> str:
+    def _validated_preset(self, alias: str, *, require_ready: bool = False) -> dict:
+        """The catalogue payload for ``alias``; unknown and unready rows refuse.
+
+        ``require_ready`` reuses the chooser's own availability predicate
+        (:meth:`get_voice_presets`), so a button rendered before a provider
+        went missing cannot switch the voice afterwards.
+        """
+
         preset = self._preset_payload(alias)
         if not preset:
             raise RuntimeError(f"Unknown voice preset: {alias}. Use /voice voices.")
@@ -1547,11 +1649,54 @@ class VoiceManager:
             service["adapter"] == "piper"
             and not Path(preset["voice_name"]).exists()
         ):
-            raise RuntimeError(f"Voice preset {alias} is not ready on disk: {preset['voice_name']}")
+            raise RuntimeError(
+                f"Voice preset {alias} is not ready on disk: {preset['voice_name']}"
+            )
+        if require_ready:
+            availability = next(
+                (
+                    available
+                    for row_alias, _payload, available in self.get_voice_presets()
+                    if row_alias == alias
+                ),
+                None,
+            )
+            if availability != "ready":
+                raise RuntimeError(
+                    f"Voice preset {alias} is not ready on this machine: {availability}"
+                )
+        return preset
+
+    def apply_voice_preset(self, alias: str) -> str:
+        preset = self._validated_preset(alias)
         def mutate(state: dict) -> None:
             state["provider"] = preset["provider"]
             state["voice_name"] = preset["voice_name"]
             state["provider_options"] = dict(preset.get("provider_options") or {})
+
+        self._update(mutate)
+        return f"Voice preset set to {alias}: {preset['label']}."
+
+    def apply_simple_voice(self, alias: str) -> str:
+        """Everyday voice from the simple chooser: preset and mode land together.
+
+        The preset is validated before the single atomic write, so a stale
+        callback leaves the current voice and the generation mode untouched.
+        """
+
+        # The chooser only renders voices that are ready right now, so a
+        # button from before a provider went missing must be refused here too.
+        preset = self._validated_preset(alias, require_ready=True)
+
+        def mutate(state: dict) -> None:
+            state["provider"] = preset["provider"]
+            state["voice_name"] = preset["voice_name"]
+            state["provider_options"] = dict(preset.get("provider_options") or {})
+            native = self._native_policy_from_state(state)
+            native["mode"] = "tts"
+            state["native"] = native
+            state["resume_mode"] = "tts"
+            state["enabled"] = True
 
         self._update(mutate)
         return f"Voice preset set to {alias}: {preset['label']}."

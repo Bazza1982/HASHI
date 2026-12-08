@@ -115,6 +115,40 @@ merged catalogue and paginate large catalogues. Selecting a voice persists the
 exact service ID, voice alias, and declared per-voice options in the owning
 consumer only.
 
+The `/voice` panel opens in a simple view: one status line plus three buttons -
+voice on/off, change voice, and pro mode. The status reports the voice actually in
+effect: the TTS voice in text + TTS, the native voice (for example `ash`) while the
+audio model answers. "Change voice" offers one ready default for Chinese, English
+and Japanese; the full catalogue stays behind pro mode, which keeps every earlier
+control and adds the way back to the simple view.
+
+Everyday voices are TTS voices, so choosing one from the simple flow switches reply
+mode to text + TTS. The simple button and the chooser hint say so before the tap,
+and while native audio is in effect the chooser keeps a "keep native audio" choice
+that returns without changing anything. A simple selection stays in the simple
+chooser; the paginated catalogue is reachable only through pro mode. The simple
+on/off switch records the generation mode in effect before switching off (native or
+TTS, including voice state written before the resume field existed) and turns voice
+back on in that same mode instead of resetting it to TTS.
+
+Simple chooser buttons carry their own `voice:pick:<alias>` callback, so a selection
+made in the new flow is unambiguous. That callback validates the preset first and
+then writes the voice and the TTS mode in one atomic update: a stale or retired
+alias reports the error and leaves the current voice and generation mode untouched.
+The check reuses the chooser's own readiness predicate, so a voice that is still in
+the catalogue but no longer usable on this machine (provider not installed, system
+voice or model gone) is refused as well. Pro and legacy catalogue buttons keep
+their previous semantics.
+
+The paginated catalogue (pro mode and pre-upgrade messages) keeps the legacy
+`voice:use:<alias>` callback, which only persists the TTS preset; the generation
+mode chosen in pro mode stands, so an old catalogue button never silently switches
+a native session to TTS.
+
+Controls shared by both views carry a `:pro` mark on their callback so an action
+replies in the view it came from; older untagged callbacks still open the simple
+view.
+
 Call evaluates the selected service followed by its configured fallback IDs.
 Cloud candidates are skipped when the current privacy level disallows them.
 After one segment falls back, the call keeps that effective service for later

@@ -5288,12 +5288,79 @@ class FlexibleAgentRuntime:
         )
         return InlineKeyboardMarkup(rows)
 
+    def _voice_view_text(self, view: str) -> str:
+        base = view[4:] if view.startswith("pro:") else view
+        if base == "common":
+            return self.voice_manager.voice_common_menu_text()
+        if base.startswith("voices"):
+            return self.voice_manager.voice_choice_menu_text()
+        if base == "pro":
+            return self.voice_manager.voice_menu_text()
+        return self.voice_manager.voice_simple_menu_text()
+
     def _voice_keyboard(self, view: str = "main") -> InlineKeyboardMarkup:
+        # Default /voice is the simple view: three buttons, no wall of options.
+        # The pro view is opt-in and keeps every existing control. Buttons that
+        # exist in both views carry a trailing ":pro" mark so the reply stays in
+        # the view the user came from; untagged callbacks from older messages
+        # keep resolving to the simple view.
+        origin_pro = view == "pro" or view.startswith("pro:")
+        if view == "pro":
+            view = "main"
+        elif view.startswith("pro:"):
+            view = view[4:]
+
+        if view == "common":
+            mode = self.voice_manager.get_reply_mode()
+            active_alias = self.voice_manager.get_active_preset_alias()
+            rows = [
+                [
+                    InlineKeyboardButton(
+                        selected_label(
+                            self.voice_manager.voice_preset_menu_label(alias),
+                            alias == active_alias and mode != "native",
+                        ),
+                        callback_data=f"voice:pick:{alias}",
+                    )
+                ]
+                for _language, alias in self.voice_manager.common_voice_aliases()
+            ]
+            if mode == "native":
+                # Choosing an everyday voice moves voice replies to text + TTS;
+                # the native audio model stays one tap away and unchanged.  The
+                # full catalogue stays behind pro mode.
+                native_label = str(
+                    self.voice_manager.native_policy.get("voice") or ""
+                ).strip()
+                if not native_label:
+                    native_label = ui_language.tr("voice.mode.native")
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            ui_language.tr(
+                                "voice.simple.keep_native", voice=native_label
+                            ),
+                            callback_data="voice:view:simple",
+                        )
+                    ]
+                )
+            else:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            ui_language.tr("voice.tts.back"),
+                            callback_data="voice:view:simple",
+                        )
+                    ]
+                )
+            return InlineKeyboardMarkup(rows)
+
         if view == "voices" or view.startswith("voices:"):
             try:
                 requested_page = int(view.partition(":")[2] or "0")
             except ValueError:
                 requested_page = 0
+            tail = ":pro" if origin_pro else ""
             active_alias = self.voice_manager.get_active_preset_alias()
             available = [
                 (alias, preset)
@@ -5311,7 +5378,7 @@ class FlexibleAgentRuntime:
                             self.voice_manager.voice_preset_menu_label(alias),
                             alias == active_alias,
                         ),
-                        callback_data=f"voice:use:{alias}",
+                        callback_data=f"voice:use:{alias}{tail}",
                     )
                 ]
                 for alias, _preset in visible
@@ -5321,14 +5388,14 @@ class FlexibleAgentRuntime:
                 navigation.append(
                     InlineKeyboardButton(
                         ui_language.tr("voice.tts.previous"),
-                        callback_data=f"voice:page:{page - 1}",
+                        callback_data=f"voice:page:{page - 1}{tail}",
                     )
                 )
             if page + 1 < total_pages:
                 navigation.append(
                     InlineKeyboardButton(
                         ui_language.tr("voice.tts.next"),
-                        callback_data=f"voice:page:{page + 1}",
+                        callback_data=f"voice:page:{page + 1}{tail}",
                     )
                 )
             if navigation:
@@ -5337,30 +5404,69 @@ class FlexibleAgentRuntime:
                 [
                     InlineKeyboardButton(
                         ui_language.tr("voice.tts.back"),
-                        callback_data="voice:back:main",
+                        callback_data="voice:view:pro" if origin_pro else "voice:back:main",
                     )
                 ]
             )
             return InlineKeyboardMarkup(rows)
 
+        if not origin_pro:
+            mode = self.voice_manager.get_reply_mode()
+            toggle = (
+                InlineKeyboardButton(
+                    ui_language.tr("voice.simple.turn_off"),
+                    callback_data="voice:mode:off",
+                )
+                if mode != "off"
+                else InlineKeyboardButton(
+                    ui_language.tr("voice.simple.turn_on"),
+                    callback_data="voice:mode:on",
+                )
+            )
+            # Everyday voices are TTS voices, so the button says so up front
+            # while native audio is in effect.
+            change_voice = (
+                ui_language.tr("voice.simple.change_voice_native")
+                if mode == "native"
+                else ui_language.tr("voice.simple.change_voice")
+            )
+            return InlineKeyboardMarkup(
+                [
+                    [toggle],
+                    [
+                        InlineKeyboardButton(
+                            change_voice,
+                            callback_data="voice:view:common",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            ui_language.tr("voice.simple.pro_mode"),
+                            callback_data="voice:view:pro",
+                        )
+                    ],
+                ]
+            )
+
         mode = self.voice_manager.get_reply_mode()
         native = self.voice_manager.native_policy
         profile_id = self.voice_manager.get_voice_profile_id()
+        pro = ":pro"
         rows = [
             [
                 InlineKeyboardButton(
                     selected_label(ui_language.tr("voice.mode.native"), mode == "native"),
-                    callback_data="voice:mode:native",
+                    callback_data=f"voice:mode:native{pro}",
                 ),
                 InlineKeyboardButton(
                     selected_label(ui_language.tr("voice.mode.tts"), mode == "tts"),
-                    callback_data="voice:mode:tts",
+                    callback_data=f"voice:mode:tts{pro}",
                 ),
             ],
             [
                 InlineKeyboardButton(
                     selected_label(ui_language.tr("voice.mode.off"), mode == "off"),
-                    callback_data="voice:mode:off",
+                    callback_data=f"voice:mode:off{pro}",
                 ),
             ],
             [
@@ -5382,7 +5488,7 @@ class FlexibleAgentRuntime:
             [
                 InlineKeyboardButton(
                     ui_language.tr("voice.tts.choose"),
-                    callback_data="voice:view:voices",
+                    callback_data="voice:view:voices:pro",
                 ),
             ],
         ]
@@ -5413,6 +5519,15 @@ class FlexibleAgentRuntime:
         rows.extend(
             profile_buttons[index:index + 2]
             for index in range(0, len(profile_buttons), 2)
+        )
+        rows.insert(
+            0,
+            [
+                InlineKeyboardButton(
+                    ui_language.tr("voice.simple.back"),
+                    callback_data="voice:view:simple",
+                )
+            ],
         )
         return InlineKeyboardMarkup(rows)
 
@@ -5997,15 +6112,34 @@ class FlexibleAgentRuntime:
         parts = (query.data or "").split(":", 2)
         action = parts[1] if len(parts) > 1 else "refresh"
         value = parts[2] if len(parts) > 2 else ""
+        # Views that exist in both modes tag their buttons with ":pro"; the
+        # pro-only controls already imply the pro view.
+        marked_pro = value.endswith(":pro")
+        if marked_pro:
+            value = value[:-4]
         message = None
-        render_view = "main"
+        render_view = (
+            "pro"
+            if marked_pro or action in {"content", "performance", "manual", "profile"}
+            else "main"
+        )
         preview_profile: str | None = None
         preview_renderers: tuple[str, ...] = ()
         preview_preset: str | None = None
+        if action == "view" and value in {"simple", "pro", "common"}:
+            await query.edit_message_text(
+                self._voice_view_text(value),
+                reply_markup=self._voice_keyboard(value),
+                parse_mode="HTML",
+            )
+            await query.answer()
+            return
         if action == "view" and value == "voices":
             await query.edit_message_text(
                 self.voice_manager.voice_choice_menu_text(),
-                reply_markup=self._voice_keyboard("voices"),
+                reply_markup=self._voice_keyboard(
+                    "pro:voices" if marked_pro else "voices"
+                ),
                 parse_mode="HTML",
             )
             await query.answer()
@@ -6017,15 +6151,17 @@ class FlexibleAgentRuntime:
                 page = 0
             await query.edit_message_text(
                 self.voice_manager.voice_choice_menu_text(),
-                reply_markup=self._voice_keyboard(f"voices:{page}"),
+                reply_markup=self._voice_keyboard(
+                    f"pro:voices:{page}" if marked_pro else f"voices:{page}"
+                ),
                 parse_mode="HTML",
             )
             await query.answer()
             return
         if action == "back":
             await query.edit_message_text(
-                self.voice_manager.voice_menu_text(),
-                reply_markup=self._voice_keyboard(),
+                self._voice_view_text("main"),
+                reply_markup=self._voice_keyboard("main"),
                 parse_mode="HTML",
             )
             await query.answer()
@@ -6060,23 +6196,39 @@ class FlexibleAgentRuntime:
                 message = self.voice_manager.set_reply_mode(
                     "tts" if value == "on" else "off"
                 )
+            elif action == "pick":
+                # The everyday chooser carries its own callback source, so a
+                # selection made here is unambiguously the new simple flow.
+                # The preset is validated before the single atomic write: a
+                # stale alias changes neither the voice nor the mode.
+                message = self.voice_manager.apply_simple_voice(value)
+                render_view = "common"
+                preview_preset = value
             elif action == "use":
+                # Legacy (untagged) and pro catalogue buttons keep their own
+                # persistence semantics: only the TTS preset changes, so the
+                # generation mode chosen in pro mode stands.
                 message = self.voice_manager.apply_voice_preset(value)
-                aliases = [
-                    alias
-                    for alias, _preset, availability in self.voice_manager.get_voice_presets()
-                    if availability == "ready"
-                ]
-                try:
-                    page = aliases.index(value) // 12
-                except ValueError:
-                    page = 0
-                render_view = f"voices:{page}"
+                if marked_pro:
+                    aliases = [
+                        alias
+                        for alias, _preset, availability in self.voice_manager.get_voice_presets()
+                        if availability == "ready"
+                    ]
+                    try:
+                        page = aliases.index(value) // 12
+                    except ValueError:
+                        page = 0
+                    render_view = f"pro:voices:{page}"
+                else:
+                    # Untagged callbacks from already-open older menus resolve
+                    # to the simple chooser.
+                    render_view = "common"
                 preview_preset = value
         except Exception as e:
             if action == "manual":
-                await query.edit_message_text(self.voice_manager.voice_menu_text(),
-                    reply_markup=self._voice_keyboard(), parse_mode="HTML")
+                await query.edit_message_text(self._voice_view_text(render_view),
+                    reply_markup=self._voice_keyboard(render_view), parse_mode="HTML")
             await query.answer(str(e), show_alert=True)
             return
 
@@ -6099,11 +6251,7 @@ class FlexibleAgentRuntime:
                 preview_preset,
                 telegram=tts_preview_telegram,
             )
-        text = (
-            self.voice_manager.voice_choice_menu_text()
-            if render_view.startswith("voices")
-            else self.voice_manager.voice_menu_text()
-        )
+        text = self._voice_view_text(render_view)
         await query.edit_message_text(
             text,
             reply_markup=self._voice_keyboard(render_view),
@@ -7399,7 +7547,7 @@ class FlexibleAgentRuntime:
         if not args or args[0].lower() == "status":
             await self._reply_text(
                 update,
-                self.voice_manager.voice_menu_text(),
+                self.voice_manager.voice_simple_menu_text(),
                 reply_markup=self._voice_keyboard(),
                 parse_mode="HTML",
             )
@@ -7413,7 +7561,7 @@ class FlexibleAgentRuntime:
                 self.voice_manager.set_manual_direction(value.lower() != "off",
                     None if value.lower() in {"on","off"} else value)
                 await self._reply_text(update, self.voice_manager.voice_menu_text(),
-                    reply_markup=self._voice_keyboard(), parse_mode="HTML")
+                    reply_markup=self._voice_keyboard("pro"), parse_mode="HTML")
             except ValueError as exc:
                 await self._reply_text(update, html.escape(str(exc)))
             return
@@ -7424,7 +7572,7 @@ class FlexibleAgentRuntime:
                 return
             self.voice_manager.set_performance(args[1].lower() == "on")
             await self._reply_text(update, self.voice_manager.voice_menu_text(),
-                reply_markup=self._voice_keyboard(), parse_mode="HTML")
+                reply_markup=self._voice_keyboard("pro"), parse_mode="HTML")
             return
         if mode in {"providers", "list"}:
             await self._reply_text(update, self.voice_manager.provider_hints())
@@ -7433,7 +7581,7 @@ class FlexibleAgentRuntime:
             await self._reply_text(
                 update,
                 self.voice_manager.voice_menu_text(),
-                reply_markup=self._voice_keyboard(),
+                reply_markup=self._voice_keyboard("pro"),
                 parse_mode="HTML",
             )
             return
