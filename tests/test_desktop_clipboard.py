@@ -6,9 +6,11 @@ No Windows clipboard, no Worker process and no port are opened by the tests.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import struct
+import threading
 import time
 from types import SimpleNamespace
 
@@ -342,45 +344,100 @@ class _Fn:
         return self.result
 
 
+def fresh_owner_state(monkeypatch):
+    """Put the module back to 'no owner window yet' and pretend we are on Windows."""
+    from tools.windows_helper import win32
+    monkeypatch.setattr(win32, "_CLIPBOARD_OWNER", {"hwnd": 0, "thread": None})
+    monkeypatch.setattr(win32, "_CLIPBOARD_OWNER_GUARD", threading.Lock())
+    monkeypatch.setattr(win32, "AVAILABLE", True)
+    return win32
+
+
+class Pump:
+    """A message pump that keeps its window's thread alive until released."""
+
+    def __init__(self):
+        self.release = threading.Event()
+
+    def __call__(self):
+        self.release.wait(10.0)
+
+
+class CountingCreate:
+    """CreateWindowExW that hands out a different window each time."""
+
+    def __init__(self, *handles):
+        self.handles, self.calls = list(handles), []
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        return self.handles[len(self.calls) - 1] if len(self.calls) <= len(self.handles) else 0
+
+
 def test_the_clipboard_is_opened_on_a_window_this_process_owns(monkeypatch):
     """EmptyClipboard(owner=NULL) makes every SetClipboardData fail."""
-    from tools.windows_helper import win32
-    opened, created = _Fn(True), _Fn(0x1234)
-    monkeypatch.setattr(win32, "_CLIPBOARD_OWNER", [], raising=False)
-    monkeypatch.setattr(win32, "AVAILABLE", True)
+    win32 = fresh_owner_state(monkeypatch)
+    opened, pump = _Fn(True), Pump()
     monkeypatch.setattr(win32, "user32", SimpleNamespace(OpenClipboard=opened, CloseClipboard=_Fn(True),
-                                                        CreateWindowExW=created))
-    with win32._open_clipboard():
-        pass
+                                                        CreateWindowExW=CountingCreate(0x1234)))
+    monkeypatch.setattr(win32, "_clipboard_message_pump", pump)
+    try:
+        with win32._open_clipboard():
+            pass
+    finally:
+        pump.release.set()
     # Old code opened with NULL, which leaves SetClipboardData with no owner.
     assert [call[0] for call in opened.calls] == [0x1234]
 
 
-def test_the_clipboard_owner_window_is_message_only_and_created_once(monkeypatch):
-    from tools.windows_helper import win32
-    created = _Fn(0x7777)
-    monkeypatch.setattr(win32, "_CLIPBOARD_OWNER", [], raising=False)
-    monkeypatch.setattr(win32, "AVAILABLE", True)
-    monkeypatch.setattr(win32, "user32", SimpleNamespace(CreateWindowExW=created))
-    assert win32.clipboard_owner() == 0x7777
-    assert win32.clipboard_owner() == 0x7777
-    assert len(created.calls) == 1
-    assert created.calls[0][8] is win32.HWND_MESSAGE
+def test_the_owner_window_outlives_the_request_thread_that_first_needs_it(monkeypatch):
+    """The Worker serves each request on a new thread; a window dies with its thread."""
+    win32 = fresh_owner_state(monkeypatch)
+    create, pump = CountingCreate(0x7777), Pump()
+    monkeypatch.setattr(win32, "user32", SimpleNamespace(CreateWindowExW=create))
+    monkeypatch.setattr(win32, "_clipboard_message_pump", pump)
+    first = []
+    requester = threading.Thread(target=lambda: first.append(win32.clipboard_owner()))
+    try:
+        requester.start()
+        requester.join()
+        # A later request runs on another thread and must get a live owner.
+        assert win32.clipboard_owner() == 0x7777
+        assert first == [0x7777]
+        assert len(create.calls) == 1
+        assert create.calls[0][8] is win32.HWND_MESSAGE
+        owner_thread = win32._CLIPBOARD_OWNER["thread"]
+        assert owner_thread is not requester and owner_thread.is_alive()
+    finally:
+        pump.release.set()
+
+
+def test_a_dead_owner_thread_is_replaced_instead_of_reused(monkeypatch):
+    """A stale window handle is unusable, so it must never be handed out again."""
+    win32 = fresh_owner_state(monkeypatch)
+    create, pump = CountingCreate(0x1111, 0x2222), Pump()
+    monkeypatch.setattr(win32, "user32", SimpleNamespace(CreateWindowExW=create))
+    monkeypatch.setattr(win32, "_clipboard_message_pump", pump)
+    assert win32.clipboard_owner() == 0x1111
+    first = win32._CLIPBOARD_OWNER["thread"]
+    pump.release.set()
+    first.join(5.0)
+    assert not first.is_alive()
+    assert win32.clipboard_owner() == 0x2222
+    assert len(create.calls) == 2
 
 
 def test_a_missing_owner_window_fails_instead_of_opening_null(monkeypatch):
-    from tools.windows_helper import win32
-    monkeypatch.setattr(win32, "_CLIPBOARD_OWNER", [], raising=False)
-    monkeypatch.setattr(win32, "AVAILABLE", True)
-    monkeypatch.setattr(win32, "user32", SimpleNamespace(CreateWindowExW=_Fn(None)))
-    with pytest.raises(Exception):
+    win32 = fresh_owner_state(monkeypatch)
+    monkeypatch.setattr(win32, "user32", SimpleNamespace(CreateWindowExW=_Fn(0)))
+    with pytest.raises(OSError):
         win32.clipboard_owner()
-    assert win32._CLIPBOARD_OWNER == []
+    assert win32._CLIPBOARD_OWNER["hwnd"] == 0
 
 
 # --- Broker + Core routes ------------------------------------------------
 
-def make_broker(tmp_path, controller, actions=None):
+def make_broker(tmp_path, controller, actions=None, transport=None):
     broker = CapabilityBroker(SimpleNamespace(
         global_cfg=SimpleNamespace(instance_id="TEST"),
         paths=SimpleNamespace(bridge_home=tmp_path, instance_id="TEST")))
@@ -390,13 +447,13 @@ def make_broker(tmp_path, controller, actions=None):
         123, "generation-a", "key-a", time.time(), time.time() + 60)
     broker._records[registration.capability_id] = (registration, "private")
 
-    async def transport(reg, token, payload, timeout):
+    async def relay(reg, token, payload, timeout):
         result = controller.handle(payload["action"], payload["args"], payload["actor"]["id"],
                                    payload["desktop_session_id"])
         return {"ok": True, "identity": payload["identity"],
                 "worker_generation": reg.worker_generation, "result": result}
 
-    broker.set_transport_for_testing(transport)
+    broker.set_transport_for_testing(transport or relay)
     return broker, registration
 
 
@@ -530,3 +587,60 @@ async def test_http_routes_push_text_pull_and_refuse_oversize(desktop, tmp_path,
             data=b"x", headers={**headers, "Content-Type": "application/octet-stream"})
         assert bad_name.status == 400
         assert not list(tmp_path.rglob("escape.bin"))
+
+
+async def test_a_file_survives_a_heartbeat_renewing_the_lease_between_chunks(desktop, tmp_path):
+    """A 50 MB file takes longer than one 30 s lease; the heartbeat must get in.
+
+    The Worker serves every chunk on its own request, and each chunk is gated by
+    the control lease. Relaying the whole file under one session lock would keep
+    the heartbeat out until the last chunk, so chunk 8 would be refused as
+    ``desktop_control_expired`` (the reviewer's fixture). The clock advances 4 s
+    per 4 MB chunk instead of sleeping.
+    """
+    controller, _native, clipboard, now, _tmp = desktop
+    chunks, beats = [], []
+
+    async def slow_link(reg, token, payload, timeout):
+        if payload["action"] == "desktop_clipboard_file":
+            chunks.append((payload["args"]["index"], payload["args"]["lease_id"]))
+            now[0] += 4.0
+        await asyncio.sleep(0)          # let a waiting heartbeat run between chunks
+        result = controller.handle(payload["action"], payload["args"], payload["actor"]["id"],
+                                   payload["desktop_session_id"])
+        return {"ok": True, "identity": payload["identity"],
+                "worker_generation": reg.worker_generation, "result": result}
+
+    broker, _ = make_broker(tmp_path, controller, transport=slow_link)
+    service = DesktopSessionService(lambda: broker)
+    sid = await open_session(service)
+    now[0] = 100.0
+    lease = (await service.run("owner-a", {"operation": "control", "mode": "acquire",
+                                           "client_id": "client-a", "session_id": sid}))["lease_id"]
+    assert controller.deadline == 130.0
+
+    stop = asyncio.Event()
+
+    async def keep_alive():
+        while not stop.is_set():
+            beats.append(await service.run("owner-a", {"operation": "control", "mode": "heartbeat",
+                                                       "client_id": "client-a", "session_id": sid,
+                                                       "lease_id": lease}))
+            await asyncio.sleep(0)
+
+    keeper = asyncio.create_task(keep_alive())
+    payload = b"z" * (10 * 4 * 1024 * 1024)          # ten chunks, 40 s of transfer
+    try:
+        result = await service.clipboard_file(
+            "owner-a", {"session_id": sid, "client_id": "client-a", "lease_id": lease,
+                        "name": "ten.bin"}, io.BytesIO(payload), len(payload))
+    finally:
+        stop.set()
+        await keeper
+    assert result == {"kind": "file", "name": "ten.bin", "bytes": len(payload), "auto_paste": False}
+    assert clipboard.writes[-1][1][0].endswith("ten.bin")
+    # Chunks keep their order and every chunk is validated against the same lease.
+    assert [index for index, _ in chunks] == list(range(len(chunks)))
+    assert {seen for _, seen in chunks} == {lease}
+    assert beats, "the heartbeat must reach the Worker while the file is still moving"
+    assert controller.deadline > 130.0               # renewed past the first lease

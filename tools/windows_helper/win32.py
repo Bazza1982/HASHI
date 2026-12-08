@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import threading
 import time
 from contextlib import contextmanager
 from ctypes import wintypes
@@ -273,7 +274,41 @@ def _send_inputs(inputs: list[INPUT]) -> None:
 
 #: Parent handle that makes a window message-only, so the owner stays invisible.
 HWND_MESSAGE = ctypes.c_void_p(-3)
-_CLIPBOARD_OWNER: list[int] = []
+
+
+class _ClipboardMessage(ctypes.Structure):
+    """The MSG record the owner window's thread fills in while it pumps."""
+
+    _fields_ = [("hwnd", wintypes.HWND), ("message", wintypes.UINT),
+                ("wParam", wintypes.WPARAM), ("lParam", wintypes.LPARAM),
+                ("time", wintypes.DWORD), ("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+#: Handle and the thread that owns it; a window dies with the thread that made it.
+_CLIPBOARD_OWNER: dict = {"hwnd": 0, "thread": None}
+_CLIPBOARD_OWNER_GUARD = threading.Lock()
+
+
+def _clipboard_message_pump() -> None:
+    """Dispatch everything Windows sends the clipboard owner, forever.
+
+    ``EmptyClipboard`` sends ``WM_DESTROYCLIPBOARD`` to the owner window from
+    whichever thread empties the clipboard. An owner window whose thread never
+    reads its queue would block that caller, so this thread keeps pumping.
+    """
+    message = _ClipboardMessage()
+    while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+        user32.TranslateMessage(ctypes.byref(message))
+        user32.DispatchMessageW(ctypes.byref(message))
+
+
+def _own_clipboard_window(ready: threading.Event, box: list) -> None:
+    hwnd = user32.CreateWindowExW(0, "STATIC", "hashi-clipboard", 0, 0, 0, 0, 0,
+                                  HWND_MESSAGE, None, None, None)
+    box.append(int(hwnd or 0))
+    ready.set()
+    if hwnd:
+        _clipboard_message_pump()
 
 
 def clipboard_owner() -> int:
@@ -281,18 +316,27 @@ def clipboard_owner() -> int:
 
     ``EmptyClipboard`` hands the clipboard to the window passed to
     ``OpenClipboard``; with a NULL window the owner stays NULL, so the data is
-    attributed to nobody. Writes therefore open on a message-only window, created
-    once and kept for the life of the Worker.
+    attributed to nobody. Writes therefore open on a message-only window. The
+    Worker serves every request on a new thread and a window dies with the
+    thread that created it, so the window is created on one dedicated thread
+    that outlives all requests and pumps its messages.
     """
-    if not _CLIPBOARD_OWNER:
+    with _CLIPBOARD_OWNER_GUARD:
+        thread = _CLIPBOARD_OWNER["thread"]
+        hwnd = int(_CLIPBOARD_OWNER["hwnd"] or 0)
+        if hwnd and thread is not None and thread.is_alive():
+            return hwnd
         if not AVAILABLE:
             raise OSError("the Windows clipboard is unavailable on this platform")
-        hwnd = user32.CreateWindowExW(0, "STATIC", "hashi-clipboard", 0, 0, 0, 0, 0,
-                                      HWND_MESSAGE, None, None, None)
-        if not hwnd:
-            raise ctypes.WinError(ctypes.get_last_error())
-        _CLIPBOARD_OWNER.append(int(hwnd))
-    return _CLIPBOARD_OWNER[0]
+        ready, box = threading.Event(), []
+        thread = threading.Thread(target=_own_clipboard_window, args=(ready, box),
+                                  name="hashi-clipboard-owner", daemon=True)
+        thread.start()
+        ready.wait(5.0)
+        if not box or not box[0]:
+            raise OSError("the Windows clipboard owner window could not be created")
+        _CLIPBOARD_OWNER["hwnd"], _CLIPBOARD_OWNER["thread"] = int(box[0]), thread
+        return int(box[0])
 
 
 @contextmanager

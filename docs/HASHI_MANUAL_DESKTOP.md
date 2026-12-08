@@ -276,6 +276,10 @@ and no model call.
   appends chunks in order, and only on the last chunk moves the file to
   `%USERPROFILE%\Downloads\HASHI-Transfer\` and puts that absolute path on the
   clipboard as CF_HDROP, so Ctrl+V in any remote window pastes a real file.
+  The session lock is taken per chunk, not for the whole file, so a control
+  heartbeat renews the Worker's lease between chunks and a transfer that outlives
+  one 30 s lease still completes; chunk order and the per-chunk lease check are
+  unchanged.
 * `POST /api/v1/desktop/clipboard/pull` (`application/json`, `session_id`,
   `client_id` and `lease_id`) reads the remote clipboard: picture first (PNG,
   <= 10 MB), then text, then file **names** only, else `kind: "empty"`. Reading
@@ -294,7 +298,11 @@ Windows ownership: writes open the clipboard on a message-only window the Worker
 owns. `OpenClipboard(NULL)` followed by `EmptyClipboard` leaves the clipboard
 owner NULL (documented on MS Learn); an owned window keeps the data attributed to
 this process, which is what listener-based consumers such as RDP redirection and
-clipboard managers read.
+clipboard managers read. That window is created once on a dedicated thread that
+outlives every request and keeps pumping its message queue: a window dies with
+the thread that created it (the Worker serves each request on a new thread), and
+an owner whose thread never reads its queue would block the next process that
+empties the clipboard.
 
 Pictures: a `BI_BITFIELDS` DIB keeps its three colour masks after a 40-byte header
 (or inside a V4/V5 header), so the header length is not the pixel offset. The

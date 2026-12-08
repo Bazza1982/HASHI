@@ -267,9 +267,13 @@ class DesktopSessionService:
         pending = source.read(CLIPBOARD_CHUNK_BYTES)
         if not pending:
             raise DesktopError("desktop_clipboard_invalid_file")
-        async with record.lock:
-            while pending:
-                following = source.read(CLIPBOARD_CHUNK_BYTES)
+        while pending:
+            following = source.read(CLIPBOARD_CHUNK_BYTES)
+            # The session lock is taken per chunk rather than for the whole
+            # file: a control heartbeat has to renew the Worker's lease between
+            # chunks, or a long upload outlives the lease its chunks are
+            # validated against. Order inside one upload is kept by this loop.
+            async with record.lock:
                 await self.broker().invoke_desktop(
                     record.binding, actor_id=owner, session_id=sid,
                     operation="desktop_clipboard_file",
@@ -277,9 +281,9 @@ class DesktopSessionService:
                           "data_base64": base64.b64encode(pending).decode("ascii"),
                           "last": not following, "size": size,
                           "auto_paste": paste, "lease_id": lease})
-                sent += len(pending)
-                index += 1
-                pending = following
+            sent += len(pending)
+            index += 1
+            pending = following
         if sent != size:
             raise DesktopError("desktop_clipboard_invalid_file")
         return {"kind": "file", "name": name, "bytes": sent, "auto_paste": paste}
