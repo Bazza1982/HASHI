@@ -335,6 +335,14 @@ single byte of the request -- so a body that could not even be parsed still
 earns the identity refusal, not a frame error
 (`test_a_caller_that_cannot_be_the_owner_is_refused_before_its_frame_is_read`).
 
+**The removal is the receipt; the notice is a separate obligation.** A release
+that succeeds answers at once with `notice_pending`, and the departure notice is
+delivered on its own thread, so an administrator that cannot be reached costs the
+owner nothing. On shutdown the release server is waited for up to
+`RELEASE_SETTLE_SECONDS`; a thread that is still settling keeps its reference
+instead of being written off
+(`test_a_release_answers_before_its_departure_notice_finishes`).
+
 Boundary: the authority is the operating system's statement about the calling
 process, not a belief about a file. A process running as the service subject is
 refused even though it shares the documents' access, and a request that claims an

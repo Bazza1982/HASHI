@@ -1649,8 +1649,13 @@ class SupervisionService:
         )
         return result
 
-    def unmanage(self) -> dict[str, Any]:
-        """Return to Standalone. Only Supervision documents are touched."""
+    def unmanage(self, *, notify: bool = True) -> dict[str, Any]:
+        """Return to Standalone. Only Supervision documents are touched.
+
+        ``notify=False`` keeps the departure notice as a pending obligation for
+        the caller to deliver later, so an offline administrator cannot hold the
+        receipt of the removal that recorded it.
+        """
 
         notified = 0
         # Role, endpoints and credentials are read inside the lifecycle that
@@ -1716,7 +1721,8 @@ class SupervisionService:
             # administrator acknowledges it: an offline administrator loses
             # nothing, because the next contact (or an explicit flush) finishes
             # the handover -- and one departure never overwrites another.
-            self._finish_rollback_notice()
+            if notify:
+                self._finish_rollback_notice()
             if not self._pending_notices():
                 notified += 1
         if role == ROLE_ADMINISTRATOR:
@@ -1836,16 +1842,31 @@ class SupervisionService:
         """Release on behalf of the owner already authenticated by the pipe."""
 
         try:
-            return self._release_locked_machine(
+            result = self._release_locked_machine(
                 reason=reason,
                 actor="local-owner",
                 authority=_release_authority(facts),
+                notify=False,
             )
         except SupervisionError as exc:
             return {"ok": False, "error": exc.code, "message": str(exc)}
+        # The removal is the receipt.  The departure notice is a separate
+        # obligation: delivering it inline would let an offline administrator
+        # hold a legitimate owner's answer for seconds, so it runs on its own
+        # thread and `notice_pending` says whether anything is still owed.
+        threading.Thread(target=self._deliver_notice_quietly, daemon=True).start()
+        return result
+
+    def _deliver_notice_quietly(self) -> None:
+        """Deliver a recorded departure notice without a caller waiting on it."""
+
+        try:
+            self._finish_rollback_notice()
+        except (OSError, ValueError, SupervisionError):
+            pass
 
     def _release_locked_machine(
-        self, *, reason: str, actor: str, authority: str = ""
+        self, *, reason: str, actor: str, authority: str = "", notify: bool = True
     ) -> dict[str, Any]:
         """The release itself: the audit entry, then the M1 detach."""
 
@@ -1870,13 +1891,14 @@ class SupervisionService:
             return dict(entry)
 
         self.store.transaction(self.instance, record)
-        result = self.unmanage()
+        result = self.unmanage(notify=notify)
         return {
             "ok": True,
             "role": result.get("role"),
             "changed": True,
             "audit": entry,
             "notified": result.get("notified", 0),
+            "notice_pending": bool(self._pending_notices()),
         }
 
     def _detach(self, doc: ConfigDocument) -> dict[str, Any]:

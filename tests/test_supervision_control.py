@@ -1272,6 +1272,54 @@ def _raw_release_exchange(directory, payload):
 
 
 @_windows_only
+def test_a_release_answers_before_its_departure_notice_finishes(tmp_path: Path):
+    """The removal is the receipt; an owed notice cannot hold it."""
+
+    home = tmp_path / "notice-behind"
+    store = _write_state(home, control={"enforce": True, "locked": ["model.local"]})
+    service = SupervisionService(store=store, instance="managed-one")
+    entered: list = []
+    let_notice = threading.Event()
+    deliver = service._finish_rollback_notice
+
+    def paused_notice():
+        # An administrator that cannot be reached yet: the notice is still owed
+        # while the owner's answer is already on its way back.
+        entered.append(True)
+        let_notice.wait(20)
+        return deliver()
+
+    service._finish_rollback_notice = paused_notice
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=supervision_guard.serve_release_requests,
+        args=(store.directory, service._answer_release),
+        kwargs={"caller": lambda process_id: dict(OWNER_IDENTITY), "stop": stop},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        started = clock_module.monotonic()
+        answer = supervision_guard.request_release(
+            store.directory, reason="owner asks", timeout=6.0
+        )
+        elapsed = clock_module.monotonic() - started
+        assert entered, "the departure notice was never started"
+        assert store.load("local")["role"] == "standalone"
+        assert service._pending_notices(), "the notice is owed and must be recorded"
+    finally:
+        let_notice.set()
+        stop.set()
+        thread.join(10)
+
+    assert answer.get("answered") is True, answer
+    assert answer.get("ok") is True, answer
+    assert answer.get("role") == "standalone", answer
+    assert answer.get("notice_pending") is True, answer
+    assert elapsed < 5.0, elapsed
+
+
+@_windows_only
 def test_a_caller_that_cannot_be_the_owner_is_refused_before_its_frame_is_read(
     tmp_path: Path,
 ):

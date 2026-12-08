@@ -3575,8 +3575,21 @@ class WorkbenchApiServer:
             stop = getattr(self, "_supervision_release_stop", None)
             if stop is not None:
                 stop.set()
-            await asyncio.to_thread(release_server.join, 2.0)
-            self._supervision_release_thread = None
+            try:
+                from orchestrator.supervision_guard import RELEASE_SETTLE_SECONDS
+
+                settle = RELEASE_SETTLE_SECONDS
+            except ImportError:  # supervision is optional; keep the old bound
+                settle = 2.0
+            await asyncio.to_thread(release_server.join, settle)
+            if not release_server.is_alive():
+                self._supervision_release_thread = None
+            else:
+                # An admitted release is still settling: keep the reference so
+                # nothing believes the operation given up on is finished.
+                logging.getLogger("HASHI.Workbench.Supervision").warning(
+                    "Supervision release server still settling after %ss", settle
+                )
         listener_watchdog = getattr(self, "_listener_watchdog_task", None)
         if listener_watchdog is not None:
             listener_watchdog.cancel()

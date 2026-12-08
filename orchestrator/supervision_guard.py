@@ -641,6 +641,10 @@ RELEASE_PIPE_PREFIX = r"\\.\pipe\hashi-supervision-release-"
 RELEASE_WAIT_SECONDS = 10.0
 RELEASE_CONNECT_POLL_SECONDS = 0.05
 RELEASE_FRAME_BYTES = 4096
+# How long the service waits for an admitted release to settle on shutdown.  The
+# thread reference is kept while it is still running, so shutdown never pretends
+# an operation it abandoned is gone.
+RELEASE_SETTLE_SECONDS = 10.0
 
 
 def delegation_needed() -> bool:
@@ -811,10 +815,11 @@ def _valid_release_reply(body: dict[str, Any]) -> bool:
     required = {"ok", "role", "changed", "audit"}
     if (
         body.get("ok") is not True
-        or not required <= body.keys() <= required | {"notified"}
+        or not required <= body.keys() <= required | {"notified", "notice_pending"}
         or body["role"] not in ("standalone", "administrator", "managed")
         or type(body["changed"]) is not bool
         or ("notified" in body and (type(body["notified"]) is not int or body["notified"] < 0))
+        or ("notice_pending" in body and type(body["notice_pending"]) is not bool)
     ):
         return False
     audit = body["audit"]
