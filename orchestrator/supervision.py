@@ -157,6 +157,10 @@ MAX_EVENTS = 50
 # One deferred departure notice per pairing this machine still owes an answer.
 MAX_ROLLBACK_NOTICES = 8
 MAX_AUDIT = 50
+# A claim only leases the entry: if the process dies between the claim and
+# the post, the entry becomes claimable again once the lease runs out
+# instead of being lost with the queue it was taken out of.
+CLAIM_LEASE_SECONDS = 120.0
 
 INVITE_TTL_SECONDS = 900.0
 MAX_INVITES = 8
@@ -2332,6 +2336,9 @@ class SupervisionService:
             raise SupervisionError("not_managed", "this instance is not Managed", status=409)
         administrator = doc["administrator"] or {}
         endpoint = str(administrator.get("endpoint") or "")
+        # The stamp belongs to the pairing this report was produced for, not
+        # to whatever pairing is current when the queue write lands.
+        origin_stamp = str(administrator.get("paired_at") or "")
         token = self.store.self_token()
         if not endpoint or not token:
             raise SupervisionError("not_paired", "no administrator endpoint is stored", status=409)
@@ -2393,6 +2400,7 @@ class SupervisionService:
                 # The pairing this report was generated under: a queue entry
                 # must never outlive the administrator that asked for it.
                 pairing=str((doc.get("administrator") or {}).get("endpoint") or ""),
+                origin_stamp=origin_stamp,
             )
             return {
                 "ok": True,
@@ -2478,6 +2486,7 @@ class SupervisionService:
         level: str,
         allow_snippet: bool = False,
         pairing: str = "",
+        origin_stamp: str = "",
     ) -> int:
         """Hold one already-filtered report; the queue only ever sees that form.
 
@@ -2515,7 +2524,9 @@ class SupervisionService:
                 return 0
             administrator = doc["administrator"] or {}
             entry["pairing"] = str(administrator.get("endpoint") or "")
-            entry["pairing_stamp"] = str(administrator.get("paired_at") or "")
+            entry["pairing_stamp"] = origin_stamp or str(
+                administrator.get("paired_at") or ""
+            )
             doc["queue"] = supervision_privacy.enqueue(doc["queue"], entry)
             return {"depth": len(doc["queue"])}
 
@@ -2598,31 +2609,35 @@ class SupervisionService:
         report_id = str(item.get("report_id") or "")
 
         def mutate(current: ConfigDocument) -> dict[str, Any]:
+            now = self._clock()
             current_queue = list(current.get("queue") or [])
-            position = 0
+            position = -1
             for index, entry in enumerate(current_queue):
                 if str(entry.get("report_id") or "") == report_id:
                     position = index
                     break
-            else:
-                position = -1
             if position < 0:
-                # Another commit already took or cleared this report: claiming
-                # it again would post the same report twice.
+                # Another commit already cleared this report: claiming it again
+                # would post the same report twice.
                 return {"claimed": False, "dead": False, "missing": True}
-            queue = [
-                entry
-                for entry in current_queue
-                if str(entry.get("report_id") or "") != report_id
-            ]
+            leased = float(current_queue[position].get("claimed_at") or 0.0)
+            if leased and now - leased < CLAIM_LEASE_SECONDS:
+                # Another flush is posting it right now.
+                return {"claimed": False, "dead": False, "missing": True}
             if not self._may_still_send(item, endpoint, level, current=current):
                 dead = self._entry_can_never_send(item, endpoint)
                 if dead:
                     # Nothing can authorise this entry again; leaving it in the
                     # queue would block every compliant report behind it.
-                    current["queue"] = queue
+                    current["queue"] = [
+                        entry
+                        for entry in current_queue
+                        if str(entry.get("report_id") or "") != report_id
+                    ]
                 return {"claimed": False, "dead": dead}
-            current["queue"] = queue
+            current_queue[position] = dict(current_queue[position])
+            current_queue[position]["claimed_at"] = now
+            current["queue"] = current_queue
             return {"claimed": True, "dead": False, "position": position}
 
         return self.store.transaction(self.instance, mutate)
@@ -2642,9 +2657,24 @@ class SupervisionService:
 
         def mutate(current: ConfigDocument) -> dict[str, Any]:
             queue = list(current.get("queue") or [])
+            for index, entry in enumerate(queue):
+                if str(entry.get("report_id") or "") == report_id:
+                    if not self._may_still_send(item, endpoint, level, current=current):
+                        # The authorisation ended while the post was out: the report
+                        # must not go back into a queue it no longer belongs to.
+                        current["queue"] = [
+                            kept
+                            for kept in queue
+                            if str(kept.get("report_id") or "") != report_id
+                        ]
+                        return {"requeued": False}
+                    # The entry never left the queue while in flight; only the
+                    # lease has to go.
+                    queue[index] = dict(entry)
+                    queue[index].pop("claimed_at", None)
+                    current["queue"] = queue
+                    return {"requeued": True}
             if not self._may_still_send(item, endpoint, level, current=current):
-                return {"requeued": False}
-            if any(str(entry.get("report_id") or "") == report_id for entry in queue):
                 return {"requeued": False}
             if 0 <= position <= len(queue):
                 queue.insert(position, dict(item))
@@ -2681,9 +2711,10 @@ class SupervisionService:
         blocked = ""
         discarded: list[str] = []
         for item in sendable:
-            # The claim is the send decision: the entry leaves the queue in the
-            # same commit that re-checks the authorisation, so nothing that
-            # happens during the post can revive or duplicate it.
+            # The claim is the send decision: it leases the entry in the same
+            # commit that re-checks the authorisation, so two flushes cannot
+            # post it twice, and a crash before the post lets the lease expire
+            # instead of dropping the report with the queue.
             claim = self._claim_for_send(item, endpoint, level)
             if not claim["claimed"]:
                 if claim["dead"]:

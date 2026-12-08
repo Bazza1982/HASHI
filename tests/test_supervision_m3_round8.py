@@ -126,7 +126,9 @@ def test_a_second_claim_of_the_same_report_is_refused(l2_managed) -> None:
 
     assert first["claimed"] is True
     assert second["claimed"] is False and second["missing"] is True
-    assert queued(store) == []
+    # A claim leases the entry instead of removing it, so a crash between the
+    # claim and the post can still recover it.
+    assert [entry["report_id"] for entry in queued(store)] == ["report-once"]
 
 
 def test_a_failed_post_only_requeues_while_the_pairing_still_holds(l2_managed) -> None:

@@ -594,6 +594,9 @@ def normalise_queue(raw: Any) -> list[dict[str, Any]]:
             # reload that dropped it let an unpaired entry pass the send check.
             "pairing": str(item.get("pairing") or "")[:256],
             "pairing_stamp": str(item.get("pairing_stamp") or "")[:64],
+            # The lease survives a reload, otherwise a restart mid-flight
+            # looks exactly like a lost entry.
+            "claimed_at": float(item.get("claimed_at") or 0.0),
         }
         if entry["kind"]:
             entries.append(entry)

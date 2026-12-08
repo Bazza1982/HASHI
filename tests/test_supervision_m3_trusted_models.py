@@ -76,7 +76,7 @@ class WiringTest(unittest.TestCase):
 
     def test_both_relay_paths_pass_the_catalogue(self) -> None:
         source = pathlib.Path(supervision.__file__).read_text(encoding="utf-8")
-        self.assertEqual(source.count("trusted_models=_trusted_models()"), 2)
+        self.assertEqual(source.count("trusted_models=(_trusted_models() or frozenset())"), 2)
 
 
 if __name__ == "__main__":  # pragma: no cover

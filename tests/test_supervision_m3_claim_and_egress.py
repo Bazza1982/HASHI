@@ -142,7 +142,7 @@ def test_event_times_must_be_a_timestamp_not_prose() -> None:
 # --- claim before send ------------------------------------------------------
 
 
-def test_a_claimed_report_leaves_the_queue_before_the_post(managed) -> None:
+def test_a_claimed_report_is_only_leased_while_the_post_is_out(managed) -> None:
     store, service, transport = managed
     transport.failure = offline()
     service.report("event", {"tokens": 5})
@@ -161,8 +161,10 @@ def test_a_claimed_report_leaves_the_queue_before_the_post(managed) -> None:
 
     assert receipt["sent"] == 1
     assert len(transport.calls) == 1, "the same entry was posted twice"
-    assert seen == [0, 0], "the claimed entry was still queued for the second flush"
-    assert queue(store) == []
+    # The entry stays queued while in flight (so a crash cannot lose it), but the
+    # lease keeps the second flush from posting it again.
+    assert seen == [0, 1], "the second flush re-posted a leased entry"
+    assert queue(store) == [], "a delivered report must leave the queue"
 
 
 def test_a_failed_post_puts_the_claimed_entry_back(managed) -> None:
