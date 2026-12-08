@@ -451,3 +451,130 @@ class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
         self.assertEqual(outcome["speech"], "delivered")
         self.assertEqual(self.captions, [])
         self.assertEqual(len(self.spoken), 1)
+
+    def test_a_saturated_ledger_never_evicts_an_attempt_still_in_flight(self):
+        """The placeholders of attempts still sending survive the ledger limit.
+
+        Evicting one loses the de-duplication record the retry of that
+        publication reads, so the retry would send the audio a second time.  A
+        new attempt is refused instead, which is safe because nothing was sent.
+        """
+        self._enable_mirror(True)
+        received = threading.Event()
+        release = threading.Event()
+        calls = []
+        saved_ledger = dict(agent_presence_notify._MIRROR_LEDGER)
+        original_limit = agent_presence_notify.MIRROR_LEDGER_LIMIT
+        stub_json_outcome = agent_presence_notify._post_json_outcome
+        stub_outcome = agent_presence_notify._post_outcome
+
+        def delivered_json(path, payload):
+            calls.append(path)
+            return agent_presence_notify.DELIVERY_DELIVERED
+
+        def blocking_bytes(path, *, data=None, content_type="", caption_id="",
+                           caption_producer=""):
+            calls.append(path)
+            received.set()
+            release.wait(10.0)
+            return agent_presence_notify.DELIVERY_DELIVERED
+
+        notice = dict(
+            instance_id="MSI-TEST",
+            agent_id="agent7",
+            session_id="ses-ledger-full",
+            context_generation=0,
+            text="满载",
+            sequence=1,
+            route_revision=1,
+            audio=_minimal_wav_bytes(),
+            mime_type="audio/wav",
+        )
+        agent_presence_notify._post_json_outcome = delivered_json
+        agent_presence_notify._post_outcome = blocking_bytes
+        agent_presence_notify._MIRROR_LEDGER.clear()
+        agent_presence_notify.MIRROR_LEDGER_LIMIT = 1
+        try:
+            agent_presence_notify.start_mirror_notice(
+                "notice:ledger-in-flight",
+                self.root,
+                self.owner,
+                caption_id="notice:ledger-in-flight",
+                **notice,
+            )
+            self.assertTrue(received.wait(5.0))
+            # The one slot is busy sending: a new publication must be refused.
+            refused = agent_presence_notify.start_mirror_notice(
+                "notice:ledger-other",
+                self.root,
+                self.owner,
+                caption_id="notice:ledger-other",
+                **notice,
+            )
+            # And a retry of the in-flight publication stays de-duplicated.
+            replay = agent_presence_notify.start_mirror_notice(
+                "notice:ledger-in-flight",
+                self.root,
+                self.owner,
+                caption_id="notice:ledger-in-flight",
+                **notice,
+            )
+        finally:
+            release.set()
+            agent_presence_notify.MIRROR_LEDGER_LIMIT = original_limit
+            agent_presence_notify._post_json_outcome = stub_json_outcome
+            agent_presence_notify._post_outcome = stub_outcome
+
+        settled = agent_presence_notify.await_mirror_receipt(
+            "notice:ledger-in-flight", 5.0
+        )
+        agent_presence_notify._MIRROR_LEDGER.clear()
+        agent_presence_notify._MIRROR_LEDGER.update(saved_ledger)
+
+        # One publication, one caption, one playback: the placeholder survived.
+        self.assertTrue(replay.get("deduplicated"))
+        self.assertEqual(calls, ["/v1/captions/project", "/v1/voice/speak"])
+        self.assertEqual(refused.get("status"), "failed")
+        self.assertEqual(refused.get("reason"), "mirror_ledger_full")
+        self.assertEqual((settled or {}).get("status"), "delivered")
+
+    async def test_a_companion_5xx_is_unknown_not_a_confirmed_refusal(self):
+        """A 5xx arrives after the request, so the audio may already be playing."""
+        self._enable_mirror(True)
+        calls = []
+        # The transport classification under test lives in the real functions, so
+        # this case runs the production stubs' originals rather than the fakes.
+        agent_presence_notify._post_json_outcome = self._original_post_json_outcome
+        agent_presence_notify._post_outcome = self._original_post_outcome
+        original_urlopen = agent_presence_notify.urllib.request.urlopen
+
+        def gateway_error(request, timeout=None):
+            url = getattr(request, "full_url", str(request))
+            calls.append(url)
+            raise agent_presence_notify.urllib.error.HTTPError(
+                url, 502, "Bad Gateway", None, None
+            )
+
+        agent_presence_notify.urllib.request.urlopen = gateway_error
+        try:
+            payload = self._audio_payload(mirror_agentpresence=True)
+            first = await self._notify(payload)
+            first_body = await first.json()
+            second = await self._notify(payload)
+            second_body = await second.json()
+        finally:
+            agent_presence_notify.urllib.request.urlopen = original_urlopen
+
+        self.assertEqual(first.status, 200)
+        self.assertTrue(first_body["ok"])
+        self.assertTrue(first_body["attachment_id"])
+        self.assertFalse(first_body["agentpresence_mirrored"])
+        # Received but unconfirmed: final, never replayed.
+        self.assertEqual(first_body["agentpresence_mirror"]["status"], "unknown")
+        self.assertEqual(first_body["agentpresence_mirror"]["speech"], "unknown")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1].endswith("/v1/voice/speak"))
+        self.assertEqual(second.status, 200)
+        self.assertTrue(second_body["agentpresence_mirror"]["deduplicated"])
+        self.assertEqual(second_body["agentpresence_mirror"]["status"], "unknown")
+        self.assertEqual(len(calls), 2)

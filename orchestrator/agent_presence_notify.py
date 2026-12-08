@@ -176,6 +176,20 @@ def _transport_outcome(error: BaseException) -> str:
     return DELIVERY_UNKNOWN
 
 
+def _status_outcome(status: int) -> str:
+    """Classify one companion answer.
+
+    Only a 4xx is a considered refusal that proves nothing was played.  A 5xx
+    failed after receiving the request, so the audio may already be playing and
+    the outcome is unknown; a replay must not send it again.
+    """
+    if 200 <= status < 300:
+        return DELIVERY_DELIVERED
+    if status >= 500:
+        return DELIVERY_UNKNOWN
+    return DELIVERY_REFUSED
+
+
 def _post_outcome(path: str, *, data: bytes | None = None, content_type: str = "",
                   caption_id: str = "", caption_producer: str = "") -> str:
     """POST to the companion and classify the outcome.  Never raises."""
@@ -195,11 +209,11 @@ def _post_outcome(path: str, *, data: bytes | None = None, content_type: str = "
     )
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-            status = int(response.status)
-            return DELIVERY_DELIVERED if 200 <= status < 300 else DELIVERY_REFUSED
-    except urllib.error.HTTPError:
-        # An answer came back and it was a refusal: nothing was played.
-        return DELIVERY_REFUSED
+            return _status_outcome(int(response.status))
+    except urllib.error.HTTPError as error:
+        # The companion answered the request; whether it played the audio depends
+        # on the status (see _status_outcome), not on the fact that it answered.
+        return _status_outcome(int(getattr(error, "code", 0) or 0))
     except urllib.error.URLError as error:
         return _transport_outcome(getattr(error, "reason", error))
     except ValueError:
@@ -512,17 +526,35 @@ def _record_mirror(
 
 
 def _prune_ledger_locked() -> None:
-    """Drop the oldest attempts; the caller holds the ledger lock."""
+    """Drop the oldest settled attempts; the caller holds the ledger lock.
+
+    An attempt still ``accepted`` or ``processing`` is the de-duplication record a
+    retry of the same publication reads, so it is never evicted to make room: a
+    replay would otherwise send the audio a second time.
+    """
     overflow = len(_MIRROR_LEDGER) - MIRROR_LEDGER_LIMIT
-    if overflow > 0:
-        for stale in list(_MIRROR_LEDGER)[:overflow]:
-            _MIRROR_LEDGER.pop(stale, None)
+    if overflow <= 0:
+        return
+    for stale in [
+        key
+        for key, entry in _MIRROR_LEDGER.items()
+        if entry.get("status") not in (MIRROR_ACCEPTED, MIRROR_PROCESSING)
+    ][:overflow]:
+        _MIRROR_LEDGER.pop(stale, None)
 
 
-def _claim_mirror_locked(key: str) -> dict[str, Any]:
-    """Take this publication for a new attempt; caller holds the ledger lock."""
+def _claim_mirror_locked(key: str) -> dict[str, Any] | None:
+    """Take this publication for a new attempt; caller holds the ledger lock.
+
+    Returns ``None`` when every slot still belongs to an attempt in flight: those
+    placeholders are not evictable, so the new attempt is refused instead.  It is
+    reported as ``failed`` because nothing was sent, so a later retry is safe.
+    """
     entry = _MIRROR_LEDGER.get(key)
     if entry is None:
+        _prune_ledger_locked()
+        if len(_MIRROR_LEDGER) >= MIRROR_LEDGER_LIMIT:
+            return None
         entry = {"event": threading.Event()}
         _MIRROR_LEDGER[key] = entry
     entry["event"].clear()  # a retry waits for its own outcome, not the old one
@@ -579,6 +611,8 @@ def start_mirror_notice(
         # Claim the publication in the same critical section as the lookup, so
         # two replays racing on one publication cannot both start an attempt.
         receipt = _claim_mirror_locked(key)
+    if receipt is None:
+        return {"status": MIRROR_FAILED, "reason": "mirror_ledger_full"}
     threading.Thread(
         target=_run_mirror,
         args=(key, bridge_home, owner_id),
