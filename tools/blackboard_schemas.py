@@ -62,8 +62,9 @@ BLACKBOARD_SCHEMAS = [
             "name": "blackboard_observe",
             "description": (
                 "Read one Blackboard's persisted state and recent meaningful "
-                "events. It never captures a screenshot on demand; the screenshot "
-                "field is always null and the call never blocks."
+                "events. Pass include_screenshot to also get one picture of the "
+                "board as it is on screen; that picture comes from the page "
+                "showing it, so it is null with a reason when no page is open."
             ),
             "parameters": {
                 "type": "object",
@@ -71,7 +72,11 @@ BLACKBOARD_SCHEMAS = [
                     "blackboard_id": {"type": "string", "minLength": 1},
                     "include_screenshot": {
                         "type": "boolean",
-                        "description": "Accepted for the PRD contract; M1 always returns null.",
+                        "description": (
+                            "Also return one picture of the board taken by the page "
+                            "showing it. Costs up to a few seconds; null with a "
+                            "reason when no page is open."
+                        ),
                     },
                 },
                 "required": ["blackboard_id"],

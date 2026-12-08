@@ -1250,6 +1250,88 @@ def show(
     }
 
 
+SCREENSHOT_TIMEOUT_S = 8.0
+
+
+def _include_screenshot(arguments: Mapping[str, Any]) -> bool:
+    value = arguments.get("include_screenshot")
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes"}
+
+
+def _workbench_endpoint(home: Path) -> tuple[str, str]:
+    """(base_url, admin_token) of the Workbench serving this instance."""
+    base_url = ""
+    try:
+        endpoints = json.loads(
+            (Path(home) / "state" / "service_endpoints.json").read_text(
+                encoding="utf-8-sig"
+            )
+        )
+        base_url = str(
+            ((endpoints.get("services") or {}).get("workbench") or {}).get(
+                "base_url"
+            )
+            or ""
+        ).strip()
+    except Exception:
+        base_url = ""
+    if not base_url:
+        try:
+            config = json.loads(
+                (Path(home) / "agents.json").read_text(encoding="utf-8-sig")
+            )
+            port = int(((config.get("global") or {}).get("workbench_port") or 0))
+            base_url = f"http://127.0.0.1:{port}" if port else ""
+        except Exception:
+            base_url = ""
+    token = ""
+    try:
+        secrets = json.loads(
+            (Path(home) / "secrets.json").read_text(encoding="utf-8-sig")
+        )
+        token = str(secrets.get("workbench_admin_token") or "").strip()
+    except Exception:
+        token = ""
+    return base_url.rstrip("/"), token
+
+
+def _capture_picture(
+    home: Path, record: Mapping[str, Any]
+) -> tuple[str | None, str]:
+    """Ask the page that shows this board for one picture.
+
+    Bounded on purpose: a screenshot is the only part of an observe that waits
+    on rendering, so it is opt-in and cannot park a Turn for longer than
+    ``SCREENSHOT_TIMEOUT_S``.
+    """
+    import urllib.request
+
+    base_url, token = _workbench_endpoint(home)
+    if not base_url:
+        return None, "workbench_unavailable"
+    body = json.dumps({"instance": str(record.get("instance") or "")}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Workbench-Token"] = token
+    request = urllib.request.Request(
+        f"{base_url}/api/v1/blackboards/{record['blackboard_id']}/capture",
+        data=body,
+        method="POST",
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=SCREENSHOT_TIMEOUT_S) as answer:
+            payload = json.loads(answer.read().decode("utf-8") or "{}")
+    except Exception:
+        return None, "workbench_unreachable"
+    image = payload.get("screenshot")
+    if isinstance(image, str) and image.startswith("data:image/"):
+        return image, ""
+    return None, str(payload.get("status") or payload.get("reason") or "unavailable")
+
+
 def observe(
     audit_context: Mapping[str, Any] | None, arguments: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -1257,9 +1339,15 @@ def observe(
     record = store.load(owner, str(arguments.get("blackboard_id") or ""))
     payload = store.public(record)
     payload["ok"] = True
-    # Screenshots are not part of M1 and are never captured on demand here: an
-    # observe call during a Turn must not block on rendering.
-    payload["screenshot"] = None
+    # A picture is only fetched when the caller asks for one: an ordinary
+    # observe must not make a Turn wait on rendering, and a board nobody is
+    # showing answers "not open" rather than a stale picture.
+    if _include_screenshot(arguments):
+        payload["screenshot"], payload["screenshot_reason"] = _capture_picture(
+            store.root.parent.parent, record
+        )
+    else:
+        payload["screenshot"] = None
     return payload
 
 
