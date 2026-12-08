@@ -49,6 +49,9 @@ def _runtime(tmp_path: Path) -> SimpleNamespace:
         session_dir=session_dir,
         workspace_dir=tmp_path / "workspaces" / "source",
         logger=_Logger(),
+        # A unit test must never reach the real HChat sender.  An unstubbed
+        # runtime once delivered a synthetic report to a production instance.
+        _debug_report_sender=lambda *_args: True,
     )
 
 
@@ -531,6 +534,13 @@ async def test_scheduling_never_queues_a_report_of_a_report(tmp_path: Path):
         target="zhaojun@HASHI4",
         journal="journal.md",
     )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
 
     report_body = runtime_debug_reporting.build_report_message(
         runtime,
@@ -555,6 +565,8 @@ async def test_scheduling_never_queues_a_report_of_a_report(tmp_path: Path):
     )
     assert ordinary is not None
     await ordinary
+    # Exactly the ordinary task's failure was sent; nothing answered a report.
+    assert [call[0] for call in calls] == ["zhaojun@HASHI4"]
 
 
 @pytest.mark.asyncio
@@ -666,3 +678,110 @@ def test_the_ingress_records_the_marker_only_for_our_own_reports(tmp_path: Path)
         ordinary, "angie, the render worker went offline again"
     )
     assert ordinary == {}
+
+
+def _enveloped_report(runtime: SimpleNamespace, request_id: str) -> str:
+    """Build a report body the way the receiving ingress actually sees it."""
+
+    from tools.hchat_send import format_hchat_message
+
+    body = runtime_debug_reporting.build_report_message(
+        runtime,
+        request_id,
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.DebugReportingSettings(
+            enabled=True, target="zhaojun@HASHI1", journal="journal.md"
+        ),
+    )
+    return format_hchat_message("angie", "HASHI4", body)
+
+
+def test_an_enveloped_report_body_is_still_recognised(tmp_path: Path):
+    """The HChat display envelope prefixes the marker; it does not hide it."""
+
+    runtime = _runtime(tmp_path)
+    assert runtime_debug_reporting.is_automatic_debug_report_message(
+        _enveloped_report(runtime, "req-source-0300")
+    )
+    assert not runtime_debug_reporting.is_automatic_debug_report_message(
+        "[hchat from angie@HASHI4] angie, the render worker went offline again"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["hchat", "protocol:message", "hchat-exchange"])
+async def test_every_ingress_skips_reporting_a_report(tmp_path: Path, source: str):
+    """Remote and Exchange must not answer a report with another report."""
+
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(
+        runtime, target="zhaojun@HASHI1", journal="journal.md"
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+    _freeze_inbound_body(runtime, "req-marked", _enveloped_report(runtime, "req-1"))
+
+    assert not await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-marked",
+        {"success": False, "error": "shadow_offline", "source": source},
+    )
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["protocol:message", "hchat-exchange"])
+async def test_remote_and_exchange_tasks_still_report_their_failure(
+    tmp_path: Path, source: str
+):
+    """Ordinary work arriving over those ingresses keeps reporting."""
+
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(
+        runtime, target="zhaojun@HASHI1", journal="journal.md"
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+    _freeze_inbound_body(
+        runtime, "req-ordinary", "[hchat from angie@HASHI4] please render this"
+    )
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-ordinary",
+        {"success": False, "error": "shadow_offline", "source": source},
+    )
+    assert len(calls) == 1
+
+
+def test_a_report_kept_on_the_envelope_line_is_still_recognised(tmp_path: Path):
+    """A renderer that keeps the marker on the envelope line still matches."""
+
+    from tools.hchat_send import format_hchat_message
+
+    runtime = _runtime(tmp_path)
+    body = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-source-0301",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.DebugReportingSettings(
+            enabled=True, target="zhaojun@HASHI1", journal="journal.md"
+        ),
+    )
+    enveloped = format_hchat_message(
+        "angie", "HASHI4", body, include_autoreply_instruction=False
+    )
+    assert enveloped.splitlines()[0].endswith(
+        runtime_debug_reporting._REPORT_MARKER
+    )
+    assert runtime_debug_reporting.is_automatic_debug_report_message(enveloped)

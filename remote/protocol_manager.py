@@ -2969,6 +2969,13 @@ class ProtocolManager:
                 },
             }
         )
+        from orchestrator.runtime_debug_reporting import (
+            record_automatic_report_metadata,
+        )
+
+        # A debug report arriving over the Remote protocol queue must not
+        # report its own failure, so the received body decides here.
+        record_automatic_report_metadata(request_metadata, text)
         normalized_attachments = (
             canonical_hchat_attachment_manifest(attachments)
             if attachments

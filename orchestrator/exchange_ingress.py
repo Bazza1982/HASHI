@@ -1334,6 +1334,13 @@ class ExchangeIngressService:
                     else {}
                 ),
             }
+            from orchestrator import runtime_debug_reporting
+
+            # A debug report arriving through Exchange must not report its own
+            # failure, so the received body decides here.
+            runtime_debug_reporting.record_automatic_report_metadata(
+                metadata, prompt
+            )
             request_id = await runtime.enqueue_api_text(
                 prompt,
                 source=EXCHANGE_SOURCE,

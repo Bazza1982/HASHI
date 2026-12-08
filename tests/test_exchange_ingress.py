@@ -944,3 +944,57 @@ def test_exchange_inbox_waits_out_a_short_concurrent_writer(tmp_path):
     finally:
         worker.join(timeout=5)
     assert released.is_set()
+
+
+def _schedule_report_body(tmp_path, text: str):
+    _configure(tmp_path)
+    now = time.time()
+    delivery = _delivery(now - 30)
+    delivery["authorization_expires_at"] = utc_timestamp(now + 60)
+    delivery["content"]["text"] = text
+    prompt, evidence = _evidence(tmp_path, delivery)
+    calls = []
+
+    class Runtime:
+        startup_success = True
+
+        async def enqueue_api_text(self, body, **kwargs):
+            calls.append((body, kwargs))
+            return "request_exchange_report"
+
+    service = ExchangeIngressService(
+        hashi_root=tmp_path,
+        runtime_map=lambda: {"reviewer": Runtime()},
+        session_store=SessionStore(
+            tmp_path / "state" / "sessions.sqlite3",
+            instance_id="HASHI2",
+        ),
+    )
+    service.accept(evidence=evidence, prompt=prompt)
+    scheduled = asyncio.run(service.schedule(evidence=evidence, prompt=prompt))
+    assert scheduled.state == "scheduled"
+    assert len(calls) == 1
+    return calls[0][1]["request_metadata"]
+
+
+def test_exchange_marks_a_report_arrival_so_it_is_not_reported_again(tmp_path):
+    from orchestrator.runtime_debug_reporting import (
+        AUTOMATIC_REPORT_METADATA_KEY,
+    )
+
+    metadata = _schedule_report_body(
+        tmp_path,
+        "[HASHI AUTOMATED DEBUG REPORT]\nEvidence: diagnostic\n",
+    )
+
+    assert metadata[AUTOMATIC_REPORT_METADATA_KEY] is True
+
+
+def test_exchange_leaves_ordinary_tasks_unmarked(tmp_path):
+    from orchestrator.runtime_debug_reporting import (
+        AUTOMATIC_REPORT_METADATA_KEY,
+    )
+
+    metadata = _schedule_report_body(tmp_path, "Please review.")
+
+    assert AUTOMATIC_REPORT_METADATA_KEY not in metadata

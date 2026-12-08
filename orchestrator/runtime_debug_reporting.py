@@ -54,10 +54,16 @@ class DebugReportingSettings:
 
 
 def is_automatic_debug_report_message(message: object) -> bool:
-    """Return whether one HChat body carries HASHI's reserved report marker."""
+    """Return whether one HChat body carries HASHI's reserved report marker.
+
+    The report we send starts with the marker line, so a receiving ingress sees
+    it suffixed to the HChat display envelope
+    (``[hchat from agent@INSTANCE] [HASHI AUTOMATED DEBUG REPORT]``).  Matching
+    the end of a line recognises both the raw body and the enveloped one.
+    """
 
     return any(
-        line.strip() == _REPORT_MARKER
+        line.strip().endswith(_REPORT_MARKER)
         for line in str(message or "").splitlines()
     )
 
@@ -457,13 +463,14 @@ def _is_reportable_failure(
 ) -> bool:
     if bool(payload.get("success")) or bool(payload.get("interrupted")):
         return False
-    source = str(payload.get("source") or "").strip().casefold()
     # Reporting the failure of one of our own reports answers a report with
-    # another report, so the transport that delivers our diagnostics never
-    # reports its own failures.  Plain ``hchat`` also carries ordinary inbound
-    # tasks, so there only the body marker recorded at ingress decides.
-    if source == "hchat":
-        return not _arrived_as_our_report(runtime, request_id)
+    # another report.  Every ingress that can carry a report (local HChat,
+    # Remote's protocol queue, Exchange) records the marker from the received
+    # body, so the fact travels with the Run instead of being inferred from the
+    # transport name.  Ordinary tasks from those same ingresses still report.
+    if _arrived_as_our_report(runtime, request_id):
+        return False
+    source = str(payload.get("source") or "").strip().casefold()
     return not (
         source.startswith("bridge:hchat")
         or source.startswith("hchat-reply:")
