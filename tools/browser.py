@@ -179,6 +179,8 @@ async def _maybe_execute_extension_bridge(action: str, args: dict) -> Optional[s
     # values before building the extension payload or audit record.
     bridge_args = dict(args)
     bridge_args.pop("_bound_browser_worker", None)
+    # Route metadata is registry-side transport, not an extension argument.
+    bridge_args.pop("_browser_provider", None)
     bridge_endpoint = str(bridge_args.pop("_bridge_endpoint", "") or "").strip()
     bridge_auth_raw = str(bridge_args.pop("_bridge_auth_file", "") or "").strip()
     bridge_auth_file = Path(bridge_auth_raw).expanduser() if bridge_auth_raw else None
@@ -365,6 +367,14 @@ async def execute_browser_play(args: dict) -> str:
 
 async def execute_browser_open_play_verify(args: dict) -> str:
     """Open a visible Chrome page, maximize it, play media, and verify postconditions."""
+    if args.get("_route_headless"):
+        # Route 1 is the isolated headless browser. This tool probes the
+        # extension and, on Windows, may launch a desktop browser; the refusal
+        # has to come before either of those.
+        return (
+            "Error: browser_open_play_verify requires the HASHI browser bridge "
+            "extension; /browser 1 runs the standalone headless browser"
+        )
     url = str(args.get("url") or "").strip()
     expected_title = str(args.get("expected_title") or "").strip()
     if not url:

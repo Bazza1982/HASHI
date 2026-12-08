@@ -43,6 +43,12 @@ _ACT_TARGETS = {
     "hover": "browser_hover",
 }
 
+# The standalone headless executor (route 1) drives Playwright directly. It
+# can click, fill, scroll, press keys, wait, select and hover; it has no
+# extension to synthesize rich-editor input, so 'type' belongs to route 4 only.
+# The schema published on route 1 lists exactly this set.
+HEADLESS_ACT_TARGETS = tuple(name for name in _ACT_TARGETS if name != "type")
+
 # Arguments each concrete tool understands. Anything else is dropped so a
 # connection override (cdp_url/headed/browser_target) cannot travel through
 # the facade: the route binding owns those.

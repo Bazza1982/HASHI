@@ -22,7 +22,11 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from orchestrator.background_job_policy import background_job_start_authorized
-from tools.browser_compact import COMPACT_BROWSER_TOOLS, expand_browser_call
+from tools.browser_compact import (
+    COMPACT_BROWSER_TOOLS,
+    HEADLESS_ACT_TARGETS,
+    expand_browser_call,
+)
 from tools.schemas import TOOL_SCHEMA_MAP, ALL_TOOL_NAMES
 from tools.smart_tools import SmartToolRuntime, reconcile_native_failure
 from tools.office.contract import OFFICE_TOOL_NAMES, OFFICE_READ_ONLY_TOOLS
@@ -141,6 +145,34 @@ _COMPACT_BROWSER_ACTIONS = {
     "browser_act": "click",
     "browser_eval": "evaluate",
 }
+
+# Actions only the logged-in extension bridge can perform. The standalone
+# headless executor (route 1) drives Playwright itself: it has no extension to
+# synthesize rich-editor input, cannot read the user's own tab or its media,
+# and has no "open a visible browser and verify playback" contract. Route 1
+# therefore refuses these before execution. The media-verification tool used to
+# probe the extension (and, on Windows, try to launch a desktop browser) before
+# it ever looked at the route, so the refusal has to come first.
+_EXTENSION_ONLY_BROWSER_ACTIONS = frozenset(
+    {
+        "type_text",
+        "react",
+        "active_tab",
+        "media_state",
+        "media_play",
+        "open_play_verify",
+    }
+)
+
+
+def _browser_provider(row: dict) -> str:
+    """Which browser transport a catalogue row speaks for.
+
+    Broker registrations always carry ``provider_id``; a missing value means
+    the extension (the broker's own default provider).
+    """
+
+    return str(row.get("provider_id") or "extension").strip().casefold()
 
 _BRIDGE_BROWSER_DESCRIPTIONS = {
     "browser_active_tab": (
@@ -613,10 +645,15 @@ class ToolRegistry:
             snapshot = self._capability_status_snapshot() or {}
             topology = self._is_worker_capability_topology(snapshot)
             now = time.time()
+            route = self.browser_route()
             browsers = [
                 row for row in snapshot.get("capabilities") or []
                 if isinstance(row, dict)
                 and row.get("capability_kind") == "browser_control"
+                and (
+                    route != "extension"
+                    or _browser_provider(row) == "extension"
+                )
                 and _registration_available(row, now=now, topology=topology)
             ]
             choices = ", ".join(
@@ -642,6 +679,20 @@ class ToolRegistry:
                         "handoff_id", "tab_id",
                     ):
                         properties.pop(key, None)
+                    if name == "browser_act":
+                        # 'type' drives a rich editor through the extension;
+                        # the isolated executor has no equivalent, so a schema
+                        # that lists it recommends a call that can only fail.
+                        action_schema = properties.get("action")
+                        if isinstance(action_schema, dict):
+                            action_schema["enum"] = [
+                                item
+                                for item in action_schema.get("enum") or ()
+                                if item in HEADLESS_ACT_TARGETS
+                            ]
+                            action_schema["description"] = (
+                                "click | fill | scroll | key | wait | select | hover."
+                            )
                     function["description"] = (
                         str(function.get("description") or "").rstrip()
                         + " Runs the standalone HASHI headless browser (route 1);"
@@ -710,7 +761,7 @@ class ToolRegistry:
         ).strip().casefold()
         return self._BROWSER_ROUTE_SOURCES.get(source, "")
 
-    def _connected_browsers(self) -> list[dict]:
+    def _connected_browsers(self, *, provider_id: str = "") -> list[dict]:
         snapshot = self._capability_status_snapshot() or {}
         topology = self._is_worker_capability_topology(snapshot)
         now = time.time()
@@ -718,6 +769,7 @@ class ToolRegistry:
             row for row in snapshot.get("capabilities") or []
             if isinstance(row, dict)
             and row.get("capability_kind") == "browser_control"
+            and (not provider_id or _browser_provider(row) == provider_id)
             and _registration_available(row, now=now, topology=topology)
         ]
 
@@ -738,7 +790,9 @@ class ToolRegistry:
         if route == "extension" and not str(
             bound.get("browser_target") or ""
         ).strip():
-            browsers = self._connected_browsers()
+            # Only the extension bridge serves /browser 4; an embedded Worker
+            # is a different transport and must not be auto-selected as it.
+            browsers = self._connected_browsers(provider_id="extension")
             if len(browsers) == 1:
                 row = browsers[0]
                 target = str(
@@ -833,6 +887,26 @@ class ToolRegistry:
             # to it, so none of them is the route-1 executor. Availability is
             # therefore the local standalone browser, and its absence is a
             # refusal rather than a quieter fallback into a logged-in session.
+            if action in _EXTENSION_ONLY_BROWSER_ACTIONS:
+                # The isolated executor has no extension behind it, so these
+                # actions are not "temporarily unavailable": they do not exist
+                # on this route. Reporting them available is what let the
+                # schema recommend an action that can only answer with
+                # "requires the extension", and what kept them discoverable.
+                return {
+                    "available": False,
+                    "code": "capability_unavailable",
+                    "reason": "headless_action_unsupported",
+                    "next_step": (
+                        f"The standalone headless browser (/browser 1) cannot "
+                        f"run '{action}': it needs the logged-in extension "
+                        "bridge. Use browser_read, browser_act "
+                        "(click/fill/scroll/key/wait/select/hover) or "
+                        "browser_eval, or start a /browser 4 turn."
+                    ),
+                    "capability_kind": kind,
+                    "action": action,
+                }
             if not _standalone_headless_ready():
                 return {
                     "available": False,
@@ -884,6 +958,11 @@ class ToolRegistry:
         else:
             now = time.time()
             topology = self._is_worker_capability_topology(status)
+            route = self.browser_route()
+            # /browser 4 is the logged-in extension bridge. The embedded
+            # desktop provider is a different transport, so it never counts as
+            # this route's executor -- not for availability, not for display.
+            extension_only = kind == "browser_control" and route == "extension"
             matching_kind = []
             active = False
             supporting_action = 0
@@ -891,6 +970,8 @@ class ToolRegistry:
                 if not isinstance(row, dict):
                     continue
                 if str(row.get("capability_kind") or "").casefold() != kind:
+                    continue
+                if extension_only and _browser_provider(row) != "extension":
                     continue
                 matching_kind.append(row)
                 if not _registration_available(row, now=now, topology=topology):
@@ -914,14 +995,22 @@ class ToolRegistry:
                 reason = "action_not_supported"
             elif matching_kind:
                 reason = "registration_expired"
+            elif extension_only:
+                reason = "extension_bridge_not_connected"
             else:
                 reason = "worker_not_registered"
-        next_step = (
-            "Use web_fetch for ordinary public documents, or start/recover the "
-            "Browser Worker for JavaScript, login-state, or interaction."
-            if kind == "browser_control"
-            else "Start or recover the Computer Control Worker for this instance."
-        )
+        if reason == "extension_bridge_not_connected":
+            next_step = (
+                "Connect the HASHI Browser Bridge extension for the logged-in "
+                "browser, or use /browser 1 for the standalone headless browser."
+            )
+        else:
+            next_step = (
+                "Use web_fetch for ordinary public documents, or start/recover the "
+                "Browser Worker for JavaScript, login-state, or interaction."
+                if kind == "browser_control"
+                else "Start or recover the Computer Control Worker for this instance."
+            )
         return {
             "available": False,
             "code": "capability_unavailable",
@@ -2064,6 +2153,11 @@ class ToolRegistry:
             target = str(payload.pop("browser_target", "") or "").strip()
             if target:
                 payload["_browser_target"] = target
+            if self.browser_route() == "extension":
+                # /browser 4 is the logged-in extension bridge: a target name
+                # alone would also match an embedded desktop provider, so the
+                # transport is stated rather than inferred.
+                payload["_browser_provider"] = "extension"
         payload["_authorized_roots"] = [str(self.access_root)]
         result = await facade.invoke_capability(
             capability_kind,
@@ -2137,10 +2231,15 @@ class ToolRegistry:
             or not token
         ):
             return "Error: browser capability gateway configuration is invalid"
+        relay_arguments = dict(arguments)
+        if self.browser_route() == "extension":
+            # The Worker that receives this relay dispatches to the broker on
+            # our behalf, so the transport travels with the call.
+            relay_arguments.setdefault("_browser_provider", "extension")
         payload = json.dumps(
             {
                 "tool_name": tool_name,
-                "arguments": arguments,
+                "arguments": relay_arguments,
                 "tool_call_id": tool_call_id,
             },
             ensure_ascii=False,

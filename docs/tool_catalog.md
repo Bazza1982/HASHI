@@ -157,11 +157,25 @@ connection parameters:
   auto-discovers a CDP endpoint nor falls back to the extension bridge. When
   the standalone executor (Playwright) is not installed the route reports
   `headless_executor_not_installed` and refuses; it never borrows a session.
+  The route also narrows *which* actions exist: `browser_type_text`,
+  `browser_react`, `browser_active_tab`, `browser_get_media_state`,
+  `browser_play` and `browser_open_play_verify` are extension contracts
+  (`headless_action_unsupported`), so they are absent from the schemas, from
+  `tool_find` and from admission on route 1, and `browser_act` offers
+  click | fill | scroll | key | wait | select | hover there. Refusal happens
+  before execution, which matters for the media-verification tool: it probes
+  the extension and may launch a desktop browser, so route 1 must answer
+  first.
 - `/browser 4` (extension bridge): when exactly one browser is connected it is
   selected automatically; an explicit `browser_target` (Chrome/Edge) is
   advertised in the `browser_read`/`browser_act`/`browser_eval` schemas and
   kept. With several connected, nothing is invented and the Worker keeps its
-  own default selection.
+  own default selection. This route is the logged-in *extension* only: the
+  embedded desktop provider is a different transport, so it is excluded from
+  the advertised choices, from the automatic single-browser selection, from
+  capability availability (`extension_bridge_not_connected`) and from
+  dispatch, which states `provider=extension` instead of relying on a
+  browser name that both providers could share.
 - `/browser 3` (Brave `web_search` + `web_fetch`) is unchanged.
 
 The route is read when each model payload is assembled, not when the tool view

@@ -755,7 +755,12 @@ class CapabilityBroker(ManualDesktopBroker):
             raise CapabilityBrokerError("device-control authorization is missing")
         action_args = dict(args or {})
         browser_target = str(action_args.pop("_browser_target", "") or action_args.get("browser_target") or "").strip()
+        # A route that fixes the transport states it explicitly: a target name
+        # alone also matches the other provider's browser of the same name.
+        declared_provider = str(action_args.pop("_browser_provider", "") or "").strip().casefold()
         requested_provider = browser_target.casefold() if browser_target.casefold() in {"embedded", "extension"} else ""
+        if not requested_provider and declared_provider in {"embedded", "extension"}:
+            requested_provider = declared_provider
         registration, worker_token = self._select(
             capability_kind,
             action=action,

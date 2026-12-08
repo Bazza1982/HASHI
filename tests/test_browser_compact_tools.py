@@ -47,7 +47,10 @@ class _CapabilityFacade:
         return "page text"
 
 
-def _registry(tmp_path, *, source: str = "", browsers=(), facade=None):
+def _registry(
+    tmp_path, *, source: str = "", browsers=(), facade=None,
+    real_availability: bool = False,
+):
     audit_context = {"request_source": source}
     if facade is not None:
         audit_context["_runtime"] = SimpleNamespace(orchestrator=facade)
@@ -60,8 +63,10 @@ def _registry(tmp_path, *, source: str = "", browsers=(), facade=None):
         audit_context=audit_context,
     )
     # A real Worker facade is not available in a unit test; availability is a
-    # separate concern already covered by the device-capability suite.
-    registry.tool_availability = lambda name: {"available": True}
+    # separate concern already covered by the device-capability suite. A route
+    # rule that lives in availability must be exercised for real.
+    if not real_availability:
+        registry.tool_availability = lambda name: {"available": True}
     if facade is None:
         # No Worker facade in the plain unit cases: the catalogue is stubbed.
         registry._capability_status_snapshot = lambda: {
@@ -71,11 +76,14 @@ def _registry(tmp_path, *, source: str = "", browsers=(), facade=None):
     return registry
 
 
-def _browser_row(browser_id: str, name: str = "Chrome") -> dict:
+def _browser_row(
+    browser_id: str, name: str = "Chrome", provider: str = "extension"
+) -> dict:
     return {
         "capability_kind": "browser_control",
         "browser_id": browser_id,
         "browser_name": name,
+        "provider_id": provider,
         "supported_actions": ["get_text", "click", "evaluate", "screenshot"],
         "expires_at": time.time() + 120,
     }
@@ -589,3 +597,359 @@ def test_a_turn_without_a_route_does_not_gain_the_compact_tools(tmp_path):
     view.audit_context = {**registry.audit_context, "request_source": "browser:brave"}
     names = {item["function"]["name"] for item in view.get_tool_definitions()}
     assert not set(COMPACT_BROWSER_TOOLS) & names
+
+
+# -- /browser 1 publishes only the actions its executor can run -------------
+#
+# The isolated executor drives Playwright itself: it has no extension, so
+# rich-editor typing, the user's own tab and media playback do not exist on
+# this route. Advertising them is what made a first turn recommend 'type' and
+# answer "requires the extension" -- and what kept them discoverable.
+
+_EXTENSION_ONLY_TOOLS = (
+    "browser_type_text",
+    "browser_react",
+    "browser_active_tab",
+    "browser_get_media_state",
+    "browser_play",
+    "browser_open_play_verify",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", _EXTENSION_ONLY_TOOLS)
+async def test_route_one_refuses_what_only_the_extension_can_run(
+    tool_name, tmp_path, monkeypatch
+):
+    from tools import registry as registry_module
+
+    monkeypatch.setattr(registry_module, "_standalone_headless_ready", lambda: True)
+    facade = _CapabilityFacade([_browser_row("chrome-main")])
+    registry = _registry(
+        tmp_path,
+        source="browser:headless",
+        facade=facade,
+        real_availability=True,
+    )
+    availability = registry.tool_availability(tool_name)
+    assert availability["available"] is False
+    assert availability["reason"] == "headless_action_unsupported"
+
+    arguments = {"url": "https://example.test"}
+    if tool_name == "browser_open_play_verify":
+        arguments["expected_title"] = "Example"
+    result = await registry.execute(tool_name, arguments)
+    assert result.is_error is True
+    assert result.details["reason"] == "headless_action_unsupported"
+    assert facade.calls == [], "an extension-only action reached the browser worker"
+
+
+@pytest.mark.asyncio
+async def test_route_one_still_runs_what_it_can(tmp_path, monkeypatch):
+    from tools import registry as registry_module
+
+    seen: dict = {}
+
+    async def fake(args):
+        seen.update(args)
+        return "page text"
+
+    monkeypatch.setattr(browser_module, "execute_browser_click", fake)
+    monkeypatch.setattr(registry_module, "_standalone_headless_ready", lambda: True)
+    registry = _registry(
+        tmp_path,
+        source="browser:headless",
+        facade=_CapabilityFacade([_browser_row("chrome-main")]),
+        real_availability=True,
+    )
+    assert registry.tool_availability("browser_click")["available"] is True
+    result = await registry.execute(
+        "browser_click", {"url": "https://example.test", "selector": "#go"}
+    )
+    assert result.output == "page text"
+    assert seen["_route_headless"] is True
+
+
+def test_route_one_offers_only_the_actions_it_can_run(tmp_path, monkeypatch):
+    from tools import registry as registry_module
+
+    monkeypatch.setattr(registry_module, "_standalone_headless_ready", lambda: True)
+    registry = _registry(
+        tmp_path,
+        source="browser:headless",
+        facade=_CapabilityFacade([]),
+        real_availability=True,
+    )
+    definitions = _definitions(registry)
+    properties = definitions["browser_act"]["function"]["parameters"]["properties"]
+    assert properties["action"]["enum"] == [
+        "click",
+        "fill",
+        "scroll",
+        "key",
+        "wait",
+        "select",
+        "hover",
+    ]
+    assert "type" not in properties["action"]["enum"]
+    # Discovery agrees with the schema: nothing extension-only is offered.
+    assert not set(_EXTENSION_ONLY_TOOLS) & set(definitions)
+    assert "browser_click" in definitions
+
+
+@pytest.mark.asyncio
+async def test_the_media_verification_refuses_before_it_probes_the_extension(
+    monkeypatch,
+):
+    probed: list = []
+
+    async def fake_wait(timeout_s):
+        probed.append(timeout_s)
+        return {"connected": False}
+
+    monkeypatch.setattr(
+        browser_module, "_wait_for_extension_connection", fake_wait
+    )
+    refusal = await browser_module.execute_browser_open_play_verify(
+        {
+            "url": "https://example.test/clip.mp4",
+            "expected_title": "Example",
+            "_route_headless": True,
+        }
+    )
+    assert refusal.startswith("Error:")
+    assert "extension" in refusal
+    assert probed == [], "route 1 probed the extension before refusing"
+
+    branch = await browser_module.execute_browser_open_play_verify(
+        {
+            "url": "https://example.test/clip.mp4",
+            "expected_title": "Example",
+            "_bound_browser_worker": True,
+        }
+    )
+    assert probed, "the extension route stopped probing the bridge"
+    assert "disconnected" in branch
+
+
+# -- /browser 4 is the extension provider, never the embedded worker --------
+
+
+def test_route_four_does_not_advertise_the_embedded_worker(tmp_path):
+    embedded_only = _registry(
+        tmp_path,
+        source="browser:extension",
+        browsers=[_browser_row("embed-1", provider="embedded")],
+    )
+    description = _definitions(embedded_only)["browser_read"]["function"][
+        "description"
+    ]
+    assert "Connected browser choices" not in description
+    assert "embed-1" not in description
+
+    with_extension = _registry(
+        tmp_path,
+        source="browser:extension",
+        browsers=[_browser_row("chrome-main")],
+    )
+    assert "chrome-main" in _definitions(with_extension)["browser_read"][
+        "function"
+    ]["description"]
+
+
+@pytest.mark.asyncio
+async def test_route_four_auto_selects_the_single_extension(tmp_path):
+    facade = _CapabilityFacade(
+        [
+            _browser_row("embed-1", provider="embedded"),
+            _browser_row("chrome-main"),
+        ]
+    )
+    registry = _registry(tmp_path, source="browser:extension", facade=facade)
+    await registry.execute("browser_read", {"url": "https://example.test"})
+    payload = facade.calls[0][2]
+    assert payload["_browser_target"] == "chrome-main"
+    assert payload["_browser_provider"] == "extension"
+
+
+@pytest.mark.asyncio
+async def test_route_four_states_the_extension_for_an_explicit_choice(tmp_path):
+    facade = _CapabilityFacade(
+        [_browser_row("chrome-main"), _browser_row("edge-work", "Edge")]
+    )
+    registry = _registry(tmp_path, source="browser:extension", facade=facade)
+    await registry.execute(
+        "browser_read",
+        _model_arguments(
+            "browser_read", url="https://example.test", browser_target="edge-work"
+        ),
+    )
+    payload = facade.calls[0][2]
+    assert payload["_browser_target"] == "edge-work"
+    assert payload["_browser_provider"] == "extension"
+
+
+@pytest.mark.asyncio
+async def test_route_four_refuses_when_only_the_embedded_worker_is_connected(
+    tmp_path,
+):
+    facade = _CapabilityFacade([_browser_row("embed-1", provider="embedded")])
+    registry = _registry(
+        tmp_path,
+        source="browser:extension",
+        facade=facade,
+        real_availability=True,
+    )
+    availability = registry.tool_availability("browser_read")
+    assert availability["available"] is False
+    assert availability["reason"] == "extension_bridge_not_connected"
+
+    result = await registry.execute("browser_read", {"url": "https://example.test"})
+    assert result.is_error is True
+    assert facade.calls == [], "the embedded worker stood in for the extension"
+
+
+@pytest.mark.asyncio
+async def test_a_declared_extension_route_never_selects_the_embedded_provider(
+    tmp_path,
+):
+    from orchestrator.capability_broker import (
+        CapabilityBroker,
+        CapabilityRegistration,
+        CapabilityUnavailableError,
+    )
+
+    broker = CapabilityBroker(
+        SimpleNamespace(
+            global_cfg=SimpleNamespace(instance_id="MSI"),
+            paths=SimpleNamespace(bridge_home=tmp_path, instance_id="MSI"),
+        )
+    )
+
+    def register(capability_id: str, provider: str) -> CapabilityRegistration:
+        registration = CapabilityRegistration(
+            capability_id,
+            "browser_control",
+            "MSI",
+            "device-a",
+            "user-a",
+            "windows",
+            "http",
+            "http://127.0.0.1:19111",
+            1,
+            ("get_text",),
+            123,
+            "generation-a",
+            "key-a",
+            time.time(),
+            time.time() + 60,
+            browser_id="chrome-main",
+            browser_name="Chrome",
+            provider_id=provider,
+        )
+        broker._records[registration.capability_id] = (registration, "private")
+        return registration
+
+    register("cap-embedded", "embedded")
+
+    async def transport(registration, token, payload, timeout):
+        return {
+            "ok": True,
+            "identity": payload["identity"],
+            "worker_generation": registration.worker_generation,
+            "result": "page text",
+        }
+
+    broker.set_transport_for_testing(transport)
+    with pytest.raises(CapabilityUnavailableError):
+        await broker.invoke(
+            "browser_control",
+            "get_text",
+            {"_browser_provider": "extension"},
+            agent_id="agent-a",
+            task_id="task-a",
+        )
+
+    register("cap-external", "extension")
+    result = await broker.invoke(
+        "browser_control",
+        "get_text",
+        {"_browser_provider": "extension"},
+        agent_id="agent-a",
+        task_id="task-a",
+    )
+    assert result == "page text"
+
+
+@pytest.mark.asyncio
+async def test_route_four_carries_the_extension_through_the_cli_gateway(
+    tmp_path, monkeypatch
+):
+    from tools import registry as registry_module
+
+    seen: dict = {}
+
+    class _Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, limit=-1):
+            return b'{"output": "page text", "is_error": false}'
+
+    def fake_urlopen(request, timeout=None):
+        seen["body"] = json.loads(request.data.decode("utf-8"))
+        return _Response()
+
+    monkeypatch.setattr(registry_module.urllib_request, "urlopen", fake_urlopen)
+    registry = ToolRegistry(
+        allowed_tools=["*"],
+        access_root=tmp_path,
+        workspace_dir=tmp_path,
+        secrets={},
+        audit_context={
+            "request_source": "browser:extension",
+            "browser_gateway_proxy": {
+                "url": "http://127.0.0.1:9/browser-tool",
+                "token": "t",
+            },
+        },
+    )
+    registry.tool_availability = lambda name: {"available": True}
+    result = await registry.execute("browser_read", {"url": "https://example.test"})
+    assert result.output == "page text"
+    assert seen["body"]["arguments"]["_browser_provider"] == "extension"
+
+
+@pytest.mark.asyncio
+async def test_the_transport_marker_never_reaches_the_extension_bridge(monkeypatch):
+    from tools import browser_extension_bridge as bridge_module
+
+    sent: dict = {}
+
+    monkeypatch.setattr(bridge_module, "bridge_available", lambda **kwargs: True)
+    monkeypatch.setattr(
+        bridge_module,
+        "ensure_bridge_session",
+        lambda **kwargs: {
+            "session": {"session_id": "s-1"},
+            "extension_meta": {"actions": ["get_text"]},
+        },
+    )
+
+    def fake_send(action, args, **kwargs):
+        sent.update(args)
+        return {"ok": True, "output": "page text"}
+
+    monkeypatch.setattr(bridge_module, "send_bridge_command", fake_send)
+    monkeypatch.setattr(
+        bridge_module, "project_browser_audit_metadata", lambda audit: {}
+    )
+    output = await browser_module._maybe_execute_extension_bridge(
+        "get_text",
+        {"url": "https://example.test", "_browser_provider": "extension"},
+    )
+    assert output == "page text"
+    assert "_browser_provider" not in sent
