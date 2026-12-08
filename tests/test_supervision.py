@@ -690,6 +690,40 @@ def test_a_managed_instance_keeps_working_while_the_administrator_is_offline(tmp
         assert beta.service.unmanage()["role"] == ROLE_STANDALONE
 
 
+def test_report_http_receipts_distinguish_delivered_queued_and_unconfirmed(tmp_path):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        route = beta.endpoint + "/api/v1/supervision/report"
+
+        status, delivered = _http(
+            "POST", route, {"kind": "event", "payload": {"event": "agent.started"}}, owner="beta",
+        )
+        assert status == 200 and delivered["ok"] is True and delivered["queued"] is False
+        assert beta.store.load("beta")["queue"] == []
+        received = alpha.store.load("alpha")["received"]
+        assert [entry["label"] for entry in received] == ["agent.started"]
+
+        alpha.stop()
+        status, queued = _http(
+            "POST", route, {"kind": "event", "payload": {"event": "task.completed"}}, owner="beta",
+        )
+        assert status == 200 and queued["ok"] is True and queued["queued"] is True
+        assert queued["queued_count"] == 1
+        assert [entry["report_id"] for entry in beta.store.load("beta")["queue"]] == [queued["report_id"]]
+
+        beta.switches(supervision=False)
+        prior_queue = beta.store.load("beta")["queue"]
+        status, rejected = _http(
+            "POST", route, {"kind": "event", "payload": {"event": "task.failed"}}, owner="beta",
+        )
+        assert status == 502
+        assert rejected["ok"] is False and rejected["error"] == "report_not_queued"
+        assert beta.store.load("beta")["queue"] == prior_queue
+        assert alpha.store.load("alpha")["received"] == received
+
+
 def test_offline_reports_keep_fractional_occurrence_times_over_http(tmp_path, monkeypatch):
     with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
         _pair(alpha, beta)

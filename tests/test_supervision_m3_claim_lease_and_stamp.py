@@ -116,8 +116,9 @@ def test_a_late_offline_report_is_not_registered_under_the_new_pairing(managed, 
         raise SupervisionError("peer_unreachable", "offline", status=502)
 
     monkeypatch.setattr(transport, "post_json", change_pairing_then_fail)
-    receipt = service.report("event", {"event": "agent.started"})
-    assert receipt["queued"] is False
+    with pytest.raises(SupervisionError) as excinfo:
+        service.report("event", {"event": "agent.started"})
+    assert excinfo.value.code == "report_not_queued"
     assert queued(store) == []
 
 

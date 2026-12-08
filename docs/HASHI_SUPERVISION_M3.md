@@ -39,10 +39,16 @@ authorised `snippet` and nothing else from the body.
 
 ## Bounded offline queue
 
-`report()` sends the filtered payload. When the Administrator is unreachable
-(`peer_unreachable`), the report is **not** lost and the caller is **not**
-failed: it is appended to a local queue held in the Supervision document and the
-call returns `{"ok": true, "queued": true, "queued_count": N, "level": "l3"}`.
+`POST /api/v1/supervision/report` returns one of these receipts for the filtered report.
+
+| Outcome | HTTP status and receipt |
+|---|---|
+| The Administrator accepted the report | `200`, `ok: true`, `queued: false` |
+| The Managed instance saved the report for offline delivery | `200`, `ok: true`, `queued: true`, `queued_count` with the current queue size |
+| Delivery is unconfirmed and the local queue refused the report | `502`, `ok: false`, `error: "report_not_queued"` |
+
+The third outcome covers disabled Supervision, a changed pairing or a lower
+reporting level when the local queue is checked after a failed connection.
 
 The queue only ever stores the filtered, redacted form, and it is bounded twice:
 

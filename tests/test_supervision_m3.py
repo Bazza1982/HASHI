@@ -285,15 +285,15 @@ def test_switching_supervision_off_clears_the_queue(managed) -> None:
     assert queued(store) == []
 
 
-def test_a_report_queued_while_switched_off_is_not_kept(managed) -> None:
+def test_an_offline_report_is_refused_when_queueing_is_disabled(managed) -> None:
     store, service, transport = managed
     service.set_switches({"supervision": False})
     transport.failure = offline()
 
-    receipt = service.report("event", {"tokens": 1})
+    with pytest.raises(SupervisionError) as excinfo:
+        service.report("event", {"tokens": 1})
 
-    assert receipt["queued"] is False
-    assert receipt["queued_count"] == 0
+    assert (excinfo.value.status, excinfo.value.code) == (502, "report_not_queued")
     assert queued(store) == []
 
 

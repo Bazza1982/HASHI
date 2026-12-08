@@ -2387,8 +2387,7 @@ class SupervisionService:
                 endpoint + PEER_REPORT, body, token=token, timeout=REPORT_TIMEOUT_SECONDS
             )
         except SupervisionError as exc:
-            # The administrator is offline: hold the filtered report in the
-            # bounded queue instead of losing it or failing the caller's turn.
+            # Try the bounded local queue when the peer cannot confirm delivery.
             if exc.code != "peer_unreachable":
                 raise
             depth = self._queue_report(
@@ -2403,9 +2402,15 @@ class SupervisionService:
                 origin_stamp=origin_stamp,
                 occurred_at=occurred_at,
             )
+            if depth == 0:
+                raise SupervisionError(
+                    "report_not_queued",
+                    "Delivery could not be confirmed and the local queue did not accept the report.",
+                    status=502,
+                ) from exc
             return {
                 "ok": True,
-                "queued": depth > 0,
+                "queued": True,
                 "kind": kind,
                 "report_id": report_id,
                 "level": level,
