@@ -412,6 +412,7 @@ def queue_entry(
     payload: Mapping[str, Any],
     level: str,
     now: float,
+    allow_snippet: bool = False,
 ) -> dict[str, Any]:
     """The only shape a queued report takes: already filtered, already redacted.
 
@@ -427,7 +428,10 @@ def queue_entry(
         "level": normalise_level(level),
         "occurred_at_epoch": occurred,
         "sent_at_epoch": occurred,
-        "payload": filter_payload(kind, payload, level),
+        # The queued copy is projected exactly like the online one: re-filtering
+        # without the administrator's snippet authorisation silently drops a snippet
+        # that was allowed to travel while the peer was still reachable.
+        "payload": filter_payload(kind, payload, level, allow_snippet=allow_snippet),
     }
 def normalise_queue(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):

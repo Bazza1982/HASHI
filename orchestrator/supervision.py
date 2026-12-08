@@ -2332,7 +2332,13 @@ class SupervisionService:
             # bounded queue instead of losing it or failing the caller's turn.
             if exc.code != "peer_unreachable":
                 raise
-            depth = self._queue_report(kind, report_id, payload_value, level)
+            depth = self._queue_report(
+                kind,
+                report_id,
+                payload_value,
+                level,
+                allow_snippet=bool(doc.get("snippets")),
+            )
             return {
                 "ok": True,
                 "queued": True,
@@ -2410,7 +2416,12 @@ class SupervisionService:
         return self.store.transaction(self.instance, mutate)
 
     def _queue_report(
-        self, kind: str, report_id: str, payload: Mapping[str, Any], level: str
+        self,
+        kind: str,
+        report_id: str,
+        payload: Mapping[str, Any],
+        level: str,
+        allow_snippet: bool = False,
     ) -> int:
         """Hold one already-filtered report; the queue only ever sees that form."""
 
