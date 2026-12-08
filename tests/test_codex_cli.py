@@ -1716,6 +1716,10 @@ def test_codex_oneway_notice_empty_completion_reports_the_completion_fact(
     assert response.is_success is False
     assert response.error_code == "PROVIDER_EMPTY_RESPONSE"
     assert response.stream_metadata["completion_without_content"] is True
+    # An authoritative completion is not an upstream HTTP error, so the
+    # recorded provider failure must not claim a status either.
+    assert response.http_status is None
+    assert response.tool_call_count == 0
 
 
 def test_codex_upstream_502_never_claims_an_authoritative_empty_completion(

@@ -6296,6 +6296,9 @@ async def test_oneway_silent_completion_settles_without_error_or_bubble():
             "source": "text",
             "summary": "Test",
             "oneway_silent_completion": True,
+            "error_retryable": False,
+            "tool_call_count": 0,
+            "side_effects_possible": False,
         }
     ]
 
@@ -6334,3 +6337,76 @@ def test_oneway_silent_completion_keeps_two_way_and_real_failures_failing():
     assert (
         runtime_pipeline.oneway_silent_completion_response(no_reply, delivered) is None
     )
+
+
+
+@pytest.mark.asyncio
+async def test_oneway_silent_completion_keeps_observed_tool_evidence(tmp_path):
+    """A notice that ran Tools keeps its counts in the terminal diagnostics."""
+
+    from adapters.base import BackendResponse
+
+    runtime = _runtime()
+    runtime.canonical_audit = CanonicalAuditStore(
+        tmp_path,
+        instance_id="HASHI1",
+        agent_id="zelda",
+    )
+    item = _item(request_metadata={"_hchat_context": {"reply_policy": "no_reply"}})
+    response = BackendResponse(
+        text="",
+        duration_ms=1,
+        is_success=False,
+        error="Codex CLI completed without a final assistant message.",
+        error_code="PROVIDER_EMPTY_RESPONSE",
+        # The adapter reports no upstream status for an authoritative
+        # completion; only a real error event reports one.
+        http_status=None,
+        tool_call_count=2,
+        side_effects_possible=True,
+        stream_metadata={"completion_without_content": True},
+    )
+
+    runtime_pipeline.log_backend_finished(
+        runtime,
+        item,
+        response,
+        backend_elapsed_s=0.1,
+        final_prompt="final prompt",
+    )
+    events = runtime.canonical_audit.read_events(
+        {
+            "allow_raw_audit": True,
+            "actor": "test-auditor",
+            "purpose": "verify the provider record of a silent completion",
+        }
+    )
+    provider_records = [
+        event["payload"]
+        for event in events
+        if event["event_type"] == "provider_response"
+    ]
+    assert provider_records, "the provider response must still be recorded"
+    assert all(record.get("http_status") is None for record in provider_records)
+
+    settled = runtime_pipeline.oneway_silent_completion_response(item, response)
+    assert settled is not None
+    assert settled.tool_call_count == 2
+    assert settled.side_effects_possible is True
+
+    await runtime_pipeline.handle_oneway_silent_completion(runtime, item, settled)
+
+    payload = runtime.listener_payloads[-1]
+    assert payload["oneway_silent_completion"] is True
+    assert payload["tool_call_count"] == 2
+    assert payload["side_effects_possible"] is True
+
+    projection = runtime_debug_reporting.persist_terminal_diagnostic(
+        runtime, item.request_id, payload
+    )
+    assert projection is not None
+    saved = json.loads(projection.read_text(encoding="utf-8"))
+    assert saved["terminal"]["state"] == "completed"
+    assert saved["effects"]["tool_call_count"] == 2
+    assert saved["effects"]["side_effects_possible"] is True
+    assert saved["safe_retry_evidence"]["status"] == "not_applicable"

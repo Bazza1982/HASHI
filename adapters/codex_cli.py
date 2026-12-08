@@ -1912,7 +1912,13 @@ class CodexCLIAdapter(BaseBackend):
                         ),
                         code="PROVIDER_EMPTY_RESPONSE",
                         retryable=True,
-                        http_status=502,
+                        # An authoritative completion is not an
+                        # upstream HTTP error: only a real error
+                        # event may report a status, so a silent
+                        # one-way completion records none.
+                        http_status=(
+                            None if completion_without_content else 502
+                        ),
                         description=(
                             "Codex completed without deliverable assistant content."
                         ),

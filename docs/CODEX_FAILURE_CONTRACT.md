@@ -68,7 +68,9 @@ missing interval could contain an unobserved command or file mutation.
 An `exit 0` (or `turn.completed`) run that produced no assistant text and no
 error event is reported as `PROVIDER_EMPTY_RESPONSE` carrying
 `stream_metadata.completion_without_content=true`.  The adapter records that
-fact instead of inventing an upstream HTTP status.  A `turn.failed`/`error`
+fact instead of inventing an upstream HTTP status: the recorded provider
+failure carries no `http_status`, while a real error event keeps its own.
+A `turn.failed`/`error`
 event, a nonzero exit without a terminal event, or a completion with no terminal
 event keeps its own code and carries no marker.
 
@@ -77,7 +79,9 @@ The runtime decides what the fact means:
 - A one-way HChat notice (`_hchat_context.reply_policy = "no_reply"`) told the
   model not to answer, so an authoritative empty completion settles as a
   **silent completion**: the Run completes, no chat message is published, and no
-  automatic fault report is scheduled.
+  automatic fault report is scheduled. The settlement still forwards the
+  provider's `tool_call_count` and `side_effects_possible`, so a notice that
+  ran Tools keeps that evidence in its terminal diagnostics.
 - Every other empty completion stays `PROVIDER_EMPTY_RESPONSE`, and every real
   upstream failure keeps its own code (for example `PROVIDER_SERVER_ERROR` with
   `http_status=502`), whether or not the request was one-way.

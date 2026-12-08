@@ -3811,6 +3811,10 @@ async def handle_oneway_silent_completion(runtime, item, response) -> None:
             # The notice asked for no answer; keep the Run terminal state
             # successful without publishing a bubble or a fault report.
             "oneway_silent_completion": True,
+            # Staying silent must not erase what the turn actually did:
+            # a one-way notice can still run Tools, so carry the
+            # provider's own counts into the terminal diagnostics.
+            **backend_diagnostic_fields(response),
         },
     )
 
