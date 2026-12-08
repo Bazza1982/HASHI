@@ -2081,9 +2081,19 @@ class FlexibleBackendManager:
             slot_id = hashlib.sha256(name.encode("utf-8")).hexdigest()
             if bound_slot_id and slot_id != bound_slot_id:
                 continue
-            api_key = self.secrets.get(name)
+            # A supervised value shadows only its own slot, so the user's
+            # own key stays in the file and comes back when the instance is
+            # unmanaged.
+            from orchestrator.supervision_credentials import managed_value
+
+            api_key, supervised = managed_value(self.secrets, name)
             if api_key:
-                self.logger.info("Resolved API key for %s via '%s'", provider_id or engine, name)
+                self.logger.info(
+                    "Resolved API key for %s via '%s'%s",
+                    provider_id or engine,
+                    name,
+                    " (supervised)" if supervised else "",
+                )
                 return api_key, slot_id
         if bound_slot_id:
             raise ValueError("The original credential for this batch is unavailable. "

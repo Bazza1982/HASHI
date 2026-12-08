@@ -18,9 +18,11 @@ Deliberate limits (PIT):
   and the Managed instance accepts only ``apply`` / ``unpair``. No read, admin,
   Workbench or HChat route accepts the peer credential, so a peer token cannot
   read anything back.
-* The managed configuration overlay is a separate document. Dispatch never
-  writes the instance's own model/Agent configuration, so unmanaging — or a bad
-  dispatch — cannot damage user data. That is the "zero coupling" red line.
+* The managed configuration overlay is a separate document. A dispatch that
+  validates writes through the entries the runtime reads, and is rolled back
+  (the rollback result is reported) when any section fails; unmanaging clears
+  only Supervision state and supervised credential slots, so the user's own
+  configuration and keys survive. That is the "zero coupling" red line.
 * Anti-replay is one monotonic ``policy_version`` plus a unique ``command_id``
   per dispatch, with a bounded window of already applied commands.
 * Every route lives on the existing Backend API listener. Peer routes add no
@@ -147,19 +149,18 @@ def _name(value: Any, field: str) -> str:
     return text
 
 
-def _private_host(host: str) -> bool:
-    """Loopback, link-local, RFC1918 and private-use names only."""
+def _loopback_host(host: str) -> bool:
+    """True only for loopback, the one destination that never leaves the machine."""
 
     name = str(host or "").strip().strip("[]").casefold()
     if not name:
         return False
-    if name == "localhost" or name.endswith((".local", ".lan", ".internal", ".home")):
+    if name == "localhost":
         return True
     try:
-        address = ipaddress.ip_address(name)
+        return bool(ipaddress.ip_address(name).is_loopback)
     except ValueError:
         return False
-    return bool(address.is_private or address.is_loopback or address.is_link_local)
 
 
 def _endpoint(
@@ -168,13 +169,15 @@ def _endpoint(
     field: str = "endpoint",
     allow_empty: bool = False,
     trusted: tuple[str, ...] | list[str] = (),
+    authorise: bool = False,
 ) -> str:
-    """A peer origin that may not leak the pairing token over plaintext.
+    """A peer origin that may carry the pairing credential and dispatched keys.
 
-    The pairing credential and any dispatched API key travel to this origin, so
-    a public host must be ``https``; plaintext HTTP is accepted only on
-    loopback/private LAN addresses, which is the v1.0 LAN/VPN/tunnel scope. When
-    the instance declares trusted endpoints, nothing outside that list is used.
+    Nothing sensitive travels in the clear: plaintext HTTP is accepted only on
+    loopback, where no packet leaves the machine. A remote origin must be
+    ``https`` and, when ``authorise`` is set (pairing, dispatch, reports),
+    explicitly listed in this instance's ``trusted_endpoints``. An empty list
+    authorises nothing, so a real pairing cannot lean on an implied LAN trust.
     """
 
     text = str(value or "").strip().rstrip("/")
@@ -189,11 +192,12 @@ def _endpoint(
     parts = urlsplit(text)
     if parts.username or parts.password:
         raise SupervisionError("invalid_field", f"{field} must not carry credentials")
-    if parts.scheme != "https" and not _private_host(parts.hostname or ""):
+    local = _loopback_host(parts.hostname or "")
+    if parts.scheme != "https" and not local:
         raise SupervisionError(
             "insecure_endpoint",
-            f"{field} must use https for a public host; plaintext HTTP would send the "
-            "pairing credential and dispatched API keys in the clear",
+            f"{field} must use https: plaintext HTTP would send the pairing "
+            "credential and dispatched API keys in the clear",
             status=400,
         )
     if trusted:
@@ -204,6 +208,13 @@ def _endpoint(
                 f"{field} is not one of this instance's trusted endpoints",
                 status=403,
             )
+    elif authorise and not local:
+        raise SupervisionError(
+            "endpoint_not_authorized",
+            f"{field} is not an authorised channel: list the peer origin in "
+            "trusted_endpoints before pairing, dispatching or reporting",
+            status=403,
+        )
     return text
 
 
@@ -402,6 +413,13 @@ def _default_credentials() -> dict[str, Any]:
     return {"version": 1, "managed": True, "self": {}, "peers": {}}
 
 
+def _clear_credentials(document: ConfigDocument) -> None:
+    """Forget both sides of every pairing; supervised slots live elsewhere."""
+
+    document["self"] = {}
+    document["peers"] = {}
+
+
 # ---- storage --------------------------------------------------------------
 
 
@@ -499,6 +517,29 @@ class SupervisionStore:
         except OSError:  # pragma: no cover - Windows ACLs are set by the publisher
             pass
 
+    def update_credentials(self, mutate: Callable[[ConfigDocument], Any]) -> Any:
+        """Compare-and-swap on the credential document, outside any state transaction.
+
+        The credential is a second document. Writing it from inside a state
+        transaction lets a retried (conflicted) attempt leave a credential for
+        a row that was never published, so every writer publishes it here, once
+        the state is committed.
+        """
+
+        for _attempt in range(self.ATTEMPTS):
+            document = self.load_credentials()
+            result = mutate(document)
+            try:
+                self.save_credentials(document)
+            except ConfigConflictError:
+                continue
+            return result
+        raise SupervisionError(
+            "state_conflict",
+            "the Supervision credential document kept changing; retry the operation",
+            status=409,
+        )
+
     def credential_token(self, instance: str) -> str:
         return str((self.load_credentials().get("peers", {}).get(instance) or {}).get("token") or "")
 
@@ -512,6 +553,18 @@ def store_for(global_config: Any) -> SupervisionStore:
         config_path = getattr(global_config, "config_path", None)
         home = Path(config_path).parent if config_path is not None else Path.cwd()
     return SupervisionStore(Path(home) / "state")
+
+
+def _unpaired_state(document: ConfigDocument) -> dict[str, Any]:
+    """Undo a managed pairing whose credential could not be stored."""
+
+    document["role"] = ROLE_STANDALONE
+    document["administrator"] = None
+    document["overlay"] = {}
+    document["policy_version"] = 0
+    document["seen_commands"] = []
+    document["last_apply"] = None
+    return {"ok": True, "role": ROLE_STANDALONE}
 
 
 def instance_name(global_config: Any) -> str:
@@ -757,7 +810,9 @@ class SupervisionService:
                 status=409,
             )
         # The invitation is a credential: never post it to an untrusted origin.
-        origin = _endpoint(endpoint, field="endpoint", trusted=self._trusted(doc))
+        origin = _endpoint(
+            endpoint, field="endpoint", trusted=self._trusted(doc), authorise=True
+        )
         invitation = str(code or "").strip()
         if not invitation:
             raise SupervisionError("invalid_field", "code is required")
@@ -778,9 +833,19 @@ class SupervisionService:
             raise SupervisionError(
                 "pairing_rejected", "the administrator returned no credential", status=502
             )
+        administrator_name = str(payload.get("administrator") or "").strip()
+        if not administrator_name:
+            # The token alone proves possession; the name is what every later
+            # report and receipt is attributed to, so a nameless administrator
+            # is not a verifiable peer.
+            raise SupervisionError(
+                "peer_identity_mismatch",
+                "the administrator did not name itself; the pairing is not attributable",
+                status=502,
+            )
         now = self._clock()
         administrator = {
-            "instance": str(payload.get("administrator") or ""),
+            "instance": administrator_name,
             "endpoint": origin,
             "paired_at": _iso(now),
             "policy_version": int(payload.get("policy_version") or 0),
@@ -791,14 +856,6 @@ class SupervisionService:
                 raise SupervisionError(
                     "already_paired", "this instance is already paired", status=409
                 )
-            credentials = self.store.load_credentials()
-            credentials["self"] = {
-                "instance": self.instance,
-                "token": token,  # the same token on every retry
-                "managed": True,
-                "paired_at": _iso(now),
-            }
-            self.store.save_credentials(credentials)
             document["role"] = ROLE_MANAGED
             document["administrator"] = administrator
             document["overlay"] = {}
@@ -806,7 +863,31 @@ class SupervisionService:
             document["seen_commands"] = []
             return {"ok": True, "role": ROLE_MANAGED, "administrator": dict(administrator)}
 
-        return self.store.transaction(self.instance, mutate)
+        result = self.store.transaction(self.instance, mutate)
+        try:
+            self.store.update_credentials(
+                lambda document: document.__setitem__(
+                    "self",
+                    {
+                        "instance": self.instance,
+                        "token": token,
+                        "managed": True,
+                        "paired_at": _iso(now),
+                    },
+                )
+            )
+        except BaseException as exc:
+            # Half a pairing is worse than none: put the state back.
+            try:
+                self.store.transaction(self.instance, _unpaired_state)
+            except SupervisionError:
+                pass
+            raise SupervisionError(
+                "supervision_pairing_incomplete",
+                "the pairing credential could not be stored; this instance stayed Standalone",
+                status=500,
+            ) from exc
+        return result
 
     # -- administrator side: accept a managed instance --------------------
     def peer_pair_confirm(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -816,7 +897,10 @@ class SupervisionService:
         instance = _name(payload.get("instance"), "instance")
         probe = self._load()
         endpoint = _endpoint(
-            payload.get("endpoint"), allow_empty=True, trusted=self._trusted(probe)
+            payload.get("endpoint"),
+            allow_empty=True,
+            trusted=self._trusted(probe),
+            authorise=True,
         )
         now = self._clock()
         digest = _digest(code)
@@ -866,18 +950,49 @@ class SupervisionService:
             }
             if doc["role"] == ROLE_STANDALONE:
                 doc["role"] = ROLE_ADMINISTRATOR
-            credentials = self.store.load_credentials()
-            credentials.setdefault("peers", {})[instance] = {"token": token, "managed": True}
-            self.store.save_credentials(credentials)
             return {
                 "ok": True,
                 "administrator": self.instance,
                 "token": token,
                 "policy_version": int(doc["policy_version"]),
                 "switches": dict(doc["switches"]),
+                "invite": matched,
             }
 
-        return self.store.transaction(self.instance, mutate)
+        # Publish the credential only once the managed row exists, so a
+        # conflicted or retried transaction never leaves a credential for a
+        # pairing that never happened.
+        result = self.store.transaction(self.instance, mutate)
+        try:
+            self.store.update_credentials(
+                lambda document: document.setdefault("peers", {}).__setitem__(
+                    instance, {"token": token, "managed": True}
+                )
+            )
+        except BaseException as exc:
+            self._release_pairing(instance, str(result.get("invite") or ""))
+            raise SupervisionError(
+                "supervision_pairing_incomplete",
+                f"the credential for {instance} could not be stored; the pairing was released",
+                status=500,
+            ) from exc
+        result.pop("invite", None)
+        return result
+
+    def _release_pairing(self, instance: str, invite: str) -> None:
+        """Undo a pairing whose credential could not be stored."""
+
+        def mutate(document: ConfigDocument) -> None:
+            document["managed"].pop(instance, None)
+            record = document["invites"].get(invite) if invite else None
+            if isinstance(record, dict):
+                record["used_at"] = ""
+                record["instance"] = ""
+
+        try:
+            self.store.transaction(self.instance, mutate)
+        except SupervisionError:
+            pass  # the release is best effort; the caller reports the failure
 
     # -- administrator side: upstream reports ------------------------------
     def peer_report(self, token: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -914,9 +1029,6 @@ class SupervisionService:
                 return {"ok": True, "duplicate": True}
             if kind == "unpair":
                 doc["managed"].pop(instance, None)
-                credentials = self.store.load_credentials()
-                (credentials.get("peers") or {}).pop(instance, None)
-                self.store.save_credentials(credentials)
                 return {"ok": True, "duplicate": False, "unpaired": instance}
             clean = _filter_report(kind, payload.get("payload"))
             row["seen_reports"] = (seen + [report_id])[-MAX_SEEN_REPORTS:]
@@ -936,7 +1048,15 @@ class SupervisionService:
                 }
             return {"ok": True, "duplicate": False, "received": clean}
 
-        return self.store.transaction(self.instance, mutate)
+        result = self.store.transaction(self.instance, mutate)
+        if kind == "unpair":
+            try:
+                self.store.update_credentials(
+                    lambda document: (document.get("peers") or {}).pop(instance, None)
+                )
+            except SupervisionError:
+                pass
+        return {**result, "instance": self.instance}
 
     # -- managed side: inbound apply / unpair -----------------------------
     def peer_apply(self, token: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1014,9 +1134,17 @@ class SupervisionService:
                     "applied": applied,
                 }
 
-            return self.store.transaction(self.instance, mutate)
+            recorded = self.store.transaction(self.instance, mutate)
+            return {**recorded, "instance": self.instance}
         except BaseException as exc:
-            undo()
+            try:
+                undo()
+            except Exception as rollback:
+                raise SupervisionError(
+                    "rollback_incomplete",
+                    f"the configuration could not be rolled back: {rollback}",
+                    status=500,
+                ) from exc
             if isinstance(exc, SupervisionError) and exc.code != "state_conflict":
                 raise
             raise SupervisionError(
@@ -1031,7 +1159,13 @@ class SupervisionService:
             raise SupervisionError("not_managed", "this instance is not Managed", status=409)
         self._authenticate_self(self.store.load_credentials(), token)
         self.store.transaction(self.instance, self._detach)
-        return {"ok": True, "role": ROLE_STANDALONE, "unpaired": True}
+        self._release_credentials()
+        return {
+            "ok": True,
+            "role": ROLE_STANDALONE,
+            "unpaired": True,
+            "instance": self.instance,
+        }
 
     # -- administrator side: dispatch --------------------------------------
     def dispatch(self, changes: Any, instances: Any = None) -> dict[str, Any]:
@@ -1089,7 +1223,7 @@ class SupervisionService:
                     "message": "no pairing credential is stored for this instance",
                 }
             try:
-                endpoint = _endpoint(advertised, trusted=trusted)
+                endpoint = _endpoint(advertised, trusted=trusted, authorise=True)
             except SupervisionError as exc:
                 # The dispatched overlay can carry API keys: never post it to an
                 # origin this instance no longer trusts.
@@ -1110,6 +1244,19 @@ class SupervisionService:
                 # One unreachable instance never blocks the others.
                 return {"instance": name, "ok": False, "error": exc.code, "message": exc.message}
             if status == 200 and payload.get("ok"):
+                answered = str(payload.get("instance") or "")
+                if answered != name:
+                    # Holding a copy of the credential is not identity: the
+                    # responder must be the instance that was paired.
+                    return {
+                        "instance": name,
+                        "ok": False,
+                        "error": "peer_identity_mismatch",
+                        "message": (
+                            "the endpoint answered as "
+                            f"{answered or 'an unnamed instance'}, not {name}"
+                        ),
+                    }
                 return {
                     "instance": name,
                     "ok": True,
@@ -1166,16 +1313,21 @@ class SupervisionService:
                 raise SupervisionError(
                     "unknown_instance", f"{name} is not managed here", status=404
                 )
-            credentials = self.store.load_credentials()
-            token = str((credentials.get("peers", {}).get(name) or {}).get("token") or "")
             doc["managed"].pop(name, None)
-            (credentials.get("peers") or {}).pop(name, None)
-            self.store.save_credentials(credentials)
             removed["endpoint"] = str(row.get("endpoint") or "")
-            removed["token"] = token
             return {"ok": True, "instance": name, "notified": False, "user_data_touched": False}
 
+        credentials = self.store.load_credentials()
+        removed["token"] = str(
+            (credentials.get("peers", {}).get(name) or {}).get("token") or ""
+        )
         result = self.store.transaction(self.instance, mutate)
+        try:
+            self.store.update_credentials(
+                lambda document: (document.get("peers") or {}).pop(name, None)
+            )
+        except SupervisionError:
+            pass  # the row is gone, so a leftover token can never be used
         result["notified"] = self._notify_unpair(
             removed.get("endpoint", ""), removed.get("token", "")
         )
@@ -1207,6 +1359,13 @@ class SupervisionService:
                 token = str((peers.get(name) or {}).get("token") or "")
                 notified += self._notify_unpair(endpoints[name], token)
         self.store.transaction(self.instance, self._detach)
+        if not self._release_credentials():
+            raise SupervisionError(
+                "supervision_unmanage_incomplete",
+                "this instance is Standalone, but its pairing credential or a supervised "
+                "key could not be released; repeat the operation to finish the cleanup",
+                status=500,
+            )
         return {
             "ok": True,
             "role": ROLE_STANDALONE,
@@ -1226,11 +1385,23 @@ class SupervisionService:
         doc["policy_version"] = 0
         doc["seen_commands"] = []
         doc["last_apply"] = None
-        credentials = self.store.load_credentials()
-        credentials["self"] = {}
-        credentials["peers"] = {}
-        self.store.save_credentials(credentials)
         return {"ok": True, "role": ROLE_STANDALONE}
+
+    def _release_credentials(self) -> bool:
+        """Drop the pairing credential and every supervised secret slot."""
+
+        from orchestrator.supervision_apply import purge_managed_credentials
+
+        released = True
+        try:
+            self.store.update_credentials(_clear_credentials)
+        except SupervisionError:
+            released = False
+        try:
+            purge_managed_credentials(self.store.directory.parent, instance_id=self.instance)
+        except (OSError, ValueError):
+            released = False
+        return released
 
     def _notify_unpair(self, endpoint: str, token: str) -> bool:
         if not endpoint or not token:
@@ -1250,8 +1421,14 @@ class SupervisionService:
         self, endpoint: str, token: str, payload: Mapping[str, Any], *, url_path: str = PEER_REPORT
     ) -> bool:
         try:
+            # Best effort, but never to a channel this instance no longer
+            # authorises: the token would travel with the notice.
+            target = _endpoint(endpoint, authorise=True, trusted=self._trusted(self._load()))
+        except SupervisionError:
+            return False
+        try:
             status, reply = self.transport.post_json(
-                endpoint + url_path, payload, token=token, timeout=REPORT_TIMEOUT_SECONDS
+                target + url_path, payload, token=token, timeout=REPORT_TIMEOUT_SECONDS
             )
         except SupervisionError:
             return False
@@ -1267,6 +1444,12 @@ class SupervisionService:
         token = self.store.self_token()
         if not endpoint or not token:
             raise SupervisionError("not_paired", "no administrator endpoint is stored", status=409)
+        endpoint = _endpoint(
+            endpoint,
+            field="administrator.endpoint",
+            trusted=self._trusted(doc),
+            authorise=True,
+        )
         if kind not in REPORT_KINDS:
             raise SupervisionError("unsupported_report", f"report kind must be one of {list(REPORT_KINDS)}")
         report_id = "rep_" + secrets.token_hex(8)
@@ -1287,6 +1470,14 @@ class SupervisionService:
                 str(reply.get("error") or "report_rejected"),
                 str(reply.get("message") or "the administrator rejected the report"),
                 status=status if 400 <= status < 600 else 502,
+            )
+        expected = str(administrator.get("instance") or "")
+        answered = str(reply.get("instance") or "")
+        if expected and answered != expected:
+            raise SupervisionError(
+                "peer_identity_mismatch",
+                f"the administrator answered as {answered or 'an unnamed instance'}",
+                status=502,
             )
         return {"ok": True, "report_id": report_id, "kind": kind}
 

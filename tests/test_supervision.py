@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import socket
 import threading
 import urllib.error
@@ -774,13 +775,15 @@ def test_dispatch_writes_the_runtime_configuration_and_not_only_the_overlay(tmp_
         assert (selection or {}).get("provider") == "edge"
         assert (selection or {}).get("voice_name") == "zh-CN-A"
 
-        # The provider key secrets.json carries, resolved the way backends do.
+        # The supervised slot secrets.json carries; the user's slot is untouched.
         from orchestrator.config_json import read_config_json
         from orchestrator.flexible_backend_registry import get_secret_lookup_order
+        from orchestrator.supervision_credentials import managed_slot
 
         secrets = read_config_json(paths["secrets"])
         key = get_secret_lookup_order("openrouter", "")[0]
-        assert secrets[key] == "sk-managed"
+        assert secrets[managed_slot(key)] == "sk-managed"
+        assert key not in secrets
 
 
 def test_a_section_that_fails_rolls_back_what_was_already_applied(tmp_path: Path):
@@ -864,15 +867,31 @@ def test_concurrent_switch_changes_are_not_lost(tmp_path: Path):
             assert (switches["control"], switches["supervision"]) == (True, True)
 
 
-def test_a_public_plaintext_endpoint_is_refused(tmp_path: Path):
+def test_a_plaintext_or_unauthorised_channel_is_refused(tmp_path: Path):
     from orchestrator.supervision import _endpoint
 
     with pytest.raises(SupervisionError) as caught:
         _endpoint("http://example.com")
     assert (caught.value.code, caught.value.status) == ("insecure_endpoint", 400)
     assert _endpoint("https://example.com") == "https://example.com"
-    assert _endpoint("http://192.168.0.5:8779") == "http://192.168.0.5:8779"
+    # A private LAN address is still plaintext: refused unless it is https.
+    with pytest.raises(SupervisionError) as private:
+        _endpoint("http://192.168.0.5:8779")
+    assert private.value.code == "insecure_endpoint"
+    # Loopback never leaves the machine, so it may speak http.
     assert _endpoint("http://127.0.0.1:8779") == "http://127.0.0.1:8779"
+    # An authorised channel must be named: an empty list authorises nothing.
+    with pytest.raises(SupervisionError) as unnamed:
+        _endpoint("https://192.168.0.5:8779", authorise=True)
+    assert (unnamed.value.code, unnamed.value.status) == ("endpoint_not_authorized", 403)
+    assert (
+        _endpoint(
+            "https://192.168.0.5:8779",
+            authorise=True,
+            trusted=("https://192.168.0.5:8779",),
+        )
+        == "https://192.168.0.5:8779"
+    )
 
     with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
         _pair(alpha, beta)
@@ -883,7 +902,7 @@ def test_a_public_plaintext_endpoint_is_refused(tmp_path: Path):
         class Recorder:
             def post_json(self, url, payload, token="", *, timeout):
                 sent.append(url)
-                return 200, {"ok": True, "applied": ["model"]}
+                return 200, {"ok": True, "applied": ["model"], "instance": "beta"}
 
         alpha.service.transport = Recorder()
         doc = alpha.store.load("alpha")
@@ -916,12 +935,204 @@ def test_a_hung_instance_does_not_delay_the_healthy_ones(tmp_path: Path):
                 if token == beta.store.self_token():
                     _time.sleep(0.6)
                     finished.append("beta")
+                    answer = "beta"
                 else:
                     finished.append("gamma")
-                return 200, {"ok": True, "applied": ["model"]}
+                    answer = "gamma"
+                return 200, {"ok": True, "applied": ["model"], "instance": answer}
 
         alpha.service.transport = SlowForBeta()
         result = alpha.service.dispatch({"model": {"agent": "helper", "effort": "low"}})
         assert result["applied_to"] == 2
         # The healthy instance finished while the hung one was still waiting.
         assert finished == ["gamma", "beta"]
+
+
+# ---- round 3: credential isolation, rollback truth, pairing atomicity -----
+
+
+def _credential_resolver(secrets, agent: str = "helper"):
+    """The real method backends resolve keys with, on a minimal instance."""
+
+    from orchestrator.flexible_backend_manager import FlexibleBackendManager
+
+    manager = object.__new__(FlexibleBackendManager)
+    manager.secrets = secrets
+    manager.config = SimpleNamespace(name=agent)
+    manager.logger = logging.getLogger("test.supervision")
+    return manager
+
+
+def test_a_supervised_key_never_overwrites_the_user_slot(tmp_path: Path):
+    """A dispatch must not eat the user's key: unmanaging hands it back."""
+
+    from orchestrator.config_json import read_config_json
+    from orchestrator.flexible_backend_registry import get_secret_lookup_order
+    from orchestrator.supervision_credentials import managed_slot
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        key = get_secret_lookup_order("openrouter", "")[0]
+        (tmp_path / "b" / "secrets.json").write_text(
+            json.dumps({key: "sk-user"}), encoding="utf-8"
+        )
+        _pair(alpha, beta)
+        alpha.switches(control=True)
+        beta.switches(control=True)
+
+        result = alpha.service.dispatch({"credentials": {"openrouter": {"api_key": "sk-managed"}}})
+        assert result["applied_to"] == 1
+
+        secrets = read_config_json(tmp_path / "b" / "secrets.json")
+        assert secrets[key] == "sk-user"  # the user's own slot is untouched
+        assert secrets[managed_slot(key)] == "sk-managed"
+        # The runtime picks the supervised value at the one place it reads keys.
+        assert _credential_resolver(secrets)._resolve_api_key_and_slot("openrouter")[0] == (
+            "sk-managed"
+        )
+
+        assert beta.service.unmanage()["role"] == ROLE_STANDALONE
+
+        secrets = read_config_json(tmp_path / "b" / "secrets.json")
+        assert managed_slot(key) not in secrets
+        assert _credential_resolver(secrets)._resolve_api_key_and_slot("openrouter")[0] == (
+            "sk-user"
+        )
+
+
+def test_a_failed_apply_restores_the_agent_prompt(tmp_path: Path):
+    """The undo must expect the revision the dispatch published, not the old one."""
+
+    from orchestrator.agent_pcm_edit import read_agent_pcm
+    from orchestrator.pcm import parse_pcm_text
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(control=True)
+        beta.switches(control=True)
+        paths = _runtime_paths(tmp_path / "b")
+
+        result = alpha.service.dispatch(
+            {
+                "agent": {"agent": "helper", "prompt": "managed prompt"},
+                "compute_voice": {"agent": "ghost", "voice_provider": "edge"},
+            }
+        )
+        # The prompt half of the write must be gone before anything else is
+        # reported: finding the failing section is no excuse to keep it.
+        document = parse_pcm_text(read_agent_pcm(paths["pcm"].parent)["content"])
+        assert document.system.strip() == "old prompt"
+
+        assert result["applied_to"] == 0
+        assert result["receipts"][0]["error"] == "unknown_agent"
+        assert beta.status()["overlay"] == {}
+        assert beta.status()["policy_version"] == 0
+
+
+def test_a_state_conflict_never_leaves_a_pairing_credential(tmp_path: Path):
+    """A retried state transaction must not publish half a pairing."""
+
+    from orchestrator.config_json import ConfigConflictError
+
+    with Instance(tmp_path / "a", "alpha") as alpha:
+        alpha.switches(administration=True)
+        code = alpha.invite()
+        real_save = alpha.store.save
+
+        def always_conflicts(document):
+            raise ConfigConflictError("the document moved under the pairing")
+
+        alpha.store.save = always_conflicts
+        try:
+            failure = _as_error(
+                alpha.service.peer_pair_confirm,
+                {"code": code, "instance": "beta", "endpoint": ""},
+            )
+        finally:
+            alpha.store.save = real_save
+
+        assert (failure.code, failure.status) == ("state_conflict", 409)
+        assert alpha.store.credential_token("beta") == ""
+        status = alpha.status()
+        assert status["managed"] == []
+        assert [invite["used"] for invite in status["invites"]] == [False]
+
+
+def test_a_failed_credential_write_releases_the_pairing(tmp_path: Path):
+    """A pairing whose credential cannot be stored leaves nothing behind."""
+
+    with Instance(tmp_path / "a", "alpha") as alpha:
+        alpha.switches(administration=True)
+        code = alpha.invite()
+        real_save = alpha.store.save_credentials
+
+        def broken(document):
+            raise OSError("the credential disk is unavailable")
+
+        alpha.store.save_credentials = broken
+        try:
+            failure = _as_error(
+                alpha.service.peer_pair_confirm,
+                {"code": code, "instance": "beta", "endpoint": ""},
+            )
+        finally:
+            alpha.store.save_credentials = real_save
+
+        assert (failure.code, failure.status) == ("supervision_pairing_incomplete", 500)
+        status = alpha.status()
+        assert status["managed"] == []
+        assert [invite["used"] for invite in status["invites"]] == [False]
+        assert alpha.store.credential_token("beta") == ""
+
+
+def test_a_dispatch_refuses_an_unauthorised_channel(tmp_path: Path):
+    """Plaintext or unnamed destinations never receive the overlay."""
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(control=True)
+        beta.switches(control=True)
+        sent: list[str] = []
+
+        class Recorder:
+            def post_json(self, url, payload, token="", *, timeout):
+                sent.append(url)
+                return 200, {"ok": True, "applied": ["model"], "instance": "beta"}
+
+        alpha.service.transport = Recorder()
+
+        for endpoint, expected in (
+            ("http://192.168.0.5:8779", "insecure_endpoint"),
+            ("https://192.168.0.5:8779", "endpoint_not_authorized"),
+        ):
+            document = alpha.store.load("alpha")
+            document["managed"]["beta"]["endpoint"] = endpoint
+            alpha.store.save(document)
+
+            result = alpha.service.dispatch({"model": {"agent": "helper", "effort": "low"}})
+
+            assert result["applied_to"] == 0
+            assert result["receipts"][0]["error"] == expected
+
+        assert sent == []  # the overlay, with any API key, never left the instance
+
+
+def test_a_dispatch_rejects_a_peer_that_answers_as_another_instance(tmp_path: Path):
+    """Holding the credential is not identity: the responder must name itself."""
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(control=True)
+        beta.switches(control=True)
+
+        class Impostor:
+            def post_json(self, url, payload, token="", *, timeout):
+                return 200, {"ok": True, "applied": ["model"], "instance": "gamma"}
+
+        alpha.service.transport = Impostor()
+
+        result = alpha.service.dispatch({"model": {"agent": "helper", "effort": "low"}})
+
+        assert result["applied_to"] == 0
+        assert result["receipts"][0]["error"] == "peer_identity_mismatch"
+        assert beta.status()["overlay"] == {}
+        assert beta.status()["policy_version"] == 0

@@ -79,13 +79,24 @@ is user-owned. Status shows provider names with a 12-character fingerprint and
 never the secret. The credential document is written private (`0600` on POSIX)
 and is never returned by any endpoint.
 
+A dispatched key never lands on the user's own slot: it is stored beside it as
+`supervision:<slot>` in `secrets.json`, and the runtime resolves that prefixed
+slot first at the one place backends read keys
+(`FlexibleBackendManager._resolve_api_key_and_slot`). Dropping the prefix *is*
+the entire override, so unmanaging hands the user's own key back
+byte-identical and no managed value can shadow it afterwards.
+
 ## Removal
 
 * `DELETE /api/v1/supervision/management` (managed) — returns to Standalone,
   clears the pairing, the overlay and the policy version, and best-effort tells
-  the administrator. **Only** `supervision.json` and
-  `supervision_credential.json` are touched: Agents, memory, chat history and
-  the user's own credentials are byte-identical afterwards.
+  the administrator. **Only** `supervision.json`,
+  `supervision_credential.json` and the `supervision:` slots this instance
+  wrote into `secrets.json` are touched: Agents, memory, chat history and the
+  user's own credential slots are byte-identical afterwards. If that cleanup
+  cannot finish, the call answers `supervision_unmanage_incomplete` (500)
+  instead of leaving the user's key shadowed; repeating the removal finishes
+  it.
 * `POST /api/v1/supervision/managed/{instance}/removal` (administrator) — drops
   one machine and best-effort releases it to Standalone.
 
@@ -137,14 +148,18 @@ data, kick, and offline autonomy.
 A dispatch is not stored only in Supervision: `peer_apply` writes each section
 through the entry the runtime itself reads, and only then records the receipt.
 A section whose write fails rolls back everything already written for that
-dispatch, so an `applied` receipt cannot arrive before the configuration.
+dispatch, so an `applied` receipt cannot arrive before the configuration. The
+Agent-document undo expects the revision the dispatch *published*, not the one
+it read - the latter can never match, which is how a managed prompt survived a
+failed dispatch. If an undo step still fails, the receipt answers
+`rollback_incomplete` (500) rather than claiming a clean rollback.
 
 | Section | Runtime entry | Fields |
 | --- | --- | --- |
 | `model` | the Agent row in `agents.json` (published through the Agent-config publisher) | `agent`, `default_model` → row `model`/`default_model` and the active backend row, `effort` |
 | `agent` | the Agent's canonical document (`[sys]` block) and its own `skill_state.json` | `agent`, `prompt`, `skills` |
 | `compute_voice` | the Agent's `voice_state.json` (`VoiceManager.explicit_selection`) | `agent`, `voice_provider`, `voice_name` |
-| `credentials` | `secrets.json` at the provider's own lookup key | `<provider>.api_key` |
+| `credentials` | `secrets.json`, the supervised slot `supervision:<provider slot>` (resolved before the user's slot) | `<provider>.api_key` |
 
 Contract change: every Agent-scoped section now names `agent`. Earlier the
 overlay was keyed by section only, so a dispatch could not say *which* Agent it
@@ -164,12 +179,25 @@ names, and HASHI has no GPU-preference entry outside Hashi Compute.
   predicate (`_check_admin_auth`) and answer `administrator_required` (403)
   otherwise. Reads stay available to any authenticated owner so the page still
   renders. A server without that predicate is the personal profile.
-* A peer origin must be `https` when it is a public host; plaintext HTTP is
-  accepted only for loopback/private LAN addresses, because the pairing
-  credential and any dispatched API key travel to it. `trusted_endpoints` in
-  `supervision.json` can narrow this further, and dispatch re-checks every
-  stored endpoint before sending - an untrusted or public-plaintext endpoint
-  yields a receipt error and no request.
+* Pairing state and pairing credential are two documents, so the credential is
+  published only after the state transaction commits: a conflicted or retried
+  pairing can no longer leave a credential for a managed row that was never
+  published. If the credential write itself fails, the pairing is released
+  (row removed, invitation reusable) and the call answers
+  `supervision_pairing_incomplete` (500), so a half-completed pairing is
+  neither hidden nor left to guesswork.
+* Nothing sensitive travels in the clear. Plaintext HTTP is accepted only on
+  loopback, where no packet leaves the machine; every remote origin must be
+  `https`, a private LAN address included.
+* Pairing, dispatch and reports only use an *authorised* channel: a remote
+  origin must be listed in `trusted_endpoints`, and an empty list authorises
+  nothing (`endpoint_not_authorized`, 403). A configured list narrows it
+  further (`endpoint_not_trusted`), and dispatch re-checks every stored
+  endpoint before sending.
+* Peer answers are attributed, not assumed: a dispatch requires the responder to
+  name itself as the paired instance and a report requires the administrator to
+  do the same (`peer_identity_mismatch` otherwise). Refusal happens before the
+  request, so no credential or API key is sent.
 * Dispatch fans out with bounded concurrency (4 workers, per-instance timeout),
   keeps receipts in target order, and a hung instance only costs its own
   timeout. A dispatch that no instance accepted does not consume a policy

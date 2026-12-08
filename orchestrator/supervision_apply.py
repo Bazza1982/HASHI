@@ -11,7 +11,9 @@ into a Supervision-owned copy:
   document ``SkillManager.is_skill_enabled`` reads;
 * ``compute_voice`` -> the Agent's ``voice_state.json`` provider/voice name, the
   same document ``VoiceManager.explicit_selection`` reads;
-* ``credentials``   -> the provider API key in ``secrets.json``.
+* ``credentials``   -> the provider API key in ``secrets.json``, stored under the
+  Supervision-owned ``supervision:<slot>`` key so the user's own slot is never
+  overwritten and unmanaging hands the user's value back untouched.
 
 Every write carries the document revision it read (compare-and-swap through
 ``orchestrator.config_json``). ``apply`` returns an undo callable; the caller
@@ -35,6 +37,8 @@ from orchestrator.config_json import (
     read_managed_json,
     write_config_json,
 )
+from orchestrator.secret_config_json import write_secrets_json
+from orchestrator.supervision_credentials import is_managed_slot, managed_slot
 
 
 class OverlayError(Exception):
@@ -84,10 +88,17 @@ class OverlayApplication:
                 fields = changes.get(section)
                 if isinstance(fields, Mapping) and fields:
                     handler(dict(fields), undo)
-        except BaseException:
-            _run_undo(undo)
+        except BaseException as exc:
+            failures = _run_undo(undo)
+            if failures:
+                raise OverlayError(
+                    "rollback_incomplete",
+                    "the dispatch failed and could not be fully rolled back: "
+                    + "; ".join(failures),
+                    status=500,
+                ) from exc
             raise
-        return lambda: _run_undo(undo)
+        return lambda: _close(undo)
 
     # -- agents.json ------------------------------------------------------
     def _agents(self) -> ConfigDocument:
@@ -184,10 +195,15 @@ class OverlayApplication:
             return text[:start] + (prompt.strip() + "\n" if prompt.strip() else "") + text[end:]
 
         try:
-            update_pcm_text(workspace, replace)
+            written = update_pcm_text(workspace, replace)
         except PCMValidationError as exc:
             raise OverlayError("agent_document_conflict", str(exc)) from exc
-        undo.append(lambda: update_pcm_text_previous(workspace, previous))
+        # The undo must expect the revision this dispatch just published. It
+        # used the pre-write revision, which can never match, so the restore
+        # failed and the managed prompt stayed behind.
+        undo.append(
+            lambda: update_pcm_text_previous(workspace, previous, written.content_sha256)
+        )
 
     def _apply_skills(
         self, workspace: Path, skills: list[str], undo: list[Callable[[], None]]
@@ -232,8 +248,6 @@ class OverlayApplication:
     def _apply_credentials(
         self, fields: Mapping[str, Any], undo: list[Callable[[], None]]
     ) -> None:
-        from orchestrator.secret_config_json import write_secrets_json
-
         try:
             document = read_config_json(self.secrets_path)
         except FileNotFoundError:
@@ -245,7 +259,9 @@ class OverlayApplication:
             if not isinstance(entry, Mapping):
                 continue
             key = _secret_key(str(provider))
-            document[key] = str(entry.get("api_key") or "")
+            # Never the user's slot: a supervised key lives beside it and is
+            # removed when the instance stops being managed.
+            document[managed_slot(key)] = str(entry.get("api_key") or "")
         written = str(
             write_secrets_json(
                 self.secrets_path,
@@ -265,12 +281,33 @@ class OverlayApplication:
         )
 
 
-def _run_undo(undo: list[Callable[[], None]]) -> None:
+def _run_undo(undo: list[Callable[[], None]]) -> list[str]:
+    """Run every undo step and report the ones that could not run.
+
+    Swallowing a failed restore is how a dispatch ends up reporting a rollback
+    it never performed, so the failures travel back to the receipt.
+    """
+
+    failures: list[str] = []
     for step in reversed(undo):
         try:
             step()
-        except Exception:  # a rollback is best effort; the caller reports the failure
-            pass
+        except Exception as exc:
+            failures.append(f"{type(exc).__name__}: {exc}")
+    return failures
+
+
+def _close(undo: list[Callable[[], None]]) -> None:
+    """Undo after the record could not be published; raise if anything stuck."""
+
+    failures = _run_undo(undo)
+    if failures:
+        raise OverlayError(
+            "rollback_incomplete",
+            "the dispatch was not recorded and could not be fully rolled back: "
+            + "; ".join(failures),
+            status=500,
+        )
 
 
 def _plain(value: Mapping[str, Any], path: Path, revision: str | None) -> ConfigDocument:
@@ -311,14 +348,36 @@ def _registered_skills(bridge_home: Path) -> list[str]:
     return [str(name) for name in skills] if isinstance(skills, Mapping) else []
 
 
-def update_pcm_text_previous(workspace: Path, previous: Mapping[str, str]) -> None:
-    """Restore the Agent document captured before this dispatch."""
+def purge_managed_credentials(
+    bridge_home: str | Path,
+    secrets_path: str | Path | None = None,
+    *,
+    instance_id: str = "",
+) -> int:
+    """Remove every supervised slot; the user's own slots are never touched."""
+
+    home = Path(bridge_home)
+    path = Path(secrets_path or home / "secrets.json")
+    try:
+        document = read_config_json(path)
+    except FileNotFoundError:
+        return 0
+    if not isinstance(document, ConfigDocument):
+        return 0
+    managed = [key for key in list(document) if is_managed_slot(key)]
+    if not managed:
+        return 0
+    for key in managed:
+        document.pop(key, None)
+    write_secrets_json(path, document, instance_root=home, instance_id=instance_id or None)
+    return len(managed)
+
+
+def update_pcm_text_previous(
+    workspace: Path, previous: Mapping[str, str], revision: str
+) -> None:
+    """Restore the Agent document from the revision this dispatch published."""
 
     from orchestrator.agent_pcm_edit import replace_agent_pcm
 
-    replace_agent_pcm(
-        workspace, str(previous.get("revision") or ""), str(previous.get("content") or "")
-    )
-
-
-# HASHI-Fingerprint: hfp_pending
+    replace_agent_pcm(workspace, str(revision or ""), str(previous.get("content") or ""))
