@@ -682,3 +682,29 @@ class RoundFiveReceiptTests(VerifyHonestyTests):
             os.unlink(path)
         self.assertEqual(checks["peer_reverse_receipt"]["status"], "fail")
         self.assertIn("authenticated", checks["peer_reverse_receipt"]["detail"])
+
+    def test_a_remote_scoped_program_block_is_not_flipped(self):
+        # The delete path keeps a Block that names one remote address; the flip path must not call the
+        # same rule satisfied either, or one peer's scope is reported as the whole requirement.
+        text = _netsh_rule("operator python block", Program="C:\\Users\\x\\python.exe", RemoteIP="10.9.8.7")
+        plan = plan_from(text, extra=["-CodeRoot", "C:\\Users\\x"])
+        self.assertEqual(list(plan["flips"]), [])
+        self.assertEqual([entry["name"] for entry in plan["unclear_blocks"]], ["operator python block"])
+
+    def test_a_receipt_without_a_peer_identity_is_refused(self):
+        path = self._receipt({"reached_instance": "self-instance", "authenticated": True})
+        try:
+            _payload, checks = self._verify(["-PeerReceiptFile", path], loopback_peer=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(checks["peer_reverse_receipt"]["status"], "fail")
+        self.assertIn("names no peer", checks["peer_reverse_receipt"]["detail"])
+
+    def test_a_receipt_with_a_string_authentication_is_not_a_boolean(self):
+        path = self._receipt({"peer_instance": "self-instance", "reached_instance": "self-instance", "authenticated": "true"})
+        try:
+            _payload, checks = self._verify(["-PeerReceiptFile", path], loopback_peer=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(checks["peer_reverse_receipt"]["status"], "fail")
+        self.assertIn("authenticated", checks["peer_reverse_receipt"]["detail"])

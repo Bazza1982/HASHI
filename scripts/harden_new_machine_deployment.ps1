@@ -161,7 +161,13 @@ function Test-ProgramBlockRule {
     if ($port -and $port -ne 'Any') { return $false }
     $program = Get-RuleProgramPath -Rule $Rule
     if (-not ($program -match '(python|node)\.exe$')) { return $false }
-    return [pscustomobject]@{ program = $program; in_scope = (Test-ProgramInScope -Program $program) }
+    # The delete path already refuses a rule whose address scope names a particular peer; the flip path
+    # has to hold the same line, or a Block that only covers one remote address is counted as satisfied.
+    return [pscustomobject]@{
+        program       = $program
+        in_scope      = (Test-ProgramInScope -Program $program)
+        remote_scoped = (Test-RuleRemoteScoped -Rule $Rule)
+    }
 }
 
 function Test-ProgramInScope {
@@ -266,7 +272,8 @@ function Get-FirewallPlan {
         $programBlock = Test-ProgramBlockRule -Rule $rule
         if ($programBlock)
         {
-            if ($programBlock.in_scope -and $name -and -not $flips.Contains($name)) { [void]$flips.Add($name) }
+            if ($programBlock.remote_scoped -and $name) { [void]$unclear.Add([pscustomobject]@{ name = $name; reason = 'address scope not proven (remote-scoped Block on our interpreter)' }) }
+            elseif ($programBlock.in_scope -and $name -and -not $flips.Contains($name)) { [void]$flips.Add($name) }
             elseif ($name) { [void]$ignored.Add([pscustomobject]@{ name = $name; program = $programBlock.program; reason = 'interpreter outside -CodeRoot' }) }
         }
         elseif ($name -and ([string]$rule['Action']) -eq 'Block' -and ([string]$rule['Direction']) -eq 'In')
@@ -579,8 +586,15 @@ function Invoke-Verify {
             } elseif ($reached -ne $selfId) {
                 [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail=('receipt names ' + $reached + ' but this instance is ' + $selfId) })
             } else {
-                $authOk = ($receipt.authenticated -eq $true) -or ($receipt.auth_ok -eq $true) -or ($receipt.reached_authenticated -eq $true)
-                if ($peerId -and $receipt.peer_instance -and ([string]$receipt.peer_instance -ne $peerId)) {
+                # Strict boolean only: a string "true" or 1 from a hand-written receipt must not count
+                # as proof that the peer's reach-back was authenticated.
+                $authOk = (($receipt.authenticated -is [bool]) -and $receipt.authenticated) -or (($receipt.auth_ok -is [bool]) -and $receipt.auth_ok) -or (($receipt.reached_authenticated -is [bool]) -and $receipt.reached_authenticated)
+                $receiptPeer = [string]$receipt.peer_instance
+                if (-not $peerId) {
+                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='not_verified'; detail='the peer id could not be read, so a receipt cannot be attributed to it' })
+                } elseif (-not $receiptPeer) {
+                [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail='receipt names no peer instance, so it does not prove the current peer reached back' })
+                } elseif ($receiptPeer -ne $peerId) {
                 [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail=('receipt came from ' + [string]$receipt.peer_instance + ' but the peer is ' + $peerId) })
                 } elseif (-not $authOk) {
                 [void]$checks.Add([pscustomobject]@{ name='peer_reverse_receipt'; status='fail'; detail='receipt does not record a successful authenticated reach-back' })
