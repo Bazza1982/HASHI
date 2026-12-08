@@ -1352,16 +1352,13 @@ class SupervisionService:
             label = str(clean.get("event") or clean.get("kind") or kind)[:40]
             # When the report *happened* versus when it landed: a replayed
             # offline report belongs to the day it occurred, not to today.
-            # A replayed report carries a float epoch from the offline queue;
-            # accept any integral value instead of falling back to arrival.
-            occurred_at = _epoch_or_none(payload.get("occurred_at_epoch"))
-            occurred = int(now) if occurred_at is None else int(occurred_at)
+            occurred = supervision_privacy.report_epoch(payload.get("occurred_at_epoch"))
             doc["received"] = (
                 list(doc.get("received") or [])
                 + [
                     {
                         "at": now,
-                        "occurred_at": int(occurred),
+                        "occurred_at": now if occurred is None else occurred,
                         "kind": str(kind)[:32],
                         "label": label,
                         "instance": instance,
@@ -2352,6 +2349,7 @@ class SupervisionService:
         if kind not in REPORT_KINDS:
             raise SupervisionError("unsupported_report", f"report kind must be one of {list(REPORT_KINDS)}")
         report_id = "rep_" + secrets.token_hex(8)
+        occurred_at = self._clock()
         payload_value = dict(payload or {})
         if kind == "heartbeat":
             # The boundary belongs to this machine, so every heartbeat tells the
@@ -2381,6 +2379,7 @@ class SupervisionService:
             # The administrator answers a report with its own clock; without a
             # stamp here a skewed managed clock is invisible to it.
             "sent_at_epoch": self._clock(),
+            "occurred_at_epoch": supervision_privacy.report_epoch(occurred_at),
             "payload": payload_value,
         }
         try:
@@ -2402,10 +2401,11 @@ class SupervisionService:
                 # must never outlive the administrator that asked for it.
                 pairing=str((doc.get("administrator") or {}).get("endpoint") or ""),
                 origin_stamp=origin_stamp,
+                occurred_at=occurred_at,
             )
             return {
                 "ok": True,
-                "queued": True,
+                "queued": depth > 0,
                 "kind": kind,
                 "report_id": report_id,
                 "level": level,
@@ -2479,6 +2479,19 @@ class SupervisionService:
 
         return self.store.transaction(self.instance, mutate)
 
+    @staticmethod
+    def _matches_report_pairing(
+        current: Mapping[str, Any], entry: Mapping[str, Any], endpoint: str
+    ) -> bool:
+        administrator = current.get("administrator") or {}
+        stamp = str(entry.get("pairing_stamp") or "")
+        return (
+            current["role"] == ROLE_MANAGED
+            and bool(endpoint and stamp)
+            and entry.get("pairing") == endpoint == administrator.get("endpoint")
+            and stamp == administrator.get("paired_at")
+        )
+
     def _queue_report(
         self,
         kind: str,
@@ -2488,6 +2501,7 @@ class SupervisionService:
         allow_snippet: bool = False,
         pairing: str = "",
         origin_stamp: str = "",
+        occurred_at: float | None = None,
     ) -> int:
         """Hold one already-filtered report; the queue only ever sees that form.
 
@@ -2501,38 +2515,29 @@ class SupervisionService:
             kind,
             payload,
             level,
-            self._clock(),
+            self._clock() if occurred_at is None else occurred_at,
             allow_snippet=allow_snippet,
             trusted_models=(_trusted_models() or frozenset()),
         )
 
-        def mutate(doc: ConfigDocument) -> dict[str, Any]:
-            # The authorisation is re-read here, not inherited from the report
-            # that produced this entry: a pairing can end, a switch can be
-            # turned off and a level can drop between the two.
-            if doc["role"] != ROLE_MANAGED or not doc["administrator"]:
+        entry["pairing"] = pairing
+        entry["pairing_stamp"] = origin_stamp
+
+        def mutate(doc: ConfigDocument) -> int:
+            # Check the original pairing in the same transaction as the queue write.
+            if not self._matches_report_pairing(doc, entry, pairing):
                 return 0
             if not doc["switches"].get("supervision"):
-                return 0
-            if pairing and str((doc["administrator"] or {}).get("endpoint") or "") != pairing:
-                # Generated under a pairing that has since been replaced: the
-                # report belongs to the old administrator, not this queue.
                 return 0
             if supervision_privacy.more_detailed_than(
                 level, supervision_privacy.normalise_level(doc.get("level"))
             ):
                 # A downgrade landed first; a richer report must not wait.
                 return 0
-            administrator = doc["administrator"] or {}
-            entry["pairing"] = str(administrator.get("endpoint") or "")
-            entry["pairing_stamp"] = origin_stamp or str(
-                administrator.get("paired_at") or ""
-            )
             doc["queue"] = supervision_privacy.enqueue(doc["queue"], entry)
-            return {"depth": len(doc["queue"])}
+            return len(doc["queue"])
 
-        result = self.store.transaction(self.instance, mutate)
-        return int(result.get("depth") or 0) if isinstance(result, dict) else int(result)
+        return self.store.transaction(self.instance, mutate)
 
     def _may_still_send(
         self,
@@ -2550,16 +2555,7 @@ class SupervisionService:
         """
 
         current = self._load() if current is None else current
-        administrator = current["administrator"] or {}
-        if current["role"] != ROLE_MANAGED or not administrator:
-            return False
-        if str(administrator.get("endpoint") or "") != endpoint:
-            # Re-paired with a different administrator: the queue belongs to
-            # the old pairing.
-            return False
-        stamp = str(item.get("pairing_stamp") or "")
-        if stamp != str(administrator.get("paired_at") or ""):
-            # Same address, new pairing: the entry belongs to the old one.
+        if not self._matches_report_pairing(current, item, endpoint):
             return False
         if not current["switches"].get("supervision"):
             return False
@@ -2576,7 +2572,9 @@ class SupervisionService:
                 return False
         return True
 
-    def _entry_can_never_send(self, item: Mapping[str, Any], endpoint: str) -> bool:
+    def _entry_can_never_send(
+        self, item: Mapping[str, Any], endpoint: str, *, current: ConfigDocument | None = None
+    ) -> bool:
         """True when the authorisation behind ``item`` can never come back.
 
         A different pairing, an unpaired instance or a withdrawn snippet
@@ -2585,17 +2583,8 @@ class SupervisionService:
         The feature switch being off is only temporary and keeps the entry.
         """
 
-        current = self._load()
-        administrator = current["administrator"] or {}
-        if current["role"] != ROLE_MANAGED or not administrator:
-            return True
-        if str(administrator.get("endpoint") or "") != endpoint:
-            return True
-        stamp = str(item.get("pairing_stamp") or "")
-        if stamp != str(administrator.get("paired_at") or ""):
-            # Same address, new pairing generation: the entry was produced
-            # under a pairing that is gone, so it can never become valid
-            # again and must not sit at the head of the new queue.
+        current = self._load() if current is None else current
+        if not self._matches_report_pairing(current, item, endpoint):
             return True
         payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else {}
         if any(name in payload for name in supervision_privacy.SNIPPET_KEYS):
@@ -2606,7 +2595,7 @@ class SupervisionService:
     def _claim_for_send(
         self, item: Mapping[str, Any], endpoint: str, level: str
     ) -> dict[str, Any]:
-        """Re-check the authorisation and take the entry out of the queue together.
+        """Re-check authorisation and lease the queue entry in one transaction.
 
         The post happens after this commit, so a revocation that lands while the
         report is in flight cannot be interleaved with the decision to send it,
@@ -2627,12 +2616,8 @@ class SupervisionService:
                 # Another commit already cleared this report: claiming it again
                 # would post the same report twice.
                 return {"claimed": False, "dead": False, "missing": True}
-            leased = float(current_queue[position].get("claimed_at") or 0.0)
-            if leased and now - leased < CLAIM_LEASE_SECONDS:
-                # Another flush is posting it right now.
-                return {"claimed": False, "dead": False, "missing": True}
             if not self._may_still_send(item, endpoint, level, current=current):
-                dead = self._entry_can_never_send(item, endpoint)
+                dead = self._entry_can_never_send(item, endpoint, current=current)
                 if dead:
                     # Nothing can authorise this entry again; leaving it in the
                     # queue would block every compliant report behind it.
@@ -2642,6 +2627,10 @@ class SupervisionService:
                         if str(entry.get("report_id") or "") != report_id
                     ]
                 return {"claimed": False, "dead": dead}
+            leased = float(current_queue[position].get("claimed_at") or 0.0)
+            if leased and now - leased < CLAIM_LEASE_SECONDS:
+                # Another flush is posting it right now.
+                return {"claimed": False, "dead": False, "missing": True}
             current_queue[position] = dict(current_queue[position])
             current_queue[position]["claimed_at"] = now
             current["queue"] = current_queue
@@ -2738,8 +2727,7 @@ class SupervisionService:
                 # When this report is actually posted, not when it was queued:
                 # an entry held offline for a day is not a clock skew.
                 "sent_at_epoch": self._clock(),
-                "occurred_at_epoch": item.get("occurred_at_epoch")
-                or item["sent_at_epoch"],
+                "occurred_at_epoch": item["occurred_at_epoch"],
                 "payload": item["payload"],
             }
             try:

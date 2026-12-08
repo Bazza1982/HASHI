@@ -41,7 +41,7 @@ def managed(tmp_path: Path):
 
     def mutate(doc):
         doc["role"] = ROLE_MANAGED
-        doc["administrator"] = {"endpoint": "http://127.0.0.1:9", "instance": "admin"}
+        doc["administrator"] = {"endpoint": "http://127.0.0.1:9", "instance": "admin", "paired_at": "t0"}
         doc["switches"]["supervision"] = True
         return {}
 
@@ -180,6 +180,8 @@ def _queued_snippet() -> dict:
         "occurred_at_epoch": NOW,
         "sent_at_epoch": NOW,
         "attempts": 0,
+        "pairing": "http://127.0.0.1:9",
+        "pairing_stamp": "t0",
         "payload": {"snippet": "the private words"},
     }
 

@@ -63,20 +63,21 @@ nothing new is queued either.
 
 ### The queue belongs to the pairing that produced it
 
-Queueing re-reads the authorisation inside the transaction — role, administrator,
-switch and level — instead of inheriting the decision taken when the report was
-produced, so a pairing that ended in between never receives an entry. A flush
-re-checks the same four conditions before each send: a revoke, a re-pairing to a
-different administrator or a downgrade stops the batch where it stands
-(`blocked: "revoked"`), and what is left is pruned. Returning to Standalone
-(`unmanage`) clears the queue, the level and the snippet authorisation with the
-pairing itself.
+Queueing checks the original administrator address and pairing stamp in the
+write transaction, along with the current role, switch and level. Reports
+without a pairing stamp or from an earlier pairing are refused, including
+re-pairing to the same address. The flush uses the same pairing check and
+discards stale reports so eligible reports behind them can be delivered.
+Returning to Standalone (`unmanage`) clears the queue, level and snippet
+authorisation.
 
 An entry keeps **when the report happened** (`occurred_at_epoch`) and is stamped
-with **when it is actually posted** (`sent_at_epoch`) at send time, so a report
-held offline for two hours is late, not a clock skew. Expired entries are
-removed from the stored queue, so `dropped`/`remaining` and the `queued` status
-agree with reality instead of reporting the same drop on every flush.
+with **when it is actually posted** (`sent_at_epoch`) at send time. The
+Administrator uses occurrence time for daily and weekly summaries and send time
+for clock skew. The envelope accepts whole and fractional numeric epoch seconds
+within the supported epoch range. If occurrence time is missing or invalid,
+the Administrator uses arrival time. Expired entries are removed from the
+stored queue during flush.
 
 ## Routes
 

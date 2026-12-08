@@ -201,6 +201,13 @@ def _is_hex64(value):
     return isinstance(value, str) and len(value) == 64 and set(value.lower()) <= _HEX_DIGITS
 
 
+def report_epoch(value: Any) -> int | float | None:
+    """Validate a report envelope stamp without rounding its seconds."""
+    if type(value) in (int, float) and EPOCH_MIN <= value <= EPOCH_MAX:
+        return value
+    return None
+
+
 def semantic_ok(name, value, trusted_models=None):
     """True when ``value`` really is the kind of metadata ``name`` promises.
 
@@ -211,11 +218,8 @@ def semantic_ok(name, value, trusted_models=None):
 
     key = str(name).lower()
     if key in _TIMESTAMP_KEYS or key.endswith("_at_epoch"):
-        if type(value) is float:
-            # The queue serialises epochs as float; an integral one is still a
-            # real stamp and must not be replaced by the arrival time.
-            return value.is_integer() and EPOCH_MIN <= value <= EPOCH_MAX
-        return type(value) is int and EPOCH_MIN <= value <= EPOCH_MAX
+        stamp = report_epoch(value)
+        return stamp is not None and (type(stamp) is int or stamp.is_integer())
     if key in _DIGEST_KEYS or key.endswith("_digest") or key.endswith("_sha256"):
         return _is_hex64(value)
     if key in _LABEL_KEYS:
@@ -585,8 +589,9 @@ def normalise_queue(raw: Any) -> list[dict[str, Any]]:
             "report_id": str(item.get("report_id") or "")[:64],
             "kind": str(item.get("kind") or "")[:32],
             "level": normalise_level(item.get("level")),
-            "occurred_at_epoch": float(
-                item.get("occurred_at_epoch") or item.get("sent_at_epoch") or 0.0
+            "occurred_at_epoch": (
+                report_epoch(item.get("occurred_at_epoch"))
+                or report_epoch(item.get("sent_at_epoch"))
             ),
             "sent_at_epoch": float(item.get("sent_at_epoch") or 0.0),
             "payload": dict(payload) if isinstance(payload, Mapping) else {},

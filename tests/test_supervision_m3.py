@@ -52,7 +52,7 @@ def managed(tmp_path: Path):
 
     def mutate(doc):
         doc["role"] = ROLE_MANAGED
-        doc["administrator"] = {"endpoint": "http://127.0.0.1:9", "instance": "admin"}
+        doc["administrator"] = {"endpoint": "http://127.0.0.1:9", "instance": "admin", "paired_at": "t0"}
         doc["switches"]["supervision"] = True
         return {}
 
@@ -292,7 +292,7 @@ def test_a_report_queued_while_switched_off_is_not_kept(managed) -> None:
 
     receipt = service.report("event", {"tokens": 1})
 
-    assert receipt["queued"] is True
+    assert receipt["queued"] is False
     assert receipt["queued_count"] == 0
     assert queued(store) == []
 
@@ -586,6 +586,8 @@ def test_a_withdrawn_snippet_entry_is_discarded_instead_of_stalling_the_queue(
         "level": "l2",
         "sent_at_epoch": 1,
         "occurred_at_epoch": 1,
+        "pairing": endpoint,
+        "pairing_stamp": "t0",
         "payload": {"snippet": "private detail"},
     }
     plain_entry = dict(snippet_entry, report_id="r-plain", payload={"tokens": 7})

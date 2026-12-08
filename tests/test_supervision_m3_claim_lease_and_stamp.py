@@ -97,19 +97,28 @@ def enqueue(service, report_id: str, *, origin_stamp: str = "100.0") -> None:
 
 def test_a_report_keeps_the_stamp_of_the_pairing_it_was_produced_for(managed) -> None:
     store, service, _, _ = managed
-    enqueue(service, "r1", origin_stamp="111.0")
+    enqueue(service, "r1", origin_stamp="100.0")
 
     entries = queued(store)
     assert len(entries) == 1
-    assert entries[0]["pairing_stamp"] == "111.0"
+    assert entries[0]["pairing_stamp"] == "100.0"
     assert entries[0]["pairing"] == ENDPOINT
 
 
-def test_report_threads_its_own_origin_stamp_into_the_queue() -> None:
-    source = Path("orchestrator/supervision.py").read_text(encoding="utf-8")
-    assert 'origin_stamp = str(administrator.get("paired_at") or "")' in source
-    assert "origin_stamp=origin_stamp," in source
-    assert 'entry["pairing_stamp"] = origin_stamp or str(' in source
+def test_a_late_offline_report_is_not_registered_under_the_new_pairing(managed, monkeypatch):
+    store, service, transport, _ = managed
+
+    def change_pairing_then_fail(*_args, **_kwargs):
+        def replace(document):
+            document["administrator"]["paired_at"] = "200.0"
+
+        store.transaction("beta", replace)
+        raise SupervisionError("peer_unreachable", "offline", status=502)
+
+    monkeypatch.setattr(transport, "post_json", change_pairing_then_fail)
+    receipt = service.report("event", {"event": "agent.started"})
+    assert receipt["queued"] is False
+    assert queued(store) == []
 
 
 def test_a_claim_leases_the_entry_instead_of_taking_it_out(managed) -> None:

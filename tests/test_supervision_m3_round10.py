@@ -130,5 +130,4 @@ def test_a_replayed_float_occurrence_is_not_overwritten_by_arrival(tmp_path: Pat
 
     received = service._load().get("received") or []
     assert len(received) == 1, received
-    assert received[0]["occurred_at"] == int(occurred), received[0]
-    assert received[0]["occurred_at"] != int(NOW), received[0]
+    assert received[0]["occurred_at"] == occurred, received[0]

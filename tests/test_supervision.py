@@ -690,6 +690,105 @@ def test_a_managed_instance_keeps_working_while_the_administrator_is_offline(tmp
         assert beta.service.unmanage()["role"] == ROLE_STANDALONE
 
 
+def test_offline_reports_keep_fractional_occurrence_times_over_http(tmp_path, monkeypatch):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        now = 1_800_000_000.0
+        monkeypatch.setattr(alpha.service, "_clock", lambda: now)
+        monkeypatch.setattr(beta.service, "_clock", lambda: now)
+
+        def offline(*_args, **_kwargs):
+            # Model time spent trying to reach an offline administrator.
+            nonlocal now
+            now += 0.125
+            raise SupervisionError("peer_unreachable", "offline", status=502)
+
+        first_occurrence = now
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            assert beta.service.report("event", {"event": "agent.started"})["queued"]
+            now = first_occurrence + 0.5
+            assert beta.service.report("event", {"event": "agent.started"})["queued"]
+
+        now = first_occurrence + 3600
+        status, receipt = _http(
+            "POST", beta.endpoint + "/api/v1/supervision/queue/flush", {}, owner="beta",
+        )
+        assert status == 200 and receipt["sent"] == 2 and receipt["remaining"] == 0
+        reports = alpha.store.load("alpha")["received"]
+        assert [row["occurred_at"] for row in reports] == [first_occurrence, first_occurrence + 0.5]
+        assert [row["at"] for row in reports] == [now, now]
+
+        now = first_occurrence + 86_400.25
+        assert alpha.service.summary()["received"] == {"event": 1}
+        now = first_occurrence + 86_400.75
+        assert alpha.service.summary()["received"] == {}
+        assert alpha.service.summary(7 * 86_400)["received"] == {"event": 2}
+
+        status, reply = _http(
+            "POST",
+            alpha.endpoint + "/api/v1/supervision/peer/report",
+            {
+                "instance": "beta",
+                "report_id": "invalid-occurrence",
+                "kind": "event",
+                "occurred_at_epoch": 42,
+                "payload": {"event": "agent.started"},
+            },
+            token=beta.store.self_token(),
+        )
+        assert status == 200 and reply["ok"]
+        assert alpha.store.load("alpha")["received"][-1]["occurred_at"] == now
+
+
+def test_a_same_address_repair_discards_old_reports_and_delivers_current_reports(tmp_path, monkeypatch):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        now = 1_800_000_000.0
+        monkeypatch.setattr(beta.service, "_clock", lambda: now)
+        _pair(alpha, beta)
+        beta.switches(supervision=True)
+
+        def offline(*_args, **_kwargs):
+            raise SupervisionError("peer_unreachable", "offline", status=502)
+
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            beta.service.report("event", {"event": "agent.started"})
+        old_entry = beta.store.load("beta")["queue"][0]
+        old_stamp = old_entry["pairing_stamp"]
+
+        assert alpha.service.kick("beta")["notified"]
+        now += 10
+        _pair(alpha, beta)
+        alpha.switches(supervision=True)
+        beta.switches(supervision=True)
+        new_stamp = beta.store.load("beta")["administrator"]["paired_at"]
+        assert new_stamp != old_stamp
+        with monkeypatch.context() as blocked:
+            blocked.setattr(beta.service.transport, "post_json", offline)
+            assert beta.service.report("event", {"event": "task.completed"})["queued"]
+
+        # Simulate a stale entry left by an older version ahead of the new report.
+        def seed(document):
+            legacy_entry = dict(old_entry, report_id="legacy", pairing_stamp="")
+            document["queue"][:0] = [dict(old_entry, claimed_at=now), legacy_entry]
+
+        beta.store.transaction("beta", seed)
+        status, receipt = _http(
+            "POST", beta.endpoint + "/api/v1/supervision/queue/flush", {}, owner="beta",
+        )
+        assert status == 200 and receipt["sent"] == 1 and receipt["remaining"] == 0
+        assert [row["label"] for row in alpha.store.load("alpha")["received"]] == ["task.completed"]
+
+        for stale_stamp in (old_stamp, ""):
+            assert beta.service._queue_report(
+                "event", "stale", {"event": "agent.started"}, "l3",
+                pairing=alpha.endpoint, origin_stamp=stale_stamp,
+            ) == 0
+
+
 def test_the_routes_attach_to_the_existing_listener(tmp_path: Path):
     """No new service or port: the routes join the app the caller already runs."""
 

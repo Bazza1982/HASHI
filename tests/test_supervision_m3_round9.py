@@ -65,7 +65,3 @@ def test_a_claimed_entry_at_the_head_is_put_back_at_the_head():
     # moved the entry behind everything that was queued after it.
     assert 'int(claim.get("position") or -1)' not in SOURCE
     assert '(-1 if claim.get("position") is None else int(claim.get("position")))' in SOURCE
-
-
-def test_the_pairing_stamp_is_compared_even_when_the_entry_carries_none():
-    assert 'if stamp != str(administrator.get("paired_at") or ""):' in SOURCE

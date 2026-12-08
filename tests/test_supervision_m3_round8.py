@@ -93,6 +93,7 @@ def test_the_authorised_l2_snippet_reaches_the_queue(l2_managed) -> None:
         "l2",
         allow_snippet=True,
         pairing=ENDPOINT,
+        origin_stamp="t0",
     )
 
     entry = queued(store)[0]["payload"]
@@ -104,7 +105,7 @@ def test_a_queue_entry_keeps_the_snippet_only_when_it_was_authorised(l2_managed)
     filtered = privacy.filter_payload("event", violation(), "l2", allow_snippet=True)
 
     service._queue_report(
-        "event", "report-no-snippet", filtered, "l2", allow_snippet=False, pairing=ENDPOINT
+        "event", "report-no-snippet", filtered, "l2", allow_snippet=False, pairing=ENDPOINT, origin_stamp="t0",
     )
 
     entry = queued(store)[0]["payload"]
@@ -117,7 +118,7 @@ def test_a_queue_entry_keeps_the_snippet_only_when_it_was_authorised(l2_managed)
 def test_a_second_claim_of_the_same_report_is_refused(l2_managed) -> None:
     store, service, _ = l2_managed
     service._queue_report(
-        "receipt", "report-once", {"policy_version": 3, "ok": True}, "l3", pairing=ENDPOINT
+        "receipt", "report-once", {"policy_version": 3, "ok": True}, "l3", pairing=ENDPOINT, origin_stamp="t0",
     )
     item = queued(store)[0]
 
@@ -134,7 +135,7 @@ def test_a_second_claim_of_the_same_report_is_refused(l2_managed) -> None:
 def test_a_failed_post_only_requeues_while_the_pairing_still_holds(l2_managed) -> None:
     store, service, _ = l2_managed
     service._queue_report(
-        "receipt", "report-revoked", {"policy_version": 3, "ok": True}, "l3", pairing=ENDPOINT
+        "receipt", "report-revoked", {"policy_version": 3, "ok": True}, "l3", pairing=ENDPOINT, origin_stamp="t0",
     )
     item = queued(store)[0]
     claim = service._claim_for_send(item, ENDPOINT, "l3")
@@ -159,6 +160,7 @@ def test_requeueing_keeps_the_order_the_reports_were_queued_in(l2_managed) -> No
             {"policy_version": 3, "ok": True, "count": index},
             "l3",
             pairing=ENDPOINT,
+            origin_stamp="t0",
         )
     order = [entry["report_id"] for entry in queued(store)]
     assert order == ["report-0", "report-1", "report-2"]
