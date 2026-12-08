@@ -46,6 +46,20 @@ def read_json_file(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _usable_port(value: Any) -> int | None:
+    """A configured port, or ``None`` so the caller keeps falling back.
+
+    Round 2 took the last non-empty candidate and jumped to the default when it
+    did not parse; the launcher walks the precedence list instead, so an invalid
+    instance port has to fall through to the global port, not to 8766.
+    """
+
+    try:
+        resolved = int(value)
+    except (TypeError, ValueError):
+        return None
+    return resolved if resolved > 0 else None
+
 def resolve_remote_endpoint(root: Path | str, config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Resolve ``{"port", "use_tls"}`` for ``root``.
 
@@ -60,20 +74,22 @@ def resolve_remote_endpoint(root: Path | str, config: dict[str, Any] | None = No
     server = data.get("server") or {}
     agents = read_json_file(base / "agents.json")
     global_cfg = agents.get("global") or {}
-    port: Any = server.get("port")
-    if global_cfg.get("remote_port"):
-        port = global_cfg.get("remote_port")
+    instance_port: Any = None
     instance_id = str(global_cfg.get("instance_id") or "").strip().lower()
     instances_path = base / "instances.json"
     if instance_id and instances_path.exists():
         instances = read_json_file(instances_path).get("instances") or {}
         entry = instances.get(instance_id) or {}
-        if isinstance(entry, dict) and entry.get("remote_port"):
-            port = entry.get("remote_port")
-    try:
-        resolved = int(port or DEFAULT_HASHI_REMOTE_PORT)
-    except Exception:
-        resolved = DEFAULT_HASHI_REMOTE_PORT
-    if resolved <= 0:
-        resolved = DEFAULT_HASHI_REMOTE_PORT
-    return {"port": resolved, "use_tls": as_bool(server.get("use_tls"), False)}
+        if isinstance(entry, dict):
+            instance_port = entry.get("remote_port")
+    resolved = DEFAULT_HASHI_REMOTE_PORT
+    for candidate in (instance_port, global_cfg.get("remote_port"), server.get("port")):
+        usable = _usable_port(candidate)
+        if usable is not None:
+            resolved = usable
+            break
+    return {
+        "port": resolved,
+        "use_tls": as_bool(server.get("use_tls"), False),
+        "host": str(server.get("host") or "").strip(),
+    }

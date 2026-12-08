@@ -123,7 +123,7 @@ class RemoteTlsDefaultTests(unittest.TestCase):
         source = (
             Path(__file__).resolve().parents[1] / "remote" / "main.py"
         ).read_text(encoding="utf-8-sig")
-        self.assertIn('server_cfg.get("use_tls", False)', source)
+        self.assertIn('as_bool(server_cfg.get("use_tls"), False)', source)
         self.assertNotIn('server_cfg.get("use_tls", True)', source)
 
     def test_remote_service_tls_is_opt_in(self) -> None:

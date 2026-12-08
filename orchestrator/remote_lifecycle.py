@@ -50,6 +50,7 @@ class RemoteLifecycleSettings:
     port: int
     use_tls: bool
     backend: str
+    host: str = ""
 
 
 @dataclass(frozen=True)
@@ -426,6 +427,7 @@ DEFAULT_REMOTE_CONFIG = """# HASHI Remote - written once on the first start of a
 # HTTP probe fail the handshake, which reads as "Remote is down" on a new host.
 # Turn use_tls on only after a certificate is actually deployed.
 server:
+  host: 0.0.0.0
   port: %d
   use_tls: false
 discovery:
@@ -463,11 +465,6 @@ def _load_agents_config(root: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _resolve_remote_port(root: Path, data: dict[str, Any]) -> int:
-    """Kept for callers that only want the port; the resolver owns the reading."""
-
-    return int(resolve_remote_endpoint(root, data)["port"])
-
 
 def load_settings(root: Path | str | None = None) -> RemoteLifecycleSettings:
     hashi_root = resolve_hashi_root(root)
@@ -475,14 +472,16 @@ def load_settings(root: Path | str | None = None) -> RemoteLifecycleSettings:
     lifecycle = data.get("lifecycle") or {}
     server = data.get("server") or {}
     discovery = data.get("discovery") or {}
+    endpoint = resolve_remote_endpoint(hashi_root, data)
     return RemoteLifecycleSettings(
         root=hashi_root,
         enabled=_as_bool(lifecycle.get("remote_enabled", data.get("remote_enabled")), True),
         supervised=_as_bool(lifecycle.get("remote_supervised", data.get("remote_supervised")), True),
         disabled_path=disabled_state_path(hashi_root),
-        port=_resolve_remote_port(hashi_root, data),
-        use_tls=_as_bool(server.get("use_tls"), False),
+        port=int(endpoint["port"]),
+        use_tls=bool(endpoint["use_tls"]),
         backend=str(discovery.get("backend") or "lan"),
+        host=str(endpoint.get("host") or ""),
     )
 
 

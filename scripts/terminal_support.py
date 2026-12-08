@@ -11,7 +11,6 @@ from pathlib import Path
 import re
 import shutil
 import sys
-import socket
 import subprocess
 import time
 from contextvars import ContextVar
@@ -166,14 +165,59 @@ def _command(argv):
     return 'tui'
 
 
+def _configured_api_host(root):
+    """The host recorded for peers in ``agents.json``, when the operator set one."""
+
+    import json
+
+    try:
+        data = json.loads((Path(root) / 'agents.json').read_text(encoding='utf-8-sig'))
+    except Exception:
+        return None
+    global_cfg = data.get('global') if isinstance(data, dict) else None
+    if not isinstance(global_cfg, dict):
+        return None
+    value = str(global_cfg.get('api_host') or '').strip()
+    if not value or value in {'0.0.0.0', '::'}:
+        return None
+    return value
+
+
+def _health_status(host, port, use_tls):
+    """Return ``(reachable, detail)`` from a real ``/health`` request.
+
+    A TCP connect only proves that something is listening: the round-2 probe
+    called a port reachable while the service answered 503 to every request.
+    Read the configured scheme/port and report the status the service returned.
+    """
+
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    scheme = 'https' if use_tls else 'http'
+    url = f'{scheme}://{host}:{int(port)}/health'
+    context = ssl._create_unverified_context() if use_tls else None
+    try:
+        with urllib.request.urlopen(url, timeout=1.5, context=context) as response:
+            status = int(getattr(response, 'status', 0) or 0)
+    except urllib.error.HTTPError as exc:
+        return False, f'health returned HTTP {exc.code}'
+    except Exception as exc:
+        return False, type(exc).__name__
+    if 200 <= status < 300:
+        return True, ''
+    return False, f'health returned HTTP {status}'
+
+
 def _lan_probe(root):
     """Report the address a peer would use, and whether it answers right now."""
 
     from orchestrator import service_endpoints
     from orchestrator.remote_lifecycle import load_settings
 
-    report = {'bind_host': None, 'publishable_host': None, 'port': None,
-              'scheme': None, 'reachable': None, 'detail': ''}
+    report = {'bind_host': None, 'publishable_host': None, 'api_host': None,
+              'port': None, 'scheme': None, 'reachable': None, 'detail': ''}
     try:
         settings = load_settings(root)
     except Exception as exc:
@@ -181,27 +225,106 @@ def _lan_probe(root):
         return report
     report['port'] = int(settings.port)
     report['scheme'] = 'https' if settings.use_tls else 'http'
+    bind_host = str(getattr(settings, 'host', '') or '').strip()
+    report['bind_host'] = bind_host or None
+    api_host = _configured_api_host(root)
+    if api_host:
+        report['api_host'] = api_host
     try:
         hosts = list(service_endpoints.discover_local_hosts())
     except Exception as exc:
         report['detail'] = type(exc).__name__ + ': interface discovery unavailable'
         hosts = []
-    publishable = [h for h in hosts if h not in {'127.0.0.1', '::1'}]
-    report['publishable_host'] = publishable[0] if publishable else (hosts[0] if hosts else None)
-    target = report['publishable_host'] or '127.0.0.1'
     try:
-        with socket.create_connection((target, report['port']), timeout=1.0):
-            report['reachable'] = True
-    except OSError as exc:
-        report['reachable'] = False
-        report['detail'] = type(exc).__name__
+        publishable = service_endpoints.connectable_host_for_bind(
+            bind_host or '0.0.0.0', candidates=hosts,
+        )
+    except Exception:
+        publishable = None
+    report['publishable_host'] = publishable
+    target = api_host or publishable or '127.0.0.1'
+    reachable, detail = _health_status(target, report['port'], settings.use_tls)
+    report['reachable'] = reachable
+    if detail:
+        report['detail'] = detail
     return report
+
+
+_FIREWALL_FIELDS = {
+    'enabled': ('enabled', '已启用'),
+    'action': ('action', '操作'),
+    'port': ('localport', '本地端口'),
+}
+
+_ENABLED_VALUES = {'yes', 'true', '是'}
+_ALLOW_VALUES = {'allow', '允许'}
+_BLOCK_VALUES = {'block', '阻止'}
+
+
+def _netsh_field(block, field):
+    """Read one field from a single netsh rule block."""
+
+    for key in _FIREWALL_FIELDS[field]:
+        for line in block:
+            text = line.strip()
+            for separator in (':', '：'):
+                if text.lower().startswith(key + separator):
+                    return text[len(key) + 1:].strip()
+    return ''
+
+
+def _netsh_rule_blocks(lines):
+    """Split netsh output into one block per rule.
+
+    Round 2 read a fixed window of lines after the port match, so one rule's
+    Action answered for its neighbour; each rule now parses on its own.
+    """
+
+    blocks, current = [], None
+    for line in lines:
+        stripped = line.strip().lower()
+        starts = (stripped.startswith('rule name:')
+                  or stripped.startswith('规则名称:')
+                  or stripped.startswith('规则名称：'))
+        if starts:
+            if current:
+                blocks.append(current)
+            current = [line]
+        elif current is not None:
+            if line.strip():
+                current.append(line)
+            else:
+                blocks.append(current)
+                current = None
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def _port_in_localports(value, wanted):
+    """True when netsh's LocalPort covers ``wanted`` (single, list or range)."""
+
+    for token in value.replace('，', ',').split(','):
+        token = token.strip()
+        if not token:
+            continue
+        if token == wanted:
+            return True
+        low, _, high = token.partition('-')
+        if high:
+            try:
+                if int(low) <= int(wanted) <= int(high):
+                    return True
+            except (TypeError, ValueError):
+                continue
+    return False
 
 
 def _firewall_probe(port):
     """Read-only Windows inbound-rule check for the Remote port."""
 
-    report = {'checked': False, 'rule_present': None, 'detail': 'not a Windows host'}
+    report = {'checked': False, 'rule_present': None, 'blocked': None,
+              'detail': 'not a Windows host'}
     if os.name != 'nt':
         return report
     try:
@@ -214,19 +337,29 @@ def _firewall_probe(port):
         return report
     report['checked'] = True
     wanted = str(int(port or 0))
-    lines = (completed.stdout or '').splitlines()
-    present = False
-    for index, line in enumerate(lines):
-        if wanted and wanted in line and ('LocalPort' in line or '本地端口' in line):
-            window = '\n'.join(lines[index:index + 18])
-            if 'Allow' in window or '允许' in window:
-                present = True
-                break
-    report['rule_present'] = present
-    report['detail'] = ('inbound allow rule mentions port ' + wanted) if present else (
-        'no inbound allow rule mentions port ' + wanted)
+    allow = block = False
+    for rule in _netsh_rule_blocks((completed.stdout or '').splitlines()):
+        if _netsh_field(rule, 'enabled').lower() not in _ENABLED_VALUES:
+            continue
+        if not _port_in_localports(_netsh_field(rule, 'port'), wanted):
+            continue
+        action = _netsh_field(rule, 'action').lower()
+        if action in _ALLOW_VALUES:
+            allow = True
+        elif action in _BLOCK_VALUES:
+            block = True
+    report['rule_present'] = allow
+    report['blocked'] = block
+    if allow and block:
+        report['detail'] = (f'port {wanted} has both Allow and Block inbound rules; '
+                            'Block wins')
+    elif allow:
+        report['detail'] = 'inbound allow rule mentions port ' + wanted
+    elif block:
+        report['detail'] = 'inbound block rule mentions port ' + wanted + '; no allow rule'
+    else:
+        report['detail'] = 'no enabled inbound rule mentions port ' + wanted
     return report
-
 
 
 def doctor(registry, inspect):

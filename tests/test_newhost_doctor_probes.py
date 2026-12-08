@@ -1,0 +1,281 @@
+"""Round 3 review: the doctor probes must read what the service really says.
+
+Round 2 called a port reachable on a bare TCP connect (a 503 still counted as
+up, and the service saw zero HTTP requests), and the firewall reader read a
+fixed window of lines so one rule's Action answered for its neighbour.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import threading
+import types
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from orchestrator import remote_endpoint_config, remote_lifecycle, service_endpoints
+from scripts import terminal_support
+
+REMOTE_CONFIG = """server:
+  host: 127.0.0.1
+  port: %d
+  use_tls: false
+discovery:
+  backend: lan
+"""
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+class _HealthServer:
+    """A real HTTP server, so the probe has something to actually talk to."""
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        self.requests = 0
+        self.paths: list[str] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - http.server naming
+                outer.requests += 1
+                outer.paths.append(self.path)
+                self.send_response(outer.status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status":"x"}')
+
+            def log_message(self, *args) -> None:
+                return
+
+        self._server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self._server.server_address[1])
+
+    def __enter__(self) -> "_HealthServer":
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+        return False
+
+
+def _configured_root(tmp: Path, port: int) -> Path:
+    _write(tmp / "remote" / "config.yaml", REMOTE_CONFIG % port)
+    return tmp
+
+
+class LanProbeTests(unittest.TestCase):
+    def test_a_serving_remote_answers_health_on_the_configured_endpoint(self) -> None:
+        with TemporaryDirectory() as raw, _HealthServer(200) as server:
+            root = _configured_root(Path(raw), server.port)
+            report = terminal_support._lan_probe(root)
+            self.assertTrue(report["reachable"])
+            self.assertEqual(report["detail"], "")
+            self.assertGreaterEqual(server.requests, 1)
+            self.assertEqual(server.paths[0], "/health")
+            self.assertEqual(report["port"], server.port)
+            self.assertEqual(report["scheme"], "http")
+            self.assertEqual(report["bind_host"], "127.0.0.1")
+
+    def test_a_503_is_unreachable_and_the_status_is_visible(self) -> None:
+        with TemporaryDirectory() as raw, _HealthServer(503) as server:
+            root = _configured_root(Path(raw), server.port)
+            report = terminal_support._lan_probe(root)
+            self.assertFalse(report["reachable"])
+            self.assertIn("503", report["detail"])
+            self.assertGreaterEqual(server.requests, 1)
+
+    def test_a_port_nobody_listens_on_is_unreachable(self) -> None:
+        with TemporaryDirectory() as raw:
+            probe = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+            closed_port = int(probe.server_address[1])
+            probe.server_close()
+            root = _configured_root(Path(raw), closed_port)
+            report = terminal_support._lan_probe(root)
+            self.assertFalse(report["reachable"])
+            self.assertTrue(report["detail"])
+
+    def test_the_recorded_api_host_is_the_address_peers_are_told(self) -> None:
+        with TemporaryDirectory() as raw, _HealthServer(200) as server:
+            root = _configured_root(Path(raw), server.port)
+            _write(root / "agents.json", json.dumps({"global": {"api_host": "127.0.0.1"}}))
+            report = terminal_support._lan_probe(root)
+            self.assertEqual(report["api_host"], "127.0.0.1")
+            self.assertTrue(report["reachable"])
+
+    def test_a_wildcard_api_host_is_not_reported_as_an_address(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = _configured_root(Path(raw), 8766)
+            _write(root / "agents.json", json.dumps({"global": {"api_host": "0.0.0.0"}}))
+            self.assertIsNone(terminal_support._configured_api_host(root))
+
+
+NETSH_TWO_RULES = """----------------------------------------------------------------------
+Rule Name:                            HASHI Remote (allow)
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Private,Public
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             TCP
+LocalPort:                            48255
+RemotePort:                           Any
+Edge traversal:                       No
+Action:                               Allow
+
+Rule Name:                            HASHI Remote (block)
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Private,Public
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             TCP
+LocalPort:                            48255
+RemotePort:                           Any
+Edge traversal:                       No
+Action:                               Block
+"""
+
+NETSH_NEIGHBOUR_BLOCK = """Rule Name:                            other (allow)
+Enabled:                              Yes
+LocalPort:                            48255
+Action:                               Allow
+
+Rule Name:                            other (block)
+Enabled:                              Yes
+LocalPort:                            1111
+Action:                               Block
+"""
+
+NETSH_DISABLED_ALLOW = """Rule Name:                            disabled (allow)
+Enabled:                              No
+LocalPort:                            48255
+Action:                               Allow
+"""
+
+NETSH_PORT_RANGE = """Rule Name:                            range (allow)
+Enabled:                              Yes
+LocalPort:                            48200-48300
+Action:                               Allow
+"""
+
+
+def _firewall_probe(output: str, port: int) -> dict:
+    completed = types.SimpleNamespace(stdout=output)
+    with mock.patch.object(terminal_support.subprocess, "run", return_value=completed):
+        return terminal_support._firewall_probe(port)
+
+
+@unittest.skipUnless(os.name == "nt", "netsh parsing only runs on Windows")
+class FirewallProbeTests(unittest.TestCase):
+    def test_allow_and_block_on_the_same_port_are_both_reported(self) -> None:
+        report = _firewall_probe(NETSH_TWO_RULES, 48255)
+        self.assertTrue(report["rule_present"])
+        self.assertTrue(report["blocked"])
+        self.assertIn("Block", report["detail"])
+
+    def test_a_neighbour_rule_action_is_not_borrowed(self) -> None:
+        report = _firewall_probe(NETSH_NEIGHBOUR_BLOCK, 48255)
+        self.assertTrue(report["rule_present"])
+        self.assertFalse(report["blocked"])
+
+    def test_a_block_for_the_port_without_an_allow_is_reported(self) -> None:
+        report = _firewall_probe(NETSH_TWO_RULES.split("Rule Name:                            HASHI Remote (allow)")[0]
+                                 + "Rule Name:                            HASHI Remote (block)\n"
+                                 + "Enabled:                              Yes\n"
+                                 + "LocalPort:                            48255\n"
+                                 + "Action:                               Block\n", 48255)
+        self.assertFalse(report["rule_present"])
+        self.assertTrue(report["blocked"])
+
+    def test_a_disabled_rule_does_not_count(self) -> None:
+        report = _firewall_probe(NETSH_DISABLED_ALLOW, 48255)
+        self.assertFalse(report["rule_present"])
+
+    def test_a_port_range_covers_the_wanted_port(self) -> None:
+        report = _firewall_probe(NETSH_PORT_RANGE, 48255)
+        self.assertTrue(report["rule_present"])
+
+
+class PortPrecedenceTests(unittest.TestCase):
+    def test_an_invalid_instance_port_falls_through_to_the_global_port(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            _write(root / "agents.json", json.dumps(
+                {"global": {"instance_id": "msi", "remote_port": 48256}}))
+            _write(root / "instances.json", "\ufeff" + json.dumps(
+                {"instances": {"msi": {"remote_port": "not-a-port"}}}))
+            self.assertEqual(remote_endpoint_config.resolve_remote_endpoint(root)["port"], 48256)
+            self.assertEqual(remote_lifecycle.load_settings(root).port, 48256)
+
+    def test_a_zero_instance_port_falls_through_to_the_global_port(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            _write(root / "agents.json", json.dumps(
+                {"global": {"instance_id": "msi", "remote_port": 48256}}))
+            _write(root / "instances.json", json.dumps(
+                {"instances": {"msi": {"remote_port": 0}}}))
+            self.assertEqual(remote_endpoint_config.resolve_remote_endpoint(root)["port"], 48256)
+
+    def test_a_valid_instance_port_still_wins(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            _write(root / "agents.json", json.dumps(
+                {"global": {"instance_id": "msi", "remote_port": 48256}}))
+            _write(root / "instances.json", json.dumps(
+                {"instances": {"msi": {"remote_port": 48257}}}))
+            self.assertEqual(remote_endpoint_config.resolve_remote_endpoint(root)["port"], 48257)
+
+    def test_the_configured_bind_host_reaches_settings(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            _write(root / "remote" / "config.yaml", "server:\n  host: 0.0.0.0\n  port: 48255\n")
+            self.assertEqual(remote_lifecycle.load_settings(root).host, "0.0.0.0")
+
+
+class FirstBootTemplateTests(unittest.TestCase):
+    def test_the_written_template_names_the_wildcard_host(self) -> None:
+        with TemporaryDirectory() as raw:
+            path = remote_lifecycle.ensure_default_remote_config(raw)
+            self.assertIsNotNone(path)
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("host: 0.0.0.0", text)
+            settings = remote_lifecycle.load_settings(raw)
+            self.assertEqual(settings.host, "0.0.0.0")
+            self.assertFalse(settings.use_tls)
+
+
+class WildcardPublishOrderTests(unittest.TestCase):
+    def test_a_private_ipv4_wins_whatever_the_enumeration_order(self) -> None:
+        forward = ["8.8.8.8", "10.1.2.3"]
+        self.assertEqual(
+            service_endpoints.connectable_host_for_bind("0.0.0.0", candidates=forward),
+            "10.1.2.3",
+        )
+        self.assertEqual(
+            service_endpoints.connectable_host_for_bind("0.0.0.0", candidates=list(reversed(forward))),
+            "10.1.2.3",
+        )
+
+    def test_loopback_is_still_the_last_resort(self) -> None:
+        self.assertEqual(
+            service_endpoints.connectable_host_for_bind("0.0.0.0", candidates=["127.0.0.1"]),
+            "127.0.0.1",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

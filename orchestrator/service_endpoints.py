@@ -207,6 +207,27 @@ def select_service_bind_host(
     return configured
 
 
+def _publish_rank(host: str, bind_host: str) -> int:
+    """Order candidate publishes so a LAN IPv4 wins over enumeration order.
+
+    A wildcard IPv4 listener is reachable on every interface, so the address a
+    peer is told to use must be chosen by meaning, not by whatever the NIC list
+    happened to yield first: private IPv4, then any other IPv4, then other
+    families, and loopback only when the machine has nothing else.
+    """
+
+    if _is_loopback(host):
+        return 3
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return 2
+    if address.version == 4:
+        if bind_host != "0.0.0.0":
+            return 1
+        return 0 if address.is_private else 1
+    return 2
+
 def connectable_host_for_bind(
     bind_host: Any,
     *,
@@ -235,12 +256,12 @@ def connectable_host_for_bind(
             and resolved not in usable
         ):
             usable.append(resolved)
-    for resolved in usable:
-        if not _is_loopback(resolved):
-            return resolved
-    for resolved in usable:
-        if _is_loopback(resolved):
-            return resolved
+    ranked = sorted(
+        enumerate(usable),
+        key=lambda item: (_publish_rank(item[1], host), item[0]),
+    )
+    if ranked:
+        return ranked[0][1]
     return "::1" if host == "::" else "127.0.0.1"
 
 

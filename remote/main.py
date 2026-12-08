@@ -39,6 +39,7 @@ from orchestrator.agent_move.package import (
     AGENT_MOVE_CAPABILITY,
     AGENT_TRANSFER_LIFECYCLE_CAPABILITY,
 )
+from orchestrator.remote_endpoint_config import as_bool
 from orchestrator.remote_lifecycle import read_disabled_state
 from orchestrator.runtime_defaults import DEFAULT_WORKBENCH_PORT
 from orchestrator.stable_port_allocator import (
@@ -1407,8 +1408,8 @@ def main(
             attempted_ports,
             assignment.state_path,
         )
-    use_tls = not args.no_tls if args.no_tls else server_cfg.get("use_tls", False)
-    lan_mode = not args.no_lan_mode if args.no_lan_mode else security_cfg.get("lan_mode", False)
+    use_tls = not args.no_tls if args.no_tls else as_bool(server_cfg.get("use_tls"), False)
+    lan_mode = not args.no_lan_mode if args.no_lan_mode else as_bool(security_cfg.get("lan_mode"), False)
     pairing_auto_approve = (
         args.pairing_auto_approve
         if args.pairing_auto_approve is not None
