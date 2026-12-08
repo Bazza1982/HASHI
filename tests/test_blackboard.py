@@ -535,6 +535,23 @@ async def test_a_personal_request_without_a_credential_is_refused(tmp_path: Path
     assert _body(refused)["error"] == "not_authenticated"
 
 
+def test_the_registered_bridge_speaks_through_the_runtime_not_its_view(tmp_path: Path):
+    """The wiring must hand over the runtime: a remote voice view cannot speak."""
+    from aiohttp import web
+
+    class _Runtime:
+        voice_manager = object()  # stands in for _RemoteVoiceManagerView
+
+    runtime = _Runtime()
+    server = _StubServer(web.Application(), _config(tmp_path))
+    server._runtime_map = lambda: {"yun": runtime}
+
+    api = register_routes(server)
+    assert api.tts is not None
+    assert api.tts._lookup("yun") is runtime
+    assert api.tts._lookup("YUN") is runtime
+
+
 def test_the_real_server_hands_the_routes_the_strict_entry(tmp_path: Path):
     from orchestrator.workbench_api import WorkbenchApiServer
 
@@ -776,3 +793,370 @@ async def test_an_unwritable_cache_degrades_instead_of_raising(tmp_path: Path):
     assert payload["ok"] is False
     assert payload["degraded"] is True
     assert payload["code"] == "tts_cache_unavailable"
+
+
+# ---- Worker speech, cross-process writes and cache publication -----------
+
+import base64
+import os
+import subprocess
+import sys
+
+
+class FakeWorkerClient:
+    """The Core's private IPC peer, answered locally for one Agent."""
+
+    generation_id = "gen-test"
+    pid = 4242
+
+    def __init__(self, agent_name: str, *, selected: bool, speech: list):
+        self.agent_name = agent_name
+        self.selected = selected
+        self.speech = list(speech)
+        self.calls: list[dict] = []
+
+    async def call(self, method, params=None, *, timeout=None):
+        if method == "runtime.tui_voice_state":
+            return {"voice_selected": self.selected, "profile": "warm_female"}
+        if method == "runtime.tui_speech":
+            self.calls.append(dict(params or {}))
+            reply = self.speech.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        raise AssertionError(f"unexpected Worker request {method}")
+
+
+def _worker_handle(client: FakeWorkerClient):
+    """The real Core handle: its voice view is remote and cannot synthesize."""
+    from orchestrator.function_worker_supervisor import AgentRuntimeHandle
+
+    return AgentRuntimeHandle(
+        kernel=SimpleNamespace(global_cfg=None), client=client, metadata={}
+    )
+
+
+def _speech_result(
+    content: bytes,
+    *,
+    provider: str = "edge",
+    voice: str = "zh-CN-XiaoxiaoNeural",
+    language: str = "zh",
+) -> dict:
+    return {
+        "content_b64": base64.b64encode(content).decode("ascii"),
+        "size_bytes": len(content),
+        "sha256": "0" * 64,
+        "media_type": "audio/ogg",
+        "provider": provider,
+        "voice_name": voice,
+        "language": language,
+        "notice": None,
+    }
+
+
+async def _board_for(api: BlackboardApi, agent: str = "yun") -> str:
+    created = await api.handle_create(
+        FakeRequest(payload={"agent": agent, "session_id": "ses_1", "title": "t", "html": "<p/>"})
+    )
+    return _body(created)["blackboard_id"]
+
+
+async def test_a_worker_runtime_speaks_through_the_handle_speech_rpc(tmp_path: Path):
+    client = FakeWorkerClient(
+        "yun", selected=True, speech=[_speech_result(b"OggS-worker-voice")]
+    )
+    api = _api(tmp_path, manager=_worker_handle(client))
+    board_id = await _board_for(api)
+
+    payload = _body(
+        await api.handle_tts(
+            FakeRequest(
+                match_info={"bb_id": board_id},
+                payload={"text": "你好，世界", "language": "zh"},
+            )
+        )
+    )
+    assert payload["ok"] is True
+    assert payload["degraded"] is False
+    assert payload["provider"] == "edge"
+    assert payload["bytes"] == len(b"OggS-worker-voice")
+    call = client.calls[0]
+    assert "voice" not in call, "an explicit Agent choice speaks through the Agent"
+    assert call["publish"] is False, "a narration is not mirrored as a chat reply"
+    assert call["source_language"] == "zh"
+
+    played = await api.handle_audio(
+        FakeRequest(
+            match_info={"bb_id": board_id, "audio_id": payload["audio_id"] + ".ogg"}
+        )
+    )
+    assert played.status == 200
+
+
+async def test_an_unselected_agent_speaks_the_contract_kokoro_over_the_rpc(
+    tmp_path: Path,
+):
+    client = FakeWorkerClient(
+        "yun",
+        selected=False,
+        speech=[
+            _speech_result(b"OggS-kokoro", provider="kokoro", voice="zf_xiaoxiao")
+        ],
+    )
+    api = _api(tmp_path, manager=_worker_handle(client))
+    board_id = await _board_for(api)
+
+    payload = _body(
+        await api.handle_tts(
+            FakeRequest(
+                match_info={"bb_id": board_id},
+                payload={"text": "你好，世界", "language": "zh"},
+            )
+        )
+    )
+    assert payload["ok"] is True
+    assert payload["provider"] == "kokoro"
+    assert client.calls[0]["voice"] == {
+        "provider": "kokoro",
+        "voice_name": "zf_xiaoxiao",
+        "provider_options": {"lang_code": "z"},
+    }
+
+
+async def test_a_worker_answer_in_another_language_falls_back_over_the_rpc(
+    tmp_path: Path,
+):
+    client = FakeWorkerClient(
+        "yun",
+        selected=True,
+        speech=[
+            _speech_result(b"OggS-en", provider="edge", language="en"),
+            _speech_result(b"OggS-zh", provider="kokoro", voice="zf_xiaoxiao"),
+        ],
+    )
+    api = _api(tmp_path, manager=_worker_handle(client))
+    board_id = await _board_for(api)
+
+    payload = _body(
+        await api.handle_tts(
+            FakeRequest(
+                match_info={"bb_id": board_id},
+                payload={"text": "你好，世界", "language": "zh"},
+            )
+        )
+    )
+    assert payload["ok"] is True
+    assert payload["provider"] == "kokoro"
+    assert len(client.calls) == 2
+    assert client.calls[1]["voice"]["voice_name"] == "zf_xiaoxiao"
+
+
+async def test_the_worker_speech_call_uses_the_requested_voice(tmp_path: Path):
+    """The Worker half of the same RPC: an explicit voice bypasses the Agent's."""
+    from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
+    from orchestrator.voice_synthesizer import VoiceAsset
+
+    ogg = tmp_path / "worker-asset.ogg"
+    ogg.write_bytes(b"OggS-worker-asset")
+
+    class _Manager:
+        def __init__(self):
+            self.calls = []
+
+        def get_voice_profile_id(self):
+            return "warm_female"
+
+        async def synthesize_configured(self, **kwargs):
+            self.calls.append(kwargs)
+            return SimpleNamespace(
+                asset=VoiceAsset(
+                    provider="kokoro",
+                    text="t",
+                    spoken_text="t",
+                    wav_path=None,
+                    ogg_path=ogg,
+                    voice_name="zf_xiaoxiao",
+                    language="zh",
+                )
+            )
+
+    manager = _Manager()
+    runtime = SimpleNamespace(name="yun", voice_manager=manager)
+    result = await FlexibleAgentRuntime.synthesize_tui_speech(
+        runtime,
+        "你好，世界",
+        "req-1",
+        "zh",
+        voice={
+            "provider": "kokoro",
+            "voice_name": "zf_xiaoxiao",
+            "provider_options": {"lang_code": "z"},
+        },
+        publish=False,
+    )
+    assert manager.calls[0]["provider"] == "kokoro"
+    assert manager.calls[0]["voice_name"] == "zf_xiaoxiao"
+    assert manager.calls[0]["provider_options"] == {"lang_code": "z"}
+    assert result["provider"] == "kokoro"
+    assert base64.b64decode(result["content_b64"]) == b"OggS-worker-asset"
+
+
+def test_the_real_voice_manager_hides_seeded_defaults_from_the_probe(tmp_path: Path):
+    from orchestrator.voice_manager import VoiceManager
+
+    workspace = tmp_path / "agent"
+    workspace.mkdir()
+    manager = VoiceManager(workspace_dir=workspace, media_dir=tmp_path / "media")
+
+    # The merged state always names a provider, which is exactly why it cannot
+    # answer "did this Agent choose anything?".
+    assert str(manager.get_state().get("provider") or "")
+    assert manager.explicit_selection() is None
+
+    (workspace / "voice_state.json").write_text(
+        json.dumps({"provider": "kokoro", "voice_name": "zf_xiaoxiao"}),
+        encoding="utf-8",
+    )
+    assert manager.explicit_selection() == {
+        "provider": "kokoro",
+        "voice_name": "zf_xiaoxiao",
+        "provider_options": {},
+    }
+
+
+_CHILD_WRITER = '''
+import sys
+import time
+from pathlib import Path
+
+from orchestrator.blackboard import BlackboardStore
+
+root, owner, board, field, go = sys.argv[1:6]
+store = BlackboardStore(Path(root))
+original = BlackboardStore._write
+
+
+def slow_write(self, board_owner, record):
+    # A real write is a few milliseconds; this widens the read-then-write window
+    # so an unserialised edge is visible instead of lucky.
+    time.sleep(0.4)
+    original(self, board_owner, record)
+
+
+BlackboardStore._write = slow_write
+deadline = time.time() + 30
+while not Path(go).exists():
+    if time.time() > deadline:
+        raise SystemExit("the start signal never arrived")
+    time.sleep(0.01)
+if field == "title":
+    store.update(owner, board, title="Renamed")
+else:
+    store.update(owner, board, state={"page": 2})
+print("done", field)
+'''
+
+
+def test_a_tool_process_and_the_api_process_keep_both_writes(tmp_path: Path):
+    store = _store(tmp_path)
+    record = _store(tmp_path).create(
+        "user:1",
+        instance="msi",
+        agent="yun",
+        session_id="ses_1",
+        title="start",
+        html="<p/>",
+    )
+    board_id = record["blackboard_id"]
+    script = tmp_path / "writer.py"
+    script.write_text(_CHILD_WRITER, encoding="utf-8")
+    go = tmp_path / "go"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    children = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-B",
+                str(script),
+                str(store.root),
+                "user:1",
+                board_id,
+                field,
+                str(go),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for field in ("title", "state")
+    ]
+    time.sleep(0.6)
+    go.write_text("go", encoding="utf-8")
+    for child in children:
+        out, err = child.communicate(timeout=120)
+        assert child.returncode == 0, err.decode("utf-8", "replace")
+
+    final = store.load("user:1", board_id)
+    assert final["title"] == "Renamed"
+    assert final["state"] == {"page": 2}
+    assert final["version"] == 3
+
+
+async def test_a_half_published_audio_is_not_a_cache_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import orchestrator.blackboard as module
+
+    ogg = tmp_path / "voice.ogg"
+    ogg.write_bytes(b"OggS-fake")
+    manager = FakeVoiceManager(state={}, asset_path=ogg)
+    store = _store(tmp_path)
+    api = BlackboardApi(
+        store=store,
+        instance="msi",
+        owner_for=lambda request: "user:1",
+        tts=BlackboardTts(store, voice_manager_lookup=lambda agent: manager),
+    )
+    board_id = await _board_for(api)
+
+    real_replace = module.os.replace
+    fail_sidecar = [True]
+
+    def flaky_replace(source, target, *args, **kwargs):
+        if fail_sidecar[0] and str(target).endswith(".json"):
+            raise OSError("the attribution sidecar could not be published")
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "replace", flaky_replace)
+    first = _body(
+        await api.handle_tts(
+            FakeRequest(
+                match_info={"bb_id": board_id},
+                payload={"text": "你好，世界", "language": "zh"},
+            )
+        )
+    )
+    assert first["ok"] is False
+    assert first["code"] == "tts_cache_unavailable"
+
+    fail_sidecar[0] = False
+    second = _body(
+        await api.handle_tts(
+            FakeRequest(
+                match_info={"bb_id": board_id},
+                payload={"text": "你好，世界", "language": "zh"},
+            )
+        )
+    )
+    assert second["ok"] is True
+    assert second["degraded"] is False
+    played = await api.handle_audio(
+        FakeRequest(
+            match_info={"bb_id": board_id, "audio_id": second["audio_id"] + ".ogg"}
+        )
+    )
+    assert played.status == 200

@@ -18,15 +18,18 @@ Blackboard id from another owner resolves to 404 rather than leaking content.
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import hashlib
 import json
 import os
 import re
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 BLACKBOARD_ID_RE = re.compile(r"^bb_[0-9a-f]{16}$")
 AUDIO_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -197,6 +200,71 @@ def _store_lock(root: Path) -> threading.Lock:
         return lock
 
 
+# A board is written by two processes: the Worker that runs the Agent's Tools
+# and the Core process that serves the Backend API. A threading lock cannot
+# coordinate those, so the read-modify-write also takes an OS-level lock on a
+# file next to the boards. The wait is bounded: a stuck holder must surface as
+# a retryable error rather than block an HTTP handler forever.
+LOCK_FILE_NAME = ".boards.lock"
+LOCK_TIMEOUT_SECONDS = 30.0
+
+
+@contextlib.contextmanager
+def _board_file_lock(root: Path) -> Iterator[None]:
+    """Serialise one board directory across processes (POSIX flock / msvcrt)."""
+    path = Path(root) / LOCK_FILE_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    locked = False
+    try:
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+        if os.name == "nt":
+            import msvcrt
+
+            while not locked:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                    locked = True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise BlackboardError(
+                            "blackboard_busy",
+                            "another process is writing this Blackboard",
+                            status=503,
+                        ) from None
+        else:
+            import fcntl
+
+            while not locked:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise BlackboardError(
+                            "blackboard_busy",
+                            "another process is writing this Blackboard",
+                            status=503,
+                        ) from None
+                    time.sleep(0.01)
+        yield
+    finally:
+        try:
+            if locked:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
 class BlackboardStore:
     """One JSON document per Blackboard; a new id never reuses a file."""
 
@@ -238,6 +306,13 @@ class BlackboardStore:
         if not isinstance(document, dict) or document.get("owner") != str(owner):
             return None
         return document
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """One read-modify-write, serialised across threads and processes."""
+        with self._lock:
+            with _board_file_lock(self.root):
+                yield
 
     @staticmethod
     def public(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -339,7 +414,7 @@ class BlackboardStore:
         title: Any = None,
     ) -> dict[str, Any]:
         """Source update (html) and pure state/parameter updates are distinct."""
-        with self._lock:
+        with self._locked():
             record = self.load(owner, blackboard_id)
             changed = False
             if html is not None:
@@ -371,7 +446,7 @@ class BlackboardStore:
         request_reply: bool = False,
     ) -> tuple[dict[str, Any], int]:
         """Workbench's throttled report. Returns (record, events appended)."""
-        with self._lock:
+        with self._locked():
             record = self.load(owner, blackboard_id)
             merged = list(record.get("recent_events") or [])
             seen = {str(item.get("id") or "") for item in merged if item.get("id")}
@@ -405,34 +480,51 @@ class BlackboardStore:
         audio_id = hashlib.sha256(str(key).encode("utf-8")).hexdigest()[:32]
         self.audio_root.mkdir(parents=True, exist_ok=True)
         path = self.audio_path(audio_id)
-        if not path.exists():
-            tmp = self.audio_root / f"{audio_id}.ogg.tmp"
-            tmp.write_bytes(payload)
-            os.replace(tmp, path)
-        # The sidecar names the owner and the board the audio belongs to; it is
-        # rewritten whenever it is missing so a playback can always be
-        # attributed instead of being served to whoever guesses the id.
         sidecar = self.audio_root / f"{audio_id}.json"
-        if not sidecar.exists():
+        created = not path.exists()
+        try:
+            if created:
+                tmp = self.audio_root / f"{audio_id}.ogg.tmp"
+                tmp.write_bytes(payload)
+                os.replace(tmp, path)
+            # The sidecar names the owner and the board the audio belongs to.
+            # Audio without it can never be attributed, so it is published (or
+            # republished after an earlier failure) before the cache can answer
+            # a hit: a half-published entry must never look like a success.
             tmp = self.audio_root / f"{audio_id}.json.tmp"
             tmp.write_text(
                 json.dumps(dict(meta), ensure_ascii=False, default=str),
                 encoding="utf-8",
             )
             os.replace(tmp, sidecar)
+        except OSError:
+            if created:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise
         return audio_id
 
     def cached_audio(self, audio_id: str) -> tuple[Path, dict[str, Any]] | None:
+        """A cache hit must be attributable and playable, or it is a miss."""
         path = self.audio_path(audio_id)
-        if not path.exists():
-            return None
         try:
             meta = json.loads(
                 (self.audio_root / f"{audio_id}.json").read_text(encoding="utf-8")
             )
         except (OSError, ValueError):
-            meta = {}
-        return path, meta if isinstance(meta, dict) else {}
+            return None
+        if not isinstance(meta, dict):
+            return None
+        if not str(meta.get("owner") or "") or not str(meta.get("blackboard_id") or ""):
+            return None
+        try:
+            if not path.is_file() or path.stat().st_size <= 0:
+                return None
+        except OSError:
+            return None
+        return path, meta
 
 
 def _state_dir(global_config: Any) -> Path:
@@ -457,7 +549,13 @@ def deep_link(instance: str, blackboard_id: str) -> str:
     return f"/blackboard/{instance}/{blackboard_id}"
 
 class BlackboardTts:
-    """Reuse the shared TTS platform, then fall back to local CPU Kokoro."""
+    """Reuse the shared TTS platform, then fall back to local CPU Kokoro.
+
+    A Core process normally holds an ``AgentRuntimeHandle``. Its voice view is a
+    remote view with no synthesis methods at all, so speech has to travel over
+    the existing Worker speech RPC. An in-process VoiceManager is still accepted
+    for embedded runtimes, which keeps one implementation for both wirings.
+    """
 
     def __init__(
         self,
@@ -478,8 +576,155 @@ class BlackboardTts:
             self._locks[key] = lock
         return lock
 
+    # ---- resolution helpers ------------------------------------------------
     @staticmethod
-    def _result(audio_id: str, blackboard_id: str, meta: Mapping[str, Any], size: int) -> dict[str, Any]:
+    def _manager(target: Any) -> Any:
+        """The in-process VoiceManager behind a runtime, when there is one."""
+        if target is None:
+            return None
+        manager = getattr(target, "voice_manager", None)
+        return manager if manager is not None else target
+
+    @staticmethod
+    def _primary_language(language: Any) -> str:
+        return str(language or "").strip().casefold().split("-")[0].split("_")[0]
+
+    @classmethod
+    def _contract_voice(cls, language: Any) -> dict[str, Any]:
+        """The Blackboard's own voice: local CPU Kokoro, chosen per language."""
+        voice, lang_code = FALLBACK_VOICES.get(
+            cls._primary_language(language), FALLBACK_VOICES[DEFAULT_FALLBACK_LANGUAGE]
+        )
+        return {
+            "provider": "kokoro",
+            "voice_name": voice,
+            "provider_options": {"lang_code": lang_code},
+        }
+
+    @classmethod
+    def _speaks(cls, reported: Any, wanted: Any) -> bool:
+        """Does this audio actually speak the requested language?
+
+        The shared platform may answer in another language on its own; such an
+        answer must not pre-empt the Blackboard's contract voice. Audio that
+        reports no language is trusted rather than discarded.
+        """
+        target = cls._primary_language(wanted)
+        seen = cls._primary_language(reported)
+        if not seen or not target:
+            return True
+        return seen == target
+
+    async def _selection(self, target: Any) -> tuple[bool, str]:
+        """(does the Agent have its own voice?, identity used in the cache key)."""
+        if target is None:
+            return False, "contract"
+        view = getattr(target, "tui_voice_state", None)
+        if callable(view):
+            try:
+                state = await view() or {}
+            except Exception:  # pragma: no cover - a Worker that cannot answer
+                return False, "contract"
+            if isinstance(state, Mapping) and state.get("voice_selected"):
+                return True, f"agent:{state.get('profile') or 'default'}"
+            return False, "contract"
+        manager = self._manager(target)
+        probe = getattr(manager, "explicit_selection", None)
+        if callable(probe):
+            try:
+                chosen = probe() or None
+            except Exception:  # pragma: no cover - an unreadable voice file
+                chosen = None
+            if chosen:
+                return True, f"{chosen.get('provider')}:{chosen.get('voice_name') or ''}"
+            return False, "contract"
+        getter = getattr(manager, "get_state", None)
+        if not callable(getter):
+            return False, "contract"
+        try:
+            state = getter() or {}
+        except Exception:  # pragma: no cover - a broken Agent voice state
+            return False, "contract"
+        provider = str(state.get("provider") or "").strip()
+        voice = str(state.get("voice_name") or "").strip()
+        if not provider and not voice:
+            return False, "contract"
+        return True, f"{provider}:{voice}"
+
+    async def _speak(
+        self,
+        target: Any,
+        *,
+        agent: str,
+        text: str,
+        language: str,
+        voice: Mapping[str, Any] | None,
+        detail: Callable[[Any], str],
+    ) -> tuple[bytes | None, dict[str, Any], str]:
+        """One synthesis attempt: (audio, meta, failure reason)."""
+        rpc = getattr(target, "synthesize_tui_speech", None)
+        if callable(rpc):
+            try:
+                result = await rpc(
+                    text,
+                    self._request_id(),
+                    language,
+                    voice=dict(voice) if voice else None,
+                    # A narration is not a chat voice reply: it must not be
+                    # mirrored into the owner's conversation.
+                    publish=False,
+                )
+            except Exception as exc:
+                return None, {}, detail(exc)[:240]
+            audio = _decode_speech(result)
+            if audio is None:
+                return None, {}, "The Worker returned no usable speech audio."
+            return audio, _speech_meta(result, language), ""
+        manager = self._manager(target)
+        if manager is None:
+            return None, {}, "No speech provider is attached to this Agent."
+        try:
+            if voice:
+                configured = await manager.synthesize_configured(
+                    agent_name=agent,
+                    request_id=self._request_id(),
+                    text=text,
+                    provider=str(voice.get("provider") or ""),
+                    voice_name=voice.get("voice_name") or None,
+                    provider_options=dict(voice.get("provider_options") or {}),
+                    max_retries=0,
+                    source_language=language,
+                    source_surface="blackboard",
+                )
+                asset = getattr(configured, "asset", None)
+            else:
+                asset = await manager.synthesize_reply(
+                    agent,
+                    self._request_id(),
+                    text,
+                    force=True,
+                    source_language=language,
+                    source_surface="blackboard",
+                )
+        except Exception as exc:
+            return None, {}, detail(exc)[:240]
+        if asset is None:
+            return None, {}, "The speech platform returned no audio."
+        try:
+            audio = Path(asset.ogg_path).read_bytes()
+        except OSError as exc:
+            return None, {}, detail(exc)[:240]
+        return audio, {
+            "language": getattr(asset, "language", None) or language,
+            "provider": getattr(asset, "provider", None),
+            "voice": getattr(asset, "voice_name", None),
+            "notice": getattr(asset, "notice", None),
+        }, ""
+
+    @staticmethod
+    def _result(
+        audio_id: str, blackboard_id: str, meta: Mapping[str, Any], size: int
+    ) -> dict[str, Any]:
         return {
             "ok": True,
             "degraded": False,
@@ -491,24 +736,6 @@ class BlackboardTts:
             "provider": meta.get("provider"),
             "voice": meta.get("voice"),
         }
-
-    @staticmethod
-    def _speaks(asset: Any, wanted: str) -> bool:
-        """Does this asset actually speak the requested language?
-
-        The shared platform may answer in another language on its own; such an
-        asset must not pre-empt the Blackboard's contract voice. An asset that
-        reports no language is trusted rather than discarded.
-        """
-
-        def primary(value: Any) -> str:
-            return str(value or "").strip().casefold().split("-")[0].split("_")[0]
-
-        reported = primary(getattr(asset, "language", None))
-        target = primary(wanted)
-        if not reported or not target:
-            return True
-        return reported == target
 
     async def synthesize(
         self,
@@ -534,94 +761,25 @@ class BlackboardTts:
                 "message": "No speakable text was supplied for speech.",
             }
         lang = str(language or "").strip().casefold() or spoken_text_language(spoken)
-        manager = self._lookup(agent)
-        provider = voice = ""
-        if manager is not None:
-            try:
-                state = manager.get_state() or {}
-                provider = str(state.get("provider") or "").strip()
-                voice = str(state.get("voice_name") or "").strip()
-            except Exception:  # pragma: no cover - a broken Agent voice state
-                provider = voice = ""
+        target = self._lookup(agent)
+        selected, identity = await self._selection(target)
 
-        # The owner and the board are part of the cache key: content-addressed
-        # audio stays attributable to one board, so playback can verify it.
-        key = f"{owner}|{blackboard_id}|{agent}|{lang}|{provider}|{voice}|{spoken}"
+        # The owner, the board and the Agent's voice identity are part of the
+        # key: content-addressed audio stays attributable to one board, so
+        # playback can verify it, and a changed voice never replays old audio.
+        key = f"{owner}|{blackboard_id}|{agent}|{lang}|{identity}|{spoken}"
         audio_id = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
-        async with self._lock(audio_id):
-            cached = self.store.cached_audio(audio_id)
-            if cached is not None:
-                path, meta = cached
-                try:
-                    size = path.stat().st_size
-                except OSError:
-                    size = 0
-                result = self._result(audio_id, blackboard_id, meta, size)
-                result["language"] = result["language"] or lang
-                result["provider"] = result["provider"] or provider
-                result["voice"] = result["voice"] or voice
-                return result
 
-            asset = None
-            failure = ""
-            # An Agent voice is used only when the Agent actually selected one.
-            # With no selection the contract voice is Kokoro, not the platform
-            # default, and an answer in another language does not count either.
-            if manager is not None and (provider or voice):
-                try:
-                    asset = await manager.synthesize_reply(
-                        agent,
-                        self._request_id(),
-                        spoken,
-                        force=True,
-                        source_language=lang,
-                        source_surface="blackboard",
-                    )
-                except Exception as exc:
-                    failure = safe_voice_error_detail(exc)[:240]
-                if asset is not None and not self._speaks(asset, lang):
-                    failure = (
-                        f"The Agent voice answered in {getattr(asset, 'language', '?')}"
-                        f" instead of {lang}."
-                    )
-                    asset = None
-            if asset is None:
-                asset, failure = await self._fallback(
-                    manager=manager,
-                    agent=agent,
-                    text=spoken,
-                    language=lang,
-                    previous=failure,
-                    detail=safe_voice_error_detail,
-                )
-            if asset is None:
-                return {
-                    "ok": False,
-                    "degraded": True,
-                    "code": "tts_unavailable",
-                    "message": failure or "Speech synthesis is unavailable.",
-                }
-            try:
-                payload = Path(asset.ogg_path).read_bytes()
-            except OSError as exc:
-                return {
-                    "ok": False,
-                    "degraded": True,
-                    "code": "tts_unavailable",
-                    "message": safe_voice_error_detail(exc)[:240],
-                }
-            effective_provider = str(getattr(asset, "provider", "") or provider)
-            meta = {
+        def remembered(audio: bytes, meta: Mapping[str, Any]) -> dict[str, Any]:
+            record = {
                 "owner": str(owner),
                 "blackboard_id": str(blackboard_id),
                 "agent": agent,
-                "language": lang,
-                "provider": effective_provider,
-                "voice": voice,
+                **{str(name): value for name, value in meta.items()},
                 "text": spoken,
             }
             try:
-                audio_id = self.store.remember_audio(key, payload, meta)
+                stored = self.store.remember_audio(key, audio, record)
             except OSError as exc:
                 return {
                     "ok": False,
@@ -633,48 +791,89 @@ class BlackboardTts:
                 "ok": True,
                 "degraded": False,
                 "cached": False,
-                "audio_id": audio_id,
-                "audio_url": f"/api/v1/blackboards/{blackboard_id}/audio/{audio_id}.ogg",
-                "bytes": len(payload),
-                "language": lang,
-                "provider": effective_provider,
-                "voice": voice,
-                "notice": getattr(asset, "notice", None),
+                "audio_id": stored,
+                "audio_url": f"/api/v1/blackboards/{blackboard_id}/audio/{stored}.ogg",
+                "bytes": len(audio),
+                "language": record.get("language") or lang,
+                "provider": record.get("provider"),
+                "voice": record.get("voice"),
+                "notice": record.get("notice"),
             }
 
-    async def _fallback(
-        self,
-        *,
-        manager: Any,
-        agent: str,
-        text: str,
-        language: str,
-        previous: str,
-        detail: Callable[[Any], str],
-    ) -> tuple[Any, str]:
-        if manager is None:
-            return None, previous or "No TTS provider is attached to this Agent."
-        voice, lang_code = FALLBACK_VOICES.get(
-            language, FALLBACK_VOICES[DEFAULT_FALLBACK_LANGUAGE]
-        )
-        try:
-            result = await manager.synthesize_configured(
-                agent_name=agent,
-                request_id=self._request_id(),
-                text=text,
-                provider="kokoro",
-                voice_name=voice,
-                provider_options={"lang_code": lang_code},
-                source_language=language,
-                source_surface="blackboard",
-                max_retries=0,
+        async with self._lock(audio_id):
+            cached = self.store.cached_audio(audio_id)
+            if cached is not None:
+                path, meta = cached
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    size = 0
+                result = self._result(audio_id, blackboard_id, meta, size)
+                result["language"] = result["language"] or lang
+                return result
+
+            failure = ""
+            # An Agent voice is used only when the Agent really selected one.
+            # With no selection the contract voice is Kokoro, not the platform
+            # default, and an answer in another language does not count either.
+            if selected:
+                audio, meta, failure = await self._speak(
+                    target,
+                    agent=agent,
+                    text=spoken,
+                    language=lang,
+                    voice=None,
+                    detail=safe_voice_error_detail,
+                )
+                if audio is not None and not self._speaks(meta.get("language"), lang):
+                    failure = (
+                        f"The Agent voice answered in {meta.get('language') or '?'}"
+                        f" instead of {lang}."
+                    )
+                    audio = None
+                if audio is not None:
+                    return remembered(audio, meta)
+
+            audio, meta, contract_failure = await self._speak(
+                target,
+                agent=agent,
+                text=spoken,
+                language=lang,
+                voice=self._contract_voice(lang),
+                detail=safe_voice_error_detail,
             )
-        except Exception as exc:
-            return None, (previous or detail(exc)[:240])
-        asset = getattr(result, "asset", None)
-        if asset is None:
-            return None, previous or "The local CPU speech fallback returned no audio."
-        return asset, ""
+            if audio is None:
+                return {
+                    "ok": False,
+                    "degraded": True,
+                    "code": "tts_unavailable",
+                    "message": contract_failure or failure or "Speech synthesis is unavailable.",
+                }
+            return remembered(audio, meta)
+
+
+def _decode_speech(result: Any) -> bytes | None:
+    """Audio bytes from a Worker speech result, or None when it is unusable."""
+    if not isinstance(result, Mapping):
+        return None
+    try:
+        audio = base64.b64decode(str(result.get("content_b64") or ""), validate=True)
+    except (TypeError, ValueError):
+        return None
+    if not audio.startswith(b"OggS"):
+        return None
+    return audio
+
+
+def _speech_meta(result: Any, language: str) -> dict[str, Any]:
+    source = result if isinstance(result, Mapping) else {}
+    return {
+        "language": source.get("language") or language,
+        "provider": source.get("provider"),
+        "voice": source.get("voice_name") or source.get("voice"),
+        "notice": source.get("notice"),
+    }
+
 
 class BlackboardApi:
     """The four contract routes plus source update and audio playback."""
@@ -912,7 +1111,7 @@ def register_routes(server) -> BlackboardApi:
         store=store,
         instance=instance_name(server.global_config),
         owner_for=owner_for,
-        tts=BlackboardTts(store, voice_manager_lookup=_voice_manager_for(server)),
+        tts=BlackboardTts(store, voice_manager_lookup=_voice_target_for(server)),
     )
     router = server.app.router
     router.add_get("/api/v1/blackboards", api.handle_list)
@@ -926,16 +1125,22 @@ def register_routes(server) -> BlackboardApi:
     return api
 
 
-def _voice_manager_for(server) -> Callable[[str], Any]:
+def _voice_target_for(server) -> Callable[[str], Any]:
+    """The runtime that can speak for this Agent, if it is online.
+
+    A Core runtime is an ``AgentRuntimeHandle``: its voice view is remote, so
+    the handle itself is what carries the speech RPC. Passing the runtime
+    (rather than its view) is what makes a real Worker answer at all.
+    """
+
     def lookup(agent: str) -> Any:
         name = str(agent or "").strip().casefold()
         if not name:
             return None
         try:
-            runtime = server._runtime_map().get(name)
+            return server._runtime_map().get(name)
         except Exception:  # pragma: no cover - server without runtimes
             return None
-        return getattr(runtime, "voice_manager", None)
 
     return lookup
 

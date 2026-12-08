@@ -31,9 +31,12 @@ form so a model never sees two names for one tool.
   owner hash directory **and** re-checked on read, so a foreign id is a 404.
 * Writes are `write tmp` + `os.replace`, so a crash cannot leave a half board.
 * Every `BlackboardStore` over the same directory shares one process-wide lock
-  keyed by the resolved path. A Tool call and an HTTP request each build their
-  own Store, so a per-instance lock let their read-modify-write cycles
-  interleave and drop one of the two updates.
+  keyed by the resolved path **and** takes an OS-level lock on
+  `<state>/blackboards/.boards.lock` for the duration of each read-modify-write.
+  A Tool call runs in the Agent's Worker process while the Backend API runs in
+  the Core process, so a threading lock alone let the two interleave and drop one
+  of the updates. The wait is bounded (30 s) and surfaces as
+  `blackboard_busy` (503) rather than blocking a handler.
 * Bounds: `html` 2 MB, `state` 64 KB, `title` 200 chars, `libraries` 32,
   `narration` 64 lines, one state report carries at most 20 events and the board
   keeps the last 20.
@@ -81,23 +84,44 @@ audio cache is shared across boards, so the file alone is not proof of access.
 
 ## Speech selection
 
-1. The Agent's own TTS provider and voice (`synthesize_reply(force=True)`), which
-   already performs language routing and the shared fallback chain. This path is
-   taken **only when the Agent actually selected a provider or a voice**, and its
-   answer is kept only if the asset reports the requested language (or none).
-   The shared platform may answer in another language on its own; such an asset
-   does not pre-empt the contract voice.
+1. The Agent's own TTS provider and voice, taken **only when the Agent really
+   selected one**. The selection is not `VoiceManager.get_state()`: that answer
+   always names a provider because the shipped defaults and the instance
+   catalogue seed one. `VoiceManager.explicit_selection()` reads the Agent's own
+   voice file, which is exactly the distinction `_normalise_state` already makes,
+   and the Worker RPC exposes it as `voice_selected`.
 2. Local CPU Kokoro: `zf_xiaoxiao` (`lang_code=z`) for Chinese, `af_bella`
    (`lang_code=a`) for everything else, matching the shipped catalogue entries.
    With no explicit selection this is the first and only choice, not a fallback.
-3. Content-addressed cache under `<state>/blackboards/audio/<sha256[:32]>.ogg`
+   It is requested as an explicit `voice` on the same speech RPC, so it runs on
+   the shared platform instead of a second private synthesizer.
+3. The audio is kept only if it reports the requested language (or none). The
+   shared platform may answer in another language on its own; such an answer does
+   not pre-empt the contract voice.
+4. Content-addressed cache under `<state>/blackboards/audio/<sha256[:32]>.ogg`
    plus a `.json` sidecar; a repeated line is never synthesized twice. The key
-   includes the owner and the board, and the sidecar records both, so cached
-   audio stays attributable to the board that produced it.
+   includes the owner, the board and the Agent's voice identity, and the sidecar
+   records the owner and the board, so cached audio stays attributable to the
+   board that produced it. A hit requires a readable sidecar naming both, plus a
+   non-empty file: audio whose sidecar was never published is a miss, so a retry
+   republishes it instead of answering a success that playback would reject.
 
-Japanese narration uses the English Kokoro fallback voice; the catalogue ships
-no Japanese CPU fallback voice.
+### Worker wiring
 
+A Core runtime is an `AgentRuntimeHandle`. Its `voice_manager` is a
+`_RemoteVoiceManagerView`, which has no `get_state`, `synthesize_reply` or
+`synthesize_configured` at all, so speech goes through the existing Worker speech
+RPC (`AgentRuntimeHandle.synthesize_tui_speech` → `runtime.tui_speech`). Two
+optional arguments extend that call for this consumer only:
+
+* `voice` — speak with this explicit provider/voice instead of the Agent's own
+  choice (the contract Kokoro). Omitted, the call behaves exactly as before.
+* `publish` — `false` keeps a narration out of the owner's mirrored conversation.
+  A Blackboard line is board audio, not a chat voice reply, so the default
+  publication is skipped rather than filling the owner's chat with each reading.
+
+An in-process VoiceManager is still accepted for embedded runtimes, which keeps
+one implementation for both wirings.
 ## Security boundaries
 
 * Every route uses the existing Backend API **strict** authentication entry;
@@ -124,3 +148,17 @@ interleaved on one directory both survive, playback of another board's audio is
 404, an unselected voice goes straight to Kokoro (and a wrong-language answer
 falls back), and an unwritable cache degrades instead of raising. No GPU,
 provider or live server is required.
+
+The round-2 findings are pinned with the real classes rather than stand-ins:
+
+* a real `AgentRuntimeHandle` (its remote voice view cannot synthesize) speaks
+  through the Worker speech RPC, and the call is silent (`publish: false`);
+* an Agent with no selection asks that same RPC for the contract Kokoro voice,
+  and an answer in the wrong language falls back with a second call;
+* `VoiceManager` on a fresh workspace reports a provider from `get_state()` but
+  `explicit_selection()` stays `None` until the Agent's own voice file names one;
+* two separate processes updating one board (title and state) both survive with
+  `version == 3`, using a widened read-then-write window so an unserialised edge
+  is visible instead of lucky;
+* audio whose sidecar publish failed is not a cache hit: the retry republishes it
+  and the served file is playable (200, not a 404 behind an `ok: true`).
