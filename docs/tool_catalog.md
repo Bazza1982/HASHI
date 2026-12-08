@@ -129,6 +129,34 @@ through its authorized bridge or use its configured isolated browser. Endpoint
 selection comes from the capability registration; catalogue examples do not
 grant access to a browser or another HASHI instance.
 
+### Compact browser surface (default)
+
+A small local model gets three entry points instead of the 21 concrete tools:
+`browser_read` (`what`: text | html | screenshot), `browser_act`
+(`action`: click | fill | type | scroll | key | wait | select | hover) and
+`browser_eval` (one JavaScript expression). Each call is expanded to the
+concrete `browser_*` tool *before* the registry admits it, so permission,
+capability availability, audit and dispatch keep operating on the real action.
+The 21 original tools below stay allowed and stay discoverable with
+`tool_find`; existing skills and prompts that name them keep working. The
+measured pack payload is ~3.0k characters (~750 tokens) against ~36k
+characters (~9k tokens) for the full surface.
+
+### Route binding (`/browser 1` and `/browser 4`)
+
+The route is a runtime fact of the turn (`request_source` is
+`browser:headless` or `browser:extension`), so the model does not pass
+connection parameters:
+
+- `/browser 1` (headless): `cdp_url`, `headed`, `browser_target`,
+  `handoff_id` and `tab_id` are neither offered in the schemas nor honoured
+  at execution; the standalone headless browser is used.
+- `/browser 4` (extension bridge): when exactly one browser is connected it is
+  selected automatically; an explicit `browser_target` (Chrome/Edge) is kept.
+  With several connected, nothing is invented and the Worker keeps its own
+  default selection.
+- `/browser 3` (Brave `web_search` + `web_fetch`) is unchanged.
+
 ### browser_session
 Execute a multi-step browser workflow on a single page. Most powerful browser tool.
 | Param | Required | Description |

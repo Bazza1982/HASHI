@@ -30,7 +30,9 @@ BROWSER_ROUTES: dict[str, BrowserRoute] = {
         instruction=(
             "Use HASHI browser tools in standalone/headless mode for public web pages, "
             "JavaScript-heavy pages, screenshots, extraction, and careful page interaction. "
-            "Do not use the logged-in browser extension bridge for this route."
+            "Do not use the logged-in browser extension bridge for this route. "
+            "Use browser_read, browser_act and browser_eval; this route already runs the "
+            "headless browser, so do not pass cdp_url, headed or browser_target."
         ),
     ),
     "2": BrowserRoute(
@@ -68,7 +70,10 @@ BROWSER_ROUTES: dict[str, BrowserRoute] = {
             "browser; keep that browser for the whole task. "
             "Read and inspect freely when authorized by the task, but ask for explicit "
             "confirmation before destructive actions, submissions, purchases, account changes, "
-            "or bulk edits."
+            "or bulk edits. "
+            "Use browser_read, browser_act and browser_eval; this route already binds the "
+            "connected bridge browser, so omit browser_target unless the user named another "
+            "connected browser."
         ),
     ),
 }

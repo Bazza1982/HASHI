@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from orchestrator.background_job_policy import background_job_start_authorized
+from tools.browser_compact import COMPACT_BROWSER_TOOLS, expand_browser_call
 from tools.schemas import TOOL_SCHEMA_MAP, ALL_TOOL_NAMES
 from tools.smart_tools import SmartToolRuntime, reconcile_native_failure
 from tools.office.contract import OFFICE_TOOL_NAMES, OFFICE_READ_ONLY_TOOLS
@@ -66,14 +67,12 @@ TOOL_TIERS: dict[str, list[str]] = {
         "hashi_superloop_update",
         "hashi_superloop_delete",
     ],
-    "browser": [
-        "browser_session", "browser_active_tab", "browser_get_media_state",
-        "browser_play", "browser_open_play_verify", "browser_screenshot", "browser_get_text",
-        "browser_get_html", "browser_click", "browser_react", "browser_fill", "browser_type_text",
-        "browser_evaluate", "browser_scroll", "browser_hover",
-        "browser_key", "browser_select", "browser_wait_for",
-        "browser_get_attribute", "browser_drag", "browser_upload",
-    ],
+    # A local small model gets three compact entry points. The 21 concrete
+    # browser_* tools stay allowed and stay discoverable through tool_find;
+    # they are simply no longer part of the default browser pack, because a
+    # 21-tool browser surface is where small models pick the wrong tool or
+    # fill cdp_url/browser_target by mistake.
+    "browser": ["browser_read", "browser_act", "browser_eval"],
     "desktop": [
         "desktop_screenshot", "desktop_mouse_move", "desktop_click",
         "desktop_type", "desktop_key", "desktop_scroll", "desktop_info",
@@ -96,6 +95,7 @@ READ_ONLY_TOOL_NAMES = frozenset(
         "background_job_status",
         "background_job_tail",
         "browser_get_attribute",
+        "browser_read",
         "browser_get_html",
         "browser_get_text",
         "browser_screenshot",
@@ -133,6 +133,14 @@ _BROWSER_ACTION_OVERRIDES = {
     "browser_play": "media_play",
 }
 
+# A compact facade advertises one representative concrete action for
+# capability availability; execution still resolves the real action.
+_COMPACT_BROWSER_ACTIONS = {
+    "browser_read": "get_text",
+    "browser_act": "click",
+    "browser_eval": "evaluate",
+}
+
 _BRIDGE_BROWSER_DESCRIPTIONS = {
     "browser_active_tab": (
         "Read the selected connected browser's active tab, URL, title, and window state. "
@@ -159,6 +167,8 @@ _BRIDGE_BROWSER_DESCRIPTIONS = {
 
 def _device_tool_requirement(tool_name: str) -> tuple[str, str] | None:
     name = str(tool_name or "").strip()
+    if name in _COMPACT_BROWSER_ACTIONS:
+        return ("browser_control", _COMPACT_BROWSER_ACTIONS[name])
     if name.startswith("browser_"):
         return (
             "browser_control",
@@ -600,6 +610,29 @@ class ToolRegistry:
                 f"[{row.get('browser_id') or row.get('capability_id')}]"
                 for row in browsers
             )
+            if self.browser_route() == "headless":
+                # Route 1 locks the standalone headless browser. The
+                # extension-only connection parameters are exactly what a
+                # small model fills wrong, so they are not offered at all,
+                # and no "connected browser choices" wording is attached.
+                choices = ""
+                for definition in definitions:
+                    function = definition.get("function") or {}
+                    name = str(function.get("name") or "")
+                    if not name.startswith("browser_"):
+                        continue
+                    parameters = function.get("parameters") or {}
+                    properties = parameters.get("properties") or {}
+                    for key in (
+                        "cdp_url", "headed", "browser_target",
+                        "handoff_id", "tab_id",
+                    ):
+                        properties.pop(key, None)
+                    function["description"] = (
+                        str(function.get("description") or "").rstrip()
+                        + " Runs the standalone HASHI headless browser (route 1);"
+                        " the logged-in extension bridge is not used."
+                    )
             if choices:
                 for definition in definitions:
                     function = definition.get("function") or {}
@@ -642,6 +675,75 @@ class ToolRegistry:
                 ).strip()
                 break
         return definitions
+
+    # -- /browser route binding -------------------------------------------
+    #
+    # A /browser route is a runtime fact of the turn: the route's source tag
+    # ("browser:headless" / "browser:extension") is published as
+    # request_source on every tool call's audit context. The route therefore
+    # binds the transport for the model instead of asking a small model to
+    # pass cdp_url / browser_target on every call.
+    _BROWSER_ROUTE_SOURCES = {
+        "browser:headless": "headless",
+        "browser:extension": "extension",
+    }
+
+    def browser_route(self) -> str:
+        """Return "headless", "extension", or "" for this turn."""
+
+        source = str(
+            self._effective_audit_context().get("request_source") or ""
+        ).strip().casefold()
+        return self._BROWSER_ROUTE_SOURCES.get(source, "")
+
+    def _connected_browsers(self) -> list[dict]:
+        snapshot = self._capability_status_snapshot() or {}
+        topology = self._is_worker_capability_topology(snapshot)
+        now = time.time()
+        return [
+            row for row in snapshot.get("capabilities") or []
+            if isinstance(row, dict)
+            and row.get("capability_kind") == "browser_control"
+            and _registration_available(row, now=now, topology=topology)
+        ]
+
+    def _bind_browser_route(self, arguments: Any) -> dict[str, Any]:
+        route = self.browser_route()
+        bound = dict(arguments or {})
+        if route == "headless":
+            # Route 1 is the standalone headless browser: a CDP endpoint or a
+            # bridge target would send the call somewhere else entirely.
+            for key in (
+                "cdp_url", "headed", "browser_target", "handoff_id", "tab_id",
+            ):
+                bound.pop(key, None)
+            return bound
+        if route == "extension" and not str(
+            bound.get("browser_target") or ""
+        ).strip():
+            browsers = self._connected_browsers()
+            if len(browsers) == 1:
+                row = browsers[0]
+                target = str(
+                    row.get("browser_id")
+                    or row.get("browser_name")
+                    or row.get("capability_id")
+                    or ""
+                ).strip()
+                if target:
+                    # Exactly one connected browser: select it here so the
+                    # model does not repeat browser_target on every call.
+                    bound["browser_target"] = target
+        return bound
+
+    def browser_route_tool_names(self) -> tuple[str, ...]:
+        """Compact browser tools a /browser turn pre-attaches."""
+
+        if not self.browser_route():
+            return ()
+        return tuple(
+            name for name in COMPACT_BROWSER_TOOLS if name in self._allowed
+        )
 
     def _capability_status_snapshot(self) -> dict[str, Any] | None:
         """Return the current instance's executable capability facts.
@@ -1110,6 +1212,31 @@ class ToolRegistry:
         effective_call_id = str(tool_call_id or "")
         if self.smart_tools.enabled and not effective_call_id:
             effective_call_id = self.smart_tools.new_call_id()
+        # Compact browser facade: resolve to the concrete browser_* action
+        # *before* admission, so the permission allowlist, capability
+        # availability, read-only classification, audit record and dispatch
+        # all keep operating on the real tool rather than on a façade name.
+        if tool_name in COMPACT_BROWSER_TOOLS:
+            expanded = expand_browser_call(tool_name, arguments)
+            if isinstance(expanded, str):
+                result = ToolResult(
+                    tool_call_id=effective_call_id,
+                    output=expanded,
+                    is_error=True,
+                    details={
+                        "control_disposition": "denied",
+                        "reason": "invalid_browser_intent",
+                        "compact_tool": tool_name,
+                    },
+                )
+                result = self._finalize_tool_result(
+                    tool_name, arguments, result, started
+                )
+                self._record_tool_audit(tool_name, arguments, result, started)
+                return result
+            tool_name, arguments = expanded
+        if str(tool_name).startswith("browser_"):
+            arguments = self._bind_browser_route(arguments)
         selection_request_id = self._hchat_attachment_selection_request_id(tool_name)
         if (
             selection_request_id

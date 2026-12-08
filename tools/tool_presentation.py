@@ -66,6 +66,15 @@ class OnDemandToolView:
             for schema in base.get_tool_definitions(tiers=None)
         )
         self._starter = set(_STARTER_TOOLS).intersection(available)
+        # A /browser turn pre-attaches its compact browser tools: a local
+        # small model must not have to call tool_find before its first
+        # browser action. Still intersected with what the registry allows,
+        # so this never widens permission.
+        route_tools = getattr(base, "browser_route_tool_names", None)
+        if callable(route_tools):
+            self._starter.update(
+                name for name in route_tools() if name in available
+            )
         # A disabled question-card policy makes ask_user/get_user_answer dead:
         # the call waits ~15 s and then answers question_cards_disabled. Never
         # show them, and never let tool_find re-reveal them.
