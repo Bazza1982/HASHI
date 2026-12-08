@@ -37,6 +37,7 @@ offline never affects a Managed instance's own operation.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -44,11 +45,19 @@ import secrets
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
-from orchestrator.config_json import read_config_json, write_config_json
+from orchestrator.config_json import (
+    ConfigConflictError,
+    ConfigDocument,
+    new_config_json,
+    read_config_json,
+    write_config_json,
+)
 
 STATE_NAME = "supervision.json"
 CREDENTIAL_NAME = "supervision_credential.json"
@@ -85,6 +94,8 @@ MAX_MANAGED = 32
 MAX_SEEN_REPORTS = 50
 MAX_SEEN_COMMANDS = 100
 MAX_EVENT_FIELDS = 10
+# Bounded fan-out: one hung instance costs its own timeout only.
+DISPATCH_WORKERS = 4
 APPLY_TIMEOUT_SECONDS = 10.0
 REPORT_TIMEOUT_SECONDS = 5.0
 
@@ -136,7 +147,36 @@ def _name(value: Any, field: str) -> str:
     return text
 
 
-def _endpoint(value: Any, *, field: str = "endpoint", allow_empty: bool = False) -> str:
+def _private_host(host: str) -> bool:
+    """Loopback, link-local, RFC1918 and private-use names only."""
+
+    name = str(host or "").strip().strip("[]").casefold()
+    if not name:
+        return False
+    if name == "localhost" or name.endswith((".local", ".lan", ".internal", ".home")):
+        return True
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return bool(address.is_private or address.is_loopback or address.is_link_local)
+
+
+def _endpoint(
+    value: Any,
+    *,
+    field: str = "endpoint",
+    allow_empty: bool = False,
+    trusted: tuple[str, ...] | list[str] = (),
+) -> str:
+    """A peer origin that may not leak the pairing token over plaintext.
+
+    The pairing credential and any dispatched API key travel to this origin, so
+    a public host must be ``https``; plaintext HTTP is accepted only on
+    loopback/private LAN addresses, which is the v1.0 LAN/VPN/tunnel scope. When
+    the instance declares trusted endpoints, nothing outside that list is used.
+    """
+
     text = str(value or "").strip().rstrip("/")
     if not text:
         if allow_empty:
@@ -146,6 +186,24 @@ def _endpoint(value: Any, *, field: str = "endpoint", allow_empty: bool = False)
         raise SupervisionError(
             "invalid_field", f"{field} must be an http(s) origin such as http://192.168.0.20:8779"
         )
+    parts = urlsplit(text)
+    if parts.username or parts.password:
+        raise SupervisionError("invalid_field", f"{field} must not carry credentials")
+    if parts.scheme != "https" and not _private_host(parts.hostname or ""):
+        raise SupervisionError(
+            "insecure_endpoint",
+            f"{field} must use https for a public host; plaintext HTTP would send the "
+            "pairing credential and dispatched API keys in the clear",
+            status=400,
+        )
+    if trusted:
+        allowed = {str(entry).strip().casefold() for entry in trusted}
+        if text.casefold() not in allowed:
+            raise SupervisionError(
+                "endpoint_not_trusted",
+                f"{field} is not one of this instance's trusted endpoints",
+                status=403,
+            )
     return text
 
 
@@ -176,19 +234,22 @@ def _flag(value: Any, field: str) -> bool:
 
 # ---- configuration sections ----------------------------------------------
 
+# Each Agent-scoped section names the Agent it targets: the runtime documents
+# (agents.json, the canonical Agent document, voice_state.json) are keyed by
+# Agent, and guessing a target would silently edit the wrong one.
 SECTION_FIELDS: dict[str, dict[str, Callable[[Any, str], Any]]] = {
     "model": {
+        "agent": lambda v, f: _name(v, f),
         "default_model": lambda v, f: _text(v, f, 200),
         "effort": lambda v, f: _text(v, f, 80),
-        "allowed_backends": lambda v, f: _text_list(v, f, 80, 32),
     },
     "compute_voice": {
-        "preferred_gpu": lambda v, f: _text(v, f, 80),
+        "agent": lambda v, f: _name(v, f),
         "voice_provider": lambda v, f: _text(v, f, 80),
         "voice_name": lambda v, f: _text(v, f, 120),
     },
     "agent": {
-        "model": lambda v, f: _text(v, f, 200),
+        "agent": lambda v, f: _name(v, f),
         "prompt": lambda v, f: _text(v, f, 4000),
         "skills": lambda v, f: _text_list(v, f, 80, 64),
     },
@@ -293,6 +354,7 @@ def _default_state(instance: str) -> dict[str, Any]:
         "managed": {},
         "invites": {},
         "overlay": {},
+        "trusted_endpoints": [],
         "policy_version": 0,
         "seen_commands": [],
         "last_apply": None,
@@ -325,6 +387,13 @@ def _normalise_state(instance: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         doc["seen_commands"] = [str(entry) for entry in seen][-MAX_SEEN_COMMANDS:]
     last = raw.get("last_apply")
     doc["last_apply"] = dict(last) if isinstance(last, Mapping) else None
+    trusted = raw.get("trusted_endpoints")
+    if isinstance(trusted, list):
+        doc["trusted_endpoints"] = [
+            str(entry).strip().rstrip("/")
+            for entry in trusted
+            if isinstance(entry, str) and str(entry).strip()
+        ][:64]
     doc["updated_at"] = str(raw.get("updated_at") or "")
     return doc
 
@@ -337,49 +406,94 @@ def _default_credentials() -> dict[str, Any]:
 
 
 class SupervisionStore:
-    """Two documents on disk; both published atomically, the credential private."""
+    """Two documents on disk; both published atomically, the credential private.
+
+    Every publication is a compare-and-swap on the revision the caller read, and
+    ``transaction`` re-reads and re-applies the change when another writer won
+    the race. A full replacement of a document that was read earlier therefore
+    cannot silently discard a concurrent change.
+    """
+
+    ATTEMPTS = 5
 
     def __init__(self, directory: str | Path):
         self.directory = Path(directory)
         self.state_path = self.directory / STATE_NAME
         self.credential_path = self.directory / CREDENTIAL_NAME
 
-    def load(self, instance: str) -> dict[str, Any]:
+    def load(self, instance: str) -> ConfigDocument:
         if not self.state_path.exists():
-            return _default_state(instance)
-        return _normalise_state(instance, dict(read_config_json(self.state_path)))
+            return new_config_json(self.state_path, _default_state(instance))
+        source = read_config_json(self.state_path)
+        return ConfigDocument(
+            _normalise_state(instance, dict(source)),
+            source=self.state_path.resolve(),
+            revision=source.revision,
+        )
 
     def save(self, doc: Mapping[str, Any]) -> None:
-        payload = dict(doc)
-        payload["updated_at"] = _iso(time.time())
         self.directory.mkdir(parents=True, exist_ok=True)
-        # A plain dict is a full replacement: publication is atomic and an error
-        # before os.replace leaves the previous revision intact.
+        if isinstance(doc, ConfigDocument):
+            doc["updated_at"] = _iso(time.time())
+            write_config_json(self.state_path, doc)
+            return
+        try:
+            revision = read_config_json(self.state_path).revision
+        except FileNotFoundError:
+            revision = None
+        payload = ConfigDocument(dict(doc), source=self.state_path.resolve(), revision=revision)
+        payload["updated_at"] = _iso(time.time())
         write_config_json(self.state_path, payload)
 
-    def load_credentials(self) -> dict[str, Any]:
+    def transaction(self, instance: str, mutate: Callable[[ConfigDocument], Any]) -> Any:
+        """Read, check and publish one change; a lost race re-reads and retries."""
+
+        for _attempt in range(self.ATTEMPTS):
+            document = self.load(instance)
+            try:
+                result = mutate(document)
+                self.save(document)
+            except ConfigConflictError:
+                continue
+            return result
+        raise SupervisionError(
+            "state_conflict",
+            "the Supervision document kept changing; retry the operation",
+            status=409,
+        )
+
+    def load_credentials(self) -> ConfigDocument:
         if not self.credential_path.exists():
-            return _default_credentials()
-        raw = dict(read_config_json(self.credential_path))
+            return new_config_json(self.credential_path, _default_credentials())
+        raw = read_config_json(self.credential_path)
         doc = _default_credentials()
-        for key in ("self",):
-            value = raw.get(key)
-            if isinstance(value, Mapping):
-                doc[key] = dict(value)
+        value = raw.get("self")
+        if isinstance(value, Mapping):
+            doc["self"] = dict(value)
         peers = raw.get("peers")
         if isinstance(peers, Mapping):
             doc["peers"] = {
                 str(name): dict(entry) for name, entry in peers.items() if isinstance(entry, Mapping)
             }
         doc["managed"] = True
-        return doc
+        return ConfigDocument(doc, source=self.credential_path.resolve(), revision=raw.revision)
 
     def save_credentials(self, doc: Mapping[str, Any]) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
         payload = dict(doc)
         payload["version"] = 1
         payload["managed"] = True
-        self.directory.mkdir(parents=True, exist_ok=True)
-        write_config_json(self.credential_path, payload)
+        if isinstance(doc, ConfigDocument):
+            write_config_json(self.credential_path, doc)
+        else:
+            try:
+                revision = read_config_json(self.credential_path).revision
+            except FileNotFoundError:
+                revision = None
+            write_config_json(
+                self.credential_path,
+                ConfigDocument(payload, source=self.credential_path.resolve(), revision=revision),
+            )
         try:  # the credential file is private even on a shared profile
             os.chmod(self.credential_path, 0o600)
         except OSError:  # pragma: no cover - Windows ACLs are set by the publisher
@@ -459,15 +573,36 @@ class SupervisionService:
         *,
         transport: HttpTransport | None = None,
         clock: Callable[[], float] = time.time,
+        application: Any = None,
     ):
         self.store = store
         self.instance = instance
         self.transport = transport or HttpTransport()
         self._clock = clock
+        self.application = application
 
     # -- helpers ---------------------------------------------------------
     def _load(self) -> dict[str, Any]:
         return self.store.load(self.instance)
+
+    def _trusted(self, doc: Mapping[str, Any]) -> tuple[str, ...]:
+        return tuple(str(entry) for entry in (doc.get("trusted_endpoints") or ()))
+
+    def _apply_overlay(self, changes: Mapping[str, Any]) -> Callable[[], None]:
+        """Write the sections through the runtime entries, or refuse the receipt."""
+
+        from orchestrator.supervision_apply import OverlayError
+
+        if self.application is None:
+            raise SupervisionError(
+                "application_unavailable",
+                "this instance cannot write its runtime configuration; nothing was applied",
+                status=409,
+            )
+        try:
+            return self.application.apply(changes)
+        except OverlayError as exc:
+            raise SupervisionError(exc.code, exc.message, status=exc.status) from exc
 
     @staticmethod
     def _require_switch(doc: Mapping[str, Any], name: str) -> None:
@@ -554,55 +689,63 @@ class SupervisionService:
             raise SupervisionError(
                 "unknown_switch", f"switches are {list(SWITCHES)}; got {sorted(unknown)}"
             )
-        doc = self._load()
-        for name in SWITCHES:  # each switch moves independently
-            if name in payload:
-                doc["switches"][name] = _flag(payload[name], f"switches.{name}")
-        self.store.save(doc)
-        return {"ok": True, "switches": dict(doc["switches"])}
+        verified = {
+            name: _flag(payload[name], f"switches.{name}") for name in SWITCHES if name in payload
+        }
+
+        def mutate(doc: ConfigDocument) -> dict[str, Any]:
+            for name, value in verified.items():  # each switch moves independently
+                doc["switches"][name] = value
+            return {"ok": True, "switches": dict(doc["switches"])}
+
+        return self.store.transaction(self.instance, mutate)
 
     # -- administrator side: invitations ----------------------------------
     def create_invite(self) -> dict[str, Any]:
-        doc = self._load()
-        self._require_switch(doc, "administration")
-        if doc["role"] == ROLE_MANAGED:
-            raise SupervisionError(
-                "role_conflict", "a Managed instance cannot invite another instance", status=409
-            )
         now = self._clock()
-        live = {
-            key: invite
-            for key, invite in doc["invites"].items()
-            if not invite.get("used_at") and float(invite.get("expires_at_epoch") or 0) > now
-        }
-        if len(live) >= MAX_INVITES:
-            raise SupervisionError(
-                "too_many_invites", f"at most {MAX_INVITES} live invitations are allowed", status=409
-            )
         code = secrets.token_hex(16)
         invite_id = "inv_" + secrets.token_hex(8)
         expires = now + INVITE_TTL_SECONDS
-        live[invite_id] = {
-            "invite_id": invite_id,
-            "code_sha256": _digest(code),
-            "created_at": _iso(now),
-            "expires_at": _iso(expires),
-            "expires_at_epoch": expires,
-            "used_at": "",
-            "instance": "",
-        }
-        doc["invites"] = live
-        if doc["role"] == ROLE_STANDALONE:
-            doc["role"] = ROLE_ADMINISTRATOR
-        self.store.save(doc)
-        # The code is returned exactly once; only its digest is stored.
-        return {
-            "ok": True,
-            "invite_id": invite_id,
-            "code": code,
-            "expires_at": _iso(expires),
-            "ttl_seconds": int(INVITE_TTL_SECONDS),
-        }
+
+        def mutate(doc: ConfigDocument) -> dict[str, Any]:
+            self._require_switch(doc, "administration")
+            if doc["role"] == ROLE_MANAGED:
+                raise SupervisionError(
+                    "role_conflict", "a Managed instance cannot invite another instance", status=409
+                )
+            live = {
+                key: invite
+                for key, invite in doc["invites"].items()
+                if not invite.get("used_at") and float(invite.get("expires_at_epoch") or 0) > now
+            }
+            if len(live) >= MAX_INVITES:
+                raise SupervisionError(
+                    "too_many_invites",
+                    f"at most {MAX_INVITES} live invitations are allowed",
+                    status=409,
+                )
+            live[invite_id] = {
+                "invite_id": invite_id,
+                "code_sha256": _digest(code),
+                "created_at": _iso(now),
+                "expires_at": _iso(expires),
+                "expires_at_epoch": expires,
+                "used_at": "",
+                "instance": "",
+            }
+            doc["invites"] = live
+            if doc["role"] == ROLE_STANDALONE:
+                doc["role"] = ROLE_ADMINISTRATOR
+            # The code is returned exactly once; only its digest is stored.
+            return {
+                "ok": True,
+                "invite_id": invite_id,
+                "code": code,
+                "expires_at": _iso(expires),
+                "ttl_seconds": int(INVITE_TTL_SECONDS),
+            }
+
+        return self.store.transaction(self.instance, mutate)
 
     # -- managed side: pair outbound --------------------------------------
     def pair(self, endpoint: Any, code: Any, local_endpoint: Any = "") -> dict[str, Any]:
@@ -613,7 +756,8 @@ class SupervisionService:
                 f"this instance is {doc['role']}; unmanage it before pairing again",
                 status=409,
             )
-        origin = _endpoint(endpoint, field="endpoint")
+        # The invitation is a credential: never post it to an untrusted origin.
+        origin = _endpoint(endpoint, field="endpoint", trusted=self._trusted(doc))
         invitation = str(code or "").strip()
         if not invitation:
             raise SupervisionError("invalid_field", "code is required")
@@ -641,139 +785,158 @@ class SupervisionService:
             "paired_at": _iso(now),
             "policy_version": int(payload.get("policy_version") or 0),
         }
-        credentials = self.store.load_credentials()
-        credentials["self"] = {
-            "instance": self.instance,
-            "token": token,
-            "managed": True,
-            "paired_at": _iso(now),
-        }
-        self.store.save_credentials(credentials)
-        doc["role"] = ROLE_MANAGED
-        doc["administrator"] = administrator
-        doc["overlay"] = {}
-        doc["policy_version"] = administrator["policy_version"]
-        doc["seen_commands"] = []
-        self.store.save(doc)
-        return {"ok": True, "role": ROLE_MANAGED, "administrator": dict(administrator)}
+
+        def mutate(document: ConfigDocument) -> dict[str, Any]:
+            if document["role"] != ROLE_STANDALONE:
+                raise SupervisionError(
+                    "already_paired", "this instance is already paired", status=409
+                )
+            credentials = self.store.load_credentials()
+            credentials["self"] = {
+                "instance": self.instance,
+                "token": token,  # the same token on every retry
+                "managed": True,
+                "paired_at": _iso(now),
+            }
+            self.store.save_credentials(credentials)
+            document["role"] = ROLE_MANAGED
+            document["administrator"] = administrator
+            document["overlay"] = {}
+            document["policy_version"] = administrator["policy_version"]
+            document["seen_commands"] = []
+            return {"ok": True, "role": ROLE_MANAGED, "administrator": dict(administrator)}
+
+        return self.store.transaction(self.instance, mutate)
 
     # -- administrator side: accept a managed instance --------------------
     def peer_pair_confirm(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        doc = self._load()
-        self._require_switch(doc, "administration")
-        if doc["role"] == ROLE_MANAGED:
-            raise SupervisionError("role_conflict", "this instance is Managed", status=409)
         code = str(payload.get("code") or "").strip()
         if not code:
             raise SupervisionError("invite_invalid", "an invitation code is required", status=403)
         instance = _name(payload.get("instance"), "instance")
-        endpoint = _endpoint(payload.get("endpoint"), allow_empty=True)
+        probe = self._load()
+        endpoint = _endpoint(
+            payload.get("endpoint"), allow_empty=True, trusted=self._trusted(probe)
+        )
         now = self._clock()
         digest = _digest(code)
-        matched = next(
-            (
-                key
-                for key, invite in doc["invites"].items()
-                if str(invite.get("code_sha256") or "") == digest
-                and not invite.get("used_at")
-                and float(invite.get("expires_at_epoch") or 0) > now
-            ),
-            "",
-        )
-        if not matched:
-            raise SupervisionError(
-                "invite_invalid",
-                "the invitation is unknown, already used or expired",
-                status=403,
-            )
-        if instance in doc["managed"]:
-            raise SupervisionError(
-                "instance_exists", f"{instance} is already managed by this instance", status=409
-            )
-        if len(doc["managed"]) >= MAX_MANAGED:
-            raise SupervisionError(
-                "too_many_instances", f"at most {MAX_MANAGED} managed instances are allowed", status=409
-            )
         token = secrets.token_hex(24)
-        doc["invites"][matched]["used_at"] = _iso(now)
-        doc["invites"][matched]["instance"] = instance
-        doc["managed"][instance] = {
-            "instance": instance,
-            "endpoint": endpoint,
-            "paired_at": _iso(now),
-            "health": "unknown",
-            "last_report_at": "",
-            "policy_version": int(doc["policy_version"]),
-            "last_receipt": None,
-            "seen_reports": [],
-        }
-        if doc["role"] == ROLE_STANDALONE:
-            doc["role"] = ROLE_ADMINISTRATOR
-        credentials = self.store.load_credentials()
-        credentials.setdefault("peers", {})[instance] = {"token": token, "managed": True}
-        self.store.save(doc)
-        self.store.save_credentials(credentials)
-        return {
-            "ok": True,
-            "administrator": self.instance,
-            "token": token,
-            "policy_version": int(doc["policy_version"]),
-            "switches": dict(doc["switches"]),
-        }
+
+        def mutate(doc: ConfigDocument) -> dict[str, Any]:
+            self._require_switch(doc, "administration")
+            if doc["role"] == ROLE_MANAGED:
+                raise SupervisionError("role_conflict", "this instance is Managed", status=409)
+            matched = next(
+                (
+                    key
+                    for key, invite in doc["invites"].items()
+                    if str(invite.get("code_sha256") or "") == digest
+                    and not invite.get("used_at")
+                    and float(invite.get("expires_at_epoch") or 0) > now
+                ),
+                "",
+            )
+            if not matched:
+                raise SupervisionError(
+                    "invite_invalid",
+                    "the invitation is unknown, already used or expired",
+                    status=403,
+                )
+            if instance in doc["managed"]:
+                raise SupervisionError(
+                    "instance_exists", f"{instance} is already managed by this instance", status=409
+                )
+            if len(doc["managed"]) >= MAX_MANAGED:
+                raise SupervisionError(
+                    "too_many_instances",
+                    f"at most {MAX_MANAGED} managed instances are allowed",
+                    status=409,
+                )
+            doc["invites"][matched]["used_at"] = _iso(now)
+            doc["invites"][matched]["instance"] = instance
+            doc["managed"][instance] = {
+                "instance": instance,
+                "endpoint": endpoint,
+                "paired_at": _iso(now),
+                "health": "unknown",
+                "last_report_at": "",
+                "policy_version": int(doc["policy_version"]),
+                "last_receipt": None,
+                "seen_reports": [],
+            }
+            if doc["role"] == ROLE_STANDALONE:
+                doc["role"] = ROLE_ADMINISTRATOR
+            credentials = self.store.load_credentials()
+            credentials.setdefault("peers", {})[instance] = {"token": token, "managed": True}
+            self.store.save_credentials(credentials)
+            return {
+                "ok": True,
+                "administrator": self.instance,
+                "token": token,
+                "policy_version": int(doc["policy_version"]),
+                "switches": dict(doc["switches"]),
+            }
+
+        return self.store.transaction(self.instance, mutate)
 
     # -- administrator side: upstream reports ------------------------------
     def peer_report(self, token: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        doc = self._load()
-        if doc["role"] != ROLE_ADMINISTRATOR:
-            raise SupervisionError("not_administrator", "this instance is not an Administrator", status=409)
         instance = _name(payload.get("instance"), "instance")
-        self._authenticate_peer(self.store.load_credentials(), token, instance)
-        row = doc["managed"].get(instance)
-        if row is None:
-            raise SupervisionError(
-                "unknown_instance", f"{instance} is not managed by this instance", status=403
-            )
         kind = str(payload.get("kind") or "")
         if kind not in REPORT_KINDS:
             raise SupervisionError(
                 "unsupported_report", f"report kind must be one of {list(REPORT_KINDS)}"
             )
-        if kind != "unpair":
-            # The switch gates supervision *data*. A machine leaving the
-            # pairing is a registry change and must never be refused, or the
-            # administrator keeps a stale entry for a machine that has
-            # already returned to Standalone.
-            self._require_switch(doc, "supervision")
         report_id = str(payload.get("report_id") or "").strip()
         if not report_id or len(report_id) > 64:
             raise SupervisionError("invalid_field", "report_id must be 1-64 characters")
-        seen = [str(entry) for entry in (row.get("seen_reports") or [])]
-        if report_id in seen:
-            return {"ok": True, "duplicate": True}
         now = self._clock()
-        if kind == "unpair":
-            doc["managed"].pop(instance, None)
-            credentials = self.store.load_credentials()
-            (credentials.get("peers") or {}).pop(instance, None)
-            self.store.save(doc)
-            self.store.save_credentials(credentials)
-            return {"ok": True, "duplicate": False, "unpaired": instance}
-        clean = _filter_report(kind, payload.get("payload"))
-        row["seen_reports"] = (seen + [report_id])[-MAX_SEEN_REPORTS:]
-        row["last_report_at"] = _iso(now)
-        row["health"] = "online"
-        if kind == "receipt":
-            row["last_receipt"] = {
-                "policy_version": int(payload.get("payload", {}).get("policy_version") or 0)
-                if isinstance(payload.get("payload"), Mapping)
-                else 0,
-                "ok": bool(clean.get("ok")),
-                "applied": list(clean.get("applied") or []),
-                "report_id": report_id,
-                "at": _iso(now),
-            }
-        self.store.save(doc)
-        return {"ok": True, "duplicate": False, "received": clean}
+
+        def mutate(doc: ConfigDocument) -> dict[str, Any]:
+            if doc["role"] != ROLE_ADMINISTRATOR:
+                raise SupervisionError(
+                    "not_administrator", "this instance is not an Administrator", status=409
+                )
+            self._authenticate_peer(self.store.load_credentials(), token, instance)
+            row = doc["managed"].get(instance)
+            if row is None:
+                raise SupervisionError(
+                    "unknown_instance", f"{instance} is not managed by this instance", status=403
+                )
+            if kind != "unpair":
+                # The switch gates supervision *data*. A machine leaving the
+                # pairing is a registry change and must never be refused, or the
+                # administrator keeps a stale entry for a machine that has
+                # already returned to Standalone.
+                self._require_switch(doc, "supervision")
+            seen = [str(entry) for entry in (row.get("seen_reports") or [])]
+            if report_id in seen:
+                return {"ok": True, "duplicate": True}
+            if kind == "unpair":
+                doc["managed"].pop(instance, None)
+                credentials = self.store.load_credentials()
+                (credentials.get("peers") or {}).pop(instance, None)
+                self.store.save_credentials(credentials)
+                return {"ok": True, "duplicate": False, "unpaired": instance}
+            clean = _filter_report(kind, payload.get("payload"))
+            row["seen_reports"] = (seen + [report_id])[-MAX_SEEN_REPORTS:]
+            row["last_report_at"] = _iso(now)
+            row["health"] = "online"
+            if kind == "receipt":
+                row["last_receipt"] = {
+                    "policy_version": int(
+                        payload.get("payload", {}).get("policy_version") or 0
+                    )
+                    if isinstance(payload.get("payload"), Mapping)
+                    else 0,
+                    "ok": bool(clean.get("ok")),
+                    "applied": list(clean.get("applied") or []),
+                    "report_id": report_id,
+                    "at": _iso(now),
+                }
+            return {"ok": True, "duplicate": False, "received": clean}
+
+        return self.store.transaction(self.instance, mutate)
 
     # -- managed side: inbound apply / unpair -----------------------------
     def peer_apply(self, token: str, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -799,68 +962,84 @@ class SupervisionService:
                 "duplicate_command", f"{command_id} was already applied", status=409
             )
         changes = validate_changes(payload.get("changes"))
-        previous = json.loads(json.dumps(doc))
-        overlay = {section: dict(fields) for section, fields in doc["overlay"].items()}
-        applied: list[str] = []
-        for section in SECTIONS:
-            if section not in changes:
-                continue
-            merged = dict(overlay.get(section) or {})
-            merged.update(changes[section])
-            if section == "credentials":
-                merged = {
-                    name: {**entry, "managed": True} for name, entry in merged.items()
-                }
-            overlay[section] = merged
-            applied.append(section)
+        # Write the runtime configuration first: the receipt must never say
+        # "applied" before the model, credentials, voice or Agent entry carries it.
+        undo = self._apply_overlay(changes)
         now = self._clock()
-        doc["overlay"] = overlay
-        doc["policy_version"] = version
-        doc["seen_commands"] = (list(doc["seen_commands"]) + [command_id])[-MAX_SEEN_COMMANDS:]
-        doc["last_apply"] = {
-            "command_id": command_id,
-            "policy_version": version,
-            "applied": applied,
-            "at": _iso(now),
-            "administrator": str(payload.get("administrator") or ""),
-        }
         try:
-            self.store.save(doc)
-        except Exception as exc:  # a broken publish must not leave a half-applied overlay
-            self._restore(previous)
+
+            def mutate(document: ConfigDocument) -> dict[str, Any]:
+                if document["role"] != ROLE_MANAGED:
+                    raise SupervisionError("not_managed", "this instance is not Managed", status=409)
+                self._require_switch(document, "control")
+                if version <= int(document["policy_version"]):
+                    raise SupervisionError(
+                        "stale_policy",
+                        f"policy version {version} is not newer than {document['policy_version']}",
+                        status=409,
+                    )
+                if command_id in document["seen_commands"]:
+                    raise SupervisionError(
+                        "duplicate_command", f"{command_id} was already applied", status=409
+                    )
+                overlay = {
+                    section: dict(fields) for section, fields in document["overlay"].items()
+                }
+                applied: list[str] = []
+                for section in SECTIONS:
+                    if section not in changes:
+                        continue
+                    merged = dict(overlay.get(section) or {})
+                    merged.update(changes[section])
+                    if section == "credentials":
+                        merged = {name: {**entry, "managed": True} for name, entry in merged.items()}
+                    overlay[section] = merged
+                    applied.append(section)
+                document["overlay"] = overlay
+                document["policy_version"] = version
+                document["seen_commands"] = (list(document["seen_commands"]) + [command_id])[
+                    -MAX_SEEN_COMMANDS:
+                ]
+                document["last_apply"] = {
+                    "command_id": command_id,
+                    "policy_version": version,
+                    "applied": applied,
+                    "at": _iso(now),
+                    "administrator": str(payload.get("administrator") or ""),
+                }
+                return {
+                    "ok": True,
+                    "command_id": command_id,
+                    "policy_version": version,
+                    "applied": applied,
+                }
+
+            return self.store.transaction(self.instance, mutate)
+        except BaseException as exc:
+            undo()
+            if isinstance(exc, SupervisionError) and exc.code != "state_conflict":
+                raise
             raise SupervisionError(
                 "apply_failed",
-                f"configuration could not be published: {type(exc).__name__}",
+                "the configuration could not be recorded; the partial write was rolled back",
                 status=500,
             ) from exc
-        return {
-            "ok": True,
-            "command_id": command_id,
-            "policy_version": version,
-            "applied": applied,
-        }
-
-    def _restore(self, previous: Mapping[str, Any]) -> None:
-        try:
-            self.store.save(previous)
-        except Exception:  # pragma: no cover - the atomic publish already kept it
-            pass
 
     def peer_unpair(self, token: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         doc = self._load()
         if doc["role"] != ROLE_MANAGED:
             raise SupervisionError("not_managed", "this instance is not Managed", status=409)
         self._authenticate_self(self.store.load_credentials(), token)
-        self._detach(doc)
+        self.store.transaction(self.instance, self._detach)
         return {"ok": True, "role": ROLE_STANDALONE, "unpaired": True}
 
     # -- administrator side: dispatch --------------------------------------
-    def dispatch(
-        self, changes: Any, instances: Any = None
-    ) -> dict[str, Any]:
+    def dispatch(self, changes: Any, instances: Any = None) -> dict[str, Any]:
         doc = self._load()
         if doc["role"] != ROLE_ADMINISTRATOR:
-            raise SupervisionError("not_administrator", "this instance is not an Administrator", status=409)
+            raise SupervisionError(
+                "not_administrator", "this instance is not an Administrator", status=409
+            )
         self._require_switch(doc, "control")
         normalised = validate_changes(changes)
         if instances in (None, [], ()):
@@ -875,28 +1054,46 @@ class SupervisionService:
                 "unknown_instance", f"not managed by this instance: {sorted(unknown)}", status=404
             )
         if not targets:
-            raise SupervisionError("no_managed_instances", "no managed instance to dispatch to", status=409)
-        version = int(doc["policy_version"]) + 1
+            raise SupervisionError(
+                "no_managed_instances", "no managed instance to dispatch to", status=409
+            )
         command_id = "cmd_" + secrets.token_hex(8)
+
+        def reserve(document: ConfigDocument) -> int:
+            # The version is assigned inside the document transaction, so two
+            # concurrent dispatches can never hand out the same one.
+            version = int(document["policy_version"]) + 1
+            document["policy_version"] = version
+            return version
+
+        version = self.store.transaction(self.instance, reserve)
         credentials = self.store.load_credentials()
-        receipts: list[dict[str, Any]] = []
-        accepted = 0
-        for name in targets:
+        trusted = self._trusted(doc)
+
+        def send(name: str) -> dict[str, Any]:
             row = doc["managed"][name]
-            endpoint = str(row.get("endpoint") or "")
+            advertised = str(row.get("endpoint") or "")
             token = str((credentials.get("peers", {}).get(name) or {}).get("token") or "")
-            if not endpoint:
-                receipts.append(
-                    {"instance": name, "ok": False, "error": "no_endpoint",
-                     "message": "the managed instance advertised no reachable endpoint"}
-                )
-                continue
+            if not advertised:
+                return {
+                    "instance": name,
+                    "ok": False,
+                    "error": "no_endpoint",
+                    "message": "the managed instance advertised no reachable endpoint",
+                }
             if not token:
-                receipts.append(
-                    {"instance": name, "ok": False, "error": "credential_missing",
-                     "message": "no pairing credential is stored for this instance"}
-                )
-                continue
+                return {
+                    "instance": name,
+                    "ok": False,
+                    "error": "credential_missing",
+                    "message": "no pairing credential is stored for this instance",
+                }
+            try:
+                endpoint = _endpoint(advertised, trusted=trusted)
+            except SupervisionError as exc:
+                # The dispatched overlay can carry API keys: never post it to an
+                # origin this instance no longer trusts.
+                return {"instance": name, "ok": False, "error": exc.code, "message": exc.message}
             try:
                 status, payload = self.transport.post_json(
                     endpoint + PEER_APPLY,
@@ -911,65 +1108,78 @@ class SupervisionService:
                 )
             except SupervisionError as exc:
                 # One unreachable instance never blocks the others.
-                receipts.append(
-                    {"instance": name, "ok": False, "error": exc.code, "message": exc.message}
-                )
-                continue
+                return {"instance": name, "ok": False, "error": exc.code, "message": exc.message}
             if status == 200 and payload.get("ok"):
-                accepted += 1
-                receipts.append(
-                    {
-                        "instance": name,
-                        "ok": True,
-                        "policy_version": version,
-                        "applied": list(payload.get("applied") or []),
-                    }
-                )
-            else:
-                receipts.append(
-                    {
-                        "instance": name,
-                        "ok": False,
-                        "error": str(payload.get("error") or "apply_rejected"),
-                        "message": str(payload.get("message") or ""),
-                        "status": status,
-                    }
-                )
-        if accepted:
-            doc["policy_version"] = version
-            for name in targets:
-                row = doc["managed"].get(name)
-                if row is not None:
-                    row["policy_version"] = version
+                return {
+                    "instance": name,
+                    "ok": True,
+                    "policy_version": version,
+                    "applied": list(payload.get("applied") or []),
+                }
+            return {
+                "instance": name,
+                "ok": False,
+                "error": str(payload.get("error") or "apply_rejected"),
+                "message": str(payload.get("message") or ""),
+                "status": status,
+            }
+
+        # Bounded concurrency: a hung instance costs its own timeout, not the
+        # whole batch, and receipts stay in target order.
+        with ThreadPoolExecutor(max_workers=min(DISPATCH_WORKERS, len(targets))) as pool:
+            receipts = list(pool.map(send, targets))
+        accepted = sum(1 for receipt in receipts if receipt.get("ok"))
         now = self._clock()
-        for receipt in receipts:
-            row = doc["managed"].get(receipt["instance"])
-            if row is not None:
+
+        def record(document: ConfigDocument) -> dict[str, Any]:
+            effective = version
+            if accepted == 0 and int(document["policy_version"]) == version:
+                # Nobody accepted this version, so it never exists for anyone:
+                # a refused dispatch must not consume a policy version.
+                document["policy_version"] = version - 1
+                effective = version - 1
+            for receipt in receipts:
+                row = document["managed"].get(receipt["instance"])
+                if row is None:
+                    continue
                 row["last_receipt"] = {**receipt, "command_id": command_id, "at": _iso(now)}
-        self.store.save(doc)
-        return {
-            "ok": True,
-            "command_id": command_id,
-            "policy_version": int(doc["policy_version"]),
-            "applied_to": accepted,
-            "receipts": receipts,
-        }
+                if receipt.get("ok"):
+                    row["policy_version"] = version
+            return {
+                "ok": True,
+                "command_id": command_id,
+                "policy_version": effective,
+                "applied_to": accepted,
+                "receipts": receipts,
+            }
+
+        return self.store.transaction(self.instance, record)
 
     # -- removal -----------------------------------------------------------
     def kick(self, instance: Any) -> dict[str, Any]:
-        doc = self._load()
         name = _name(instance, "instance")
-        row = doc["managed"].get(name)
-        if row is None:
-            raise SupervisionError("unknown_instance", f"{name} is not managed here", status=404)
-        credentials = self.store.load_credentials()
-        token = str((credentials.get("peers", {}).get(name) or {}).get("token") or "")
-        doc["managed"].pop(name, None)
-        (credentials.get("peers") or {}).pop(name, None)
-        self.store.save(doc)
-        self.store.save_credentials(credentials)
-        notified = self._notify_unpair(str(row.get("endpoint") or ""), token)
-        return {"ok": True, "instance": name, "notified": notified, "user_data_touched": False}
+        removed: dict[str, str] = {}
+
+        def mutate(doc: ConfigDocument) -> dict[str, Any]:
+            row = doc["managed"].get(name)
+            if row is None:
+                raise SupervisionError(
+                    "unknown_instance", f"{name} is not managed here", status=404
+                )
+            credentials = self.store.load_credentials()
+            token = str((credentials.get("peers", {}).get(name) or {}).get("token") or "")
+            doc["managed"].pop(name, None)
+            (credentials.get("peers") or {}).pop(name, None)
+            self.store.save_credentials(credentials)
+            removed["endpoint"] = str(row.get("endpoint") or "")
+            removed["token"] = token
+            return {"ok": True, "instance": name, "notified": False, "user_data_touched": False}
+
+        result = self.store.transaction(self.instance, mutate)
+        result["notified"] = self._notify_unpair(
+            removed.get("endpoint", ""), removed.get("token", "")
+        )
+        return result
 
     def unmanage(self) -> dict[str, Any]:
         """Return to Standalone. Only Supervision documents are touched."""
@@ -980,21 +1190,23 @@ class SupervisionService:
         administrator = doc["administrator"] or {}
         self_token = str((credentials.get("self") or {}).get("token") or "")
         peers = dict(credentials.get("peers") or {})
-        endpoints = {
-            name: str(row.get("endpoint") or "") for name, row in doc["managed"].items()
-        }
+        endpoints = {name: str(row.get("endpoint") or "") for name, row in doc["managed"].items()}
         notified = 0
         if role == ROLE_MANAGED and administrator.get("endpoint") and self_token:
             notified += self._notify_report(
                 str(administrator["endpoint"]),
                 self_token,
-                {"instance": self.instance, "kind": "unpair", "report_id": "unp_" + secrets.token_hex(8)},
+                {
+                    "instance": self.instance,
+                    "kind": "unpair",
+                    "report_id": "unp_" + secrets.token_hex(8),
+                },
             )
         if role == ROLE_ADMINISTRATOR:
-            for name, row in list(doc["managed"].items()):
+            for name, _endpoint_value in endpoints.items():
                 token = str((peers.get(name) or {}).get("token") or "")
-                notified += self._notify_unpair(str(row.get("endpoint") or ""), token)
-        self._detach(doc)
+                notified += self._notify_unpair(endpoints[name], token)
+        self.store.transaction(self.instance, self._detach)
         return {
             "ok": True,
             "role": ROLE_STANDALONE,
@@ -1003,7 +1215,7 @@ class SupervisionService:
             "user_data_touched": False,
         }
 
-    def _detach(self, doc: dict[str, Any]) -> None:
+    def _detach(self, doc: ConfigDocument) -> dict[str, Any]:
         """Clear pairing state; the user's own data is never in these documents."""
 
         doc["role"] = ROLE_STANDALONE
@@ -1014,11 +1226,11 @@ class SupervisionService:
         doc["policy_version"] = 0
         doc["seen_commands"] = []
         doc["last_apply"] = None
-        self.store.save(doc)
         credentials = self.store.load_credentials()
         credentials["self"] = {}
         credentials["peers"] = {}
         self.store.save_credentials(credentials)
+        return {"ok": True, "role": ROLE_STANDALONE}
 
     def _notify_unpair(self, endpoint: str, token: str) -> bool:
         if not endpoint or not token:
@@ -1128,14 +1340,29 @@ def _filter_report(kind: str, payload: Any) -> dict[str, Any]:
 class SupervisionApi:
     """Owner-authenticated local routes plus the narrow peer allowlist."""
 
-    def __init__(self, service: SupervisionService, owner_for: Callable[[Any], str]):
+    def __init__(
+        self,
+        service: SupervisionService,
+        owner_for: Callable[[Any], str],
+        admin_for: Callable[[Any], bool] | None = None,
+    ):
         self.service = service
         self._owner_for = owner_for
+        # The instance-level management surface mutates a document shared by
+        # every Agent on this machine, so it reuses the instance's own
+        # administrator predicate rather than accepting any valid session.
+        self._admin_for = admin_for or (lambda request: True)
 
-    def _owner(self, request) -> str:
+    def _owner(self, request, *, admin: bool = False) -> str:
         owner = self._owner_for(request)
         if not owner:
             raise SupervisionError("not_authenticated", "not authenticated", status=401)
+        if admin and not self._admin_for(request):
+            raise SupervisionError(
+                "administrator_required",
+                "this instance-level Supervision operation requires the administrator",
+                status=403,
+            )
         return str(owner)
 
     async def _body(self, request) -> dict[str, Any]:
@@ -1167,7 +1394,7 @@ class SupervisionApi:
         from aiohttp import web
 
         try:
-            self._owner(request)
+            self._owner(request, admin=True)
             body = await self._body(request)
             result = await asyncio_to_thread(self.service.set_switches, body)
             return web.json_response(result)
@@ -1178,7 +1405,7 @@ class SupervisionApi:
         from aiohttp import web
 
         try:
-            self._owner(request)
+            self._owner(request, admin=True)
             result = await asyncio_to_thread(self.service.create_invite)
             return web.json_response(result)
         except SupervisionError as exc:
@@ -1188,7 +1415,7 @@ class SupervisionApi:
         from aiohttp import web
 
         try:
-            self._owner(request)
+            self._owner(request, admin=True)
             body = await self._body(request)
             result = await asyncio_to_thread(
                 self.service.pair,
@@ -1204,7 +1431,7 @@ class SupervisionApi:
         from aiohttp import web
 
         try:
-            self._owner(request)
+            self._owner(request, admin=True)
             body = await self._body(request)
             result = await asyncio_to_thread(
                 self.service.dispatch, body.get("changes"), body.get("instances")
@@ -1217,7 +1444,7 @@ class SupervisionApi:
         from aiohttp import web
 
         try:
-            self._owner(request)
+            self._owner(request, admin=True)
             result = await asyncio_to_thread(
                 self.service.kick, request.match_info.get("instance", "")
             )
@@ -1229,7 +1456,7 @@ class SupervisionApi:
         from aiohttp import web
 
         try:
-            self._owner(request)
+            self._owner(request, admin=True)
             body = await self._body(request)
             result = await asyncio_to_thread(
                 self.service.report, str(body.get("kind") or ""), body.get("payload")
@@ -1242,7 +1469,7 @@ class SupervisionApi:
         from aiohttp import web
 
         try:
-            self._owner(request)
+            self._owner(request, admin=True)
             result = await asyncio_to_thread(self.service.unmanage)
             return web.json_response(result)
         except SupervisionError as exc:
@@ -1298,6 +1525,27 @@ class SupervisionApi:
             return self.error_response(exc)
 
 
+def _overlay_application(global_config: Any):
+    """The runtime configuration entry a dispatch writes through, or None."""
+
+    try:
+        from orchestrator.supervision_apply import OverlayApplication
+
+        home = getattr(global_config, "bridge_home", None)
+        if home is None:
+            config_path = getattr(global_config, "config_path", None)
+            home = Path(config_path).parent if config_path is not None else None
+        if home is None:
+            return None
+        return OverlayApplication(
+            bridge_home=Path(home),
+            secrets_path=getattr(global_config, "secrets_path", None),
+            instance_id=instance_name(global_config),
+        )
+    except Exception:  # an instance that cannot apply keeps the routes, not a crash
+        return None
+
+
 async def asyncio_to_thread(function, *args):
     """Await a blocking store/network call without holding the event loop."""
 
@@ -1309,11 +1557,17 @@ async def asyncio_to_thread(function, *args):
 def register_routes(server) -> SupervisionApi:
     """Attach the Supervision routes to the existing Backend API listener."""
 
+    global_config = server.global_config
     service = SupervisionService(
-        store_for(server.global_config), instance_name(server.global_config)
+        store_for(global_config),
+        instance_name(global_config),
+        application=_overlay_application(global_config),
     )
     owner_for = getattr(server, "_strict_authenticated_owner", None) or server._v1_owner_id
-    api = SupervisionApi(service, owner_for)
+    # A server without an administrator predicate is the personal profile,
+    # where the owner and the administrator are the same person.
+    admin_for = getattr(server, "_check_admin_auth", None) or (lambda request: True)
+    api = SupervisionApi(service, owner_for, admin_for)
     router = server.app.router
     router.add_get(LOCAL_BASE, api.handle_status)
     router.add_post(LOCAL_BASE + "/switches", api.handle_switches)

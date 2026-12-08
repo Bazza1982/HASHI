@@ -39,11 +39,55 @@ def _owner(request):
     return str(request.headers.get("X-Test-Owner") or "")
 
 
+_RUNTIME_AGENTS = ("helper", "broken")
+
+
+def _write_runtime_config(home: Path, *, instance: str) -> None:
+    """A real instance layout: agents.json, an Agent document and its state files."""
+
+    home.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for name in _RUNTIME_AGENTS:
+        workspace = home / "workspaces" / name
+        workspace.mkdir(parents=True, exist_ok=True)
+        blocks = (
+            "[persona]\nAlex\n[persona_end]\n[sys]\nold prompt\n[sys_end]\n"
+            "[memory]\n- note\n[memory_end]\n"
+        )
+        if name == "broken":  # no [sys] block: applying a prompt must fail
+            blocks = "[persona]\nAlex\n[persona_end]\n[memory]\n- note\n[memory_end]\n"
+        (workspace / "agent.md").write_text(blocks, encoding="utf-8")
+        rows.append(
+            {
+                "name": name,
+                "workspace_dir": f"workspaces/{name}",
+                "model": "claude-sonnet",
+                "default_model": "claude-sonnet",
+                "engine": "claude-cli",
+                "active_backend": "claude-cli",
+                "allowed_backends": [{"engine": "claude-cli", "model": "claude-sonnet"}],
+                "is_active": True,
+            }
+        )
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    (home / "state" / "skill_registry.json").write_text(
+        json.dumps({"version": 1, "skills": {"search": {"id": "search"}, "blackboard": {"id": "blackboard"}}}),
+        encoding="utf-8",
+    )
+    (home / "agents.json").write_text(
+        json.dumps(
+            {"global": {"instance_id": instance}, "agents": rows, "groups": {}}, indent=2
+        ),
+        encoding="utf-8",
+    )
+
+
 class Instance:
     """One instance: a real aiohttp listener on 127.0.0.1 with its own state."""
 
     def __init__(self, home: Path, name: str):
         self.home = home
+        _write_runtime_config(home, instance=name)
         self.name = name
         self.api = None
         self.port = 0
@@ -205,7 +249,7 @@ def test_each_switch_gates_only_its_own_operations(tmp_path: Path):
         error = _as_error(beta.service.report, "heartbeat")
         assert (error.code, error.status) == ("switch_off", 409)
 
-        error = _as_error(alpha.service.dispatch, {"model": {"effort": "low"}})
+        error = _as_error(alpha.service.dispatch, {"model": {"agent": "helper", "effort": "low"}})
         assert (error.code, error.status) == ("switch_off", 409)
 
         beta.switches(control=False)
@@ -213,7 +257,7 @@ def test_each_switch_gates_only_its_own_operations(tmp_path: Path):
         status, body = _http(
             "POST",
             beta.endpoint + "/api/v1/supervision/peer/apply",
-            {"command_id": "cmd_x", "policy_version": 1, "changes": {"model": {"effort": "low"}}},
+            {"command_id": "cmd_x", "policy_version": 1, "changes": {"model": {"agent": "helper", "effort": "low"}}},
             token=token,
         )
         assert status == 409 and body["error"] == "switch_off"
@@ -372,8 +416,8 @@ def test_dispatch_applies_field_level_changes_to_every_managed_instance(tmp_path
 
         result = alpha.service.dispatch(
             {
-                "model": {"default_model": "claude", "effort": "high"},
-                "agent": {"prompt": "be brief", "skills": ["search"]},
+                "model": {"agent": "helper", "default_model": "claude", "effort": "high"},
+                "agent": {"agent": "helper", "prompt": "be brief", "skills": ["search"]},
             }
         )
         assert result["applied_to"] == 2
@@ -382,20 +426,38 @@ def test_dispatch_applies_field_level_changes_to_every_managed_instance(tmp_path
 
         for instance in (beta, gamma):
             overlay = instance.status()["overlay"]
-            assert overlay["model"] == {"default_model": "claude", "effort": "high"}
-            assert overlay["agent"] == {"prompt": "be brief", "skills": ["search"]}
+            assert overlay["model"] == {
+                "agent": "helper",
+                "default_model": "claude",
+                "effort": "high",
+            }
+            assert overlay["agent"] == {
+                "agent": "helper",
+                "prompt": "be brief",
+                "skills": ["search"],
+            }
             assert instance.status()["policy_version"] == 1
 
         # A newer version applies; an older or repeated one is refused.
-        second = alpha.service.dispatch({"compute_voice": {"preferred_gpu": "0"}})
+        second = alpha.service.dispatch(
+            {"compute_voice": {"agent": "helper", "voice_provider": "edge", "voice_name": "zh-CN-A"}}
+        )
         assert second["policy_version"] == 2
-        assert beta.status()["overlay"]["compute_voice"] == {"preferred_gpu": "0"}
+        assert beta.status()["overlay"]["compute_voice"] == {
+            "agent": "helper",
+            "voice_provider": "edge",
+            "voice_name": "zh-CN-A",
+        }
 
         token = beta.store.self_token()
         stale = _as_error(
             beta.service.peer_apply,
             token,
-            {"command_id": "cmd_old", "policy_version": 1, "changes": {"model": {"effort": "low"}}},
+            {
+                "command_id": "cmd_old",
+                "policy_version": 1,
+                "changes": {"model": {"agent": "helper", "effort": "low"}},
+            },
         )
         assert (stale.code, stale.status) == ("stale_policy", 409)
 
@@ -405,7 +467,7 @@ def test_dispatch_applies_field_level_changes_to_every_managed_instance(tmp_path
             {
                 "command_id": second["command_id"],
                 "policy_version": 3,
-                "changes": {"model": {"effort": "low"}},
+                "changes": {"model": {"agent": "helper", "effort": "low"}},
             },
         )
         assert (duplicate.code, duplicate.status) == ("duplicate_command", 409)
@@ -424,14 +486,14 @@ def test_one_unreachable_instance_does_not_block_the_rest(tmp_path: Path):
         alpha.switches(control=True)
         gamma.stop()
 
-        result = alpha.service.dispatch({"model": {"effort": "medium"}})
+        result = alpha.service.dispatch({"model": {"agent": "helper", "effort": "medium"}})
 
         receipts = {row["instance"]: row for row in result["receipts"]}
         assert receipts["beta"]["ok"] is True
         assert receipts["gamma"]["ok"] is False
         assert receipts["gamma"]["error"] == "peer_unreachable"
         assert result["applied_to"] == 1
-        assert beta.status()["overlay"]["model"] == {"effort": "medium"}
+        assert beta.status()["overlay"]["model"] == {"agent": "helper", "effort": "medium"}
 
         managed = {row["instance"]: row for row in alpha.status()["managed"]}
         assert managed["beta"]["last_receipt"]["ok"] is True
@@ -445,7 +507,7 @@ def test_a_dispatch_to_an_instance_without_an_endpoint_reports_it(tmp_path: Path
         beta.service.pair(alpha.endpoint, code, "")  # no advertised endpoint
         alpha.switches(control=True)
 
-        result = alpha.service.dispatch({"model": {"effort": "low"}})
+        result = alpha.service.dispatch({"model": {"agent": "helper", "effort": "low"}})
         assert result["receipts"][0]["error"] == "no_endpoint"
         assert result["applied_to"] == 0
         assert result["policy_version"] == 0
@@ -488,7 +550,7 @@ def test_a_failed_publish_rolls_back_to_the_previous_revision(tmp_path: Path):
         token = beta.store.self_token()
         beta.service.peer_apply(
             token,
-            {"command_id": "cmd_ok", "policy_version": 1, "changes": {"model": {"effort": "high"}}},
+            {"command_id": "cmd_ok", "policy_version": 1, "changes": {"model": {"agent": "helper", "effort": "high"}}},
         )
         assert beta.status()["policy_version"] == 1
 
@@ -497,8 +559,7 @@ def test_a_failed_publish_rolls_back_to_the_previous_revision(tmp_path: Path):
 
         def failing_publish(path, payload, **kwargs):
             calls["n"] += 1
-            if calls["n"] == 1:  # the first write truncates the file, then dies
-                Path(path).write_bytes(json.dumps(dict(payload)).encode("utf-8")[:20])
+            if calls["n"] == 1:  # the publication dies before the atomic replace
                 raise OSError("disk full")
             return real_publish(path, payload, **kwargs)
 
@@ -510,7 +571,7 @@ def test_a_failed_publish_rolls_back_to_the_previous_revision(tmp_path: Path):
                 {
                     "command_id": "cmd_bad",
                     "policy_version": 2,
-                    "changes": {"model": {"effort": "low"}},
+                    "changes": {"model": {"agent": "helper", "effort": "low"}},
                 },
             )
         finally:
@@ -522,7 +583,7 @@ def test_a_failed_publish_rolls_back_to_the_previous_revision(tmp_path: Path):
         except ValueError:
             document = {"policy_version": None, "overlay": {}}
         assert document["policy_version"] == 1
-        assert document["overlay"]["model"] == {"effort": "high"}
+        assert document["overlay"]["model"] == {"agent": "helper", "effort": "high"}
         assert "cmd_bad" not in document["seen_commands"]
 
 
@@ -602,19 +663,19 @@ def test_a_managed_instance_keeps_working_while_the_administrator_is_offline(tmp
         _pair(alpha, beta)
         beta.switches(control=True)
         alpha.switches(control=True)
-        alpha.service.dispatch({"model": {"default_model": "local"}})
+        alpha.service.dispatch({"model": {"agent": "helper", "default_model": "local"}})
 
         alpha.stop()
 
         status = beta.status()
         assert status["role"] == ROLE_MANAGED
-        assert status["overlay"]["model"] == {"default_model": "local"}
+        assert status["overlay"]["model"] == {"agent": "helper", "default_model": "local"}
         assert status["policy_version"] == 1
 
         offline = _as_error(beta.service.report, "heartbeat")
         assert (offline.code, offline.status) == ("peer_unreachable", 502)
         # A failed report changes nothing locally.
-        assert beta.status()["overlay"]["model"] == {"default_model": "local"}
+        assert beta.status()["overlay"]["model"] == {"agent": "helper", "default_model": "local"}
         assert beta.status()["policy_version"] == 1
 
         # Local management still works with the Administrator gone.
@@ -649,3 +710,218 @@ def test_the_routes_attach_to_the_existing_listener(tmp_path: Path):
         "/api/v1/supervision/peer/apply",
         "/api/v1/supervision/peer/unpair",
     } <= paths
+
+
+# ---- runtime configuration application ------------------------------------
+
+
+def _runtime_paths(home: Path) -> dict[str, Path]:
+    workspace = home / "workspaces" / "helper"
+    return {
+        "agents": home / "agents.json",
+        "pcm": workspace / "agent.md",
+        "skills": workspace / "skill_state.json",
+        "voice": workspace / "voice_state.json",
+        "secrets": home / "secrets.json",
+    }
+
+
+def test_dispatch_writes_the_runtime_configuration_and_not_only_the_overlay(tmp_path: Path):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(control=True)
+        beta.switches(control=True)
+        paths = _runtime_paths(tmp_path / "b")
+
+        result = alpha.service.dispatch(
+            {
+                "model": {"agent": "helper", "default_model": "claude-opus", "effort": "high"},
+                "agent": {"agent": "helper", "prompt": "be brief", "skills": ["search"]},
+                "compute_voice": {
+                    "agent": "helper",
+                    "voice_provider": "edge",
+                    "voice_name": "zh-CN-A",
+                },
+                "credentials": {"openrouter": {"api_key": "sk-managed"}},
+            }
+        )
+        assert [row["ok"] for row in result["receipts"]] == [True], result["receipts"]
+
+        # The Agent row the runtime reads, not just the Supervision copy.
+        from orchestrator.agent_directory import AgentDirectory
+
+        directory = AgentDirectory(paths["agents"], paths["agents"], [])
+        assert directory.runtime_metadata("helper")["model"] == "claude-opus"
+
+        # The Agent document's [sys] block is the runtime system prompt.
+        from orchestrator.agent_pcm_edit import read_agent_pcm
+        from orchestrator.pcm import parse_pcm_text
+
+        document = parse_pcm_text(read_agent_pcm(paths["pcm"].parent)["content"])
+        assert document.system.strip() == "be brief"
+
+        # The Agent's own skill document is what SkillManager reads.
+        from orchestrator.skill_manager import SkillManager
+
+        manager = SkillManager(Path(__file__).resolve().parents[1], tmp_path / "b" / "tasks.json")
+        assert manager.is_skill_enabled(paths["skills"].parent, "search") is True
+        assert manager.is_skill_enabled(paths["skills"].parent, "blackboard") is False
+
+        # The voice document VoiceManager.explicit_selection reads.
+        from orchestrator.voice_manager import VoiceManager
+
+        selection = VoiceManager(paths["voice"].parent, tmp_path / "b" / "media").explicit_selection()
+        assert (selection or {}).get("provider") == "edge"
+        assert (selection or {}).get("voice_name") == "zh-CN-A"
+
+        # The provider key secrets.json carries, resolved the way backends do.
+        from orchestrator.config_json import read_config_json
+        from orchestrator.flexible_backend_registry import get_secret_lookup_order
+
+        secrets = read_config_json(paths["secrets"])
+        key = get_secret_lookup_order("openrouter", "")[0]
+        assert secrets[key] == "sk-managed"
+
+
+def test_a_section_that_fails_rolls_back_what_was_already_applied(tmp_path: Path):
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(control=True)
+        beta.switches(control=True)
+        paths = _runtime_paths(tmp_path / "b")
+        before = paths["agents"].read_text(encoding="utf-8")
+
+        result = alpha.service.dispatch(
+            {
+                "model": {"agent": "helper", "default_model": "claude-opus"},
+                "agent": {"agent": "broken", "prompt": "never lands"},
+            }
+        )
+        assert result["applied_to"] == 0
+        assert result["receipts"][0]["error"] == "agent_document_invalid"
+        # The model write that already succeeded was rolled back.
+        assert json.loads(paths["agents"].read_text(encoding="utf-8")) == json.loads(before)
+        assert beta.status()["overlay"] == {}
+        assert beta.status()["policy_version"] == 0
+
+
+def test_the_instance_management_surface_requires_the_administrator(tmp_path: Path):
+    state = {"admin": False}
+    with Instance(tmp_path / "a", "alpha") as alpha:
+        alpha.api._admin_for = lambda request: state["admin"]
+
+        status, body = _http(
+            "POST",
+            alpha.endpoint + "/api/v1/supervision/switches",
+            {"administration": True},
+            owner="enterprise:user-1",
+        )
+        assert (status, body["error"]) == (403, "administrator_required")
+        # A read stays available to the owner: the page must still render.
+        status, _ = _http("GET", alpha.endpoint + "/api/v1/supervision", owner="enterprise:user-1")
+        assert status == 200
+
+        state["admin"] = True
+        status, _ = _http(
+            "POST",
+            alpha.endpoint + "/api/v1/supervision/switches",
+            {"administration": True},
+            owner="enterprise:user-1",
+        )
+        assert status == 200
+
+
+def test_a_full_replacement_of_a_stale_read_is_refused(tmp_path: Path):
+    with Instance(tmp_path / "a", "alpha") as alpha:
+        from orchestrator.config_json import ConfigConflictError
+
+        first = alpha.store.load("alpha")
+        second = alpha.store.load("alpha")
+        first["switches"]["control"] = True
+        alpha.store.save(first)
+        second["switches"]["supervision"] = True
+        with pytest.raises(ConfigConflictError):
+            alpha.store.save(second)
+        # The transaction re-reads and keeps both changes.
+        alpha.service.set_switches({"supervision": True})
+        switches = alpha.status()["switches"]
+        assert (switches["control"], switches["supervision"]) == (True, True)
+
+
+def test_concurrent_switch_changes_are_not_lost(tmp_path: Path):
+    with Instance(tmp_path / "a", "alpha") as alpha:
+        for _round in range(10):
+            alpha.service.set_switches({"control": False, "supervision": False})
+            threads = [
+                threading.Thread(target=alpha.service.set_switches, args=({"control": True},)),
+                threading.Thread(target=alpha.service.set_switches, args=({"supervision": True},)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+            switches = alpha.status()["switches"]
+            assert (switches["control"], switches["supervision"]) == (True, True)
+
+
+def test_a_public_plaintext_endpoint_is_refused(tmp_path: Path):
+    from orchestrator.supervision import _endpoint
+
+    with pytest.raises(SupervisionError) as caught:
+        _endpoint("http://example.com")
+    assert (caught.value.code, caught.value.status) == ("insecure_endpoint", 400)
+    assert _endpoint("https://example.com") == "https://example.com"
+    assert _endpoint("http://192.168.0.5:8779") == "http://192.168.0.5:8779"
+    assert _endpoint("http://127.0.0.1:8779") == "http://127.0.0.1:8779"
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        alpha.switches(control=True)
+        beta.switches(control=True)
+        sent: list[str] = []
+
+        class Recorder:
+            def post_json(self, url, payload, token="", *, timeout):
+                sent.append(url)
+                return 200, {"ok": True, "applied": ["model"]}
+
+        alpha.service.transport = Recorder()
+        doc = alpha.store.load("alpha")
+        doc["managed"]["beta"]["endpoint"] = "http://example.com:8779"
+        alpha.store.save(doc)
+
+        result = alpha.service.dispatch({"model": {"agent": "helper", "effort": "low"}})
+        assert result["applied_to"] == 0
+        assert result["receipts"][0]["error"] == "insecure_endpoint"
+        assert sent == []  # the overlay never reached an untrusted origin
+
+
+def test_a_hung_instance_does_not_delay_the_healthy_ones(tmp_path: Path):
+    with (
+        Instance(tmp_path / "a", "alpha") as alpha,
+        Instance(tmp_path / "b", "beta") as beta,
+        Instance(tmp_path / "c", "gamma") as gamma,
+    ):
+        _pair(alpha, beta)
+        _pair(alpha, gamma)
+        alpha.switches(control=True)
+        beta.switches(control=True)
+        gamma.switches(control=True)
+        finished: list[str] = []
+
+        class SlowForBeta:
+            def post_json(self, url, payload, token="", *, timeout):
+                import time as _time
+
+                if token == beta.store.self_token():
+                    _time.sleep(0.6)
+                    finished.append("beta")
+                else:
+                    finished.append("gamma")
+                return 200, {"ok": True, "applied": ["model"]}
+
+        alpha.service.transport = SlowForBeta()
+        result = alpha.service.dispatch({"model": {"agent": "helper", "effort": "low"}})
+        assert result["applied_to"] == 2
+        # The healthy instance finished while the hung one was still waiting.
+        assert finished == ["gamma", "beta"]

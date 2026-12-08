@@ -131,3 +131,46 @@ suppression, reverse-access refusal, dispatch receipts including an unreachable
 instance, stale/duplicate policy rejection, pre-write validation, rollback of a
 failed publish, managed credential marking/redaction, unmanage preserving user
 data, kick, and offline autonomy.
+
+## Where a dispatch actually lands (round 2)
+
+A dispatch is not stored only in Supervision: `peer_apply` writes each section
+through the entry the runtime itself reads, and only then records the receipt.
+A section whose write fails rolls back everything already written for that
+dispatch, so an `applied` receipt cannot arrive before the configuration.
+
+| Section | Runtime entry | Fields |
+| --- | --- | --- |
+| `model` | the Agent row in `agents.json` (published through the Agent-config publisher) | `agent`, `default_model` → row `model`/`default_model` and the active backend row, `effort` |
+| `agent` | the Agent's canonical document (`[sys]` block) and its own `skill_state.json` | `agent`, `prompt`, `skills` |
+| `compute_voice` | the Agent's `voice_state.json` (`VoiceManager.explicit_selection`) | `agent`, `voice_provider`, `voice_name` |
+| `credentials` | `secrets.json` at the provider's own lookup key | `<provider>.api_key` |
+
+Contract change: every Agent-scoped section now names `agent`. Earlier the
+overlay was keyed by section only, so a dispatch could not say *which* Agent it
+meant; guessing a target would edit the wrong one. `allowed_backends` and
+`preferred_gpu` are gone: the Agent row stores backend objects, not engine
+names, and HASHI has no GPU-preference entry outside Hashi Compute.
+
+## Concurrency, authorization and transport
+
+* Every publication is a compare-and-swap on the revision that was read;
+  `SupervisionStore.transaction` re-reads and re-applies a change when another
+  writer won, so invitation consumption, the policy-version check and the
+  version assignment can no longer lose an update. A permanent race answers
+  `state_conflict` (409) instead of overwriting.
+* Instance-level management routes (`switches`, `invite`, `pair`, `dispatch`,
+  `kick`, `report`, `unmanage`) reuse the instance's own administrator
+  predicate (`_check_admin_auth`) and answer `administrator_required` (403)
+  otherwise. Reads stay available to any authenticated owner so the page still
+  renders. A server without that predicate is the personal profile.
+* A peer origin must be `https` when it is a public host; plaintext HTTP is
+  accepted only for loopback/private LAN addresses, because the pairing
+  credential and any dispatched API key travel to it. `trusted_endpoints` in
+  `supervision.json` can narrow this further, and dispatch re-checks every
+  stored endpoint before sending - an untrusted or public-plaintext endpoint
+  yields a receipt error and no request.
+* Dispatch fans out with bounded concurrency (4 workers, per-instance timeout),
+  keeps receipts in target order, and a hung instance only costs its own
+  timeout. A dispatch that no instance accepted does not consume a policy
+  version.
