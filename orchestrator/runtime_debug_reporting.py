@@ -5,8 +5,11 @@ Diagnosis, journal de-duplication, and journal updates belong to the receiving
 agent.  There is deliberately no source-side queue, retry, or receipt state.
 
 Two turns never produce a report, because either would answer a report with
-a report: a turn delivered over HChat (that is how our own reports arrive)
-and a turn that failed on the very agent the preference names as its target.
+a report: a turn that *is* one of our own reports, delivered back over HChat
+(the reserved body marker is frozen into the Run's metadata where the message
+arrives), and a turn that failed on the very agent the preference names as
+its target.  An ordinary inbound HChat task is a real failure and is still
+reported.
 """
 from __future__ import annotations
 
@@ -17,7 +20,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from orchestrator.config_json import (
     ConfigDocument,
@@ -39,6 +42,8 @@ from remote.internet_address import LocalAddress, parse_hchat_address
 _SETTINGS_VERSION = 1
 _SETTINGS_NAME = "debug_reporting.json"
 _REPORT_MARKER = "[HASHI AUTOMATED DEBUG REPORT]"
+# Frozen into an inbound Run's metadata when its body carries the marker.
+AUTOMATIC_REPORT_METADATA_KEY = "automatic_debug_report"
 
 
 @dataclass(frozen=True)
@@ -55,6 +60,20 @@ def is_automatic_debug_report_message(message: object) -> bool:
         line.strip() == _REPORT_MARKER
         for line in str(message or "").splitlines()
     )
+
+
+def record_automatic_report_metadata(
+    metadata: dict[str, Any], body: object
+) -> dict[str, Any]:
+    """Freeze "this inbound turn is one of our own reports" where it arrives.
+
+    The received body is the only evidence, so the fact is recorded at the
+    ingress instead of being re-derived from the terminal payload.
+    """
+
+    if is_automatic_debug_report_message(body):
+        metadata[AUTOMATIC_REPORT_METADATA_KEY] = True
+    return metadata
 
 
 def settings_path(runtime: Any) -> Path:
@@ -421,17 +440,32 @@ def build_report_message(
     )
 
 
-def _is_reportable_failure(payload: dict[str, Any]) -> bool:
+def _arrived_as_our_report(runtime: Any, request_id: str) -> bool:
+    """Return whether this Run arrived as one of our own automatic reports."""
+
+    from orchestrator import runtime_session
+
+    metadata = runtime_session.request_metadata(runtime, request_id)
+    nested = metadata.get("request_metadata")
+    if isinstance(nested, Mapping) and nested.get(AUTOMATIC_REPORT_METADATA_KEY):
+        return True
+    return bool(metadata.get(AUTOMATIC_REPORT_METADATA_KEY))
+
+
+def _is_reportable_failure(
+    runtime: Any, request_id: str, payload: dict[str, Any]
+) -> bool:
     if bool(payload.get("success")) or bool(payload.get("interrupted")):
         return False
     source = str(payload.get("source") or "").strip().casefold()
-    # ``hchat`` is the plain inbound HChat delivery source next to the reply and
-    # bridge variants above: all three carry turns we did not originate as a
-    # chat request.  Reporting the failure of one answers a report with another
-    # report, so the transport that delivers our diagnostics never reports.
+    # Reporting the failure of one of our own reports answers a report with
+    # another report, so the transport that delivers our diagnostics never
+    # reports its own failures.  Plain ``hchat`` also carries ordinary inbound
+    # tasks, so there only the body marker recorded at ingress decides.
+    if source == "hchat":
+        return not _arrived_as_our_report(runtime, request_id)
     return not (
-        source == "hchat"
-        or source.startswith("bridge:hchat")
+        source.startswith("bridge:hchat")
         or source.startswith("hchat-reply:")
     )
 
@@ -466,7 +500,7 @@ async def forward_failure_once(
 ) -> bool:
     """Attempt one HChat send and swallow all reporting failures."""
 
-    if not _is_reportable_failure(payload):
+    if not _is_reportable_failure(runtime, request_id, payload):
         return False
     try:
         settings = load_settings(runtime, strict=True)
@@ -509,7 +543,7 @@ def schedule_failure_report(
 ) -> asyncio.Task[bool] | None:
     """Schedule the one send without delaying canonical terminal delivery."""
 
-    if not _is_reportable_failure(payload):
+    if not _is_reportable_failure(runtime, request_id, payload):
         return None
     task = asyncio.create_task(forward_failure_once(runtime, request_id, dict(payload)))
     tasks = getattr(runtime, "_debug_report_tasks", None)
@@ -522,6 +556,7 @@ def schedule_failure_report(
 
 
 __all__ = [
+    "AUTOMATIC_REPORT_METADATA_KEY",
     "DebugReportingSettings",
     "build_report_message",
     "disable",
@@ -531,6 +566,7 @@ __all__ = [
     "load_settings",
     "diagnostic_projection_path",
     "persist_terminal_diagnostic",
+    "record_automatic_report_metadata",
     "safe_retry_evidence",
     "schedule_failure_report",
     "schedule_terminal_diagnostic",

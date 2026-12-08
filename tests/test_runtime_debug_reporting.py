@@ -52,6 +52,20 @@ def _runtime(tmp_path: Path) -> SimpleNamespace:
     )
 
 
+def _freeze_inbound_body(
+    runtime: SimpleNamespace, request_id: str, body: str
+) -> None:
+    """Record what the inbound HChat entry reads from the received body."""
+
+    metadata: dict[str, object] = {}
+    runtime_debug_reporting.record_automatic_report_metadata(metadata, body)
+    registry = getattr(runtime, "_request_meta_by_id", None)
+    if not isinstance(registry, dict):
+        registry = {}
+        runtime._request_meta_by_id = registry
+    registry[request_id] = {"request_metadata": metadata}
+
+
 def test_instance_settings_round_trip_and_preserve_unknown_fields(tmp_path: Path):
     runtime = _runtime(tmp_path)
     path = runtime_debug_reporting.settings_path(runtime)
@@ -480,11 +494,22 @@ async def test_a_failed_report_is_never_answered_by_another_report(tmp_path: Pat
     )
 
     # Every later failure is the report itself failing after delivery: an
-    # inbound HChat turn whose failure must not spawn the next report.
+    # inbound HChat turn whose received body carries the reserved marker.
+    report_body = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-angie-0001",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.load_settings(runtime),
+    )
+    assert runtime_debug_reporting.is_automatic_debug_report_message(
+        report_body
+    )
     for index in range(20):
+        request_id = f"req-angie-{index:04d}"
+        _freeze_inbound_body(runtime, request_id, report_body)
         assert not await runtime_debug_reporting.forward_failure_once(
             runtime,
-            f"req-angie-{index:04d}",
+            request_id,
             {"success": False, "error": "shadow_offline", "source": "hchat"},
         )
 
@@ -507,6 +532,14 @@ async def test_scheduling_never_queues_a_report_of_a_report(tmp_path: Path):
         journal="journal.md",
     )
 
+    report_body = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-angie-0001",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.load_settings(runtime),
+    )
+    _freeze_inbound_body(runtime, "req-angie-0002", report_body)
+
     scheduled = runtime_debug_reporting.schedule_failure_report(
         runtime,
         "req-angie-0002",
@@ -514,6 +547,14 @@ async def test_scheduling_never_queues_a_report_of_a_report(tmp_path: Path):
     )
 
     assert scheduled is None
+
+    ordinary = runtime_debug_reporting.schedule_failure_report(
+        runtime,
+        "req-angie-0300",
+        {"success": False, "error": "shadow_offline", "source": "hchat"},
+    )
+    assert ordinary is not None
+    await ordinary
 
 
 @pytest.mark.asyncio
@@ -563,3 +604,65 @@ async def test_the_same_agent_name_on_another_instance_is_still_reported_to(
         {"success": False, "error": "backend failed", "source": "text"},
     )
     assert [call[0] for call in calls] == ["source@A9_MAX"]
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_inbound_hchat_task_still_reports_its_failure(
+    tmp_path: Path,
+):
+    """Only our own reports are suppressed; ordinary inbound HChat still reports."""
+
+    runtime = _runtime(tmp_path)
+    runtime.name = "angie"
+    runtime.global_config = SimpleNamespace(
+        bridge_home=tmp_path,
+        project_root=tmp_path,
+        instance_id="HASHI4",
+    )
+    runtime_debug_reporting.enable(
+        runtime,
+        target="zhaojun@HASHI4",
+        journal="journal.md",
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+    _freeze_inbound_body(
+        runtime, "req-angie-0301", "angie, the render worker went offline again"
+    )
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-angie-0301",
+        {"success": False, "error": "shadow_offline", "source": "hchat"},
+    )
+    assert len(calls) == 1
+    assert calls[0][0] == "zhaojun@HASHI4"
+
+
+def test_the_ingress_records_the_marker_only_for_our_own_reports(tmp_path: Path):
+    runtime = _runtime(tmp_path)
+    body = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-source-0200",
+        {"success": False, "error": "backend failed", "source": "text"},
+        runtime_debug_reporting.DebugReportingSettings(
+            enabled=True, target="zhaojun@HASHI1", journal="journal.md"
+        ),
+    )
+
+    report_metadata: dict[str, object] = {}
+    runtime_debug_reporting.record_automatic_report_metadata(report_metadata, body)
+    assert report_metadata == {
+        runtime_debug_reporting.AUTOMATIC_REPORT_METADATA_KEY: True
+    }
+
+    ordinary: dict[str, object] = {}
+    runtime_debug_reporting.record_automatic_report_metadata(
+        ordinary, "angie, the render worker went offline again"
+    )
+    assert ordinary == {}
