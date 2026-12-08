@@ -1470,3 +1470,76 @@ def test_a_removal_during_the_credential_write_still_notifies_the_peer(tmp_path:
     finally:
         trap.shutdown()
         trap.server_close()
+
+
+def test_a_confirmation_delivered_after_the_removal_never_lands_on_the_peer(tmp_path: Path):
+    """The late confirmation must not outlive the administrator's removal."""
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        alpha.switches(administration=True)
+        code = alpha.invite()
+        persisted = threading.Event()
+        release = threading.Event()
+        confirm = alpha.service.peer_pair_confirm
+
+        def held(payload):
+            result = confirm(payload)  # the row and the credential are published
+            persisted.set()
+            assert release.wait(20)  # the response is held before delivery
+            return result
+
+        alpha.service.peer_pair_confirm = held
+        outcome: dict = {}
+
+        def pair():
+            try:
+                outcome["value"] = beta.service.pair(alpha.endpoint, code, beta.endpoint)
+            except BaseException as exc:  # surfaced by the assertions below
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=pair)
+        worker.start()
+        try:
+            assert persisted.wait(15), "the confirmation was never persisted"
+            kick = alpha.service.kick("beta")
+        finally:
+            release.set()
+            worker.join(20)
+            alpha.service.peer_pair_confirm = confirm
+
+        assert kick["ok"] and alpha.status()["managed"] == []
+        # The administrator stops managing beta, so beta must not manage itself either.
+        assert isinstance(outcome.get("error"), SupervisionError), outcome
+        assert outcome["error"].code == "pairing_revoked"
+        assert beta.status()["role"] == ROLE_STANDALONE
+        assert beta.store.self_token() == ""
+
+
+def test_a_local_cleanup_failure_never_tells_the_administrator_it_is_done(tmp_path: Path):
+    """Cleanup first, then detach, then the notice; a failure keeps what a retry needs."""
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
+        assert beta.status()["role"] == ROLE_MANAGED
+        real = beta.store.update_credentials
+
+        def refuse_clear(document):
+            raise SupervisionError("supervision_store", "the credential file is not writable", status=500)
+
+        beta.store.update_credentials = refuse_clear
+        try:
+            failed = _as_error(beta.service.unmanage)
+        finally:
+            beta.store.update_credentials = real
+
+        assert failed.code == "supervision_unmanage_incomplete"
+        # Nothing was torn down and the administrator was not told it was over.
+        assert beta.status()["role"] == ROLE_MANAGED
+        assert beta.store.self_token()
+        assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
+
+        beta.service.unmanage()  # the retry finishes the same removal
+        assert beta.status()["role"] == ROLE_STANDALONE
+        assert beta.store.self_token() == ""
+        assert alpha.status()["managed"] == []

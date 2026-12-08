@@ -80,6 +80,10 @@ ROLES = (ROLE_STANDALONE, ROLE_ADMINISTRATOR, ROLE_MANAGED)
 SWITCHES = ("administration", "control", "supervision")
 
 REPORT_KINDS = ("heartbeat", "receipt", "event", "unpair")
+# A pairing acknowledgement is not supervision data: it answers with every
+# switch off and records nothing, so a default instance can be confirmed as
+# an administrator without enabling a supervision surface.
+PEER_ACK_KIND = "hello"
 EVENT_KINDS = (
     "agent.started",
     "agent.stopped",
@@ -927,7 +931,23 @@ class SupervisionService:
                     "the pairing credential could not be stored; this instance stayed Standalone",
                     status=500,
                 ) from exc
-            return result
+        # The credential proves what the administrator issued, not that the pairing
+        # still exists once the answer is finally delivered: a removal can land
+        # between its commit and this response. Ask the registry, and treat a
+        # refusal as "this pairing is void" instead of becoming a Managed instance
+        # the administrator does not know about.
+        try:
+            self._acknowledge_pairing(origin, token, administrator_name)
+        except SupervisionError:
+            with self._pairing_lock:
+                rolled_back = self._rollback_pairing(administrator_name, token)
+            if rolled_back:
+                raise
+            # A local removal finished first and already reached the same terminal
+            # state on both ends; report that instead of an error for a pairing
+            # nobody holds.
+            return {"ok": True, "role": ROLE_STANDALONE, "administrator": None}
+        return result
 
     # -- administrator side: accept a managed instance --------------------
     def peer_pair_confirm(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1040,9 +1060,10 @@ class SupervisionService:
     def peer_report(self, token: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         instance = _name(payload.get("instance"), "instance")
         kind = str(payload.get("kind") or "")
-        if kind not in REPORT_KINDS:
+        if kind != PEER_ACK_KIND and kind not in REPORT_KINDS:
             raise SupervisionError(
-                "unsupported_report", f"report kind must be one of {list(REPORT_KINDS)}"
+                "unsupported_report",
+                f"report kind must be one of {list(REPORT_KINDS) + [PEER_ACK_KIND]}",
             )
         report_id = str(payload.get("report_id") or "").strip()
         if not report_id or len(report_id) > 64:
@@ -1060,6 +1081,11 @@ class SupervisionService:
                 raise SupervisionError(
                     "unknown_instance", f"{instance} is not managed by this instance", status=403
                 )
+            if kind == PEER_ACK_KIND:
+                # A pairing acknowledgement is a registry question, not supervision
+                # data: it answers with every switch off (the default) and records
+                # nothing about the instance.
+                return {"ok": True, "duplicate": False, "acknowledged": instance}
             if kind != "unpair":
                 # The switch gates supervision *data*. A machine leaving the
                 # pairing is a registry change and must never be refused, or the
@@ -1202,18 +1228,19 @@ class SupervisionService:
             raise SupervisionError("not_managed", "this instance is not Managed", status=409)
         self._authenticate_self(self.store.load_credentials(), token)
         with self._pairing_lock:
+            if not self._release_credentials():
+                # The peer asked to leave; answering "unpaired" while a supervised
+                # key survives would keep the administrator's credential in use.
+                # The pairing stays whole, so a retried notice finishes this same
+                # removal instead of leaving nothing to complete it with.
+                raise SupervisionError(
+                    "supervision_unmanage_incomplete",
+                    "this instance still holds the pairing: its credential or a "
+                    "supervised key could not be released; repeat the operation to "
+                    "finish the cleanup",
+                    status=500,
+                )
             self.store.transaction(self.instance, self._detach)
-            released = self._release_credentials()
-        if not released:
-            # The peer asked to leave; answering "unpaired" while a supervised
-            # key survives would keep the administrator's credential in use.
-            raise SupervisionError(
-                "supervision_unmanage_incomplete",
-                "this instance is Standalone, but its pairing credential or a "
-                "supervised key could not be released; repeat the operation to "
-                "finish the cleanup",
-                status=500,
-            )
         return {
             "ok": True,
             "role": ROLE_STANDALONE,
@@ -1399,7 +1426,11 @@ class SupervisionService:
         notified = 0
         # Role, endpoints and credentials are read inside the lifecycle that
         # writes them, so a pairing still publishing its credential when this
-        # removal starts has finished before the notice is composed.
+        # removal starts has finished before the notice is composed. The local
+        # removal then runs to completion before anything is reported: telling the
+        # administrator it is over while a supervised key or the pairing
+        # credential survives leaves the two ends disagreeing, with nothing left
+        # to retry the same removal with.
         with self._pairing_lock:
             doc = self._load()
             role = doc["role"]
@@ -1411,8 +1442,15 @@ class SupervisionService:
                 name: str(row.get("endpoint") or "")
                 for name, row in doc["managed"].items()
             }
+            if not self._release_credentials():
+                raise SupervisionError(
+                    "supervision_unmanage_incomplete",
+                    "this instance still holds its pairing: its credential or a "
+                    "supervised key could not be released; repeat the operation to "
+                    "finish the cleanup",
+                    status=500,
+                )
             self.store.transaction(self.instance, self._detach)
-            released = self._release_credentials()
         if role == ROLE_MANAGED and administrator.get("endpoint") and self_token:
             notified += self._notify_report(
                 str(administrator["endpoint"]),
@@ -1427,13 +1465,6 @@ class SupervisionService:
             for name, endpoint in endpoints.items():
                 token = str((peers.get(name) or {}).get("token") or "")
                 notified += self._notify_unpair(endpoint, token)
-        if not released:
-            raise SupervisionError(
-                "supervision_unmanage_incomplete",
-                "this instance is Standalone, but its pairing credential or a supervised "
-                "key could not be released; repeat the operation to finish the cleanup",
-                status=500,
-            )
         return {
             "ok": True,
             "role": ROLE_STANDALONE,
@@ -1456,15 +1487,16 @@ class SupervisionService:
         return {"ok": True, "role": ROLE_STANDALONE}
 
     def _release_credentials(self) -> bool:
-        """Drop the pairing credential and every supervised secret slot."""
+        """Drop every supervised secret slot, then the pairing credential.
+
+        The credential is cleared last because it is the only thing that still
+        names the administrator: when a supervised slot refuses the write, the
+        pairing stays whole and a retry can finish this same removal and compose
+        the notice that reports it.
+        """
 
         from orchestrator.supervision_apply import purge_managed_credentials
 
-        released = True
-        try:
-            self.store.update_credentials(_clear_credentials)
-        except SupervisionError:
-            released = False
         try:
             purge_managed_credentials(
                 self.store.directory.parent,
@@ -1472,8 +1504,68 @@ class SupervisionService:
                 instance_id=self.instance,
             )
         except (OSError, ValueError):
-            released = False
-        return released
+            return False
+        try:
+            self.store.update_credentials(_clear_credentials)
+        except SupervisionError:
+            return False
+        return True
+
+    def _acknowledge_pairing(self, endpoint: str, token: str, administrator: str) -> None:
+        """Ask the administrator to confirm it still holds this pairing.
+
+        The credential says what the administrator issued; it cannot say whether a
+        removal landed before the answer arrived. Only the registry can, so a
+        pairing is not reported as complete without the acknowledgement.
+        """
+
+        status, payload = self.transport.post_json(
+            endpoint + PEER_REPORT,
+            {
+                "instance": self.instance,
+                "kind": PEER_ACK_KIND,
+                "report_id": "ack_" + secrets.token_hex(8),
+            },
+            token=token,
+            timeout=APPLY_TIMEOUT_SECONDS,
+        )
+        if status == 200 and payload.get("ok"):
+            answered = str(payload.get("instance") or "")
+            if answered and answered != administrator:
+                raise SupervisionError(
+                    "peer_identity_mismatch",
+                    f"the administrator answered as {answered or 'an unnamed instance'}",
+                    status=502,
+                )
+            return
+        raise SupervisionError(
+            "pairing_revoked",
+            "the administrator no longer holds this pairing; the confirmation was discarded",
+            status=409 if 400 <= status < 500 else 502,
+        )
+
+    def _rollback_pairing(self, administrator: str, token: str) -> bool:
+        """Undo a pairing the administrator did not acknowledge (lock held).
+
+        True means this call removed the pairing it had just written; False means
+        a concurrent local removal had already cleared it.
+        """
+
+        try:
+            document = self._load()
+            credentials = self.store.load_credentials()
+            ours = (
+                document["role"] == ROLE_MANAGED
+                and str((document["administrator"] or {}).get("instance") or "") == administrator
+                and str((credentials.get("self") or {}).get("token") or "") == token
+            )
+            if not ours:
+                return False
+            self.store.transaction(self.instance, _unpaired_state)
+            self.store.update_credentials(_clear_credentials)
+        except SupervisionError:
+            return False
+        return True
 
     def _notify_unpair(self, endpoint: str, token: str) -> bool:
         if not endpoint or not token:

@@ -249,3 +249,35 @@ names, and HASHI has no GPU-preference entry outside Hashi Compute.
   endpoints and credentials are read inside the lock before the detach, so a
   pairing that completes just as this instance leaves is still announced
   upstream instead of leaving a stale row on the administrator.
+
+### Round 6: a confirmation is worth what the registry still says
+
+* **A delivered confirmation must be acknowledged, not assumed.** The
+  credential only proves what the administrator issued. A removal can land
+  between the administrator's commit and the delivery of that
+  `pair-confirm` response, so the peer would end up Managed while the
+  administrator holds no row for it. `pair()` now posts one
+  `peer/report` with `kind: "hello"` (report kind `PEER_ACK_KIND`) after it
+  stores the credential: the administrator authenticates the new token,
+  requires the row to exist, records nothing and answers with the same
+  envelope as every other peer call. A refusal rolls the local pairing back
+  to Standalone and raises `pairing_revoked`; if a concurrent local removal
+  had already cleared it, `pair()` reports the Standalone outcome it
+  produced instead of an error for a pairing nobody holds.
+* **The acknowledgement is not supervision data.** `"hello"` is answered
+  with every switch off (the factory default) and writes nothing to the
+  instance row, so confirming a fresh pairing never requires enabling a
+  supervision surface. It is not part of `REPORT_KINDS`, so the managed-side
+  `report()` surface cannot be used to send one by hand.
+* **Cleanup precedes the notice; the documents stay whole until it works.**
+  `unmanage()` detached the instance and then announced the removal
+  upstream, and only afterwards looked at whether the credential and the
+  supervised slots were actually released. A failed cleanup therefore left
+  a Standalone instance whose supervised key survived while the
+  administrator had already deleted the machine — and nothing left to retry
+  with. The order is now cleanup → detach → notice. `_release_credentials()`
+  purges the supervised secret slots **first** and clears the pairing
+  credential last, so a refused secret write leaves the credential (the only
+  thing that still names the administrator) intact and a retry finishes the
+  same removal and composes its notice. `peer_unpair()` follows the same
+  order for the inbound side.
