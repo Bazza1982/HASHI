@@ -281,3 +281,23 @@ names, and HASHI has no GPU-preference entry outside Hashi Compute.
   thing that still names the administrator) intact and a retry finishes the
   same removal and composes its notice. `peer_unpair()` follows the same
   order for the inbound side.
+
+* **A rollback has three outcomes, and only two of them are terminal.**
+  `_rollback_pairing()` used one `False` for both "a concurrent local removal
+  already cleared the pairing" and "the rollback write failed", so `pair()`
+  answered `ok: true, role: standalone` while the document still said Managed
+  and the pairing credential was still on disk. It now returns
+  `ROLLBACK_DONE` / `ROLLBACK_ALREADY` / `ROLLBACK_FAILED`: only the first two
+  report a Standalone outcome, and the third raises
+  `pairing_rollback_incomplete` (500) naming the role actually on disk and
+  pointing at `unmanage` as the recovery.
+* **The detach commits before the credential is dropped.** Clearing the
+  credential first meant that a `state_conflict` on the following commit left
+  a Managed instance with no credential — the retry then had nothing to
+  authenticate the unpair notice with, and the administrator kept listing a
+  machine that had already left. The order is now purge → detach → clear
+  (`_purge_supervised_slots()` / `_detach` / `_clear_pairing_credential()`),
+  for `unmanage()` and the inbound `peer_unpair()` alike. When the final
+  credential clear fails, the state snapshot is written back so the retry sees
+  the same removal to finish; the whole sequence stays under the lifecycle
+  lock, with the notice sent outside it.

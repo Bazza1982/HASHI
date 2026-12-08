@@ -1543,3 +1543,98 @@ def test_a_local_cleanup_failure_never_tells_the_administrator_it_is_done(tmp_pa
         assert beta.status()["role"] == ROLE_STANDALONE
         assert beta.store.self_token() == ""
         assert alpha.status()["managed"] == []
+
+
+def test_a_pairing_that_cannot_be_rolled_back_reports_the_state_it_is_in(tmp_path: Path):
+    """An unacknowledged pairing whose rollback cannot be written is still Managed."""
+
+    from orchestrator.config_json import ConfigConflictError
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        alpha.switches(administration=True)
+        code = alpha.invite()
+        persisted = threading.Event()
+        release = threading.Event()
+        confirm = alpha.service.peer_pair_confirm
+
+        def held(payload):
+            result = confirm(payload)  # the row and the credential are published
+            persisted.set()
+            assert release.wait(20)  # the response is held before delivery
+            return result
+
+        alpha.service.peer_pair_confirm = held
+
+        # The pairing's own commit lands; every later write conflicts, so the
+        # rollback after the refusal cannot be published.
+        real_save = beta.store.save
+        writes = {"count": 0}
+
+        def first_then_conflict(document):
+            writes["count"] += 1
+            if writes["count"] == 1:
+                return real_save(document)
+            raise ConfigConflictError("the state moved under the rollback")
+
+        beta.store.save = first_then_conflict
+        outcome: dict = {}
+
+        def pair():
+            try:
+                outcome["value"] = beta.service.pair(alpha.endpoint, code, beta.endpoint)
+            except BaseException as exc:  # asserted below
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=pair)
+        worker.start()
+        try:
+            assert persisted.wait(15), "the confirmation was never persisted"
+            kick = alpha.service.kick("beta")
+        finally:
+            release.set()
+            worker.join(20)
+            alpha.service.peer_pair_confirm = confirm
+            beta.store.save = real_save
+
+        assert kick["ok"] and alpha.status()["managed"] == []
+        # Never "ok: true, standalone" for an instance the disk still holds.
+        assert isinstance(outcome.get("error"), SupervisionError), outcome
+        assert outcome["error"].code == "pairing_rollback_incomplete"
+        assert outcome["error"].status == 500
+        assert beta.status()["role"] == ROLE_MANAGED
+        assert beta.store.self_token()
+
+        beta.service.unmanage()  # the ordinary removal finishes it
+        assert beta.status()["role"] == ROLE_STANDALONE
+        assert beta.store.self_token() == ""
+
+
+def test_a_state_conflict_during_unmanage_keeps_what_the_retry_needs(tmp_path: Path):
+    """A conflicting detach keeps the pairing credential, so the retry can notify."""
+
+    from orchestrator.config_json import ConfigConflictError
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
+        real_save = beta.store.save
+
+        def always_conflicts(document):
+            raise ConfigConflictError("the state moved under the removal")
+
+        beta.store.save = always_conflicts
+        try:
+            failure = _as_error(beta.service.unmanage)
+        finally:
+            beta.store.save = real_save
+
+        assert (failure.code, failure.status) == ("state_conflict", 409)
+        # Still Managed, and the credential the notice is composed from survived.
+        assert beta.status()["role"] == ROLE_MANAGED
+        assert beta.store.self_token()
+        assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
+
+        beta.service.unmanage()  # the retry finishes the same removal on both ends
+        assert beta.status()["role"] == ROLE_STANDALONE
+        assert beta.store.self_token() == ""
+        assert alpha.status()["managed"] == []

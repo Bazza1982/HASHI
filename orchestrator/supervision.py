@@ -38,6 +38,7 @@ offline never affects a Managed instance's own operation.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import ipaddress
 import json
@@ -75,6 +76,25 @@ PEER_UNPAIR = LOCAL_BASE + "/peer/unpair"
 ROLE_STANDALONE = "standalone"
 ROLE_ADMINISTRATOR = "administrator"
 ROLE_MANAGED = "managed"
+
+# A rollback has three outcomes, not two: this call removed the pairing, a
+# concurrent local removal already left Standalone, or the state could not be
+# written and the pairing is still on disk. Reporting the last one as
+# Standalone would describe an instance that is still Managed.
+ROLLBACK_DONE = "removed"
+ROLLBACK_ALREADY = "standalone"
+ROLLBACK_FAILED = "failed"
+
+_STATE_KEYS = (
+    "role",
+    "administrator",
+    "managed",
+    "invites",
+    "overlay",
+    "policy_version",
+    "seen_commands",
+    "last_apply",
+)
 ROLES = (ROLE_STANDALONE, ROLE_ADMINISTRATOR, ROLE_MANAGED)
 
 SWITCHES = ("administration", "control", "supervision")
@@ -572,6 +592,12 @@ def _unpaired_state(document: ConfigDocument) -> dict[str, Any]:
     return {"ok": True, "role": ROLE_STANDALONE}
 
 
+def _state_snapshot(document: Mapping[str, Any]) -> dict[str, Any]:
+    """The supervision state a detach clears, kept so a failed step can be undone."""
+
+    return {key: copy.deepcopy(document.get(key)) for key in _STATE_KEYS}
+
+
 def instance_name(global_config: Any) -> str:
     raw = str(getattr(global_config, "instance_id", None) or "HASHI").strip()
     return raw or "HASHI"
@@ -940,13 +966,24 @@ class SupervisionService:
             self._acknowledge_pairing(origin, token, administrator_name)
         except SupervisionError:
             with self._pairing_lock:
-                rolled_back = self._rollback_pairing(administrator_name, token)
-            if rolled_back:
+                outcome = self._rollback_pairing(administrator_name, token)
+                actual = self._load() if outcome != ROLLBACK_DONE else None
+            if outcome == ROLLBACK_DONE:
                 raise
-            # A local removal finished first and already reached the same terminal
-            # state on both ends; report that instead of an error for a pairing
-            # nobody holds.
-            return {"ok": True, "role": ROLE_STANDALONE, "administrator": None}
+            if outcome == ROLLBACK_ALREADY:
+                # A local removal finished first and already reached the same
+                # terminal state on both ends; report that instead of an error for
+                # a pairing nobody holds.
+                return {"ok": True, "role": ROLE_STANDALONE, "administrator": None}
+            # The pairing is still on disk: never answer Standalone for an instance
+            # that is still Managed and still holds its credential.
+            role = str((actual or {}).get("role") or "unknown")
+            raise SupervisionError(
+                "pairing_rollback_incomplete",
+                f"the administrator refused this pairing but it could not be removed "
+                f"here (role={role}); repeat `unmanage` on this instance to finish the removal",
+                status=500,
+            )
         return result
 
     # -- administrator side: accept a managed instance --------------------
@@ -1228,7 +1265,8 @@ class SupervisionService:
             raise SupervisionError("not_managed", "this instance is not Managed", status=409)
         self._authenticate_self(self.store.load_credentials(), token)
         with self._pairing_lock:
-            if not self._release_credentials():
+            snapshot = _state_snapshot(self._load())
+            if not self._purge_supervised_slots():
                 # The peer asked to leave; answering "unpaired" while a supervised
                 # key survives would keep the administrator's credential in use.
                 # The pairing stays whole, so a retried notice finishes this same
@@ -1240,7 +1278,19 @@ class SupervisionService:
                     "finish the cleanup",
                     status=500,
                 )
+            # Detach before the credential is dropped: a conflicting commit then
+            # leaves the pairing whole, so a retry can still name the administrator
+            # and finish this same removal.
             self.store.transaction(self.instance, self._detach)
+            if not self._clear_pairing_credential():
+                # Put the role back so the retry sees the removal it must finish.
+                self._restore_state(snapshot)
+                raise SupervisionError(
+                    "supervision_unmanage_incomplete",
+                    "this instance detached but its pairing credential could not be "
+                    "released; repeat the operation to finish the cleanup",
+                    status=500,
+                )
         return {
             "ok": True,
             "role": ROLE_STANDALONE,
@@ -1434,6 +1484,7 @@ class SupervisionService:
         with self._pairing_lock:
             doc = self._load()
             role = doc["role"]
+            snapshot = _state_snapshot(doc)
             credentials = self.store.load_credentials()
             administrator = doc["administrator"] or {}
             self_token = str((credentials.get("self") or {}).get("token") or "")
@@ -1442,7 +1493,7 @@ class SupervisionService:
                 name: str(row.get("endpoint") or "")
                 for name, row in doc["managed"].items()
             }
-            if not self._release_credentials():
+            if not self._purge_supervised_slots():
                 raise SupervisionError(
                     "supervision_unmanage_incomplete",
                     "this instance still holds its pairing: its credential or a "
@@ -1450,7 +1501,20 @@ class SupervisionService:
                     "finish the cleanup",
                     status=500,
                 )
+            # Commit the role before dropping the credential: a conflicting commit
+            # then leaves the pairing whole, so the retry can still name the
+            # administrator and compose the notice (clearing first lost it, and the
+            # administrator kept listing an instance that had already left).
             self.store.transaction(self.instance, self._detach)
+            if not self._clear_pairing_credential():
+                # Put the state back so the retry sees the same removal to finish.
+                self._restore_state(snapshot)
+                raise SupervisionError(
+                    "supervision_unmanage_incomplete",
+                    "this instance detached but its pairing credential could not be "
+                    "released; repeat the operation to finish the cleanup",
+                    status=500,
+                )
         if role == ROLE_MANAGED and administrator.get("endpoint") and self_token:
             notified += self._notify_report(
                 str(administrator["endpoint"]),
@@ -1486,14 +1550,8 @@ class SupervisionService:
         doc["last_apply"] = None
         return {"ok": True, "role": ROLE_STANDALONE}
 
-    def _release_credentials(self) -> bool:
-        """Drop every supervised secret slot, then the pairing credential.
-
-        The credential is cleared last because it is the only thing that still
-        names the administrator: when a supervised slot refuses the write, the
-        pairing stays whole and a retry can finish this same removal and compose
-        the notice that reports it.
-        """
+    def _purge_supervised_slots(self) -> bool:
+        """Drop every supervised secret slot; the pairing credential is untouched."""
 
         from orchestrator.supervision_apply import purge_managed_credentials
 
@@ -1505,11 +1563,35 @@ class SupervisionService:
             )
         except (OSError, ValueError):
             return False
+        return True
+
+    def _clear_pairing_credential(self) -> bool:
+        """Drop the pairing credential.
+
+        Last of the cleanup steps, so any failure before it leaves the pairing
+        whole: the credential is the only thing that still names the
+        administrator, and a retry composes the notice from it.
+        """
+
         try:
             self.store.update_credentials(_clear_credentials)
         except SupervisionError:
             return False
         return True
+
+    def _restore_state(self, snapshot: Mapping[str, Any]) -> None:
+        """Put a detached state back so the retry finishes the same removal."""
+
+        def mutate(document: ConfigDocument) -> None:
+            for key, value in snapshot.items():
+                document[key] = copy.deepcopy(value)
+
+        try:
+            self.store.transaction(self.instance, mutate)
+        except SupervisionError:
+            # Only the notice depends on this; never mask the release failure with
+            # a secondary one, and leave a retry to finish the credential cleanup.
+            pass
 
     def _acknowledge_pairing(self, endpoint: str, token: str, administrator: str) -> None:
         """Ask the administrator to confirm it still holds this pairing.
@@ -1544,28 +1626,37 @@ class SupervisionService:
             status=409 if 400 <= status < 500 else 502,
         )
 
-    def _rollback_pairing(self, administrator: str, token: str) -> bool:
+    def _rollback_pairing(self, administrator: str, token: str) -> str:
         """Undo a pairing the administrator did not acknowledge (lock held).
 
-        True means this call removed the pairing it had just written; False means
-        a concurrent local removal had already cleared it.
+        ``ROLLBACK_DONE`` means this call removed the pairing it had just written,
+        ``ROLLBACK_ALREADY`` that a concurrent local removal had already left
+        Standalone, and ``ROLLBACK_FAILED`` that the state could not be written --
+        in which case the pairing and its credential are still on disk and the
+        caller must not answer as if they were gone.
         """
 
         try:
             document = self._load()
             credentials = self.store.load_credentials()
+            role = str(document["role"])
             ours = (
-                document["role"] == ROLE_MANAGED
+                role == ROLE_MANAGED
                 and str((document["administrator"] or {}).get("instance") or "") == administrator
                 and str((credentials.get("self") or {}).get("token") or "") == token
             )
-            if not ours:
-                return False
+        except SupervisionError:
+            return ROLLBACK_FAILED
+        if role == ROLE_STANDALONE:
+            return ROLLBACK_ALREADY
+        if not ours:
+            return ROLLBACK_FAILED
+        try:
             self.store.transaction(self.instance, _unpaired_state)
             self.store.update_credentials(_clear_credentials)
         except SupervisionError:
-            return False
-        return True
+            return ROLLBACK_FAILED
+        return ROLLBACK_DONE
 
     def _notify_unpair(self, endpoint: str, token: str) -> bool:
         if not endpoint or not token:
