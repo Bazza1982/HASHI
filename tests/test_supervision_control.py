@@ -617,7 +617,9 @@ def test_the_owner_escape_hatch_returns_standalone_with_an_audit_trail(tmp_path:
         tmp_path,
         control={"enforce": True, "locked": ["agent.create", "tool.shell"]},
     )
-    result = reset(tmp_path, reason="administrator unreachable for a week")
+    result = reset(
+        tmp_path, reason="administrator unreachable for a week", interactive=True
+    )
     assert result["ok"] is True
     assert result["role"] == "standalone"
     assert result["audit"]["action"] == "escape_hatch"
@@ -637,7 +639,7 @@ def test_the_escape_hatch_is_a_no_op_on_a_standalone_instance(tmp_path: Path):
     from orchestrator.supervision_cli import reset
 
     _write_state(tmp_path, role="standalone")
-    result = reset(tmp_path, reason="nothing to do")
+    result = reset(tmp_path, reason="nothing to do", interactive=True)
     assert result == {"ok": True, "role": "standalone", "changed": False, "audit": None}
 
 
@@ -645,7 +647,13 @@ def test_the_escape_hatch_is_a_no_op_on_a_standalone_instance(tmp_path: Path):
 
 
 def _turn_runtime(home: Path, engine: str = "ollama-api", provider: str = ""):
-    target = SimpleNamespace(engine=provider) if provider else None
+    # A real target type, not a stand-in: the adapter field name (``provider``,
+    # not ``engine``) is exactly what the round-2 finding was about.
+    from orchestrator.her_v2.v3_config import HERv3ModelTarget
+
+    target = (
+        HERv3ModelTarget(provider=provider, model="test-model") if provider else None
+    )
     return SimpleNamespace(
         config=SimpleNamespace(active_backend=engine),
         backend_manager=SimpleNamespace(get_her_v3_target=lambda: target),
@@ -728,7 +736,9 @@ def test_the_state_documents_are_owner_only(tmp_path: Path):
     store = _write_state(home)
     report = supervision_guard.permissions(store.directory)
     assert report["owner_only"] is True, report
-    assert supervision_guard.owner_authorised(store.directory) == (True, "")
+    assert supervision_guard.owner_authorised(
+        store.directory, interactive=True
+    ) == (True, "")
 
 
 def test_a_loosened_boundary_blocks_the_local_release(tmp_path: Path):
@@ -739,7 +749,7 @@ def test_a_loosened_boundary_blocks_the_local_release(tmp_path: Path):
     report = supervision_guard.permissions(store.directory)
     assert report["owner_only"] is False, report
     with pytest.raises(SupervisionError) as caught:
-        service.escape_hatch(reason="owner reset")
+        service.escape_hatch(reason="owner reset", interactive=True)
     assert caught.value.code == supervision_guard.WINDOW_REASON
     # nothing was released: the lock is still in force
     assert service.status()["role"] == "managed"
@@ -751,8 +761,155 @@ def test_a_local_release_keeps_the_real_instance_name(tmp_path: Path):
     document = store.load("local")  # the CLI's placeholder, not the identity
     assert document["instance"] == "managed-one"
     service = SupervisionService(store=store, instance=str(document["instance"]))
-    assert service.escape_hatch(reason="owner reset")["role"] == "standalone"
+    assert (
+        service.escape_hatch(reason="owner reset", interactive=True)["role"]
+        == "standalone"
+    )
     assert store.load("local")["instance"] == "managed-one"
     assert SupervisionService(store=store, instance="managed-one").status()["instance"] == (
         "managed-one"
     )
+
+
+def test_a_real_herv3_target_decides_its_own_locality(tmp_path: Path):
+    """The adapter field, not the engine name, says whether work stays on this box.
+
+    ``HERv3ModelTarget`` names the inference adapter ``provider``; a local target
+    behind HER must be local work, and a cloud one must not be.
+    """
+
+    local_home = tmp_path / "local"
+    _write_state(local_home, control={"enforce": True, "locked": ["model.local"]})
+    cloud_home = tmp_path / "cloud"
+    _write_state(cloud_home, control={"enforce": True, "locked": ["model.cloud"]})
+
+    # A local adapter behind HER is local work: model.local decides it, and the
+    # cloud switch must not.
+    assert turn_admission_refusal(_turn_runtime(local_home, "her-v3", "ollama-api")) is not None
+    assert turn_admission_refusal(_turn_runtime(cloud_home, "her-v3", "ollama-api")) is None
+
+    # A cloud adapter is the mirror image.
+    assert turn_admission_refusal(_turn_runtime(cloud_home, "her-v3", "openrouter-api")) is not None
+    assert turn_admission_refusal(_turn_runtime(local_home, "her-v3", "openrouter-api")) is None
+
+
+def test_an_agent_session_cannot_release_the_lock(tmp_path: Path):
+    """The service's own process is not the device owner, whatever the ACL says."""
+
+    from orchestrator import supervision_guard as guard
+    from orchestrator.supervision import SupervisionError
+
+    store = _write_state(tmp_path, control={"enforce": True, "locked": ["tool.shell"]})
+    service = SupervisionService(
+        instance="managed-one", store=store, secrets_path=tmp_path / "secrets.json"
+    )
+
+    with pytest.raises(SupervisionError) as refused:
+        service.escape_hatch(reason="agent tried", interactive=False)
+    assert refused.value.code == guard.WINDOW_REASON
+    assert store.load("managed-one")["role"] == "managed"
+
+    # The device owner's own console still releases it.
+    released = service.escape_hatch(reason="owner reset", interactive=True)
+    assert released["role"] == "standalone"
+
+
+def test_a_same_principal_edit_shows_up_as_state_modified(
+    tmp_path: Path, monkeypatch
+):
+    """An edit that leaves the ACL intact still changes the reported digest."""
+
+    from orchestrator.supervision import SupervisionService
+
+    home = tmp_path / "admin"
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    store = SupervisionStore(home / "state")
+    store.transaction(
+        "admin-one",
+        lambda doc: doc.update(
+            {
+                "role": "administrator",
+                "instance": "admin-one",
+                "switches": {
+                    "administration": True,
+                    "control": True,
+                    "supervision": True,
+                },
+                "managed": {
+                    "beta": {
+                        "instance": "beta",
+                        "endpoint": "http://beta.local:1234",
+                        "health": "online",
+                    }
+                },
+            }
+        ),
+    )
+    store.update_credentials(
+        lambda credentials: credentials["peers"].update({"beta": {"token": "tok_beta"}})
+    )
+    service = SupervisionService(store=store, instance="admin-one")
+
+    def heartbeat(report_id: str, digest: str) -> None:
+        service.peer_report(
+            "tok_beta",
+            {
+                "instance": "beta",
+                "kind": "heartbeat",
+                "report_id": report_id,
+                "sent_at_epoch": clock_module.time(),
+                "payload": {
+                    "policy_version": 3,
+                    "role": "managed",
+                    "state_digest": digest,
+                },
+            },
+        )
+
+    def edits():
+        return [
+            event
+            for event in store.load("admin-one").get("events") or []
+            if event.get("kind") == "state_modified"
+        ]
+
+    # The managed side really reports a digest of its own effective policy.
+    managed = _write_state(
+        tmp_path / "managed", control={"enforce": True, "locked": ["tool.shell"]}
+    )
+    other = _write_state(
+        tmp_path / "managed-2",
+        control={"enforce": True, "locked": ["tool.shell", "model.local"]},
+    )
+    managed_service = SupervisionService(store=managed, instance="managed-one")
+    captured: dict = {}
+
+    def capture(url, payload, **kwargs):
+        captured.update(payload)
+        return 200, {"ok": True, "instance": "admin-one"}
+
+    managed.transaction(
+        "managed-one",
+        lambda doc: doc.update(
+            {
+                "trusted_endpoints": [
+                    str((doc.get("administrator") or {}).get("endpoint") or "")
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(managed_service.transport, "post_json", capture)
+    managed_service.report("heartbeat")
+    body = captured.get("payload") if isinstance(captured.get("payload"), dict) else captured
+    digest = str(body["state_digest"])
+    assert len(digest) == 64 and digest == managed_service._state_digest()
+    assert (
+        SupervisionService(store=other, instance="managed-one")._state_digest() != digest
+    )
+
+    heartbeat("hb_one", "a" * 64)  # baseline
+    heartbeat("hb_two", "a" * 64)  # unchanged
+    assert edits() == []
+    heartbeat("hb_three", "b" * 64)  # same version, different document
+    assert len(edits()) == 1
+    assert edits()[0]["instance"] == "beta"

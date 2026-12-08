@@ -229,3 +229,34 @@ production file and back:
 * release not authorised by the boundary -> `test_a_loosened_boundary_blocks_the_local_release`
 * placeholder overwrites the identity -> `test_a_local_release_keeps_the_real_instance_name`
 * notice not bound to the removal -> `test_an_offline_administrator_still_learns_about_the_release`
+
+
+## Round 2 (review 2): identity, per-record notices, drift
+
+* **HERv3 targets are read by their adapter field.** ``HERv3ModelTarget`` names the
+  inference adapter ``provider``; the policy reads ``provider`` and falls back to
+  the legacy ``engine``. A local Ollama target behind HER is therefore decided by
+  ``model.local`` -- not ``model.cloud`` -- and the mirror case holds too.
+* **Departure notices are per pairing.** ``state/supervision_credential.json``
+  keeps ``rollback_notices`` (bounded at 8), migrating the legacy single
+  ``rollback_notice`` on read. A flush delivers what it can reach, retires only
+  those records and reports ``remaining``; a second offline departure never
+  overwrites the first.
+* **The local release is an identity check, not only a permission check.**
+  ``supervision_guard.owner_authorised()`` also requires the device owner's
+  interactive console: on Windows a service-session process (session 0 -- what an
+  Agent inside the service is) is refused, and on POSIX a process without a
+  controlling terminal is refused. ``escape_hatch()`` returns before that check
+  when the instance is already Standalone.
+* **A same-principal edit is visible.** Every managed heartbeat reports
+  ``state_digest`` (SHA-256 over the effective policy and its version). The
+  administrator stores it and raises a ``state_modified`` event when the digest
+  changes while the reported ``policy_version`` does not -- the case an ACL cannot
+  prevent when the service and the Agent share one principal.
+
+Boundary, stated plainly: on a same-principal deployment the ACL still cannot
+separate the service from its own children, and an operator at the machine's
+console can always release the lock -- that is what the escape hatch is for.
+What changed is that the Agent's own process is no longer a valid owner, and an
+edit that leaves the permissions intact now shows up in the administrator's
+events.

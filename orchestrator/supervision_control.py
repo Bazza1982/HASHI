@@ -401,7 +401,13 @@ def active_engines(runtime: Any) -> tuple[str, str]:
         except (AttributeError, TypeError, ValueError):
             target = None
         if target is not None:
-            provider = str(getattr(target, "engine", "") or "")
+            # The inference adapter is ``provider`` on a real ``HERv3ModelTarget``;
+            # legacy targets carried ``engine``.  Reading only ``engine`` left the
+            # adapter empty, so a local Ollama target behind HER was judged as
+            # off-box work and ``model.cloud`` (not ``model.local``) decided it.
+            provider = str(
+                getattr(target, "provider", "") or getattr(target, "engine", "") or ""
+            )
     return engine, provider
 
 

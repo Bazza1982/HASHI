@@ -116,11 +116,14 @@ EVENT_KINDS = (
     "instance.offline",
     "supervision.attached",
     "clock_skew",
+    "state_modified",
 )
 SECTIONS = ("model", "credentials", "compute_voice", "agent", "control")
 
 CLOCK_SKEW_SECONDS = 120.0
 MAX_EVENTS = 50
+# One deferred departure notice per pairing this machine still owes an answer.
+MAX_ROLLBACK_NOTICES = 8
 MAX_AUDIT = 50
 
 INVITE_TTL_SECONDS = 900.0
@@ -469,7 +472,15 @@ def _normalise_state(instance: str, raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _default_credentials() -> dict[str, Any]:
-    return {"version": 1, "managed": True, "self": {}, "peers": {}}
+    return {
+        "version": 1,
+        "managed": True,
+        "self": {},
+        "peers": {},
+        # Departure notices this machine still owes, one per administrator: a
+        # single slot lost the older notice when two administrators went offline.
+        "rollback_notices": [],
+    }
 
 
 def _clear_credentials(document: ConfigDocument) -> None:
@@ -554,11 +565,24 @@ class SupervisionStore:
             doc["peers"] = {
                 str(name): dict(entry) for name, entry in peers.items() if isinstance(entry, Mapping)
             }
-        notice = raw.get("rollback_notice")
-        if isinstance(notice, Mapping):
-            endpoint, token = notice.get("endpoint"), notice.get("token")
-            if isinstance(endpoint, str) and endpoint and isinstance(token, str) and token:
-                doc["rollback_notice"] = {"endpoint": endpoint, "token": token}
+        candidates: list[Mapping[str, Any]] = []
+        legacy = raw.get("rollback_notice")
+        if isinstance(legacy, Mapping):
+            candidates.append(legacy)
+        stored = raw.get("rollback_notices")
+        if isinstance(stored, list):
+            candidates.extend(entry for entry in stored if isinstance(entry, Mapping))
+        notices: list[dict[str, str]] = []
+        for entry in candidates:
+            endpoint, token = entry.get("endpoint"), entry.get("token")
+            if not (isinstance(endpoint, str) and endpoint):
+                continue
+            if not (isinstance(token, str) and token):
+                continue
+            item = {"endpoint": endpoint, "token": token}
+            if item not in notices:
+                notices.append(item)
+        doc["rollback_notices"] = notices[-MAX_ROLLBACK_NOTICES:]
         doc["managed"] = True
         return ConfigDocument(doc, source=self.credential_path.resolve(), revision=raw.revision)
 
@@ -850,7 +874,7 @@ class SupervisionService:
                 "fingerprint": _fingerprint(self.store.self_token()),
             },
             "boundary": supervision_guard.permissions(self.store.directory),
-            "pending_notice": bool(credentials.get("rollback_notice")),
+            "pending_notice": bool(self._pending_notices(credentials)),
         }
 
     # -- switches ---------------------------------------------------------
@@ -937,12 +961,13 @@ class SupervisionService:
         if not invitation:
             raise SupervisionError("invalid_field", "code is required")
         reachable = _endpoint(local_endpoint, field="local_endpoint", allow_empty=True)
-        notice = self.store.load_credentials().get("rollback_notice") or {}
-        if str(notice.get("endpoint") or "") == origin:
-            # Pairing again with the administrator this notice names: a delayed
-            # notice would retire the fresh pairing on their side, so it has to
-            # be settled before the new one is offered.
-            if not self._finish_rollback_notice():
+        owed = [item for item in self._pending_notices() if item["endpoint"] == origin]
+        if owed:
+            # Pairing again with the administrator these notices name: a delayed
+            # notice would retire the fresh pairing on their side, so they have to
+            # be settled before the new one is offered. Only that administrator's
+            # records are touched; another one's notice stays owed.
+            if not self._finish_rollback_notice(endpoint=origin):
                 raise SupervisionError(
                     "pairing_rollback_incomplete",
                     "the previous pairing could not be removed from its administrator; "
@@ -1214,6 +1239,32 @@ class SupervisionService:
                 # administrator can see a peer whose documents stopped being
                 # owner-only.
                 row["boundary_owner_only"] = bool(clean.get("owner_only"))
+                digest = str(clean.get("state_digest") or "")
+                if digest:
+                    previous = str(row.get("state_digest") or "")
+                    reported = int(clean.get("policy_version") or 0)
+                    # Compare against what the peer last *reported*, not against
+                    # what this administrator dispatched: an edit that moves the
+                    # document without moving the version is the signal.
+                    same_version = reported == int(
+                        row.get("reported_policy_version") or 0
+                    )
+                    if previous and previous != digest and same_version:
+                        # The peer's effective policy changed without a dispatch
+                        # this administrator issued: a same-principal edit the ACL
+                        # cannot prevent is at least visible.
+                        doc["events"] = (
+                            list(doc.get("events") or [])
+                            + [
+                                {
+                                    "at": _iso(now),
+                                    "kind": "state_modified",
+                                    "instance": instance,
+                                }
+                            ]
+                        )[-MAX_EVENTS:]
+                    row["state_digest"] = digest
+                    row["reported_policy_version"] = reported
             sent_at = sent_at_epoch
             if isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool):
                 skew = round(now - float(sent_at), 1)
@@ -1583,7 +1634,7 @@ class SupervisionService:
             role = doc["role"]
             snapshot = _state_snapshot(doc)
             credentials = self.store.load_credentials()
-            departure = credentials.get("rollback_notice") or {}
+            departure: dict[str, str] = {}
             if role == ROLE_MANAGED:
                 departure = {
                     "endpoint": str((doc["administrator"] or {}).get("endpoint") or ""),
@@ -1629,12 +1680,13 @@ class SupervisionService:
                     "released; repeat the operation to finish the cleanup",
                     status=500,
                 )
-        if departure.get("endpoint") and departure.get("token"):
-            # The notice stays bound to this removal until the administrator
-            # acknowledges it: an offline administrator loses nothing, because
-            # the next contact (or an explicit flush) finishes the handover.
+        if self._pending_notices():
+            # Every notice stays bound to its own removal until that
+            # administrator acknowledges it: an offline administrator loses
+            # nothing, because the next contact (or an explicit flush) finishes
+            # the handover -- and one departure never overwrites another.
             self._finish_rollback_notice()
-            if not self.store.load_credentials().get("rollback_notice"):
+            if not self._pending_notices():
                 notified += 1
         if role == ROLE_ADMINISTRATOR:
             for name, endpoint in endpoints.items():
@@ -1656,39 +1708,54 @@ class SupervisionService:
         instance that already left.
         """
 
-        pending = bool(self.store.load_credentials().get("rollback_notice"))
+        pending = bool(self._pending_notices())
         delivered = self._finish_rollback_notice(require_standalone=False)
-        still_pending = bool(self.store.load_credentials().get("rollback_notice"))
+        # One administrator being unreachable must not make a delivery look like
+        # a failure: ``delivered`` reports what this flush achieved, and
+        # ``remaining`` says how many records are still owed.
+        remaining = len(self._pending_notices())
         return {
             "ok": True,
             "pending": pending,
-            "delivered": bool(pending and delivered and not still_pending),
+            "delivered": bool(delivered),
+            "remaining": remaining,
         }
 
     def escape_hatch(
-        self, *, reason: str = "", actor: str = "local-owner"
+        self,
+        *,
+        reason: str = "",
+        actor: str = "local-owner",
+        interactive: bool | None = None,
     ) -> dict[str, Any]:
         """Leave a managed lock from this machine, with an audit trail.
 
         The local owner is the last authority over the machine: this path exists
         so a lock can always be released, and it leaves the record the
         administrator would otherwise have to be asked for.
+
+        ``interactive`` is the caller's device-owner authority -- an interactive
+        console session. ``None`` reads it from the OS; an Agent's own process
+        runs inside the service session and is therefore refused.
         """
 
         text = str(reason or "").strip()[:200]
-        authorised, detail = supervision_guard.owner_authorised(self.store.directory)
-        if not authorised:
-            raise SupervisionError(
-                supervision_guard.WINDOW_REASON,
-                "releasing this lock is a device-owner action and the Supervision "
-                f"documents are not owner-only right now ({detail}); restore their "
-                "permissions (or run the service that owns them) and retry",
-                status=403,
-            )
         before = self._load()
         role = str(before.get("role") or ROLE_STANDALONE)
         if role != ROLE_MANAGED:
+            # Nothing is locked, so there is nothing for a device owner to release.
             return {"ok": True, "role": role, "changed": False, "audit": None}
+        authorised, detail = supervision_guard.owner_authorised(
+            self.store.directory, interactive=interactive
+        )
+        if not authorised:
+            raise SupervisionError(
+                supervision_guard.WINDOW_REASON,
+                "releasing this lock is a device-owner action: "
+                f"{detail}. Restore the documents' permissions, or run it from the "
+                "device owner's own console session, and retry",
+                status=403,
+            )
         entry = {
             "at": _iso(self._clock()),
             "actor": str(actor or "local-owner")[:80],
@@ -1751,8 +1818,8 @@ class SupervisionService:
         def clear(document: ConfigDocument) -> None:
             _clear_credentials(document)
             if forget_rollback_notice:
-                # Explicit local removal also discards any deferred notice.
-                document.pop("rollback_notice", None)
+                # Explicit local removal also discards the deferred notices.
+                document["rollback_notices"] = []
 
         try:
             self.store.update_credentials(clear)
@@ -1842,6 +1909,35 @@ class SupervisionService:
             return ROLLBACK_FAILED
         return ROLLBACK_DONE
 
+    def _pending_notices(
+        self, credentials: Mapping[str, Any] | None = None
+    ) -> list[dict[str, str]]:
+        """Every departure notice this machine still owes, oldest first."""
+
+        document = (
+            credentials if credentials is not None else self.store.load_credentials()
+        )
+        entries = document.get("rollback_notices") or []
+        return [
+            {"endpoint": str(item["endpoint"]), "token": str(item["token"])}
+            for item in entries
+            if isinstance(item, Mapping) and item.get("endpoint") and item.get("token")
+        ]
+
+    def _state_digest(self) -> str:
+        """A digest of the effective policy, so a same-principal edit shows up."""
+
+        document = self._load()
+        material = json.dumps(
+            {
+                "policy_version": int(document.get("policy_version") or 0),
+                "overlay": public_overlay(document.get("overlay") or {}),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
     def _remember_rollback_notice(self, endpoint: str, token: str) -> None:
         """Bind a departure notice to the credential document.
 
@@ -1849,49 +1945,75 @@ class SupervisionService:
         released, so it survives until the administrator acknowledges it.
         """
 
-        self.store.update_credentials(
-            lambda doc: doc.__setitem__(
-                "rollback_notice", {"endpoint": endpoint, "token": token}
-            )
-        )
+        def remember(document: ConfigDocument) -> None:
+            entry = {"endpoint": endpoint, "token": token}
+            notices = [dict(item) for item in (document.get("rollback_notices") or [])]
+            if entry not in notices:
+                notices.append(entry)
+            document["rollback_notices"] = notices[-MAX_ROLLBACK_NOTICES:]
 
-    def _finish_rollback_notice(self, *, require_standalone: bool = True) -> bool:
-        """Deliver the departure notice this machine still owes an administrator.
+        self.store.update_credentials(remember)
+
+    def _finish_rollback_notice(
+        self, *, require_standalone: bool = True, endpoint: str | None = None
+    ) -> bool:
+        """Deliver the departure notices this machine still owes administrators.
 
         ``require_standalone`` keeps the pairing path honest: retiring a pairing
         is only safe once this machine has left it. The explicit flush drops that
-        requirement, because the notice may name an administrator this machine
-        has already left -- it must still be told.
+        requirement, because a notice may name an administrator this machine has
+        already left -- it must still be told.
+
+        Each notice is delivered and forgotten on its own record, so one
+        administrator being unreachable never discards another one's notice.
         """
 
         with self._pairing_lock:
-            notice = self.store.load_credentials().get("rollback_notice")
-            if not notice:
+            notices = [
+                item
+                for item in self._pending_notices()
+                if endpoint is None or item["endpoint"] == endpoint
+            ]
+            if not notices:
                 return True
             doc = self._load()
             if require_standalone:
                 if doc["role"] != ROLE_STANDALONE:
                     return False
-            else:
-                current = str((doc.get("administrator") or {}).get("endpoint") or "")
-                if current and current == str(notice.get("endpoint") or ""):
-                    # That administrator is live again on this machine; the
-                    # notice belongs to a pairing neither side holds any more.
-                    return False
-        if not self._notify_report(
-            notice["endpoint"],
-            notice["token"],
-            {"instance": self.instance, "kind": "unpair", "report_id": "unp_" + secrets.token_hex(8)},
-            accept_absent_pairing=True,
-        ):
+            live = str((doc.get("administrator") or {}).get("endpoint") or "")
+        delivered: list[dict[str, str]] = []
+        for notice in notices:
+            if not require_standalone and live and live == notice["endpoint"]:
+                # That administrator is live again on this machine; the notice
+                # belongs to a pairing neither side holds any more. Only this
+                # record is skipped -- the others stay owed.
+                continue
+            if self._notify_report(
+                notice["endpoint"],
+                notice["token"],
+                {
+                    "instance": self.instance,
+                    "kind": "unpair",
+                    "report_id": "unp_" + secrets.token_hex(8),
+                },
+                accept_absent_pairing=True,
+            ):
+                delivered.append(notice)
+        if not delivered:
             return False
 
         def forget(document: ConfigDocument) -> None:
-            if document.get("rollback_notice") == notice:
-                # An interrupted local clear may still have the same live slot.
-                if (document.get("self") or {}).get("token") == notice["token"]:
+            remaining = [
+                dict(item)
+                for item in (document.get("rollback_notices") or [])
+                if dict(item) not in delivered
+            ]
+            document["rollback_notices"] = remaining
+            self_token = str((document.get("self") or {}).get("token") or "")
+            if self_token and any(item["token"] == self_token for item in delivered):
+                if not remaining:
+                    # An interrupted local clear may still have the same live slot.
                     document["self"] = {}
-                document.pop("rollback_notice")
 
         try:
             with self._pairing_lock:
@@ -1970,6 +2092,9 @@ class SupervisionService:
                 "owner_only",
                 bool(supervision_guard.permissions(self.store.directory)["owner_only"]),
             )
+            # A same-principal edit leaves the ACL intact; this digest is how the
+            # administrator still sees the effective policy change.
+            payload_value.setdefault("state_digest", self._state_digest())
         body = {
             "instance": self.instance,
             "kind": kind,
@@ -2013,6 +2138,7 @@ def _filter_report(kind: str, payload: Any) -> dict[str, Any]:
             "policy_version": version if type(version) is int else 0,
             "role": str(payload.get("role") or ""),
             "owner_only": bool(payload.get("owner_only")),
+            "state_digest": str(payload.get("state_digest") or "")[:64],
         }
     if kind == "receipt":
         applied = payload.get("applied")

@@ -15,15 +15,23 @@ every way an Agent can touch a file, so the boundary is the operating system's:
 
 Same-principal boundary (documented, not hidden): where the trusted service and
 the Agent runtime run under one OS principal -- a SYSTEM service spawning SYSTEM
-children -- an ACL cannot separate them. The boundary then protects against
-every *other* principal, and a same-principal edit is visible to the
-administrator through the reported boundary rather than prevented.
+children -- an ACL cannot separate them, so two further facts carry the split:
+
+* :func:`interactive_owner_session` reads the *session* the caller runs in. An
+  Agent lives inside the service (Windows session 0, or a POSIX child with no
+  controlling terminal); the device owner's console does not. That is a kernel
+  property a prompt-injected Agent cannot forge, so identity -- not the file
+  permissions alone -- is what authorises a local release.
+* a same-principal edit that leaves the ACL intact is still visible: the managed
+  side reports a digest of its effective policy with every heartbeat, so an
+  administrator sees the document change without a dispatch.
 """
 from __future__ import annotations
 
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -229,15 +237,68 @@ def restrict(directory: str | Path) -> dict[str, Any]:
     return permissions(base)
 
 
-def owner_authorised(directory: str | Path) -> tuple[bool, str]:
+def current_session_id() -> int | None:
+    """The Windows session this process runs in (0 is the service session)."""
+
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        session = wintypes.DWORD()
+        if not kernel32.ProcessIdToSessionId(
+            kernel32.GetCurrentProcessId(), ctypes.byref(session)
+        ):
+            return None
+        return int(session.value)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def interactive_owner_session(session_id: int | None = None) -> tuple[bool, str]:
+    """Is this process the device owner's console, not the service's own subject?
+
+    An Agent runs inside the trusted service: on Windows that is session 0, and
+    on POSIX its tool subprocesses have no controlling terminal. Both are kernel
+    facts a prompt-injected Agent cannot forge -- which is the part an ACL cannot
+    give when the service and the Agent share one principal.
+    """
+
+    if session_id is None:
+        session_id = current_session_id()
+    if session_id is not None:
+        if session_id == 0:
+            return False, "this process runs in the service session (Windows session 0)"
+        return True, ""
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            return True, ""
+    except (ValueError, OSError):
+        pass
+    return False, "this process has no interactive terminal"
+
+
+def owner_authorised(
+    directory: str | Path, *, interactive: bool | None = None
+) -> tuple[bool, str]:
     """Is the caller the owner the boundary was written for?
 
     The local release of a Supervision lock is authorised here: an operator who
     can merely run the CLI is not the device owner if the documents are readable
-    or writable by anybody else.
+    or writable by anybody else, and a process running inside the service is not
+    the owner's console even when the permissions look right.
     """
 
     report = permissions(directory)
-    if report.get("owner_only"):
-        return True, ""
-    return False, str(report.get("detail") or "the Supervision documents are not owner-only")
+    if not report.get("owner_only"):
+        return False, str(
+            report.get("detail") or "the Supervision documents are not owner-only"
+        )
+    if interactive is not None:
+        return (True, "") if interactive else (
+            False,
+            "this process is not the device owner's interactive session",
+        )
+    return interactive_owner_session()

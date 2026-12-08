@@ -1735,10 +1735,10 @@ def test_local_unmanage_can_leave_an_offline_administrator_and_pair_elsewhere(tm
         assert beta.store.self_token() == gamma.store.credential_token("beta")
         # The notice the offline administrator never received is still bound to
         # that departure, and the explicit flush finishes the handover.
-        assert "rollback_notice" in beta.store.load_credentials()
+        assert beta.store.load_credentials()["rollback_notices"]
         alpha_offline = False  # the old administrator is reachable again
         assert beta.service.flush_pending_notice()["delivered"] is True
-        assert "rollback_notice" not in beta.store.load_credentials()
+        assert not beta.store.load_credentials()["rollback_notices"]
         assert [row["instance"] for row in alpha.status()["managed"]] == []
 
 
@@ -1761,13 +1761,68 @@ def test_an_offline_administrator_still_learns_about_the_release(tmp_path: Path)
         assert result["role"] == ROLE_STANDALONE
         assert result["notified"] == 0
         # the notice is the only record that still names the administrator
-        assert beta.store.load_credentials().get("rollback_notice")
+        assert beta.store.load_credentials()["rollback_notices"]
         assert beta.status()["pending_notice"] is True
         assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
 
         # the administrator is reachable again: the flush finishes the handover
         flushed = beta.service.flush_pending_notice()
         assert flushed["delivered"] is True
-        assert "rollback_notice" not in beta.store.load_credentials()
+        assert not beta.store.load_credentials()["rollback_notices"]
         assert beta.status()["pending_notice"] is False
         assert [row["instance"] for row in alpha.status()["managed"]] == []
+
+
+def test_two_offline_departures_keep_their_own_notice(tmp_path: Path, monkeypatch):
+    """Releasing twice must not overwrite the first administrator's departure."""
+
+    with (
+        Instance(tmp_path / "a", "alpha") as alpha,
+        Instance(tmp_path / "b", "beta") as beta,
+        Instance(tmp_path / "c", "gamma") as gamma,
+    ):
+        alpha.switches(administration=True)
+        gamma.switches(administration=True)
+        offline = {"alpha": False, "gamma": False}
+        real = beta.service.transport.post_json
+
+        def route(url, payload, **kwargs):
+            if payload.get("kind") == "unpair":
+                for name, instance in (("alpha", alpha), ("gamma", gamma)):
+                    if offline[name] and str(url).startswith(instance.endpoint):
+                        raise SupervisionError(
+                            "peer_unreachable", f"{name} offline", status=502
+                        )
+            return real(url, payload, **kwargs)
+
+        monkeypatch.setattr(beta.service.transport, "post_json", route)
+
+        _pair(alpha, beta)
+        offline["alpha"] = True
+        first = beta.service.unmanage()
+        assert first["role"] == "standalone" and first["notified"] == 0
+
+        _pair(gamma, beta)
+        offline["gamma"] = True
+        second = beta.service.unmanage()
+        assert second["role"] == "standalone" and second["notified"] == 0
+
+        notices = beta.store.load_credentials()["rollback_notices"]
+        assert [item["endpoint"] for item in notices] == [
+            alpha.endpoint,
+            gamma.endpoint,
+        ]
+
+        # A flush retires only the administrator it could reach.
+        offline["alpha"] = False
+        assert beta.service.flush_pending_notice()["delivered"] is True
+        assert [
+            item["endpoint"] for item in beta.store.load_credentials()["rollback_notices"]
+        ] == [gamma.endpoint]
+        assert [row["instance"] for row in alpha.status()["managed"]] == []
+
+        offline["gamma"] = False
+        assert beta.service.flush_pending_notice()["delivered"] is True
+        assert beta.store.load_credentials()["rollback_notices"] == []
+        assert [row["instance"] for row in gamma.status()["managed"]] == []
+        assert beta.status()["pending_notice"] is False
