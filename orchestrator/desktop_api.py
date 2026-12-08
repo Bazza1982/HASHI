@@ -312,6 +312,7 @@ class DesktopSessionService:
 
 def register_desktop_api(api):
     service = DesktopSessionService(lambda: getattr(api.orchestrator, "capability_broker", None))
+    api.desktop_service = service
 
     def unavailable(error, *, phase, dispatched, readonly, headers):
         from orchestrator import ui_language
@@ -491,14 +492,22 @@ def register_desktop_api(api):
             if request.content_type != "application/json":
                 raise DesktopError("desktop_json_required", 415)
             body = await _read_json(request, 8192)
-            args = fields(body, {"session_id", "target", "client_id", "probe_ok"}, {"session_id"})
+            args = fields(
+                body, {"session_id", "target", "client_id", "probe_ok"},
+                {"session_id", "client_id"},
+            )
             session_id = identifier(args["session_id"], "session")
+            identifier(args["client_id"], "client")
         except DesktopError as failure:
             status = getattr(failure, "status", None) or getattr(failure, "status_code", None) or 400
             return web.json_response({"ok": False, "error": failure.code}, status=status)
         return web.json_response(negotiate_lan_direct(
             lan_direct,
             peer=str(getattr(request, "remote", "") or ""),
+            wss_url=str(
+                getattr(api, "lan_direct_wss_url", "")
+                or os.environ.get("HASHI_LAN_DIRECT_WSS", "")
+            ),
             session_id=session_id,
             target=str(body.get("target") or ""),
             owner=owner,
@@ -513,11 +522,32 @@ def register_desktop_api(api):
         token = str(request.query.get("token") or "")
         session_id = str(request.query.get("session_id") or "")
         target = str(request.query.get("target") or "")
+        client_id = str(request.query.get("client_id") or "")
         try:
-            claims = admit_lan_direct(lan_direct, token=token, session_id=session_id, target=target)
+            claims = admit_lan_direct(
+                lan_direct, token=token, session_id=session_id, target=target,
+                peer=str(getattr(request, "remote", "") or ""),
+                addresses=getattr(api, "lan_direct_addresses", None),
+            )
         except LanDirectError as failure:
-            return web.json_response({"ok": False, "error": failure.code}, status=401)
+            status = 503 if failure.code == "lan_direct_capacity" else 401
+            return web.json_response({"ok": False, "error": failure.code}, status=status)
         owner = str(claims.get("o") or "")
+        # The session pins its client: no synthetic id here, the caller has to
+        # present the same one it opened the session with (service.run verifies).
+        if not client_id:
+            return web.json_response(
+                {"ok": False, "error": "lan_direct_client_required"}, status=401
+            )
+        try:
+            # The token names a session; the socket has to present the same
+            # owner and client the session was opened with.  This is the one
+            # gate every frame passes, so it is where the binding is proven.
+            service._record(owner, client_id, session_id)
+        except DesktopError as failure:
+            code = getattr(failure, "status", None) or 403
+            await stream.close()
+            return web.json_response({"ok": False, "error": failure.code}, status=code)
         stream = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8192)
         await stream.prepare(request)
         await stream.send_json({"type": "ready", "mode": "lan_direct",
@@ -525,24 +555,29 @@ def register_desktop_api(api):
         after = ""
         try:
             while not stream.closed:
+                # ``service.run`` returns the JSON body shape the HTTP frame
+                # route already speaks: {"meta": ..., "patch_body_b64"|"jpeg": ...}.
+                # Reading it as a response object (.status/.headers/.body) closed
+                # the socket on the first successful Broker reply.
                 result = await service.run(owner, {
                     "operation": "frame",
-                    "client_id": "lan-direct",
+                    "client_id": client_id,
                     "session_id": session_id,
                     "target": target,
                     "engine_mode": "turbo_tiles",
                     "after_frame": after,
                 })
-                if getattr(result, "status", 0) == 204:
+                frame = result if isinstance(result, dict) else {}
+                meta = frame.get("meta")
+                payload = str(frame.get("patch_body_b64") or frame.get("jpeg") or "")
+                if not payload:
                     await stream.send_json({"type": "unchanged"})
                 else:
-                    raw = result.headers.get("x-desktop-meta")
-                    try:
-                        meta = json.loads(raw) if raw else None
-                    except ValueError:
-                        meta = None
+                    data = base64.b64decode(payload)
+                    if not data.startswith(b"\xff\xd8"):
+                        raise DesktopError("desktop_invalid_frame", 502)
                     await stream.send_json({"type": "frame", "meta": meta})
-                    await stream.send_bytes(result.body or b"")
+                    await stream.send_bytes(data)
                     if isinstance(meta, dict) and meta.get("frame_id"):
                         after = str(meta["frame_id"])
                 await asyncio.sleep(1 / 30)

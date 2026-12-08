@@ -137,6 +137,24 @@ def lan_endpoint(addresses: Sequence[str], port: int) -> str:
     raise LanDirectError("lan_direct_no_address", "no private IPv4 address to advertise")
 
 
+def published_endpoint(configured: str = "") -> str:
+    """Only advertise an endpoint that really terminates TLS for us.
+
+    The data plane is a WebSocket; announcing ``wss://<lan-ip>:<http-port>``
+    points the caller at a listener that speaks no TLS at all, so the direct
+    path could never connect.  The endpoint therefore comes from operator
+    configuration and nowhere else -- no configuration means relay.
+    """
+
+    text = str(configured or "").strip()
+    if not text.lower().startswith("wss://"):
+        raise LanDirectError(
+            "lan_direct_wss_unconfigured",
+            "no TLS endpoint is configured for direct desktop",
+        )
+    return text
+
+
 @dataclass
 class LanDirectPolicy:
     """Runtime knobs for the direct path; all injectable so tests stay pure."""
@@ -175,8 +193,8 @@ class LanDirectPolicy:
         for ident, expiry in list(self.spent.items()):
             if expiry <= now:
                 self.spent.pop(ident, None)
-        while len(self.spent) >= MAX_TRACKED_TOKENS:
-            self.spent.pop(next(iter(self.spent)), None)
+        # Never evict an unexpired id: dropping it would re-admit a token
+        # that was already spent.  ``redeem`` refuses at the cap instead.
 
     def redeem(self, token: str, *, session_id: str, target: str) -> dict:
         """Validate and consume a direct token exactly once."""
@@ -206,6 +224,10 @@ class LanDirectPolicy:
         self._prune(now)
         if ident in self.spent:
             raise LanDirectError("lan_direct_token_replayed", "token already used")
+        if len(self.spent) >= MAX_TRACKED_TOKENS:
+            raise LanDirectError(
+                "lan_direct_capacity", "too many live direct tokens; use the relay"
+            )
         self.spent[ident] = float(claims["e"])
         return claims
 
@@ -224,6 +246,7 @@ def negotiate(
     owner: str = "",
     addresses: Sequence[str] | None = None,
     probe_ok: bool = True,
+    wss_url: str = "",
 ) -> dict:
     """Decide the transport for one caller.  Never raises: falls back to relay."""
 
@@ -235,7 +258,7 @@ def negotiate(
     if not same_lan(peer, local):
         return relay_result("not_same_lan")
     try:
-        endpoint = lan_endpoint(local, port)
+        endpoint = published_endpoint(wss_url)
         token, ttl = policy.mint(session_id=session_id, target=target, owner=owner)
     except LanDirectError as failure:
         return relay_result(failure.code)
@@ -251,7 +274,28 @@ def negotiate(
     }
 
 
-def admit(policy: LanDirectPolicy, *, token: str, session_id: str, target: str) -> dict:
-    """Admission gate for the data plane (raises :class:`LanDirectError`)."""
+def admit(
+    policy: LanDirectPolicy,
+    *,
+    token: str,
+    session_id: str,
+    target: str,
+    peer: str = "",
+    addresses: Sequence[str] | None = None,
+) -> dict:
+    """Admission gate for the data plane (raises :class:`LanDirectError`).
 
+    The token is checked *and* the caller has to still be on this LAN: a
+    token minted for a peer that later moved off-LAN must not open a socket.
+    ``peer`` is optional so pure tests can exercise redeem alone.
+    """
+
+    if peer:
+        local = list(addresses) if addresses is not None else private_addresses()
+        if not same_lan(peer, local):
+            # Checked before the token is consumed: an off-LAN caller must not be
+            # able to burn a good token by presenting it from the wrong network.
+            raise LanDirectError(
+                "not_same_lan", "the direct client is no longer on this LAN"
+            )
     return policy.redeem(token, session_id=session_id, target=target)

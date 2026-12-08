@@ -14,6 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from aiohttp import WSServerHandshakeError
 
 from orchestrator import desktop_lan_direct as lan
+from orchestrator.desktop_api import DesktopSession
 from orchestrator.desktop_api import register_desktop_api
 
 
@@ -97,9 +98,12 @@ def test_negotiate_matrix_falls_back_to_relay():
     policy = lan.LanDirectPolicy(secret="s3cret", clock=lambda: 100.0)
 
     direct = lan.negotiate(policy, peer="192.168.1.50", session_id="s1", target="pc",
-                           port=8765, addresses=addresses)
+                           port=8765, addresses=addresses,
+                           wss_url="wss://hashi.lan.example:9443" + lan.STREAM_PATH)
     assert direct["mode"] == lan.LAN_DIRECT
-    assert direct["endpoint"].startswith("wss://192.168.1.10:8765/")
+    assert direct["endpoint"] == "wss://hashi.lan.example:9443" + lan.STREAM_PATH, (
+        "only an endpoint that really terminates TLS may be announced"
+    )
     assert direct["expires_in_seconds"] == lan.DEFAULT_TTL_SECONDS
     assert direct["engine_modes"] == list(lan.LAN_DIRECT_ENGINE_MODES)
 
@@ -111,7 +115,10 @@ def test_negotiate_matrix_falls_back_to_relay():
     }
     for expected, case in cases.items():
         chosen = case.pop("policy", policy)
-        result = lan.negotiate(chosen, session_id="s1", target="pc", port=8765, **case)
+        result = lan.negotiate(
+            chosen, session_id="s1", target="pc", port=8765, **case,
+            wss_url="wss://hashi.lan.example:9443" + lan.STREAM_PATH,
+        )
         assert result["mode"] == lan.RELAY, (expected, result)
         assert result["reason"] == expected, (expected, result)
         assert "token" not in result, "a relay answer must never leak a token"
@@ -135,12 +142,20 @@ class _Api:
         self.app = web.Application()
         self.lan_direct_secret = "s3cret"
         self.lan_direct_addresses = ["192.168.1.10"]
+        self.lan_direct_wss_url = "wss://hashi.lan.example:9443" + lan.STREAM_PATH
         self._v1_owner_id = lambda request: "kqs"
 
 
 def _client():
     api = _Api()
     register_desktop_api(api)
+    # A direct token only means something for a real session, so seed the one
+    # the data-plane tests talk to (owner+client pinned, exactly like open).
+    service = api.desktop_service
+    service.sessions["sess-1"] = DesktopSession(
+        owner="kqs", client="cli-1", binding={"host": "pc-1"},
+        expires=service.clock() + 600, last_touch=service.clock(),
+    )
     return TestClient(TestServer(api.app))
 
 
@@ -151,7 +166,7 @@ def test_negotiate_route_hands_out_a_bound_token():
         try:
             response = await client.post(
                 "/api/v1/desktop/lan-direct/negotiate",
-                json={"session_id": "sess-1", "target": "pc-1"},
+                json={"session_id": "sess-1", "target": "pc-1", "client_id": "cli-1"},
             )
             assert response.status == 200, await response.text()
             data = await response.json()
@@ -162,7 +177,8 @@ def test_negotiate_route_hands_out_a_bound_token():
             # A caller that says its LAN probe failed keeps the relay path.
             degraded = await client.post(
                 "/api/v1/desktop/lan-direct/negotiate",
-                json={"session_id": "sess-1", "target": "pc-1", "probe_ok": False},
+                json={"session_id": "sess-1", "target": "pc-1", "client_id": "cli-1",
+                      "probe_ok": False},
             )
             assert (await degraded.json())["mode"] == lan.RELAY
         finally:
@@ -178,9 +194,9 @@ def test_stream_admits_once_then_refuses_the_same_token():
         try:
             data = await (await client.post(
                 "/api/v1/desktop/lan-direct/negotiate",
-                json={"session_id": "sess-1", "target": "pc-1"},
+                json={"session_id": "sess-1", "target": "pc-1", "client_id": "cli-1"},
             )).json()
-            query = f"?token={data['token']}&session_id=sess-1&target=pc-1"
+            query = f"?token={data['token']}&session_id=sess-1&target=pc-1&client_id=cli-1"
 
             socket = await client.ws_connect("/api/v1/desktop/lan-direct/stream" + query)
             first = await socket.receive_json()
@@ -199,7 +215,7 @@ def test_stream_admits_once_then_refuses_the_same_token():
 
             try:
                 await client.ws_connect(
-                    "/api/v1/desktop/lan-direct/stream?token=hld1.x.y&session_id=sess-1&target=pc-1"
+                    "/api/v1/desktop/lan-direct/stream?token=hld1.x.y&session_id=sess-1&target=pc-1&client_id=cli-1"
                 )
             except WSServerHandshakeError as failure:
                 assert failure.status == 401
