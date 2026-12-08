@@ -132,6 +132,10 @@ someone else's active manual input.
 
 ## Bounds and privacy
 
+A turbo_tiles frame is one binary bundle, so the same 512 KiB ceiling applies
+to the whole bundle: a set of dirty tiles that would exceed it is answered
+with a single keyframe instead, and a picture that did not move is answered
+as ``unchanged`` so the client keeps the frame the next delta is built on.
 Each live desktop session has its own bounded in-memory JPEG cache, <=512 KiB per
 frame; at most eight API sessions (the least recently touched session is evicted
 for the current user instead of refusing, and eviction runs only after the new

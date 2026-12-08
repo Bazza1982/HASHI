@@ -20,6 +20,8 @@ import base64
 import json
 import time
 
+import pytest
+
 from PIL import Image
 
 from orchestrator.desktop_api import DesktopSession, DesktopSessionService
@@ -157,6 +159,76 @@ def test_an_unknown_engine_mode_falls_back_to_the_classic_frame():
     assert "patch_body_b64" not in result
     assert isinstance(result.get("jpeg"), str)
     assert result["meta"]["frame_id"].startswith("frame-")
+
+
+def test_a_static_picture_stays_in_turbo_and_the_next_change_is_a_delta():
+    """Round 3 review P2: a static picture used to drop back to classic."""
+    service, worker = build()
+    first = asyncio.run(service.run("owner", body(engine_mode="turbo_tiles")))
+    assert first["meta"]["encoding"] == "keyframe"
+    frame_id = first["meta"]["frame_id"]
+
+    still = asyncio.run(service.run("owner", body(engine_mode="turbo_tiles", after_frame=frame_id)))
+    # Nothing moved: answer inside turbo instead of a 40 KiB classic JPEG.
+    assert "patch_body_b64" not in still
+    assert still.get("jpeg") is None
+    assert still["meta"]["encoding"] == "unchanged"
+    assert still["meta"]["frame_id"] == frame_id
+    assert still["meta"]["patches"] == []
+
+    # Because the baseline survived, a small change now costs one dirty tile.
+    worker.native.picture.putpixel((7, 7), (250, 10, 10))
+    moved = asyncio.run(service.run("owner", body(engine_mode="turbo_tiles",
+                                                  after_frame=still["meta"]["frame_id"])))
+    assert moved["meta"]["encoding"] == "tiles"
+    assert len(moved["meta"]["patches"]) == 1
+
+
+def test_a_bundle_over_the_frame_budget_answers_with_a_keyframe_that_fits(monkeypatch):
+    """Round 3 review P1: the viewer caps the whole payload, not one tile."""
+    def bulky(part, max_bytes=None):
+        return b"\xff\xd8" + b"x" * 400_000
+
+    monkeypatch.setattr(session_module, "jpeg_bytes", bulky)
+    service, worker = build()
+    first = asyncio.run(service.run("owner", body(engine_mode="turbo_tiles")))
+    assert first["meta"]["encoding"] == "keyframe"
+
+    # Three dirty tiles of 400 KiB are 1.2 MiB, beyond the 512 KiB frame budget a
+    # decoder accepts, so the answer has to be one keyframe that fits it.
+    for point in ((0, 0), (300, 0), (0, 300)):
+        worker.native.picture.putpixel(point, (250, 10, 10))
+    result = asyncio.run(service.run("owner", body(engine_mode="turbo_tiles",
+                                                   after_frame=first["meta"]["frame_id"])))
+    assert result["meta"]["encoding"] == "keyframe"
+    assert len(result["meta"]["patches"]) == 1
+    assert result["meta"]["payload_length"] <= session_module.MAX_FRAME_BYTES
+    assert len(base64.b64decode(result["patch_body_b64"])) == result["meta"]["payload_length"]
+
+
+def test_a_capture_that_outlived_a_view_switch_is_refused():
+    """Round 3 review P1: turbo answered with the previous monitor's picture."""
+    switched = {}
+
+    class SwitchingNative(Native):
+        def capture(self, rect, scale):
+            image = super().capture(rect, scale)
+            # The view op for the other monitor committed while this capture ran,
+            # which is what the session records for the next frame's deltas.
+            switched["controller"].sessions[SID].view_revision = "view-two"
+            return image
+
+    service, worker = build()
+    worker.native = SwitchingNative()
+    worker.controller.native = worker.native
+    switched["controller"] = worker.controller
+
+    with pytest.raises(session_module.DesktopError) as caught:
+        asyncio.run(service.run("owner", body(engine_mode="turbo_tiles")))
+    assert caught.value.status == 409
+    assert caught.value.code == "desktop_view_changed"
+    # The stale picture must not enter the frame history of the new view.
+    assert not worker.controller.sessions[SID].frame_history
 
 
 def test_classic_is_untouched_when_no_engine_mode_is_sent():

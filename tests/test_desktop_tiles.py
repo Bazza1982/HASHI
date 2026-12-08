@@ -139,7 +139,8 @@ class FrameHookTest(unittest.TestCase):
             view_revision="view-1", display_revision="display-one", frames=0,
             frame_history=collections.OrderedDict(), last_capture=0.0,
             last_profile=None, last_frame_bytes=0, tile_frame_id="", tile_view="view-1")
-        self.controller = types.SimpleNamespace(guard=threading.RLock(), clock=lambda: 1.5)
+        self.controller = types.SimpleNamespace(guard=threading.RLock(), clock=lambda: 1.5,
+                                                sessions={"session-one": self.sess})
 
     def tearDown(self):
         session_module.jpeg_bytes = self.original
@@ -147,7 +148,7 @@ class FrameHookTest(unittest.TestCase):
     def hook(self, image, after="", view_revision="view-1"):
         rect = {"x": 0, "y": 0, "width": self.WIDTH, "height": self.HEIGHT}
         return session_module.DesktopController._tile_payload(
-            self.controller, self.sess, image, after, 1.0, "standard",
+            self.controller, "session-one", self.sess, image, after, 1.0, "standard",
             view_revision, ["monitor-1"], rect, [])
 
     def test_the_first_capture_is_a_keyframe_and_repeats_are_unchanged(self):
@@ -158,8 +159,20 @@ class FrameHookTest(unittest.TestCase):
         self.assertEqual(first["meta"]["patches"][0]["width"], self.WIDTH)
         self.assertEqual(first["meta"]["view_revision"], "view-1")
         self.assertEqual(first["patch_body_b64"], base64.b64encode(b"\xff\xd8TILE").decode())
-        self.assertIsNone(self.hook(_FakeImage(self.WIDTH, self.HEIGHT, buffer),
-                                    after=first["meta"]["frame_id"]))
+        repeat = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, buffer),
+                           after=first["meta"]["frame_id"])
+        # Round 3 review: a static picture used to drop out of turbo (None sent
+        # the caller back to classic), which threw away the delta baseline.
+        self.assertEqual(repeat["meta"]["encoding"], "unchanged")
+        self.assertEqual(repeat["meta"]["frame_id"], first["meta"]["frame_id"])
+        self.assertEqual(repeat["meta"]["patches"], [])
+        self.assertNotIn("patch_body_b64", repeat)
+        # The static answer keeps the baseline, so the next small change is a
+        # delta of the confirmed frame instead of another keyframe.
+        moved = paint(buffer, self.WIDTH, 4, 4, 8, 8, 200)
+        resumed = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, moved),
+                            after=repeat["meta"]["frame_id"])
+        self.assertEqual(resumed["meta"]["encoding"], "tiles")
 
     def test_a_second_change_emits_only_the_dirty_tile(self):
         before = frame_bytes(self.WIDTH, self.HEIGHT)
@@ -205,9 +218,52 @@ class FrameHookTest(unittest.TestCase):
         unknown = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, after), after="frame-unknown-9")
         self.assertEqual(unknown["meta"]["encoding"], "keyframe")
         # Another view also invalidates the baseline.
+        self.sess.view_revision = "view-2"
         other = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, after),
                           after=first["meta"]["frame_id"], view_revision="view-2")
         self.assertEqual(other["meta"]["encoding"], "keyframe")
+
+    def test_a_capture_that_outlived_a_view_switch_is_refused(self):
+        """Round 3 review: the classic branch refused a stale capture, turbo did not."""
+        before = frame_bytes(self.WIDTH, self.HEIGHT)
+        self.hook(_FakeImage(self.WIDTH, self.HEIGHT, before))
+        # The capture was started on view-1 and the user switched to view-2 while
+        # it was still running; answering with the old picture is not allowed.
+        self.sess.view_revision = "view-2"
+        with self.assertRaises(session_module.DesktopError) as caught:
+            self.hook(_FakeImage(self.WIDTH, self.HEIGHT, before), view_revision="view-1")
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(caught.exception.code, "desktop_view_changed")
+
+    def test_a_bundle_over_the_receiver_budget_falls_back_to_a_keyframe(self):
+        """Round 3 review: the viewer caps the whole payload, not one tile."""
+        def bulky(part, max_bytes=None):
+            self.calls.append(part)
+            return b"\xff\xd8" + b"x" * 400_000
+
+        session_module.jpeg_bytes = bulky
+        # Restore the module-level encoder this fixture installed, not the bulky
+        # one, so later tests in the session still get real JPEG bytes.
+        self.addCleanup(setattr, session_module, "jpeg_bytes", self.original)
+        before = frame_bytes(self.WIDTH, self.HEIGHT)
+        first = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, before))
+        self.assertEqual(first["meta"]["encoding"], "keyframe")
+        # Three dirty tiles of 400 KiB each are 1.2 MiB: over the 512 KiB frame
+        # budget, so the answer has to be one keyframe that fits it.
+        after = frame_bytes(self.WIDTH, self.HEIGHT)
+        after = paint(after, self.WIDTH, 0, 0, 8, 8, 200)
+        after = paint(after, self.WIDTH, 300, 0, 8, 8, 210)
+        after = paint(after, self.WIDTH, 0, 300, 8, 8, 220)
+        result = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, after),
+                           after=first["meta"]["frame_id"])
+        self.assertEqual(result["meta"]["encoding"], "keyframe")
+        self.assertEqual(len(result["meta"]["patches"]), 1)
+        self.assertLessEqual(result["meta"]["payload_length"], session_module.MAX_FRAME_BYTES)
+        # The baseline only moves once the frame is known to be sendable, so the
+        # following delta is measured against this keyframe.
+        again = self.hook(_FakeImage(self.WIDTH, self.HEIGHT, after),
+                          after=result["meta"]["frame_id"])
+        self.assertEqual(again["meta"]["encoding"], "unchanged")
 
 
 if __name__ == "__main__":

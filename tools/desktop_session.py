@@ -377,7 +377,7 @@ class DesktopController:
                 cached = sess.frame_cache
                 changed = not cached or cached["digest"] != digest or cached["meta"]["view_revision"] != view_revision or (cached["profile"] == "ultra_smooth") != (refresh_profile == "ultra_smooth")
             if changed and engine_mode == "turbo_tiles":
-                tiled = self._tile_payload(sess, image, after, capture_at, refresh_profile,
+                tiled = self._tile_payload(session_id, sess, image, after, capture_at, refresh_profile,
                                            view_revision, display_ids, rect, display_regions)
                 if tiled is not None: return tiled
             data = jpeg_bytes(image, max_bytes=ULTRA_FRAME_BYTES if refresh_profile == "ultra_smooth" else MAX_FRAME_BYTES) if changed else cached["data"]
@@ -450,12 +450,15 @@ class DesktopController:
         return {"meta": meta, "jpeg": None if after == meta["frame_id"] else base64.b64encode(cached["data"]).decode("ascii")}
 
 
-    def _tile_payload(self, sess, image, after, capture_at, refresh_profile,
+    def _tile_payload(self, session_id, sess, image, after, capture_at, refresh_profile,
                       view_revision, display_ids, rect, display_regions):
         """Encode changed tiles for the source-side transport.
 
-        Returns ``{"meta": ..., "patch_body_b64": ...}`` or ``None`` when the
-        picture is unchanged. Only reached for ``engine_mode=turbo_tiles``; the
+        Returns ``{"meta": ..., "patch_body_b64": ...}`` for a frame the viewer
+        can splice, ``{"meta": ...}`` with ``encoding="unchanged"`` when nothing
+        moved (the relay answers it as a 204 so the baseline survives), or
+        ``None`` when the bundle cannot be sent inside the receiver's budget and
+        the classic whole-frame path has to answer instead. Only reached for ``engine_mode=turbo_tiles``; the
         classic path never calls it, so its behaviour is unchanged.
 
         The delta baseline is the frame the viewer acknowledged in
@@ -470,19 +473,51 @@ class DesktopController:
         rgb = image.convert("RGB")
         size = rgb.size
         current = rgb.tobytes()
-        baseline = getattr(sess, "tile_frame_id", "")
-        previous = getattr(sess, "tile_raw", None)
-        # The delta baseline belongs to one view: a different monitor (even of the
-        # same size) or a different crop gives a new view_revision, and its first
-        # frame has to be a keyframe so the viewer never splices old tiles.
-        if (not after or after != baseline or getattr(sess, "tile_size", None) != size
-                or getattr(sess, "tile_view", "") != view_revision):
-            previous = None
+        # The classic branch re-checks the session and the view right before it
+        # commits (desktop_view_changed). A turbo frame is built from a capture
+        # that can outlive a view switch, so run the same check before this path
+        # touches the frame history or the delta baseline: the picture of the
+        # monitor we left must never be published as the new view's frame.
+        with self.guard:
+            if self.sessions.get(session_id) is not sess:
+                raise DesktopError("desktop_session_expired", 410)
+            if view_revision != sess.view_revision:
+                raise DesktopError("desktop_view_changed", 409)
+            baseline = getattr(sess, "tile_frame_id", "")
+            previous = getattr(sess, "tile_raw", None)
+            # The delta baseline belongs to one view: a different monitor (even of
+            # the same size) or a different crop gives a new view_revision, and its
+            # first frame has to be a keyframe so the viewer never splices old tiles.
+            if (not after or after != baseline or getattr(sess, "tile_size", None) != size
+                    or getattr(sess, "tile_view", "") != view_revision):
+                previous = None
         kind, rects = tile_frame_plan(previous, current, size[0], size[1])
-        sess.tile_raw, sess.tile_size = current, size
-        if kind == "unchanged": return None
+        if kind == "unchanged":
+            # Nothing moved while a confirmed baseline exists: report the static
+            # picture instead of dropping out of turbo. The relay turns this into
+            # an ``unchanged`` frame, so the client keeps the baseline frame id and
+            # the next small change is still a delta instead of a keyframe.
+            if not baseline: return None
+            with self.guard:
+                sess.last_capture = capture_at
+                sess.last_profile = refresh_profile
+                sess.last_frame_bytes = 0
+            return {"meta": {"protocol_version": 1, "frame_id": baseline,
+                             "view_revision": view_revision, "display_revision": sess.display_revision,
+                             "display_ids": display_ids, "width": size[0], "height": size[1],
+                             "rect": rect, "encoding": "unchanged", "patches": [],
+                             "payload_length": 0, "age_ms": round((self.clock() - capture_at) * 1000)}}
         body, entries = tile_pack(rgb, rects, lambda part: jpeg_bytes(part, max_bytes=MAX_FRAME_BYTES))
-        if not entries: return None
+        if entries and len(body) > MAX_FRAME_BYTES and kind == "tiles":
+            # The receiver caps the whole binary frame, not one JPEG: a bundle of
+            # many tiles can respect the per-tile limit and still be refused. One
+            # JPEG of the picture always fits that budget, so send a keyframe.
+            kind, rects = tile_frame_plan(None, current, size[0], size[1])
+            body, entries = tile_pack(rgb, rects, lambda part: jpeg_bytes(part, max_bytes=MAX_FRAME_BYTES))
+        if not entries or len(body) > MAX_FRAME_BYTES: return None
+        # Only a frame that is known to be sendable becomes the baseline the next
+        # frame is diffed against.
+        sess.tile_raw, sess.tile_size = current, size
         sess.frames += 1
         frame_id = f"frame-{view_revision}-{sess.frames}"
         meta = {"protocol_version": 1, "frame_id": frame_id,
