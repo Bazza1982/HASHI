@@ -22,6 +22,7 @@ from pathlib import Path
 from orchestrator.desktop_contract import CONTROL_TTL, IDLE_RESET_SECONDS, SESSION_TTL, MAX_FRAME_BYTES, ULTRA_BYTES_PER_SECOND, ULTRA_FRAME_BYTES, DesktopError, fields, frame_interval_seconds, identifier, validate_input, view_options, preview_options, PREVIEW_MAX_BYTES, PREVIEW_INTERVAL, PREVIEW_TTL_MS
 from orchestrator.desktop_contract import CLIPBOARD_UPLOAD_TTL, MAX_CLIPBOARD_FILE_BYTES, clipboard_chunk, clipboard_image, clipboard_name, clipboard_text
 from tools.windows_helper.desktop_capture import fit_size, jpeg_bytes
+from tools.desktop_tiles import frame_plan as tile_frame_plan, pack as tile_pack
 
 
 class SessionState:
@@ -227,8 +228,9 @@ class DesktopController:
         if operation == "desktop_previews":
             return self.previews(args, session_id)
         if operation == "desktop_frame":
-            fields(args, {"after_frame", "refresh_profile"})
-            return self.frame(str(args.get("after_frame", "")), session_id, args.get("refresh_profile", "standard"))
+            fields(args, {"after_frame", "refresh_profile", "engine_mode"})
+            return self.frame(str(args.get("after_frame", "")), session_id, args.get("refresh_profile", "standard"),
+                              args.get("engine_mode", "classic"))
         if operation == "desktop_close":
             fields(args, set())
             with self.guard:
@@ -331,7 +333,7 @@ class DesktopController:
         finally:
             self.capture_guard.release()
 
-    def frame(self, after, session_id, refresh_profile="standard"):
+    def frame(self, after, session_id, refresh_profile="standard", engine_mode="classic"):
         frame_interval_seconds(refresh_profile, idle=False)
         if not self.capture_guard.acquire(blocking=False):
             raise DesktopError("desktop_capture_busy", 429)
@@ -372,6 +374,9 @@ class DesktopController:
             with self.guard:
                 cached = sess.frame_cache
                 changed = not cached or cached["digest"] != digest or cached["meta"]["view_revision"] != view_revision or (cached["profile"] == "ultra_smooth") != (refresh_profile == "ultra_smooth")
+            if changed and engine_mode == "turbo_tiles":
+                tiled = self._tile_payload(sess, image)
+                if tiled is not None: return tiled
             data = jpeg_bytes(image, max_bytes=ULTRA_FRAME_BYTES if refresh_profile == "ultra_smooth" else MAX_FRAME_BYTES) if changed else cached["data"]
             if changed:
                 from PIL import Image
@@ -440,6 +445,29 @@ class DesktopController:
             interval = max(0.0, interval - elapsed)
         meta["next_poll_ms"] = round(interval * 1000)
         return {"meta": meta, "jpeg": None if after == meta["frame_id"] else base64.b64encode(cached["data"]).decode("ascii")}
+
+
+    def _tile_payload(self, sess, image):
+        """Encode the changed tiles of ``image`` for the source-side transport.
+
+        Returns ``{"meta": ..., "patch_body": ...}`` or ``None`` when nothing
+        changed. Only reached when the viewer asked for ``engine_mode=turbo_tiles``;
+        the classic path never calls it, so its behaviour is unchanged.
+        """
+        rgb = image.convert("RGB")
+        size = rgb.size
+        current = rgb.tobytes()
+        previous = getattr(sess, "tile_raw", None)
+        if getattr(sess, "tile_size", None) != size: previous = None
+        kind, rects = tile_frame_plan(previous, current, size[0], size[1])
+        sess.tile_raw, sess.tile_size = current, size
+        if kind == "unchanged": return None
+        body, entries = tile_pack(rgb, rects, lambda part: jpeg_bytes(part, max_bytes=MAX_FRAME_BYTES))
+        if not entries: return None
+        sess.tile_frame = getattr(sess, "tile_frame", 0) + 1
+        meta = {"protocol_version": 1, "frame_id": "tiles-%d" % sess.tile_frame,
+                "encoding": kind, "patches": entries, "view_revision": sess.view_revision}
+        return {"meta": meta, "patch_body": body}
 
     def _frame_interval(self, sess, profile, now):
         inactive = now - max(sess.last_changed, self.last_input)

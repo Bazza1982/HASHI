@@ -347,6 +347,9 @@ def register_desktop_api(api):
                 meta = result.get("meta")
                 headers["X-Desktop-Meta"] = json.dumps(meta, ensure_ascii=True, separators=(",", ":"))
                 if len(headers["X-Desktop-Meta"]) > 8192: raise DesktopError("desktop_invalid_frame", 502)
+                patch_body = result.pop("patch_body", None)
+                if patch_body is not None:
+                    return web.Response(body=patch_body, content_type="application/octet-stream", headers=headers)
                 jpeg = result.get("jpeg")
                 if jpeg is None: return web.Response(status=204, headers=headers)
                 if not isinstance(jpeg, str) or len(jpeg) > MAX_FRAME_BYTES*4//3+8:
