@@ -1329,7 +1329,15 @@ def _capture_picture(
     image = payload.get("screenshot")
     if isinstance(image, str) and image.startswith("data:image/"):
         return image, ""
-    return None, str(payload.get("status") or payload.get("reason") or "unavailable")
+    # The page that answered knows *why* there is no picture (not_capturable,
+    # too_large, capture_failed). "status" only records that the page answered
+    # at all, so it must never stand in for that reason: an Agent told "ready"
+    # would believe a picture is attached. Transport failures carry no reason
+    # and are still named by status (board_not_open, unknown, ...).
+    reason = str(payload.get("reason") or "").strip()
+    if reason:
+        return None, reason
+    return None, str(payload.get("status") or "unavailable")
 
 
 def observe(
