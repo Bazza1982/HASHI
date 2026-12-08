@@ -129,6 +129,67 @@ through its authorized bridge or use its configured isolated browser. Endpoint
 selection comes from the capability registration; catalogue examples do not
 grant access to a browser or another HASHI instance.
 
+### Compact browser surface (default)
+
+A small local model gets three entry points instead of the 21 concrete tools:
+`browser_read` (`what`: text | html | screenshot), `browser_act`
+(`action`: click | fill | type | scroll | key | wait | select | hover) and
+`browser_eval` (one JavaScript expression). Each call is expanded to the
+concrete `browser_*` tool *before* the registry admits it, so permission,
+capability availability, audit and dispatch keep operating on the real action.
+The 21 original tools below stay allowed and stay discoverable with
+`tool_find`; existing skills and prompts that name them keep working. The
+measured pack payload is ~3.7k characters (~900 tokens) against ~36k
+characters (~9k tokens) for the full surface.
+
+### Route binding (`/browser 1` and `/browser 4`)
+
+The route is a runtime fact of the turn (`request_source` is
+`browser:headless` or `browser:extension`), so the model does not pass
+connection parameters:
+
+- `/browser 1` (headless): `cdp_url`, `headed`, `browser_target`,
+  `handoff_id` and `tab_id` are neither offered in the schemas nor honoured
+  at execution. The route is also honoured by capability discovery and by
+  dispatch: a registered browser Worker (provider `extension` or `embedded`)
+  and the CLI browser gateway both speak for the user's logged-in browser, so
+  route 1 reaches neither of them and the standalone executor never
+  auto-discovers a CDP endpoint nor falls back to the extension bridge. When
+  the standalone executor (Playwright) is not installed the route reports
+  `headless_executor_not_installed` and refuses; it never borrows a session.
+  The route also narrows *which* actions exist: `browser_type_text`,
+  `browser_react`, `browser_active_tab`, `browser_get_media_state`,
+  `browser_play` and `browser_open_play_verify` are extension contracts
+  (`headless_action_unsupported`), so they are absent from the schemas, from
+  `tool_find` and from admission on route 1, and `browser_act` offers
+  click | fill | scroll | key | wait | select | hover there — in the enum and
+  in the help text alike, so the sentence a small model reads never names an
+  action the route cannot run. Refusal happens
+  before execution, which matters for the media-verification tool: it probes
+  the extension and may launch a desktop browser, so route 1 must answer
+  first.
+- `/browser 4` (extension bridge): when exactly one browser is connected it is
+  selected automatically; an explicit `browser_target` (Chrome/Edge) is
+  advertised in the `browser_read`/`browser_act`/`browser_eval` schemas and
+  kept. With several connected, nothing is invented and the Worker keeps its
+  own default selection. This route is the logged-in *extension* only: the
+  embedded desktop provider is a different transport, so it is excluded from
+  the advertised choices, from the automatic single-browser selection, from
+  capability availability (`extension_bridge_not_connected`) and from
+  dispatch, which states `provider=extension` instead of relying on a
+  browser name that both providers could share. That stated transport
+  outranks the model's `browser_target` at every entry: the target only
+  chooses among browsers registered under it, and a target that names the
+  other transport (`embedded`) is refused
+  (`browser_target_conflicts_with_route`) rather than moving the call.
+- `/browser 3` (Brave `web_search` + `web_fetch`) is unchanged.
+
+The route is read when each model payload is assembled, not when the tool view
+is constructed: an on-demand view installed once and reused across turns still
+pre-attaches the compact tools on a `/browser` turn, and the per-request audit
+context written to that view reaches the wrapped registry so schema, argument
+binding and availability always describe the same turn.
+
 ### browser_session
 Execute a multi-step browser workflow on a single page. Most powerful browser tool.
 | Param | Required | Description |

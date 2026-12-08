@@ -2704,6 +2704,13 @@ TOOL_SCHEMAS.extend(office_tool_definitions())
 from tools.developer_toolkit_schemas import TOOLKIT_SCHEMAS
 TOOL_SCHEMAS.extend(TOOLKIT_SCHEMAS)
 
+# Small-model browser facade: browser_read / browser_act / browser_eval expand
+# to the existing browser_* tools before admission. Registered after the
+# browser_target transport injection above on purpose: the facade must not
+# re-expose the connection parameters a small model keeps filling wrong.
+from tools.browser_compact import COMPACT_BROWSER_SCHEMAS
+TOOL_SCHEMAS.extend(COMPACT_BROWSER_SCHEMAS)
+
 # Optional Blackboard surface. Schemas are inert on their own: the PAO registry
 # still owns every allowlist, availability check and execution admission, and
 # the executor answers a clean error when the module is absent.

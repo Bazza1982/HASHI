@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import importlib.util
 import json
 import logging
 import time
@@ -21,6 +22,12 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from orchestrator.background_job_policy import background_job_start_authorized
+from tools.browser_compact import (
+    COMPACT_BROWSER_TOOLS,
+    HEADLESS_ACT_TARGETS,
+    act_description,
+    expand_browser_call,
+)
 from tools.schemas import TOOL_SCHEMA_MAP, ALL_TOOL_NAMES
 from tools.smart_tools import SmartToolRuntime, reconcile_native_failure
 from tools.office.contract import OFFICE_TOOL_NAMES, OFFICE_READ_ONLY_TOOLS
@@ -66,14 +73,12 @@ TOOL_TIERS: dict[str, list[str]] = {
         "hashi_superloop_update",
         "hashi_superloop_delete",
     ],
-    "browser": [
-        "browser_session", "browser_active_tab", "browser_get_media_state",
-        "browser_play", "browser_open_play_verify", "browser_screenshot", "browser_get_text",
-        "browser_get_html", "browser_click", "browser_react", "browser_fill", "browser_type_text",
-        "browser_evaluate", "browser_scroll", "browser_hover",
-        "browser_key", "browser_select", "browser_wait_for",
-        "browser_get_attribute", "browser_drag", "browser_upload",
-    ],
+    # A local small model gets three compact entry points. The 21 concrete
+    # browser_* tools stay allowed and stay discoverable through tool_find;
+    # they are simply no longer part of the default browser pack, because a
+    # 21-tool browser surface is where small models pick the wrong tool or
+    # fill cdp_url/browser_target by mistake.
+    "browser": ["browser_read", "browser_act", "browser_eval"],
     "desktop": [
         "desktop_screenshot", "desktop_mouse_move", "desktop_click",
         "desktop_type", "desktop_key", "desktop_scroll", "desktop_info",
@@ -96,6 +101,7 @@ READ_ONLY_TOOL_NAMES = frozenset(
         "background_job_status",
         "background_job_tail",
         "browser_get_attribute",
+        "browser_read",
         "browser_get_html",
         "browser_get_text",
         "browser_screenshot",
@@ -133,6 +139,42 @@ _BROWSER_ACTION_OVERRIDES = {
     "browser_play": "media_play",
 }
 
+# A compact facade advertises one representative concrete action for
+# capability availability; execution still resolves the real action.
+_COMPACT_BROWSER_ACTIONS = {
+    "browser_read": "get_text",
+    "browser_act": "click",
+    "browser_eval": "evaluate",
+}
+
+# Actions only the logged-in extension bridge can perform. The standalone
+# headless executor (route 1) drives Playwright itself: it has no extension to
+# synthesize rich-editor input, cannot read the user's own tab or its media,
+# and has no "open a visible browser and verify playback" contract. Route 1
+# therefore refuses these before execution. The media-verification tool used to
+# probe the extension (and, on Windows, try to launch a desktop browser) before
+# it ever looked at the route, so the refusal has to come first.
+_EXTENSION_ONLY_BROWSER_ACTIONS = frozenset(
+    {
+        "type_text",
+        "react",
+        "active_tab",
+        "media_state",
+        "media_play",
+        "open_play_verify",
+    }
+)
+
+
+def _browser_provider(row: dict) -> str:
+    """Which browser transport a catalogue row speaks for.
+
+    Broker registrations always carry ``provider_id``; a missing value means
+    the extension (the broker's own default provider).
+    """
+
+    return str(row.get("provider_id") or "extension").strip().casefold()
+
 _BRIDGE_BROWSER_DESCRIPTIONS = {
     "browser_active_tab": (
         "Read the selected connected browser's active tab, URL, title, and window state. "
@@ -159,6 +201,8 @@ _BRIDGE_BROWSER_DESCRIPTIONS = {
 
 def _device_tool_requirement(tool_name: str) -> tuple[str, str] | None:
     name = str(tool_name or "").strip()
+    if name in _COMPACT_BROWSER_ACTIONS:
+        return ("browser_control", _COMPACT_BROWSER_ACTIONS[name])
     if name.startswith("browser_"):
         return (
             "browser_control",
@@ -167,6 +211,19 @@ def _device_tool_requirement(tool_name: str) -> tuple[str, str] | None:
     if name.startswith("windows_"):
         return "computer_control", name.removeprefix("windows_")
     return None
+
+def _standalone_headless_ready() -> bool:
+    """Is the route-1 executor (Playwright in this process) installed?
+
+    Route 1 must never borrow a logged-in transport, so its capability is a
+    local fact rather than a broker registration.
+    """
+
+    try:
+        return importlib.util.find_spec("playwright") is not None
+    except (ImportError, ValueError):
+        return False
+
 
 def _registration_available(row: dict, *, now: float, topology: bool) -> bool:
     if "expires_at" not in row:
@@ -589,10 +646,15 @@ class ToolRegistry:
             snapshot = self._capability_status_snapshot() or {}
             topology = self._is_worker_capability_topology(snapshot)
             now = time.time()
+            route = self.browser_route()
             browsers = [
                 row for row in snapshot.get("capabilities") or []
                 if isinstance(row, dict)
                 and row.get("capability_kind") == "browser_control"
+                and (
+                    route != "extension"
+                    or _browser_provider(row) == "extension"
+                )
                 and _registration_available(row, now=now, topology=topology)
             ]
             choices = ", ".join(
@@ -600,6 +662,49 @@ class ToolRegistry:
                 f"[{row.get('browser_id') or row.get('capability_id')}]"
                 for row in browsers
             )
+            if self.browser_route() == "headless":
+                # Route 1 locks the standalone headless browser. The
+                # extension-only connection parameters are exactly what a
+                # small model fills wrong, so they are not offered at all,
+                # and no "connected browser choices" wording is attached.
+                choices = ""
+                for definition in definitions:
+                    function = definition.get("function") or {}
+                    name = str(function.get("name") or "")
+                    if not name.startswith("browser_"):
+                        continue
+                    parameters = function.get("parameters") or {}
+                    properties = parameters.get("properties") or {}
+                    for key in (
+                        "cdp_url", "headed", "browser_target",
+                        "handoff_id", "tab_id",
+                    ):
+                        properties.pop(key, None)
+                    if name == "browser_act":
+                        # 'type' drives a rich editor through the extension;
+                        # the isolated executor has no equivalent, so a schema
+                        # that lists it recommends a call that can only fail.
+                        action_schema = properties.get("action")
+                        if isinstance(action_schema, dict):
+                            action_schema["enum"] = [
+                                item
+                                for item in action_schema.get("enum") or ()
+                                if item in HEADLESS_ACT_TARGETS
+                            ]
+                            action_schema["description"] = (
+                                " | ".join(HEADLESS_ACT_TARGETS) + "."
+                            )
+                        # The help text must name the same set as the enum, or
+                        # a small model reads 'type' in the sentence and sends
+                        # an action this route cannot run.
+                        function["description"] = act_description(
+                            HEADLESS_ACT_TARGETS
+                        )
+                    function["description"] = (
+                        str(function.get("description") or "").rstrip()
+                        + " Runs the standalone HASHI headless browser (route 1);"
+                        " the logged-in extension bridge is not used."
+                    )
             if choices:
                 for definition in definitions:
                     function = definition.get("function") or {}
@@ -642,6 +747,81 @@ class ToolRegistry:
                 ).strip()
                 break
         return definitions
+
+    # -- /browser route binding -------------------------------------------
+    #
+    # A /browser route is a runtime fact of the turn: the route's source tag
+    # ("browser:headless" / "browser:extension") is published as
+    # request_source on every tool call's audit context. The route therefore
+    # binds the transport for the model instead of asking a small model to
+    # pass cdp_url / browser_target on every call.
+    _BROWSER_ROUTE_SOURCES = {
+        "browser:headless": "headless",
+        "browser:extension": "extension",
+    }
+
+    def browser_route(self) -> str:
+        """Return "headless", "extension", or "" for this turn."""
+
+        source = str(
+            self._effective_audit_context().get("request_source") or ""
+        ).strip().casefold()
+        return self._BROWSER_ROUTE_SOURCES.get(source, "")
+
+    def _connected_browsers(self, *, provider_id: str = "") -> list[dict]:
+        snapshot = self._capability_status_snapshot() or {}
+        topology = self._is_worker_capability_topology(snapshot)
+        now = time.time()
+        return [
+            row for row in snapshot.get("capabilities") or []
+            if isinstance(row, dict)
+            and row.get("capability_kind") == "browser_control"
+            and (not provider_id or _browser_provider(row) == provider_id)
+            and _registration_available(row, now=now, topology=topology)
+        ]
+
+    def _bind_browser_route(self, arguments: Any) -> dict[str, Any]:
+        route = self.browser_route()
+        bound = dict(arguments or {})
+        if route == "headless":
+            # Route 1 is the standalone headless browser: a CDP endpoint or a
+            # bridge target would send the call somewhere else entirely.
+            for key in (
+                "cdp_url", "headed", "browser_target", "handoff_id", "tab_id",
+            ):
+                bound.pop(key, None)
+            # The standalone executor reads this: no extension bridge, no CDP
+            # auto-discovery, so route 1 cannot attach to a logged-in browser.
+            bound["_route_headless"] = True
+            return bound
+        if route == "extension" and not str(
+            bound.get("browser_target") or ""
+        ).strip():
+            # Only the extension bridge serves /browser 4; an embedded Worker
+            # is a different transport and must not be auto-selected as it.
+            browsers = self._connected_browsers(provider_id="extension")
+            if len(browsers) == 1:
+                row = browsers[0]
+                target = str(
+                    row.get("browser_id")
+                    or row.get("browser_name")
+                    or row.get("capability_id")
+                    or ""
+                ).strip()
+                if target:
+                    # Exactly one connected browser: select it here so the
+                    # model does not repeat browser_target on every call.
+                    bound["browser_target"] = target
+        return bound
+
+    def browser_route_tool_names(self) -> tuple[str, ...]:
+        """Compact browser tools a /browser turn pre-attaches."""
+
+        if not self.browser_route():
+            return ()
+        return tuple(
+            name for name in COMPACT_BROWSER_TOOLS if name in self._allowed
+        )
 
     def _capability_status_snapshot(self) -> dict[str, Any] | None:
         """Return the current instance's executable capability facts.
@@ -708,6 +888,50 @@ class ToolRegistry:
         if requirement is None:
             return {"available": True, "source": "local_executor"}
         kind, action = requirement
+        if kind == "browser_control" and self.browser_route() == "headless":
+            # Every registered browser worker speaks for the user's logged-in
+            # browser (provider extension/embedded) and the CDP bridge attaches
+            # to it, so none of them is the route-1 executor. Availability is
+            # therefore the local standalone browser, and its absence is a
+            # refusal rather than a quieter fallback into a logged-in session.
+            if action in _EXTENSION_ONLY_BROWSER_ACTIONS:
+                # The isolated executor has no extension behind it, so these
+                # actions are not "temporarily unavailable": they do not exist
+                # on this route. Reporting them available is what let the
+                # schema recommend an action that can only answer with
+                # "requires the extension", and what kept them discoverable.
+                return {
+                    "available": False,
+                    "code": "capability_unavailable",
+                    "reason": "headless_action_unsupported",
+                    "next_step": (
+                        f"The standalone headless browser (/browser 1) cannot "
+                        f"run '{action}': it needs the logged-in extension "
+                        "bridge. Use browser_read, browser_act "
+                        "(click/fill/scroll/key/wait/select/hover) or "
+                        "browser_eval, or start a /browser 4 turn."
+                    ),
+                    "capability_kind": kind,
+                    "action": action,
+                }
+            if not _standalone_headless_ready():
+                return {
+                    "available": False,
+                    "code": "capability_unavailable",
+                    "reason": "headless_executor_not_installed",
+                    "next_step": (
+                        "Install the standalone browser extra (playwright) to run "
+                        "/browser 1; this route never reuses a logged-in browser."
+                    ),
+                    "capability_kind": kind,
+                    "action": action,
+                }
+            return {
+                "available": True,
+                "source": "standalone_headless_executor",
+                "capability_kind": kind,
+                "action": action,
+            }
         status = self._capability_status_snapshot()
         if status is None:
             return {"available": True, "source": "standalone_legacy_executor"}
@@ -741,6 +965,11 @@ class ToolRegistry:
         else:
             now = time.time()
             topology = self._is_worker_capability_topology(status)
+            route = self.browser_route()
+            # /browser 4 is the logged-in extension bridge. The embedded
+            # desktop provider is a different transport, so it never counts as
+            # this route's executor -- not for availability, not for display.
+            extension_only = kind == "browser_control" and route == "extension"
             matching_kind = []
             active = False
             supporting_action = 0
@@ -748,6 +977,8 @@ class ToolRegistry:
                 if not isinstance(row, dict):
                     continue
                 if str(row.get("capability_kind") or "").casefold() != kind:
+                    continue
+                if extension_only and _browser_provider(row) != "extension":
                     continue
                 matching_kind.append(row)
                 if not _registration_available(row, now=now, topology=topology):
@@ -771,14 +1002,22 @@ class ToolRegistry:
                 reason = "action_not_supported"
             elif matching_kind:
                 reason = "registration_expired"
+            elif extension_only:
+                reason = "extension_bridge_not_connected"
             else:
                 reason = "worker_not_registered"
-        next_step = (
-            "Use web_fetch for ordinary public documents, or start/recover the "
-            "Browser Worker for JavaScript, login-state, or interaction."
-            if kind == "browser_control"
-            else "Start or recover the Computer Control Worker for this instance."
-        )
+        if reason == "extension_bridge_not_connected":
+            next_step = (
+                "Connect the HASHI Browser Bridge extension for the logged-in "
+                "browser, or use /browser 1 for the standalone headless browser."
+            )
+        else:
+            next_step = (
+                "Use web_fetch for ordinary public documents, or start/recover the "
+                "Browser Worker for JavaScript, login-state, or interaction."
+                if kind == "browser_control"
+                else "Start or recover the Computer Control Worker for this instance."
+            )
         return {
             "available": False,
             "code": "capability_unavailable",
@@ -1110,6 +1349,31 @@ class ToolRegistry:
         effective_call_id = str(tool_call_id or "")
         if self.smart_tools.enabled and not effective_call_id:
             effective_call_id = self.smart_tools.new_call_id()
+        # Compact browser facade: resolve to the concrete browser_* action
+        # *before* admission, so the permission allowlist, capability
+        # availability, read-only classification, audit record and dispatch
+        # all keep operating on the real tool rather than on a façade name.
+        if tool_name in COMPACT_BROWSER_TOOLS:
+            expanded = expand_browser_call(tool_name, arguments)
+            if isinstance(expanded, str):
+                result = ToolResult(
+                    tool_call_id=effective_call_id,
+                    output=expanded,
+                    is_error=True,
+                    details={
+                        "control_disposition": "denied",
+                        "reason": "invalid_browser_intent",
+                        "compact_tool": tool_name,
+                    },
+                )
+                result = self._finalize_tool_result(
+                    tool_name, arguments, result, started
+                )
+                self._record_tool_audit(tool_name, arguments, result, started)
+                return result
+            tool_name, arguments = expanded
+        if str(tool_name).startswith("browser_"):
+            arguments = self._bind_browser_route(arguments)
         selection_request_id = self._hchat_attachment_selection_request_id(tool_name)
         if (
             selection_request_id
@@ -1896,6 +2160,11 @@ class ToolRegistry:
             target = str(payload.pop("browser_target", "") or "").strip()
             if target:
                 payload["_browser_target"] = target
+            if self.browser_route() == "extension":
+                # /browser 4 is the logged-in extension bridge: a target name
+                # alone would also match an embedded desktop provider, so the
+                # transport is stated rather than inferred.
+                payload["_browser_provider"] = "extension"
         payload["_authorized_roots"] = [str(self.access_root)]
         result = await facade.invoke_capability(
             capability_kind,
@@ -1969,10 +2238,17 @@ class ToolRegistry:
             or not token
         ):
             return "Error: browser capability gateway configuration is invalid"
+        relay_arguments = dict(arguments)
+        if self.browser_route() == "extension":
+            # The Worker that receives this relay dispatches to the broker on
+            # our behalf, so the transport travels with the call. It is stated
+            # outright: a value of the same name comes from the caller, and a
+            # route's transport is not the caller's to override.
+            relay_arguments["_browser_provider"] = "extension"
         payload = json.dumps(
             {
                 "tool_name": tool_name,
-                "arguments": arguments,
+                "arguments": relay_arguments,
                 "tool_call_id": tool_call_id,
             },
             ensure_ascii=False,
@@ -2449,7 +2725,16 @@ class ToolRegistry:
             browser_args["_audit"] = project_browser_audit_metadata(
                 self._effective_audit_context()
             )
-            capability_facade = self._function_worker_capability_facade()
+            route = self.browser_route()
+            # Route 1 executes on the standalone headless browser. A registered
+            # browser worker is the user's logged-in session (extension or
+            # embedded provider) and the gateway relays to one of them, so the
+            # trusted route skips both instead of quietly borrowing a session.
+            capability_facade = (
+                None
+                if route == "headless"
+                else self._function_worker_capability_facade()
+            )
             if capability_facade is not None:
                 action = {
                     "browser_get_media_state": "media_state",
@@ -2462,7 +2747,9 @@ class ToolRegistry:
                     browser_args,
                     tool_call_id=tool_call_id,
                 )
-            if isinstance(self._effective_audit_context().get("browser_gateway_proxy"), dict):
+            if route != "headless" and isinstance(
+                self._effective_audit_context().get("browser_gateway_proxy"), dict
+            ):
                 return await self._dispatch_gateway_browser(
                     tool_name,
                     arguments,

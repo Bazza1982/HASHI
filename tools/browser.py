@@ -77,13 +77,17 @@ def _find_chrome_executable() -> Optional[str]:
 async def _get_page(
     cdp_url: Optional[str] = None,
     headed: bool = False,
+    *,
+    headless_only: bool = False,
 ):
     """
     Return (playwright, browser, context, page).
     Caller is responsible for cleanup.
 
-    cdp_url  — e.g. "http://localhost:9222"  → CDP attach mode
-    headed   — ignored in CDP mode; in standalone mode launches visible window
+    cdp_url       — e.g. "http://localhost:9222"  → CDP attach mode
+    headed        — ignored in CDP mode; in standalone mode launches visible window
+    headless_only — the /browser 1 route: never auto-discover a CDP endpoint,
+                    because that endpoint is the user's logged-in browser.
 
     If cdp_url is not provided, attempts auto-discovery via browser_bridge.
     """
@@ -96,7 +100,7 @@ async def _get_page(
         ) from exc
 
     # Auto-discover CDP if not explicitly provided
-    if not cdp_url:
+    if not cdp_url and not headless_only:
         try:
             from tools.browser_bridge import get_cdp_url
             cdp_url = get_cdp_url()
@@ -135,6 +139,16 @@ async def _get_page(
     return pw, browser, context, page
 
 
+async def _page_for(args: dict):
+    """Open the page an executor was asked for, honouring the turn's route."""
+
+    return await _get_page(
+        cdp_url=args.get("cdp_url"),
+        headed=bool(args.get("headed", False)),
+        headless_only=bool(args.get("_route_headless")),
+    )
+
+
 def _prefer_extension_bridge(args: dict) -> bool:
     mode = str(args.get("bridge_backend") or os.environ.get(_BRIDGE_BACKEND_ENV, "auto")).lower()
     return mode == "auto" or mode in _EXTENSION_BACKENDS
@@ -149,6 +163,10 @@ def _normalize_extension_bridge_output(action: str, output: str) -> str:
 
 
 async def _maybe_execute_extension_bridge(action: str, args: dict) -> Optional[str]:
+    # Route 1 is the isolated headless browser: the extension bridge is the
+    # user's logged-in browser, so it is not a fallback for this route.
+    if args.get("_route_headless"):
+        return None
     if args.get("cdp_url"):
         return None
     if not _prefer_extension_bridge(args):
@@ -161,6 +179,8 @@ async def _maybe_execute_extension_bridge(action: str, args: dict) -> Optional[s
     # values before building the extension payload or audit record.
     bridge_args = dict(args)
     bridge_args.pop("_bound_browser_worker", None)
+    # Route metadata is registry-side transport, not an extension argument.
+    bridge_args.pop("_browser_provider", None)
     bridge_endpoint = str(bridge_args.pop("_bridge_endpoint", "") or "").strip()
     bridge_auth_raw = str(bridge_args.pop("_bridge_auth_file", "") or "").strip()
     bridge_auth_file = Path(bridge_auth_raw).expanduser() if bridge_auth_raw else None
@@ -347,6 +367,14 @@ async def execute_browser_play(args: dict) -> str:
 
 async def execute_browser_open_play_verify(args: dict) -> str:
     """Open a visible Chrome page, maximize it, play media, and verify postconditions."""
+    if args.get("_route_headless"):
+        # Route 1 is the isolated headless browser. This tool probes the
+        # extension and, on Windows, may launch a desktop browser; the refusal
+        # has to come before either of those.
+        return (
+            "Error: browser_open_play_verify requires the HASHI browser bridge "
+            "extension; /browser 1 runs the standalone headless browser"
+        )
     url = str(args.get("url") or "").strip()
     expected_title = str(args.get("expected_title") or "").strip()
     if not url:
@@ -605,7 +633,7 @@ async def execute_browser_screenshot(args: dict, *, typed_media: bool = False) -
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
 
         if not cdp_url or page.url == "about:blank" or url != page.url:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -652,7 +680,7 @@ async def execute_browser_get_text(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="networkidle", timeout=30000)
 
         if wait_ms > 0:
@@ -693,7 +721,7 @@ async def execute_browser_get_html(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="networkidle", timeout=30000)
 
         if wait_ms > 0:
@@ -734,7 +762,7 @@ async def execute_browser_click(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         await page.click(selector, timeout=10000)
         await asyncio.sleep(0.5)
@@ -787,7 +815,7 @@ async def execute_browser_fill(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         await page.fill(selector, text, timeout=10000)
         if submit:
@@ -844,7 +872,7 @@ async def execute_browser_scroll(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
 
         if selector:
@@ -889,7 +917,7 @@ async def execute_browser_hover(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         await page.hover(selector, timeout=10000)
         if wait_ms > 0:
@@ -930,7 +958,7 @@ async def execute_browser_key(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         if selector:
             await page.click(selector, timeout=10000)
@@ -974,7 +1002,7 @@ async def execute_browser_select(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
 
         select_args: dict = {}
@@ -1022,7 +1050,7 @@ async def execute_browser_wait_for(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         el = await page.wait_for_selector(selector, timeout=timeout_ms)
         text = await el.inner_text() if el else ""
@@ -1061,7 +1089,7 @@ async def execute_browser_get_attribute(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         value = await page.get_attribute(selector, attribute, timeout=10000)
         if value is None:
@@ -1099,7 +1127,7 @@ async def execute_browser_drag(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         await page.drag_and_drop(source, target, timeout=15000)
         return f"OK: dragged '{source}' → '{target}' on {url}"
@@ -1137,7 +1165,7 @@ async def execute_browser_upload(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         await page.set_input_files(selector, file_path, timeout=10000)
         return f"OK: uploaded '{file_path}' to '{selector}' on {url}"
@@ -1265,7 +1293,7 @@ async def execute_browser_session(args: dict, *, typed_media: bool = False) -> s
     partial_error = False
 
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
 
         # Navigate to initial URL if provided
         if url:
@@ -1444,7 +1472,7 @@ async def execute_browser_evaluate(args: dict) -> str:
 
     pw = browser = context = page = None
     try:
-        pw, browser, context, page = await _get_page(cdp_url=cdp_url, headed=headed)
+        pw, browser, context, page = await _page_for(args)
         await page.goto(url, wait_until="networkidle", timeout=30000)
 
         if wait_ms > 0:

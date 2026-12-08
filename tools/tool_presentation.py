@@ -66,6 +66,11 @@ class OnDemandToolView:
             for schema in base.get_tool_definitions(tiers=None)
         )
         self._starter = set(_STARTER_TOOLS).intersection(available)
+        # A /browser turn pre-attaches its compact browser tools: a local small
+        # model must not have to call tool_find before its first browser
+        # action. The route is read per payload (see ``_starters``) because HLI
+        # installs this view once and reuses it across turns: deciding here
+        # would pin the starter set to the turn that constructed the view.
         # A disabled question-card policy makes ask_user/get_user_answer dead:
         # the call waits ~15 s and then answers question_cards_disabled. Never
         # show them, and never let tool_find re-reveal them.
@@ -73,6 +78,36 @@ class OnDemandToolView:
             _QUESTION_TOOLS if question_cards_available is False else frozenset()
         )
         self._starter -= self._hidden
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # The backend manager refreshes the per-request audit context on
+        # whatever object ``tool_registry`` points at. Route detection
+        # (schemas, argument binding, availability) reads it from the wrapped
+        # registry, so a context written to this view has to land there too;
+        # otherwise a /browser turn is judged with the context captured at
+        # construction time.
+        object.__setattr__(self, name, value)
+        if name == "audit_context":
+            base = self.__dict__.get("_base")
+            if base is not None:
+                try:
+                    setattr(base, "audit_context", value)
+                except Exception:
+                    pass
+
+    def _route_tool_names(self) -> set[str]:
+        """Compact browser tools for the turn that is being assembled now."""
+
+        resolver = getattr(self._base, "browser_route_tool_names", None)
+        if not callable(resolver):
+            return set()
+        try:
+            return {str(name) for name in resolver()}
+        except Exception:
+            return set()
+
+    def _starters(self) -> set[str]:
+        return self._starter | self._route_tool_names()
 
     @property
     def base(self) -> Any:
@@ -86,7 +121,8 @@ class OnDemandToolView:
         # this opt-in view; the original registry still validates permission.
         all_definitions = self._base.get_tool_definitions(tiers=None)
         visible = (
-            self._starter | set(self._discovered.keys()) | set(self._in_use.keys())
+            self._starters() | set(self._discovered.keys())
+            | set(self._in_use.keys())
         ) - self._hidden
         return [
             item for item in all_definitions
@@ -94,7 +130,10 @@ class OnDemandToolView:
         ]
 
     def _note_used(self, tool_name: str) -> None:
-        if tool_name and tool_name not in self._starter and tool_name not in self._hidden:
+        if (
+            tool_name and tool_name not in self._starters()
+            and tool_name not in self._hidden
+        ):
             self._in_use[tool_name] = True
             self._in_use.move_to_end(tool_name)
             if tool_name in self._discovered:

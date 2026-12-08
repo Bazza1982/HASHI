@@ -43,6 +43,7 @@ MAX_LEASE_TTL_SECONDS = 120.0
 MAX_ACTION_RESPONSE_BYTES = 32 * 1024 * 1024
 MAX_HEALTH_RESPONSE_BYTES = 1024 * 1024
 CAPABILITY_KINDS = frozenset({"browser_control", "computer_control"})
+BROWSER_PROVIDERS = frozenset({"embedded", "extension"})
 MUTATING_ACTIONS = frozenset(
     {
         "click",
@@ -755,11 +756,31 @@ class CapabilityBroker(ManualDesktopBroker):
             raise CapabilityBrokerError("device-control authorization is missing")
         action_args = dict(args or {})
         browser_target = str(action_args.pop("_browser_target", "") or action_args.get("browser_target") or "").strip()
-        requested_provider = browser_target.casefold() if browser_target.casefold() in {"embedded", "extension"} else ""
+        # A route that fixes the transport states it explicitly and is trusted:
+        # a target name alone also matches the other provider's browser of the
+        # same name. The target may only choose a browser registered under that
+        # transport; it can never move the call to a different one.
+        declared_provider = str(action_args.pop("_browser_provider", "") or "").strip().casefold()
+        if declared_provider not in BROWSER_PROVIDERS:
+            declared_provider = ""
+        target_provider = (
+            browser_target.casefold()
+            if browser_target.casefold() in BROWSER_PROVIDERS
+            else ""
+        )
+        if declared_provider and target_provider and target_provider != declared_provider:
+            raise CapabilityUnavailableError(
+                capability_kind,
+                action=normalized_action or None,
+                reason="browser_target_conflicts_with_route",
+            )
+        requested_provider = declared_provider or target_provider
         registration, worker_token = self._select(
             capability_kind,
             action=action,
-            browser_target="" if requested_provider else browser_target,
+            # A target that named a transport has done its job; a real browser
+            # name still selects among the browsers registered under it.
+            browser_target="" if target_provider else browser_target,
             provider_id=requested_provider,
             agent_id=agent_id,
             task_id=task_id,
