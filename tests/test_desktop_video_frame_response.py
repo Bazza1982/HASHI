@@ -126,3 +126,37 @@ async def test_legacy_engines_gain_no_engine_report_and_no_video_args():
     args = frame_args(broker)
     assert args["engine_mode"] == "turbo_tiles"
     assert "video" not in args
+
+
+async def test_a_frame_in_another_codec_never_ships_as_video(monkeypatch):
+    grant(monkeypatch)
+    api, _broker = build({"video": {"data_b64": KEYFRAME, "codec": "hevc", "keyframe": True},
+                          "jpeg": JPEG, "meta": {"frame_id": "f-1"}})
+    response, body = await frame(api, engine_mode="gpu_video", video={"decoders": ["avc1"]})
+
+    assert response.status == 200 and response.content_type == "image/jpeg"
+    assert body == base64.b64decode(JPEG)
+    engine = report(response)
+    assert engine["engine"] == "turbo_tiles"
+    assert engine["fallback_reason"] == "encoder_frame_mismatch"
+    assert engine["codec"] is None
+
+
+async def test_a_frame_the_grant_never_covered_is_a_protocol_error(monkeypatch):
+    # The default engine refuses GPU, so a video frame here contradicts the grant.
+    api, _broker = build({"video": {"data_b64": KEYFRAME, "codec": "h264", "keyframe": True}})
+    response, body = await frame(api, video={"decoders": ["avc1"]})
+
+    assert response.status == 502
+    assert json.loads(body)["error_code"] == "desktop_frame_codec_mismatch"
+
+
+async def test_a_string_keyframe_flag_is_not_a_keyframe(monkeypatch):
+    grant(monkeypatch)
+    api, _broker = build({"video": {"data_b64": KEYFRAME, "codec": "h264", "keyframe": "false"},
+                          "jpeg": JPEG})
+    response, _body = await frame(api, engine_mode="gpu_video", video={"decoders": ["avc1"]})
+
+    assert response.status == 200 and response.content_type == "image/jpeg"
+    assert "X-Desktop-Keyframe" not in response.headers
+    assert report(response)["fallback_reason"] == "encoder_frame_mismatch"

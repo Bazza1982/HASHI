@@ -67,6 +67,30 @@ def _admit_and_resolve_owner(api, request) -> str:
 _VIDEO_TYPES = {"h264": "video/h264", "hevc": "video/h265", "h265": "video/h265"}
 
 
+def _frame_matches_grant(video, engine):
+    """A worker frame may only leave when the grant actually covered it.
+
+    The response headers are derived from the negotiation while the body comes
+    from the worker, so a frame in another codec (or with a keyframe flag that
+    is not a boolean) would describe one stream and deliver another.
+    """
+
+    if not isinstance(video, dict) or not isinstance(engine, dict):
+        return False
+    if engine.get("engine") != ENGINE_GPU_VIDEO:
+        return False
+    flag = video.get("keyframe")
+    if not isinstance(flag, bool):
+        return False
+    codec = str(video.get("codec") or "").lower()
+    granted = str(engine.get("codec") or "").lower()
+    if codec in {"h265", "hevc"}:
+        codec = "hevc"
+    if granted in {"h265", "hevc"}:
+        granted = "hevc"
+    return bool(codec) and codec == granted and codec in {"h264", "hevc"}
+
+
 def _video_frame(video, headers):
     """One encoded frame from the capture side, as a response.
 
@@ -85,7 +109,7 @@ def _video_frame(video, headers):
     data = base64.b64decode(payload, validate=True)
     if not data or len(data) > MAX_FRAME_BYTES:
         raise DesktopError("desktop_frame_too_large", 502)
-    headers["X-Desktop-Keyframe"] = "1" if video.get("keyframe") else "0"
+    headers["X-Desktop-Keyframe"] = "1" if video.get("keyframe") is True else "0"
     return web.Response(body=data, content_type=_VIDEO_TYPES[codec], headers=headers)
 
 
@@ -390,11 +414,19 @@ def register_desktop_api(api):
             if body["operation"] == "frame":
                 video = result.get("video")
                 engine = result.get("engine") if isinstance(result, dict) else None
+                if video is not None and not _frame_matches_grant(video, engine):
+                    # The header would claim the negotiated codec while the body is
+                    # something else: serve the frame that can actually be decoded,
+                    # and never ship the mismatched one.
+                    video = None
+                    reason = "encoder_frame_mismatch"
+                else:
+                    reason = "encoder_side_not_ready"
                 if isinstance(engine, dict) and engine.get("engine") == ENGINE_GPU_VIDEO and video is None:
                     # Reporting a negotiated stream the worker never produced is how a
                     # viewer ends up with a blank canvas: degrade to what actually arrived.
                     engine = {**engine, "engine": FALLBACK_ENGINE, "codec": None, "encoder": None,
-                              "settings": None, "fallback_reason": "encoder_side_not_ready"}
+                              "settings": None, "fallback_reason": reason}
                 meta = result.get("meta")
                 if engine:
                     # The negotiation report has to leave the box with the frame: this
@@ -409,7 +441,12 @@ def register_desktop_api(api):
                 if video is not None:
                     return _video_frame(video, headers)
                 jpeg = result.get("jpeg")
-                if jpeg is None: return web.Response(status=204, headers=headers)
+                if jpeg is None:
+                    if reason == "encoder_frame_mismatch":
+                        # Nothing decodable to fall back to: say so at the protocol
+                        # boundary instead of returning a frame nobody can play.
+                        raise DesktopError("desktop_frame_codec_mismatch", 502)
+                    return web.Response(status=204, headers=headers)
                 if not isinstance(jpeg, str) or len(jpeg) > MAX_FRAME_BYTES*4//3+8:
                     raise DesktopError("desktop_frame_too_large", 502)
                 data = base64.b64decode(jpeg, validate=True)
