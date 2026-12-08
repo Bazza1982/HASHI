@@ -1251,6 +1251,64 @@ def test_the_owner_can_release_while_the_service_holds_the_documents(tmp_path: P
     assert "release request from" in str(document["audit"][-1]["authority"])
 
 
+def _raw_release_exchange(directory, payload):
+    """Speak the release pipe by hand: identity is ours, the body is arbitrary."""
+
+    import time
+    import _winapi
+
+    handle = supervision_guard._connect_release(
+        supervision_guard.release_pipe_name(str(directory)), time.monotonic() + 10.0
+    )
+    try:
+        if payload is not None:
+            _winapi.WriteFile(handle, payload)
+        try:
+            return supervision_guard._receive_release(handle, time.monotonic() + 10.0)
+        except (OSError, ValueError, TimeoutError):
+            return {}
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+@_windows_only
+def test_a_caller_that_cannot_be_the_owner_is_refused_before_its_frame_is_read(
+    tmp_path: Path,
+):
+    """The holder judges the caller first, so no body of theirs is decoded."""
+
+    home = tmp_path / "before-decode"
+    store = _write_state(home, control={"enforce": True, "locked": ["model.local"]})
+    consulted: list = []
+
+    def answer(reason, facts):
+        consulted.append(reason)
+        return {"ok": True, "role": "standalone"}
+
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=supervision_guard.serve_release_requests,
+        args=(store.directory, answer),
+        kwargs={"stop": stop},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        # A body no decoder could accept: a frame error here would mean the
+        # holder read (and decoded) the request before judging the caller.
+        refused = _raw_release_exchange(store.directory, b"not json at all")
+        # A caller that sends nothing is judged on identity alone.
+        silent = _raw_release_exchange(store.directory, None)
+    finally:
+        stop.set()
+        thread.join(5)
+
+    assert refused.get("error") == supervision_guard.WINDOW_REASON, refused
+    assert silent.get("error") == supervision_guard.WINDOW_REASON, silent
+    assert consulted == [], consulted
+    assert store.load("local")["role"] == "managed"
+
+
 @_windows_only
 def test_an_agent_shaped_process_cannot_ask_the_holder_to_release(tmp_path: Path, monkeypatch):
     """The holder believes the system about the caller, never the request."""

@@ -329,6 +329,12 @@ connection, cancels waiting I/O on shutdown and continues serving after a
 timeout or disconnect. The audit entry records the OS-reported session and
 account.
 
+**The caller is settled before its frame is decoded.** The refusal is made on
+the kernel's identity alone -- before the holder reads, let alone parses, a
+single byte of the request -- so a body that could not even be parsed still
+earns the identity refusal, not a frame error
+(`test_a_caller_that_cannot_be_the_owner_is_refused_before_its_frame_is_read`).
+
 Boundary: the authority is the operating system's statement about the calling
 process, not a belief about a file. A process running as the service subject is
 refused even though it shares the documents' access, and a request that claims an
