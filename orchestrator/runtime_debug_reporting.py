@@ -3,17 +3,26 @@
 The source instance owns only the forwarding preference and one HChat send.
 Diagnosis, journal de-duplication, and journal updates belong to the receiving
 agent.  There is deliberately no source-side queue, retry, or receipt state.
+
+Two turns never produce a report, because either would answer a report with
+a report: a turn that *is* one of our own reports, delivered back over HChat
+(the reserved body marker is frozen into the Run's metadata where the message
+arrives), and a turn that failed on the very agent the preference names as
+its target.  An ordinary inbound HChat task is a real failure and is still
+reported, and so is one that merely quotes the marker inside a sentence: the
+marker only counts where it stands on a line of its own.
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from orchestrator.config_json import (
     ConfigDocument,
@@ -29,11 +38,21 @@ from orchestrator.hchat_delivery import (
 from orchestrator.bootstrap_logging import redact_log_text
 from orchestrator.request_diagnostics import projection_path
 from orchestrator.storage_profile import flush_projection
+from remote.internet_address import LocalAddress, parse_hchat_address
 
 
 _SETTINGS_VERSION = 1
 _SETTINGS_NAME = "debug_reporting.json"
 _REPORT_MARKER = "[HASHI AUTOMATED DEBUG REPORT]"
+# The HChat display envelope every sent body is wrapped in, written as a literal
+# instead of importing the formatter so this module stays import-cycle free.  A
+# report's envelope carries the address block and nothing but the marker; a line
+# that keeps talking past the address block merely quotes the marker.
+_HCHAT_REPORT_ENVELOPE = re.compile(
+    r"^\[hchat from [^\]\n]+\]\s*" + re.escape(_REPORT_MARKER) + r"$"
+)
+# Frozen into an inbound Run's metadata when its body carries the marker.
+AUTOMATIC_REPORT_METADATA_KEY = "automatic_debug_report"
 
 
 @dataclass(frozen=True)
@@ -44,12 +63,45 @@ class DebugReportingSettings:
 
 
 def is_automatic_debug_report_message(message: object) -> bool:
-    """Return whether one HChat body carries HASHI's reserved report marker."""
+    """Return whether one HChat body carries HASHI's reserved report marker.
 
-    return any(
-        line.strip() == _REPORT_MARKER
-        for line in str(message or "").splitlines()
-    )
+    Recognition is deliberately narrow.  The marker counts only when it stands
+    on a line of its own - the report we build starts with exactly that line,
+    and an enveloped report keeps it there under the autoreply instruction - or
+    when the display envelope carries nothing but the marker
+    (``[hchat from agent@INSTANCE] [HASHI AUTOMATED DEBUG REPORT]``), which is
+    how a renderer that drops the instruction paragraph presents it.
+
+    A normal task that merely quotes the marker inside a sentence is not a
+    report: its failure must still be reported, and its answer must still be
+    routed back.  Matching any line's tail would swallow both.
+    """
+
+    first_non_empty = True
+    for raw in str(message or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line == _REPORT_MARKER:
+            return True
+        if first_non_empty and _HCHAT_REPORT_ENVELOPE.match(line):
+            return True
+        first_non_empty = False
+    return False
+
+
+def record_automatic_report_metadata(
+    metadata: dict[str, Any], body: object
+) -> dict[str, Any]:
+    """Freeze "this inbound turn is one of our own reports" where it arrives.
+
+    The received body is the only evidence, so the fact is recorded at the
+    ingress instead of being re-derived from the terminal payload.
+    """
+
+    if is_automatic_debug_report_message(body):
+        metadata[AUTOMATIC_REPORT_METADATA_KEY] = True
+    return metadata
 
 
 def settings_path(runtime: Any) -> Path:
@@ -416,11 +468,58 @@ def build_report_message(
     )
 
 
-def _is_reportable_failure(payload: dict[str, Any]) -> bool:
+def _arrived_as_our_report(runtime: Any, request_id: str) -> bool:
+    """Return whether this Run arrived as one of our own automatic reports."""
+
+    from orchestrator import runtime_session
+
+    metadata = runtime_session.request_metadata(runtime, request_id)
+    nested = metadata.get("request_metadata")
+    if isinstance(nested, Mapping) and nested.get(AUTOMATIC_REPORT_METADATA_KEY):
+        return True
+    return bool(metadata.get(AUTOMATIC_REPORT_METADATA_KEY))
+
+
+def _is_reportable_failure(
+    runtime: Any, request_id: str, payload: dict[str, Any]
+) -> bool:
     if bool(payload.get("success")) or bool(payload.get("interrupted")):
         return False
+    # Reporting the failure of one of our own reports answers a report with
+    # another report.  Every ingress that can carry a report (local HChat,
+    # Remote's protocol queue, Exchange) records the marker from the received
+    # body, so the fact travels with the Run instead of being inferred from the
+    # transport name.  Ordinary tasks from those same ingresses still report.
+    if _arrived_as_our_report(runtime, request_id):
+        return False
     source = str(payload.get("source") or "").strip().casefold()
-    return not (source.startswith("bridge:hchat") or source.startswith("hchat-reply:"))
+    return not (
+        source.startswith("bridge:hchat")
+        or source.startswith("hchat-reply:")
+    )
+
+
+def _is_self_report(runtime: Any, settings: DebugReportingSettings) -> bool:
+    """Return whether the report destination is the agent that failed.
+
+    Reporting a failure back to its own producer answers one failure with
+    another, and the report's own failure produces the next one.
+    """
+
+    if not settings.target:
+        return False
+    try:
+        address = parse_hchat_address(settings.target)
+    except ValueError:
+        return False
+    if not isinstance(address, LocalAddress):
+        return False
+    if address.agent.casefold() != str(getattr(runtime, "name", "") or "").casefold():
+        return False
+    instance = str(address.instance_id or "")
+    if not instance:
+        return True
+    return instance.casefold() == _runtime_instance_id(runtime).casefold()
 
 
 async def forward_failure_once(
@@ -430,11 +529,13 @@ async def forward_failure_once(
 ) -> bool:
     """Attempt one HChat send and swallow all reporting failures."""
 
-    if not _is_reportable_failure(payload):
+    if not _is_reportable_failure(runtime, request_id, payload):
         return False
     try:
         settings = load_settings(runtime, strict=True)
         if not settings.enabled:
+            return False
+        if _is_self_report(runtime, settings):
             return False
         draft = HChatDraft(
             target=settings.target,
@@ -471,7 +572,7 @@ def schedule_failure_report(
 ) -> asyncio.Task[bool] | None:
     """Schedule the one send without delaying canonical terminal delivery."""
 
-    if not _is_reportable_failure(payload):
+    if not _is_reportable_failure(runtime, request_id, payload):
         return None
     task = asyncio.create_task(forward_failure_once(runtime, request_id, dict(payload)))
     tasks = getattr(runtime, "_debug_report_tasks", None)
@@ -484,6 +585,7 @@ def schedule_failure_report(
 
 
 __all__ = [
+    "AUTOMATIC_REPORT_METADATA_KEY",
     "DebugReportingSettings",
     "build_report_message",
     "disable",
@@ -493,6 +595,7 @@ __all__ = [
     "load_settings",
     "diagnostic_projection_path",
     "persist_terminal_diagnostic",
+    "record_automatic_report_metadata",
     "safe_retry_evidence",
     "schedule_failure_report",
     "schedule_terminal_diagnostic",

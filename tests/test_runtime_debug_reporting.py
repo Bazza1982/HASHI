@@ -49,7 +49,24 @@ def _runtime(tmp_path: Path) -> SimpleNamespace:
         session_dir=session_dir,
         workspace_dir=tmp_path / "workspaces" / "source",
         logger=_Logger(),
+        # A unit test must never reach the real HChat sender.  An unstubbed
+        # runtime once delivered a synthetic report to a production instance.
+        _debug_report_sender=lambda *_args: True,
     )
+
+
+def _freeze_inbound_body(
+    runtime: SimpleNamespace, request_id: str, body: str
+) -> None:
+    """Record what the inbound HChat entry reads from the received body."""
+
+    metadata: dict[str, object] = {}
+    runtime_debug_reporting.record_automatic_report_metadata(metadata, body)
+    registry = getattr(runtime, "_request_meta_by_id", None)
+    if not isinstance(registry, dict):
+        registry = {}
+        runtime._request_meta_by_id = registry
+    registry[request_id] = {"request_metadata": metadata}
 
 
 def test_instance_settings_round_trip_and_preserve_unknown_fields(tmp_path: Path):
@@ -447,3 +464,429 @@ async def test_local_command_preserves_windows_journal_path(
     assert result["ok"] is True
     assert result["args"][-1] == journal
     assert runtime_debug_reporting.load_settings(runtime).journal == journal
+
+
+@pytest.mark.asyncio
+async def test_a_failed_report_is_never_answered_by_another_report(tmp_path: Path):
+    """The 2026-12-08 storm: one failure, at most one report, no amplification."""
+
+    runtime = _runtime(tmp_path)
+    runtime.name = "angie"
+    runtime.global_config = SimpleNamespace(
+        bridge_home=tmp_path,
+        project_root=tmp_path,
+        instance_id="HASHI4",
+    )
+    runtime_debug_reporting.enable(
+        runtime,
+        target="zhaojun@HASHI4",
+        journal="journal.md",
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-angie-0001",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+    )
+
+    # Every later failure is the report itself failing after delivery: an
+    # inbound HChat turn whose received body carries the reserved marker.
+    report_body = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-angie-0001",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.load_settings(runtime),
+    )
+    assert runtime_debug_reporting.is_automatic_debug_report_message(
+        report_body
+    )
+    for index in range(20):
+        request_id = f"req-angie-{index:04d}"
+        _freeze_inbound_body(runtime, request_id, report_body)
+        assert not await runtime_debug_reporting.forward_failure_once(
+            runtime,
+            request_id,
+            {"success": False, "error": "shadow_offline", "source": "hchat"},
+        )
+
+    assert len(calls) == 1
+    assert calls[0][0] == "zhaojun@HASHI4"
+
+
+@pytest.mark.asyncio
+async def test_scheduling_never_queues_a_report_of_a_report(tmp_path: Path):
+    runtime = _runtime(tmp_path)
+    runtime.name = "angie"
+    runtime.global_config = SimpleNamespace(
+        bridge_home=tmp_path,
+        project_root=tmp_path,
+        instance_id="HASHI4",
+    )
+    runtime_debug_reporting.enable(
+        runtime,
+        target="zhaojun@HASHI4",
+        journal="journal.md",
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+
+    report_body = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-angie-0001",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.load_settings(runtime),
+    )
+    _freeze_inbound_body(runtime, "req-angie-0002", report_body)
+
+    scheduled = runtime_debug_reporting.schedule_failure_report(
+        runtime,
+        "req-angie-0002",
+        {"success": False, "error": "shadow_offline", "source": "hchat"},
+    )
+
+    assert scheduled is None
+
+    ordinary = runtime_debug_reporting.schedule_failure_report(
+        runtime,
+        "req-angie-0300",
+        {"success": False, "error": "shadow_offline", "source": "hchat"},
+    )
+    assert ordinary is not None
+    await ordinary
+    # Exactly the ordinary task's failure was sent; nothing answered a report.
+    assert [call[0] for call in calls] == ["zhaojun@HASHI4"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["source@HASHI1", "source"])
+async def test_a_failure_is_never_reported_to_the_failing_agent_itself(
+    tmp_path: Path, target: str
+):
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(runtime, target=target, journal="journal.md")
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+
+    assert not await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-source-self",
+        {"success": False, "error": "backend failed", "source": "text"},
+    )
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_same_agent_name_on_another_instance_is_still_reported_to(
+    tmp_path: Path,
+):
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(
+        runtime,
+        target="source@A9_MAX",
+        journal="journal.md",
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-source-other-instance",
+        {"success": False, "error": "backend failed", "source": "text"},
+    )
+    assert [call[0] for call in calls] == ["source@A9_MAX"]
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_inbound_hchat_task_still_reports_its_failure(
+    tmp_path: Path,
+):
+    """Only our own reports are suppressed; ordinary inbound HChat still reports."""
+
+    runtime = _runtime(tmp_path)
+    runtime.name = "angie"
+    runtime.global_config = SimpleNamespace(
+        bridge_home=tmp_path,
+        project_root=tmp_path,
+        instance_id="HASHI4",
+    )
+    runtime_debug_reporting.enable(
+        runtime,
+        target="zhaojun@HASHI4",
+        journal="journal.md",
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+    _freeze_inbound_body(
+        runtime, "req-angie-0301", "angie, the render worker went offline again"
+    )
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-angie-0301",
+        {"success": False, "error": "shadow_offline", "source": "hchat"},
+    )
+    assert len(calls) == 1
+    assert calls[0][0] == "zhaojun@HASHI4"
+
+
+def test_the_ingress_records_the_marker_only_for_our_own_reports(tmp_path: Path):
+    runtime = _runtime(tmp_path)
+    body = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-source-0200",
+        {"success": False, "error": "backend failed", "source": "text"},
+        runtime_debug_reporting.DebugReportingSettings(
+            enabled=True, target="zhaojun@HASHI1", journal="journal.md"
+        ),
+    )
+
+    report_metadata: dict[str, object] = {}
+    runtime_debug_reporting.record_automatic_report_metadata(report_metadata, body)
+    assert report_metadata == {
+        runtime_debug_reporting.AUTOMATIC_REPORT_METADATA_KEY: True
+    }
+
+    ordinary: dict[str, object] = {}
+    runtime_debug_reporting.record_automatic_report_metadata(
+        ordinary, "angie, the render worker went offline again"
+    )
+    assert ordinary == {}
+
+
+def _enveloped_report(runtime: SimpleNamespace, request_id: str) -> str:
+    """Build a report body the way the receiving ingress actually sees it."""
+
+    from tools.hchat_send import format_hchat_message
+
+    body = runtime_debug_reporting.build_report_message(
+        runtime,
+        request_id,
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.DebugReportingSettings(
+            enabled=True, target="zhaojun@HASHI1", journal="journal.md"
+        ),
+    )
+    return format_hchat_message("angie", "HASHI4", body)
+
+
+def test_an_enveloped_report_body_is_still_recognised(tmp_path: Path):
+    """The HChat display envelope prefixes the marker; it does not hide it."""
+
+    runtime = _runtime(tmp_path)
+    assert runtime_debug_reporting.is_automatic_debug_report_message(
+        _enveloped_report(runtime, "req-source-0300")
+    )
+    assert not runtime_debug_reporting.is_automatic_debug_report_message(
+        "[hchat from angie@HASHI4] angie, the render worker went offline again"
+    )
+
+
+QUOTED_MARKER_BODY = (
+    "[hchat from angie@HASHI4] please check the task that carries this marker "
+    "[HASHI AUTOMATED DEBUG REPORT]"
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # A normal sentence that merely quotes the marker at its end.
+        QUOTED_MARKER_BODY,
+        "请检查带这个日志标记的任务 [HASHI AUTOMATED DEBUG REPORT]",
+        # The marker inside a sentence, not standing on a line of its own.
+        "[hchat from angie@HASHI4] the run logged [HASHI AUTOMATED DEBUG REPORT]\n"
+        "and then went quiet",
+    ],
+)
+def test_a_body_that_only_quotes_the_marker_is_not_a_report(body: str) -> None:
+    """Quoting the marker inside a sentence must not look like our report."""
+
+    assert not runtime_debug_reporting.is_automatic_debug_report_message(body)
+
+
+def test_our_own_report_is_still_recognised_in_every_shape(tmp_path: Path) -> None:
+    """Control: the raw body, the enveloped body and the envelope-line form match."""
+
+    from tools.hchat_send import format_hchat_message
+
+    runtime = _runtime(tmp_path)
+    raw = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-source-0320",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.DebugReportingSettings(
+            enabled=True, target="zhaojun@HASHI1", journal="journal.md"
+        ),
+    )
+    assert runtime_debug_reporting.is_automatic_debug_report_message(raw)
+    assert runtime_debug_reporting.is_automatic_debug_report_message(
+        format_hchat_message("angie", "HASHI4", raw)
+    )
+    assert runtime_debug_reporting.is_automatic_debug_report_message(
+        format_hchat_message(
+            "angie", "HASHI4", raw, include_autoreply_instruction=False
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["hchat", "protocol:message", "hchat-exchange"])
+async def test_a_task_quoting_the_marker_still_reports_its_failure(
+    tmp_path: Path, source: str
+) -> None:
+    """A normal task that quoted the marker keeps its failure report."""
+
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(
+        runtime, target="zhaojun@HASHI1", journal="journal.md"
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+    _freeze_inbound_body(runtime, "req-quoted", QUOTED_MARKER_BODY)
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-quoted",
+        {"success": False, "error": "shadow_offline", "source": source},
+    )
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_task_quoting_the_marker_is_still_replied_to() -> None:
+    """The same predicate gates replies; a quoting task reaches the reply path."""
+
+    receiver = object.__new__(FlexibleAgentRuntime)
+    receiver.name = "zhaojun"
+    receiver.logger = _Logger()
+    item = SimpleNamespace(
+        request_id="req-quoted-reply",
+        prompt=QUOTED_MARKER_BODY,
+        # A one-way request answers this deterministically, right after the
+        # marker guard, so the test never touches a transport.
+        request_metadata={"_hchat_context": {"reply_policy": "no_reply"}},
+    )
+
+    outcome = await FlexibleAgentRuntime._hchat_route_reply(
+        receiver, item, "here is the check you asked for"
+    )
+
+    assert outcome is None
+    assert not any(
+        "Automatic debug report reply suppressed" in line
+        for line in receiver.logger.messages
+    )
+    assert any(
+        "one-way (DO NOT REPLY) request" in line for line in receiver.logger.messages
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["hchat", "protocol:message", "hchat-exchange"])
+async def test_every_ingress_skips_reporting_a_report(tmp_path: Path, source: str):
+    """Remote and Exchange must not answer a report with another report."""
+
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(
+        runtime, target="zhaojun@HASHI1", journal="journal.md"
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+    _freeze_inbound_body(runtime, "req-marked", _enveloped_report(runtime, "req-1"))
+
+    assert not await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-marked",
+        {"success": False, "error": "shadow_offline", "source": source},
+    )
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["protocol:message", "hchat-exchange"])
+async def test_remote_and_exchange_tasks_still_report_their_failure(
+    tmp_path: Path, source: str
+):
+    """Ordinary work arriving over those ingresses keeps reporting."""
+
+    runtime = _runtime(tmp_path)
+    runtime_debug_reporting.enable(
+        runtime, target="zhaojun@HASHI1", journal="journal.md"
+    )
+    calls: list[tuple[str, str, str]] = []
+    runtime._debug_report_sender = (
+        lambda target, from_agent, message: calls.append(
+            (target, from_agent, message)
+        )
+        or True
+    )
+    _freeze_inbound_body(
+        runtime, "req-ordinary", "[hchat from angie@HASHI4] please render this"
+    )
+
+    assert await runtime_debug_reporting.forward_failure_once(
+        runtime,
+        "req-ordinary",
+        {"success": False, "error": "shadow_offline", "source": source},
+    )
+    assert len(calls) == 1
+
+
+def test_a_report_kept_on_the_envelope_line_is_still_recognised(tmp_path: Path):
+    """A renderer that keeps the marker on the envelope line still matches."""
+
+    from tools.hchat_send import format_hchat_message
+
+    runtime = _runtime(tmp_path)
+    body = runtime_debug_reporting.build_report_message(
+        runtime,
+        "req-source-0301",
+        {"success": False, "error": "shadow_offline", "source": "text"},
+        runtime_debug_reporting.DebugReportingSettings(
+            enabled=True, target="zhaojun@HASHI1", journal="journal.md"
+        ),
+    )
+    enveloped = format_hchat_message(
+        "angie", "HASHI4", body, include_autoreply_instruction=False
+    )
+    assert enveloped.splitlines()[0].endswith(
+        runtime_debug_reporting._REPORT_MARKER
+    )
+    assert runtime_debug_reporting.is_automatic_debug_report_message(enveloped)

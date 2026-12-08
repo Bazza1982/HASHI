@@ -1742,3 +1742,75 @@ async def test_local_workbench_exchange_preserves_policy_during_admission(
     ) is None
     assert wire == []
 # HASHI-Fingerprint: hfp_59f1fc29b3b041e8b5510fb40604dab1
+
+
+def test_lan_enqueue_marks_an_enveloped_report_body(tmp_path, monkeypatch):
+    """Remote's local queue entry records the report marker from the body."""
+
+    from orchestrator.runtime_debug_reporting import (
+        AUTOMATIC_REPORT_METADATA_KEY,
+    )
+
+    manager = _lan_manager(tmp_path)
+    captured: dict = {}
+    report_body = (
+        "[hchat from angie@HASHI4] [HASHI AUTOMATED DEBUG REPORT]\n"
+        "Evidence: diagnostic\n"
+    )
+
+    def fake_post(url, payload, timeout=10):
+        captured.update(payload)
+        return {"ok": True, "request_id": "req-1"}
+
+    monkeypatch.setattr(manager, "_post_json", fake_post)
+    monkeypatch.setattr(manager, "_probe_local_workbench", lambda host, port: True)
+    monkeypatch.setattr(
+        manager, "_local_workbench_routes", lambda: [("127.0.0.1", 18800)]
+    )
+
+    asyncio.run(
+        manager._enqueue_local_prompt(
+            "yun",
+            report_body,
+            exchange_kind="message",
+            message_id="msg-report",
+            conversation_id="conv-1",
+            from_instance="HASHI4",
+            from_agent="angie",
+        )
+    )
+
+    assert captured["request_metadata"][AUTOMATIC_REPORT_METADATA_KEY] is True
+
+
+def test_lan_enqueue_leaves_an_ordinary_message_unmarked(tmp_path, monkeypatch):
+    from orchestrator.runtime_debug_reporting import (
+        AUTOMATIC_REPORT_METADATA_KEY,
+    )
+
+    manager = _lan_manager(tmp_path)
+    captured: dict = {}
+
+    def fake_post(url, payload, timeout=10):
+        captured.update(payload)
+        return {"ok": True, "request_id": "req-2"}
+
+    monkeypatch.setattr(manager, "_post_json", fake_post)
+    monkeypatch.setattr(manager, "_probe_local_workbench", lambda host, port: True)
+    monkeypatch.setattr(
+        manager, "_local_workbench_routes", lambda: [("127.0.0.1", 18800)]
+    )
+
+    asyncio.run(
+        manager._enqueue_local_prompt(
+            "yun",
+            "[hchat from yuhuan@HASHI2] nightly backup finished",
+            exchange_kind="message",
+            message_id="msg-2",
+            conversation_id="conv-1",
+            from_instance="HASHI2",
+            from_agent="yuhuan",
+        )
+    )
+
+    assert AUTOMATIC_REPORT_METADATA_KEY not in captured["request_metadata"]

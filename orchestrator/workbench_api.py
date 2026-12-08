@@ -14911,6 +14911,14 @@ class WorkbenchApiServer:
                     ),
                 }
             }
+            from orchestrator import runtime_debug_reporting
+
+            # Our own automatic debug report arriving as an inbound turn:
+            # record the fact from the received body so the terminal filter
+            # never answers a report with another report.
+            runtime_debug_reporting.record_automatic_report_metadata(
+                hchat_metadata, message_text
+            )
             from orchestrator.hchat_freshness_gate import (
                 _resolve_hchat_owner,
                 check_hchat_freshness_and_register,
