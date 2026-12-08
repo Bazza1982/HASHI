@@ -139,3 +139,93 @@ table, the tool mapping, the middleware (locked / unrelated / supervision /
 window / no-arm), the tool gate, the protected paths, dispatch replacement,
 clock-skew events and the escape hatch. `tests/test_supervision.py` (M1) still
 passes unchanged.
+
+## Round 2: what the first review round exposed
+
+The first round's enforcement was described as "the backend refuses", but four
+entries were still open. Each one is now closed at the entry, not at the
+symptom.
+
+### Model use, not only model editing
+
+`model.modify` guarded the provider admin routes; the runtime's own write entry
+(`set_backend_model`, used by `/model` and the panels, and the HER configuration
+applier) had no check at all, and locking edits never stopped a model that was
+already configured.
+
+* `model.local` and `model.cloud` are now capabilities of their own. The
+  locality is decided by the engine that actually runs the work: `ollama-api`
+  and `hli-api` are local, everything else is cloud, and for `her-v2`/`her-v3`
+  the *provider* engine decides.
+* `runtime_model_selection.set_backend_model` and
+  `FlexibleBackendManager.apply_her_v2_configuration` consult `model.modify`
+  before writing, so commands and panels meet the same rule.
+* `runtime_pipeline.turn_admission_refusal` is consulted at the one place a new
+  turn is claimed (`_claim_queue_item_waiting_for_writer`). A locked locality or
+  a closed usage window refuses the turn there, which covers the user turn, the
+  Remote enqueue, the bridge and the scheduler in a single rule.
+
+### Every entry of a capability
+
+* `windows_*` is the other half of the Computer Use registry and now maps to
+  `tool.computer_use` alongside `desktop_*`.
+* The activity surface is registered for `POST`, `PATCH` and `DELETE` (the job
+  update and removal routes are `PATCH`/`DELETE`, which the route table missed).
+* The usage window is no longer only an HTTP-route rule: the runtime queue
+  refuses a new turn outside the window, whatever enqueued it.
+
+### The boundary is the OS, not the tool names
+
+Guarding writes by matching tool names and arguments cannot cover how an Agent
+touches a file. `supervision_guard` makes the operating system the boundary:
+
+* every publication re-applies an owner-only protection (files `0600` and the
+  directory `0700` on POSIX; one protected DACL granting only the owner, SYSTEM
+  and the built-in Administrators group on Windows, in SDDL form so the check is
+  locale-free);
+* `permissions()` reads that boundary back, `status()` shows it and every
+  heartbeat reports it, so an administrator can see a peer whose documents
+  stopped being owner-only;
+* `escape_hatch()` (the local release) is authorised by that boundary: if the
+  documents are reachable by anybody else, the release refuses with
+  `supervision_boundary_broken` and names the remediations. The tool gate and
+  the protected-path guard stay as defence in depth, not as the boundary.
+
+Same-principal boundary, stated rather than hidden: where the trusted service
+and the Agent runtime run under one OS principal (a SYSTEM service spawning
+SYSTEM children, which is the common Windows deployment), an ACL cannot separate
+them. The boundary then protects against every *other* principal, and a
+same-principal edit is visible to the administrator through the reported
+boundary rather than prevented.
+
+### The release keeps its identity and its notice
+
+* The persisted `instance` name is an identity, not a default: `_normalise_state`
+  keeps it, so the local CLI (which loads the document with a `local`
+  placeholder) no longer renames a managed machine and signs its reports as
+  `local`.
+* A local release binds its departure notice to that removal
+  (`rollback_notice`) and keeps it when the administrator cannot be reached.
+  `flush_pending_notice()` -- `POST /api/v1/supervision/notice/flush`, or
+  `python -m orchestrator.supervision_cli flush --home <bridge home>` -- delivers
+  it on the next contact. Pairing with the *same* administrator still settles the
+  notice first, because a delayed unpair would retire the fresh pairing; pairing
+  elsewhere leaves it untouched for the flush instead of contacting an
+  administrator the operator just left.
+
+### Verification
+
+`tests/test_supervision_control.py` grows eight cases that run the real entries
+(runtime write entry, turn admission, tool mapping, route table, boundary,
+identity) and `tests/test_supervision.py` adds the offline-administrator
+recovery. Each new case was proved red by flipping exactly one literal in the
+production file and back:
+
+* locality never declared -> `test_a_locked_locality_refuses_a_new_turn`
+* runtime write not consulted -> `test_the_runtime_model_write_is_refused_by_the_policy`
+* `windows_` prefix off -> `test_windows_desktop_actions_belong_to_computer_use`
+* activity surface back to `POST` only -> `test_the_activity_surface_covers_patch_and_delete`
+* boundary never applied -> `test_the_state_documents_are_owner_only`
+* release not authorised by the boundary -> `test_a_loosened_boundary_blocks_the_local_release`
+* placeholder overwrites the identity -> `test_a_local_release_keeps_the_real_instance_name`
+* notice not bound to the removal -> `test_an_offline_administrator_still_learns_about_the_release`

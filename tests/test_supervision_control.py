@@ -19,6 +19,16 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from orchestrator.supervision import SupervisionStore
 from orchestrator.supervision_apply import OverlayApplication
+import os
+
+import pytest
+
+from orchestrator import supervision_guard
+from orchestrator.runtime_model_selection import model_write_denial, set_backend_model
+from orchestrator.runtime_pipeline import turn_admission_refusal
+from orchestrator.supervision import SupervisionError, SupervisionService
+from orchestrator.supervision_control import route_capability, tool_capability
+
 from orchestrator.supervision_control import (
     CAPABILITIES,
     LOCKED_REASON,
@@ -629,3 +639,120 @@ def test_the_escape_hatch_is_a_no_op_on_a_standalone_instance(tmp_path: Path):
     _write_state(tmp_path, role="standalone")
     result = reset(tmp_path, reason="nothing to do")
     assert result == {"ok": True, "role": "standalone", "changed": False, "audit": None}
+
+
+# ---- round 2: the runtime entries, the whole surface, the boundary ---------
+
+
+def _turn_runtime(home: Path, engine: str = "ollama-api", provider: str = ""):
+    target = SimpleNamespace(engine=provider) if provider else None
+    return SimpleNamespace(
+        config=SimpleNamespace(active_backend=engine),
+        backend_manager=SimpleNamespace(get_her_v3_target=lambda: target),
+        global_config=_config(home),
+    )
+
+
+def _widen(path: Path) -> None:
+    """Hand write access to everybody, the way an out-of-band edit would."""
+
+    if os.name == "nt":
+        from orchestrator.live_runtime_acl import _windows_set_sddl
+
+        _windows_set_sddl(path, "O:BAG:SYD:(A;;FA;;;SY)(A;;FA;;;WD)")
+    else:
+        path.chmod(0o666)
+
+
+def test_the_runtime_model_write_is_refused_by_the_policy(tmp_path: Path):
+    home = tmp_path / "locked"
+    _write_state(home, control={"enforce": True, "locked": ["model.modify"]})
+    runtime = _turn_runtime(home)
+    assert model_write_denial(runtime)
+    with pytest.raises(ValueError, match="model configuration"):
+        set_backend_model(runtime, "ollama-api", "any-model")
+
+    open_home = tmp_path / "open"
+    _write_state(open_home, control={"enforce": True, "locked": []})
+    assert model_write_denial(_turn_runtime(open_home)) is None
+
+
+def test_a_locked_locality_refuses_a_new_turn(tmp_path: Path):
+    local_home = tmp_path / "no-local"
+    _write_state(local_home, control={"enforce": True, "locked": ["model.local"]})
+    refusal = turn_admission_refusal(_turn_runtime(local_home, "ollama-api"))
+    assert refusal and "model.local" in refusal
+    # the same switch says nothing about work that leaves the machine
+    assert turn_admission_refusal(_turn_runtime(local_home, "claude-cli")) is None
+
+    cloud_home = tmp_path / "no-cloud"
+    _write_state(cloud_home, control={"enforce": True, "locked": ["model.cloud"]})
+    assert "model.cloud" in (turn_admission_refusal(_turn_runtime(cloud_home, "claude-cli")) or "")
+    # the provider behind HER decides where the work actually runs
+    assert turn_admission_refusal(_turn_runtime(cloud_home, "her-v2", "ollama-api")) is None
+    assert "model.cloud" in (
+        turn_admission_refusal(_turn_runtime(cloud_home, "her-v2", "openrouter-api")) or ""
+    )
+
+
+def test_a_closed_usage_window_refuses_a_new_turn(tmp_path: Path):
+    home = tmp_path / "window"
+    now = datetime.now()
+    start = (now - timedelta(hours=2)).strftime("%H:%M")
+    end = (now - timedelta(hours=1)).strftime("%H:%M")
+    _write_state(
+        home,
+        control={"enforce": True, "locked": [], "usage_window": {"start": start, "end": end}},
+    )
+    refusal = turn_admission_refusal(_turn_runtime(home))
+    assert refusal and WINDOW_REASON in refusal
+
+
+def test_windows_desktop_actions_belong_to_computer_use():
+    assert tool_capability("desktop_click") == "tool.computer_use"
+    assert tool_capability("windows_click") == "tool.computer_use"
+    assert tool_capability("windows_window_focus") == "tool.computer_use"
+    # a neighbouring capability is not swallowed by the prefix
+    assert tool_capability("file_read") == "tool.file_access"
+
+
+def test_the_activity_surface_covers_patch_and_delete():
+    agent = "/api/v1/agents/alpha/settings/activity"
+    assert route_capability("POST", agent) == "egress.automation"
+    assert route_capability("PATCH", agent + "/jobs/j1") == "egress.automation"
+    assert route_capability("DELETE", agent + "/jobs/j1") == "egress.automation"
+
+
+def test_the_state_documents_are_owner_only(tmp_path: Path):
+    home = tmp_path / "guarded"
+    store = _write_state(home)
+    report = supervision_guard.permissions(store.directory)
+    assert report["owner_only"] is True, report
+    assert supervision_guard.owner_authorised(store.directory) == (True, "")
+
+
+def test_a_loosened_boundary_blocks_the_local_release(tmp_path: Path):
+    home = tmp_path / "loose"
+    store = _write_state(home)
+    service = SupervisionService(store=store, instance="managed-one")
+    _widen(store.credential_path)
+    report = supervision_guard.permissions(store.directory)
+    assert report["owner_only"] is False, report
+    with pytest.raises(SupervisionError) as caught:
+        service.escape_hatch(reason="owner reset")
+    assert caught.value.code == supervision_guard.WINDOW_REASON
+    # nothing was released: the lock is still in force
+    assert service.status()["role"] == "managed"
+
+
+def test_a_local_release_keeps_the_real_instance_name(tmp_path: Path):
+    home = tmp_path / "identity"
+    store = _write_state(home)
+    document = store.load("local")  # the CLI's placeholder, not the identity
+    assert document["instance"] == "managed-one"
+    service = SupervisionService(store=store, instance=str(document["instance"]))
+    assert service.escape_hatch(reason="owner reset")["role"] == "standalone"
+    assert store.load("local")["instance"] == "managed-one"
+    assert SupervisionService(store=store, instance="managed-one").status()["instance"] == (
+        "managed-one"
+    )

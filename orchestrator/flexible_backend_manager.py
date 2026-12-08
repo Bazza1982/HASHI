@@ -1232,6 +1232,14 @@ class FlexibleBackendManager:
         self,
         selected: HERv2RuntimeConfiguration,
     ) -> None:
+        from orchestrator.supervision_control import write_denial
+
+        reason = write_denial(self.global_config, "model.modify")
+        if reason:
+            raise ValueError(
+                "the administrator's control policy locks model configuration on this "
+                f"instance ({reason})"
+            )
         if self.config.active_backend != HER_V2_ENGINE:
             raise ValueError("HER v2 configuration is available only while HER v2 is active")
         selected = self._normalise_her_v2_target_providers(selected)

@@ -1,6 +1,7 @@
 """Local owner escape hatch for a Supervision lock (Supervision M2).
 
     python -m orchestrator.supervision_cli reset --home <bridge home> --reason "..."
+    python -m orchestrator.supervision_cli flush --home <bridge home>
 
 The command runs on the managed machine itself, records an audit entry and
 returns the instance to Standalone. It never needs the network: when the
@@ -39,16 +40,39 @@ def reset(
     return service.escape_hatch(reason=reason, actor="local-owner")
 
 
+def flush(
+    home: str | Path,
+    *,
+    secrets_path: str | Path | None = None,
+    service: SupervisionService | None = None,
+) -> dict:
+    """Deliver a departure notice an offline administrator never received."""
+
+    base = Path(home)
+    store = SupervisionStore(base / "state")
+    document = store.load("local")
+    if service is None:
+        service = SupervisionService(
+            store=store,
+            instance=str(document.get("instance") or base.name or "local"),
+            secrets_path=secrets_path,
+        )
+    return service.flush_pending_notice()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Supervision M2 owner escape hatch")
-    parser.add_argument("command", choices=("reset",))
+    parser.add_argument("command", choices=("reset", "flush"))
     parser.add_argument("--home", default=os.environ.get("HASHI_BRIDGE_HOME", ""))
     parser.add_argument("--reason", default="")
     parser.add_argument("--secrets", default=None)
     args = parser.parse_args(argv)
     if not args.home:
         parser.error("--home or HASHI_BRIDGE_HOME is required")
-    result = reset(args.home, reason=args.reason, secrets_path=args.secrets)
+    if args.command == "flush":
+        result = flush(args.home, secrets_path=args.secrets)
+    else:
+        result = reset(args.home, reason=args.reason, secrets_path=args.secrets)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0 if result.get("ok") else 1
 

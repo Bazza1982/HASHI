@@ -1043,6 +1043,39 @@ def release_display_preference_event(
     event.set()
 
 
+def turn_admission_refusal(runtime) -> str | None:
+    """Why a dispatched control policy refuses to start this turn.
+
+    The usage window and the local/cloud model switches are decided where the
+    work would begin, so every enqueue path -- user turn, Remote, bridge,
+    scheduler -- meets the same rule and an already configured backend cannot
+    keep running after its locality was switched off.
+    """
+
+    from orchestrator import supervision_control
+
+    global_config = getattr(runtime, "global_config", None)
+    if global_config is None:
+        return None
+    policy = supervision_control.load_policy(global_config)
+    if not policy.active:
+        return None
+    engine, provider = supervision_control.active_engines(runtime)
+    denial = supervision_control.turn_denial(policy, engine, provider)
+    if denial is None:
+        return None
+    capability, reason = denial
+    if reason == supervision_control.WINDOW_REASON:
+        return (
+            "the administrator's usage window is closed on this instance "
+            f"({reason}); new work starts inside the window"
+        )
+    return (
+        f"the administrator's control policy locks {capability} on this instance "
+        f"({reason})"
+    )
+
+
 def begin_queue_item(runtime, item) -> QueueItemStart:
     runtime_session.apply_item_workzone(runtime, item)
     runtime_session.activate_backend_binding(runtime, item)

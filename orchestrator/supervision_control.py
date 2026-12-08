@@ -45,6 +45,8 @@ CAPABILITIES = (
     "agent.modify",
     "agent.delete",
     "model.modify",
+    "model.local",
+    "model.cloud",
     "credential.modify",
     "tool.shell",
     "tool.file_access",
@@ -83,7 +85,11 @@ _ROUTE_RULES: tuple[tuple[frozenset[str], re.Pattern[str], str], ...] = tuple(
         ("POST|PATCH|DELETE", r"^/api/agents/[^/]+/superloops(?:/.*)?$", "egress.automation"),
         ("POST", r"^/api/agents/[^/]+/jobs/run$", "egress.automation"),
         ("POST|PATCH|DELETE", r"^/api/background-jobs(?:/.*)?$", "egress.automation"),
-        ("POST", r"^/api/v1/agents/[^/]+/settings/activity(?:/.*)?$", "egress.automation"),
+        (
+            "POST|PATCH|DELETE",
+            r"^/api/v1/agents/[^/]+/settings/activity(?:/.*)?$",
+            "egress.automation",
+        ),
         ("POST|PATCH|DELETE", r"^/api/v1/hal(?:/.*)?$", "egress.automation"),
     )
 )
@@ -131,6 +137,9 @@ _AUTOMATION_TOOLS = frozenset(
 )
 _INTERNET_TOOLS = frozenset({"web_search", "web_fetch", "http_request"})
 _REMOTE_DESKTOP_PREFIX = "desktop_"
+# ``windows_*`` is the other half of the same Computer Use registry; locking the
+# capability must not leave those actions runnable.
+_WINDOWS_DESKTOP_PREFIX = "windows_"
 
 
 class ControlError(ValueError):
@@ -346,11 +355,83 @@ def tool_capability(tool_name: str) -> str | None:
         return "egress.automation"
     if name in _INTERNET_TOOLS or name.startswith("browser_"):
         return "egress.internet"
-    if name.startswith(_REMOTE_DESKTOP_PREFIX):
+    if name.startswith(_REMOTE_DESKTOP_PREFIX) or name.startswith(_WINDOWS_DESKTOP_PREFIX):
         return "tool.computer_use"
     if name in _FILE_TOOLS:
         return "tool.file_access"
     return None
+
+
+# ---- where the model runs ---------------------------------------------------
+
+LOCAL_ENGINES = frozenset({"ollama-api", "hli-api"})
+
+
+def model_locality(engine: str, provider_engine: str = "") -> str | None:
+    """``local`` for on-box inference, ``cloud`` for anything off the box.
+
+    A ``her-v2``/``her-v3`` turn actually runs on one of the provider engines,
+    so that engine decides where the work happens; every other backend is its
+    own engine.
+    """
+
+    name = str(provider_engine or engine or "").strip().lower()
+    if not name:
+        return None
+    return "local" if name in LOCAL_ENGINES else "cloud"
+
+
+def capability_for_model(engine: str, provider_engine: str = "") -> str | None:
+    """The capability that governs using this backend (not writing about it)."""
+
+    locality = model_locality(engine, provider_engine)
+    return f"model.{locality}" if locality else None
+
+
+def active_engines(runtime: Any) -> tuple[str, str]:
+    """(backend engine, provider engine) as the runtime would use them now."""
+
+    engine = str(getattr(getattr(runtime, "config", None), "active_backend", "") or "")
+    manager = getattr(runtime, "backend_manager", None)
+    getter = getattr(manager, "get_her_v3_target", None)
+    provider = ""
+    if callable(getter):
+        try:
+            target = getter()
+        except (AttributeError, TypeError, ValueError):
+            target = None
+        if target is not None:
+            provider = str(getattr(target, "engine", "") or "")
+    return engine, provider
+
+
+def turn_denial(
+    policy: ControlPolicy,
+    engine: str,
+    provider_engine: str = "",
+    now: datetime | None = None,
+) -> tuple[str, str] | None:
+    """Why a new turn may not start, or ``None`` when it may.
+
+    A closed usage window and a locked model locality refuse *starting* work;
+    neither touches reading the UI nor let an already configured backend keep
+    running when its locality was switched off.
+    """
+
+    if not policy.active:
+        return None
+    if policy.window_closed(now):
+        return ("usage.window", WINDOW_REASON)
+    capability = capability_for_model(engine, provider_engine)
+    if capability and capability in policy.locked:
+        return (capability, LOCKED_REASON)
+    return None
+
+
+def write_denial(global_config: Any, capability: str) -> str | None:
+    """Why a runtime configuration write is refused, or ``None``."""
+
+    return load_policy(global_config).denial(capability)
 
 
 def protected_paths(global_config: Any) -> tuple[Path, ...]:

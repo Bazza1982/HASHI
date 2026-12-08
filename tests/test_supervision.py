@@ -707,6 +707,7 @@ def test_the_routes_attach_to_the_existing_listener(tmp_path: Path):
         "/api/v1/supervision/pair",
         "/api/v1/supervision/dispatch",
         "/api/v1/supervision/report",
+        "/api/v1/supervision/notice/flush",
         "/api/v1/supervision/management",
         "/api/v1/supervision/managed/{instance}/removal",
         "/api/v1/supervision/peer/pair-confirm",
@@ -1732,5 +1733,41 @@ def test_local_unmanage_can_leave_an_offline_administrator_and_pair_elsewhere(tm
         assert beta.status()["administrator"]["instance"] == "gamma"
         assert [row["instance"] for row in gamma.status()["managed"]] == ["beta"]
         assert beta.store.self_token() == gamma.store.credential_token("beta")
+        # The notice the offline administrator never received is still bound to
+        # that departure, and the explicit flush finishes the handover.
+        assert "rollback_notice" in beta.store.load_credentials()
+        alpha_offline = False  # the old administrator is reachable again
+        assert beta.service.flush_pending_notice()["delivered"] is True
         assert "rollback_notice" not in beta.store.load_credentials()
+        assert [row["instance"] for row in alpha.status()["managed"]] == []
+
+
+def test_an_offline_administrator_still_learns_about_the_release(tmp_path: Path):
+    """A release that could not be reported keeps its notice and flushes later."""
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        _pair(alpha, beta)
+        real = beta.service.transport.post_json
+
+        def offline(url, payload, **kwargs):
+            raise SupervisionError("peer_unreachable", "administrator offline", status=502)
+
+        beta.service.transport.post_json = offline
+        try:
+            result = beta.service.unmanage()
+        finally:
+            beta.service.transport.post_json = real
+
+        assert result["role"] == ROLE_STANDALONE
+        assert result["notified"] == 0
+        # the notice is the only record that still names the administrator
+        assert beta.store.load_credentials().get("rollback_notice")
+        assert beta.status()["pending_notice"] is True
         assert [row["instance"] for row in alpha.status()["managed"]] == ["beta"]
+
+        # the administrator is reachable again: the flush finishes the handover
+        flushed = beta.service.flush_pending_notice()
+        assert flushed["delivered"] is True
+        assert "rollback_notice" not in beta.store.load_credentials()
+        assert beta.status()["pending_notice"] is False
+        assert [row["instance"] for row in alpha.status()["managed"]] == []

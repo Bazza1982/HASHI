@@ -1315,7 +1315,32 @@ def save_her_v2_candidate(runtime, selected) -> str | None:
     return None
 
 
+def model_write_denial(runtime) -> str | None:
+    """Why the dispatched control policy refuses a model configuration write.
+
+    Commands and the interactive panels all land here (or in the HER
+    configuration applier), so this is the runtime's own write entry -- not only
+    the provider admin HTTP routes.
+    """
+
+    from orchestrator import supervision_control
+
+    global_config = getattr(runtime, "global_config", None)
+    if global_config is None:
+        return None
+    reason = supervision_control.write_denial(global_config, "model.modify")
+    if not reason:
+        return None
+    return (
+        "the administrator's control policy locks model configuration on this "
+        f"instance ({reason})"
+    )
+
+
 def set_backend_model(runtime, engine: str, requested: str) -> None:
+    denial = model_write_denial(runtime)
+    if denial:
+        raise ValueError(denial)
     backend_cfg = runtime._get_backend_cfg(engine)
     if backend_cfg is not None and "available_models" in backend_cfg and not model_is_allowed(
         engine, requested, backend=backend_cfg,
