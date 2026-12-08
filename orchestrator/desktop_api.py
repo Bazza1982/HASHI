@@ -16,6 +16,7 @@ from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
 from orchestrator.desktop_lan_direct import (LAN_DIRECT_ENGINE_MODES, STREAM_PATH, LanDirectError, LanDirectPolicy, admit as admit_lan_direct, binding_key,
+    verify as verify_lan_direct,
                                                negotiate as negotiate_lan_direct)
 
 logger = logging.getLogger(__name__)
@@ -35,34 +36,53 @@ def _is_loopback(request) -> bool:
     return (getattr(request, "remote", None) or "") in {"127.0.0.1", "::1", "localhost"}
 
 
-def _forwarded_peer(request) -> str:
-    """First hop a proxy reported for this request (empty when none)."""
+def _forwarded_chain(request) -> list[str]:
+    """Every address a proxy reported, in header order (caller first)."""
     headers = getattr(request, "headers", None) or {}
-    for name in ("X-Forwarded-For", "X-Real-IP"):
-        value = str(headers.get(name) or "").split(",")[0].strip()
-        if value:
-            return value
+    chain: list[str] = []
+    for part in str(headers.get("X-Forwarded-For") or "").split(","):
+        if part.strip():
+            chain.append(part.strip())
+    real = str(headers.get("X-Real-IP") or "").strip()
+    if real:
+        chain.append(real)
     for part in str(headers.get("Forwarded") or "").split(";"):
         key, _, val = part.partition("=")
         if key.strip().lower() == "for" and val:
-            return val.strip().strip(chr(34)).strip("[]").split(":")[0]
-    return ""
+            chain.append(val.strip().strip(chr(34)).strip("[]").split(":")[0])
+    return chain
 
 
-def _lan_peer(request) -> str:
+def _trusted_proxies(api) -> set[str]:
+    """Peers whose forwarded headers may be believed (empty = any local proxy)."""
+    raw = str(
+        getattr(api, "lan_direct_trusted_proxies", "")
+        or os.environ.get("HASHI_LAN_DIRECT_TRUSTED_PROXIES", "")
+    )
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _lan_peer(request, api=None) -> str:
     """Address the LAN decision has to judge.
 
     A loopback transport peer is either a local process (trusted) or a
-    reverse proxy in front of a remote client.  In the second case the
-    forwarded address is the real client, so judging the proxy would hand a
-    remote caller a direct token.
+    reverse proxy in front of a remote client.  When it forwards, only the
+    *right-most* hop counts: every proxy appends the peer it saw, so a
+    caller-supplied prefix is spoofable and is never the client we serve.
+    A configured trusted-proxy list pins which local peers may forward at
+    all; an unrecognised proxy yields no peer, so the caller falls back to
+    the relay instead of being taken for a LAN client.
     """
     peer = str(getattr(request, "remote", "") or "")
-    if _is_loopback(request):
-        forwarded = _forwarded_peer(request)
-        if forwarded:
-            return forwarded
-    return peer
+    if not _is_loopback(request):
+        return peer
+    chain = _forwarded_chain(request)
+    if not chain:
+        return peer
+    trusted = _trusted_proxies(api)
+    if trusted and peer not in trusted:
+        return ""
+    return chain[-1]
 
 
 def _admit_and_resolve_owner(api, request) -> str:
@@ -550,7 +570,7 @@ def register_desktop_api(api):
             return web.json_response({"ok": False, "error": failure.code}, status=status)
         return web.json_response(negotiate_lan_direct(
             lan_direct,
-            peer=_lan_peer(request),
+            peer=_lan_peer(request, api),
             wss_url=str(
                 getattr(api, "lan_direct_wss_url", "")
                 or os.environ.get("HASHI_LAN_DIRECT_WSS", "")
@@ -580,10 +600,10 @@ def register_desktop_api(api):
                 {"ok": False, "error": "desktop_session_expired"}, status=410
             )
         try:
-            claims = admit_lan_direct(
+            claims = verify_lan_direct(
                 lan_direct, token=token, session_id=session_id,
                 target=binding_key(record.binding),
-                peer=_lan_peer(request),
+                peer=_lan_peer(request, api),
                 addresses=getattr(api, "lan_direct_addresses", None),
             )
         except LanDirectError as failure:
@@ -610,6 +630,19 @@ def register_desktop_api(api):
             # UnboundLocalError and turned a 410 into a 500).
             code = getattr(failure, "status", None) or 403
             return web.json_response({"ok": False, "error": failure.code}, status=code)
+        # Owner and client are proven above, so only now may the one-time
+        # token be spent: a caller refused by those checks keeps it.
+        try:
+            admit_lan_direct(
+                lan_direct, token=token, session_id=session_id,
+                target=served, peer=_lan_peer(request, api),
+                addresses=getattr(api, "lan_direct_addresses", None),
+            )
+        except LanDirectError as failure:
+            status = 503 if failure.code == "lan_direct_capacity" else 401
+            return web.json_response(
+                {"ok": False, "error": failure.code}, status=status
+            )
         stream = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8192)
         await stream.prepare(request)
         await stream.send_json({"type": "ready", "mode": "lan_direct",

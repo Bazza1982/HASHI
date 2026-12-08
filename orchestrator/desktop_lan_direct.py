@@ -196,8 +196,13 @@ class LanDirectPolicy:
         # Never evict an unexpired id: dropping it would re-admit a token
         # that was already spent.  ``redeem`` refuses at the cap instead.
 
-    def redeem(self, token: str, *, session_id: str, target: str) -> dict:
-        """Validate and consume a direct token exactly once."""
+    def verify(self, token: str, *, session_id: str, target: str) -> tuple[dict, str]:
+        """Validate a direct token without spending it.
+
+        The data plane resolves the session's owner and client before it
+        spends anything, so a refused caller cannot burn a good token; the
+        spend happens in :meth:`redeem` once those checks have passed.
+        """
 
         if not self.secret:
             raise LanDirectError("lan_direct_unconfigured", "no signing secret")
@@ -223,7 +228,13 @@ class LanDirectPolicy:
         # Keyed by the signed body, not the outer text: padding or a stray
         # character gives a second presentation that decodes to the same
         # authorization, and keying on the text let that spend twice.
-        ident = hashlib.sha256(body).hexdigest()
+        return claims, hashlib.sha256(body).hexdigest()
+
+    def redeem(self, token: str, *, session_id: str, target: str) -> dict:
+        """Validate and consume a direct token exactly once."""
+
+        claims, ident = self.verify(token, session_id=session_id, target=target)
+        now = self.clock()
         self._prune(now)
         if ident in self.spent:
             raise LanDirectError("lan_direct_token_replayed", "token already used")
@@ -291,6 +302,32 @@ def negotiate(
         "expires_in_seconds": ttl,
         "engine_modes": list(LAN_DIRECT_ENGINE_MODES),
     }
+
+
+def verify(
+    policy: LanDirectPolicy,
+    *,
+    token: str,
+    session_id: str,
+    target: str,
+    peer: str = "",
+    addresses: Sequence[str] | None = None,
+) -> dict:
+    """Validate the token and the caller's network *without* spending it.
+
+    The data plane still has to resolve the session's owner and client; a
+    refusal there must leave the token usable, so it verifies first and
+    only calls :func:`admit` once those checks have passed.
+    """
+
+    if peer:
+        local = list(addresses) if addresses is not None else private_addresses()
+        if not same_lan(peer, local):
+            raise LanDirectError(
+                "not_same_lan", "the direct client is no longer on this LAN"
+            )
+    claims, _ident = policy.verify(token, session_id=session_id, target=target)
+    return claims
 
 
 def admit(
