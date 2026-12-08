@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
-from orchestrator.desktop_video import ENGINE_GPU_VIDEO, negotiate_engine
+from orchestrator.desktop_video import ENGINE_GPU_VIDEO, FALLBACK_ENGINE, negotiate_engine
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,31 @@ def _admit_and_resolve_owner(api, request) -> str:
     if _is_loopback(request):
         return "workbench-local"
     raise DesktopError("desktop_auth_required", 403)
+
+
+_VIDEO_TYPES = {"h264": "video/h264", "hevc": "video/h265", "h265": "video/h265"}
+
+
+def _video_frame(video, headers):
+    """One encoded frame from the capture side, as a response.
+
+    Worker contract: ``{"data_b64": str, "codec": "h264"|"hevc", "keyframe": bool}``.
+    Anything else is a protocol error rather than a silently empty frame.
+    """
+
+    if not isinstance(video, dict):
+        raise DesktopError("desktop_invalid_frame", 502)
+    payload = video.get("data_b64")
+    codec = str(video.get("codec") or "").lower()
+    if not isinstance(payload, str) or codec not in _VIDEO_TYPES:
+        raise DesktopError("desktop_invalid_frame", 502)
+    if len(payload) > MAX_FRAME_BYTES * 4 // 3 + 8:
+        raise DesktopError("desktop_frame_too_large", 502)
+    data = base64.b64decode(payload, validate=True)
+    if not data or len(data) > MAX_FRAME_BYTES:
+        raise DesktopError("desktop_frame_too_large", 502)
+    headers["X-Desktop-Keyframe"] = "1" if video.get("keyframe") else "0"
+    return web.Response(body=data, content_type=_VIDEO_TYPES[codec], headers=headers)
 
 
 class DesktopSessionService:
@@ -198,7 +223,15 @@ class DesktopSessionService:
                 # reason the viewer can show instead of a blank screen.
                 engine = negotiate_engine(str(b["engine_mode"])[:32], video=b.get("video"))
                 args["engine_mode"] = engine["engine"]
-                if engine["requested"] == ENGINE_GPU_VIDEO: frame_engine = engine
+                if engine["requested"] == ENGINE_GPU_VIDEO:
+                    frame_engine = engine
+                    # Only useful if the worker receives it: forward the negotiated
+                    # codec/encoder/settings so the capture side encodes exactly what
+                    # the viewer was told to decode, instead of sending whole JPEGs.
+                    if engine["engine"] == ENGINE_GPU_VIDEO:
+                        args["video"] = {"codec": engine["codec"],
+                                         "encoder": engine["encoder"],
+                                         "settings": engine["settings"]}
         elif op == "previews": args = preview_options(b.get("options"))
         elif op == "view": args = view_options(b.get("options"))
         elif op == "input": args = {"lease_id": identifier(b.get("lease_id"), "lease"), "event": validate_input(b.get("event"))}
@@ -355,13 +388,26 @@ def register_desktop_api(api):
             result = await service.run(owner, body)
             phase = "presentation"
             if body["operation"] == "frame":
+                video = result.get("video")
+                engine = result.get("engine") if isinstance(result, dict) else None
+                if isinstance(engine, dict) and engine.get("engine") == ENGINE_GPU_VIDEO and video is None:
+                    # Reporting a negotiated stream the worker never produced is how a
+                    # viewer ends up with a blank canvas: degrade to what actually arrived.
+                    engine = {**engine, "engine": FALLBACK_ENGINE, "codec": None, "encoder": None,
+                              "settings": None, "fallback_reason": "encoder_side_not_ready"}
                 meta = result.get("meta")
+                if engine:
+                    # The negotiation report has to leave the box with the frame: this
+                    # header is the only channel a frame response has.
+                    meta = {**(meta if isinstance(meta, dict) else {}), "engine": engine}
                 headers["X-Desktop-Meta"] = json.dumps(meta, ensure_ascii=True, separators=(",", ":"))
                 if len(headers["X-Desktop-Meta"]) > 8192: raise DesktopError("desktop_invalid_frame", 502)
                 patch_b64 = result.pop("patch_body_b64", None)
                 if patch_b64 is not None:
                     return web.Response(body=base64.b64decode(patch_b64),
                                         content_type="application/octet-stream", headers=headers)
+                if video is not None:
+                    return _video_frame(video, headers)
                 jpeg = result.get("jpeg")
                 if jpeg is None: return web.Response(status=204, headers=headers)
                 if not isinstance(jpeg, str) or len(jpeg) > MAX_FRAME_BYTES*4//3+8:
