@@ -331,5 +331,48 @@ class TurboFrameContract(unittest.TestCase):
         self.assertTrue(delta["meta"]["patches"])
 
 
+    def test_a_classic_fallback_serves_the_current_picture_and_accepts_a_click(self):
+        now = [self.controller.clock()]
+        self.controller.clock = lambda: now[0]
+
+        classic = self.frame()
+        classic_id = classic["meta"]["frame_id"]
+        self.assertEqual(classic["meta"]["age_ms"], 0)
+
+        # Seven seconds of a static picture, then the screen turns red. The turbo
+        # answer refreshes the shared capture clock.
+        now[0] += 7.0
+        self.native.tint = (200, 30, 30)
+        turbo = self.frame(engine_mode="turbo_tiles", after_frame=classic_id)
+        self.assertEqual(turbo["meta"]["encoding"], "keyframe")
+
+        # A mode this build does not know falls back to Classic in the same session.
+        self.controller.lock_factory = threading.Lock
+        self.controller.handle(
+            "desktop_control", {"mode": "acquire", "lease_id": "lease-1"}, "tester", SESSION)
+        captures_before = self.native.captures
+        fallback = self.frame(engine_mode="hovercraft")
+
+        self.assertGreater(self.native.captures, captures_before,
+                           "the fallback has to capture, not replay a stale classic cache")
+        self.assertNotEqual(fallback["meta"]["frame_id"], classic_id,
+                            "the old classic frame id must never come back after a turbo turn")
+        self.assertEqual(fallback["meta"]["age_ms"], 0)
+
+        import io as _io
+        picture = Image.open(_io.BytesIO(base64.b64decode(fallback["jpeg"])))
+        red, _green, _blue = picture.getpixel((picture.width // 2, picture.height // 2))
+        self.assertGreater(red, 150, "the fallback must serve the current red screen")
+
+        receipt = self.controller.handle("desktop_input", {
+            "lease_id": "lease-1",
+            "event": {"seq": 1, "kind": "down", "x": 0.5, "y": 0.5, "button": "left",
+                      "frame_id": fallback["meta"]["frame_id"],
+                      "view_revision": fallback["meta"]["view_revision"]},
+        }, "tester", SESSION)
+        self.assertTrue(receipt["injected"])
+        self.assertEqual(self.native.inputs[-1]["kind"], "down")
+
+
 if __name__ == "__main__":
     unittest.main()

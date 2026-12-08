@@ -352,7 +352,11 @@ class DesktopController:
                 # turbo frame id, so reusing the cache answers with an unmarked JPEG and a
                 # static picture would never switch engines. Turbo always goes through
                 # _tile_payload, which answers a keyframe while the viewer has no baseline.
-                if cached and not size_profile_changed and not turbo and now-sess.last_capture < interval:
+                # The cache carries its own capture time: every turbo answer refreshes the shared
+                # last_capture, so measuring a cached classic frame against it reported a
+                # seven-second-old picture as age_ms=0 and handed out an old frame_id that
+                # the input path then refused as desktop_stale_frame.
+                if cached and not size_profile_changed and not turbo and now-cached["captured_at"] < interval:
                     if refresh_profile == "ultra_smooth" and after != cached["meta"]["frame_id"]:
                         raise DesktopError("desktop_capture_busy", 429)
                     return self._project(cached, after, sess, refresh_profile)
@@ -419,7 +423,7 @@ class DesktopController:
                 sess.frame_history[frame_id] = (sess.last_capture, rect, view_revision, display_regions)
                 sess.frame_history.move_to_end(frame_id)
                 while len(sess.frame_history) > 8: sess.frame_history.popitem(last=False)
-                sess.frame_cache = {"meta": meta, "digest": digest, "data": data, "profile": refresh_profile}
+                sess.frame_cache = {"meta": meta, "digest": digest, "data": data, "profile": refresh_profile, "captured_at": capture_at}
                 return self._project(sess.frame_cache, after, sess, refresh_profile)
         finally:
             self.capture_guard.release()
@@ -442,7 +446,7 @@ class DesktopController:
     def _project(self, cached, after, sess, refresh_profile):
         meta = dict(cached["meta"])
         now = self.clock()
-        elapsed = max(0.0, now - sess.last_capture)
+        elapsed = max(0.0, now - cached.get("captured_at", sess.last_capture))
         meta["age_ms"] = round(elapsed * 1000)
         meta["cursor"] = self.native.cursor()
         meta["control_active"] = self.owner is not None
