@@ -715,8 +715,16 @@ class WorkbenchApiServer:
                     if owner._handoff_requests == 0 and request_idle is not None:
                         request_idle.set()
 
+        from orchestrator.supervision_control import control_middleware, load_policy
+
+        # Supervision M2: a dispatched control policy is enforced here, before a
+        # handler runs, so no Agent relies on a hidden frontend button.
+        supervision_control = control_middleware(
+            lambda: load_policy(self.global_config)
+        )
+
         self.app = web.Application(client_max_size=64 * 1024 * 1024,
-                                   middlewares=[runtime_admission])
+                                   middlewares=[runtime_admission, supervision_control])
 
         async def _close_sse_on_shutdown(_app):
             self.close_frontend_event_streams()

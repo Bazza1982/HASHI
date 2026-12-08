@@ -1,0 +1,631 @@
+"""Supervision M2: the backend refuses what a dispatch locks.
+
+The policy is a document, so these tests write real state files and read them
+back through the same functions the server and the tool registry call.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time as clock_module
+from datetime import datetime, time, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from orchestrator.supervision import SupervisionStore
+from orchestrator.supervision_apply import OverlayApplication
+from orchestrator.supervision_control import (
+    CAPABILITIES,
+    LOCKED_REASON,
+    PROTECTED_REASON,
+    WINDOW_REASON,
+    ControlError,
+    ControlPolicy,
+    control_middleware,
+    is_turn_route,
+    load_policy,
+    policy_from_state,
+    protected_write_denial,
+    reset_policy_cache,
+    route_capability,
+    tool_capability,
+    validate_control,
+)
+from tools.registry import ToolRegistry
+
+ADMINISTRATOR = {
+    "instance": "admin-one",
+    "endpoint": "http://127.0.0.1:9",
+    "paired_at": "2026-01-01T00:00:00Z",
+}
+SWITCHES = ("administration", "control", "supervision")
+
+
+def _config(home: Path) -> SimpleNamespace:
+    return SimpleNamespace(bridge_home=str(home))
+
+
+def _write_state(
+    home: Path,
+    *,
+    role: str = "managed",
+    control: dict | None = None,
+    switches: dict | None = None,
+) -> SupervisionStore:
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    store = SupervisionStore(home / "state")
+
+    def mutate(doc):
+        doc["role"] = role
+        doc["instance"] = "managed-one"
+        doc["administrator"] = dict(ADMINISTRATOR) if role == "managed" else None
+        doc["overlay"] = {"control": dict(control)} if control is not None else {}
+        doc["switches"] = {
+            **{name: False for name in SWITCHES},
+            **(switches or {}),
+        }
+        doc["policy_version"] = 3
+
+    store.transaction("managed-one", mutate)
+    store.update_credentials(
+        lambda cred: cred["self"].update(
+            {"token": "tok_self", "administrator": "admin-one"}
+        )
+    )
+    reset_policy_cache()
+    return store
+
+
+# ---- the document ---------------------------------------------------------
+
+
+def test_validate_control_accepts_the_documented_shape():
+    control = validate_control(
+        {
+            "enforce": True,
+            "locked": ["agent.create", "tool.shell"],
+            "usage_window": {"start": "08:00", "end": "22:00"},
+        }
+    )
+    assert control == {
+        "enforce": True,
+        "locked": ["agent.create", "tool.shell"],
+        "usage_window": {"start": "08:00", "end": "22:00"},
+    }
+
+
+def test_an_unknown_capability_is_refused():
+    with pytest.raises(ControlError) as caught:
+        validate_control({"enforce": True, "locked": ["agent.destroy"]})
+    assert "unknown capability" in str(caught.value)
+    assert "agent.modify" in str(caught.value)  # the vocabulary is named
+
+
+def test_a_usage_window_must_be_a_real_hh_mm_pair():
+    with pytest.raises(ControlError):
+        validate_control({"enforce": True, "usage_window": {"start": "8:00", "end": "22:00"}})
+    with pytest.raises(ControlError):
+        validate_control({"enforce": True, "usage_window": {"start": "08:00", "end": "08:00"}})
+    with pytest.raises(ControlError):
+        validate_control({"enforce": True, "usage_window": {"start": "08:00", "end": "22:00", "days": []}})
+
+
+def test_a_policy_is_inert_until_a_managed_instance_arms_it():
+    armed = ControlPolicy(role="managed", enforce=True, locked=frozenset({"tool.shell"}))
+    standalone = ControlPolicy(role="standalone", enforce=True, locked=frozenset({"tool.shell"}))
+    administrator = ControlPolicy(role="administrator", enforce=True, locked=frozenset({"tool.shell"}))
+    unarmed = ControlPolicy(role="managed", enforce=False, locked=frozenset({"tool.shell"}))
+    assert armed.denial("tool.shell") == LOCKED_REASON
+    assert standalone.denial("tool.shell") is None
+    assert administrator.denial("tool.shell") is None
+    assert unarmed.denial("tool.shell") is None
+
+
+def test_a_usage_window_wraps_over_midnight_and_refuses_new_work():
+    policy = ControlPolicy(
+        role="managed",
+        enforce=True,
+        window=(time(22, 0), time(6, 0)),
+    )
+    assert policy.denial(None, datetime(2026, 1, 1, 23, 0)) is None
+    assert policy.denial(None, datetime(2026, 1, 2, 5, 59)) is None
+    assert policy.denial(None, datetime(2026, 1, 2, 6, 0)) == WINDOW_REASON
+    assert policy.denial(None, datetime(2026, 1, 2, 12, 0)) == WINDOW_REASON
+
+
+# ---- routes and tools -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "capability"),
+    [
+        ("POST", "/api/admin/add-agent", "agent.create"),
+        ("DELETE", "/api/admin/agents/helper/deletion", "agent.delete"),
+        ("PUT", "/api/agents/helper/agent-document", "agent.modify"),
+        ("PATCH", "/api/agents/helper/metadata", "agent.modify"),
+        ("POST", "/api/agents/helper/active", "agent.modify"),
+        ("PUT", "/api/agents/helper/workzones/primary", "agent.modify"),
+        ("PATCH", "/api/v1/agents/helper/settings/permissions", "agent.modify"),
+        ("POST", "/api/admin/her-providers", "model.modify"),
+        ("PATCH", "/api/admin/her-providers/openrouter", "model.modify"),
+        ("DELETE", "/api/admin/her-providers/openrouter", "model.modify"),
+        ("POST", "/api/admin/agents/helper/telegram-credential", "credential.modify"),
+        ("POST", "/api/agents/helper/scheduler/jobs", "egress.automation"),
+        ("DELETE", "/api/agents/helper/superloops/loop-1", "egress.automation"),
+        ("POST", "/api/background-jobs", "egress.automation"),
+        ("DELETE", "/api/v1/hal/rules/rule-1", "egress.automation"),
+    ],
+)
+def test_each_locked_capability_names_the_routes_that_write_it(
+    method: str, path: str, capability: str
+):
+    assert route_capability(method, path) == capability
+    assert capability in CAPABILITIES
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/agents"),
+        ("GET", "/api/models"),
+        ("POST", "/api/chat"),
+        ("GET", "/api/agents/helper/agent-document"),
+        ("POST", "/api/admin/notify"),
+    ],
+)
+def test_routes_that_write_nothing_locked_are_never_restricted(method: str, path: str):
+    assert route_capability(method, path) is None
+
+
+@pytest.mark.parametrize(
+    ("tool", "capability"),
+    [
+        ("shell", "tool.shell"),
+        ("bash", "tool.shell"),
+        ("file_write", "tool.file_access"),
+        ("apply_patch", "tool.file_access"),
+        ("desktop_click", "tool.computer_use"),
+        ("browser_click", "egress.internet"),
+        ("web_fetch", "egress.internet"),
+        ("hashi_scheduler_create", "egress.automation"),
+        ("background_job_start", "egress.automation"),
+    ],
+)
+def test_tools_map_to_the_capabilities_the_card_names(tool: str, capability: str):
+    assert tool_capability(tool) == capability
+
+
+def test_tools_outside_the_vocabulary_are_left_alone():
+    assert tool_capability("frontend_publish_deliverable") is None
+    assert tool_capability("memory_search") is None
+
+
+def test_a_turn_outside_the_usage_window_is_a_turn_route():
+    assert is_turn_route("POST", "/api/chat") is True
+    assert is_turn_route("POST", "/api/bridge/message") is True
+    assert is_turn_route("GET", "/api/chat") is False
+    assert is_turn_route("POST", "/api/agents") is False
+
+
+# ---- the HTTP surface -----------------------------------------------------
+
+
+def _make_app(loader, extra_routes=()):
+    """Built inside the running loop: an Application belongs to one loop."""
+
+    app = web.Application(middlewares=[control_middleware(loader)])
+    calls: list[str] = []
+
+    async def mutation(request):
+        calls.append(request.path)
+        return web.json_response({"ok": True})
+
+    async def reading(request):
+        calls.append(request.path)
+        return web.json_response({"ok": True})
+
+    app["calls"] = calls
+    app.router.add_post("/api/admin/add-agent", mutation)
+    app.router.add_patch("/api/admin/her-providers/{name}", mutation)
+    app.router.add_post("/api/users/helper/active", mutation)
+    app.router.add_get("/api/agents", reading)
+    app.router.add_post("/api/v1/supervision/status", reading)
+    for method, route, handler in extra_routes:
+        app.router.add_route(method, route, handler)
+    return app
+
+
+def _calls(factory, *requests: tuple[str, str]):
+    """Every request of one test on one loop; the app is built inside it."""
+
+    async def run():
+        app = factory()
+        async with TestClient(TestServer(app)) as client:
+            answered = []
+            for method, path in requests:
+                response = await client.request(method, path)
+                answered.append((response.status, await response.json()))
+            return answered, app
+
+    return asyncio.run(run())
+
+
+def test_the_middleware_refuses_a_locked_route_before_the_handler_runs(tmp_path: Path):
+    _write_state(tmp_path, control={"enforce": True, "locked": ["agent.create"]})
+    answered, app = _calls(
+        lambda: _make_app(lambda: load_policy(_config(tmp_path))),
+        ("POST", "/api/admin/add-agent"),
+    )
+    status, body = answered[0]
+    assert status == 403
+    assert body == {
+        "ok": False,
+        "error": "supervision_control",
+        "reason": LOCKED_REASON,
+        "capability": "agent.create",
+        "policy_version": 3,
+    }
+    assert app["calls"] == []  # the handler never ran
+
+
+def test_the_middleware_lets_what_the_policy_does_not_name_through(tmp_path: Path):
+    _write_state(tmp_path, control={"enforce": True, "locked": ["agent.create"]})
+    answered, app = _calls(
+        lambda: _make_app(lambda: load_policy(_config(tmp_path))),
+        ("GET", "/api/agents"),
+        ("PATCH", "/api/admin/her-providers/openrouter"),
+        ("POST", "/api/users/helper/active"),
+        # the escape hatch must always be reachable, or a lock could never be left
+        ("POST", "/api/v1/supervision/status"),
+    )
+    assert [status for status, _ in answered] == [200, 200, 200, 200]
+    assert sorted(app["calls"]) == sorted(
+        [
+            "/api/agents",
+            "/api/admin/her-providers/openrouter",
+            "/api/users/helper/active",
+            "/api/v1/supervision/status",
+        ]
+    )
+
+
+def test_a_policy_read_from_disk_applies_without_a_restart(tmp_path: Path):
+    store = _write_state(tmp_path, control={"enforce": True, "locked": ["agent.create"]})
+
+    async def run():
+        app = _make_app(lambda: load_policy(_config(tmp_path)))
+        async with TestClient(TestServer(app)) as client:
+            locked = await client.post("/api/admin/add-agent")
+            assert locked.status == 403
+
+            def unlock(doc):
+                doc["role"] = "managed"
+                doc["overlay"] = {
+                    "control": {"enforce": True, "locked": [], "usage_window": None}
+                }
+
+            store.transaction("managed-one", unlock)
+            reset_policy_cache()
+            opened = await client.post("/api/admin/add-agent")
+            return locked.status, opened.status
+
+    # One loop, two requests: the policy is re-read from disk between them, which
+    # is what "applies without a restart" means.
+    assert asyncio.run(run()) == (403, 200)
+
+
+def test_the_middleware_refuses_a_turn_outside_the_usage_window(tmp_path: Path):
+    _write_state(
+        tmp_path,
+        control={
+            "enforce": True,
+            "locked": [],
+            "usage_window": {"start": "00:00", "end": "00:01"},
+        },
+    )
+
+    async def chat(request):
+        return web.json_response({"ok": True})
+
+    async def read(request):
+        return web.json_response({"ok": True})
+
+    answered, _ = _calls(
+        lambda: _make_app(
+            lambda: load_policy(_config(tmp_path)),
+            extra_routes=(("POST", "/api/chat", chat), ("GET", "/api/agents", read)),
+        ),
+        ("POST", "/api/chat"),
+        ("GET", "/api/agents"),
+    )
+    assert [status for status, _ in answered] == [403, 200]
+
+
+def test_nothing_is_refused_before_the_policy_is_armed(tmp_path: Path):
+    _write_state(tmp_path, control={"enforce": False, "locked": ["agent.create"]})
+    answered, _ = _calls(
+        lambda: _make_app(lambda: load_policy(_config(tmp_path))),
+        ("POST", "/api/admin/add-agent"),
+    )
+    assert answered[0][0] == 200
+
+
+# ---- tool admission -------------------------------------------------------
+
+
+def _registry(home: Path, workspace: Path) -> ToolRegistry:
+    return ToolRegistry(
+        allowed_tools=["*"],
+        access_root=workspace,
+        workspace_dir=workspace,
+        secrets={},
+        audit_context={"global_config": _config(home)},
+    )
+
+
+def test_tool_admission_refuses_a_locked_tool(tmp_path: Path):
+    _write_state(tmp_path, control={"enforce": True, "locked": ["tool.shell"]})
+    registry = _registry(tmp_path, tmp_path)
+    denial = registry._check_supervision_control_gate(
+        "shell", {"command": "echo hi"}, tool_call_id="call_1"
+    )
+    assert denial is not None
+    assert denial.is_error is True
+    assert denial.details["reason"] == LOCKED_REASON
+    assert denial.details["capability"] == "tool.shell"
+    assert "supervision control denied" in denial.output
+
+
+def test_tool_admission_allows_what_the_policy_does_not_name(tmp_path: Path):
+    _write_state(tmp_path, control={"enforce": True, "locked": ["tool.shell"]})
+    registry = _registry(tmp_path, tmp_path)
+    assert (
+        registry._check_supervision_control_gate(
+            "file_read", {"path": "notes.txt"}, tool_call_id="call_2"
+        )
+        is None
+    )
+    assert (
+        registry._check_supervision_control_gate(
+            "memory_search", {"query": "x"}, tool_call_id="call_3"
+        )
+        is None
+    )
+
+
+def test_the_policy_and_its_credential_cannot_be_written_by_a_tool(tmp_path: Path):
+    _write_state(tmp_path, control={"enforce": True, "locked": []})
+    policy = load_policy(_config(tmp_path))
+    state = tmp_path / "state"
+    assert (
+        protected_write_denial(
+            policy, _config(tmp_path), "file_write", {"path": str(state / "supervision.json")}
+        )
+        == PROTECTED_REASON
+    )
+    assert (
+        protected_write_denial(
+            policy,
+            _config(tmp_path),
+            "apply_patch",
+            {"path": "state/supervision_credential.json"},
+            workspace=tmp_path,
+        )
+        == PROTECTED_REASON
+    )
+    assert (
+        protected_write_denial(
+            policy,
+            _config(tmp_path),
+            "shell",
+            {"command": "powershell -c \"Set-Content state\\supervision.json {}\""},
+        )
+        == PROTECTED_REASON
+    )
+    assert (
+        protected_write_denial(
+            policy, _config(tmp_path), "file_write", {"path": str(tmp_path / "notes.txt")}
+        )
+        is None
+    )
+
+
+def test_a_standalone_instance_leaves_every_path_alone(tmp_path: Path):
+    _write_state(tmp_path, role="standalone", control={"enforce": True, "locked": ["tool.shell"]})
+    policy = load_policy(_config(tmp_path))
+    assert policy.active is False
+    assert (
+        protected_write_denial(
+            policy,
+            _config(tmp_path),
+            "file_write",
+            {"path": str(tmp_path / "state" / "supervision.json")},
+        )
+        is None
+    )
+
+
+# ---- deliver, record, escape ---------------------------------------------
+
+
+def _dispatch(store: SupervisionStore, changes: dict, *, version: int = 4) -> dict:
+    from orchestrator.supervision import SupervisionService
+
+    applied: list[dict] = []
+
+    class _Application:
+        def apply(self, changes):  # the runtime entries are covered by M1 tests
+            applied.append(dict(changes))
+            return lambda: None
+
+    service = SupervisionService(
+        store=store,
+        instance="managed-one",
+        application=_Application(),
+    )
+    result = service.peer_apply(
+        "tok_self",
+        {
+            "administrator": "admin-one",
+            "command_id": "cmd_" + str(version),
+            "policy_version": version,
+            "changes": changes,
+        },
+    )
+    return {**result, "written": applied}
+
+
+def test_a_dispatched_control_section_replaces_the_previous_policy(tmp_path: Path):
+    store = _write_state(
+        tmp_path,
+        control={"enforce": True, "locked": ["agent.create", "tool.shell"]},
+        switches={"control": True},
+    )
+    first = _dispatch(
+        store,
+        {"control": {"enforce": True, "locked": ["tool.shell"]}},
+        version=4,
+    )
+    assert first["applied"] == ["control"]
+    reset_policy_cache()
+    policy = load_policy(_config(tmp_path))
+    # agent.create must not survive the replacement just because it was there before
+    assert policy.locked == frozenset({"tool.shell"})
+    assert policy.denial("agent.create") is None
+    assert policy.denial("tool.shell") == LOCKED_REASON
+
+
+def test_an_unreadable_control_section_is_refused_before_anything_is_applied(tmp_path: Path):
+    store = _write_state(tmp_path, control={"enforce": True, "locked": []}, switches={"control": True})
+    from orchestrator.supervision import SupervisionError
+
+    with pytest.raises(SupervisionError) as caught:
+        _dispatch(store, {"control": {"enforce": True, "locked": ["agent.destroy"]}}, version=5)
+    assert caught.value.code == "invalid_control"
+    reset_policy_cache()
+    assert load_policy(_config(tmp_path)).locked == frozenset()
+
+
+def test_the_control_section_is_not_written_into_the_runtime_config(tmp_path: Path):
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "agents.json").write_text(json.dumps({"agents": []}), encoding="utf-8")
+    application = OverlayApplication(bridge_home=tmp_path)
+    undo = application.apply({"control": {"enforce": True, "locked": ["tool.shell"]}})
+    undo()
+    assert json.loads((tmp_path / "agents.json").read_text(encoding="utf-8")) == {"agents": []}
+
+
+def test_an_administrator_records_a_clock_skew_event(tmp_path: Path):
+    from orchestrator.supervision import SupervisionService
+
+    home = tmp_path / "admin"
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    store = SupervisionStore(home / "state")
+    store.transaction(
+        "admin-one",
+        lambda doc: (
+            doc.update(
+                {
+                    "role": "administrator",
+                    "instance": "admin-one",
+                    "switches": {"administration": True, "control": True, "supervision": True},
+                    "managed": {
+                        "beta": {
+                            "instance": "beta",
+                            "endpoint": "http://beta.local:1234",
+                            "health": "online",
+                        }
+                    },
+                }
+            )
+        ),
+    )
+    store.update_credentials(
+        lambda cred: cred["peers"].update({"beta": {"token": "tok_beta"}})
+    )
+    service = SupervisionService(store=store, instance="admin-one")
+    service.peer_report(
+        "tok_beta",
+        {
+            "instance": "beta",
+            "kind": "heartbeat",
+            "report_id": "hb_1",
+            "sent_at_epoch": clock_module.time() - 900,
+            "payload": {"cpu": 12},
+        },
+    )
+    document = store.load("admin-one")
+    events = [entry for entry in document.get("events") or [] if entry.get("kind") == "clock_skew"]
+    assert len(events) == 1
+    assert events[0]["instance"] == "beta"
+    assert events[0]["skew_seconds"] >= 899
+    assert document["managed"]["beta"]["clock_skew_seconds"] >= 899
+
+
+def test_a_heartbeat_inside_the_threshold_records_no_event(tmp_path: Path):
+    from orchestrator.supervision import SupervisionService
+
+    home = tmp_path / "admin"
+    (home / "state").mkdir(parents=True, exist_ok=True)
+    store = SupervisionStore(home / "state")
+    store.transaction(
+        "admin-one",
+        lambda doc: doc.update(
+            {
+                "role": "administrator",
+                "instance": "admin-one",
+                "switches": {"administration": True, "control": True, "supervision": True},
+                "managed": {"beta": {"instance": "beta", "endpoint": "http://beta.local:1234", "health": "online"}},
+            }
+        ),
+    )
+    store.update_credentials(lambda cred: cred["peers"].update({"beta": {"token": "tok_beta"}}))
+    service = SupervisionService(store=store, instance="admin-one")
+    service.peer_report(
+        "tok_beta",
+        {
+            "instance": "beta",
+            "kind": "heartbeat",
+            "report_id": "hb_2",
+            "sent_at_epoch": clock_module.time() + 5,
+            "payload": {},
+        },
+    )
+    document = store.load("admin-one")
+    assert [entry for entry in document.get("events") or [] if entry.get("kind") == "clock_skew"] == []
+
+
+def test_the_owner_escape_hatch_returns_standalone_with_an_audit_trail(tmp_path: Path):
+    from orchestrator.supervision_cli import reset
+
+    store = _write_state(
+        tmp_path,
+        control={"enforce": True, "locked": ["agent.create", "tool.shell"]},
+    )
+    result = reset(tmp_path, reason="administrator unreachable for a week")
+    assert result["ok"] is True
+    assert result["role"] == "standalone"
+    assert result["audit"]["action"] == "escape_hatch"
+    assert result["audit"]["reason"] == "administrator unreachable for a week"
+    assert result["audit"]["role_before"] == "managed"
+
+    document = store.load("managed-one")
+    assert document["role"] == "standalone"
+    assert document["overlay"] == {}
+    assert document["audit"][-1]["action"] == "escape_hatch"
+    assert store.credential_token("admin-one") == ""
+    reset_policy_cache()
+    assert load_policy(_config(tmp_path)).active is False
+
+
+def test_the_escape_hatch_is_a_no_op_on_a_standalone_instance(tmp_path: Path):
+    from orchestrator.supervision_cli import reset
+
+    _write_state(tmp_path, role="standalone")
+    result = reset(tmp_path, reason="nothing to do")
+    assert result == {"ok": True, "role": "standalone", "changed": False, "audit": None}

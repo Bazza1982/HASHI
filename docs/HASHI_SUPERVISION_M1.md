@@ -2,6 +2,11 @@
 
 Status: implemented on the Backend API listener; no new service, port or process.
 
+M2 (backend enforcement of a dispatched control policy, the file guard, the
+clock-skew event and the local owner escape hatch) is described in
+`docs/HASHI_SUPERVISION_M2.md`; the pairing and dispatch contracts below are
+unchanged by it.
+
 Supervision lets one machine (`Administrator`) look after other machines
 (`Managed`) without becoming a control plane the managed machine depends on.
 M1 delivers the backend closed loop: roles, three independent switches, one-time

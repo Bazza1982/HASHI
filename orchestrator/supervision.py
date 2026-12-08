@@ -94,6 +94,8 @@ _STATE_KEYS = (
     "policy_version",
     "seen_commands",
     "last_apply",
+    "audit",
+    "events",
 )
 ROLES = (ROLE_STANDALONE, ROLE_ADMINISTRATOR, ROLE_MANAGED)
 
@@ -112,8 +114,13 @@ EVENT_KINDS = (
     "instance.online",
     "instance.offline",
     "supervision.attached",
+    "clock_skew",
 )
-SECTIONS = ("model", "credentials", "compute_voice", "agent")
+SECTIONS = ("model", "credentials", "compute_voice", "agent", "control")
+
+CLOCK_SKEW_SECONDS = 120.0
+MAX_EVENTS = 50
+MAX_AUDIT = 50
 
 INVITE_TTL_SECONDS = 900.0
 MAX_INVITES = 8
@@ -348,6 +355,14 @@ def validate_changes(changes: Any) -> dict[str, dict[str, Any]]:
         if section == "credentials":
             normalised[section] = _validate_credentials(fields)
             continue
+        if section == "control":
+            from orchestrator.supervision_control import ControlError, validate_control
+
+            try:
+                normalised[section] = validate_control(fields)
+            except ControlError as exc:
+                raise SupervisionError("invalid_control", str(exc)) from exc
+            continue
         schema = SECTION_FIELDS[section]
         unknown_fields = set(map(str, fields)) - set(schema)
         if unknown_fields:
@@ -390,6 +405,8 @@ def _default_state(instance: str) -> dict[str, Any]:
         "managed": {},
         "invites": {},
         "overlay": {},
+        "audit": [],
+        "events": [],
         "trusted_endpoints": [],
         "policy_version": 0,
         "seen_commands": [],
@@ -423,6 +440,16 @@ def _normalise_state(instance: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         doc["seen_commands"] = [str(entry) for entry in seen][-MAX_SEEN_COMMANDS:]
     last = raw.get("last_apply")
     doc["last_apply"] = dict(last) if isinstance(last, Mapping) else None
+    audit = raw.get("audit")
+    if isinstance(audit, list):
+        doc["audit"] = [
+            dict(entry) for entry in audit if isinstance(entry, Mapping)
+        ][-MAX_AUDIT:]
+    events = raw.get("events")
+    if isinstance(events, list):
+        doc["events"] = [
+            dict(entry) for entry in events if isinstance(entry, Mapping)
+        ][-MAX_EVENTS:]
     trusted = raw.get("trusted_endpoints")
     if isinstance(trusted, list):
         doc["trusted_endpoints"] = [
@@ -1106,6 +1133,8 @@ class SupervisionService:
     # -- administrator side: upstream reports ------------------------------
     def peer_report(self, token: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         instance = _name(payload.get("instance"), "instance")
+        # the envelope stamp, before the payload allowlist narrows it
+        sent_at_epoch = payload.get("sent_at_epoch")
         kind = str(payload.get("kind") or "")
         if kind != PEER_ACK_KIND and kind not in REPORT_KINDS:
             raise SupervisionError(
@@ -1149,6 +1178,22 @@ class SupervisionService:
             row["seen_reports"] = (seen + [report_id])[-MAX_SEEN_REPORTS:]
             row["last_report_at"] = _iso(now)
             row["health"] = "online"
+            sent_at = sent_at_epoch
+            if isinstance(sent_at, (int, float)) and not isinstance(sent_at, bool):
+                skew = round(now - float(sent_at), 1)
+                if abs(skew) > CLOCK_SKEW_SECONDS:
+                    row["clock_skew_seconds"] = skew
+                    doc["events"] = (
+                        list(doc.get("events") or [])
+                        + [
+                            {
+                                "at": _iso(now),
+                                "kind": "clock_skew",
+                                "instance": instance,
+                                "skew_seconds": skew,
+                            }
+                        ]
+                    )[-MAX_EVENTS:]
             if kind == "receipt":
                 row["last_receipt"] = {
                     "policy_version": int(
@@ -1224,6 +1269,12 @@ class SupervisionService:
                 applied: list[str] = []
                 for section in SECTIONS:
                     if section not in changes:
+                        continue
+                    if section == "control":
+                        # A control policy is replaced whole: merging would keep a
+                        # capability the administrator just removed from the list.
+                        overlay["control"] = dict(changes[section])
+                        applied.append(section)
                         continue
                     merged = dict(overlay.get(section) or {})
                     merged.update(changes[section])
@@ -1551,6 +1602,44 @@ class SupervisionService:
             "user_data_touched": False,
         }
 
+    def escape_hatch(
+        self, *, reason: str = "", actor: str = "local-owner"
+    ) -> dict[str, Any]:
+        """Leave a managed lock from this machine, with an audit trail.
+
+        The local owner is the last authority over the machine: this path exists
+        so a lock can always be released, and it leaves the record the
+        administrator would otherwise have to be asked for.
+        """
+
+        text = str(reason or "").strip()[:200]
+        before = self._load()
+        role = str(before.get("role") or ROLE_STANDALONE)
+        if role != ROLE_MANAGED:
+            return {"ok": True, "role": role, "changed": False, "audit": None}
+        entry = {
+            "at": _iso(self._clock()),
+            "actor": str(actor or "local-owner")[:80],
+            "action": "escape_hatch",
+            "reason": text,
+            "role_before": role,
+            "administrator": str((before.get("administrator") or {}).get("instance") or ""),
+        }
+
+        def record(doc: ConfigDocument) -> dict[str, Any]:
+            doc["audit"] = (list(doc.get("audit") or []) + [entry])[-MAX_AUDIT:]
+            return dict(entry)
+
+        self.store.transaction(self.instance, record)
+        result = self.unmanage()
+        return {
+            "ok": True,
+            "role": result.get("role"),
+            "changed": True,
+            "audit": entry,
+            "notified": result.get("notified", 0),
+        }
+
     def _detach(self, doc: ConfigDocument) -> dict[str, Any]:
         """Clear pairing state; the user's own data is never in these documents."""
 
@@ -1780,6 +1869,9 @@ class SupervisionService:
             "instance": self.instance,
             "kind": kind,
             "report_id": report_id,
+            # The administrator answers a report with its own clock; without a
+            # stamp here a skewed managed clock is invisible to it.
+            "sent_at_epoch": self._clock(),
             "payload": dict(payload or {}),
         }
         status, reply = self.transport.post_json(
