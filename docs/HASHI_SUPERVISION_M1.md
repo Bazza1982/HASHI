@@ -228,3 +228,24 @@ names, and HASHI has no GPU-preference entry outside Hashi Compute.
   request, pairing credential header included, at an origin that never passed
   the trusted-endpoint check. A 3xx now surfaces as peer_redirect_refused
   (502) and the redirect target receives nothing.
+
+### Round 5: the whole pairing lifecycle, in both directions
+
+* **The outbound pairing commits state and credential as one step.** `pair()`
+  took no lifecycle lock: a concurrent `unmanage()` could detach the instance
+  while the credential write was still pending, and the pairing then published
+  a live credential for a machine that had just returned to Standalone. The
+  state commit, the credential publication and the rollback now run under the
+  same lock `unmanage()` takes, so the two operations serialise and both sides
+  agree afterwards (Standalone, no credential, administrator row gone).
+* **A removal reads the credential it is about to delete inside that
+  lifecycle.** `kick()` snapshotted the peer credential before taking the lock,
+  so when a confirmation was still publishing its credential the snapshot was
+  empty: the row was removed, the credential deleted, and the unpair notice was
+  never sent (the peer kept believing it was still managed). The snapshot is
+  now taken inside the lock, after any in-flight pairing has finished, and the
+  notice goes out with the credential that was actually released.
+* **`unmanage()` composes its notices from the same snapshot.** Role,
+  endpoints and credentials are read inside the lock before the detach, so a
+  pairing that completes just as this instance leaves is still announced
+  upstream instead of leaving a stale row on the administrator.

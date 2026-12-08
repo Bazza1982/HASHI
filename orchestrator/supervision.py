@@ -899,31 +899,35 @@ class SupervisionService:
             document["seen_commands"] = []
             return {"ok": True, "role": ROLE_MANAGED, "administrator": dict(administrator)}
 
-        result = self.store.transaction(self.instance, mutate)
-        try:
-            self.store.update_credentials(
-                lambda document: document.__setitem__(
-                    "self",
-                    {
-                        "instance": self.instance,
-                        "token": token,
-                        "managed": True,
-                        "paired_at": _iso(now),
-                    },
-                )
-            )
-        except BaseException as exc:
-            # Half a pairing is worse than none: put the state back.
+        # The state commit and the credential are one lifecycle step: unmanage()
+        # takes the same lock, so it can never finish between them (which left a
+        # Standalone instance holding a live pairing credential).
+        with self._pairing_lock:
+            result = self.store.transaction(self.instance, mutate)
             try:
-                self.store.transaction(self.instance, _unpaired_state)
-            except SupervisionError:
-                pass
-            raise SupervisionError(
-                "supervision_pairing_incomplete",
-                "the pairing credential could not be stored; this instance stayed Standalone",
-                status=500,
-            ) from exc
-        return result
+                self.store.update_credentials(
+                    lambda document: document.__setitem__(
+                        "self",
+                        {
+                            "instance": self.instance,
+                            "token": token,
+                            "managed": True,
+                            "paired_at": _iso(now),
+                        },
+                    )
+                )
+            except BaseException as exc:
+                # Half a pairing is worse than none: put the state back.
+                try:
+                    self.store.transaction(self.instance, _unpaired_state)
+                except SupervisionError:
+                    pass
+                raise SupervisionError(
+                    "supervision_pairing_incomplete",
+                    "the pairing credential could not be stored; this instance stayed Standalone",
+                    status=500,
+                ) from exc
+            return result
 
     # -- administrator side: accept a managed instance --------------------
     def peer_pair_confirm(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1367,12 +1371,15 @@ class SupervisionService:
             removed["endpoint"] = str(row.get("endpoint") or "")
             return {"ok": True, "instance": name, "notified": False, "user_data_touched": False}
 
-        credentials = self.store.load_credentials()
-        removed["token"] = str(
-            (credentials.get("peers", {}).get(name) or {}).get("token") or ""
-        )
         with self._pairing_lock:
             result = self.store.transaction(self.instance, mutate)
+            # The notice needs the credential this removal is about to delete, so
+            # it is read inside the same lifecycle: a pairing that was still
+            # publishing its credential when the removal started has finished.
+            credentials = self.store.load_credentials()
+            removed["token"] = str(
+                (credentials.get("peers", {}).get(name) or {}).get("token") or ""
+            )
             try:
                 self.store.update_credentials(
                     lambda document: (document.get("peers") or {}).pop(name, None)
@@ -1389,14 +1396,23 @@ class SupervisionService:
     def unmanage(self) -> dict[str, Any]:
         """Return to Standalone. Only Supervision documents are touched."""
 
-        doc = self._load()
-        role = doc["role"]
-        credentials = self.store.load_credentials()
-        administrator = doc["administrator"] or {}
-        self_token = str((credentials.get("self") or {}).get("token") or "")
-        peers = dict(credentials.get("peers") or {})
-        endpoints = {name: str(row.get("endpoint") or "") for name, row in doc["managed"].items()}
         notified = 0
+        # Role, endpoints and credentials are read inside the lifecycle that
+        # writes them, so a pairing still publishing its credential when this
+        # removal starts has finished before the notice is composed.
+        with self._pairing_lock:
+            doc = self._load()
+            role = doc["role"]
+            credentials = self.store.load_credentials()
+            administrator = doc["administrator"] or {}
+            self_token = str((credentials.get("self") or {}).get("token") or "")
+            peers = dict(credentials.get("peers") or {})
+            endpoints = {
+                name: str(row.get("endpoint") or "")
+                for name, row in doc["managed"].items()
+            }
+            self.store.transaction(self.instance, self._detach)
+            released = self._release_credentials()
         if role == ROLE_MANAGED and administrator.get("endpoint") and self_token:
             notified += self._notify_report(
                 str(administrator["endpoint"]),
@@ -1408,12 +1424,9 @@ class SupervisionService:
                 },
             )
         if role == ROLE_ADMINISTRATOR:
-            for name, _endpoint_value in endpoints.items():
+            for name, endpoint in endpoints.items():
                 token = str((peers.get(name) or {}).get("token") or "")
-                notified += self._notify_unpair(endpoints[name], token)
-        with self._pairing_lock:
-            self.store.transaction(self.instance, self._detach)
-            released = self._release_credentials()
+                notified += self._notify_unpair(endpoint, token)
         if not released:
             raise SupervisionError(
                 "supervision_unmanage_incomplete",

@@ -1351,3 +1351,122 @@ def test_a_redirect_never_carries_the_pairing_credential(tmp_path: Path):
         for server in (origin, trap):
             server.shutdown()
             server.server_close()
+
+def test_an_outbound_pair_cannot_outlive_a_concurrent_unmanage(tmp_path: Path):
+    """The state commit and the credential publish are one lifecycle step."""
+
+    with Instance(tmp_path / "a", "alpha") as alpha, Instance(tmp_path / "b", "beta") as beta:
+        alpha.switches(administration=True)
+        code = alpha.invite()
+        real = beta.store.update_credentials
+        entered = threading.Event()
+        outcome: dict = {}
+
+        def slow(mutate):
+            # The window under review: the managed row is already published, the
+            # credential is not, and unmanage() runs in exactly this gap.
+            if not entered.is_set():
+                entered.set()
+                threading.Event().wait(1.0)
+            return real(mutate)
+
+        beta.store.update_credentials = slow
+
+        def pair():
+            try:
+                outcome["pair"] = beta.service.pair(alpha.endpoint, code, beta.endpoint)
+            except BaseException as exc:  # surfaced by the assertions below
+                outcome["pair_error"] = exc
+
+        def unmanage():
+            try:
+                outcome["unmanage"] = beta.service.unmanage()
+            except BaseException as exc:  # surfaced by the assertions below
+                outcome["unmanage_error"] = exc
+
+        pairing = threading.Thread(target=pair)
+        pairing.start()
+        leaving = threading.Thread(target=unmanage)
+        try:
+            assert entered.wait(10), "the pairing never reached its credential write"
+            leaving.start()
+            pairing.join(20)
+            leaving.join(20)
+        finally:
+            beta.store.update_credentials = real
+
+        assert "pair_error" not in outcome, outcome.get("pair_error")
+        assert "unmanage_error" not in outcome, outcome.get("unmanage_error")
+        assert outcome["pair"]["ok"] and outcome["unmanage"]["ok"]
+        # Whichever finished last, both sides agree: no live credential survives
+        # a removal, and the administrator keeps no row for a Standalone peer.
+        assert beta.status()["role"] == ROLE_STANDALONE
+        assert beta.store.self_token() == ""
+        assert alpha.status()["managed"] == []
+
+
+def test_a_removal_during_the_credential_write_still_notifies_the_peer(tmp_path: Path):
+    """The unpair notice carries the credential the removal deletes."""
+
+    seen: list[str] = []
+
+    class _Trap(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - stdlib naming
+            seen.append(self.path)
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    trap = _stub_origin(_Trap)
+    peer = f"http://127.0.0.1:{trap.server_address[1]}"
+    try:
+        with Instance(tmp_path / "a", "alpha") as alpha:
+            alpha.switches(administration=True)
+            code = alpha.invite()
+            real = alpha.store.update_credentials
+            entered = threading.Event()
+            outcome: dict = {}
+
+            def slow(mutate):
+                # Hold the credential write: the removal starts while the row is
+                # published but the credential is not.
+                if not entered.is_set():
+                    entered.set()
+                    threading.Event().wait(1.0)
+                return real(mutate)
+
+            alpha.store.update_credentials = slow
+
+            def confirm():
+                try:
+                    outcome["confirm"] = alpha.service.peer_pair_confirm(
+                        {"code": code, "instance": "beta", "endpoint": peer}
+                    )
+                except BaseException as exc:  # surfaced by the assertions below
+                    outcome["confirm_error"] = exc
+
+            worker = threading.Thread(target=confirm)
+            worker.start()
+            try:
+                assert entered.wait(10), "the pairing never reached its credential write"
+                kick = alpha.service.kick("beta")  # blocks on the pairing lifecycle
+            finally:
+                worker.join(20)
+                alpha.store.update_credentials = real
+
+            assert "confirm_error" not in outcome, outcome.get("confirm_error")
+            assert outcome["confirm"]["ok"] and kick["ok"]
+            # A silent removal would leave the peer believing it is still managed.
+            assert kick["notified"] is True
+            assert seen == ["/api/v1/supervision/peer/unpair"]
+            assert alpha.status()["managed"] == []
+            assert alpha.store.credential_token("beta") == ""
+    finally:
+        trap.shutdown()
+        trap.server_close()
