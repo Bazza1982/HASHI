@@ -165,3 +165,26 @@ def test_without_a_workbench_the_observe_still_answers(tmp_path: Path):
     unreachable = _observe(tmp_path, board, include_screenshot=True)
     assert unreachable["screenshot"] is None
     assert unreachable["screenshot_reason"] == "workbench_unreachable"
+
+def test_the_reason_the_page_gave_survives_the_agent_entry(tmp_path: Path):
+    """Page answered but could not capture: the Agent must hear why.
+
+    Workbench answers one call with status "ready" (the page did answer) and a
+    separate "reason" for the missing picture. Folding them together sent
+    "ready" to the Agent, which reads as "a picture is attached".
+    """
+    board = _board(tmp_path)
+    with _workbench(
+        tmp_path,
+        {
+            "ok": False,
+            "status": "ready",
+            "screenshot": None,
+            "reason": "not_capturable",
+        },
+    ) as calls:
+        observed = _observe(tmp_path, board, include_screenshot=True)
+
+    assert observed["screenshot"] is None
+    assert observed["screenshot_reason"] == "not_capturable"
+    assert len(calls) == 1
