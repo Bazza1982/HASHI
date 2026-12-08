@@ -260,3 +260,41 @@ console can always release the lock -- that is what the escape hatch is for.
 What changed is that the Agent's own process is no longer a valid owner, and an
 edit that leaves the permissions intact now shows up in the administrator's
 events.
+
+## Round 3: the backend that runs decides the locality, and the owner's account
+
+**A turn is classified by the backend it actually uses.** ``active_engines()``
+reads the HER v3 target only when the active backend *is* HER v3, and the HER v2
+provider when it is HER v2. Reading one saved HERV3 target for every backend let
+a target this turn never touches decide the locality: local Ollama work was
+refused by ``model.cloud`` while the ``model.local`` switch did nothing, and a
+cloud backend was let through by a saved local target.
+
+**The write boundary is enforced by the kernel, not by the principal.** An
+owner-only ACL still lets the service's own principal write, which on a machine
+whose Agent children share that principal separates nothing. After every
+publication the service keeps each document open with write sharing denied
+(Windows) and owner-read-only (POSIX), so any other open that asks for write
+access fails -- whatever principal it runs as. The service releases the holds
+inside ``guard.write_access()`` for its own atomic rename and re-applies them
+immediately after; two threads publishing take turns on that same lock, because
+a hold taken between another thread's release and its rename is an access-denied
+race. Boundary: a reader is still allowed, and a process that already held the
+file open before the hold keeps that handle.
+
+**A local release is authorised by the device owner's account.** ``owner_authorised()``
+requires the boundary to be owner-only *and* the caller to be the owner's own
+account in the console session (Windows: session not 0, token user not SYSTEM /
+LOCAL SERVICE / NETWORK SERVICE, and equal to the console session's user; POSIX:
+not root and holding a terminal). The service subject is refused even though it
+can read the documents, which is the part an ACL cannot give. ``status()`` reports
+the resolved facts under ``release`` so an administrator can see whether the
+local release path is owner-only.
+
+**Departure notices are bounded, never silently short.** One obligation per
+administrator (a repeat replaces its own record), the oldest are kept when the
+queue is full, and the overflow is counted into ``rollback_notices_dropped`` and
+reported as ``dropped`` by ``flush_pending_notice()``. ``delivered`` is a count of
+what that flush actually delivered, so an empty queue reports ``0`` instead of a
+success nobody earned. Boundary: the guarantee is "the last
+``MAX_ROLLBACK_NOTICES`` administrators", not unbounded retention.

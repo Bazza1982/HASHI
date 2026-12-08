@@ -25,7 +25,7 @@ def reset(
     reason: str = "",
     secrets_path: str | Path | None = None,
     service: SupervisionService | None = None,
-    interactive: bool | None = None,
+    identity: dict | None = None,
 ) -> dict:
     """Leave a managed lock from this machine, with an audit entry."""
 
@@ -38,7 +38,7 @@ def reset(
             instance=str(document.get("instance") or base.name or "local"),
             secrets_path=secrets_path,
         )
-    return service.escape_hatch(reason=reason, actor="local-owner", interactive=interactive)
+    return service.escape_hatch(reason=reason, actor="local-owner", identity=identity)
 
 
 def flush(

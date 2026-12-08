@@ -24,6 +24,21 @@ import os
 import pytest
 
 from orchestrator import supervision_guard
+# The device owner's own account on the console, and this machine's service
+# subject. Both are facts about who is calling, so tests inject them instead of
+# depending on the machine they run on.
+OWNER_IDENTITY = {
+    "session_id": 2,
+    "user_sid": "S-1-5-21-117609710-2025429175-1801674531-1001",
+    "console_id": 2,
+    "console_sid": "S-1-5-21-117609710-2025429175-1801674531-1001",
+}
+SERVICE_IDENTITY = {
+    "session_id": 0,
+    "user_sid": "S-1-5-18",
+    "console_id": 2,
+    "console_sid": "S-1-5-21-117609710-2025429175-1801674531-1001",
+}
 from orchestrator.runtime_model_selection import model_write_denial, set_backend_model
 from orchestrator.runtime_pipeline import turn_admission_refusal
 from orchestrator.supervision import SupervisionError, SupervisionService
@@ -618,7 +633,7 @@ def test_the_owner_escape_hatch_returns_standalone_with_an_audit_trail(tmp_path:
         control={"enforce": True, "locked": ["agent.create", "tool.shell"]},
     )
     result = reset(
-        tmp_path, reason="administrator unreachable for a week", interactive=True
+        tmp_path, reason="administrator unreachable for a week", identity=OWNER_IDENTITY
     )
     assert result["ok"] is True
     assert result["role"] == "standalone"
@@ -639,24 +654,37 @@ def test_the_escape_hatch_is_a_no_op_on_a_standalone_instance(tmp_path: Path):
     from orchestrator.supervision_cli import reset
 
     _write_state(tmp_path, role="standalone")
-    result = reset(tmp_path, reason="nothing to do", interactive=True)
+    result = reset(tmp_path, reason="nothing to do", identity=OWNER_IDENTITY)
     assert result == {"ok": True, "role": "standalone", "changed": False, "audit": None}
 
 
 # ---- round 2: the runtime entries, the whole surface, the boundary ---------
 
 
-def _turn_runtime(home: Path, engine: str = "ollama-api", provider: str = ""):
+def _turn_runtime(
+    home: Path,
+    engine: str = "ollama-api",
+    provider: str = "",
+    saved_v3: str | None = None,
+):
     # A real target type, not a stand-in: the adapter field name (``provider``,
-    # not ``engine``) is exactly what the round-2 finding was about.
+    # not ``engine``) is exactly what the round-2 finding was about.  ``saved_v3``
+    # is the target saved in the HER v3 configuration, which a turn on another
+    # backend must never consult.
     from orchestrator.her_v2.v3_config import HERv3ModelTarget
 
-    target = (
-        HERv3ModelTarget(provider=provider, model="test-model") if provider else None
-    )
+    saved = provider if saved_v3 is None else saved_v3
+    # A real target refuses an empty provider, so only build one where a provider
+    # was declared -- the same shape the runtime has.
+    target = HERv3ModelTarget(provider=saved, model="test-model") if saved else None
+    # Only ``.provider`` is read from the HER v2 configuration here.
+    her_v2 = SimpleNamespace(provider=provider)
     return SimpleNamespace(
         config=SimpleNamespace(active_backend=engine),
-        backend_manager=SimpleNamespace(get_her_v3_target=lambda: target),
+        backend_manager=SimpleNamespace(
+            get_her_v3_target=lambda: target,
+            get_her_v2_configuration=lambda: her_v2,
+        ),
         global_config=_config(home),
     )
 
@@ -737,7 +765,7 @@ def test_the_state_documents_are_owner_only(tmp_path: Path):
     report = supervision_guard.permissions(store.directory)
     assert report["owner_only"] is True, report
     assert supervision_guard.owner_authorised(
-        store.directory, interactive=True
+        store.directory, identity=OWNER_IDENTITY
     ) == (True, "")
 
 
@@ -749,7 +777,7 @@ def test_a_loosened_boundary_blocks_the_local_release(tmp_path: Path):
     report = supervision_guard.permissions(store.directory)
     assert report["owner_only"] is False, report
     with pytest.raises(SupervisionError) as caught:
-        service.escape_hatch(reason="owner reset", interactive=True)
+        service.escape_hatch(reason="owner reset", identity=OWNER_IDENTITY)
     assert caught.value.code == supervision_guard.WINDOW_REASON
     # nothing was released: the lock is still in force
     assert service.status()["role"] == "managed"
@@ -762,7 +790,7 @@ def test_a_local_release_keeps_the_real_instance_name(tmp_path: Path):
     assert document["instance"] == "managed-one"
     service = SupervisionService(store=store, instance=str(document["instance"]))
     assert (
-        service.escape_hatch(reason="owner reset", interactive=True)["role"]
+        service.escape_hatch(reason="owner reset", identity=OWNER_IDENTITY)["role"]
         == "standalone"
     )
     assert store.load("local")["instance"] == "managed-one"
@@ -805,12 +833,12 @@ def test_an_agent_session_cannot_release_the_lock(tmp_path: Path):
     )
 
     with pytest.raises(SupervisionError) as refused:
-        service.escape_hatch(reason="agent tried", interactive=False)
+        service.escape_hatch(reason="agent tried", identity=SERVICE_IDENTITY)
     assert refused.value.code == guard.WINDOW_REASON
     assert store.load("managed-one")["role"] == "managed"
 
     # The device owner's own console still releases it.
-    released = service.escape_hatch(reason="owner reset", interactive=True)
+    released = service.escape_hatch(reason="owner reset", identity=OWNER_IDENTITY)
     assert released["role"] == "standalone"
 
 
@@ -913,3 +941,147 @@ def test_a_same_principal_edit_shows_up_as_state_modified(
     heartbeat("hb_three", "b" * 64)  # same version, different document
     assert len(edits()) == 1
     assert edits()[0]["instance"] == "beta"
+
+
+# ---- round 3: the target of the turn that runs, and who may release ---------
+
+
+def _locality(home: Path, **kwargs):
+    from orchestrator.supervision_control import active_engines, load_policy, turn_denial
+
+    runtime = _turn_runtime(home, **kwargs)
+    policy = load_policy(runtime.global_config)
+    engine, provider = active_engines(runtime)
+    return turn_denial(policy, engine, provider)
+
+
+def test_a_saved_herv3_target_never_decides_another_backends_locality(
+    tmp_path: Path,
+):
+    """A turn on Ollama is local work even when the saved HERV3 target is cloud."""
+
+    local_locked = tmp_path / "local-locked"
+    _write_state(local_locked, control={"enforce": True, "locked": ["model.local"]})
+    denial = _locality(local_locked, engine="ollama-api", saved_v3="hermes")
+    # Judged by a target this turn does not use, the Ollama turn looked like
+    # off-box work and the local lock let it through.
+    assert denial is not None and denial[0] == "model.local"
+
+    cloud_locked = tmp_path / "cloud-locked"
+    _write_state(cloud_locked, control={"enforce": True, "locked": ["model.cloud"]})
+    # ... and the cloud switch has nothing to say about local work.
+    assert _locality(cloud_locked, engine="ollama-api", saved_v3="hermes") is None
+
+
+def test_a_cloud_backend_is_judged_by_its_own_provider(tmp_path: Path):
+    """HER v2 on Hermes is cloud work even when the saved HERV3 target is local."""
+
+    home = tmp_path / "herv2"
+    _write_state(home, control={"enforce": True, "locked": ["model.cloud"]})
+    denial = _locality(home, engine="her-v2", provider="hermes", saved_v3="ollama-api")
+    assert denial is not None and denial[0] == "model.cloud"
+
+    # The same backend on a local provider is local work, so the cloud switch
+    # does not refuse it.
+    assert (
+        _locality(home, engine="her-v2", provider="ollama-api", saved_v3="hermes") is None
+    )
+
+
+def test_another_process_cannot_write_the_locked_documents(tmp_path: Path):
+    """The write boundary is the kernel's, not the calling principal's.
+
+    A same-principal Agent could otherwise rewrite the policy it is bound by. The
+    hold is what stops it, so this runs a real second process rather than
+    inspecting permissions.
+    """
+
+    import subprocess
+    import sys as _sys
+
+    home = tmp_path / "held"
+    _write_state(home, control={"enforce": True, "locked": ["model.local"]})
+    store = SupervisionStore(home / "state")
+    script = "import sys; open(sys.argv[1], 'a').close()"
+
+    def writer():
+        return subprocess.run(
+            [_sys.executable, "-c", script, str(store.state_path)],
+            capture_output=True,
+            text=True,
+        )
+
+    try:
+        assert supervision_guard.permissions(store.directory)["write_denied"] is True
+        denied = writer()
+        assert denied.returncode != 0, "another process wrote the managed document"
+        assert "PermissionError" in (denied.stderr or ""), denied.stderr
+
+        # The denial comes from the hold, not from a mode bit: hand the service's
+        # own access back and the same writer gets in.
+        supervision_guard.release_write_denied(store.directory)
+        assert supervision_guard.permissions(store.directory)["write_denied"] is False
+        assert writer().returncode == 0
+    finally:
+        supervision_guard.release_write_denied()
+
+
+def test_releasing_the_lock_needs_the_owners_account(tmp_path: Path):
+    """Owner allowed, service subject and another account refused."""
+
+    home = tmp_path / "authority"
+    _write_state(home, control={"enforce": True, "locked": ["model.local"]})
+    store = SupervisionStore(home / "state")
+
+    authorised, detail = supervision_guard.owner_authorised(
+        store.directory, identity=OWNER_IDENTITY
+    )
+    assert authorised is True, detail
+
+    refused, detail = supervision_guard.owner_authorised(
+        store.directory, identity=SERVICE_IDENTITY
+    )
+    assert refused is False
+    assert "service session" in detail or "service subject" in detail, detail
+
+    # Same account, but from inside the service: still not the console.
+    refused, detail = supervision_guard.owner_authorised(
+        store.directory, identity={**OWNER_IDENTITY, "session_id": 0}
+    )
+    assert refused is False and "session 0" in detail, detail
+
+    # A different account in the console session is not the owner either.
+    refused, detail = supervision_guard.owner_authorised(
+        store.directory,
+        identity={**OWNER_IDENTITY, "user_sid": "S-1-5-21-1-2-3-5555"},
+    )
+    assert refused is False and "console user" in detail, detail
+
+    # ... and a boundary anybody can write is not the owner's either.
+    _widen(store.state_path)
+    refused, detail = supervision_guard.owner_authorised(
+        store.directory, identity=OWNER_IDENTITY
+    )
+    assert refused is False and ("owner-only" in detail or "inherits" in detail), detail
+
+
+def test_this_process_is_not_the_device_owner():
+    """Read the kernel, not a fixture: what the service and its children are."""
+
+    import os as _os
+
+    authorised, detail, facts = supervision_guard.release_identity()
+    if _os.name == "nt":
+        assert facts["mechanism"] == "windows-token"
+        assert facts["user_sid"], "the calling identity must be readable"
+        if facts["user_sid"] in supervision_guard.SERVICE_SUBJECT_SIDS:
+            # This is the real answer on a machine where the Agent runs as the
+            # service: refused either for its session or for its subject.
+            assert authorised is False
+            assert "service" in detail, detail
+        else:  # a machine whose runner is the owner's own account
+            assert facts["session_id"] == facts["console_session_id"] or not authorised
+    else:
+        assert facts["mechanism"] == "posix-tty"
+        if _os.geteuid() == 0:
+            assert authorised is False and "root" in detail

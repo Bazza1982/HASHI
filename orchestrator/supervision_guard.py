@@ -10,28 +10,27 @@ every way an Agent can touch a file, so the boundary is the operating system's:
 * :func:`permissions` reads that boundary back, and a managed instance reports
   it with every heartbeat so an administrator can see a machine whose boundary
   was weakened;
-* :func:`owner_authorised` is what the local escape hatch consults: releasing a
-  lock from this machine is authorised by the boundary, not by a flag.
-
-Same-principal boundary (documented, not hidden): where the trusted service and
-the Agent runtime run under one OS principal -- a SYSTEM service spawning SYSTEM
-children -- an ACL cannot separate them, so two further facts carry the split:
-
-* :func:`interactive_owner_session` reads the *session* the caller runs in. An
-  Agent lives inside the service (Windows session 0, or a POSIX child with no
-  controlling terminal); the device owner's console does not. That is a kernel
-  property a prompt-injected Agent cannot forge, so identity -- not the file
-  permissions alone -- is what authorises a local release.
-* a same-principal edit that leaves the ACL intact is still visible: the managed
-  side reports a digest of its effective policy with every heartbeat, so an
+* :func:`hold_write_denied` closes the same-principal hole the ACL leaves open:
+  after every publication the service keeps each document open with write
+  sharing denied, so any other open that asks for write access -- the Agent's
+  own included, whatever principal it runs as -- fails with a sharing violation.
+  The service releases the holds around its own atomic publication only.
+* :func:`owner_authorised` is what the local escape hatch consults: the release
+  is authorised by the device owner's own *account* in the console session, not
+  by the file permissions and not by a flag. The service subject (SYSTEM on
+  Windows, root on POSIX) is refused even though it can read the documents.
+* a same-principal edit that gets past both is still visible: the managed side
+  reports a digest of its effective policy with every heartbeat, so an
   administrator sees the document change without a dispatch.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import stat
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -205,13 +204,163 @@ def _posix_permissions(base: Path) -> dict[str, Any]:
     }
 
 
+# Documents this process holds open with write sharing denied, keyed by path.
+_WRITE_HOLDS: dict[str, Any] = {}
+_WRITE_HOLD_LOCK = threading.Lock()
+# Serialises our own publication against the holds: taking a hold between
+# another thread's release and its rename is exactly the Access-denied race.
+_PUBLISH_LOCK = threading.RLock()
+
+
+def _windows_open_read_deny_write(path: Path) -> Any:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    handle = kernel32.CreateFileW(
+        str(path),
+        0x80000000,  # GENERIC_READ
+        0x00000001,  # FILE_SHARE_READ: no writer may open it, any principal
+        None,
+        3,  # OPEN_EXISTING
+        0x80,  # FILE_ATTRIBUTE_NORMAL
+        None,
+    )
+    value = getattr(handle, "value", handle)
+    if value in (None, 0, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def _windows_close(handle: Any) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    try:
+        kernel32.CloseHandle(handle)
+    except (OSError, ValueError):  # pragma: no cover - already closed
+        pass
+
+
+def hold_write_denied(directory: str | Path) -> dict[str, Any]:
+    """Deny write access to the documents for every other open of them.
+
+    An owner-only ACL still lets the service's own principal write, which on a
+    machine whose Agent children share that principal is no separation at all.
+    Holding each document open with write sharing denied is a kernel fact
+    instead: another open asking for write access fails with a sharing
+    violation.  The service releases the holds around its own publication.
+    """
+
+    base = Path(directory)
+    held: list[str] = []
+    try:
+        with _PUBLISH_LOCK, _WRITE_HOLD_LOCK:
+            for name in DOCUMENTS:
+                target = base / name
+                if not target.exists():
+                    continue
+                if os.name == "nt":
+                    key = str(target)
+                    if key in _WRITE_HOLDS:
+                        continue
+                    _WRITE_HOLDS[key] = _windows_open_read_deny_write(target)
+                else:
+                    os.chmod(target, 0o400)
+                held.append(name)
+    except (OSError, ValueError) as exc:
+        return {"held": held, "error": f"{type(exc).__name__}: {exc}"}
+    return {"held": held}
+
+
+def release_write_denied(directory: str | Path | None = None) -> int:
+    """Give writers access back; used for this process's own publication."""
+
+    released = 0
+    if os.name == "nt":
+        with _PUBLISH_LOCK, _WRITE_HOLD_LOCK:
+            keys = (
+                list(_WRITE_HOLDS)
+                if directory is None
+                else [str(Path(directory) / name) for name in DOCUMENTS]
+            )
+            for key in keys:
+                handle = _WRITE_HOLDS.pop(key, None)
+                if handle is None:
+                    continue
+                _windows_close(handle)
+                released += 1
+        return released
+    if directory is None:
+        return 0
+    for name in DOCUMENTS:
+        target = Path(directory) / name
+        if not target.exists():
+            continue
+        try:
+            os.chmod(target, 0o600)
+            released += 1
+        except OSError:  # pragma: no cover - transient
+            pass
+    return released
+
+
+@contextlib.contextmanager
+def write_access(directory: str | Path):
+    """Hold this process's own publication together, then re-deny writers.
+
+    Releasing the holds and re-applying them around one rename has to be
+    exclusive inside this process too: two threads publishing at once would have
+    one thread's ``os.replace`` refused by the other thread's hold.
+    """
+
+    base = Path(directory)
+    with _PUBLISH_LOCK:
+        release_write_denied(base)
+        try:
+            yield
+        finally:
+            hold_write_denied(base)
+
+
+def write_denied(directory: str | Path) -> bool:
+    """Is every existing document held against writers right now?"""
+
+    base = Path(directory)
+    documents = [base / name for name in DOCUMENTS if (base / name).exists()]
+    if not documents:
+        return False
+    if os.name == "nt":
+        with _WRITE_HOLD_LOCK:
+            return all(str(target) in _WRITE_HOLDS for target in documents)
+    for target in documents:
+        try:
+            if stat.S_IMODE(target.stat().st_mode) & stat.S_IWUSR:
+                return False
+        except OSError:  # pragma: no cover - transient
+            return False
+    return True
+
+
 def permissions(directory: str | Path) -> dict[str, Any]:
     """The boundary as it is on disk right now."""
 
     base = Path(directory)
-    if os.name == "nt":
-        return _windows_permissions(base)
-    return _posix_permissions(base)
+    report = _windows_permissions(base) if os.name == "nt" else _posix_permissions(base)
+    report["write_denied"] = write_denied(base)
+    return report
 
 
 def restrict(directory: str | Path) -> dict[str, Any]:
@@ -257,38 +406,213 @@ def current_session_id() -> int | None:
         return None
 
 
-def interactive_owner_session(session_id: int | None = None) -> tuple[bool, str]:
-    """Is this process the device owner's console, not the service's own subject?
+SERVICE_SUBJECT_SIDS = frozenset({SYSTEM_SID, "S-1-5-19", "S-1-5-20"})
 
-    An Agent runs inside the trusted service: on Windows that is session 0, and
-    on POSIX its tool subprocesses have no controlling terminal. Both are kernel
-    facts a prompt-injected Agent cannot forge -- which is the part an ACL cannot
-    give when the service and the Agent share one principal.
+
+def current_user_sid() -> str:
+    """The token user this process runs as (SYSTEM for the service and children)."""
+
+    if os.name != "nt":
+        return ""
+    try:
+        from orchestrator.live_runtime_acl import windows_process_identity
+
+        return str(windows_process_identity().get("sid") or "")
+    except (ImportError, OSError, AttributeError, ValueError):
+        return ""
+
+
+def active_console_session_id() -> int | None:
+    """The session the machine's console is attached to, if any."""
+
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.WTSGetActiveConsoleSessionId.restype = ctypes.c_ulong
+        value = int(kernel32.WTSGetActiveConsoleSessionId())
+    except (OSError, AttributeError, ValueError):
+        return None
+    # 0xFFFFFFFF means no session is attached to the console.
+    return None if value in (0, 0xFFFFFFFF) else value
+
+
+def console_user_sid(session_id: int | None) -> str:
+    """The SID of the account logged on to that session."""
+
+    if os.name != "nt" or session_id is None:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        wtsapi = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+        wtsapi.WTSQuerySessionInformationW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        buffer = ctypes.c_void_p()
+        size = wintypes.DWORD()
+        if not wtsapi.WTSQuerySessionInformationW(
+            None, int(session_id), 5, ctypes.byref(buffer), ctypes.byref(size)  # WTSUserName
+        ):
+            return ""
+        try:
+            name = ctypes.wstring_at(buffer.value)
+        finally:
+            wtsapi.WTSFreeMemory(buffer)
+        if not name:
+            return ""
+        sid_size = wintypes.DWORD(0)
+        domain_size = wintypes.DWORD(0)
+        use = wintypes.DWORD(0)
+        advapi.LookupAccountNameW(
+            None, name, None, ctypes.byref(sid_size), None, ctypes.byref(domain_size),
+            ctypes.byref(use),
+        )
+        if not sid_size.value:
+            return ""
+        sid = ctypes.create_string_buffer(int(sid_size.value))
+        domain = ctypes.create_unicode_buffer(int(domain_size.value) + 1)
+        if not advapi.LookupAccountNameW(
+            None, name, sid, ctypes.byref(sid_size), domain, ctypes.byref(domain_size),
+            ctypes.byref(use),
+        ):
+            return ""
+        text = wintypes.LPWSTR()
+        advapi.ConvertSidToStringSidW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.LPWSTR),
+        ]
+        if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            return ""
+        try:
+            return str(text.value or "")
+        finally:
+            ctypes.WinDLL("kernel32", use_last_error=True).LocalFree(
+                ctypes.cast(text, ctypes.c_void_p)
+            )
+    except (OSError, AttributeError, ValueError):
+        return ""
+
+
+def release_identity(
+    *,
+    session_id: int | None = None,
+    user_sid: str | None = None,
+    console_id: int | None = None,
+    console_sid: str | None = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """(authorised, detail, facts) for releasing this machine's lock locally.
+
+    The release belongs to the device owner's own account -- a different subject
+    from the one the service and its Agent children run as -- so an Agent cannot
+    talk its way out even where the files are writable for its principal.  The
+    arguments exist so a test (or a caller with a token in hand) can supply the
+    facts instead of reading them from the kernel.
     """
 
-    if session_id is None:
-        session_id = current_session_id()
-    if session_id is not None:
-        if session_id == 0:
-            return False, "this process runs in the service session (Windows session 0)"
-        return True, ""
+    if os.name == "nt":
+        if session_id is None:
+            session_id = current_session_id()
+        if user_sid is None:
+            user_sid = current_user_sid()
+        if console_id is None:
+            console_id = active_console_session_id()
+        if console_sid is None:
+            console_sid = console_user_sid(console_id)
+        facts: dict[str, Any] = {
+            "mechanism": "windows-token",
+            "session_id": session_id,
+            "console_session_id": console_id,
+            "user_sid": str(user_sid or ""),
+            "console_user_sid": str(console_sid or ""),
+        }
+        subject = facts["user_sid"]
+        if session_id is None:
+            return False, "this process has no Windows session", facts
+        if int(session_id) == 0:
+            return False, "this process runs in the service session (Windows session 0)", facts
+        if not subject:
+            return False, "the calling process identity could not be read", facts
+        if subject in SERVICE_SUBJECT_SIDS:
+            return False, (
+                f"this process runs as the service subject ({subject}), "
+                "not the device owner's account"
+            ), facts
+        if console_id is None:
+            return False, "no interactive console session is active", facts
+        if int(session_id) != int(console_id):
+            return False, (
+                f"this process runs in session {session_id}, "
+                f"not the console session {console_id}"
+            ), facts
+        if not facts["console_user_sid"]:
+            return False, "the console session's account could not be resolved", facts
+        if subject != facts["console_user_sid"]:
+            return False, (
+                f"{subject} is not the console user {facts['console_user_sid']}"
+            ), facts
+        return True, "", facts
+
+    facts: dict[str, Any] = {
+        "mechanism": "posix-tty",
+        "session_id": session_id,
+        "console_session_id": console_id,
+        "user_sid": str(user_sid if user_sid is not None else os.geteuid()),
+        "console_user_sid": str(console_sid or ""),
+    }
+    if facts["user_sid"] == "0":
+        return False, "this process runs as root (the service subject)", facts
+    if console_sid is not None:
+        # Injected facts -- a test, or a caller holding the owner's own identity.
+        # POSIX has no console-user lookup here, so the account on the console
+        # has to be supplied and must be the caller's.
+        if not facts["console_user_sid"]:
+            return False, "no interactive console session is active", facts
+        if facts["console_user_sid"] != facts["user_sid"]:
+            return False, (
+                f"{facts['user_sid']} is not the console user "
+                f"{facts['console_user_sid']}"
+            ), facts
+        return True, "", facts
     try:
         if sys.stdin is not None and sys.stdin.isatty():
-            return True, ""
+            return True, "", facts
     except (ValueError, OSError):
         pass
-    return False, "this process has no interactive terminal"
+    return False, "this process has no interactive terminal", facts
+
+
+def release_authority(
+    directory: str | Path, *, identity: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """What this process may do about a release: for status and heartbeats."""
+
+    authorised, detail, facts = release_identity(**(identity or {}))
+    report = permissions(directory)
+    return {
+        "owner": bool(authorised and report.get("owner_only")),
+        "detail": detail,
+        **facts,
+    }
 
 
 def owner_authorised(
-    directory: str | Path, *, interactive: bool | None = None
+    directory: str | Path, *, identity: dict[str, Any] | None = None
 ) -> tuple[bool, str]:
-    """Is the caller the owner the boundary was written for?
+    """Is the caller the owner this boundary was written for?
 
-    The local release of a Supervision lock is authorised here: an operator who
-    can merely run the CLI is not the device owner if the documents are readable
-    or writable by anybody else, and a process running inside the service is not
-    the owner's console even when the permissions look right.
+    Two independent facts must hold: the documents are owner-only, and the caller
+    is the device owner's own account in the console session.  A process running
+    as the service subject is refused even when the permissions look right, which
+    is the part an ACL cannot give when service and Agent share one principal.
     """
 
     report = permissions(directory)
@@ -296,9 +620,5 @@ def owner_authorised(
         return False, str(
             report.get("detail") or "the Supervision documents are not owner-only"
         )
-    if interactive is not None:
-        return (True, "") if interactive else (
-            False,
-            "this process is not the device owner's interactive session",
-        )
-    return interactive_owner_session()
+    authorised, detail, _ = release_identity(**(identity or {}))
+    return authorised, detail

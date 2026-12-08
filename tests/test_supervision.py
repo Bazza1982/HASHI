@@ -1737,7 +1737,7 @@ def test_local_unmanage_can_leave_an_offline_administrator_and_pair_elsewhere(tm
         # that departure, and the explicit flush finishes the handover.
         assert beta.store.load_credentials()["rollback_notices"]
         alpha_offline = False  # the old administrator is reachable again
-        assert beta.service.flush_pending_notice()["delivered"] is True
+        assert beta.service.flush_pending_notice()["delivered"] >= 1
         assert not beta.store.load_credentials()["rollback_notices"]
         assert [row["instance"] for row in alpha.status()["managed"]] == []
 
@@ -1767,7 +1767,7 @@ def test_an_offline_administrator_still_learns_about_the_release(tmp_path: Path)
 
         # the administrator is reachable again: the flush finishes the handover
         flushed = beta.service.flush_pending_notice()
-        assert flushed["delivered"] is True
+        assert flushed["delivered"] == 1
         assert not beta.store.load_credentials()["rollback_notices"]
         assert beta.status()["pending_notice"] is False
         assert [row["instance"] for row in alpha.status()["managed"]] == []
@@ -1815,14 +1815,73 @@ def test_two_offline_departures_keep_their_own_notice(tmp_path: Path, monkeypatc
 
         # A flush retires only the administrator it could reach.
         offline["alpha"] = False
-        assert beta.service.flush_pending_notice()["delivered"] is True
+        assert beta.service.flush_pending_notice()["delivered"] >= 1
         assert [
             item["endpoint"] for item in beta.store.load_credentials()["rollback_notices"]
         ] == [gamma.endpoint]
         assert [row["instance"] for row in alpha.status()["managed"]] == []
 
         offline["gamma"] = False
-        assert beta.service.flush_pending_notice()["delivered"] is True
+        assert beta.service.flush_pending_notice()["delivered"] >= 1
         assert beta.store.load_credentials()["rollback_notices"] == []
         assert [row["instance"] for row in gamma.status()["managed"]] == []
         assert beta.status()["pending_notice"] is False
+
+
+# ---- round 3: the notice queue is bounded, and never silently short ---------
+
+
+def test_the_notice_queue_keeps_owed_handovers_and_counts_the_overflow(
+    tmp_path: Path,
+):
+    """Nine offline administrators keep eight records and report the ninth."""
+
+    from orchestrator.supervision import MAX_ROLLBACK_NOTICES
+
+    home = tmp_path / "overflow"
+    store = SupervisionStore(home / "state")
+    service = SupervisionService(store=store, instance="beta")
+    store.load_credentials()  # make sure the private document exists
+
+    for index in range(MAX_ROLLBACK_NOTICES + 1):
+        service._remember_rollback_notice(f"http://10.9.0.{index}:1", f"tok_{index}")
+
+    credentials = store.load_credentials()
+    assert len(credentials["rollback_notices"]) == MAX_ROLLBACK_NOTICES
+    # The one that could not be kept is counted, not silently thrown away.
+    assert credentials["rollback_notices_dropped"] == 1
+    assert service.status()["pending_notice_dropped"] == 1
+
+    # Releasing twice towards the same administrator is the same handover, so a
+    # repeat replaces its own record instead of consuming another slot.
+    service._remember_rollback_notice("http://10.9.0.0:1", "tok_again")
+    credentials = store.load_credentials()
+    assert len(credentials["rollback_notices"]) == MAX_ROLLBACK_NOTICES
+    assert credentials["rollback_notices_dropped"] == 1
+
+
+def test_a_flush_reports_what_it_delivered_not_that_it_ran(tmp_path: Path):
+    """An empty queue reports zero deliveries; a full one counts its handovers."""
+
+    home = tmp_path / "flush-receipt"
+    store = SupervisionStore(home / "state")
+    service = SupervisionService(store=store, instance="beta")
+    store.load_credentials()
+
+    sent: list[str] = []
+    service._notify_report = lambda endpoint, token, payload, **kwargs: (
+        sent.append(endpoint) or True
+    )
+
+    empty = service.flush_pending_notice()
+    assert (empty["pending"], empty["delivered"], empty["remaining"]) == (0, 0, 0)
+    assert sent == [], "an empty queue must not report a delivery"
+    assert empty["dropped"] == 0
+
+    for index in range(3):
+        service._remember_rollback_notice(f"http://10.9.1.{index}:1", f"tok_{index}")
+
+    flushed = service.flush_pending_notice()
+    assert flushed["delivered"] == 3
+    assert flushed["remaining"] == 0
+    assert len(sent) == 3

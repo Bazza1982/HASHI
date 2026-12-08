@@ -480,6 +480,8 @@ def _default_credentials() -> dict[str, Any]:
         # Departure notices this machine still owes, one per administrator: a
         # single slot lost the older notice when two administrators went offline.
         "rollback_notices": [],
+        # Handovers the queue cap could not keep; counted, never silent.
+        "rollback_notices_dropped": 0,
     }
 
 
@@ -523,7 +525,11 @@ class SupervisionStore:
         self.directory.mkdir(parents=True, exist_ok=True)
         if isinstance(doc, ConfigDocument):
             doc["updated_at"] = _iso(time.time())
-            write_config_json(self.state_path, doc)
+            # Our own atomic publication needs the write access back for one
+            # rename; every other writer stays locked out the whole time, and
+            # two threads publishing here take turns.
+            with supervision_guard.write_access(self.directory):
+                write_config_json(self.state_path, doc)
             self._protect()
             return
         try:
@@ -532,7 +538,8 @@ class SupervisionStore:
             revision = None
         payload = ConfigDocument(dict(doc), source=self.state_path.resolve(), revision=revision)
         payload["updated_at"] = _iso(time.time())
-        write_config_json(self.state_path, payload)
+        with supervision_guard.write_access(self.directory):
+            write_config_json(self.state_path, payload)
         self._protect()
 
     def transaction(self, instance: str, mutate: Callable[[ConfigDocument], Any]) -> Any:
@@ -583,17 +590,24 @@ class SupervisionStore:
             if item not in notices:
                 notices.append(item)
         doc["rollback_notices"] = notices[-MAX_ROLLBACK_NOTICES:]
+        dropped = raw.get("rollback_notices_dropped")
+        if isinstance(dropped, int) and dropped > 0:
+            # Handovers the cap had to give up on: carried, so the operator is
+            # never told a partial handover was complete.
+            doc["rollback_notices_dropped"] = int(dropped)
         doc["managed"] = True
         return ConfigDocument(doc, source=self.credential_path.resolve(), revision=raw.revision)
 
     def _protect(self) -> None:
-        """Re-apply the owner-only boundary after a publication.
+        """Re-apply the boundary and the write holds after a publication.
 
         The boundary is what authorises a local release, so it must not decay
-        after an update: a rewrite can restore inherited permissions.
+        after an update: a rewrite can restore inherited permissions, and it
+        also drops the share-mode hold the previous document had.
         """
 
         supervision_guard.restrict(self.directory)
+        supervision_guard.hold_write_denied(self.directory)
 
     def save_credentials(self, doc: Mapping[str, Any]) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -601,7 +615,8 @@ class SupervisionStore:
         payload["version"] = 1
         payload["managed"] = True
         if isinstance(doc, ConfigDocument):
-            write_config_json(self.credential_path, doc)
+            with supervision_guard.write_access(self.directory):
+                write_config_json(self.credential_path, doc)
         else:
             try:
                 revision = read_config_json(self.credential_path).revision
@@ -611,11 +626,11 @@ class SupervisionStore:
                 self.credential_path,
                 ConfigDocument(payload, source=self.credential_path.resolve(), revision=revision),
             )
-        self._protect()
         try:  # the credential file is private even on a shared profile
             os.chmod(self.credential_path, 0o600)
         except OSError:  # pragma: no cover - Windows ACLs are set by the publisher
             pass
+        self._protect()
 
     def update_credentials(self, mutate: Callable[[ConfigDocument], Any]) -> Any:
         """Compare-and-swap on the credential document, outside any state transaction.
@@ -874,7 +889,9 @@ class SupervisionService:
                 "fingerprint": _fingerprint(self.store.self_token()),
             },
             "boundary": supervision_guard.permissions(self.store.directory),
+            "release": supervision_guard.release_authority(self.store.directory),
             "pending_notice": bool(self._pending_notices(credentials)),
+            "pending_notice_dropped": self._dropped_notices(credentials),
         }
 
     # -- switches ---------------------------------------------------------
@@ -1708,17 +1725,20 @@ class SupervisionService:
         instance that already left.
         """
 
-        pending = bool(self._pending_notices())
+        pending = len(self._pending_notices())
         delivered = self._finish_rollback_notice(require_standalone=False)
         # One administrator being unreachable must not make a delivery look like
-        # a failure: ``delivered`` reports what this flush achieved, and
-        # ``remaining`` says how many records are still owed.
+        # a failure: ``delivered`` counts what this flush actually delivered (0
+        # when nothing was owed), ``remaining`` how many records are still owed,
+        # and ``dropped`` how many handovers the cap already had to give up on,
+        # so a partial handover is never reported as a silent success.
         remaining = len(self._pending_notices())
         return {
             "ok": True,
             "pending": pending,
-            "delivered": bool(delivered),
+            "delivered": int(delivered),
             "remaining": remaining,
+            "dropped": self._dropped_notices(),
         }
 
     def escape_hatch(
@@ -1726,7 +1746,7 @@ class SupervisionService:
         *,
         reason: str = "",
         actor: str = "local-owner",
-        interactive: bool | None = None,
+        identity: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Leave a managed lock from this machine, with an audit trail.
 
@@ -1734,9 +1754,10 @@ class SupervisionService:
         so a lock can always be released, and it leaves the record the
         administrator would otherwise have to be asked for.
 
-        ``interactive`` is the caller's device-owner authority -- an interactive
-        console session. ``None`` reads it from the OS; an Agent's own process
-        runs inside the service session and is therefore refused.
+        ``identity`` is the caller's device-owner authority -- the owner's own
+        account, in the console session. ``None`` reads it from the operating
+        system; an Agent's own process runs as the service subject and is
+        therefore refused.
         """
 
         text = str(reason or "").strip()[:200]
@@ -1746,7 +1767,7 @@ class SupervisionService:
             # Nothing is locked, so there is nothing for a device owner to release.
             return {"ok": True, "role": role, "changed": False, "audit": None}
         authorised, detail = supervision_guard.owner_authorised(
-            self.store.directory, interactive=interactive
+            self.store.directory, identity=identity
         )
         if not authorised:
             raise SupervisionError(
@@ -1948,15 +1969,41 @@ class SupervisionService:
         def remember(document: ConfigDocument) -> None:
             entry = {"endpoint": endpoint, "token": token}
             notices = [dict(item) for item in (document.get("rollback_notices") or [])]
-            if entry not in notices:
-                notices.append(entry)
-            document["rollback_notices"] = notices[-MAX_ROLLBACK_NOTICES:]
+            # One obligation per administrator: releasing twice towards the same
+            # endpoint is the same handover, so a repeat replaces its own record
+            # instead of consuming a second slot.
+            notices = [item for item in notices if item.get("endpoint") != endpoint]
+            notices.append(entry)
+            if len(notices) > MAX_ROLLBACK_NOTICES:
+                # Never drop an owed notice silently. The oldest stay owed (they
+                # have been waiting longest) and the overflow is counted, so the
+                # operator is told the handover is incomplete instead of the
+                # notice just disappearing.
+                overflow = len(notices) - MAX_ROLLBACK_NOTICES
+                document["rollback_notices_dropped"] = (
+                    int(document.get("rollback_notices_dropped") or 0) + overflow
+                )
+                notices = notices[:MAX_ROLLBACK_NOTICES]
+            document["rollback_notices"] = notices
 
         self.store.update_credentials(remember)
 
+    def _dropped_notices(
+        self, credentials: Mapping[str, Any] | None = None
+    ) -> int:
+        """How many handovers the cap already had to give up on."""
+
+        document = (
+            credentials if credentials is not None else self.store.load_credentials()
+        )
+        try:
+            return int(document.get("rollback_notices_dropped") or 0)
+        except (TypeError, ValueError):  # pragma: no cover - defensive
+            return 0
+
     def _finish_rollback_notice(
         self, *, require_standalone: bool = True, endpoint: str | None = None
-    ) -> bool:
+    ) -> int:
         """Deliver the departure notices this machine still owes administrators.
 
         ``require_standalone`` keeps the pairing path honest: retiring a pairing
@@ -1966,6 +2013,8 @@ class SupervisionService:
 
         Each notice is delivered and forgotten on its own record, so one
         administrator being unreachable never discards another one's notice.
+        Returns how many notices this call actually delivered, so an empty queue
+        reports zero instead of a success nobody earned.
         """
 
         with self._pairing_lock:
@@ -1975,11 +2024,11 @@ class SupervisionService:
                 if endpoint is None or item["endpoint"] == endpoint
             ]
             if not notices:
-                return True
+                return 0
             doc = self._load()
             if require_standalone:
                 if doc["role"] != ROLE_STANDALONE:
-                    return False
+                    return 0
             live = str((doc.get("administrator") or {}).get("endpoint") or "")
         delivered: list[dict[str, str]] = []
         for notice in notices:
@@ -2000,7 +2049,8 @@ class SupervisionService:
             ):
                 delivered.append(notice)
         if not delivered:
-            return False
+            return 0
+        count = len(delivered)
 
         def forget(document: ConfigDocument) -> None:
             remaining = [
@@ -2019,8 +2069,8 @@ class SupervisionService:
             with self._pairing_lock:
                 self.store.update_credentials(forget)
         except (OSError, ValueError, SupervisionError):
-            return False
-        return True
+            return 0
+        return count
 
     def _notify_unpair(self, endpoint: str, token: str) -> bool:
         if not endpoint or not token:

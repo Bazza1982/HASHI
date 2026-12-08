@@ -388,26 +388,58 @@ def capability_for_model(engine: str, provider_engine: str = "") -> str | None:
     return f"model.{locality}" if locality else None
 
 
-def active_engines(runtime: Any) -> tuple[str, str]:
-    """(backend engine, provider engine) as the runtime would use them now."""
+PROVIDER_BACKED_ENGINES = frozenset({"her-v2", "her-v3"})
 
-    engine = str(getattr(getattr(runtime, "config", None), "active_backend", "") or "")
-    manager = getattr(runtime, "backend_manager", None)
+
+def _her_v3_provider(manager: Any) -> str:
     getter = getattr(manager, "get_her_v3_target", None)
+    if not callable(getter):
+        return ""
+    try:
+        target = getter()
+    except (AttributeError, TypeError, ValueError):
+        return ""
+    if target is None:
+        return ""
+    # The inference adapter is ``provider`` on a real ``HERv3ModelTarget``;
+    # legacy targets carried ``engine``.  Reading only ``engine`` left the
+    # adapter empty, so a local Ollama target behind HER was judged as
+    # off-box work and ``model.cloud`` (not ``model.local``) decided it.
+    return str(getattr(target, "provider", "") or getattr(target, "engine", "") or "")
+
+
+def _her_v2_provider(manager: Any) -> str:
+    getter = getattr(manager, "get_her_v2_configuration", None)
+    if not callable(getter):
+        return ""
+    try:
+        configuration = getter()
+    except (AttributeError, TypeError, ValueError):
+        return ""
+    # ``HERv2RuntimeConfiguration.provider`` is the engine that runs the turn.
+    return str(getattr(configuration, "provider", "") or "")
+
+
+def active_engines(runtime: Any) -> tuple[str, str]:
+    """(backend engine, provider engine) as the runtime would use them now.
+
+    Only a Provider-backed backend has a Provider target, so only those read one.
+    Reading the saved HER v3 target for every backend let a target this turn does
+    not use decide the locality: an Ollama turn was judged off-box by a stale
+    HERV3 target, and a cloud backend was let through by a saved local one.
+    """
+
+    engine = (
+        str(getattr(getattr(runtime, "config", None), "active_backend", "") or "")
+        .strip()
+        .lower()
+    )
+    manager = getattr(runtime, "backend_manager", None)
     provider = ""
-    if callable(getter):
-        try:
-            target = getter()
-        except (AttributeError, TypeError, ValueError):
-            target = None
-        if target is not None:
-            # The inference adapter is ``provider`` on a real ``HERv3ModelTarget``;
-            # legacy targets carried ``engine``.  Reading only ``engine`` left the
-            # adapter empty, so a local Ollama target behind HER was judged as
-            # off-box work and ``model.cloud`` (not ``model.local``) decided it.
-            provider = str(
-                getattr(target, "provider", "") or getattr(target, "engine", "") or ""
-            )
+    if engine == "her-v3":
+        provider = _her_v3_provider(manager)
+    elif engine == "her-v2":
+        provider = _her_v2_provider(manager)
     return engine, provider
 
 
