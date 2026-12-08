@@ -310,7 +310,10 @@ Add `"mirror_agentpresence": true` to either reply shape above to mirror the sam
 
 - Both gates must hold: this flag **and** the instance owner's `/agentpresence on` preference. Otherwise nothing is sent and `agentpresence_mirrored` stays `false`.
 - Audio replies post the same bytes to `/v1/voice/speak` with the caption attached as a subtitle; text replies project a final caption. A companion that is not running, unreachable or refusing never changes the Workbench outcome: the call still returns `200` with `"agentpresence_mirrored": false`.
-- The two published Workbench reply shapes carry `"agentpresence_mirrored": true|false`. A non-boolean value is rejected with `400` before anything is published.
+- The two published Workbench reply shapes carry `"agentpresence_mirrored": true|false` plus an `"agentpresence_mirror"` receipt. A non-boolean value is rejected with `400` before anything is published.
+- The receipt never delays the Workbench delivery: the mirror runs off the request and the response waits at most `MIRROR_RECEIPT_WAIT_SECONDS` (0.2 s) for it. A local companion answers in milliseconds, so the usual receipt already says `delivered`; a hung or absent one yields `accepted` / `processing` and the attempt keeps running, so `agentpresence_notify.await_mirror_receipt()` reports the final state afterwards.
+- Receipt states are `skipped` (flag off, owner switch off, or nothing to send), `accepted` and `processing` (in flight), `delivered` (every requested sink accepted), `partial` (one sink accepted, the other refused) and `failed` (no sink accepted). Only `delivered` sets `agentpresence_mirrored: true`, so a rejected caption with an accepted speech is a `partial`, never a success.
+- One attempt is tracked per publication (`caption_id` = `notice:<message_id>`, stable across retries of the same `publication_id`). Replaying a notification therefore reuses the recorded receipt (`"deduplicated": true`) instead of playing the audio twice; only a wholly `failed` attempt is retried, because nothing reached the companion.
 
 ## 5. Communicate with Other HASHI Agents (HChat)
 

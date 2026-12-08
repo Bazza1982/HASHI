@@ -18,6 +18,8 @@ import asyncio
 import hmac
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -360,6 +362,126 @@ class AgentPresenceConnectorAdapter:
         return _receipt(event, endpoint_id, status)
 
 
+# --- owner-requested admin-notice mirror -----------------------------------
+#
+# The mirror is optional, so its receipt must never hold the Workbench delivery
+# for longer than the bounded wait the handler applies.  One attempt is tracked
+# per publication (``caption_id`` derives from the published message id, which
+# is stable across retries of the same ``publication_id``) so a replayed
+# request cannot play the same audio twice.
+MIRROR_ACCEPTED = "accepted"
+MIRROR_PROCESSING = "processing"
+MIRROR_DELIVERED = "delivered"
+MIRROR_PARTIAL = "partial"
+MIRROR_FAILED = "failed"
+MIRROR_SKIPPED = "skipped"
+
+MIRROR_LEDGER_LIMIT = 256
+_MIRROR_LEDGER: dict[str, dict[str, Any]] = {}
+_MIRROR_LEDGER_LOCK = threading.Lock()
+
+
+def _receipt_of(entry: Mapping[str, Any], **extra: Any) -> dict[str, Any]:
+    receipt = {key: value for key, value in entry.items() if key != "event"}
+    receipt.update(extra)
+    return receipt
+
+
+def _record_mirror(
+    caption_id: str,
+    state: str,
+    *,
+    caption: str | None = None,
+    speech: str | None = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Record one attempt state and release the waiter once it is final."""
+    with _MIRROR_LEDGER_LOCK:
+        entry = _MIRROR_LEDGER.get(caption_id)
+        if entry is None:
+            entry = {"caption": "pending", "speech": "pending", "event": threading.Event()}
+            _MIRROR_LEDGER[caption_id] = entry
+        entry["status"] = state
+        if caption is not None:
+            entry["caption"] = caption
+        if speech is not None:
+            entry["speech"] = speech
+        if reason:
+            entry["reason"] = reason
+        entry["updated_at"] = time.time()
+        if state not in (MIRROR_ACCEPTED, MIRROR_PROCESSING):
+            entry["event"].set()
+        overflow = len(_MIRROR_LEDGER) - MIRROR_LEDGER_LIMIT
+        if overflow > 0:
+            for stale in list(_MIRROR_LEDGER)[:overflow]:
+                _MIRROR_LEDGER.pop(stale, None)
+        return _receipt_of(entry)
+
+
+def mirror_receipt(caption_id: str) -> dict[str, Any] | None:
+    """Read the recorded receipt for one publication, or None when unknown."""
+    with _MIRROR_LEDGER_LOCK:
+        entry = _MIRROR_LEDGER.get(str(caption_id))
+        return None if entry is None else _receipt_of(entry)
+
+
+def await_mirror_receipt(caption_id: str, timeout: float) -> dict[str, Any] | None:
+    """Block at most ``timeout`` until the attempt is finished (bounded wait)."""
+    with _MIRROR_LEDGER_LOCK:
+        entry = _MIRROR_LEDGER.get(str(caption_id))
+    if entry is None:
+        return None
+    entry["event"].wait(max(0.0, float(timeout)))
+    return mirror_receipt(caption_id)
+
+
+def start_mirror_notice(
+    caption_key: str,
+    bridge_home: Any,
+    owner_id: Any,
+    **notice: Any,
+) -> dict[str, Any]:
+    """Begin one mirror attempt for this publication and return its receipt.
+
+    Returns ``skipped`` when the owner switch is off, the receipt of the earlier
+    attempt (``deduplicated: true``) when this publication was already mirrored,
+    otherwise ``accepted`` and the attempt runs on a daemon thread.  A previous
+    ``failed`` attempt is retried because nothing reached the companion.
+    """
+    key = str(caption_key)
+    if not mirror_enabled(bridge_home, owner_id):
+        return {"status": MIRROR_SKIPPED, "reason": "disabled"}
+    with _MIRROR_LEDGER_LOCK:
+        prior = _MIRROR_LEDGER.get(key)
+        if prior is not None and prior.get("status") != MIRROR_FAILED:
+            # A replay of the same publication must not play the audio again.
+            return _receipt_of(prior, deduplicated=True)
+    receipt = _record_mirror(key, MIRROR_ACCEPTED)
+    threading.Thread(
+        target=_run_mirror,
+        args=(key, bridge_home, owner_id),
+        kwargs=dict(notice),
+        name="ap-mirror",
+        daemon=True,
+    ).start()
+    return receipt
+
+
+def _run_mirror(caption_key: str, bridge_home: Any, owner_id: Any, **notice: Any) -> None:
+    _record_mirror(caption_key, MIRROR_PROCESSING)
+    try:
+        outcome = mirror_notice(bridge_home, owner_id, **notice)
+    except Exception:  # the worker must never surface an exception
+        outcome = {"status": MIRROR_FAILED, "reason": "mirror_error"}
+    _record_mirror(
+        caption_key,
+        str(outcome.get("status") or MIRROR_FAILED),
+        caption=str(outcome.get("caption") or "pending"),
+        speech=str(outcome.get("speech") or "pending"),
+        reason=str(outcome.get("reason") or ""),
+    )
+
+
 def mirror_notice(
     bridge_home: Any,
     owner_id: Any,
@@ -374,24 +496,26 @@ def mirror_notice(
     route_revision: int,
     audio: bytes | None = None,
     mime_type: str = "",
-) -> bool:
+) -> dict[str, Any]:
     """Mirror one owner-approved admin notice as a caption and optional speech.
 
     Admin notices reach the companion outside the standard Frontend Event
-    route, so this is the one direct caller.  Both sinks stay best effort: an
-    absent companion, a missing token or a refusal returns False and never
-    raises, so the originating notification keeps its own outcome.
+    route, so this is the one direct caller.  Every sink stays best effort and
+    this function never raises; the returned mapping reports each sink
+    separately so a rejected caption with an accepted speech is ``partial``
+    rather than a full success.
     """
     if not mirror_enabled(bridge_home, owner_id):
-        return False
+        return {"status": MIRROR_SKIPPED, "reason": "disabled"}
     body = str(text or "").strip()
     payload = bytes(audio or b"")
     if not body and not payload:
-        return False
+        return {"status": MIRROR_SKIPPED, "reason": "empty"}
     if len(payload) > VOICE_MAX_BYTES:
-        return False
+        return {"status": MIRROR_SKIPPED, "reason": "audio_too_large"}
     producer = "hashi:" + str(instance_id) + ":" + str(agent_id)
     caption: dict[str, Any] | None = None
+    captioned = "not_requested"
     if body:
         caption = {
             "target": {
@@ -412,24 +536,38 @@ def mirror_notice(
         }
         # The caption is the subtitle record: post it even when speech follows,
         # so a companion that drops the audio still shows the text.
-        captioned = _post_json(
-            "/v1/captions/project", {"producer_id": producer, "caption": caption}
+        captioned = (
+            "delivered"
+            if _post_json(
+                "/v1/captions/project", {"producer_id": producer, "caption": caption}
+            )
+            else "failed"
         )
-    else:
-        captioned = False
     if not payload:
-        return captioned
+        status = MIRROR_DELIVERED if captioned == "delivered" else MIRROR_FAILED
+        return {"status": status, "caption": captioned, "speech": "not_requested"}
     headers = (
         {"caption_id": str(caption["caption_id"]), "caption_producer": producer}
         if caption
         else {}
     )
-    return _post(
-        "/v1/voice/speak",
-        data=payload,
-        content_type=str(mime_type or "audio/ogg").strip() or "audio/ogg",
-        **headers,
+    spoken = (
+        "delivered"
+        if _post(
+            "/v1/voice/speak",
+            data=payload,
+            content_type=str(mime_type or "audio/ogg").strip() or "audio/ogg",
+            **headers,
+        )
+        else "failed"
     )
+    if captioned == "delivered" and spoken == "delivered":
+        status = MIRROR_DELIVERED
+    elif "delivered" in (captioned, spoken):
+        status = MIRROR_PARTIAL
+    else:
+        status = MIRROR_FAILED
+    return {"status": status, "caption": captioned, "speech": spoken}
 
 
 __all__ = [
@@ -445,7 +583,10 @@ __all__ = [
     "get_hashi_instance_binding",
     "mirror_enabled",
     "message_received",
+    "await_mirror_receipt",
     "mirror_notice",
+    "mirror_receipt",
+    "start_mirror_notice",
     "token_matches",
     "voice_bytes",
 ]

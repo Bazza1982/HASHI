@@ -1,5 +1,7 @@
+import asyncio
 import base64
 import io
+import threading
 import tempfile
 import wave
 from pathlib import Path
@@ -225,6 +227,92 @@ class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
         self.assertTrue(body["ok"])
         self.assertFalse(body["agentpresence_mirrored"])
         self.assertTrue(body["attachment_id"])
+
+    async def test_a_hung_companion_never_holds_the_workbench_receipt(self):
+        self._enable_mirror(True)
+        gate = threading.Event()
+        blocked = []
+
+        def hung_post_json(path, payload):
+            blocked.append(path)
+            gate.wait(10)
+            return True
+
+        agent_presence_notify._post_json = hung_post_json
+        try:
+            response = await asyncio.wait_for(
+                self._notify(self._audio_payload(mirror_agentpresence=True)),
+                timeout=5.0,
+            )
+            body = await response.json()
+        finally:
+            gate.set()
+
+        # The Workbench delivery is already committed and its receipt no longer
+        # waits for the optional mirror, which is still in flight.
+        self.assertEqual(response.status, 200)
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["attachment_id"])
+        self.assertIn(body["agentpresence_mirror"]["status"], {"accepted", "processing"})
+        self.assertFalse(body["agentpresence_mirrored"])
+        self.assertTrue(blocked)
+        owner = SessionStore.owner_id_for(self.global_config)
+        stored = self.session_store.get_message(
+            body["message_id"], session_id=body["session_id"], owner_id=owner
+        )
+        self.assertIsNotNone(stored)
+
+        # The attempt keeps running and settles once the companion answers.
+        settled = await asyncio.to_thread(
+            agent_presence_notify.await_mirror_receipt,
+            "notice:" + body["message_id"],
+            5.0,
+        )
+        self.assertEqual((settled or {}).get("status"), "delivered")
+
+    async def test_replaying_one_publication_does_not_play_it_twice(self):
+        self._enable_mirror(True)
+        payload = self._audio_payload(mirror_agentpresence=True)
+
+        first = await self._notify(payload)
+        self.assertEqual(first.status, 200)
+        first_body = await first.json()
+        self.assertTrue(first_body["agentpresence_mirrored"])
+
+        second = await self._notify(payload)
+        self.assertEqual(second.status, 200)
+        second_body = await second.json()
+        self.assertEqual(second_body["message_id"], first_body["message_id"])
+        # The replay must not reach the companion a second time.
+        self.assertEqual(
+            [path for path, _payload in self.captions], ["/v1/captions/project"]
+        )
+        self.assertEqual(len(self.spoken), 1)
+        self.assertEqual(second_body["agentpresence_mirror"]["status"], "delivered")
+        self.assertTrue(second_body["agentpresence_mirror"]["deduplicated"])
+        self.assertTrue(second_body["agentpresence_mirrored"])
+
+    async def test_a_rejected_caption_with_accepted_speech_is_partial(self):
+        self._enable_mirror(True)
+
+        def refuse_caption(path, payload):
+            self.captions.append((path, payload))
+            return False
+
+        agent_presence_notify._post_json = refuse_caption
+
+        response = await self._notify(self._audio_payload(mirror_agentpresence=True))
+        self.assertEqual(response.status, 200)
+        body = await response.json()
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["attachment_id"])
+        # A rejected caption with an accepted speech is not a full success.
+        self.assertFalse(body["agentpresence_mirrored"])
+        receipt = body["agentpresence_mirror"]
+        self.assertEqual(receipt["status"], "partial")
+        self.assertEqual(receipt["caption"], "failed")
+        self.assertEqual(receipt["speech"], "delivered")
+        self.assertEqual(len(self.spoken), 1)
 
     async def test_a_non_boolean_flag_is_rejected_before_anything_is_published(self):
         self._enable_mirror(True)
