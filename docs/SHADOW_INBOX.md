@@ -304,6 +304,14 @@ X-Workbench-Token: <workbench_admin_token>
 
 ---
 
+### Optional AgentPresence Mirror (`mirror_agentpresence`)
+
+Add `"mirror_agentpresence": true` to either reply shape above to mirror the same notice to the local **AgentPresence** companion as a caption (and, for audio, as speech). It is off by default and stays best effort:
+
+- Both gates must hold: this flag **and** the instance owner's `/agentpresence on` preference. Otherwise nothing is sent and `agentpresence_mirrored` stays `false`.
+- Audio replies post the same bytes to `/v1/voice/speak` with the caption attached as a subtitle; text replies project a final caption. A companion that is not running, unreachable or refusing never changes the Workbench outcome: the call still returns `200` with `"agentpresence_mirrored": false`.
+- The two published Workbench reply shapes carry `"agentpresence_mirrored": true|false`. A non-boolean value is rejected with `400` before anything is published.
+
 ## 5. Communicate with Other HASHI Agents (HChat)
 
 Use HASHI's existing `tools/hchat_send.py` CLI (with `BRIDGE_HOME` set to the HASHI root and `-B` to avoid writing `.pyc` files into production):

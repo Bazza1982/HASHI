@@ -360,6 +360,78 @@ class AgentPresenceConnectorAdapter:
         return _receipt(event, endpoint_id, status)
 
 
+def mirror_notice(
+    bridge_home: Any,
+    owner_id: Any,
+    *,
+    instance_id: str,
+    agent_id: str,
+    session_id: str,
+    context_generation: int,
+    text: str,
+    caption_id: str,
+    sequence: int,
+    route_revision: int,
+    audio: bytes | None = None,
+    mime_type: str = "",
+) -> bool:
+    """Mirror one owner-approved admin notice as a caption and optional speech.
+
+    Admin notices reach the companion outside the standard Frontend Event
+    route, so this is the one direct caller.  Both sinks stay best effort: an
+    absent companion, a missing token or a refusal returns False and never
+    raises, so the originating notification keeps its own outcome.
+    """
+    if not mirror_enabled(bridge_home, owner_id):
+        return False
+    body = str(text or "").strip()
+    payload = bytes(audio or b"")
+    if not body and not payload:
+        return False
+    if len(payload) > VOICE_MAX_BYTES:
+        return False
+    producer = "hashi:" + str(instance_id) + ":" + str(agent_id)
+    caption: dict[str, Any] | None = None
+    if body:
+        caption = {
+            "target": {
+                "instance_id": str(instance_id),
+                "agent_id": str(agent_id),
+                "session_id": str(session_id),
+                "context_generation": int(context_generation),
+                "route_revision": int(route_revision),
+            },
+            "caption_id": str(caption_id),
+            "sequence": int(sequence),
+            "speaker": "assistant",
+            "text": body,
+            "phase": "preparing" if payload else "final",
+            "source": "voice" if payload else "text",
+            "call_id": "",
+            "speech_id": "",
+        }
+        # The caption is the subtitle record: post it even when speech follows,
+        # so a companion that drops the audio still shows the text.
+        captioned = _post_json(
+            "/v1/captions/project", {"producer_id": producer, "caption": caption}
+        )
+    else:
+        captioned = False
+    if not payload:
+        return captioned
+    headers = (
+        {"caption_id": str(caption["caption_id"]), "caption_producer": producer}
+        if caption
+        else {}
+    )
+    return _post(
+        "/v1/voice/speak",
+        data=payload,
+        content_type=str(mime_type or "audio/ogg").strip() or "audio/ogg",
+        **headers,
+    )
+
+
 __all__ = [
     "BASE_URL_ENV",
     "AgentPresenceConnectorAdapter",
@@ -373,6 +445,7 @@ __all__ = [
     "get_hashi_instance_binding",
     "mirror_enabled",
     "message_received",
+    "mirror_notice",
     "token_matches",
     "voice_bytes",
 ]

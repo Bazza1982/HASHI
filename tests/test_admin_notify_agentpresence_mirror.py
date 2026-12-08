@@ -1,0 +1,238 @@
+import base64
+import io
+import tempfile
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+from aiohttp import web
+from aiohttp.test_utils import AioHTTPTestCase
+
+from orchestrator import agent_presence_notify
+from orchestrator.connector_delivery_preferences import set_connector_preference
+from orchestrator.session_store import SessionStore
+from orchestrator.workbench_api import WorkbenchApiServer
+
+
+def _minimal_wav_bytes() -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 1600)
+    return buf.getvalue()
+
+
+class _FakeRuntime:
+    def __init__(self, name, global_config, session_store):
+        self.name = name
+        self.global_config = global_config
+        self.session_store = session_store
+
+    def _primary_chat_id(self):
+        return 123456
+
+
+class AdminNotifyAgentPresenceMirrorTest(AioHTTPTestCase):
+    """``mirror_agentpresence``: one optional, best-effort companion mirror."""
+
+    async def get_application(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.global_config = SimpleNamespace(
+            bridge_home=self.root,
+            instance_id="MSI-TEST",
+            workbench_port=0,
+            admin_token="test-admin-secret",
+        )
+        self.session_store = SessionStore(self.root / "state" / "sessions.db")
+        self.runtime = _FakeRuntime("agent7", self.global_config, self.session_store)
+        self.owner = SessionStore.owner_id_for(self.global_config)
+
+        self.captions = []
+        self.spoken = []
+
+        def post_json(path, payload):
+            self.captions.append((path, payload))
+            return True
+
+        def post(path, *, data=None, content_type="", caption_id="", caption_producer=""):
+            self.spoken.append((path, data, content_type, caption_id))
+            return True
+
+        self._original_post_json = agent_presence_notify._post_json
+        self._original_post = agent_presence_notify._post
+        agent_presence_notify._post_json = post_json
+        agent_presence_notify._post = post
+
+        server = WorkbenchApiServer.__new__(WorkbenchApiServer)
+        server.global_config = self.global_config
+        server.session_store = self.session_store
+        server.orchestrator = None
+        server._check_admin_auth = (
+            lambda req: req.headers.get("X-Admin-Token") == "test-admin-secret"
+        )
+        server._runtime_map = lambda: {"agent7": self.runtime}
+
+        app = web.Application(client_max_size=16 * 1024 * 1024)
+        app.router.add_post("/api/admin/notify", server.handle_admin_notify)
+        return app
+
+    async def tearDownAsync(self):
+        agent_presence_notify._post_json = self._original_post_json
+        agent_presence_notify._post = self._original_post
+        await super().tearDownAsync()
+        self._tmp.cleanup()
+
+    def _enable_mirror(self, enabled=True):
+        set_connector_preference(self.root, self.owner, "agentpresence", "mirror", enabled)
+
+    async def _notify(self, payload):
+        return await self.client.post(
+            "/api/admin/notify",
+            json=payload,
+            headers={"X-Admin-Token": "test-admin-secret"},
+        )
+
+    def _audio_payload(self, **extra):
+        wav = _minimal_wav_bytes()
+        payload = {
+            "agent": "agent7",
+            "text": "语音播报：夜间构建完成。",
+            "workbench_only": True,
+            "publication_id": "ap-mirror-voice-1",
+            "audio": {
+                "data_base64": base64.b64encode(wav).decode("ascii"),
+                "media_type": "audio/wav",
+                "filename": "nightly.wav",
+            },
+        }
+        payload.update(extra)
+        return payload
+
+    def _text_payload(self, **extra):
+        payload = {
+            "agent": "agent7",
+            "text": "字幕播报：夜间构建完成。",
+            "workbench_only": True,
+            "publication_id": "ap-mirror-text-1",
+        }
+        payload.update(extra)
+        return payload
+
+    async def test_the_default_flag_keeps_every_notification_untouched(self):
+        self._enable_mirror(True)
+
+        audio = await self._notify(self._audio_payload())
+        self.assertEqual(audio.status, 200)
+        audio_body = await audio.json()
+        self.assertFalse(audio_body["agentpresence_mirrored"])
+
+        text = await self._notify(self._text_payload())
+        self.assertEqual(text.status, 200)
+        text_body = await text.json()
+        self.assertFalse(text_body["agentpresence_mirrored"])
+
+        self.assertEqual(self.captions, [])
+        self.assertEqual(self.spoken, [])
+
+    async def test_audio_reaches_the_companion_when_the_owner_enabled_it(self):
+        self._enable_mirror(True)
+
+        response = await self._notify(
+            self._audio_payload(mirror_agentpresence=True)
+        )
+        self.assertEqual(response.status, 200)
+        body = await response.json()
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["agentpresence_mirrored"])
+        # Workbench delivery still produced its own canonical attachment.
+        self.assertTrue(body["attachment_id"])
+
+        self.assertEqual(
+            [path for path, _payload in self.captions], ["/v1/captions/project"]
+        )
+        caption = self.captions[0][1]["caption"]
+        self.assertEqual(caption["text"], "语音播报：夜间构建完成。")
+        self.assertEqual(caption["source"], "voice")
+        self.assertEqual(caption["phase"], "preparing")
+        self.assertEqual(caption["target"]["instance_id"], "MSI-TEST")
+        self.assertEqual(caption["target"]["agent_id"], "agent7")
+        self.assertEqual(caption["target"]["session_id"], body["session_id"])
+
+        self.assertEqual(len(self.spoken), 1)
+        path, data, content_type, caption_id = self.spoken[0]
+        self.assertEqual(path, "/v1/voice/speak")
+        self.assertEqual(content_type, "audio/wav")
+        self.assertEqual(data, _minimal_wav_bytes())
+        self.assertEqual(caption_id, caption["caption_id"])
+
+    async def test_text_reaches_the_companion_as_a_final_caption(self):
+        self._enable_mirror(True)
+
+        response = await self._notify(self._text_payload(mirror_agentpresence=True))
+        self.assertEqual(response.status, 200)
+        body = await response.json()
+        self.assertTrue(body["agentpresence_mirrored"])
+
+        self.assertEqual(len(self.captions), 1)
+        caption = self.captions[0][1]["caption"]
+        self.assertEqual(caption["text"], "字幕播报：夜间构建完成。")
+        self.assertEqual(caption["source"], "text")
+        self.assertEqual(caption["phase"], "final")
+        self.assertEqual(caption["speaker"], "assistant")
+        self.assertEqual(caption["target"]["session_id"], body["session_id"])
+        self.assertEqual(self.spoken, [])
+
+    async def test_the_owner_switch_off_keeps_the_delivery_and_reports_false(self):
+        self._enable_mirror(False)
+
+        response = await self._notify(self._text_payload(mirror_agentpresence=True))
+        self.assertEqual(response.status, 200)
+        body = await response.json()
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["agentpresence_mirrored"])
+        self.assertEqual(self.captions, [])
+        self.assertEqual(self.spoken, [])
+
+        owner = SessionStore.owner_id_for(self.global_config)
+        stored = self.session_store.get_message(
+            body["message_id"], session_id=body["session_id"], owner_id=owner
+        )
+        self.assertIn("字幕播报", stored["content"][0]["text"])
+
+    async def test_an_offline_companion_never_breaks_the_notification(self, ):
+        self._enable_mirror(True)
+
+        def offline(*args, **kwargs):
+            raise OSError("companion is not running")
+
+        # Exercise the real transport failure handling rather than the stub.
+        agent_presence_notify._post_json = self._original_post_json
+        agent_presence_notify._post = self._original_post
+        original_urlopen = agent_presence_notify.urllib.request.urlopen
+        agent_presence_notify.urllib.request.urlopen = offline
+        try:
+            response = await self._notify(
+                self._audio_payload(mirror_agentpresence=True)
+            )
+        finally:
+            agent_presence_notify.urllib.request.urlopen = original_urlopen
+
+        self.assertEqual(response.status, 200)
+        body = await response.json()
+        self.assertTrue(body["ok"])
+        self.assertFalse(body["agentpresence_mirrored"])
+        self.assertTrue(body["attachment_id"])
+
+    async def test_a_non_boolean_flag_is_rejected_before_anything_is_published(self):
+        self._enable_mirror(True)
+
+        response = await self._notify(self._text_payload(mirror_agentpresence="true"))
+        self.assertEqual(response.status, 400)
+        body = await response.json()
+        self.assertFalse(body["ok"])
+        self.assertIn("mirror_agentpresence", body["error"])
+        self.assertEqual(self.captions, [])
+        self.assertEqual(self.spoken, [])
