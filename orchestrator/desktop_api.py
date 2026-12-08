@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from aiohttp import web
 from orchestrator.desktop_contract import SESSION_TTL, MAX_FRAME_BYTES, DesktopError, fields, identifier, preview_options, view_options, validate_input
+from orchestrator.desktop_video import ENGINE_GPU_VIDEO, negotiate_engine
 from orchestrator.desktop_contract import CLIPBOARD_CHUNK_BYTES, MAX_CLIPBOARD_FILE_BYTES, clipboard_image, clipboard_name, clipboard_text
 
 logger = logging.getLogger(__name__)
@@ -161,7 +162,7 @@ class DesktopSessionService:
         raise DesktopError("desktop_target_changed", 409)
 
     async def run(self, owner, body):
-        b = fields(body, {"operation", "client_id", "session_id", "target", "options", "after_frame", "refresh_profile", "engine_mode", "mode", "lease_id", "event"}, {"operation", "client_id"})
+        b = fields(body, {"operation", "client_id", "session_id", "target", "options", "after_frame", "refresh_profile", "engine_mode", "video", "mode", "lease_id", "event"}, {"operation", "client_id"})
         client = identifier(b["client_id"], "client")
         op = b["operation"]
         for key, record in list(self.sessions.items()):
@@ -187,10 +188,17 @@ class DesktopSessionService:
         sid, record = self._record(owner, client, b.get("session_id"))
         mapping = {"previews": "desktop_previews", "frame": "desktop_frame", "control": "desktop_control", "input": "desktop_input", "view": "desktop_view", "close": "desktop_close"}
         if op not in mapping: raise DesktopError("desktop_invalid_operation")
+        frame_engine = None
         if op == "frame":
             args = {"after_frame": str(b.get("after_frame", ""))[:160]}
             if "refresh_profile" in b: args["refresh_profile"] = b["refresh_profile"]
-            if "engine_mode" in b: args["engine_mode"] = str(b["engine_mode"])[:32]
+            if "engine_mode" in b:
+                # Tier 2 is negotiated per request: the forwarded engine is one the
+                # worker can actually serve, and a refusal degrades to tiles with a
+                # reason the viewer can show instead of a blank screen.
+                engine = negotiate_engine(str(b["engine_mode"])[:32], video=b.get("video"))
+                args["engine_mode"] = engine["engine"]
+                if engine["requested"] == ENGINE_GPU_VIDEO: frame_engine = engine
         elif op == "previews": args = preview_options(b.get("options"))
         elif op == "view": args = view_options(b.get("options"))
         elif op == "input": args = {"lease_id": identifier(b.get("lease_id"), "lease"), "event": validate_input(b.get("event"))}
@@ -204,6 +212,8 @@ class DesktopSessionService:
                                                         operation=mapping[op], args=args)
             if op == "previews" and (self.sessions.get(sid) is not record or record.expires <= self.clock()):
                 raise DesktopError("desktop_session_expired", 410)
+            if frame_engine is not None and isinstance(result, dict):
+                result = {**result, "engine": frame_engine}
             return result
         # Input is ordered separately from the frame request. Frames never hold
         # the session's mutation lock or wait behind slow keyboard rendering.

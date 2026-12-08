@@ -27,6 +27,10 @@ FRAME_ENCODING_KEYFRAME = "keyframe"
 FRAME_ENCODING_TILES = "tiles"
 FRAME_ENCODING_UNCHANGED = "unchanged"
 ENGINE_TURBO_TILES = "turbo_tiles"
+#: Tier 2 engine: hardware H.264/HEVC over the same authenticated channel.
+ENGINE_GPU_VIDEO = "gpu_video"
+#: Frame encoding a ``gpu_video`` reply carries (the viewer decodes it).
+FRAME_ENCODING_VIDEO = "video"
 ULTRA_FRAME_BYTES = 256 * 1024
 ULTRA_BYTES_PER_SECOND = 4 * 1024 * 1024
 MAX_TEXT = 4096
