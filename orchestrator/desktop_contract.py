@@ -21,6 +21,12 @@ PREVIEW_INTERVAL = 2.0
 PREVIEW_TTL_MS = 4000
 PIN_FIELDS = ("instance_id", "capability_id", "device_id", "user_session_id", "worker_generation")
 MAX_FRAME_BYTES = 512 * 1024
+
+# Frame wire shapes shared with the Workbench source-side transport.
+FRAME_ENCODING_KEYFRAME = "keyframe"
+FRAME_ENCODING_TILES = "tiles"
+FRAME_ENCODING_UNCHANGED = "unchanged"
+ENGINE_TURBO_TILES = "turbo_tiles"
 ULTRA_FRAME_BYTES = 256 * 1024
 ULTRA_BYTES_PER_SECOND = 4 * 1024 * 1024
 MAX_TEXT = 4096

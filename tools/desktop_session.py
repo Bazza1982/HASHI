@@ -22,6 +22,7 @@ from pathlib import Path
 from orchestrator.desktop_contract import CONTROL_TTL, IDLE_RESET_SECONDS, SESSION_TTL, MAX_FRAME_BYTES, ULTRA_BYTES_PER_SECOND, ULTRA_FRAME_BYTES, DesktopError, fields, frame_interval_seconds, identifier, validate_input, view_options, preview_options, PREVIEW_MAX_BYTES, PREVIEW_INTERVAL, PREVIEW_TTL_MS
 from orchestrator.desktop_contract import CLIPBOARD_UPLOAD_TTL, MAX_CLIPBOARD_FILE_BYTES, clipboard_chunk, clipboard_image, clipboard_name, clipboard_text
 from tools.windows_helper.desktop_capture import fit_size, jpeg_bytes
+from tools.desktop_tiles import frame_plan as tile_frame_plan, pack as tile_pack
 
 
 class SessionState:
@@ -33,11 +34,12 @@ class SessionState:
         self.display_revision = ""
         self.frame_cache = None
         self.frame_history = OrderedDict()
-        self.last_capture = -100.0
         self.last_changed = -100.0
         self.frames = 0
         self.last_profile = None
         self.last_frame_bytes = 0
+        self.tile_frame_id = ""
+        self.tile_view = ""
         self.last_preview = -100.0
         self.last_work_seconds = 0.0
 
@@ -151,7 +153,6 @@ class DesktopController:
             sess.view_revision = self._view_id(session_id, view, rev)
             sess.frame_cache = None
             sess.frame_history.clear()
-            sess.last_capture = -100.0
             return {"view_revision": sess.view_revision}
 
     def _view_id(self, session_id, view, revision):
@@ -227,8 +228,9 @@ class DesktopController:
         if operation == "desktop_previews":
             return self.previews(args, session_id)
         if operation == "desktop_frame":
-            fields(args, {"after_frame", "refresh_profile"})
-            return self.frame(str(args.get("after_frame", "")), session_id, args.get("refresh_profile", "standard"))
+            fields(args, {"after_frame", "refresh_profile", "engine_mode"})
+            return self.frame(str(args.get("after_frame", "")), session_id, args.get("refresh_profile", "standard"),
+                              args.get("engine_mode", "classic"))
         if operation == "desktop_close":
             fields(args, set())
             with self.guard:
@@ -331,7 +333,7 @@ class DesktopController:
         finally:
             self.capture_guard.release()
 
-    def frame(self, after, session_id, refresh_profile="standard"):
+    def frame(self, after, session_id, refresh_profile="standard", engine_mode="classic"):
         frame_interval_seconds(refresh_profile, idle=False)
         if not self.capture_guard.acquire(blocking=False):
             raise DesktopError("desktop_capture_busy", 429)
@@ -343,7 +345,12 @@ class DesktopController:
                 interval = self._frame_interval(sess, refresh_profile, now)
                 cached = sess.frame_cache
                 size_profile_changed = (sess.last_profile == "ultra_smooth") != (refresh_profile == "ultra_smooth")
-                if cached and not size_profile_changed and now-sess.last_capture < interval:
+                turbo = engine_mode == "turbo_tiles"
+                # A cached classic frame cannot stand in for turbo: the viewer is holding a
+                # turbo frame id, so reusing the cache answers with an unmarked JPEG and a
+                # static picture would never switch engines. Turbo always goes through
+                # _tile_payload, which answers a keyframe while the viewer has no baseline.
+                if cached and not size_profile_changed and not turbo and now - cached["captured_at"] < interval:
                     if refresh_profile == "ultra_smooth" and after != cached["meta"]["frame_id"]:
                         raise DesktopError("desktop_capture_busy", 429)
                     return self._project(cached, after, sess, refresh_profile)
@@ -368,6 +375,11 @@ class DesktopController:
             image = self.native.capture(rect, fit_size(rect["width"], rect["height"], view["small"] or refresh_profile == "ultra_smooth"))
             if len(selected) > 1:
                 image = self._mask_unselected(image, rect, display_regions)
+            if turbo:
+                tiled = self._tile_payload(session_id, sess, image, after, capture_at, refresh_profile,
+                                           view_revision, display_ids, rect, display_regions)
+                if tiled is not None:
+                    return tiled
             digest = hashlib.blake2b(image.tobytes(), digest_size=16).hexdigest()
             with self.guard:
                 cached = sess.frame_cache
@@ -383,7 +395,6 @@ class DesktopController:
                     raise DesktopError("desktop_session_expired", 410)
                 if view_revision != sess.view_revision:
                     raise DesktopError("desktop_view_changed", 409)
-                sess.last_capture = capture_at
                 sess.last_profile = refresh_profile
                 sess.last_work_seconds = work_seconds
                 if changed:
@@ -403,10 +414,11 @@ class DesktopController:
                     status = self.native.desktop_state()
                     meta['windows_locked'] = bool(status.get('locked'))
                     meta['secure_desktop'] = bool(status.get('secure_desktop'))
-                sess.frame_history[frame_id] = (sess.last_capture, rect, view_revision, display_regions)
+                sess.frame_history[frame_id] = (capture_at, rect, view_revision, display_regions)
                 sess.frame_history.move_to_end(frame_id)
                 while len(sess.frame_history) > 8: sess.frame_history.popitem(last=False)
-                sess.frame_cache = {"meta": meta, "digest": digest, "data": data, "profile": refresh_profile}
+                sess.frame_cache = {"meta": meta, "digest": digest, "data": data,
+                                    "profile": refresh_profile, "captured_at": capture_at}
                 return self._project(sess.frame_cache, after, sess, refresh_profile)
         finally:
             self.capture_guard.release()
@@ -429,7 +441,7 @@ class DesktopController:
     def _project(self, cached, after, sess, refresh_profile):
         meta = dict(cached["meta"])
         now = self.clock()
-        elapsed = max(0.0, now - sess.last_capture)
+        elapsed = max(0.0, now - cached["captured_at"])
         meta["age_ms"] = round(elapsed * 1000)
         meta["cursor"] = self.native.cursor()
         meta["control_active"] = self.owner is not None
@@ -440,6 +452,116 @@ class DesktopController:
             interval = max(0.0, interval - elapsed)
         meta["next_poll_ms"] = round(interval * 1000)
         return {"meta": meta, "jpeg": None if after == meta["frame_id"] else base64.b64encode(cached["data"]).decode("ascii")}
+
+
+    def _tile_payload(self, session_id, sess, image, after, capture_at, refresh_profile,
+                      view_revision, display_ids, rect, display_regions):
+        """Encode changed tiles for the source-side transport.
+
+        Returns ``{"meta": ..., "patch_body_b64": ...}`` for a frame the viewer
+        can splice, ``{"meta": ...}`` with ``encoding="unchanged"`` when nothing
+        moved (the relay answers it as a 204 so the baseline survives), or
+        ``None`` when the bundle cannot be sent inside the receiver's budget and
+        the classic whole-frame path has to answer instead. Only reached for ``engine_mode=turbo_tiles``; the
+        classic path never calls it, so its behaviour is unchanged.
+
+        The delta baseline is the frame the viewer acknowledged in
+        ``after_frame``: an empty or unknown value (or another view) yields a
+        keyframe, so a viewer that never received the previous frame is not
+        handed a delta it cannot apply. The meta carries the same geometry and
+        identity fields as the classic frame, and the frame id is registered in
+        the session frame history so same-frame input mapping keeps working.
+        Frame dimensions and patch rectangles use the encoded picture (the
+        scaled capture), while ``rect`` stays physical for input mapping.
+        """
+        rgb = image.convert("RGB")
+        size = rgb.size
+        current = rgb.tobytes()
+        # The classic branch re-checks the session and the view right before it
+        # commits (desktop_view_changed). A turbo frame is built from a capture
+        # that can outlive a view switch, so run the same check before this path
+        # touches the frame history or the delta baseline: the picture of the
+        # monitor we left must never be published as the new view's frame.
+        with self.guard:
+            if self.sessions.get(session_id) is not sess:
+                raise DesktopError("desktop_session_expired", 410)
+            if view_revision != sess.view_revision:
+                raise DesktopError("desktop_view_changed", 409)
+            baseline = getattr(sess, "tile_frame_id", "")
+            previous = getattr(sess, "tile_raw", None)
+            # The delta baseline belongs to one view: a different monitor (even of
+            # the same size) or a different crop gives a new view_revision, and its
+            # first frame has to be a keyframe so the viewer never splices old tiles.
+            if (not after or after != baseline or getattr(sess, "tile_size", None) != size
+                    or getattr(sess, "tile_view", "") != view_revision):
+                previous = None
+        kind, rects = tile_frame_plan(previous, current, size[0], size[1])
+        if kind == "unchanged":
+            # Nothing moved while a confirmed baseline exists: report the static
+            # picture instead of dropping out of turbo. The relay turns this into
+            # an ``unchanged`` frame, so the client keeps the baseline frame id and
+            # the next small change is still a delta instead of a keyframe.
+            if not baseline: return None
+            with self.guard:
+                # A capture taken while the view was changing must not resurrect the
+                # frame of the monitor we left, so re-check at commit time as well.
+                if self.sessions.get(session_id) is not sess:
+                    raise DesktopError("desktop_session_expired", 410)
+                if view_revision != sess.view_revision:
+                    raise DesktopError("desktop_view_changed", 409)
+                # A still picture keeps its confirmed frame id, so the input path has
+                # to keep seeing that frame as fresh: refresh the history record, not
+                # only the capture clock, or a click three seconds into a static
+                # picture is refused as desktop_stale_frame.
+                sess.frame_history[baseline] = (capture_at, rect, view_revision, display_regions)
+                sess.frame_history.move_to_end(baseline)
+                while len(sess.frame_history) > 8: sess.frame_history.popitem(last=False)
+                sess.frame_cache = None
+                sess.last_profile = refresh_profile
+                sess.last_frame_bytes = 0
+            return {"meta": {"protocol_version": 1, "frame_id": baseline,
+                             "view_revision": view_revision, "display_revision": sess.display_revision,
+                             "display_ids": display_ids, "width": size[0], "height": size[1],
+                             "rect": rect, "encoding": "unchanged", "patches": [],
+                             "payload_length": 0, "age_ms": round((self.clock() - capture_at) * 1000)}}
+        body, entries = tile_pack(rgb, rects, lambda part: jpeg_bytes(part, max_bytes=MAX_FRAME_BYTES))
+        if entries and len(body) > MAX_FRAME_BYTES and kind == "tiles":
+            # The receiver caps the whole binary frame, not one JPEG: a bundle of
+            # many tiles can respect the per-tile limit and still be refused. One
+            # JPEG of the picture always fits that budget, so send a keyframe.
+            kind, rects = tile_frame_plan(None, current, size[0], size[1])
+            body, entries = tile_pack(rgb, rects, lambda part: jpeg_bytes(part, max_bytes=MAX_FRAME_BYTES))
+        if not entries or len(body) > MAX_FRAME_BYTES: return None
+        # Only a frame that is known to be sendable becomes the baseline the next
+        # frame is diffed against.
+        with self.guard:
+            # Encoding the tiles takes long enough for a monitor switch to land, and a
+            # capture of the monitor we left must never be published as the new view's
+            # frame. Re-run the session and view check the classic branch performs
+            # right before it commits, then write the baseline and the history.
+            if self.sessions.get(session_id) is not sess:
+                raise DesktopError("desktop_session_expired", 410)
+            if view_revision != sess.view_revision:
+                raise DesktopError("desktop_view_changed", 409)
+            sess.tile_raw, sess.tile_size = current, size
+            sess.frames += 1
+            frame_id = f"frame-{view_revision}-{sess.frames}"
+            meta = {"protocol_version": 1, "frame_id": frame_id,
+                    "view_revision": view_revision, "display_revision": sess.display_revision,
+                    "display_ids": display_ids, "width": size[0], "height": size[1],
+                    "rect": rect, "encoding": kind, "patches": entries,
+                    "payload_length": len(body), "age_ms": round((self.clock() - capture_at) * 1000)}
+            # A Classic fallback must capture its own first frame and publish
+            # a new frame ID. Discard the JPEG from before Turbo took over.
+            sess.frame_cache = None
+            sess.last_profile = refresh_profile
+            sess.last_frame_bytes = len(body) if after != frame_id else 0
+            sess.tile_frame_id = frame_id
+            sess.tile_view = view_revision
+            sess.frame_history[frame_id] = (capture_at, rect, view_revision, display_regions)
+            sess.frame_history.move_to_end(frame_id)
+            while len(sess.frame_history) > 8: sess.frame_history.popitem(last=False)
+        return {"meta": meta, "patch_body_b64": base64.b64encode(body).decode("ascii")}
 
     def _frame_interval(self, sess, profile, now):
         inactive = now - max(sess.last_changed, self.last_input)
