@@ -279,8 +279,14 @@ file as the recorded history of that write.
 ### Call default repair follows only bootstrapped values
 
 A default derived at read time repairs a declaration that was bootstrapped without
-a usable catalogue: no `tts` slot, or still the built-in `openrouter-gemini-tts`.
-An explicit instance `default_profile.tts` is administrator configuration, so when
-its service leaves the catalogue a new Call reports `call_target_unavailable` (409)
-instead of silently speaking through a service nobody chose. Saving one Agent's
-profile writes the revision document, so a derived default is never persisted.
+a usable catalogue: no `tts` slot, or still exactly the slot the bootstrap writes
+(`openrouter-gemini-tts` with voice `Achernar` and no options). A different voice or
+options on the same provider is an administrator's choice, so when its service
+leaves the catalogue a new Call reports `call_target_unavailable` (409) instead of
+silently speaking through a service nobody chose.
+
+Saving one Agent's profile reads the declaration twice: once to validate the
+revision the form carries, once to write the revision document rather than the
+read-time projection. A write that lands between the two reads invalidates the
+validated revision, so the save fails `call_configuration_changed` (409) instead of
+overwriting the concurrent change.

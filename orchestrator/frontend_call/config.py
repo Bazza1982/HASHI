@@ -269,7 +269,7 @@ class CallConfig:
         rather than silently speaking through a service nobody chose.
         """
 
-        from .defaults import BUILTIN_TTS_TARGET, default_tts_slot
+        from .defaults import BUILTIN_TTS_TARGET, BUILTIN_TTS_VOICE, default_tts_slot
 
         default = doc.get("default_profile")
         if not isinstance(default, dict):
@@ -280,7 +280,14 @@ class CallConfig:
         if isinstance(slot, dict):
             if slot.get("target_id") in targets:
                 return doc
-            if slot.get("target_id") != BUILTIN_TTS_TARGET:
+            # Only the exact slot the bootstrap writes proves the default is
+            # ours: an administrator who picked the same provider with another
+            # voice or options is configuration, not a bootstrap remnant.
+            if (
+                slot.get("target_id") != BUILTIN_TTS_TARGET
+                or slot.get("voice_id") != BUILTIN_TTS_VOICE
+                or (slot.get("options") or {})
+            ):
                 return doc
 
         replacement = default_tts_slot(
@@ -607,7 +614,7 @@ class CallConfig:
         return profile, selected, catalog
 
     def save(self, owner, agent, revision, profile):
-        _doc, targets, _catalog, effective_revision = self._read_bundle()
+        first, targets, _catalog, effective_revision = self._read_bundle()
         if revision != effective_revision:
             raise CallError("call_configuration_changed", 409)
         profile = self.validate_profile(profile, targets)
@@ -620,6 +627,12 @@ class CallConfig:
             raise CallError("call_not_configured", 503) from exc
         except Exception as exc:
             raise CallError("call_configuration_invalid", 503) from exc
+        # The caller validated the document revision of the first read. A write
+        # that landed between the two reads invalidates it; accepting the
+        # second read would validate a revision nobody sent and let a stale
+        # form overwrite the concurrent save.
+        if doc.revision != first.revision:
+            raise CallError("call_configuration_changed", 409)
         profiles = doc.setdefault("profiles", {})
         if len(profiles) >= 200 and digest([owner, agent]) not in profiles:
             raise CallError("call_profile_limit", 429)

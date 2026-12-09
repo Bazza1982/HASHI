@@ -10,6 +10,9 @@ _VOICE_STYLES = {name: style for name, (_gender, style) in GEMINI_VOICES.items()
 # The cloud target a declaration bootstrapped without a catalogue names; the
 # read-time repair only follows the instance catalogue away from this value.
 BUILTIN_TTS_TARGET = "openrouter-gemini-tts"
+# The voice a bootstrap pairs with that target: the read-time repair only
+# follows the catalogue while the slot is still exactly this one.
+BUILTIN_TTS_VOICE = "Achernar"
 
 
 def default_tts_slot(candidates):
@@ -72,7 +75,7 @@ def default_call_configuration(*, voice_catalog=None):
         )
         tts_profile = {
             "target_id": BUILTIN_TTS_TARGET,
-            "voice_id": "Achernar",
+            "voice_id": BUILTIN_TTS_VOICE,
             "options": {},
         }
     else:

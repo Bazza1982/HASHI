@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 from pathlib import Path
 
 import pytest
@@ -914,3 +915,128 @@ def test_saving_one_agent_profile_leaves_the_instance_default_alone(tmp_path):
     written = json.loads(declaration_path.read_text(encoding="utf-8"))
     assert written["default_profile"] == bootstrapped
     assert written["profiles"]
+
+def test_a_concurrent_save_between_the_reads_is_refused(tmp_path, monkeypatch):
+    """The write is checked against the revision this save validated."""
+
+    from orchestrator.frontend_call import config as config_module
+    from orchestrator.frontend_call.contract import CallError, digest
+    from orchestrator.frontend_call.routes import register_call_api
+
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    (bridge_home / "media").mkdir(parents=True)
+    code_root.mkdir()
+    _write_catalog(
+        bridge_home / "voice_catalog.json",
+        _catalog_with_every_builtin_disabled(
+            _lan_service("lan-kokoro", "zf_001"),
+            _lan_service("lan-alt", "af_001"),
+            voices=[
+                _lan_voice("lan-kokoro", "lan_one"),
+                _lan_voice("lan-alt", "alt_one"),
+            ],
+        ),
+    )
+    register_call_api(_call_api(bridge_home, code_root))
+
+    declaration_path = bridge_home / "call_profiles.json"
+    config = _call_config(bridge_home, code_root)
+    _doc, _targets, _catalog, revision = config._read_bundle()
+
+    real_read = config_module.read_config_json
+    real_write = config_module.write_config_json
+    seen = {"reads": 0}
+
+    def racing_read(path):
+        # Read #1 validates the caller's revision. The second read inside
+        # save() is exactly where a concurrent save of the same Agent lands.
+        document = real_read(path)
+        seen["reads"] += 1
+        if seen["reads"] == 2:
+            # Build the racing write from the file itself, not from the
+            # ConfigDocument wrapper (it is not JSON-serialisable).
+            concurrent = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+            concurrent.setdefault("profiles", {})[digest(["owner", "agent"])] = {
+                "stt": {"target_id": "openrouter-whisper", "options": {}},
+                "tts": {
+                    "target_id": "lan-alt",
+                    "voice_id": "alt_one",
+                    "options": {},
+                },
+                "vision": {"target_id": "openrouter-gemini-vision", "options": {}},
+            }
+            real_write(path, concurrent, expected_revision=document.revision)
+            document = real_read(path)
+        return document
+
+    monkeypatch.setattr(config_module, "read_config_json", racing_read)
+
+    with pytest.raises(CallError) as excinfo:
+        config.save(
+            "owner",
+            "agent",
+            revision,
+            {
+                "stt": {"target_id": "openrouter-whisper", "options": {}},
+                "tts": {
+                    "target_id": "lan-kokoro",
+                    "voice_id": "lan_one",
+                    "options": {},
+                },
+                "vision": {"target_id": "openrouter-gemini-vision", "options": {}},
+            },
+        )
+
+    assert excinfo.value.code == "call_configuration_changed"
+    assert excinfo.value.status == 409
+    # The concurrent selection is the one that survives.
+    written = json.loads(declaration_path.read_text(encoding="utf-8"))
+    shared = written["profiles"][digest(["owner", "agent"])]
+    assert shared["tts"]["target_id"] == "lan-alt"
+
+
+def test_a_chosen_openrouter_voice_does_not_follow_the_catalogue(tmp_path):
+    """Only the exact bootstrapped slot is repaired from the catalogue."""
+
+    from orchestrator.frontend_call.contract import CallError
+    from orchestrator.frontend_call.routes import register_call_api
+
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    (bridge_home / "media").mkdir(parents=True)
+    code_root.mkdir()
+    (bridge_home / "voice_catalog.json").write_text("{ not json", encoding="utf-8")
+    register_call_api(_call_api(bridge_home, code_root))
+
+    declaration_path = bridge_home / "call_profiles.json"
+    document = json.loads(declaration_path.read_text(encoding="utf-8"))
+    bootstrapped = document["default_profile"]["tts"]
+    assert bootstrapped["target_id"] == "openrouter-gemini-tts"
+    assert bootstrapped["voice_id"] == "Achernar"
+    # The administrator picks another OpenRouter voice of the same target.
+    document["default_profile"]["tts"] = {
+        "target_id": "openrouter-gemini-tts",
+        "voice_id": "Sulafat",
+        "options": {},
+    }
+    declaration_path.write_text(
+        json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    _write_catalog(
+        bridge_home / "voice_catalog.json",
+        _catalog_with_every_builtin_disabled(
+            _lan_service("lan-kokoro", "zf_001"),
+            voices=[_lan_voice("lan-kokoro", "lan_one")],
+        ),
+    )
+    config = _call_config(bridge_home, code_root)
+
+    with pytest.raises(CallError) as excinfo:
+        config.context("owner", "agent")
+    assert excinfo.value.code == "call_target_unavailable"
+    assert excinfo.value.status == 409
+
+    written = json.loads(declaration_path.read_text(encoding="utf-8"))
+    assert written["default_profile"]["tts"]["voice_id"] == "Sulafat"
