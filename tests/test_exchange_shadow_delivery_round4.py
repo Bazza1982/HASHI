@@ -132,6 +132,7 @@ def test_background_scheduling_is_bounded_and_drops_queued_work_on_shutdown():
     fake = SimpleNamespace(
         _schedule_acked_slot=lambda **kw: _slot(fake, **kw),
         _stop_event=asyncio.Event(),
+        _run_generation=0,
     )
 
     async def _drive():

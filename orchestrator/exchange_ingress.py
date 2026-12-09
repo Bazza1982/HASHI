@@ -17,7 +17,11 @@ from typing import Any
 from datetime import datetime, timedelta, timezone
 
 from orchestrator.exchange_config import ExchangeConfig, load_exchange_config
-from orchestrator.exchange_shadow import deliver_shadow_inbox, shadow_inbox_dir
+from orchestrator.exchange_shadow import (
+    ShadowInboxOffline,
+    deliver_shadow_inbox,
+    shadow_inbox_dir,
+)
 from orchestrator.message_context import (
     CONNECTOR_EVIDENCE_METADATA_KEY,
     seal_connector_evidence,
@@ -1182,13 +1186,22 @@ class ExchangeIngressService:
             prompt = render_exchange_hchat_prompt(record.delivery)
             # A Shadow agent has no runtime: its durable destination is its own
             # inbox, so commit the delivery there instead of demanding a Worker.
-            shadow_message = await self._storage_call(
-                deliver_shadow_inbox,
-                self.hashi_root,
-                record.delivery,
-                prompt,
-                identity=record.inbox_key,
-            )
+            try:
+                shadow_message = await self._storage_call(
+                    deliver_shadow_inbox,
+                    self.hashi_root,
+                    record.delivery,
+                    prompt,
+                    identity=record.inbox_key,
+                )
+            except ShadowInboxOffline as exc:
+                # The watcher is not running.  Raise the retryable ingress
+                # error so the record is released back to ``accepted`` and the
+                # recovery loop retries it; scheduling it as if a Worker had
+                # taken it would report ``scheduled`` with no inbox file.
+                raise ExchangeIngressUnavailable(
+                    "Shadow inbox watcher is offline: " + str(exc.reason)
+                ) from exc
             if shadow_message is not None:
                 return await self._storage_call(
                     self.inbox.mark_scheduled,

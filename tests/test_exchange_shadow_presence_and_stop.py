@@ -18,6 +18,8 @@ import asyncio
 import hashlib
 import json
 import os
+
+import pytest
 import types
 import unittest
 from datetime import datetime, timezone
@@ -25,6 +27,7 @@ from pathlib import Path
 
 from adapters.shadow_inbox import _safe_id
 from orchestrator.exchange_shadow import (
+    ShadowInboxOffline,
     deliver_shadow_inbox,
     presence_online,
     shadow_inbox_dir,
@@ -83,9 +86,9 @@ def _delivered_name(identity: str) -> str:
 def test_an_inbox_without_a_presence_marker_is_not_written(tmp_path: Path) -> None:
     root = _root_with_workspace(tmp_path)
 
-    name = deliver_shadow_inbox(root, DELIVERY, "hello", identity="inbox-key-1")
+    with pytest.raises(ShadowInboxOffline):
+        deliver_shadow_inbox(root, DELIVERY, "hello", identity="inbox-key-1")
 
-    assert name is None
     inbox = shadow_inbox_dir(root, "angie")
     assert inbox is not None
     assert not list(inbox.glob("message_*.md"))
@@ -96,9 +99,9 @@ def test_a_stale_presence_marker_is_not_written(tmp_path: Path) -> None:
     inbox = shadow_inbox_dir(root, "angie")
     _write_presence(inbox, age_s=600.0)  # ttl for "listening" is 45s
 
-    name = deliver_shadow_inbox(root, DELIVERY, "hello", identity="inbox-key-1")
+    with pytest.raises(ShadowInboxOffline):
+        deliver_shadow_inbox(root, DELIVERY, "hello", identity="inbox-key-1")
 
-    assert name is None
     assert not list(inbox.glob("message_*.md"))
 
 
@@ -162,7 +165,11 @@ class _AsyncCases(unittest.IsolatedAsyncioTestCase):
             started.append(prompt)
             return 200, {"ok": True}
 
-        fake = types.SimpleNamespace(_post_ingress=post, _stop_event=asyncio.Event())
+        fake = types.SimpleNamespace(
+        _post_ingress=post,
+        _stop_event=asyncio.Event(),
+        _run_generation=0,
+    )
         fake._schedule_acked_slot = lambda **kw: ET.ExchangeTransport._schedule_acked_slot(
             fake, **kw
         )

@@ -41,6 +41,23 @@ __all__ = ["deliver_shadow_inbox", "shadow_inbox_dir"]
 LOG = logging.getLogger(__name__)
 
 
+
+class ShadowInboxOffline(RuntimeError):
+    """The recipient is a Shadow agent whose inbox watcher is not running.
+
+    ``deliver_shadow_inbox`` used to answer ``None`` for this case as well as
+    for "not a Shadow agent", so the caller continued into ordinary runtime
+    scheduling and reported the delivery ``scheduled`` although no inbox file
+    existed and no process would ever read it.  Offline is a recoverable
+    condition: the caller must leave the record ``accepted`` so the recovery
+    loop retries it once the watcher is back.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason or "offline")
+        self.reason = reason or "offline"
+
+
 def _shadow_row(hashi_root: Path | str, agent_id: str) -> Mapping[str, Any] | None:
     try:
         document = read_config_json(Path(hashi_root) / "agents.json")
@@ -129,7 +146,8 @@ def deliver_shadow_inbox(
     """Write one Exchange delivery into the recipient's Shadow inbox.
 
     Returns the file name that now holds the delivery, or ``None`` when the
-    recipient is not a Shadow agent.  Re-scheduling the same delivery (the
+    recipient is not a Shadow agent.  Raises :class:`ShadowInboxOffline` when the
+    recipient is a Shadow agent whose watcher is not running.  Re-scheduling the same delivery (the
     recovery loop retries it) returns the existing file instead of a second one.
 
     ``identity`` is the durable inbox record's own key when the caller knows
@@ -168,7 +186,7 @@ def deliver_shadow_inbox(
         LOG.warning(
             "Shadow inbox delivery for agent=%s deferred: %s", agent_id, reason
         )
-        return None
+        raise ShadowInboxOffline(reason)
 
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%d_%H%M%S_%f")

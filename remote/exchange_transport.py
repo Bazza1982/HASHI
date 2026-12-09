@@ -116,6 +116,11 @@ class ExchangeTransport:
         )
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
+        # Schedule tasks belong to one run: ``start()`` bumps this counter so
+        # a waiter queued before a stop cannot resume on the next run, even
+        # though the same ``_stop_event`` is cleared again.
+        self._run_generation = 0
+        self._schedule_tasks: set = set()
         self._ready_event = asyncio.Event()
         # The socket whose hello/welcome/publish handshake actually completed.
         # Readiness has to belong to that socket: a freshly opened one becomes
@@ -165,6 +170,7 @@ class ExchangeTransport:
         # Resolve once before backgrounding so an enabled-but-broken
         # credential reference fails closed and is visible at startup.
         load_exchange_credential(self.hashi_root, config)
+        self._run_generation += 1
         self._stop_event.clear()
         self._task = asyncio.create_task(
             self._run_forever(),
@@ -174,6 +180,12 @@ class ExchangeTransport:
     async def stop(self) -> None:
         self._stop_event.set()
         self._ready_event.clear()
+        # Reclaim the scheduling tasks this run spawned.  A waiter still
+        # queued on the slot semaphore would otherwise resume after a later
+        # start(); the inbox rows stay durable and recovery retries them.
+        for pending in list(self._schedule_tasks):
+            pending.cancel()
+        self._schedule_tasks.clear()
         ws = self._ws
         if ws is not None and not ws.closed:
             await ws.close()
@@ -650,25 +662,36 @@ class ExchangeTransport:
         # durable and ACKed at this point, so a slow (or hung) schedule answer
         # must not delay the accept and ACK of the next delivery queued on this
         # same connection; Workbench owns recovery for an ACKed-unscheduled row.
+        generation = self._run_generation
         task = asyncio.create_task(
-            self._schedule_acked(prompt=prompt, evidence=evidence)
+            self._schedule_acked(
+                prompt=prompt,
+                evidence=evidence,
+                generation=generation,
+            )
         )
         _SCHEDULE_TASKS.add(task)
+        self._schedule_tasks.add(task)
         task.add_done_callback(_SCHEDULE_TASKS.discard)
+        task.add_done_callback(self._schedule_tasks.discard)
 
     async def _schedule_acked(
         self,
         *,
         prompt: str,
         evidence: Mapping[str, Any],
+        generation: int | None = None,
     ) -> None:
         # A task queued on the slot semaphore must not start work after the
         # transport was stopped: the row is durable and ACKed, so leaving it
         # ``accepted`` is correct and recovery will retry it on the next run.
-        if self._stop_event.is_set():
+        # The run generation separates a real stop from a later start(), which
+        # clears the same event; the flag alone would let stale waiters resume.
+        wanted = self._run_generation if generation is None else generation
+        if self._stop_event.is_set() or wanted != self._run_generation:
             return
         async with _schedule_slots():
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or wanted != self._run_generation:
                 return
             await self._schedule_acked_slot(prompt=prompt, evidence=evidence)
 
