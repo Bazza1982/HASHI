@@ -45,6 +45,12 @@ EXCHANGE_INGRESS_CLAIMS_VERSION = 1
 EXCHANGE_SOURCE = "hchat-exchange"
 SCHEDULING_LEASE_SECONDS = 30.0
 INBOX_DEDUP_RETENTION_SECONDS = 30 * 24 * 60 * 60
+_NEXT_INBOX_ORDER = """
+    MAX(
+        COALESCE((SELECT MAX(acceptance_order) FROM exchange_inbox), 0),
+        COALESCE((SELECT MAX(retry_order) FROM exchange_inbox), 0)
+    ) + 1
+"""
 
 
 logger = logging.getLogger(__name__)
@@ -300,9 +306,15 @@ class ExchangeInbox:
                 connection.execute(
                     "ALTER TABLE exchange_inbox ADD COLUMN acceptance_order INTEGER"
                 )
+            if "retry_order" not in columns:
+                connection.execute("ALTER TABLE exchange_inbox ADD COLUMN retry_order INTEGER")
+                connection.execute("DROP TRIGGER IF EXISTS exchange_inbox_assign_acceptance_order")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS exchange_inbox_retry_order ON exchange_inbox(retry_order)"
+            )
             # Keep the legacy committed insertion order; wall time can tie or regress.
             last_order = int(connection.execute(
-                "SELECT COALESCE(MAX(acceptance_order), 0) FROM exchange_inbox"
+                f"SELECT ({_NEXT_INBOX_ORDER}) - 1"
             ).fetchone()[0])
             legacy = connection.execute(
                 "SELECT inbox_key FROM exchange_inbox WHERE acceptance_order IS NULL ORDER BY rowid"
@@ -317,13 +329,12 @@ class ExchangeInbox:
             )
             # Assign in the INSERT transaction, including in-flight legacy writers.
             connection.execute(
-                """
+                f"""
                 CREATE TRIGGER IF NOT EXISTS exchange_inbox_assign_acceptance_order
                 AFTER INSERT ON exchange_inbox WHEN NEW.acceptance_order IS NULL
                 BEGIN
                     UPDATE exchange_inbox
-                    SET acceptance_order=(SELECT COALESCE(MAX(acceptance_order), 0) + 1
-                                          FROM exchange_inbox)
+                    SET acceptance_order=({_NEXT_INBOX_ORDER})
                     WHERE inbox_key=NEW.inbox_key;
                 END
                 """
@@ -483,12 +494,13 @@ class ExchangeInbox:
         return self._record(row)
 
     def release(self, inbox_key: str, *, claimed_at: float | None = None) -> None:
+        """Release this claim to the tail of the durable recovery order."""
         now = time.time()
         with self._lock, self._connection() as connection:
             connection.execute(
-                """
+                f"""
                 UPDATE exchange_inbox
-                SET state='accepted', updated_at=?
+                SET state='accepted', updated_at=?, retry_order=({_NEXT_INBOX_ORDER})
                 WHERE inbox_key=? AND state='scheduling'
                     AND (? IS NULL OR updated_at=?)
                 """,
@@ -710,7 +722,7 @@ class ExchangeInbox:
                 SELECT * FROM exchange_inbox
                 WHERE state='accepted'
                    OR (state='scheduling' AND (? OR updated_at <= ?))
-                ORDER BY acceptance_order
+                ORDER BY COALESCE(retry_order, acceptance_order), acceptance_order
                 LIMIT ?
                 """,
                 (

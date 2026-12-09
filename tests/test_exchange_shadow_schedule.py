@@ -16,13 +16,18 @@ import json
 import time
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 from orchestrator.exchange_ingress import (
+    ExchangeInbox,
     ExchangeIngressService,
     ExchangeIngressUnavailable,
 )
 from orchestrator.exchange_shadow import deliver_shadow_inbox
 from orchestrator.session_store import SessionStore
+from orchestrator.workbench_api import WorkbenchApiServer
+from remote.exchange_transport import ExchangeTransport, SCHEDULE_CONCURRENCY
 from tests.test_exchange_ingress import _configure, _delivery, _evidence
 
 
@@ -149,3 +154,107 @@ def test_an_agent_with_a_runtime_backend_keeps_the_existing_rejection(tmp_path):
         asyncio.run(service.schedule(evidence=evidence, prompt=prompt))
 
     assert not (tmp_path / "workspaces").exists()
+
+
+def _exchange_api(service):
+    api = WorkbenchApiServer.__new__(WorkbenchApiServer)
+    api._exchange_ingress = service
+    return api
+
+
+async def test_default_recovery_batch_rotates_past_a_full_batch_of_offline_shadows(tmp_path):
+    service, _, _, _, _, online = _shadow_ingress(tmp_path)
+    offline = tmp_path / "workspaces" / "offline" / "inbox"
+    config = tmp_path / "agents.json"
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["agents"].append({
+        **document["agents"][0], "name": "offline", "extra": {"inbox_dir": str(offline)},
+    })
+    document["exchange"]["published_agents"].append("offline")
+    config.write_text(json.dumps(document), encoding="utf-8")
+    api = _exchange_api(service)
+    app = web.Application()
+    app.router.add_post("/api/bridge/exchange/accept", api.handle_exchange_accept)
+
+    async with TestClient(TestServer(app)) as client:
+        for index in range(101):
+            delivery = _delivery()
+            delivery.update(message_id=f"message_{index}", delivery_id=f"delivery_{index}")
+            if index < 100:
+                delivery["recipient"].update(agent_id="offline", address="offline@server.barry")
+            prompt, evidence = _evidence(tmp_path, delivery)
+            response = await client.post("/api/bridge/exchange/accept", json={
+                "prompt": prompt, "connector_evidence": evidence,
+            })
+            assert response.status == 200, await response.text()
+            last_key = (await response.json())["inbox_key"]
+
+    assert await service.recover_pending() == []
+    assert service.inbox.get(last_key).state == "accepted"
+    service.inbox = ExchangeInbox(service.inbox.path)
+    assert [record.inbox_key for record in await service.recover_pending()] == [last_key]
+    assert service.inbox.get(last_key).state == "scheduled"
+    assert len(list(online.glob("message_*.md"))) == 1
+    assert not list(offline.glob("message_*.md"))
+
+    _listen(offline)
+    assert len(await service.recover_pending()) == 100
+    assert await service.recover_pending() == []
+    assert len(list(offline.glob("message_*.md"))) == 100
+    assert len(list(online.glob("message_*.md"))) == 1
+
+
+async def test_saturated_transport_acks_every_durable_row_without_parking_schedule_tasks(tmp_path):
+    service, _, _, _, _, inbox = _shadow_ingress(tmp_path)
+    api = _exchange_api(service)
+    app = web.Application()
+    app.router.add_post("/api/bridge/exchange/accept", api.handle_exchange_accept)
+    release = asyncio.Event()
+    saturated = asyncio.Event()
+    requests = 0
+
+    async def hold_schedule(request):
+        nonlocal requests
+        requests += 1
+        if requests == SCHEDULE_CONCURRENCY:
+            saturated.set()
+        await release.wait()
+        return await api.handle_exchange_schedule(request)
+
+    app.router.add_post("/api/bridge/exchange/schedule", hold_schedule)
+    async with TestClient(TestServer(app)) as client:
+        transport = ExchangeTransport(
+            hashi_root=tmp_path, instance_info={"instance_id": "HASHI2"},
+            workbench_port=client.server.port,
+        )
+        transport._welcome = {"epoch": "epoch_1", "actor_id": "actor_barry", "instance_address": "server.barry"}
+        acks = []
+
+        async def send_frame(_ws, frame):
+            acks.append(frame)
+
+        transport._send_frame = send_frame
+        try:
+            for index in range(24):
+                delivery = _delivery()
+                delivery.update(message_id=f"message_{index}", delivery_id=f"delivery_{index}")
+                await asyncio.wait_for(transport._accept_ack_schedule(None, delivery), timeout=3)
+            await asyncio.wait_for(saturated.wait(), timeout=3)
+            assert [(ack["message_id"], ack["status"]) for ack in acks] == [
+                (f"message_{index}", "delivered") for index in range(24)
+            ]
+            assert len(service.inbox.pending()) == 24
+            assert len(transport._schedule_tasks) == SCHEDULE_CONCURRENCY
+            release.set()
+            await asyncio.gather(*transport._schedule_tasks)
+        finally:
+            release.set()
+            tasks = tuple(transport._schedule_tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert requests == SCHEDULE_CONCURRENCY
+    assert len(await service.recover_pending()) == 24 - SCHEDULE_CONCURRENCY
+    assert service.inbox.pending() == []
+    assert len(list(inbox.glob("message_*.md"))) == 24

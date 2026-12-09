@@ -60,9 +60,8 @@ logger = logging.getLogger(__name__)
 WSS_HEARTBEAT_SECONDS = 25
 # Grace granted to callers that arrive during a 1006 reconnect.
 RECONNECT_GRACE_SECONDS = 5.0
-# ACK stays prompt, but a slow PAO must not open one unbounded HTTP request
-# per message.  Work above the cap waits for a slot and, if the process
-# stops first, stays in `accepted` for the periodic recovery loop.
+# Keep the number of detached tasks bounded as well as their HTTP requests.
+# Work above the cap stays in `accepted` for the periodic recovery loop.
 SCHEDULE_CONCURRENCY = 4
 # The accept call is one cheap transaction; the schedule call walks several
 # serialised storage transactions and each one may have to wait out a SQLite
@@ -78,7 +77,7 @@ _SCHEDULE_SLOTS: asyncio.Semaphore | None = None
 
 
 def _schedule_slots() -> asyncio.Semaphore:
-    """Bounded gate for background PAO scheduling, created once."""""
+    """Bounded gate for background PAO scheduling, created once."""
 
     global _SCHEDULE_SLOTS
     if _SCHEDULE_SLOTS is None:
@@ -604,6 +603,7 @@ class ExchangeTransport:
         ws: aiohttp.ClientWebSocketResponse,
         delivery: Mapping[str, Any],
     ) -> None:
+        generation = self._run_generation
         welcome = self._welcome
         if welcome is None:
             raise ExchangeTransportError("STALE_CONNECTION")
@@ -662,7 +662,12 @@ class ExchangeTransport:
         # durable and ACKed at this point, so a slow (or hung) schedule answer
         # must not delay the accept and ACK of the next delivery queued on this
         # same connection; Workbench owns recovery for an ACKed-unscheduled row.
-        generation = self._run_generation
+        if (
+            generation != self._run_generation
+            or self._stop_event.is_set()
+            or len(_SCHEDULE_TASKS) >= SCHEDULE_CONCURRENCY
+        ):
+            return
         task = asyncio.create_task(
             self._schedule_acked(
                 prompt=prompt,

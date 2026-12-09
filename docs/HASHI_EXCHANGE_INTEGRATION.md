@@ -110,6 +110,9 @@ The ACK means that the PAO inbox commit is durable; it does not claim model
 execution has started. If ACK or scheduling is interrupted, replay uses the
 same sender identity and message ID. SessionStore idempotency ensures a crash
 between queueing and inbox finalisation still resolves to the original Run.
+Detached scheduling uses at most four tasks per Remote process. When they
+are all occupied, Remote sends the delivered ACK after the inbox commit and
+leaves the record for PAO recovery without queuing another in-memory task.
 
 Cancellation after an inbox claim waits for the storage worker to settle, then
 releases only that invocation's still-matching scheduling lease. An unsuccessful
@@ -119,14 +122,15 @@ Cancellation never replays enqueue itself: subsequent recovery uses the original
 HChat idempotency key and resolves an already accepted Run to the same identity,
 without waiting for a fresh scheduling lease to expire.
 
-Pending, scheduled-body and confirmation recovery follow durable inbox
-acceptance order, not wall-clock timestamps or message hashes. Acceptance
-assigns a private serial within the same SQLite write transaction; duplicate
-delivery retains its original position. Existing ledgers gain that serial
-atomically in their retained insertion order without changing payloads,
-timestamps, IDs, states or leases. Tied or regressing wall clocks cannot
-reverse accepted work. A failed item is released for retry and does not
-prevent later accepted items from recovering.
+New pending items, scheduled bodies, and pending confirmations recover in
+durable inbox acceptance order. Acceptance assigns a private serial in the
+SQLite write transaction, and duplicate delivery retains its position.
+Existing ledgers gain that serial atomically in their retained insertion
+order without changing payloads, timestamps, IDs, states, or leases.
+When a scheduling claim is released for retry, its pending recovery position
+moves behind work already queued. This position survives restart, and all
+positions use the same durable sequence so tied or regressing clocks cannot
+pin the next batch to the same deferred items.
 
 A queued Exchange Run is the narrow exception to general startup
 reconciliation: a new receiving process reconstructs the in-memory queue item
