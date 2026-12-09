@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import uuid4
 
+from orchestrator.pathing import resolve_bridge_home, resolve_path_value
+
 # Same order of magnitude as the other Workbench attachment caps; a notify file
 # is a delivery payload, not a workspace copy.
 # Fallback only: the live ceiling comes from the instance's Session attachment
@@ -62,12 +64,15 @@ def _workspace_root(api: Any, agent_name: str) -> Path | None:
         raw = str(row.get("workspace_dir") or "").strip()
         if not raw:
             return None
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            base = Path(str(getattr(api, "config_path", "") or "."))
-            path = base.parent / path
+        # ``@home/...`` and plain relative values both mean "inside this
+        # instance", and the loader/AgentDirectory resolve the same row through
+        # this helper. Joining a relative value onto the config directory by hand
+        # turned the canonical ``@home/workspaces/<agent>`` form into
+        # ``<root>/@home/...`` and rejected the agent's own files.
+        config_dir = Path(str(getattr(api, "config_path", "") or ".")).parent
         try:
-            return path.resolve()
+            bridge_home = resolve_bridge_home(config_dir)
+            return resolve_path_value(raw, config_dir=config_dir, bridge_home=bridge_home)
         except OSError:
             return None
     return None
@@ -123,8 +128,13 @@ def attachment_request(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """Return the attachment object when the caller supplied one."""
     for key in ATTACHMENT_KEYS:
         value = payload.get(key)
-        if value is not None:
-            return value
+        if value is None:
+            continue
+        if not isinstance(value, Mapping):
+            # Shape is judged here, before any caller touches the object: reading
+            # ``raw.get`` on a malformed ``file`` turned a 400 into a 500.
+            raise _reject("file must be an object")
+        return value
     return None
 
 
@@ -292,17 +302,17 @@ async def notify_attachment_response(
 
     if not isinstance(payload, Mapping):
         return None
-    raw = attachment_request(payload)
-    if raw is None:
-        return None
-    if not _surface_allowed(payload):
-        return web.json_response(
-            {"ok": False, "error": "file notifications are workbench-only"},
-            status=400,
-        )
     caption = str(payload.get("text") or payload.get("caption") or "").strip()
     guard = _local_path_guard(api, agent_name)
     try:
+        raw = attachment_request(payload)
+        if raw is None:
+            return None
+        if not _surface_allowed(payload):
+            return web.json_response(
+                {"ok": False, "error": "file notifications are workbench-only"},
+                status=400,
+            )
         if raw.get("data_base64") is None:
             # A local path read touches the disk: keep it off the event loop.
             attachment = await asyncio.to_thread(
