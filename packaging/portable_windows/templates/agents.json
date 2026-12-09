@@ -39,7 +39,7 @@
       "runtime_policy": "require-packaged",
       "max_permission_mode": "danger-full-access",
       "habit_meditation": {
-        "enabled": true
+        "enabled": false
       },
       "providers": {
         "deepseek": {
