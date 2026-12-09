@@ -210,17 +210,47 @@ def _payload_bytes(
             raise _reject("file.path is not a regular file")
         if info.st_size > limit:
             raise _reject(f"file.path is over the {limit} byte limit")
-        try:
-            with path.open("rb") as handle:
-                data = handle.read(limit + 1)
-        except OSError as exc:
-            raise _reject(f"file.path is not readable: {type(exc).__name__}") from None
-        if len(data) > limit:
-            raise _reject(f"file.path is over the {limit} byte limit")
+        data = _read_authorized(path, info, limit)
     if not data:
         raise _reject("file payload is empty")
     if len(data) > limit:
         raise _reject("file payload exceeds %d bytes" % limit)
+    return data
+
+
+def _read_authorized(path: Path, authorized: os.stat_result, limit: int) -> bytes:
+    """Read the file the guard authorised, not whatever the path names now.
+
+    The workspace and file-type checks run on a path; the bytes must come from
+    the very object that passed them.  Open once, then decide on ``fstat`` of
+    that descriptor, so a path swapped between the checks and the open (symlink
+    swap, rename race) is refused instead of read.
+    """
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        handle = os.open(path, flags)
+    except OSError as exc:
+        raise _reject(f"file.path is not readable: {type(exc).__name__}") from None
+    stream = None
+    try:
+        opened = os.fstat(handle)
+        if not stat.S_ISREG(opened.st_mode):
+            raise _reject("file.path is not a regular file")
+        if (opened.st_dev, opened.st_ino) != (authorized.st_dev, authorized.st_ino):
+            raise _reject("file.path changed while it was being opened")
+        if opened.st_size > limit:
+            raise _reject(f"file.path is over the {limit} byte limit")
+        stream = os.fdopen(handle, "rb")
+        handle = -1
+        data = stream.read(limit + 1)
+    finally:
+        if stream is not None:
+            stream.close()
+        elif handle >= 0:
+            os.close(handle)
+    if len(data) > limit:
+        raise _reject(f"file.path is over the {limit} byte limit")
     return data
 
 
