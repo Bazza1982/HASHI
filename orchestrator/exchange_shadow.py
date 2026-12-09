@@ -79,10 +79,15 @@ def shadow_inbox_dir(hashi_root: Path | str, agent_id: str) -> Path | None:
 def _existing_message(inbox_dir: Path, safe_request: str) -> str | None:
     """Return the file name already holding this delivery, if any."""
 
+    # The Shadow watcher archives handled files into ``processed/``; a delivery
+    # whose inbox write succeeded but whose state commit failed is retried by the
+    # recovery loop after that archival, so the archived copy still counts as the
+    # durable identity of this delivery.
     try:
-        for candidate in inbox_dir.glob(f"message_*_{safe_request}.md"):
-            if candidate.is_file():
-                return candidate.name
+        for folder in (inbox_dir, inbox_dir / "processed"):
+            for candidate in folder.glob(f"message_*_{safe_request}.md"):
+                if candidate.is_file():
+                    return candidate.name
     except OSError:
         return None
     return None

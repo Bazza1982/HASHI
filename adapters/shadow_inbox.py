@@ -56,7 +56,14 @@ def _resolve_inbox_dir(agent_config: Any, base: Path | str | None = None) -> Pat
     root = Path(base).expanduser() if base is not None else None
 
     def _absolutise(value: Any) -> Path:
-        path = Path(str(value)).expanduser()
+        text = str(value or "").strip()
+        # Workspace configuration may address the instance root as ``@home``:
+        # without stripping it a literal ``@home`` directory appears next to the
+        # instance and the inbox lands in the wrong place.
+        lowered = text.lower()
+        if lowered.startswith("@home/") or lowered.startswith("@home\\"):
+            text = text[6:]
+        path = Path(text).expanduser()
         if root is not None and not path.is_absolute():
             path = root / path
         return path.resolve()
