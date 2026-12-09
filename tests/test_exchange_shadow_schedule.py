@@ -14,6 +14,7 @@ is the production sequence.
 import asyncio
 import json
 import time
+from uuid import uuid4
 
 import pytest
 from aiohttp import web
@@ -107,6 +108,8 @@ def test_a_shadow_delivery_reaches_the_inbox_without_a_runtime(tmp_path):
     assert scheduled.state == "scheduled"
     assert getattr(scheduled, "run_id", None) is None
     assert getattr(scheduled, "session_id", None) is None
+    assert scheduled.delivery == {}
+    assert service.inbox.get(accepted.inbox_key).delivery == {}
     assert elapsed < 2.0, f"inbox write took {elapsed:.2f}s"
 
     files = sorted(inbox.glob("message_*.md"))
@@ -160,6 +163,93 @@ def _exchange_api(service):
     api = WorkbenchApiServer.__new__(WorkbenchApiServer)
     api._exchange_ingress = service
     return api
+
+
+async def test_startup_recovers_a_queued_run_behind_legacy_shadow_receipts(tmp_path):
+    service, _, _, _, runtimes, shadow_inbox = _shadow_ingress(tmp_path)
+    config = tmp_path / "agents.json"
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["agents"].append({"name": "runtime", "is_active": True})
+    document["exchange"]["published_agents"].append("runtime")
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    class Runtime:
+        def __init__(self, store):
+            self.store = store
+            self.accepted = []
+
+        async def enqueue_api_text(self, text, *, source, request_metadata, idempotency_key, **_kwargs):
+            accepted = self.store.accept_run(
+                session_id=request_metadata["session_id"], owner_id=request_metadata["owner_id"],
+                agent_id="runtime", request_id=f"request_{uuid4().hex}", text=text,
+                source=source, idempotency_key=idempotency_key,
+            )
+            self.accepted.append(accepted)
+            return accepted.request_id
+
+    runtimes["runtime"] = Runtime(service.session_store)
+    api = _exchange_api(service)
+    app = web.Application()
+    app.router.add_post("/api/bridge/exchange/accept", api.handle_exchange_accept)
+    app.router.add_post("/api/bridge/exchange/schedule", api.handle_exchange_schedule)
+    legacy = []
+
+    async with TestClient(TestServer(app)) as client:
+        for index in range(101):
+            delivery = _delivery()
+            delivery.update(message_id=f"legacy_batch_{index}", delivery_id=f"legacy_delivery_{index}")
+            if index == 100:
+                delivery["recipient"].update(agent_id="runtime", address="runtime@server.barry")
+            prompt, evidence = _evidence(tmp_path, delivery)
+            payload = {"prompt": prompt, "connector_evidence": evidence}
+            response = await client.post("/api/bridge/exchange/accept", json=payload)
+            assert response.status == 200, await response.text()
+            key = (await response.json())["inbox_key"]
+            if index < 100:
+                name = deliver_shadow_inbox(tmp_path, delivery, prompt, identity=key)
+                assert name is not None
+                # Older workers committed a file receipt without clearing the body.
+                legacy.append(service.inbox.mark_scheduled(
+                    key, request_id=name, run_id=None, session_id=None, message_id=name,
+                ))
+                if index == 0:
+                    first_payload = payload
+            else:
+                response = await client.post("/api/bridge/exchange/schedule", json=payload)
+                assert response.status == 200, await response.text()
+                queued = service.inbox.get(key)
+
+    original = runtimes["runtime"].accepted[0]
+    assert queued.run_id == original.run_id
+    assert service.session_store.get_run_by_request(original.request_id)["state"] == "queued"
+    assert len(list(shadow_inbox.glob("message_*.md"))) == 100
+    assert legacy[0].delivery
+
+    restarted_store = SessionStore(tmp_path / "state" / "sessions.sqlite3", instance_id="HASHI2")
+    runtime = Runtime(restarted_store)
+    restarted = ExchangeIngressService(
+        hashi_root=tmp_path, runtime_map=lambda: {"runtime": runtime}, session_store=restarted_store,
+    )
+    recovered = await restarted.recover_pending(recover_scheduled=True)
+    assert [row.inbox_key for row in recovered] == [queued.inbox_key]
+    assert len(runtime.accepted) == 1
+    replay = runtime.accepted[0]
+    assert replay.replayed
+    assert (replay.request_id, replay.run_id, replay.message_id) == (
+        original.request_id, original.run_id, original.message_id,
+    )
+    assert restarted.inbox.get(queued.inbox_key).delivery == queued.delivery
+    assert [row.inbox_key for row in restarted.inbox.scheduled()] == [queued.inbox_key]
+
+    shadow_replay = {"evidence": first_payload["connector_evidence"], "prompt": first_payload["prompt"]}
+    replayed = await restarted.accept_async(**shadow_replay)
+    assert replayed.replayed and replayed.inbox_key == legacy[0].inbox_key
+    assert replayed.payload_digest == legacy[0].payload_digest
+    assert replayed.state == "scheduled" and replayed.delivery == {}
+    assert (await restarted.schedule(**shadow_replay)).request_id == legacy[0].request_id
+    assert len(list(shadow_inbox.glob("message_*.md"))) == 100
+    assert restarted.inbox.purge(now=legacy[0].updated_at + 31 * 24 * 60 * 60) == 100
+    assert restarted.inbox.get(queued.inbox_key) is not None
 
 
 async def test_default_recovery_batch_rotates_past_a_full_batch_of_offline_shadows(tmp_path):

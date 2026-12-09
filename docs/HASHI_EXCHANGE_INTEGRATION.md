@@ -138,10 +138,13 @@ with the original request, Message, and Run IDs. Running Exchange Runs are
 interrupted like all other Runs because unknown execution state is never
 replayed. Delivery expiry no longer applies once PAO has accepted the Run.
 
-The inbox retains the delivery body only while a queued Run may need process
-recovery. Once the Run leaves `queued`, the duplicate body is erased; the
-minimal scheduled marker is retained for 30 days. The outbound spool retains
-the exact wire frame only through its delivery deadline plus cleanup grace.
+The inbox retains the delivery body while a queued Run may need process
+recovery. Once the Run leaves `queued`, the duplicate body is erased. For
+Shadow delivery, committing the durable inbox-file receipt clears the
+duplicate body in the same transaction. Maintenance compacts legacy Shadow
+file receipts before selecting queued Runs for recovery. The minimal
+scheduled marker is retained for 30 days for deduplication. The outbound spool
+retains the exact wire frame only through its delivery deadline plus cleanup grace.
 Body-free reply correlation is retained for 30 days and includes the immutable
 frame digest, complete recipient tuple, conversation, message kind, and proof
 that Exchange accepted the original request. Terminal rejection or expiry

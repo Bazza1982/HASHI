@@ -647,6 +647,7 @@ class ExchangeInbox:
         run_id: str | None,
         session_id: str | None,
         message_id: str | None,
+        redact_delivery: bool = False,
     ) -> InboxRecord:
         now = time.time()
         with self._lock, self._connection() as connection:
@@ -655,7 +656,8 @@ class ExchangeInbox:
                 """
                 UPDATE exchange_inbox
                 SET state='scheduled', request_id=?, run_id=?, session_id=?,
-                    message_id=?, updated_at=?
+                    message_id=?, updated_at=?,
+                    delivery_json=CASE WHEN ? THEN '{}' ELSE delivery_json END
                 WHERE inbox_key=?
                 """,
                 (
@@ -664,6 +666,7 @@ class ExchangeInbox:
                     str(session_id) if session_id else None,
                     str(message_id) if message_id else None,
                     now,
+                    redact_delivery,
                     str(inbox_key),
                 ),
             )
@@ -694,11 +697,24 @@ class ExchangeInbox:
         now: float | None = None,
         retention_seconds: float = INBOX_DEDUP_RETENTION_SECONDS,
     ) -> int:
-        """Remove only old scheduled markers; pending bodies remain recoverable."""
+        """Compact completed Shadow receipts and remove expired scheduled markers."""
 
         timestamp = time.time() if now is None else float(now)
         cutoff = timestamp - max(0.0, float(retention_seconds))
         with self._lock, self._connection() as connection:
+            # Older Shadow writes committed the same filename as both receipt
+            # IDs after the file moved into the inbox. A queued Run uses local
+            # Run, Session and Message IDs instead. Keep the original receipt
+            # timestamp so the same retention window applies to the marker.
+            connection.execute(
+                """
+                UPDATE exchange_inbox SET delivery_json='{}'
+                WHERE state='scheduled' AND delivery_json!='{}'
+                  AND run_id IS NULL AND session_id IS NULL
+                  AND request_id=message_id
+                  AND request_id GLOB 'message_????????_??????_??????_*.md'
+                """
+            )
             cursor = connection.execute(
                 """
                 DELETE FROM exchange_inbox
@@ -1222,6 +1238,7 @@ class ExchangeIngressService:
                     run_id=None,
                     session_id=None,
                     message_id=shadow_message,
+                    redact_delivery=True,
                 )
             # The message was already accepted under a live publish decision.
             # A later unpublish blocks new acceptance but does not discard this
