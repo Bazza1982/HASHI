@@ -92,6 +92,10 @@ class ExchangeTransport:
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
         self._ready_event = asyncio.Event()
+        # The socket whose hello/welcome/publish handshake actually completed.
+        # Readiness has to belong to that socket: a freshly opened one becomes
+        # visible in self._ws long before its sender publish is confirmed.
+        self._ready_ws = None
         self._write_lock = asyncio.Lock()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._welcome: dict[str, Any] | None = None
@@ -223,6 +227,7 @@ class ExchangeTransport:
                     getattr(self._ws, "close_code", None),
                 )
             finally:
+                self._ready_ws = None
                 self._ready_event.clear()
                 self._ws = None
                 self._welcome = None
@@ -354,6 +359,7 @@ class ExchangeTransport:
                 }
                 self._connected_at = self.clock()
                 self._last_error_code = None
+                self._ready_ws = ws
                 self._ready_event.set()
 
                 delivery_queue: asyncio.Queue = asyncio.Queue(maxsize=100)
@@ -778,22 +784,43 @@ class ExchangeTransport:
         self._receipt_waiters[message_id] = waiter
         return waiter
 
-    async def _ws_for_send(self):
-        """Return a live socket, waiting out a short reconnect window.
+    def _socket_published(self, ws) -> bool:
+        """True only for an open socket whose own publish confirmation landed."""
+        return (
+            ws is not None
+            and not getattr(ws, "closed", True)
+            and self._ready_ws is ws
+            and self._ready_event.is_set()
+        )
 
-        A 1006 close leaves the ready flag set until the disconnect handler
-        runs, so a caller arriving inside that window would otherwise fail
-        although the transport is already reconnecting.
+    async def _wait_published(self, timeout: float):
+        """Wait for the current connection to finish hello/welcome/publish."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(timeout, 0.0)
+        while True:
+            if self._socket_published(self._ws):
+                return self._ws
+            if loop.time() >= deadline:
+                return None
+            await asyncio.sleep(0.05)
+
+    async def _ws_for_send(self, timeout: float | None = None):
+        """Return a socket that finished its handshake and publish confirmation.
+
+        A 1006 close leaves the ready flag set until the disconnect handler runs,
+        and a freshly upgraded socket is visible before hello/welcome/publish
+        complete.  Both are settled here: the caller only gets a socket whose
+        readiness belongs to it, and an Exchange that is not enabled keeps its
+        own EXCHANGE_DISABLED answer instead of a retryable outage.
         """
-        ws = self._ws
-        if ws is not None and not ws.closed:
-            return ws
-        self._ready_event.clear()
-        try:
-            await self._wait_ready(timeout=RECONNECT_GRACE_SECONDS)
-        except ExchangeTransportError:
-            return None
-        return self._ws
+        if self._socket_published(self._ws):
+            return self._ws
+        config = self._config or load_exchange_config(self.hashi_root)
+        if not config.enabled:
+            raise ExchangeTransportError("EXCHANGE_DISABLED")
+        return await self._wait_published(
+            RECONNECT_GRACE_SECONDS if timeout is None else timeout
+        )
 
     async def _wait_ready(self, timeout: float = 10) -> None:
         if self._config is None or not self._config.enabled:

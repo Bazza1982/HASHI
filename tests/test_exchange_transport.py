@@ -44,8 +44,11 @@ def _ready_transport(tmp_path, *, now: float):
         published_agents=("reviewer",),
     )
     transport._published_agents = {"reviewer"}
-    transport._ready_event.set()
+    # The shared fixture stands for a live, already published connection:
+    # readiness belongs to the socket, so bind both before handing it out.
     transport._ws = SimpleNamespace(closed=False)
+    transport._ready_ws = transport._ws
+    transport._ready_event.set()
     return transport
 
 
