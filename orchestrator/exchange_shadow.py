@@ -17,6 +17,7 @@ agent keeps the existing runtime requirement untouched.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -70,7 +71,7 @@ def shadow_inbox_dir(hashi_root: Path | str, agent_id: str) -> Path | None:
         workspace_dir=row.get("workspace_dir"),
     )
     try:
-        return _resolve_inbox_dir(shim)
+        return _resolve_inbox_dir(shim, base=hashi_root)
     except (OSError, ValueError):
         return None
 
@@ -91,12 +92,17 @@ def deliver_shadow_inbox(
     hashi_root: Path | str,
     delivery: Mapping[str, Any],
     prompt: str,
+    identity: str | None = None,
 ) -> str | None:
     """Write one Exchange delivery into the recipient's Shadow inbox.
 
     Returns the file name that now holds the delivery, or ``None`` when the
     recipient is not a Shadow agent.  Re-scheduling the same delivery (the
     recovery loop retries it) returns the existing file instead of a second one.
+
+    ``identity`` is the durable inbox record's own key when the caller knows
+    it; it becomes the file's identity, so two distinct deliveries can never
+    share one file.
     """
 
     recipient = delivery.get("recipient")
@@ -112,7 +118,12 @@ def deliver_shadow_inbox(
         return None
 
     message_id = str(delivery.get("message_id") or "")
-    safe_request = _safe_id(message_id or agent_id)
+    # ``_safe_id`` truncates to 32 characters, so two identities that share a
+    # prefix would resolve to the same file.  Prefer the persisted inbox key
+    # (unique per accepted delivery, stable across retries) and pin it with a
+    # digest of the full value so truncation can never merge two deliveries.
+    source = str(identity or message_id or agent_id)
+    safe_request = f"{_safe_id(source)}-{hashlib.sha256(source.encode('utf-8')).hexdigest()[:12]}"
     existing = _existing_message(inbox_dir, safe_request)
     if existing is not None:
         return existing

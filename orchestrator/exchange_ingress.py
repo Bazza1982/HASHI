@@ -17,7 +17,7 @@ from typing import Any
 from datetime import datetime, timedelta, timezone
 
 from orchestrator.exchange_config import ExchangeConfig, load_exchange_config
-from orchestrator.exchange_shadow import deliver_shadow_inbox
+from orchestrator.exchange_shadow import deliver_shadow_inbox, shadow_inbox_dir
 from orchestrator.message_context import (
     CONNECTOR_EVIDENCE_METADATA_KEY,
     seal_connector_evidence,
@@ -896,9 +896,14 @@ class ExchangeIngressService:
         recipient = ExchangeAddress.from_mapping(delivery["recipient"])
         runtime = self._runtime_map().get(recipient.agent_id)
         if runtime is None or getattr(runtime, "startup_success", True) is False:
-            raise ExchangeIngressPermissionError(
-                "Exchange recipient runtime is unavailable"
-            )
+            # A Shadow agent runs no Worker: its inbox is the durable
+            # destination.  Resolve it with the same helper scheduling uses so
+            # acceptance and scheduling cannot disagree about who is a Shadow
+            # recipient.  Every other recipient keeps the rejection.
+            if shadow_inbox_dir(self.hashi_root, recipient.agent_id) is None:
+                raise ExchangeIngressPermissionError(
+                    "Exchange recipient runtime is unavailable"
+                )
         return self.inbox.accept(delivery)
 
     async def accept_async(self, *, evidence: Any, prompt: str) -> InboxRecord:
@@ -1178,7 +1183,11 @@ class ExchangeIngressService:
             # A Shadow agent has no runtime: its durable destination is its own
             # inbox, so commit the delivery there instead of demanding a Worker.
             shadow_message = await self._storage_call(
-                deliver_shadow_inbox, self.hashi_root, record.delivery, prompt
+                deliver_shadow_inbox,
+                self.hashi_root,
+                record.delivery,
+                prompt,
+                identity=record.inbox_key,
             )
             if shadow_message is not None:
                 return await self._storage_call(

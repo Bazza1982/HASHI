@@ -60,6 +60,10 @@ logger = logging.getLogger(__name__)
 WSS_HEARTBEAT_SECONDS = 25
 # Grace granted to callers that arrive during a 1006 reconnect.
 RECONNECT_GRACE_SECONDS = 5.0
+# ACK stays prompt, but a slow PAO must not open one unbounded HTTP request
+# per message.  Work above the cap waits for a slot and, if the process
+# stops first, stays in `accepted` for the periodic recovery loop.
+SCHEDULE_CONCURRENCY = 4
 # The accept call is one cheap transaction; the schedule call walks several
 # serialised storage transactions and each one may have to wait out a SQLite
 # lock.  Giving both the same 10s total budget aborted a schedule that would
@@ -70,6 +74,16 @@ SCHEDULE_INGRESS_TIMEOUT_SECONDS = 30.0
 # Detached schedule tasks are kept referenced until they finish; otherwise the
 # event loop may garbage-collect a task mid-flight.
 _SCHEDULE_TASKS: set = set()
+_SCHEDULE_SLOTS: asyncio.Semaphore | None = None
+
+
+def _schedule_slots() -> asyncio.Semaphore:
+    """Bounded gate for background PAO scheduling, created once."""""
+
+    global _SCHEDULE_SLOTS
+    if _SCHEDULE_SLOTS is None:
+        _SCHEDULE_SLOTS = asyncio.Semaphore(SCHEDULE_CONCURRENCY)
+    return _SCHEDULE_SLOTS
 
 
 
@@ -643,6 +657,15 @@ class ExchangeTransport:
         task.add_done_callback(_SCHEDULE_TASKS.discard)
 
     async def _schedule_acked(
+        self,
+        *,
+        prompt: str,
+        evidence: Mapping[str, Any],
+    ) -> None:
+        async with _schedule_slots():
+            await self._schedule_acked_slot(prompt=prompt, evidence=evidence)
+
+    async def _schedule_acked_slot(
         self,
         *,
         prompt: str,

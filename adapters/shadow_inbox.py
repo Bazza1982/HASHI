@@ -43,14 +43,30 @@ def _safe_id(value: str) -> str:
     return (cleaned or uuid4().hex[:8])[:32]
 
 
-def _resolve_inbox_dir(agent_config: Any) -> Path:
+def _resolve_inbox_dir(agent_config: Any, base: Path | str | None = None) -> Path:
+    """Resolve the inbox directory of a Shadow agent.
+
+    ``base`` is the HASHI root the configuration was read from.  A relative
+    ``inbox_dir``/``workspace_dir`` is resolved against it, so a configured
+    ``inbox`` lands under the instance root instead of the process working
+    directory; absolute values are unaffected.
+    """
+
     extra = dict(getattr(agent_config, "extra", {}) or {})
+    root = Path(base).expanduser() if base is not None else None
+
+    def _absolutise(value: Any) -> Path:
+        path = Path(str(value)).expanduser()
+        if root is not None and not path.is_absolute():
+            path = root / path
+        return path.resolve()
+
     raw = str(extra.get("inbox_dir") or extra.get("shadow_inbox_dir") or "").strip()
     if raw:
-        return Path(raw).expanduser().resolve()
+        return _absolutise(raw)
     workspace = getattr(agent_config, "workspace_dir", None)
     if workspace:
-        return (Path(workspace).expanduser().resolve() / "inbox").resolve()
+        return (_absolutise(workspace) / "inbox").resolve()
     raise ValueError("shadow backend requires extra.inbox_dir or workspace_dir")
 
 

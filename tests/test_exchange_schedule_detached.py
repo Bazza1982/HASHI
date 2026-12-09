@@ -44,7 +44,7 @@ class ScheduleIsDetachedFromTheReceiveLoop(unittest.IsolatedAsyncioTestCase):
             src,
         )
         self.assertEqual(1, len(awaits))
-        helper = src.split("async def _schedule_acked(", 1)[1].split("async def ", 1)[0]
+        helper = src.split("async def _schedule_acked_slot(", 1)[1].split("async def ", 1)[0]
         self.assertIn('"/api/bridge/exchange/schedule"', helper)
         self.assertIn("_SCHEDULE_TASKS.add(task)", src)
         self.assertIn("task.add_done_callback(_SCHEDULE_TASKS.discard)", src)
@@ -60,6 +60,11 @@ class ScheduleIsDetachedFromTheReceiveLoop(unittest.IsolatedAsyncioTestCase):
             return 200, {"ok": True}
 
         fake = types.SimpleNamespace(_post_ingress=post)
+        # round 4: the bounded gate lives in _schedule_acked, the request in
+        # _schedule_acked_slot.  Bind the slot so the fake exercises the real one.
+        fake._schedule_acked_slot = lambda **kw: ET.ExchangeTransport._schedule_acked_slot(
+            fake, **kw
+        )
 
         slow = asyncio.create_task(
             ET.ExchangeTransport._schedule_acked(fake, prompt="slow", evidence={})
@@ -82,6 +87,11 @@ class ScheduleIsDetachedFromTheReceiveLoop(unittest.IsolatedAsyncioTestCase):
             raise ET.ExchangeTransportError("LOCAL_INGRESS_UNAVAILABLE", retryable=True)
 
         fake = types.SimpleNamespace(_post_ingress=post)
+        # round 4: the bounded gate lives in _schedule_acked, the request in
+        # _schedule_acked_slot.  Bind the slot so the fake exercises the real one.
+        fake._schedule_acked_slot = lambda **kw: ET.ExchangeTransport._schedule_acked_slot(
+            fake, **kw
+        )
         with self.assertLogs(level="WARNING") as captured:
             await ET.ExchangeTransport._schedule_acked(fake, prompt="p", evidence={})
         self.assertTrue(
@@ -94,6 +104,11 @@ class ScheduleIsDetachedFromTheReceiveLoop(unittest.IsolatedAsyncioTestCase):
             return 503, {"ok": False, "code": "LOCAL_INGRESS_UNAVAILABLE"}
 
         fake = types.SimpleNamespace(_post_ingress=post)
+        # round 4: the bounded gate lives in _schedule_acked, the request in
+        # _schedule_acked_slot.  Bind the slot so the fake exercises the real one.
+        fake._schedule_acked_slot = lambda **kw: ET.ExchangeTransport._schedule_acked_slot(
+            fake, **kw
+        )
         with self.assertLogs(level="WARNING") as captured:
             await ET.ExchangeTransport._schedule_acked(fake, prompt="p", evidence={})
         self.assertTrue(
