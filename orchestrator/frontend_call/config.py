@@ -258,6 +258,35 @@ class CallConfig:
             "catalog_revision": catalog.revision,
         }
 
+    def _default_profile_with_available_tts(self, doc, targets):
+        """Let the derived default follow a repaired instance catalogue.
+
+        A declaration bootstrapped while the catalogue was unreadable names the
+        built-in cloud TTS, which an instance served from its own catalogue does
+        not offer, so every new Call failed 409. Only the auto-derived default
+        follows the catalogue: agent_defaults and saved profiles keep whatever
+        was chosen explicitly.
+        """
+
+        default = doc.get("default_profile")
+        if not isinstance(default, dict):
+            return doc
+        slot = default.get("tts")
+        if not isinstance(slot, dict) or slot.get("target_id") in targets:
+            return doc
+        from .defaults import default_tts_slot
+
+        replacement = default_tts_slot(
+            (row["id"], row.get("voices", ()))
+            for row in targets.values()
+            if row.get("kind") == "tts"
+        )
+        if replacement is None:
+            return doc
+        updated = doc.copy()
+        updated["default_profile"] = {**default, "tts": replacement}
+        return updated
+
     def _read_bundle(self):
         try:
             doc = read_config_json(self.path)
@@ -290,6 +319,7 @@ class CallConfig:
                 targets[service_id] = self._catalog_target(catalog, service_id)
             if not any(row["kind"] == "tts" for row in targets.values()):
                 raise CallError("call_tts_catalog_empty", 503)
+            doc = self._default_profile_with_available_tts(doc, targets)
         revision = (
             doc.revision
             if catalog is None
@@ -305,17 +335,23 @@ class CallConfig:
             from .defaults import default_call_configuration
 
             try:
-                catalog = self._voice_catalog()
-            except CallError:
-                # An unreadable instance catalogue belongs to the Call boundary:
-                # the setup write still has to succeed so the API can start.
-                catalog = None
-            self._write(
-                new_config_json(
-                    self.path,
-                    default_call_configuration(voice_catalog=catalog),
+                try:
+                    catalog = self._voice_catalog()
+                except CallError:
+                    # An unreadable instance catalogue belongs to the Call boundary:
+                    # the setup write still has to succeed so the API can start.
+                    catalog = None
+                self._write(
+                    new_config_json(
+                        self.path,
+                        default_call_configuration(voice_catalog=catalog),
+                    )
                 )
-            )
+            except Exception:
+                # Bootstrap is best effort too: an exceptional declaration leaves
+                # the instance unconfigured (call_not_configured at the boundary)
+                # instead of taking the authenticated chat/command API down.
+                return
         except Exception:
             # A bad optional media declaration fails at the call boundary,
             # without taking the authenticated chat/command API down with it.

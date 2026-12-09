@@ -609,3 +609,151 @@ def test_a_broken_bridge_catalogue_still_lets_the_api_start_and_fails_at_the_cal
     with pytest.raises(CallError) as excinfo:
         config._voice_catalog()
     assert excinfo.value.code == "call_tts_catalog_invalid"
+
+
+def _catalog_with_every_builtin_disabled(*extra_services: dict, voices: list) -> dict:
+    from orchestrator.voice_catalog import DEFAULT_VOICE_CATALOG_PATH
+
+    payload = json.loads(Path(DEFAULT_VOICE_CATALOG_PATH).read_text(encoding="utf-8"))
+    for service in payload["services"]:
+        service["enabled"] = False
+    payload["services"] = list(payload["services"]) + [
+        {**service, "enabled": True} for service in extra_services
+    ]
+    payload["voices"] = voices
+    return payload
+
+
+def _lan_service(service_id: str, voice_name: str) -> dict:
+    return {
+        "id": service_id,
+        "adapter": "openai_compatible",
+        "label": service_id,
+        "menu_label": service_id,
+        "location": "lan",
+        "base_url": "http://192.168.10.9:8880/v1",
+        "model": "kokoro",
+    }
+
+
+def _lan_voice(service_id: str, voice_id: str) -> dict:
+    return {
+        "id": voice_id,
+        "service": service_id,
+        "voice_name": "zf_001",
+        "label": voice_id,
+        "language": "Chinese",
+        "locale": "zh-CN",
+        "gender": "female",
+    }
+
+
+def _call_api(bridge_home: Path, code_root: Path):
+    from types import SimpleNamespace
+
+    from aiohttp import web
+
+    return SimpleNamespace(
+        app=web.Application(),
+        config_path=bridge_home / "agents.json",
+        admin_token="test-token",
+        live_voice_manager=SimpleNamespace(),
+        global_config=SimpleNamespace(
+            bridge_home=str(bridge_home),
+            project_root=str(code_root),
+            base_media_dir=str(bridge_home / "media"),
+        ),
+        _is_governed_profile=lambda: False,
+        _check_admin_auth=lambda request: False,
+        _v1_owner_id=lambda request: "owner",
+    )
+
+
+def test_a_catalogue_that_disables_every_voice_still_registers_the_call_routes(tmp_path):
+    from orchestrator.frontend_call.config import CallConfig
+    from orchestrator.frontend_call.contract import CallError
+    from orchestrator.frontend_call.routes import register_call_api
+
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    bridge_home.mkdir()
+    code_root.mkdir()
+    silent = _catalog_with_every_builtin_disabled(voices=[])
+    _write_catalog(bridge_home / "voice_catalog.json", silent)
+
+    # Startup must survive a catalogue that legally offers no voice at all.
+    register_call_api(_call_api(bridge_home, code_root))
+
+    written = json.loads((bridge_home / "call_profiles.json").read_text(encoding="utf-8"))
+    assert "tts" not in written["default_profile"]
+    assert written["enabled"] is True
+
+    config = CallConfig(
+        bridge_home / "call_profiles.json",
+        voice_catalog_path=bridge_home / "voice_catalog.json",
+        project_root=code_root,
+    )
+    with pytest.raises(CallError) as excinfo:
+        config.context("owner", "agent")
+    assert excinfo.value.code == "call_tts_catalog_empty"
+    assert excinfo.value.status == 503
+
+
+def test_repairing_the_catalogue_restores_the_bootstrapped_default(tmp_path):
+    from orchestrator.frontend_call.config import CallConfig
+    from orchestrator.frontend_call.routes import register_call_api
+
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    bridge_home.mkdir()
+    code_root.mkdir()
+    broken = bridge_home / "voice_catalog.json"
+    broken.write_text("{ not json", encoding="utf-8")
+
+    register_call_api(_call_api(bridge_home, code_root))
+    bootstrapped = json.loads(
+        (bridge_home / "call_profiles.json").read_text(encoding="utf-8")
+    )
+    assert bootstrapped["default_profile"]["tts"]["target_id"] == "openrouter-gemini-tts"
+
+    # The operator repairs the catalogue in place: every builtin service stays
+    # disabled, two LAN services become available.
+    repaired = _catalog_with_every_builtin_disabled(
+        _lan_service("lan-kokoro", "zf_001"),
+        _lan_service("lan-alt", "zf_002"),
+        voices=[_lan_voice("lan-kokoro", "lan_one"), _lan_voice("lan-alt", "alt_one")],
+    )
+    _write_catalog(broken, repaired)
+
+    config = CallConfig(
+        bridge_home / "call_profiles.json",
+        voice_catalog_path=broken,
+        project_root=code_root,
+    )
+    profile = config.profile("owner", "agent")
+    assert profile["tts"]["target_id"] == "lan-kokoro"
+    assert profile["tts"]["voice_id"] == "lan_one"
+    assert config.context("owner", "agent")["profile"]["tts"]["target_id"] == "lan-kokoro"
+
+    # The derived default follows the catalogue; the file keeps the bootstrapped
+    # value and an explicit choice still wins over the derived default.
+    assert (
+        json.loads((bridge_home / "call_profiles.json").read_text(encoding="utf-8"))[
+            "default_profile"
+        ]["tts"]["target_id"]
+        == "openrouter-gemini-tts"
+    )
+    document = json.loads(
+        (bridge_home / "call_profiles.json").read_text(encoding="utf-8")
+    )
+    document["agent_defaults"] = {
+        "agent": {
+            "stt": {"target_id": "openrouter-whisper", "options": {}},
+            "tts": {"target_id": "lan-alt", "voice_id": "alt_one", "options": {}},
+            "vision": {"target_id": "openrouter-gemini-vision", "options": {}},
+        }
+    }
+    (bridge_home / "call_profiles.json").write_text(
+        json.dumps(document), encoding="utf-8"
+    )
+    assert config.profile("owner", "agent")["tts"]["target_id"] == "lan-alt"

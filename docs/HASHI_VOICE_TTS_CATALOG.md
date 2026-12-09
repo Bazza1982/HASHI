@@ -257,3 +257,20 @@ OpenAI-compatible services may declare a positive `max_input_chars` (up to
 100000). The provider applies the smaller of this advertised input limit and
 the caller's speech limit before building its actual request. This also bounds
 new Agents and Call speech, rather than only a one-time Agent state migration.
+
+### Call bootstrap and a catalogue with no selectable voices
+
+A split deployment may legitimately disable every builtin service. Call setup
+then still writes its initial declaration so the Backend API starts: the
+declaration carries the speech-to-text and vision targets and **no** text-to-
+speech slot, and the diagnosis surfaces at the Call boundary as
+`call_tts_catalog_empty` (503) rather than as a startup failure.
+
+The derived Call default follows the instance catalogue. When a declaration was
+bootstrapped while the catalogue was unreadable, it names the builtin cloud TTS;
+an instance served from its own catalogue does not offer that target, so the
+default is re-derived from the catalogue at read time instead of failing every
+new Call with `call_target_unavailable`. Only the derived `default_profile`
+follows the catalogue: `agent_defaults` entries and saved per-Agent profiles
+keep whatever was chosen explicitly, and the bootstrapped value stays in the
+file as the recorded history of that write.
