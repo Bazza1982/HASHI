@@ -60,6 +60,12 @@ logger = logging.getLogger(__name__)
 WSS_HEARTBEAT_SECONDS = 25
 # Grace granted to callers that arrive during a 1006 reconnect.
 RECONNECT_GRACE_SECONDS = 5.0
+# The accept call is one cheap transaction; the schedule call walks several
+# serialised storage transactions and each one may have to wait out a SQLite
+# lock.  Giving both the same 10s total budget aborted a schedule that would
+# have finished, and the cancelled claim rolled the row back to 'accepted'.
+LOCAL_INGRESS_TIMEOUT_SECONDS = 10.0
+SCHEDULE_INGRESS_TIMEOUT_SECONDS = 30.0
 
 
 class ExchangeTransportError(RuntimeError):
@@ -625,6 +631,7 @@ class ExchangeTransport:
             "/api/bridge/exchange/schedule",
             prompt=prompt,
             evidence=evidence,
+            timeout_total=SCHEDULE_INGRESS_TIMEOUT_SECONDS,
         )
         if schedule_status >= 400 or not schedule.get("ok"):
             # Workbench owns a periodic recovery loop for this already-ACKed
@@ -640,12 +647,13 @@ class ExchangeTransport:
         *,
         prompt: str,
         evidence: Mapping[str, Any],
+        timeout_total: float = LOCAL_INGRESS_TIMEOUT_SECONDS,
     ) -> tuple[int, dict[str, Any]]:
         payload = {
             "prompt": prompt,
             "connector_evidence": dict(evidence),
         }
-        timeout = aiohttp.ClientTimeout(total=10)
+        timeout = aiohttp.ClientTimeout(total=timeout_total)
         last_status = 503
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for host in local_http_hosts():
