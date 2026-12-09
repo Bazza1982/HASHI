@@ -49,8 +49,12 @@ ordinary `openai_compatible` service declaration.
 
 ## Instance configuration
 
-Start with `examples/voice_catalog.example.json`, copy it to the repository
-root as `voice_catalog.json`, and edit only the instance copy. Existing Agent
+Start with `examples/voice_catalog.example.json`, copy it as
+`voice_catalog.json` beside the instance's other configuration - in
+`bridge_home` when that is configured (the code root may be mounted read-only),
+otherwise in the repository root - and edit only the instance copy. An existing
+`bridge_home/voice_catalog.json` always wins over `project_root`, which stays as
+the compatibility fallback for single-root installs. Existing Agent
 Workers safely refresh a changed valid revision before a new synthesis; new
 calls freeze the revision they start with. Each Agent still keeps its `/voice`
 selection in its own revisioned `voice_state.json`, while Call stores its

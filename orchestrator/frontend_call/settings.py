@@ -17,6 +17,8 @@ from orchestrator.tts_voice_previews import get_tts_voice_preview_assets
 from .config import CallConfig
 from .contract import CallError
 from .voice_catalog import voice_label
+from orchestrator.voice_catalog import resolve_catalog_path
+
 from .voice_previews import get_call_preview, preview_caption
 
 
@@ -41,7 +43,7 @@ class CallSettings:
         catalog_default = project_root / "orchestrator" / "voice_catalog.default.json"
         catalog_options = (
             {
-                "voice_catalog_path": project_root / "voice_catalog.json",
+                "voice_catalog_path": resolve_catalog_path(root, project_root),
                 "project_root": project_root,
             }
             if catalog_default.is_file()

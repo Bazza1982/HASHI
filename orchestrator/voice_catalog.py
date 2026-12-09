@@ -626,10 +626,30 @@ class VoiceCatalog:
         }
 
 
+def resolve_catalog_path(
+    bridge_home: str | Path | None,
+    project_root: str | Path | None,
+) -> Path | None:
+    """Return the instance voice catalogue, preferring ``bridge_home``.
+
+    A split deployment keeps the code under a read-only root and the instance
+    files under ``bridge_home``, so the catalogue there has to win; the code
+    root is only a compatibility fallback for single-root installs.
+    """
+    for root in (bridge_home, project_root):
+        if not root:
+            continue
+        candidate = Path(root) / VOICE_CATALOG_FILENAME
+        if candidate.is_file():
+            return candidate
+    return Path(project_root) / VOICE_CATALOG_FILENAME if project_root else None
+
+
 __all__ = [
     "DEFAULT_VOICE_CATALOG_PATH",
     "SUPPORTED_TTS_ADAPTERS",
     "VOICE_CATALOG_FILENAME",
     "VoiceCatalog",
     "VoiceCatalogError",
+    "resolve_catalog_path",
 ]

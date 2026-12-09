@@ -5,7 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.voice_catalog import VoiceCatalog, VoiceCatalogError
+from orchestrator.voice_catalog import (
+    VoiceCatalog,
+    VoiceCatalogError,
+    resolve_catalog_path,
+)
 from orchestrator.voice_synthesizer import VoiceAsset
 from orchestrator.voice_manager import VoiceManager
 import orchestrator.voice_manager as voice_manager_module
@@ -450,6 +454,46 @@ def test_instance_default_voice_must_reference_an_available_preset(tmp_path, sel
     _write_catalog(path, payload)
     with pytest.raises(VoiceCatalogError, match="default voice"):
         VoiceCatalog.load(instance_path=path, project_root=tmp_path)
+
+
+def test_a_split_deployment_reads_the_catalogue_from_bridge_home(tmp_path):
+    """Hub v2: code root is read-only, the instance catalogue lives in bridge_home."""
+    code_root = tmp_path / "opt" / "hub" / "hashi"
+    code_root.mkdir(parents=True)
+    bridge_home = tmp_path / "var" / "lib" / "hub-data" / "hashi"
+    bridge_home.mkdir(parents=True)
+    example = Path(__file__).resolve().parents[1] / "examples" / "voice_catalog.example.json"
+    _write_catalog(bridge_home / "voice_catalog.json", json.loads(example.read_text(encoding="utf-8")))
+
+    path = resolve_catalog_path(bridge_home, code_root)
+    assert path == bridge_home / "voice_catalog.json"
+    assert path is not None and path.is_file()
+
+    manager = VoiceManager(
+        tmp_path / "agent",
+        tmp_path / "media",
+        catalog_path=path,
+        project_root=code_root,
+    )
+    manager._require_voice_catalog()
+    assert manager.voice_catalog.service_ids, "the instance catalogue must load"
+    assert not (code_root / "voice_catalog.json").exists()
+
+    # single-root installs keep working: no bridge copy means the code root wins
+    (bridge_home / "voice_catalog.json").unlink()
+    assert resolve_catalog_path(bridge_home, code_root) == code_root / "voice_catalog.json"
+    assert resolve_catalog_path(None, code_root) == code_root / "voice_catalog.json"
+
+    # wiring guard: every place that builds a TTS manager must resolve through
+    # the helper instead of hardcoding the (read-only) code root again.
+    for relative in (
+        "orchestrator/flexible_agent_runtime.py",
+        "orchestrator/frontend_call/routes.py",
+        "orchestrator/frontend_call/settings.py",
+    ):
+        source = (Path(__file__).resolve().parents[1] / relative).read_text(encoding="utf-8")
+        assert "resolve_catalog_path(" in source, relative
+        assert '"voice_catalog.json"' not in source, relative
 
 
 def test_unsaved_voice_defaults_refresh_when_instance_catalog_changes(tmp_path):
