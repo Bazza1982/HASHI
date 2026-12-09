@@ -18076,6 +18076,21 @@ class WorkbenchApiServer:
         if message_key:
             content_format = "plain-text"
         audio = payload.get("audio")
+        from orchestrator.notify_attachments import notify_attachment_response
+
+        file_notice = await notify_attachment_response(
+            self,
+            payload,
+            agent_name,
+            owner=(
+                SessionStore.owner_id_for(self.global_config)
+                if origin is not None
+                else None
+            ),
+            origin=origin,
+        )
+        if file_notice is not None:
+            return file_notice
         surface = str(payload.get("surface") or "").strip().casefold()
         mirror_agentpresence = payload.get("mirror_agentpresence")
         if mirror_agentpresence is not None and type(mirror_agentpresence) is not bool:
