@@ -662,7 +662,14 @@ class ExchangeTransport:
         prompt: str,
         evidence: Mapping[str, Any],
     ) -> None:
+        # A task queued on the slot semaphore must not start work after the
+        # transport was stopped: the row is durable and ACKed, so leaving it
+        # ``accepted`` is correct and recovery will retry it on the next run.
+        if self._stop_event.is_set():
+            return
         async with _schedule_slots():
+            if self._stop_event.is_set():
+                return
             await self._schedule_acked_slot(prompt=prompt, evidence=evidence)
 
     async def _schedule_acked_slot(

@@ -59,7 +59,7 @@ class ScheduleIsDetachedFromTheReceiveLoop(unittest.IsolatedAsyncioTestCase):
                 await gate.wait()
             return 200, {"ok": True}
 
-        fake = types.SimpleNamespace(_post_ingress=post)
+        fake = types.SimpleNamespace(_post_ingress=post, _stop_event=asyncio.Event())
         # round 4: the bounded gate lives in _schedule_acked, the request in
         # _schedule_acked_slot.  Bind the slot so the fake exercises the real one.
         fake._schedule_acked_slot = lambda **kw: ET.ExchangeTransport._schedule_acked_slot(
@@ -86,7 +86,7 @@ class ScheduleIsDetachedFromTheReceiveLoop(unittest.IsolatedAsyncioTestCase):
         async def post(path, *, prompt, evidence, timeout_total=0.0):
             raise ET.ExchangeTransportError("LOCAL_INGRESS_UNAVAILABLE", retryable=True)
 
-        fake = types.SimpleNamespace(_post_ingress=post)
+        fake = types.SimpleNamespace(_post_ingress=post, _stop_event=asyncio.Event())
         # round 4: the bounded gate lives in _schedule_acked, the request in
         # _schedule_acked_slot.  Bind the slot so the fake exercises the real one.
         fake._schedule_acked_slot = lambda **kw: ET.ExchangeTransport._schedule_acked_slot(
@@ -103,7 +103,7 @@ class ScheduleIsDetachedFromTheReceiveLoop(unittest.IsolatedAsyncioTestCase):
         async def post(path, *, prompt, evidence, timeout_total=0.0):
             return 503, {"ok": False, "code": "LOCAL_INGRESS_UNAVAILABLE"}
 
-        fake = types.SimpleNamespace(_post_ingress=post)
+        fake = types.SimpleNamespace(_post_ingress=post, _stop_event=asyncio.Event())
         # round 4: the bounded gate lives in _schedule_acked, the request in
         # _schedule_acked_slot.  Bind the slot so the fake exercises the real one.
         fake._schedule_acked_slot = lambda **kw: ET.ExchangeTransport._schedule_acked_slot(

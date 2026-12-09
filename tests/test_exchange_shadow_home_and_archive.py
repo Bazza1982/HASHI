@@ -12,6 +12,7 @@ Review points (round 4, PR #387 @ 50bcc557):
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 from orchestrator.exchange_shadow import deliver_shadow_inbox, shadow_inbox_dir
@@ -25,6 +26,15 @@ DELIVERY = {
     "is_retry": False,
     "silent": True,
 }
+
+
+def _listen(inbox) -> None:
+    """Stand in for a working Shadow watcher: it publishes a live marker."""
+    inbox.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+    (inbox / ".presence.json").write_text(
+        json.dumps({"state": "processing", "updated_at": stamp}), encoding="utf-8"
+    )
 
 
 def _root_with_workspace(tmp_path: Path, workspace: str) -> Path:
@@ -43,6 +53,9 @@ def _root_with_workspace(tmp_path: Path, workspace: str) -> Path:
         ]
     }
     (root / "agents.json").write_text(json.dumps(document), encoding="utf-8")
+    resolved = shadow_inbox_dir(root, "angie")
+    if resolved is not None:
+        _listen(resolved)
     return root
 
 

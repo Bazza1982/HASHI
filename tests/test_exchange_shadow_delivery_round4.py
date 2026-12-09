@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,15 @@ import pytest
 
 from orchestrator.exchange_shadow import deliver_shadow_inbox, shadow_inbox_dir
 from tests.test_exchange_shadow_schedule import _shadow_ingress  # real service fixture
+
+
+def _listen(inbox) -> None:
+    """Stand in for a working Shadow watcher: it publishes a live marker."""
+    inbox.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+    (inbox / ".presence.json").write_text(
+        json.dumps({"state": "processing", "updated_at": stamp}), encoding="utf-8"
+    )
 
 
 def _shadow_root(tmp_path: Path, *, inbox: str | None) -> Path:
@@ -40,6 +50,9 @@ def _shadow_root(tmp_path: Path, *, inbox: str | None) -> Path:
         ]
     }
     (root / "agents.json").write_text(json.dumps(document), encoding="utf-8")
+    resolved = shadow_inbox_dir(root, "angie")
+    if resolved is not None:
+        _listen(resolved)
     return root
 
 
@@ -116,7 +129,10 @@ def test_background_scheduling_is_bounded_and_drops_queued_work_on_shutdown():
         finally:
             state["running"] -= 1
 
-    fake = SimpleNamespace(_schedule_acked_slot=lambda **kw: _slot(fake, **kw))
+    fake = SimpleNamespace(
+        _schedule_acked_slot=lambda **kw: _slot(fake, **kw),
+        _stop_event=asyncio.Event(),
+    )
 
     async def _drive():
         tasks = [

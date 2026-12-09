@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -27,10 +28,17 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
-from adapters.shadow_inbox import _resolve_inbox_dir, _safe_id
+from adapters.shadow_inbox import (
+    _PRESENCE_FILENAME,
+    _presence_detail,
+    _resolve_inbox_dir,
+    _safe_id,
+)
 from orchestrator.config_json import read_config_json
 
 __all__ = ["deliver_shadow_inbox", "shadow_inbox_dir"]
+
+LOG = logging.getLogger(__name__)
 
 
 def _shadow_row(hashi_root: Path | str, agent_id: str) -> Mapping[str, Any] | None:
@@ -93,6 +101,25 @@ def _existing_message(inbox_dir: Path, safe_request: str) -> str | None:
     return None
 
 
+def presence_online(inbox_dir: Path) -> tuple[bool, str]:
+    """Apply the Shadow adapter's own liveness rule to a direct write.
+
+    Writing into an inbox nobody is watching would move the record to
+    ``scheduled`` while the delivery silently sat unread, so this path reuses
+    ``_presence_detail`` from the adapter instead of keeping a second opinion
+    about what "online" means.
+    """
+    try:
+        raw = (inbox_dir / _PRESENCE_FILENAME).read_bytes()
+    except OSError:
+        return _presence_detail(None)
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return _presence_detail(None)
+    return _presence_detail(data)
+
+
 def deliver_shadow_inbox(
     hashi_root: Path | str,
     delivery: Mapping[str, Any],
@@ -132,6 +159,16 @@ def deliver_shadow_inbox(
     existing = _existing_message(inbox_dir, safe_request)
     if existing is not None:
         return existing
+
+    # Reuse the watcher's own liveness rule: an offline inbox must leave the
+    # record ``accepted`` (the recovery loop retries it) rather than write a
+    # file that no process will read.
+    online, reason = presence_online(inbox_dir)
+    if not online:
+        LOG.warning(
+            "Shadow inbox delivery for agent=%s deferred: %s", agent_id, reason
+        )
+        return None
 
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%d_%H%M%S_%f")

@@ -53,8 +53,18 @@ def _set_agent_backend(root, *, backend, allowed, extra=None):
     path.write_text(json.dumps(document), encoding="utf-8")
 
 
+def _listen(inbox) -> None:
+    """Stand in for a working Shadow watcher: it publishes a live marker."""
+    inbox.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+    (inbox / ".presence.json").write_text(
+        json.dumps({"state": "processing", "updated_at": stamp}), encoding="utf-8"
+    )
+
+
 def _shadow_ingress(tmp_path):
     inbox = tmp_path / "workspaces" / "reviewer" / "inbox"
+    _listen(inbox)
     _configure(tmp_path)
     _set_agent_backend(
         tmp_path,
