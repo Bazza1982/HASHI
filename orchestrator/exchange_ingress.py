@@ -17,6 +17,11 @@ from typing import Any
 from datetime import datetime, timedelta, timezone
 
 from orchestrator.exchange_config import ExchangeConfig, load_exchange_config
+from orchestrator.exchange_shadow import (
+    ShadowInboxOffline,
+    deliver_shadow_inbox,
+    shadow_inbox_dir,
+)
 from orchestrator.message_context import (
     CONNECTOR_EVIDENCE_METADATA_KEY,
     seal_connector_evidence,
@@ -40,6 +45,12 @@ EXCHANGE_INGRESS_CLAIMS_VERSION = 1
 EXCHANGE_SOURCE = "hchat-exchange"
 SCHEDULING_LEASE_SECONDS = 30.0
 INBOX_DEDUP_RETENTION_SECONDS = 30 * 24 * 60 * 60
+_NEXT_INBOX_ORDER = """
+    MAX(
+        COALESCE((SELECT MAX(acceptance_order) FROM exchange_inbox), 0),
+        COALESCE((SELECT MAX(retry_order) FROM exchange_inbox), 0)
+    ) + 1
+"""
 
 
 logger = logging.getLogger(__name__)
@@ -295,9 +306,15 @@ class ExchangeInbox:
                 connection.execute(
                     "ALTER TABLE exchange_inbox ADD COLUMN acceptance_order INTEGER"
                 )
+            if "retry_order" not in columns:
+                connection.execute("ALTER TABLE exchange_inbox ADD COLUMN retry_order INTEGER")
+                connection.execute("DROP TRIGGER IF EXISTS exchange_inbox_assign_acceptance_order")
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS exchange_inbox_retry_order ON exchange_inbox(retry_order)"
+            )
             # Keep the legacy committed insertion order; wall time can tie or regress.
             last_order = int(connection.execute(
-                "SELECT COALESCE(MAX(acceptance_order), 0) FROM exchange_inbox"
+                f"SELECT ({_NEXT_INBOX_ORDER}) - 1"
             ).fetchone()[0])
             legacy = connection.execute(
                 "SELECT inbox_key FROM exchange_inbox WHERE acceptance_order IS NULL ORDER BY rowid"
@@ -312,13 +329,12 @@ class ExchangeInbox:
             )
             # Assign in the INSERT transaction, including in-flight legacy writers.
             connection.execute(
-                """
+                f"""
                 CREATE TRIGGER IF NOT EXISTS exchange_inbox_assign_acceptance_order
                 AFTER INSERT ON exchange_inbox WHEN NEW.acceptance_order IS NULL
                 BEGIN
                     UPDATE exchange_inbox
-                    SET acceptance_order=(SELECT COALESCE(MAX(acceptance_order), 0) + 1
-                                          FROM exchange_inbox)
+                    SET acceptance_order=({_NEXT_INBOX_ORDER})
                     WHERE inbox_key=NEW.inbox_key;
                 END
                 """
@@ -478,12 +494,13 @@ class ExchangeInbox:
         return self._record(row)
 
     def release(self, inbox_key: str, *, claimed_at: float | None = None) -> None:
+        """Release this claim to the tail of the durable recovery order."""
         now = time.time()
         with self._lock, self._connection() as connection:
             connection.execute(
-                """
+                f"""
                 UPDATE exchange_inbox
-                SET state='accepted', updated_at=?
+                SET state='accepted', updated_at=?, retry_order=({_NEXT_INBOX_ORDER})
                 WHERE inbox_key=? AND state='scheduling'
                     AND (? IS NULL OR updated_at=?)
                 """,
@@ -630,6 +647,7 @@ class ExchangeInbox:
         run_id: str | None,
         session_id: str | None,
         message_id: str | None,
+        redact_delivery: bool = False,
     ) -> InboxRecord:
         now = time.time()
         with self._lock, self._connection() as connection:
@@ -638,7 +656,8 @@ class ExchangeInbox:
                 """
                 UPDATE exchange_inbox
                 SET state='scheduled', request_id=?, run_id=?, session_id=?,
-                    message_id=?, updated_at=?
+                    message_id=?, updated_at=?,
+                    delivery_json=CASE WHEN ? THEN '{}' ELSE delivery_json END
                 WHERE inbox_key=?
                 """,
                 (
@@ -647,6 +666,7 @@ class ExchangeInbox:
                     str(session_id) if session_id else None,
                     str(message_id) if message_id else None,
                     now,
+                    redact_delivery,
                     str(inbox_key),
                 ),
             )
@@ -677,11 +697,24 @@ class ExchangeInbox:
         now: float | None = None,
         retention_seconds: float = INBOX_DEDUP_RETENTION_SECONDS,
     ) -> int:
-        """Remove only old scheduled markers; pending bodies remain recoverable."""
+        """Compact completed Shadow receipts and remove expired scheduled markers."""
 
         timestamp = time.time() if now is None else float(now)
         cutoff = timestamp - max(0.0, float(retention_seconds))
         with self._lock, self._connection() as connection:
+            # Older Shadow writes committed the same filename as both receipt
+            # IDs after the file moved into the inbox. A queued Run uses local
+            # Run, Session and Message IDs instead. Keep the original receipt
+            # timestamp so the same retention window applies to the marker.
+            connection.execute(
+                """
+                UPDATE exchange_inbox SET delivery_json='{}'
+                WHERE state='scheduled' AND delivery_json!='{}'
+                  AND run_id IS NULL AND session_id IS NULL
+                  AND request_id=message_id
+                  AND request_id GLOB 'message_????????_??????_??????_*.md'
+                """
+            )
             cursor = connection.execute(
                 """
                 DELETE FROM exchange_inbox
@@ -705,7 +738,7 @@ class ExchangeInbox:
                 SELECT * FROM exchange_inbox
                 WHERE state='accepted'
                    OR (state='scheduling' AND (? OR updated_at <= ?))
-                ORDER BY acceptance_order
+                ORDER BY COALESCE(retry_order, acceptance_order), acceptance_order
                 LIMIT ?
                 """,
                 (
@@ -895,9 +928,14 @@ class ExchangeIngressService:
         recipient = ExchangeAddress.from_mapping(delivery["recipient"])
         runtime = self._runtime_map().get(recipient.agent_id)
         if runtime is None or getattr(runtime, "startup_success", True) is False:
-            raise ExchangeIngressPermissionError(
-                "Exchange recipient runtime is unavailable"
-            )
+            # A Shadow agent runs no Worker: its inbox is the durable
+            # destination.  Resolve it with the same helper scheduling uses so
+            # acceptance and scheduling cannot disagree about who is a Shadow
+            # recipient.  Every other recipient keeps the rejection.
+            if shadow_inbox_dir(self.hashi_root, recipient.agent_id) is None:
+                raise ExchangeIngressPermissionError(
+                    "Exchange recipient runtime is unavailable"
+                )
         return self.inbox.accept(delivery)
 
     async def accept_async(self, *, evidence: Any, prompt: str) -> InboxRecord:
@@ -1174,6 +1212,34 @@ class ExchangeIngressService:
                 raise ExchangeIngressError("Exchange inbox record not found")
             config = await self._storage_call(load_exchange_config, self.hashi_root)
             prompt = render_exchange_hchat_prompt(record.delivery)
+            # A Shadow agent has no runtime: its durable destination is its own
+            # inbox, so commit the delivery there instead of demanding a Worker.
+            try:
+                shadow_message = await self._storage_call(
+                    deliver_shadow_inbox,
+                    self.hashi_root,
+                    record.delivery,
+                    prompt,
+                    identity=record.inbox_key,
+                )
+            except ShadowInboxOffline as exc:
+                # The watcher is not running.  Raise the retryable ingress
+                # error so the record is released back to ``accepted`` and the
+                # recovery loop retries it; scheduling it as if a Worker had
+                # taken it would report ``scheduled`` with no inbox file.
+                raise ExchangeIngressUnavailable(
+                    "Shadow inbox watcher is offline: " + str(exc.reason)
+                ) from exc
+            if shadow_message is not None:
+                return await self._storage_call(
+                    self.inbox.mark_scheduled,
+                    inbox_key,
+                    request_id=shadow_message,
+                    run_id=None,
+                    session_id=None,
+                    message_id=shadow_message,
+                    redact_delivery=True,
+                )
             # The message was already accepted under a live publish decision.
             # A later unpublish blocks new acceptance but does not discard this
             # committed message.
@@ -1518,8 +1584,9 @@ class ExchangeIngressService:
                 )
             except Exception as exc:
                 logger.warning(
-                    "Exchange inbox item recovery deferred (%s)",
+                    "Exchange inbox item recovery deferred (%s: %s)",
                     type(exc).__name__,
+                    str(exc)[:160],
                 )
                 continue
         return recovered

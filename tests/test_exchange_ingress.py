@@ -675,6 +675,9 @@ def test_legacy_inbox_migration_preserves_acceptance_and_record_fields(tmp_path,
             connection.execute("DROP TRIGGER IF EXISTS exchange_inbox_assign_acceptance_order")
             connection.execute("DROP INDEX exchange_inbox_acceptance_order")
             connection.execute("ALTER TABLE exchange_inbox DROP COLUMN acceptance_order")
+        if "retry_order" in columns:
+            connection.execute("DROP INDEX exchange_inbox_retry_order")
+            connection.execute("ALTER TABLE exchange_inbox DROP COLUMN retry_order")
     # Independent owners can initialize the legacy database concurrently.
     with ThreadPoolExecutor(max_workers=3) as pool:
         reopened = list(pool.map(lambda _: ExchangeInbox(path), range(3)))

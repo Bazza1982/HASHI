@@ -54,6 +54,37 @@ from remote.security.shared_token import load_shared_token
 
 logger = logging.getLogger(__name__)
 
+# aiohttp only answers pings unless `heartbeat` is set; through a
+# Cloudflare tunnel an idle socket is dropped with 1006 after a few
+# silent minutes, so ping well inside that idle window.
+WSS_HEARTBEAT_SECONDS = 25
+# Grace granted to callers that arrive during a 1006 reconnect.
+RECONNECT_GRACE_SECONDS = 5.0
+# Keep the number of detached tasks bounded as well as their HTTP requests.
+# Work above the cap stays in `accepted` for the periodic recovery loop.
+SCHEDULE_CONCURRENCY = 4
+# The accept call is one cheap transaction; the schedule call walks several
+# serialised storage transactions and each one may have to wait out a SQLite
+# lock.  Giving both the same 10s total budget aborted a schedule that would
+# have finished, and the cancelled claim rolled the row back to 'accepted'.
+LOCAL_INGRESS_TIMEOUT_SECONDS = 10.0
+SCHEDULE_INGRESS_TIMEOUT_SECONDS = 30.0
+
+# Detached schedule tasks are kept referenced until they finish; otherwise the
+# event loop may garbage-collect a task mid-flight.
+_SCHEDULE_TASKS: set = set()
+_SCHEDULE_SLOTS: asyncio.Semaphore | None = None
+
+
+def _schedule_slots() -> asyncio.Semaphore:
+    """Bounded gate for background PAO scheduling, created once."""
+
+    global _SCHEDULE_SLOTS
+    if _SCHEDULE_SLOTS is None:
+        _SCHEDULE_SLOTS = asyncio.Semaphore(SCHEDULE_CONCURRENCY)
+    return _SCHEDULE_SLOTS
+
+
 
 class ExchangeTransportError(RuntimeError):
     def __init__(self, code: str, *, retryable: bool = False):
@@ -84,7 +115,16 @@ class ExchangeTransport:
         )
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
+        # Schedule tasks belong to one run: ``start()`` bumps this counter so
+        # a waiter queued before a stop cannot resume on the next run, even
+        # though the same ``_stop_event`` is cleared again.
+        self._run_generation = 0
+        self._schedule_tasks: set = set()
         self._ready_event = asyncio.Event()
+        # The socket whose hello/welcome/publish handshake actually completed.
+        # Readiness has to belong to that socket: a freshly opened one becomes
+        # visible in self._ws long before its sender publish is confirmed.
+        self._ready_ws = None
         self._write_lock = asyncio.Lock()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._welcome: dict[str, Any] | None = None
@@ -129,6 +169,7 @@ class ExchangeTransport:
         # Resolve once before backgrounding so an enabled-but-broken
         # credential reference fails closed and is visible at startup.
         load_exchange_credential(self.hashi_root, config)
+        self._run_generation += 1
         self._stop_event.clear()
         self._task = asyncio.create_task(
             self._run_forever(),
@@ -138,6 +179,12 @@ class ExchangeTransport:
     async def stop(self) -> None:
         self._stop_event.set()
         self._ready_event.clear()
+        # Reclaim the scheduling tasks this run spawned.  A waiter still
+        # queued on the slot semaphore would otherwise resume after a later
+        # start(); the inbox rows stay durable and recovery retries them.
+        for pending in list(self._schedule_tasks):
+            pending.cancel()
+        self._schedule_tasks.clear()
         ws = self._ws
         if ws is not None and not ws.closed:
             await ws.close()
@@ -216,6 +263,7 @@ class ExchangeTransport:
                     getattr(self._ws, "close_code", None),
                 )
             finally:
+                self._ready_ws = None
                 self._ready_event.clear()
                 self._ws = None
                 self._welcome = None
@@ -286,6 +334,7 @@ class ExchangeTransport:
                 headers=headers,
                 protocols=(SUBPROTOCOL,),
                 autoping=True,
+                heartbeat=WSS_HEARTBEAT_SECONDS,
                 autoclose=True,
                 max_msg_size=65536,
             ) as ws:
@@ -346,6 +395,7 @@ class ExchangeTransport:
                 }
                 self._connected_at = self.clock()
                 self._last_error_code = None
+                self._ready_ws = ws
                 self._ready_event.set()
 
                 delivery_queue: asyncio.Queue = asyncio.Queue(maxsize=100)
@@ -553,6 +603,7 @@ class ExchangeTransport:
         ws: aiohttp.ClientWebSocketResponse,
         delivery: Mapping[str, Any],
     ) -> None:
+        generation = self._run_generation
         welcome = self._welcome
         if welcome is None:
             raise ExchangeTransportError("STALE_CONNECTION")
@@ -607,11 +658,68 @@ class ExchangeTransport:
                 status="delivered",
             ),
         )
-        schedule_status, schedule = await self._post_ingress(
-            "/api/bridge/exchange/schedule",
-            prompt=prompt,
-            evidence=evidence,
+        # Scheduling is detached from the receive loop.  The inbox row is
+        # durable and ACKed at this point, so a slow (or hung) schedule answer
+        # must not delay the accept and ACK of the next delivery queued on this
+        # same connection; Workbench owns recovery for an ACKed-unscheduled row.
+        if (
+            generation != self._run_generation
+            or self._stop_event.is_set()
+            or len(_SCHEDULE_TASKS) >= SCHEDULE_CONCURRENCY
+        ):
+            return
+        task = asyncio.create_task(
+            self._schedule_acked(
+                prompt=prompt,
+                evidence=evidence,
+                generation=generation,
+            )
         )
+        _SCHEDULE_TASKS.add(task)
+        self._schedule_tasks.add(task)
+        task.add_done_callback(_SCHEDULE_TASKS.discard)
+        task.add_done_callback(self._schedule_tasks.discard)
+
+    async def _schedule_acked(
+        self,
+        *,
+        prompt: str,
+        evidence: Mapping[str, Any],
+        generation: int | None = None,
+    ) -> None:
+        # A task queued on the slot semaphore must not start work after the
+        # transport was stopped: the row is durable and ACKed, so leaving it
+        # ``accepted`` is correct and recovery will retry it on the next run.
+        # The run generation separates a real stop from a later start(), which
+        # clears the same event; the flag alone would let stale waiters resume.
+        wanted = self._run_generation if generation is None else generation
+        if self._stop_event.is_set() or wanted != self._run_generation:
+            return
+        async with _schedule_slots():
+            if self._stop_event.is_set() or wanted != self._run_generation:
+                return
+            await self._schedule_acked_slot(prompt=prompt, evidence=evidence)
+
+    async def _schedule_acked_slot(
+        self,
+        *,
+        prompt: str,
+        evidence: Mapping[str, Any],
+    ) -> None:
+        try:
+            schedule_status, schedule = await self._post_ingress(
+                "/api/bridge/exchange/schedule",
+                prompt=prompt,
+                evidence=evidence,
+                timeout_total=SCHEDULE_INGRESS_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # transport went away mid-restart
+            logger.warning(
+                "Exchange inbox scheduling deferred (%s)", type(exc).__name__
+            )
+            return
         if schedule_status >= 400 or not schedule.get("ok"):
             # Workbench owns a periodic recovery loop for this already-ACKed
             # accepted row.  Never ask Exchange to create a second delivery.
@@ -626,12 +734,13 @@ class ExchangeTransport:
         *,
         prompt: str,
         evidence: Mapping[str, Any],
+        timeout_total: float = LOCAL_INGRESS_TIMEOUT_SECONDS,
     ) -> tuple[int, dict[str, Any]]:
         payload = {
             "prompt": prompt,
             "connector_evidence": dict(evidence),
         }
-        timeout = aiohttp.ClientTimeout(total=10)
+        timeout = aiohttp.ClientTimeout(total=timeout_total)
         last_status = 503
         async with aiohttp.ClientSession(timeout=timeout) as session:
             for host in local_http_hosts():
@@ -770,6 +879,44 @@ class ExchangeTransport:
         self._receipt_waiters[message_id] = waiter
         return waiter
 
+    def _socket_published(self, ws) -> bool:
+        """True only for an open socket whose own publish confirmation landed."""
+        return (
+            ws is not None
+            and not getattr(ws, "closed", True)
+            and self._ready_ws is ws
+            and self._ready_event.is_set()
+        )
+
+    async def _wait_published(self, timeout: float):
+        """Wait for the current connection to finish hello/welcome/publish."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(timeout, 0.0)
+        while True:
+            if self._socket_published(self._ws):
+                return self._ws
+            if loop.time() >= deadline:
+                return None
+            await asyncio.sleep(0.05)
+
+    async def _ws_for_send(self, timeout: float | None = None):
+        """Return a socket that finished its handshake and publish confirmation.
+
+        A 1006 close leaves the ready flag set until the disconnect handler runs,
+        and a freshly upgraded socket is visible before hello/welcome/publish
+        complete.  Both are settled here: the caller only gets a socket whose
+        readiness belongs to it, and an Exchange that is not enabled keeps its
+        own EXCHANGE_DISABLED answer instead of a retryable outage.
+        """
+        if self._socket_published(self._ws):
+            return self._ws
+        config = self._config or load_exchange_config(self.hashi_root)
+        if not config.enabled:
+            raise ExchangeTransportError("EXCHANGE_DISABLED")
+        return await self._wait_published(
+            RECONNECT_GRACE_SECONDS if timeout is None else timeout
+        )
+
     async def _wait_ready(self, timeout: float = 10) -> None:
         if self._config is None or not self._config.enabled:
             raise ExchangeTransportError("EXCHANGE_DISABLED")
@@ -799,8 +946,7 @@ class ExchangeTransport:
         if authorization_resources or private_authorization_proofs:
             raise ExchangeTransportError("UNSUPPORTED_CAPABILITY")
         destination = PublicAddress.parse(to_address)
-        await self._wait_ready()
-        ws = self._ws
+        ws = await self._ws_for_send()
         if ws is None or ws.closed:
             raise ExchangeTransportError("EXCHANGE_UNAVAILABLE", retryable=True)
         normalized_sender = str(from_agent or "").strip().lower()
