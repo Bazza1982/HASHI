@@ -49,10 +49,23 @@ ordinary `openai_compatible` service declaration.
 
 ## Instance configuration
 
-Start with `examples/voice_catalog.example.json`, copy it to the repository
-root as `voice_catalog.json`, and edit only the instance copy. Existing Agent
+Start with `examples/voice_catalog.example.json`, copy it as
+`voice_catalog.json` beside the instance's other configuration - in
+`bridge_home` when that is configured (the code root may be mounted read-only),
+otherwise in the repository root - and edit only the instance copy. An existing
+`bridge_home/voice_catalog.json` always wins over `project_root`, which stays as
+the compatibility fallback for single-root installs. Existing Agent
 Workers safely refresh a changed valid revision before a new synthesis; new
-calls freeze the revision they start with. Each Agent still keeps its `/voice`
+calls freeze the revision they start with.
+
+The path itself is re-probed, not just the file: the Agent Worker (`/voice`) and
+the Call service resolve the catalogue again at every refresh and at every new
+call, so an instance copy that is created or removed while they run takes effect
+without a restart - creating it picks the `bridge_home` copy, removing it falls
+back to the `project_root` compatibility copy rather than the builtin default. An
+active call keeps the snapshot it started with. A corrupt instance copy is a Call
+boundary error (`503 call_tts_catalog_invalid`): it no longer aborts the setup
+write, so the Backend API still starts and only `/call` reports the fault. Each Agent still keeps its `/voice`
 selection in its own revisioned `voice_state.json`, while Call stores its
 selection in the separate Call profile.
 
@@ -244,3 +257,36 @@ OpenAI-compatible services may declare a positive `max_input_chars` (up to
 100000). The provider applies the smaller of this advertised input limit and
 the caller's speech limit before building its actual request. This also bounds
 new Agents and Call speech, rather than only a one-time Agent state migration.
+
+### Call bootstrap and a catalogue with no selectable voices
+
+A split deployment may legitimately disable every builtin service. Call setup
+then still writes its initial declaration so the Backend API starts: the
+declaration carries the speech-to-text and vision targets and **no** text-to-
+speech slot, and the diagnosis surfaces at the Call boundary as
+`call_tts_catalog_empty` (503) rather than as a startup failure.
+
+The derived Call default follows the instance catalogue. When a declaration was
+bootstrapped while the catalogue was unreadable, it names the builtin cloud TTS;
+an instance served from its own catalogue does not offer that target, so the
+default is re-derived from the catalogue at read time instead of failing every
+new Call with `call_target_unavailable`. Only the derived `default_profile`
+follows the catalogue: `agent_defaults` entries and saved per-Agent profiles
+keep whatever was chosen explicitly, and the bootstrapped value stays in the
+file as the recorded history of that write.
+
+
+### Call default repair follows only bootstrapped values
+
+A default derived at read time repairs a declaration that was bootstrapped without
+a usable catalogue: no `tts` slot, or still exactly the slot the bootstrap writes
+(`openrouter-gemini-tts` with voice `Achernar` and no options). A different voice or
+options on the same provider is an administrator's choice, so when its service
+leaves the catalogue a new Call reports `call_target_unavailable` (409) instead of
+silently speaking through a service nobody chose.
+
+Saving one Agent's profile reads the declaration twice: once to validate the
+revision the form carries, once to write the revision document rather than the
+read-time projection. A write that lands between the two reads invalidates the
+validated revision, so the save fails `call_configuration_changed` (409) instead of
+overwriting the concurrent change.

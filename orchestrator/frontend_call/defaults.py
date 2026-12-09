@@ -7,6 +7,32 @@ from .voice_catalog import GEMINI_VOICES
 
 _VOICE_STYLES = {name: style for name, (_gender, style) in GEMINI_VOICES.items()}
 
+# The cloud target a declaration bootstrapped without a catalogue names; the
+# read-time repair only follows the instance catalogue away from this value.
+BUILTIN_TTS_TARGET = "openrouter-gemini-tts"
+# The voice a bootstrap pairs with that target: the read-time repair only
+# follows the catalogue while the slot is still exactly this one.
+BUILTIN_TTS_VOICE = "Achernar"
+
+
+def default_tts_slot(candidates):
+    """Pick a default TTS slot from ``(target_id, voice_ids)`` pairs.
+
+    One rule for the bootstrap declaration and for a repaired catalogue, so a
+    default derived at either moment names the same service.
+    """
+
+    usable = [
+        (target_id, tuple(voice_ids))
+        for target_id, voice_ids in candidates
+        if voice_ids
+    ]
+    if not usable:
+        return None
+    preferred = BUILTIN_TTS_TARGET
+    selected = next((row for row in usable if row[0] == preferred), usable[0])
+    return {"target_id": selected[0], "voice_id": selected[1][0], "options": {}}
+
 
 def default_call_configuration(*, voice_catalog=None):
     common = {
@@ -37,7 +63,7 @@ def default_call_configuration(*, voice_catalog=None):
             1,
             {
                 **common,
-                "id": "openrouter-gemini-tts",
+                "id": BUILTIN_TTS_TARGET,
                 "kind": "tts",
                 "label": "Gemini 3.8 Flash-Lite TTS (OpenRouter)",
                 "model": "google/gemini-3.8-flash-lite-tts",
@@ -48,36 +74,28 @@ def default_call_configuration(*, voice_catalog=None):
             },
         )
         tts_profile = {
-            "target_id": "openrouter-gemini-tts",
-            "voice_id": "Achernar",
+            "target_id": BUILTIN_TTS_TARGET,
+            "voice_id": BUILTIN_TTS_VOICE,
             "options": {},
         }
     else:
-        candidates = [
-            service_id
+        # A catalogue may legally disable every builtin service. That still has
+        # to produce a declaration: the missing-voice diagnosis belongs to the
+        # Call boundary (call_tts_catalog_empty) and must not block API startup.
+        tts_profile = default_tts_slot(
+            (service_id, voice_catalog.voice_ids(service_id))
             for service_id in voice_catalog.service_ids
-            if voice_catalog.voice_ids(service_id)
-        ]
-        if not candidates:
-            raise ValueError("the shared TTS catalogue has no selectable voices")
-        selected = (
-            "openrouter-gemini-tts"
-            if "openrouter-gemini-tts" in candidates
-            else candidates[0]
         )
-        tts_profile = {
-            "target_id": selected,
-            "voice_id": voice_catalog.voice_ids(selected)[0],
-            "options": {},
-        }
+    default_profile = {
+        "stt": {"target_id": "openrouter-whisper", "options": {}},
+        "vision": {"target_id": "openrouter-gemini-vision", "options": {}},
+    }
+    if tts_profile is not None:
+        default_profile["tts"] = tts_profile
     return {
         "version": 1,
         "enabled": True,
         "targets": targets,
-        "default_profile": {
-            "stt": {"target_id": "openrouter-whisper", "options": {}},
-            "tts": tts_profile,
-            "vision": {"target_id": "openrouter-gemini-vision", "options": {}},
-        },
+        "default_profile": default_profile,
         "profiles": {},
     }

@@ -173,6 +173,7 @@ from orchestrator.telegram_notifications import (
     disable_notification,
     notification_mode,
 )
+from orchestrator.voice_catalog import catalog_path_resolver, resolve_catalog_path
 from orchestrator.voice_manager import VoiceManager
 from orchestrator.phone_manager import PhoneConfigError, PhoneManager
 
@@ -416,7 +417,14 @@ class FlexibleAgentRuntime:
             ffmpeg_cmd="ffmpeg",
             secrets=self.secrets,
             native_capabilities=list(config.allowed_backends or ()),
-            catalog_path=Path(self.global_config.project_root) / "voice_catalog.json",
+            catalog_path=resolve_catalog_path(
+                getattr(self.global_config, "bridge_home", None),
+                self.global_config.project_root,
+            ),
+            catalog_resolver=catalog_path_resolver(
+                getattr(self.global_config, "bridge_home", None),
+                self.global_config.project_root,
+            ),
             project_root=Path(self.global_config.project_root),
         )
         self.phone_manager = PhoneManager(self.workspace_dir)

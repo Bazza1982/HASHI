@@ -301,14 +301,18 @@ class VoiceManager:
         preview_asset_root: Path | None = None,
         tts_preview_asset_root: Path | None = None,
         catalog_path: Path | None = None,
+        catalog_resolver: Callable[[], Path | None] | None = None,
         project_root: Path | None = None,
     ):
         self.workspace_dir = workspace_dir
         self.media_dir = media_dir
         self.project_root = Path(project_root or self.PROJECT_ROOT).resolve()
+        self._catalog_resolver = catalog_resolver
         self.catalog_path = (
             Path(catalog_path).resolve() if catalog_path is not None else None
         )
+        if self.catalog_path is None and catalog_resolver is not None:
+            self.catalog_path = self._resolve_catalog_path()
         self.state_path = workspace_dir / "voice_state.json"
         self.output_dir = media_dir / "voice"
         self.ffmpeg_cmd = ffmpeg_cmd
@@ -333,18 +337,25 @@ class VoiceManager:
             # Worker down. Voice actions fail closed until the file is repaired.
             self.voice_catalog = VoiceCatalog.load(project_root=self.project_root)
             self._voice_catalog_error = exc
-        self._voice_catalog_signature = self._catalog_signature()
+        self._voice_catalog_signature = self._catalog_signature(self.catalog_path)
         self.VOICE_PRESETS = self.voice_catalog.presets
         self._apply_catalog_default_state()
         self._provider_cooldowns: dict[str, tuple[float, VoiceProviderFailure]] = {}
         self.voice_audit_path = self.workspace_dir / "logs" / "voice_synthesis.jsonl"
         self._voice_audit_lock = threading.Lock()
 
-    def _catalog_signature(self) -> tuple[int, int] | None:
-        if self.catalog_path is None:
+    def _resolve_catalog_path(self) -> Path | None:
+        """Re-probe the roots so a catalogue appearing or vanishing is seen."""
+        if self._catalog_resolver is None:
+            return getattr(self, "catalog_path", None)
+        resolved = self._catalog_resolver()
+        return Path(resolved).resolve() if resolved is not None else None
+
+    def _catalog_signature(self, path: Path | None) -> tuple[int, int] | None:
+        if path is None:
             return None
         try:
-            stat = self.catalog_path.stat()
+            stat = path.stat()
         except FileNotFoundError:
             return (0, 0)
         except OSError:
@@ -352,9 +363,11 @@ class VoiceManager:
         return (int(stat.st_mtime_ns), int(stat.st_size))
 
     def _refresh_voice_catalog(self) -> None:
-        signature = self._catalog_signature()
-        if signature == self._voice_catalog_signature:
+        path = self._resolve_catalog_path()
+        signature = self._catalog_signature(path)
+        if path == self.catalog_path and signature == self._voice_catalog_signature:
             return
+        self.catalog_path = path
         try:
             catalog = VoiceCatalog.load(
                 instance_path=self.catalog_path,

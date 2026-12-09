@@ -189,10 +189,12 @@ class CallConfig:
         path,
         *,
         voice_catalog_path=None,
+        catalog_resolver=None,
         project_root=None,
         platform=None,
     ):
         self.path = Path(path)
+        self._catalog_resolver = catalog_resolver
         self.voice_catalog_path = (
             Path(voice_catalog_path) if voice_catalog_path is not None else None
         )
@@ -200,11 +202,16 @@ class CallConfig:
         self.platform = platform
 
     def _voice_catalog(self):
-        if self.voice_catalog_path is None:
+        path = (
+            self._catalog_resolver()
+            if self._catalog_resolver is not None
+            else self.voice_catalog_path
+        )
+        if path is None:
             return None
         try:
             return VoiceCatalog.load(
-                instance_path=self.voice_catalog_path,
+                instance_path=Path(path),
                 project_root=self.project_root,
                 platform=self.platform,
             )
@@ -251,6 +258,49 @@ class CallConfig:
             "catalog_revision": catalog.revision,
         }
 
+    def _default_profile_with_available_tts(self, doc, targets):
+        """Let a bootstrapped default follow a repaired instance catalogue.
+
+        Only a default this code bootstrapped follows the catalogue: it is
+        either absent (a catalogue that legally offered no voice at bootstrap
+        time leaves no ``tts`` slot) or still the built-in cloud target. An
+        explicit instance default is administrator configuration, so when its
+        service disappears the Call boundary reports ``call_target_unavailable``
+        rather than silently speaking through a service nobody chose.
+        """
+
+        from .defaults import BUILTIN_TTS_TARGET, BUILTIN_TTS_VOICE, default_tts_slot
+
+        default = doc.get("default_profile")
+        if not isinstance(default, dict):
+            return doc
+        slot = default.get("tts")
+        if slot is not None and not isinstance(slot, dict):
+            return doc
+        if isinstance(slot, dict):
+            if slot.get("target_id") in targets:
+                return doc
+            # Only the exact slot the bootstrap writes proves the default is
+            # ours: an administrator who picked the same provider with another
+            # voice or options is configuration, not a bootstrap remnant.
+            if (
+                slot.get("target_id") != BUILTIN_TTS_TARGET
+                or slot.get("voice_id") != BUILTIN_TTS_VOICE
+                or (slot.get("options") or {})
+            ):
+                return doc
+
+        replacement = default_tts_slot(
+            (row["id"], row.get("voices", ()))
+            for row in targets.values()
+            if row.get("kind") == "tts"
+        )
+        if replacement is None:
+            return doc
+        updated = doc.copy()
+        updated["default_profile"] = {**default, "tts": replacement}
+        return updated
+
     def _read_bundle(self):
         try:
             doc = read_config_json(self.path)
@@ -283,6 +333,7 @@ class CallConfig:
                 targets[service_id] = self._catalog_target(catalog, service_id)
             if not any(row["kind"] == "tts" for row in targets.values()):
                 raise CallError("call_tts_catalog_empty", 503)
+            doc = self._default_profile_with_available_tts(doc, targets)
         revision = (
             doc.revision
             if catalog is None
@@ -297,12 +348,24 @@ class CallConfig:
         except FileNotFoundError:
             from .defaults import default_call_configuration
 
-            self._write(
-                new_config_json(
-                    self.path,
-                    default_call_configuration(voice_catalog=self._voice_catalog()),
+            try:
+                try:
+                    catalog = self._voice_catalog()
+                except CallError:
+                    # An unreadable instance catalogue belongs to the Call boundary:
+                    # the setup write still has to succeed so the API can start.
+                    catalog = None
+                self._write(
+                    new_config_json(
+                        self.path,
+                        default_call_configuration(voice_catalog=catalog),
+                    )
                 )
-            )
+            except Exception:
+                # Bootstrap is best effort too: an exceptional declaration leaves
+                # the instance unconfigured (call_not_configured at the boundary)
+                # instead of taking the authenticated chat/command API down.
+                return
         except Exception:
             # A bad optional media declaration fails at the call boundary,
             # without taking the authenticated chat/command API down with it.
@@ -551,10 +614,25 @@ class CallConfig:
         return profile, selected, catalog
 
     def save(self, owner, agent, revision, profile):
-        doc, targets, _catalog, effective_revision = self._read_bundle()
+        first, targets, _catalog, effective_revision = self._read_bundle()
         if revision != effective_revision:
             raise CallError("call_configuration_changed", 409)
         profile = self.validate_profile(profile, targets)
+        # Write the revision document, not the projection `_read_bundle` hands
+        # back: a default derived at read time must never be persisted by an
+        # unrelated profile save.
+        try:
+            doc = read_config_json(self.path)
+        except FileNotFoundError as exc:
+            raise CallError("call_not_configured", 503) from exc
+        except Exception as exc:
+            raise CallError("call_configuration_invalid", 503) from exc
+        # The caller validated the document revision of the first read. A write
+        # that landed between the two reads invalidates it; accepting the
+        # second read would validate a revision nobody sent and let a stale
+        # form overwrite the concurrent save.
+        if doc.revision != first.revision:
+            raise CallError("call_configuration_changed", 409)
         profiles = doc.setdefault("profiles", {})
         if len(profiles) >= 200 and digest([owner, agent]) not in profiles:
             raise CallError("call_profile_limit", 429)
