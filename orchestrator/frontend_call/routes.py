@@ -8,7 +8,7 @@ import logging
 import time
 from pathlib import Path
 from aiohttp import web
-from orchestrator.voice_catalog import resolve_catalog_path
+from orchestrator.voice_catalog import catalog_path_resolver, resolve_catalog_path
 from orchestrator.voice_manager import VoiceManager
 from .adapters import MediaAdapters
 from .config import CallConfig
@@ -35,9 +35,14 @@ def register_call_api(api):
     media_root = Path(
         getattr(global_config, "base_media_dir", None) or bridge_home / "media"
     )
+    catalog_resolver = catalog_path_resolver(bridge_home, project_root)
     catalog_path = resolve_catalog_path(bridge_home, project_root)
     catalog_options = (
-        {"voice_catalog_path": catalog_path, "project_root": project_root}
+        {
+            "voice_catalog_path": catalog_path,
+            "catalog_resolver": catalog_resolver,
+            "project_root": project_root,
+        }
         if global_config is not None
         else {}
     )
@@ -54,6 +59,7 @@ def register_call_api(api):
             ffmpeg_cmd="ffmpeg",
             secrets=getattr(api, "voice_secrets", getattr(api, "secrets", None)),
             catalog_path=catalog_path,
+            catalog_resolver=catalog_resolver,
             project_root=project_root,
         )
         tts_synthesizer = CatalogCallTTS(

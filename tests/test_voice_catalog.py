@@ -8,6 +8,7 @@ import pytest
 from orchestrator.voice_catalog import (
     VoiceCatalog,
     VoiceCatalogError,
+    catalog_path_resolver,
     resolve_catalog_path,
 )
 from orchestrator.voice_synthesizer import VoiceAsset
@@ -527,3 +528,84 @@ async def test_catalog_service_input_limit_bounds_the_actual_speech_request(tmp_
         await provider.synthesize("Hello world. " * 120, tmp_path, "limit",
                                   voice_name="af_amy", max_chars=1200)
     assert 0 < len(submitted["input"]) <= 20
+
+
+def _catalog_with_label(label: str) -> dict:
+    payload = _openai_compatible_catalog()
+    payload["services"][0]["label"] = label
+    return payload
+
+
+def test_the_worker_repicks_the_catalogue_root_when_the_instance_copy_changes(tmp_path):
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    bridge_home.mkdir()
+    code_root.mkdir()
+    resolving = catalog_path_resolver(bridge_home, code_root)
+
+    manager = VoiceManager(
+        tmp_path / "agent",
+        tmp_path / "media",
+        catalog_path=resolving(),
+        catalog_resolver=resolving,
+        project_root=code_root,
+    )
+    # Neither root holds a catalogue yet: the builtin one is in force.
+    assert "lan-kokoro" not in manager.voice_catalog.service_ids
+
+    # It appears while the worker is already running.
+    _write_catalog(bridge_home / "voice_catalog.json", _catalog_with_label("Bridge Premium"))
+    manager.get_state()
+    assert manager.voice_catalog.service("lan-kokoro")["label"] == "Bridge Premium"
+
+    # Removing it falls back to the compatibility catalogue, not the builtin one.
+    _write_catalog(code_root / "voice_catalog.json", _catalog_with_label("Code Fallback"))
+    (bridge_home / "voice_catalog.json").unlink()
+    manager.get_state()
+    assert manager.voice_catalog.service("lan-kokoro")["label"] == "Code Fallback"
+
+
+def test_a_broken_bridge_catalogue_still_lets_the_api_start_and_fails_at_the_call_boundary(
+    tmp_path,
+):
+    from types import SimpleNamespace
+
+    from aiohttp import web
+
+    from orchestrator.frontend_call.config import CallConfig
+    from orchestrator.frontend_call.contract import CallError
+    from orchestrator.frontend_call.routes import register_call_api
+
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    bridge_home.mkdir()
+    code_root.mkdir()
+    (bridge_home / "voice_catalog.json").write_text("{ not json", encoding="utf-8")
+
+    api = SimpleNamespace(
+        app=web.Application(),
+        config_path=bridge_home / "agents.json",
+        admin_token="test-token",
+        live_voice_manager=SimpleNamespace(),
+        global_config=SimpleNamespace(
+            bridge_home=str(bridge_home),
+            project_root=str(code_root),
+            base_media_dir=str(bridge_home / "media"),
+        ),
+        _is_governed_profile=lambda: False,
+        _check_admin_auth=lambda request: False,
+        _v1_owner_id=lambda request: "owner",
+    )
+    register_call_api(api)
+
+    # Startup wrote the initial declaration instead of dying on the bad catalogue.
+    assert (bridge_home / "call_profiles.json").is_file()
+
+    config = CallConfig(
+        bridge_home / "call_profiles.json",
+        catalog_resolver=catalog_path_resolver(bridge_home, code_root),
+        project_root=code_root,
+    )
+    with pytest.raises(CallError) as excinfo:
+        config._voice_catalog()
+    assert excinfo.value.code == "call_tts_catalog_invalid"

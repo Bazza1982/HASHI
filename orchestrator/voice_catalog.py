@@ -8,7 +8,7 @@ import re
 import sys
 from ipaddress import ip_address, ip_network
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 from urllib.parse import urlsplit
 
 from orchestrator.config_json import read_config_json
@@ -645,11 +645,30 @@ def resolve_catalog_path(
     return Path(project_root) / VOICE_CATALOG_FILENAME if project_root else None
 
 
+def catalog_path_resolver(
+    bridge_home: str | Path | None,
+    project_root: str | Path | None,
+) -> Callable[[], Path | None]:
+    """Return a callable that re-probes both roots on every call.
+
+    A long-lived consumer (the agent Worker, the Call service) holds one of
+    these instead of a frozen path: the instance catalogue can be created or
+    removed while it runs, and both directions have to be picked up without a
+    restart. An active call keeps the snapshot it already resolved.
+    """
+
+    def resolve() -> Path | None:
+        return resolve_catalog_path(bridge_home, project_root)
+
+    return resolve
+
+
 __all__ = [
     "DEFAULT_VOICE_CATALOG_PATH",
     "SUPPORTED_TTS_ADAPTERS",
     "VOICE_CATALOG_FILENAME",
     "VoiceCatalog",
     "VoiceCatalogError",
+    "catalog_path_resolver",
     "resolve_catalog_path",
 ]

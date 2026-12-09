@@ -56,7 +56,16 @@ otherwise in the repository root - and edit only the instance copy. An existing
 `bridge_home/voice_catalog.json` always wins over `project_root`, which stays as
 the compatibility fallback for single-root installs. Existing Agent
 Workers safely refresh a changed valid revision before a new synthesis; new
-calls freeze the revision they start with. Each Agent still keeps its `/voice`
+calls freeze the revision they start with.
+
+The path itself is re-probed, not just the file: the Agent Worker (`/voice`) and
+the Call service resolve the catalogue again at every refresh and at every new
+call, so an instance copy that is created or removed while they run takes effect
+without a restart - creating it picks the `bridge_home` copy, removing it falls
+back to the `project_root` compatibility copy rather than the builtin default. An
+active call keeps the snapshot it started with. A corrupt instance copy is a Call
+boundary error (`503 call_tts_catalog_invalid`): it no longer aborts the setup
+write, so the Backend API still starts and only `/call` reports the fault. Each Agent still keeps its `/voice`
 selection in its own revisioned `voice_state.json`, while Call stores its
 selection in the separate Call profile.
 

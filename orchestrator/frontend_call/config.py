@@ -189,10 +189,12 @@ class CallConfig:
         path,
         *,
         voice_catalog_path=None,
+        catalog_resolver=None,
         project_root=None,
         platform=None,
     ):
         self.path = Path(path)
+        self._catalog_resolver = catalog_resolver
         self.voice_catalog_path = (
             Path(voice_catalog_path) if voice_catalog_path is not None else None
         )
@@ -200,11 +202,16 @@ class CallConfig:
         self.platform = platform
 
     def _voice_catalog(self):
-        if self.voice_catalog_path is None:
+        path = (
+            self._catalog_resolver()
+            if self._catalog_resolver is not None
+            else self.voice_catalog_path
+        )
+        if path is None:
             return None
         try:
             return VoiceCatalog.load(
-                instance_path=self.voice_catalog_path,
+                instance_path=Path(path),
                 project_root=self.project_root,
                 platform=self.platform,
             )
@@ -297,10 +304,16 @@ class CallConfig:
         except FileNotFoundError:
             from .defaults import default_call_configuration
 
+            try:
+                catalog = self._voice_catalog()
+            except CallError:
+                # An unreadable instance catalogue belongs to the Call boundary:
+                # the setup write still has to succeed so the API can start.
+                catalog = None
             self._write(
                 new_config_json(
                     self.path,
-                    default_call_configuration(voice_catalog=self._voice_catalog()),
+                    default_call_configuration(voice_catalog=catalog),
                 )
             )
         except Exception:
