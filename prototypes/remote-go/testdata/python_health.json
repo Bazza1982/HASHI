@@ -1,0 +1,458 @@
+[
+  {
+    "name": "ready",
+    "public": {
+      "can_start_hashi": true,
+      "discovery": {
+        "readiness": "ready",
+        "state": "ready"
+      },
+      "hashi_running": false,
+      "hashi_status": "inactive",
+      "hostname": "fixture-host",
+      "instance": {
+        "can_start_hashi": true,
+        "capabilities": [
+          "protocol_announce_v1",
+          "protocol_directory_v1",
+          "protocol_outbound_correlation_v1",
+          "protocol_ack_v1",
+          "protocol_reply_v1",
+          "workbench_gateway_v1",
+          "frontend_events_sse_v1",
+          "version_query_v1",
+          "tui_proxy_v1",
+          "restart_origin_delivery_v1",
+          "agent_move_receive_v1",
+          "agent_transfer_lifecycle_v1"
+        ],
+        "display_name": "Fixture",
+        "hashi_running": false,
+        "hashi_status": "inactive",
+        "hashi_version": null,
+        "instance_id": "FIXTURE",
+        "platform": "windows",
+        "remote_port": 8766,
+        "workbench_port": null
+      },
+      "lan_mode": false,
+      "lan_readiness": null,
+      "ok": true,
+      "pairing_auto_approve": false,
+      "pairing_token_ttl_seconds": 30,
+      "peer_count": 1,
+      "platform": "windows",
+      "protocol_auth_mode": "discovery-only",
+      "remote_status": "ready",
+      "shared_token_configured": false,
+      "status": "ready",
+      "trusted_view": false
+    },
+    "snapshot": {
+      "can_start_hashi": true,
+      "capabilities": [
+        "protocol_announce_v1",
+        "protocol_directory_v1",
+        "protocol_outbound_correlation_v1",
+        "protocol_ack_v1",
+        "protocol_reply_v1",
+        "workbench_gateway_v1",
+        "frontend_events_sse_v1",
+        "version_query_v1",
+        "tui_proxy_v1",
+        "restart_origin_delivery_v1",
+        "agent_move_receive_v1",
+        "agent_transfer_lifecycle_v1"
+      ],
+      "credential": {
+        "configured": false,
+        "generation": 1
+      },
+      "discovery": {
+        "readiness": "ready",
+        "state": "ready"
+      },
+      "hashi_status": "inactive",
+      "hostname": "fixture-host",
+      "instance": {
+        "display_name": "Fixture",
+        "instance_id": "FIXTURE",
+        "platform": "windows",
+        "private_fixture_field": "private",
+        "remote_port": 8766
+      },
+      "pairing_token_ttl_seconds": 30,
+      "peers": [
+        {
+          "host": "192.0.2.10",
+          "instance_id": "FIXTURE_PEER"
+        }
+      ],
+      "platform": "windows",
+      "profile": {
+        "address_candidates": [
+          {
+            "host": "192.168.1.1",
+            "scope": "lan",
+            "source": "interface_scan"
+          }
+        ],
+        "environment_kind": "windows"
+      }
+    },
+    "trusted": {
+      "can_start_hashi": true,
+      "credential": {
+        "configured": false,
+        "generation": 1
+      },
+      "discovery": {
+        "readiness": "ready",
+        "state": "ready"
+      },
+      "hashi_running": false,
+      "hashi_status": "inactive",
+      "hostname": "fixture-host",
+      "instance": {
+        "can_start_hashi": true,
+        "display_name": "Fixture",
+        "hashi_running": false,
+        "hashi_status": "inactive",
+        "instance_id": "FIXTURE",
+        "platform": "windows",
+        "private_fixture_field": "private",
+        "remote_port": 8766
+      },
+      "lan_mode": false,
+      "lan_readiness": null,
+      "local_network_profile": {
+        "address_candidates": [
+          {
+            "host": "192.168.1.1",
+            "scope": "lan",
+            "source": "interface_scan"
+          }
+        ],
+        "environment_kind": "windows"
+      },
+      "ok": true,
+      "pairing_auto_approve": false,
+      "pairing_token_ttl_seconds": 30,
+      "peers": [
+        {
+          "host": "192.0.2.10",
+          "instance_id": "FIXTURE_PEER"
+        }
+      ],
+      "platform": "windows",
+      "protocol_auth_mode": "discovery-only",
+      "remote_status": "ready",
+      "status": "ready",
+      "trusted_view": true
+    }
+  },
+  {
+    "name": "degraded",
+    "public": {
+      "can_start_hashi": true,
+      "discovery": {
+        "readiness": "degraded",
+        "state": "degraded"
+      },
+      "hashi_running": false,
+      "hashi_status": "inactive",
+      "hostname": "fixture-host",
+      "instance": {
+        "can_start_hashi": true,
+        "capabilities": [
+          "protocol_announce_v1",
+          "protocol_directory_v1",
+          "protocol_outbound_correlation_v1",
+          "protocol_ack_v1",
+          "protocol_reply_v1",
+          "workbench_gateway_v1",
+          "frontend_events_sse_v1",
+          "version_query_v1",
+          "tui_proxy_v1",
+          "restart_origin_delivery_v1",
+          "agent_move_receive_v1",
+          "agent_transfer_lifecycle_v1"
+        ],
+        "display_name": "Fixture",
+        "hashi_running": false,
+        "hashi_status": "inactive",
+        "hashi_version": null,
+        "instance_id": "FIXTURE",
+        "platform": "windows",
+        "remote_port": 8766,
+        "workbench_port": null
+      },
+      "lan_mode": false,
+      "lan_readiness": null,
+      "ok": true,
+      "pairing_auto_approve": false,
+      "pairing_token_ttl_seconds": 30,
+      "peer_count": 1,
+      "platform": "windows",
+      "protocol_auth_mode": "discovery-only",
+      "remote_status": "degraded",
+      "shared_token_configured": false,
+      "status": "degraded",
+      "trusted_view": false
+    },
+    "snapshot": {
+      "can_start_hashi": true,
+      "capabilities": [
+        "protocol_announce_v1",
+        "protocol_directory_v1",
+        "protocol_outbound_correlation_v1",
+        "protocol_ack_v1",
+        "protocol_reply_v1",
+        "workbench_gateway_v1",
+        "frontend_events_sse_v1",
+        "version_query_v1",
+        "tui_proxy_v1",
+        "restart_origin_delivery_v1",
+        "agent_move_receive_v1",
+        "agent_transfer_lifecycle_v1"
+      ],
+      "credential": {
+        "configured": false,
+        "generation": 1
+      },
+      "discovery": {
+        "readiness": "degraded",
+        "state": "degraded"
+      },
+      "hashi_status": "inactive",
+      "hostname": "fixture-host",
+      "instance": {
+        "display_name": "Fixture",
+        "instance_id": "FIXTURE",
+        "platform": "windows",
+        "private_fixture_field": "private",
+        "remote_port": 8766
+      },
+      "pairing_token_ttl_seconds": 30,
+      "peers": [
+        {
+          "host": "192.0.2.10",
+          "instance_id": "FIXTURE_PEER"
+        }
+      ],
+      "platform": "windows",
+      "profile": {
+        "address_candidates": [
+          {
+            "host": "192.168.1.2",
+            "scope": "lan",
+            "source": "interface_scan"
+          }
+        ],
+        "environment_kind": "windows"
+      }
+    },
+    "trusted": {
+      "can_start_hashi": true,
+      "credential": {
+        "configured": false,
+        "generation": 1
+      },
+      "discovery": {
+        "readiness": "degraded",
+        "state": "degraded"
+      },
+      "hashi_running": false,
+      "hashi_status": "inactive",
+      "hostname": "fixture-host",
+      "instance": {
+        "can_start_hashi": true,
+        "display_name": "Fixture",
+        "hashi_running": false,
+        "hashi_status": "inactive",
+        "instance_id": "FIXTURE",
+        "platform": "windows",
+        "private_fixture_field": "private",
+        "remote_port": 8766
+      },
+      "lan_mode": false,
+      "lan_readiness": null,
+      "local_network_profile": {
+        "address_candidates": [
+          {
+            "host": "192.168.1.2",
+            "scope": "lan",
+            "source": "interface_scan"
+          }
+        ],
+        "environment_kind": "windows"
+      },
+      "ok": true,
+      "pairing_auto_approve": false,
+      "pairing_token_ttl_seconds": 30,
+      "peers": [
+        {
+          "host": "192.0.2.10",
+          "instance_id": "FIXTURE_PEER"
+        }
+      ],
+      "platform": "windows",
+      "protocol_auth_mode": "discovery-only",
+      "remote_status": "degraded",
+      "status": "degraded",
+      "trusted_view": true
+    }
+  },
+  {
+    "name": "disabled",
+    "public": {
+      "can_start_hashi": true,
+      "discovery": {
+        "readiness": "disabled",
+        "state": "disabled"
+      },
+      "hashi_running": false,
+      "hashi_status": "inactive",
+      "hostname": "fixture-host",
+      "instance": {
+        "can_start_hashi": true,
+        "capabilities": [
+          "protocol_announce_v1",
+          "protocol_directory_v1",
+          "protocol_outbound_correlation_v1",
+          "protocol_ack_v1",
+          "protocol_reply_v1",
+          "workbench_gateway_v1",
+          "frontend_events_sse_v1",
+          "version_query_v1",
+          "tui_proxy_v1",
+          "restart_origin_delivery_v1",
+          "agent_move_receive_v1",
+          "agent_transfer_lifecycle_v1"
+        ],
+        "display_name": "Fixture",
+        "hashi_running": false,
+        "hashi_status": "inactive",
+        "hashi_version": null,
+        "instance_id": "FIXTURE",
+        "platform": "windows",
+        "remote_port": 8766,
+        "workbench_port": null
+      },
+      "lan_mode": false,
+      "lan_readiness": null,
+      "ok": true,
+      "pairing_auto_approve": false,
+      "pairing_token_ttl_seconds": 30,
+      "peer_count": 1,
+      "platform": "windows",
+      "protocol_auth_mode": "discovery-only",
+      "remote_status": "ready",
+      "shared_token_configured": false,
+      "status": "ready",
+      "trusted_view": false
+    },
+    "snapshot": {
+      "can_start_hashi": true,
+      "capabilities": [
+        "protocol_announce_v1",
+        "protocol_directory_v1",
+        "protocol_outbound_correlation_v1",
+        "protocol_ack_v1",
+        "protocol_reply_v1",
+        "workbench_gateway_v1",
+        "frontend_events_sse_v1",
+        "version_query_v1",
+        "tui_proxy_v1",
+        "restart_origin_delivery_v1",
+        "agent_move_receive_v1",
+        "agent_transfer_lifecycle_v1"
+      ],
+      "credential": {
+        "configured": false,
+        "generation": 1
+      },
+      "discovery": {
+        "readiness": "disabled",
+        "state": "disabled"
+      },
+      "hashi_status": "inactive",
+      "hostname": "fixture-host",
+      "instance": {
+        "display_name": "Fixture",
+        "instance_id": "FIXTURE",
+        "platform": "windows",
+        "private_fixture_field": "private",
+        "remote_port": 8766
+      },
+      "pairing_token_ttl_seconds": 30,
+      "peers": [
+        {
+          "host": "192.0.2.10",
+          "instance_id": "FIXTURE_PEER"
+        }
+      ],
+      "platform": "windows",
+      "profile": {
+        "address_candidates": [
+          {
+            "host": "192.168.1.3",
+            "scope": "lan",
+            "source": "interface_scan"
+          }
+        ],
+        "environment_kind": "windows"
+      }
+    },
+    "trusted": {
+      "can_start_hashi": true,
+      "credential": {
+        "configured": false,
+        "generation": 1
+      },
+      "discovery": {
+        "readiness": "disabled",
+        "state": "disabled"
+      },
+      "hashi_running": false,
+      "hashi_status": "inactive",
+      "hostname": "fixture-host",
+      "instance": {
+        "can_start_hashi": true,
+        "display_name": "Fixture",
+        "hashi_running": false,
+        "hashi_status": "inactive",
+        "instance_id": "FIXTURE",
+        "platform": "windows",
+        "private_fixture_field": "private",
+        "remote_port": 8766
+      },
+      "lan_mode": false,
+      "lan_readiness": null,
+      "local_network_profile": {
+        "address_candidates": [
+          {
+            "host": "192.168.1.3",
+            "scope": "lan",
+            "source": "interface_scan"
+          }
+        ],
+        "environment_kind": "windows"
+      },
+      "ok": true,
+      "pairing_auto_approve": false,
+      "pairing_token_ttl_seconds": 30,
+      "peers": [
+        {
+          "host": "192.0.2.10",
+          "instance_id": "FIXTURE_PEER"
+        }
+      ],
+      "platform": "windows",
+      "protocol_auth_mode": "discovery-only",
+      "remote_status": "ready",
+      "status": "ready",
+      "trusted_view": true
+    }
+  }
+]

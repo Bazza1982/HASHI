@@ -1,0 +1,84 @@
+package main
+
+import (
+	_ "embed"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"time"
+)
+
+//go:embed testdata/python_health.json
+var healthFixture []byte
+
+type goldenHealthCase struct {
+	Name     string
+	Snapshot fixtureSnapshot
+	Public   map[string]any
+	Trusted  map[string]any
+}
+
+// The fixture's JSON keys intentionally match the Python input vocabulary.
+type fixtureSnapshot struct {
+	Instance               map[string]any
+	Discovery              map[string]any
+	Credential             map[string]any
+	Peers                  []map[string]any
+	Profile                map[string]any
+	HashiStatus            string `json:"hashi_status"`
+	CanStartHashi          bool   `json:"can_start_hashi"`
+	Capabilities           []string
+	Hostname               string
+	Platform               string
+	PairingTokenTTLSeconds int `json:"pairing_token_ttl_seconds"`
+}
+
+func (f fixtureSnapshot) value() healthSnapshot {
+	return healthSnapshot{
+		Instance: f.Instance, Discovery: f.Discovery, Credential: f.Credential,
+		Peers: f.Peers, Profile: f.Profile, HashiStatus: f.HashiStatus,
+		CanStartHashi: f.CanStartHashi, Capabilities: f.Capabilities,
+		Hostname: f.Hostname, Platform: f.Platform, PairingTokenTTLSeconds: &f.PairingTokenTTLSeconds,
+	}
+}
+
+func readHealthCases() ([]goldenHealthCase, error) {
+	var cases []goldenHealthCase
+	err := json.Unmarshal(healthFixture, &cases)
+	return cases, err
+}
+
+func main() {
+	selected := flag.String("fixture", "", "synthetic profile: ready, degraded, or disabled")
+	flag.Parse()
+	if *selected == "" {
+		fmt.Fprintln(os.Stderr, "Remote protocol prototype: select a synthetic -fixture to run the loopback test server")
+		os.Exit(2)
+	}
+	cases, err := readHealthCases()
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, scenario := range cases {
+		if scenario.Name != *selected {
+			continue
+		}
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			log.Fatal(err)
+		}
+		snapshot := scenario.Snapshot.value()
+		server := http.Server{
+			Handler:           healthHandler(func() healthSnapshot { return snapshot }, newVerifier(""), time.Now),
+			ReadHeaderTimeout: 3 * time.Second,
+			WriteTimeout:      5 * time.Second,
+		}
+		fmt.Printf("Remote fixture endpoint: http://%s/health\n", listener.Addr())
+		log.Fatal(server.Serve(listener))
+	}
+	log.Fatalf("unknown synthetic fixture %q", *selected)
+}
