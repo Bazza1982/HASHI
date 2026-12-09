@@ -97,9 +97,9 @@ class AttachmentParsingTests(unittest.TestCase):
                 self.assertIn(expected, str(ctx.exception))
 
     def test_the_size_cap_rejects_instead_of_publishing(self):
-        original = na.MAX_NOTIFY_ATTACHMENT_BYTES
-        na.MAX_NOTIFY_ATTACHMENT_BYTES = 8
-        self.addCleanup(setattr, na, "MAX_NOTIFY_ATTACHMENT_BYTES", original)
+        original = na.attachment_limit_bytes
+        na.attachment_limit_bytes = lambda: 8
+        self.addCleanup(setattr, na, "attachment_limit_bytes", original)
         with self.assertRaises(na.NotifyAttachmentError) as ctx:
             na.build_attachment({"filename": "big.txt", "data_base64": "aGVsbG8gd29ybGQ="})
         self.assertIn("exceeds", str(ctx.exception))
@@ -219,8 +219,12 @@ class NotifyBranchTests(unittest.TestCase):
         source = (REPO / "orchestrator" / "workbench_api.py").read_text(encoding="utf-8")
         anchor = source.find("from orchestrator.notify_attachments import notify_attachment_response")
         self.assertTrue(anchor > 0)
-        call = source.find("file_notice = await notify_attachment_response(self, payload, agent_name)")
+        call = source.find("file_notice = await notify_attachment_response(")
         self.assertGreater(call, anchor)
+        # The handler passes the scope it already verified, not just the name.
+        tail = source[call : call + 400]
+        self.assertIn("origin=origin,", tail)
+        self.assertIn("owner=", tail)
         # The branch must sit inside handle_admin_notify and before the audio publish.
         handler = source.find("async def handle_admin_notify")
         self.assertLess(handler, anchor)

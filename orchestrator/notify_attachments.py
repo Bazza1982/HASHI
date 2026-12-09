@@ -15,10 +15,13 @@ consulted).
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
 import mimetypes
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -26,7 +29,73 @@ from uuid import uuid4
 
 # Same order of magnitude as the other Workbench attachment caps; a notify file
 # is a delivery payload, not a workspace copy.
-MAX_NOTIFY_ATTACHMENT_BYTES = 32 * 1024 * 1024
+# Fallback only: the live ceiling comes from the instance's Session attachment
+# policy, the same document the standard Session upload path reads.
+_FALLBACK_ATTACHMENT_BYTES = 32 * 1024 * 1024
+MAX_NOTIFY_ATTACHMENT_BYTES = _FALLBACK_ATTACHMENT_BYTES
+
+
+def attachment_limit_bytes() -> int:
+    """The per-attachment ceiling a standard Session upload honours."""
+
+    try:
+        from orchestrator.session_attachment_limits import (
+            load_session_attachment_limits,
+        )
+
+        limit = int(load_session_attachment_limits().attachment_bytes)
+    except Exception:  # noqa: BLE001 - an unreadable policy must not break notify
+        return _FALLBACK_ATTACHMENT_BYTES
+    return limit if limit > 0 else _FALLBACK_ATTACHMENT_BYTES
+
+
+def _workspace_root(api: Any, agent_name: str) -> Path | None:
+    """The agent's own workspace, resolved the way the rest of the API does."""
+
+    try:
+        rows = api._load_agent_rows(include_inactive=True)
+    except Exception:  # noqa: BLE001 - unresolved config means no local source
+        return None
+    for row in rows or []:
+        if not isinstance(row, Mapping) or str(row.get("name") or "") != agent_name:
+            continue
+        raw = str(row.get("workspace_dir") or "").strip()
+        if not raw:
+            return None
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            base = Path(str(getattr(api, "config_path", "") or "."))
+            path = base.parent / path
+        try:
+            return path.resolve()
+        except OSError:
+            return None
+    return None
+
+
+def _local_path_guard(api: Any, agent_name: str):
+    """A local path may only read a file inside the sender's own workspace."""
+
+    root = _workspace_root(api, agent_name)
+
+    def guard(raw: Path) -> Path:
+        if root is None:
+            raise _reject("file.path is not allowed: the agent workspace is unknown")
+        try:
+            resolved = raw.expanduser().resolve(strict=True)
+        except OSError as exc:
+            raise _reject(
+                f"file.path is not readable: {type(exc).__name__}"
+            ) from None
+        try:
+            inside = os.path.commonpath([str(resolved), str(root)]) == str(root)
+        except ValueError:
+            inside = False
+        if not inside:
+            raise _reject("file.path must be inside the agent workspace")
+        return resolved
+
+    return guard
 _FALLBACK_MEDIA_TYPE = "application/octet-stream"
 _FILENAME_LIMIT = 200
 
@@ -89,7 +158,9 @@ def _media_type(raw: Mapping[str, Any], filename: str) -> str:
     return guessed or _FALLBACK_MEDIA_TYPE
 
 
-def _payload_bytes(raw: Mapping[str, Any]) -> bytes:
+def _payload_bytes(
+    raw: Mapping[str, Any], *, limit: int, path_guard: Any = None
+) -> bytes:
     encoded = raw.get("data_base64")
     if encoded is not None:
         if not isinstance(encoded, str) or not encoded.strip():
@@ -105,24 +176,43 @@ def _payload_bytes(raw: Mapping[str, Any]) -> bytes:
         path = Path(raw_path.strip())
         if not path.is_absolute():
             raise _reject("file.path must be absolute")
+        if path_guard is not None:
+            path = path_guard(path)
         try:
-            data = path.read_bytes()
+            info = path.stat()
         except OSError as exc:
             raise _reject(f"file.path is not readable: {type(exc).__name__}") from None
+        if not stat.S_ISREG(info.st_mode):
+            raise _reject("file.path is not a regular file")
+        if info.st_size > limit:
+            raise _reject(f"file.path is over the {limit} byte limit")
+        try:
+            with path.open("rb") as handle:
+                data = handle.read(limit + 1)
+        except OSError as exc:
+            raise _reject(f"file.path is not readable: {type(exc).__name__}") from None
+        if len(data) > limit:
+            raise _reject(f"file.path is over the {limit} byte limit")
     if not data:
         raise _reject("file payload is empty")
-    if len(data) > MAX_NOTIFY_ATTACHMENT_BYTES:
-        raise _reject("file payload exceeds %d bytes" % MAX_NOTIFY_ATTACHMENT_BYTES)
+    if len(data) > limit:
+        raise _reject("file payload exceeds %d bytes" % limit)
     return data
 
 
-def build_attachment(raw: Any, *, caption: str = "") -> NotifyAttachment:
+def build_attachment(
+    raw: Any, *, caption: str = "", limit: int | None = None, path_guard: Any = None
+) -> NotifyAttachment:
     """Validate one ``file`` object into an attachment ready to publish."""
     if not isinstance(raw, Mapping):
         raise _reject("file must be an object")
     filename = _filename(raw)
     media_type = _media_type(raw, filename)
-    data = _payload_bytes(raw)
+    data = _payload_bytes(
+        raw,
+        limit=attachment_limit_bytes() if limit is None else limit,
+        path_guard=path_guard,
+    )
     declared_caption = raw.get("caption")
     text = declared_caption if isinstance(declared_caption, str) else caption
     return NotifyAttachment(
@@ -146,6 +236,9 @@ def publish_attachment(
     publication_id: str,
     publication_surface: str = "workbench",
     channel_key: str = "workbench",
+    explicit_owner_id: Any = None,
+    explicit_session_id: Any = None,
+    expected_context_generation: Any = None,
 ) -> dict[str, Any]:
     """Publish through the same helper the audio branch uses."""
     from orchestrator import runtime_session
@@ -160,6 +253,12 @@ def publish_attachment(
         publication_id=publication_id,
         surface=publication_surface,
         channel_key=channel_key,
+        explicit_owner_id=explicit_owner_id,
+        explicit_session_id=explicit_session_id,
+        expected_context_generation=expected_context_generation,
+        # A notify file is Workbench-only, exactly like the audio branch: no
+        # configured mirror may enter the delivery path.
+        origin_only=True,
     )
 
 
@@ -176,7 +275,14 @@ def _receipt(published: Mapping[str, Any], attachment: NotifyAttachment) -> dict
     }
 
 
-async def notify_attachment_response(api: Any, payload: Any, agent_name: str) -> Any:
+async def notify_attachment_response(
+    api: Any,
+    payload: Any,
+    agent_name: str,
+    *,
+    owner: Any = None,
+    origin: Any = None,
+) -> Any:
     """Handle a ``file`` / ``attachment`` notify payload.
 
     Returns ``None`` when the caller did not send a file, so the text and audio
@@ -195,8 +301,15 @@ async def notify_attachment_response(api: Any, payload: Any, agent_name: str) ->
             status=400,
         )
     caption = str(payload.get("text") or payload.get("caption") or "").strip()
+    guard = _local_path_guard(api, agent_name)
     try:
-        attachment = build_attachment(raw, caption=caption)
+        if raw.get("data_base64") is None:
+            # A local path read touches the disk: keep it off the event loop.
+            attachment = await asyncio.to_thread(
+                build_attachment, raw, caption=caption, path_guard=guard
+            )
+        else:
+            attachment = build_attachment(raw, caption=caption, path_guard=guard)
     except NotifyAttachmentError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
     runtime = api._runtime_map().get(agent_name)
@@ -207,10 +320,24 @@ async def notify_attachment_response(api: Any, payload: Any, agent_name: str) ->
     publication_id = str(payload.get("publication_id") or "").strip() or (
         f"admin-notify-{uuid4().hex}"
     )
+    from orchestrator.session_attachment_limits import AttachmentSizeExceeded
+    from orchestrator.session_store import IdempotencyConflict, SessionConflict
+
     try:
         published = publish_attachment(
-            runtime, attachment, publication_id=publication_id
+            runtime,
+            attachment,
+            publication_id=publication_id,
+            explicit_owner_id=owner,
+            explicit_session_id=(origin or {}).get("session_id"),
+            expected_context_generation=(origin or {}).get("context_generation"),
         )
+    except (SessionConflict, IdempotencyConflict) as exc:
+        # Same contract as the audio branch: the same publication_id carrying
+        # different content is a conflict, never a delivery failure.
+        return web.json_response({"ok": False, "error": str(exc)}, status=409)
+    except AttachmentSizeExceeded as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
     except Exception as exc:  # noqa: BLE001 - surfaced as a delivery failure
         return web.json_response(
             {"ok": False, "error": f"file delivery failed: {type(exc).__name__}"},
