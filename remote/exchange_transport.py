@@ -67,6 +67,11 @@ RECONNECT_GRACE_SECONDS = 5.0
 LOCAL_INGRESS_TIMEOUT_SECONDS = 10.0
 SCHEDULE_INGRESS_TIMEOUT_SECONDS = 30.0
 
+# Detached schedule tasks are kept referenced until they finish; otherwise the
+# event loop may garbage-collect a task mid-flight.
+_SCHEDULE_TASKS: set = set()
+
+
 
 class ExchangeTransportError(RuntimeError):
     def __init__(self, code: str, *, retryable: bool = False):
@@ -627,12 +632,36 @@ class ExchangeTransport:
                 status="delivered",
             ),
         )
-        schedule_status, schedule = await self._post_ingress(
-            "/api/bridge/exchange/schedule",
-            prompt=prompt,
-            evidence=evidence,
-            timeout_total=SCHEDULE_INGRESS_TIMEOUT_SECONDS,
+        # Scheduling is detached from the receive loop.  The inbox row is
+        # durable and ACKed at this point, so a slow (or hung) schedule answer
+        # must not delay the accept and ACK of the next delivery queued on this
+        # same connection; Workbench owns recovery for an ACKed-unscheduled row.
+        task = asyncio.create_task(
+            self._schedule_acked(prompt=prompt, evidence=evidence)
         )
+        _SCHEDULE_TASKS.add(task)
+        task.add_done_callback(_SCHEDULE_TASKS.discard)
+
+    async def _schedule_acked(
+        self,
+        *,
+        prompt: str,
+        evidence: Mapping[str, Any],
+    ) -> None:
+        try:
+            schedule_status, schedule = await self._post_ingress(
+                "/api/bridge/exchange/schedule",
+                prompt=prompt,
+                evidence=evidence,
+                timeout_total=SCHEDULE_INGRESS_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # transport went away mid-restart
+            logger.warning(
+                "Exchange inbox scheduling deferred (%s)", type(exc).__name__
+            )
+            return
         if schedule_status >= 400 or not schedule.get("ok"):
             # Workbench owns a periodic recovery loop for this already-ACKed
             # accepted row.  Never ask Exchange to create a second delivery.

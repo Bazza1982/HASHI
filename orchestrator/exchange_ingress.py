@@ -1518,8 +1518,9 @@ class ExchangeIngressService:
                 )
             except Exception as exc:
                 logger.warning(
-                    "Exchange inbox item recovery deferred (%s)",
+                    "Exchange inbox item recovery deferred (%s: %s)",
                     type(exc).__name__,
+                    str(exc)[:160],
                 )
                 continue
         return recovered
