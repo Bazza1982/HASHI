@@ -211,6 +211,11 @@ native input paths. It keeps ordinary message text intact, including literal
 configured routes. After compatible Session recovery, stored attachment
 references remain usable subject to current access.
 
+Shadow Agents can deliver a file directly into the Workbench conversation as a
+Session attachment via the existing admin notification API. The file may come
+with a caption; it does not need a `/getfile` round trip or a model request.
+The usual Session attachment size and access rules still apply.
+
 SafeVoice adds confirmation for transcribed voice commands. Native audio,
 transcription, and spoken replies have separate capability requirements.
 /voice configures speech. /say reads the newest confirmed final Agent reply on
