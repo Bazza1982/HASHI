@@ -111,6 +111,73 @@ def test_rejected_foreign_peer_does_not_disable_ready_local_remote(tmp_path, rea
         # Availability never confers trust or grants the protected gateway.
         assert client.get("/workbench/v1/status").status_code == 401
 
+@pytest.mark.parametrize("trusted", [True, False])
+@pytest.mark.parametrize("network_source", ["windows_interfaces", "linux_ip"])
+def test_health_enumerates_ipv4_once_per_request(tmp_path, monkeypatch, trusted, network_source):
+    import subprocess
+    import ifaddr
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    token = _write_shared_token(tmp_path)
+    instance = {"instance_id": "HASHI_LOCAL", "display_name": "Local", "platform": "windows" if network_source == "windows_interfaces" else "linux"}
+    registry = _PeerRegistryStub()
+    protocol = ProtocolManager(
+        hashi_root=tmp_path, instance_info=instance, peer_registry=None,
+        workbench_port=18800, local_capabilities=["fixture_capability"],
+        discovery_status_provider=lambda: {"readiness": "ready", "state": "ready"},
+    )
+    monkeypatch.setattr(protocol, "get_peer_view", lambda peer: {"instance_id": peer.instance_id})
+    calls = []
+    def adapters():
+        calls.append("ifaddr")
+        if network_source == "linux_ip":
+            raise OSError("fixture: interfaces unavailable")
+        return [SimpleNamespace(name="Ethernet", ips=[
+            SimpleNamespace(ip="192.168.10.5"),
+            SimpleNamespace(ip="169.254.20.1"),
+        ])]
+    def ip_addr(command, **_kwargs):
+        assert command == ["ip", "-4", "addr", "show"]
+        if network_source == "windows_interfaces":
+            raise FileNotFoundError("fixture: ip unavailable on Windows")
+        return SimpleNamespace(stdout="2: eth0: <UP>\n    inet 192.168.10.5/24\n    inet 169.254.20.1/16\n")
+    monkeypatch.setattr(ifaddr, "get_adapters", adapters)
+    monkeypatch.setattr(subprocess, "run", ip_addr)
+    app = create_app(
+        instance, PairingManager(storage_dir=tmp_path / "pairing", lan_mode=False),
+        TerminalExecutor(), peer_registry=registry, protocol_manager=protocol,
+        hashi_root=str(tmp_path),
+    )
+    client = TestClient(app)
+    for attempt in range(2):
+        headers = build_auth_headers(
+            shared_token=token, method="GET", path="/health", from_instance="HASHI_PEER",
+            body_bytes=b"", nonce=f"health-{attempt}",
+        ) if trusted else {}
+        response = client.get("/health", headers=headers)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["trusted_view"] is trusted
+        assert body["status"] == "ready"
+        assert body["discovery"] == {"readiness": "ready", "state": "ready"}
+        if trusted:
+            assert body["peers"] == [{"instance_id": "HASHI2"}, {"instance_id": "HASHI9"}]
+            profile = body["local_network_profile"]
+            source = "interface_scan" if network_source == "windows_interfaces" else "ip_addr_show"
+            expected = [
+                {"host": "127.0.0.1", "scope": "same_host", "source": "loopback"},
+                {"host": "192.168.10.5", "scope": "lan", "source": source},
+            ]
+            assert profile["address_candidates"] == expected
+            assert profile["observed_candidates"] == expected
+        else:
+            assert body["peer_count"] == 2
+            assert "peers" not in body
+            assert "local_network_profile" not in body
+            assert "fixture_capability" in body["instance"]["capabilities"]
+        assert calls == ["ifaddr"] * (attempt + 1)
+
+
 def test_load_shared_token_reports_an_unreadable_existing_file(tmp_path, monkeypatch):
     secrets_path = tmp_path / "secrets.json"
     secrets_path.write_text("{}\n", encoding="utf-8")

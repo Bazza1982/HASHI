@@ -3970,8 +3970,8 @@ def create_app(
                 peers = [_protocol_manager.get_peer_view(p) for p in _peer_registry.get_peers()]
             else:
                 peers = [p.to_dict() for p in _peer_registry.get_peers()]
-        local_network_profile = _protocol_manager._local_network_profile() if _protocol_manager else None
         protocol_status_view = _protocol_manager.get_protocol_status() if _protocol_manager else {}
+        local_network_profile = protocol_status_view.get("local_network_profile")
         discovery_status = dict(protocol_status_view.get("discovery") or {})
         health_state = (
             "ready"
@@ -4000,7 +4000,7 @@ def create_app(
             }
             if _protocol_manager:
                 instance_view["capabilities"] = _protocol_capabilities_with_api_endpoints(
-                    list(_protocol_manager.get_protocol_status().get("capabilities") or [])
+                    list(protocol_status_view.get("capabilities") or [])
                 )
             return {
                 "ok": True,
