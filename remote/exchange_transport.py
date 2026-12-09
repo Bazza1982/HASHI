@@ -54,6 +54,13 @@ from remote.security.shared_token import load_shared_token
 
 logger = logging.getLogger(__name__)
 
+# aiohttp only answers pings unless `heartbeat` is set; through a
+# Cloudflare tunnel an idle socket is dropped with 1006 after a few
+# silent minutes, so ping well inside that idle window.
+WSS_HEARTBEAT_SECONDS = 25
+# Grace granted to callers that arrive during a 1006 reconnect.
+RECONNECT_GRACE_SECONDS = 5.0
+
 
 class ExchangeTransportError(RuntimeError):
     def __init__(self, code: str, *, retryable: bool = False):
@@ -286,6 +293,7 @@ class ExchangeTransport:
                 headers=headers,
                 protocols=(SUBPROTOCOL,),
                 autoping=True,
+                heartbeat=WSS_HEARTBEAT_SECONDS,
                 autoclose=True,
                 max_msg_size=65536,
             ) as ws:
@@ -770,6 +778,23 @@ class ExchangeTransport:
         self._receipt_waiters[message_id] = waiter
         return waiter
 
+    async def _ws_for_send(self):
+        """Return a live socket, waiting out a short reconnect window.
+
+        A 1006 close leaves the ready flag set until the disconnect handler
+        runs, so a caller arriving inside that window would otherwise fail
+        although the transport is already reconnecting.
+        """
+        ws = self._ws
+        if ws is not None and not ws.closed:
+            return ws
+        self._ready_event.clear()
+        try:
+            await self._wait_ready(timeout=RECONNECT_GRACE_SECONDS)
+        except ExchangeTransportError:
+            return None
+        return self._ws
+
     async def _wait_ready(self, timeout: float = 10) -> None:
         if self._config is None or not self._config.enabled:
             raise ExchangeTransportError("EXCHANGE_DISABLED")
@@ -799,8 +824,7 @@ class ExchangeTransport:
         if authorization_resources or private_authorization_proofs:
             raise ExchangeTransportError("UNSUPPORTED_CAPABILITY")
         destination = PublicAddress.parse(to_address)
-        await self._wait_ready()
-        ws = self._ws
+        ws = await self._ws_for_send()
         if ws is None or ws.closed:
             raise ExchangeTransportError("EXCHANGE_UNAVAILABLE", retryable=True)
         normalized_sender = str(from_agent or "").strip().lower()
