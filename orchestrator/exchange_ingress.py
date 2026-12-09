@@ -17,6 +17,7 @@ from typing import Any
 from datetime import datetime, timedelta, timezone
 
 from orchestrator.exchange_config import ExchangeConfig, load_exchange_config
+from orchestrator.exchange_shadow import deliver_shadow_inbox
 from orchestrator.message_context import (
     CONNECTOR_EVIDENCE_METADATA_KEY,
     seal_connector_evidence,
@@ -1174,6 +1175,20 @@ class ExchangeIngressService:
                 raise ExchangeIngressError("Exchange inbox record not found")
             config = await self._storage_call(load_exchange_config, self.hashi_root)
             prompt = render_exchange_hchat_prompt(record.delivery)
+            # A Shadow agent has no runtime: its durable destination is its own
+            # inbox, so commit the delivery there instead of demanding a Worker.
+            shadow_message = await self._storage_call(
+                deliver_shadow_inbox, self.hashi_root, record.delivery, prompt
+            )
+            if shadow_message is not None:
+                return await self._storage_call(
+                    self.inbox.mark_scheduled,
+                    inbox_key,
+                    request_id=shadow_message,
+                    run_id=None,
+                    session_id=None,
+                    message_id=shadow_message,
+                )
             # The message was already accepted under a live publish decision.
             # A later unpublish blocks new acceptance but does not discard this
             # committed message.

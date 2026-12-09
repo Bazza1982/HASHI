@@ -1,0 +1,147 @@
+"""Direct Shadow-inbox delivery for Exchange ingress.
+
+A Shadow agent runs no Worker: its durable destination is its own inbox
+directory.  ``_schedule_key`` rejected every recipient without a live runtime,
+so a public Exchange delivery addressed to a Shadow agent could never leave
+``accepted``: each retry hit the same gate and released the record again.
+
+This module answers the two questions the schedule path needs:
+
+``shadow_inbox_dir``  is this recipient a Shadow agent, and where is its inbox;
+``deliver_shadow_inbox``  write the delivery there in the same shape the Shadow
+backend itself writes, idempotently, so a retried schedule does not duplicate it.
+
+Only agents configured *solely* with the Shadow backend qualify; every other
+agent keeps the existing runtime requirement untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+from adapters.shadow_inbox import _resolve_inbox_dir, _safe_id
+from orchestrator.config_json import read_config_json
+
+__all__ = ["deliver_shadow_inbox", "shadow_inbox_dir"]
+
+
+def _shadow_row(hashi_root: Path | str, agent_id: str) -> Mapping[str, Any] | None:
+    try:
+        document = read_config_json(Path(hashi_root) / "agents.json")
+    except (OSError, UnicodeError, ValueError):
+        return None
+    rows = document.get("agents") if isinstance(document, Mapping) else None
+    for raw in rows or ():
+        if not isinstance(raw, Mapping):
+            continue
+        if str(raw.get("name") or "") != agent_id:
+            continue
+        if raw.get("is_active", True) is False:
+            return None
+        return raw
+    return None
+
+
+def shadow_inbox_dir(hashi_root: Path | str, agent_id: str) -> Path | None:
+    """Return the inbox directory of a Shadow agent, or ``None``.
+
+    ``None`` means "not a Shadow recipient": the caller must keep its existing
+    behaviour for that agent.
+    """
+
+    row = _shadow_row(hashi_root, agent_id)
+    if row is None:
+        return None
+    # Imported here so this module stays importable without the runtime config
+    # graph; the predicate itself is shared with the loader rather than copied.
+    from orchestrator.config import _is_pure_shadow_agent
+
+    if not _is_pure_shadow_agent(row.get("active_backend"), row.get("allowed_backends")):
+        return None
+    shim = SimpleNamespace(
+        extra=dict(row.get("extra") or {}),
+        workspace_dir=row.get("workspace_dir"),
+    )
+    try:
+        return _resolve_inbox_dir(shim)
+    except (OSError, ValueError):
+        return None
+
+
+def _existing_message(inbox_dir: Path, safe_request: str) -> str | None:
+    """Return the file name already holding this delivery, if any."""
+
+    try:
+        for candidate in inbox_dir.glob(f"message_*_{safe_request}.md"):
+            if candidate.is_file():
+                return candidate.name
+    except OSError:
+        return None
+    return None
+
+
+def deliver_shadow_inbox(
+    hashi_root: Path | str,
+    delivery: Mapping[str, Any],
+    prompt: str,
+) -> str | None:
+    """Write one Exchange delivery into the recipient's Shadow inbox.
+
+    Returns the file name that now holds the delivery, or ``None`` when the
+    recipient is not a Shadow agent.  Re-scheduling the same delivery (the
+    recovery loop retries it) returns the existing file instead of a second one.
+    """
+
+    recipient = delivery.get("recipient")
+    agent_id = ""
+    if isinstance(recipient, Mapping):
+        agent_id = str(recipient.get("agent_id") or "")
+    elif recipient is not None:
+        agent_id = str(getattr(recipient, "agent_id", "") or "")
+    if not agent_id:
+        return None
+    inbox_dir = shadow_inbox_dir(hashi_root, agent_id)
+    if inbox_dir is None:
+        return None
+
+    message_id = str(delivery.get("message_id") or "")
+    safe_request = _safe_id(message_id or agent_id)
+    existing = _existing_message(inbox_dir, safe_request)
+    if existing is not None:
+        return existing
+
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%d_%H%M%S_%f")
+    filename = f"message_{stamp}_{safe_request}.md"
+    meta = {
+        "agent": agent_id,
+        "request_id": message_id,
+        "received_at": now.isoformat().replace("+00:00", "Z"),
+        "is_retry": False,
+        "silent": False,
+    }
+    lines = [
+        "---",
+        f"agent: {json.dumps(meta['agent'], ensure_ascii=False)}",
+        f"request_id: {json.dumps(meta['request_id'], ensure_ascii=False)}",
+        f"received_at: {json.dumps(meta['received_at'])}",
+        f"is_retry: {str(meta['is_retry']).lower()}",
+        f"silent: {str(meta['silent']).lower()}",
+        "---",
+        "",
+        str(prompt or ""),
+        "",
+    ]
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    final_path = inbox_dir / filename
+    tmp_path = inbox_dir / f".tmp_{uuid4().hex}.md"
+    tmp_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    os.replace(tmp_path, final_path)
+    return filename
