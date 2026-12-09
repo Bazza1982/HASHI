@@ -15,6 +15,8 @@ import (
 //go:embed testdata/python_health.json
 var healthFixture []byte
 
+var fixtureRelease = "development"
+
 type goldenHealthCase struct {
 	Name     string
 	Snapshot fixtureSnapshot
@@ -72,8 +74,12 @@ func main() {
 			log.Fatal(err)
 		}
 		snapshot := scenario.Snapshot.value()
+		handler := healthHandler(func() healthSnapshot { return snapshot }, newVerifier(""), time.Now)
 		server := http.Server{
-			Handler:           healthHandler(func() healthSnapshot { return snapshot }, newVerifier(""), time.Now),
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Hashi-Fixture-Release", fixtureRelease)
+				handler.ServeHTTP(w, r)
+			}),
 			ReadHeaderTimeout: 3 * time.Second,
 			WriteTimeout:      5 * time.Second,
 		}

@@ -7,8 +7,8 @@
 | C01 | Python 固定向量的规范 URL、请求签名及响应 nonce 绑定相符。输入为设计报告定义的合成密钥、UTF-8 和重复查询项。JSON 复杂数值与异常编码全集尚待跨实现覆盖。 |
 | C02 | 过期、内容变更、身份不符和重复 nonce 被拒，失败不占用 nonce。16 个并发相同 nonce 恰接受一次。 |
 | C03 | 由 Python 当前分支的真实 ASGI 路由生成 six wire views。三组快照（ready/degraded/disabled、Core 离线、不同接口）各做可信和公开投影，动态 ts 单独校验。另验已签名请求和重放后的公开视图。生产网络/peer 状态所有者尚未接入。 |
-| C04 | 本地 TLS WSS 夹具通过指定子协议、拒绝跳转与断开后重新连接。经签名的 SSE 回环夹具通过首事件直通、下游取消传播及 Last-Event-ID 后续请求。真实 Exchange 的 welcome/publish、durable accept → ACK → schedule、背压和 outbox retry 尚待贯通。 |
-| C05 | 尚未连接既有独立更新发布链，因此没有健康失败恢复或与 Workbench 并行运行的验收结果。 |
+| C04 | 本地 TLS WSS 夹具通过指定子协议、拒绝跳转与断开后重新连接。经签名的 SSE 回环夹具通过首事件直通、下游取消传播及 Last-Event-ID 后续请求。C04 混合契约另以 Go WSS 对接现有 Python SQLite 接纳器及 outbox：接纳成功后断线，重连重投复用 inbox 键，仅在 Go 发 ACK 并经对端观测后调度一次。对端验证重试帧逐字节不变。常驻 Go 的 publish、重试调度和背压仍是原型边界。 |
+| C05 | 隔离更新测试运行四个独立构建。连续两个健康升级，候选探活失败后上一代进程未停止，再显式回退到前一已验版本。Node 哨兵 PID 和地址持续可访问；该用例覆盖隔离回滚契约，线上安装器与真实 Workbench 后续另验。 |
 
 ## 复跑
 
@@ -17,3 +17,5 @@
 testdata/capture_health.py 使用当前 Python 源生成 testdata/python_health.json。生成时仅使用合成状态和临时目录。testdata/bench_health.py --go-binary 指向隔离区产物即可在本机按 20 次预热、120 个样本复跑 Python 与 Go 的 TCP loopback HTTP。基准只覆盖同等快照投影及 HTTP 编解码，不能外推整体服务内存或延迟。PowerShell 在隔离目录执行，输出 JSON 保留样本。首次采集误用了 Windows venv 重定向进程 PID，已改以实际基解释器运行 Py 服务并重新采样。
 
 同机复测（Python→Go）中位 0.6573→0.3767 ms，p95 0.8554→0.4906 ms，工作集 66.957→9.688 MiB，私有提交 51.047→46.352 MiB。现有 Python 的 WSS/协议及 Workbench Gateway 定向测试 60 项通过，作为后续对照。
+
+C04 混合契约设置 HASHI_EXCHANGE_TEST_PYTHON 指向安装了 HASHI 与 pytest 依赖的解释器。Go 测试通过 TLS 回环运行并使用本次测试临时 SQLite；不发送真实 Agent 消息。C05 先使用 go build -trimpath -ldflags "-X main.fixtureRelease=<版本>" 分别构建 g1.exe、g2.exe、g3.exe、bad.exe，再运行 testdata/upgrade_contract.py，参数 --binaries、--node、--scratch 分别指向候选目录、Node 可执行文件及隔离临时根。
