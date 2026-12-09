@@ -757,3 +757,160 @@ def test_repairing_the_catalogue_restores_the_bootstrapped_default(tmp_path):
         json.dumps(document), encoding="utf-8"
     )
     assert config.profile("owner", "agent")["tts"]["target_id"] == "lan-alt"
+
+
+def _call_config(bridge_home: Path, code_root: Path):
+    from orchestrator.frontend_call.config import CallConfig
+
+    return CallConfig(
+        bridge_home / "call_profiles.json",
+        voice_catalog_path=bridge_home / "voice_catalog.json",
+        project_root=code_root,
+    )
+
+
+def test_a_catalogue_that_gains_a_voice_restores_the_bootstrapped_call(tmp_path):
+    """An empty-catalogue bootstrap must serve Calls once a voice appears."""
+
+    from aiohttp import web
+
+    from orchestrator.frontend_call.contract import CallError
+    from orchestrator.frontend_call.routes import register_call_api
+
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    (bridge_home / "media").mkdir(parents=True)
+    code_root.mkdir()
+    _write_catalog(
+        bridge_home / "voice_catalog.json",
+        _catalog_with_every_builtin_disabled(voices=[]),
+    )
+    register_call_api(_call_api(bridge_home, code_root))
+
+    declaration_path = bridge_home / "call_profiles.json"
+    written = json.loads(declaration_path.read_text(encoding="utf-8"))
+    assert "tts" not in written["default_profile"]
+
+    config = _call_config(bridge_home, code_root)
+    with pytest.raises(CallError) as excinfo:
+        config.context("owner", "agent")
+    assert excinfo.value.code == "call_tts_catalog_empty"
+
+    # A LAN speaker comes online while the instance keeps running.
+    _write_catalog(
+        bridge_home / "voice_catalog.json",
+        _catalog_with_every_builtin_disabled(
+            _lan_service("lan-kokoro", "zf_001"),
+            voices=[_lan_voice("lan-kokoro", "lan_one")],
+        ),
+    )
+
+    served = config.context("owner", "agent")
+    assert served["profile"]["tts"]["target_id"] == "lan-kokoro"
+    # The derived default is read-time only: the document keeps the bootstrap.
+    assert (
+        json.loads(declaration_path.read_text(encoding="utf-8"))["default_profile"]
+        == written["default_profile"]
+    )
+
+
+def test_an_explicit_instance_default_is_never_swapped_for_another_service(tmp_path):
+    """An administrator's chosen service stays chosen when it disappears."""
+
+    from orchestrator.frontend_call.contract import CallError
+    from orchestrator.frontend_call.routes import register_call_api
+
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    (bridge_home / "media").mkdir(parents=True)
+    code_root.mkdir()
+    both = _catalog_with_every_builtin_disabled(
+        _lan_service("lan-chosen", "zf_001"),
+        _lan_service("lan-other", "af_001"),
+        voices=[
+            _lan_voice("lan-chosen", "chosen_one"),
+            _lan_voice("lan-other", "other_one"),
+        ],
+    )
+    _write_catalog(bridge_home / "voice_catalog.json", both)
+    register_call_api(_call_api(bridge_home, code_root))
+
+    declaration_path = bridge_home / "call_profiles.json"
+    document = json.loads(declaration_path.read_text(encoding="utf-8"))
+    document["default_profile"]["tts"] = {
+        "target_id": "lan-chosen",
+        "voice_id": "chosen_one",
+        "options": {},
+    }
+    declaration_path.write_text(
+        json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    config = _call_config(bridge_home, code_root)
+    assert config.context("owner", "agent")["profile"]["tts"]["target_id"] == "lan-chosen"
+
+    # The chosen service is retired while another one stays available.
+    _write_catalog(
+        bridge_home / "voice_catalog.json",
+        _catalog_with_every_builtin_disabled(
+            _lan_service("lan-other", "af_001"),
+            voices=[_lan_voice("lan-other", "other_one")],
+        ),
+    )
+    with pytest.raises(CallError) as excinfo:
+        config.context("owner", "agent")
+    assert excinfo.value.code == "call_target_unavailable"
+    assert excinfo.value.status == 409
+    # The instance default is still the administrator's choice.
+    assert (
+        json.loads(declaration_path.read_text(encoding="utf-8"))["default_profile"]["tts"][
+            "target_id"
+        ]
+        == "lan-chosen"
+    )
+
+
+def test_saving_one_agent_profile_leaves_the_instance_default_alone(tmp_path):
+    """A profile save writes the revision document, never the projection."""
+
+    from orchestrator.frontend_call.contract import CallError
+    from orchestrator.frontend_call.routes import register_call_api
+
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    (bridge_home / "media").mkdir(parents=True)
+    code_root.mkdir()
+    (bridge_home / "voice_catalog.json").write_text("{ not json", encoding="utf-8")
+    register_call_api(_call_api(bridge_home, code_root))
+
+    declaration_path = bridge_home / "call_profiles.json"
+    bootstrapped = json.loads(declaration_path.read_text(encoding="utf-8"))[
+        "default_profile"
+    ]
+    assert bootstrapped["tts"]["target_id"] == "openrouter-gemini-tts"
+
+    _write_catalog(
+        bridge_home / "voice_catalog.json",
+        _catalog_with_every_builtin_disabled(
+            _lan_service("lan-kokoro", "zf_001"),
+            voices=[_lan_voice("lan-kokoro", "lan_one")],
+        ),
+    )
+    config = _call_config(bridge_home, code_root)
+    assert config.context("owner", "agent")["profile"]["tts"]["target_id"] == "lan-kokoro"
+
+    _doc, _targets, _catalog, revision = config._read_bundle()
+    config.save(
+        "owner",
+        "agent",
+        revision,
+        {
+            "stt": {"target_id": "openrouter-whisper", "options": {}},
+            "tts": {"target_id": "lan-kokoro", "voice_id": "lan_one", "options": {}},
+            "vision": {"target_id": "openrouter-gemini-vision", "options": {}},
+        },
+    )
+
+    written = json.loads(declaration_path.read_text(encoding="utf-8"))
+    assert written["default_profile"] == bootstrapped
+    assert written["profiles"]

@@ -274,3 +274,13 @@ new Call with `call_target_unavailable`. Only the derived `default_profile`
 follows the catalogue: `agent_defaults` entries and saved per-Agent profiles
 keep whatever was chosen explicitly, and the bootstrapped value stays in the
 file as the recorded history of that write.
+
+
+### Call default repair follows only bootstrapped values
+
+A default derived at read time repairs a declaration that was bootstrapped without
+a usable catalogue: no `tts` slot, or still the built-in `openrouter-gemini-tts`.
+An explicit instance `default_profile.tts` is administrator configuration, so when
+its service leaves the catalogue a new Call reports `call_target_unavailable` (409)
+instead of silently speaking through a service nobody chose. Saving one Agent's
+profile writes the revision document, so a derived default is never persisted.

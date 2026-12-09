@@ -7,6 +7,10 @@ from .voice_catalog import GEMINI_VOICES
 
 _VOICE_STYLES = {name: style for name, (_gender, style) in GEMINI_VOICES.items()}
 
+# The cloud target a declaration bootstrapped without a catalogue names; the
+# read-time repair only follows the instance catalogue away from this value.
+BUILTIN_TTS_TARGET = "openrouter-gemini-tts"
+
 
 def default_tts_slot(candidates):
     """Pick a default TTS slot from ``(target_id, voice_ids)`` pairs.
@@ -22,7 +26,7 @@ def default_tts_slot(candidates):
     ]
     if not usable:
         return None
-    preferred = "openrouter-gemini-tts"
+    preferred = BUILTIN_TTS_TARGET
     selected = next((row for row in usable if row[0] == preferred), usable[0])
     return {"target_id": selected[0], "voice_id": selected[1][0], "options": {}}
 
@@ -56,7 +60,7 @@ def default_call_configuration(*, voice_catalog=None):
             1,
             {
                 **common,
-                "id": "openrouter-gemini-tts",
+                "id": BUILTIN_TTS_TARGET,
                 "kind": "tts",
                 "label": "Gemini 3.8 Flash-Lite TTS (OpenRouter)",
                 "model": "google/gemini-3.8-flash-lite-tts",
@@ -67,7 +71,7 @@ def default_call_configuration(*, voice_catalog=None):
             },
         )
         tts_profile = {
-            "target_id": "openrouter-gemini-tts",
+            "target_id": BUILTIN_TTS_TARGET,
             "voice_id": "Achernar",
             "options": {},
         }

@@ -259,22 +259,29 @@ class CallConfig:
         }
 
     def _default_profile_with_available_tts(self, doc, targets):
-        """Let the derived default follow a repaired instance catalogue.
+        """Let a bootstrapped default follow a repaired instance catalogue.
 
-        A declaration bootstrapped while the catalogue was unreadable names the
-        built-in cloud TTS, which an instance served from its own catalogue does
-        not offer, so every new Call failed 409. Only the auto-derived default
-        follows the catalogue: agent_defaults and saved profiles keep whatever
-        was chosen explicitly.
+        Only a default this code bootstrapped follows the catalogue: it is
+        either absent (a catalogue that legally offered no voice at bootstrap
+        time leaves no ``tts`` slot) or still the built-in cloud target. An
+        explicit instance default is administrator configuration, so when its
+        service disappears the Call boundary reports ``call_target_unavailable``
+        rather than silently speaking through a service nobody chose.
         """
+
+        from .defaults import BUILTIN_TTS_TARGET, default_tts_slot
 
         default = doc.get("default_profile")
         if not isinstance(default, dict):
             return doc
         slot = default.get("tts")
-        if not isinstance(slot, dict) or slot.get("target_id") in targets:
+        if slot is not None and not isinstance(slot, dict):
             return doc
-        from .defaults import default_tts_slot
+        if isinstance(slot, dict):
+            if slot.get("target_id") in targets:
+                return doc
+            if slot.get("target_id") != BUILTIN_TTS_TARGET:
+                return doc
 
         replacement = default_tts_slot(
             (row["id"], row.get("voices", ()))
@@ -600,10 +607,19 @@ class CallConfig:
         return profile, selected, catalog
 
     def save(self, owner, agent, revision, profile):
-        doc, targets, _catalog, effective_revision = self._read_bundle()
+        _doc, targets, _catalog, effective_revision = self._read_bundle()
         if revision != effective_revision:
             raise CallError("call_configuration_changed", 409)
         profile = self.validate_profile(profile, targets)
+        # Write the revision document, not the projection `_read_bundle` hands
+        # back: a default derived at read time must never be persisted by an
+        # unrelated profile save.
+        try:
+            doc = read_config_json(self.path)
+        except FileNotFoundError as exc:
+            raise CallError("call_not_configured", 503) from exc
+        except Exception as exc:
+            raise CallError("call_configuration_invalid", 503) from exc
         profiles = doc.setdefault("profiles", {})
         if len(profiles) >= 200 and digest([owner, agent]) not in profiles:
             raise CallError("call_profile_limit", 429)
