@@ -24,6 +24,7 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Mapping
 from uuid import uuid4
 
@@ -76,6 +77,19 @@ def _workspace_root(api: Any, agent_name: str) -> Path | None:
         except OSError:
             return None
     return None
+
+
+def _agent_known(api: Any, agent_name: str) -> bool:
+    """Whether an Agent by that name exists in the loaded configuration."""
+
+    try:
+        rows = api._load_agent_rows(include_inactive=True)
+    except Exception:  # noqa: BLE001 - unresolved config means unknown
+        return False
+    for row in rows or []:
+        if isinstance(row, Mapping) and str(row.get("name") or "") == agent_name:
+            return True
+    return False
 
 
 def _local_path_guard(api: Any, agent_name: str):
@@ -324,8 +338,17 @@ async def notify_attachment_response(
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
     runtime = api._runtime_map().get(agent_name)
     if runtime is None:
-        return web.json_response(
-            {"ok": False, "error": "agent runtime is unavailable"}, status=404
+        # Shadow Agents never own a Worker, so a missing runtime is their normal
+        # state. Publish through the same stand-in the text and audio branches
+        # of /api/admin/notify use instead of refusing the delivery.
+        if not _agent_known(api, agent_name):
+            return web.json_response(
+                {"ok": False, "error": "agent not found"}, status=404
+            )
+        runtime = SimpleNamespace(
+            global_config=getattr(api, "global_config", None),
+            session_store=getattr(api, "session_store", None),
+            name=agent_name,
         )
     publication_id = str(payload.get("publication_id") or "").strip() or (
         f"admin-notify-{uuid4().hex}"
