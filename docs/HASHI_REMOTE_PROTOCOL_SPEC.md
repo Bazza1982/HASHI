@@ -430,6 +430,9 @@ or:
 
 `GET /health` may remain public with redacted metadata. Unauthenticated
 `GET /peers` must return only aggregate count information, not peer entries.
+Within a health request, discovery readiness, capabilities and the trusted
+network profile share one protocol-status snapshot. Each request takes a new
+snapshot, and the profile remains absent from the public view.
 Full peer lists require successful shared-token authentication. The legacy
 `GET /protocol/agents` compatibility endpoint likewise requires shared-token
 HMAC authentication (or an actual loopback request); discovery alone never
