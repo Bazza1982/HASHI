@@ -26,7 +26,12 @@ than a separate scope field, determines whether a Habit is used for a task.
 
 ## Controls
 
-The default is disabled. Configuration is resolved in this order:
+The default is disabled: the shipped portable Windows template and the trial
+starter both set `habit_meditation.enabled` to `false`, and the code default is
+`False` too, so a fresh instance runs with no Habit loop and no Meditation.
+Explicitly setting the value to `true` (or `/habit on`, or
+`HASHI_HER_HABIT_MEDITATION=on`) turns both back on. Configuration is resolved
+in this order:
 
 1. `global.her_providers.habit_meditation` supplies the HASHI instance default.
 2. `her_v2.habit_meditation` and `her_v2.meditation_enabled` in an individual
@@ -57,6 +62,8 @@ does not inspect Habit files; it explains the HER-only boundary and
 offers the normal backend-switch flow instead.
 
 Example instance configuration:
+
+Explicitly turning the shipped loop back on:
 
 ```json
 {

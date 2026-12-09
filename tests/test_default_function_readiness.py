@@ -8,12 +8,16 @@ from adapters.her_habits import HabitMeditationConfig
 from orchestrator.exchange_config import parse_exchange_config
 
 
-def test_shipped_habit_learning_is_available_without_an_extra_enable_flag():
+def test_shipped_habit_learning_is_off_until_it_is_explicitly_enabled():
     fresh = SimpleNamespace(her_providers={})
-    assert HabitMeditationConfig.resolve(fresh, {}, environ={}).enabled is True
+    assert HabitMeditationConfig.resolve(fresh, {}, environ={}).enabled is False
+    explicit = SimpleNamespace(
+        her_providers={"habit_meditation": {"enabled": True}}
+    )
+    assert HabitMeditationConfig.resolve(explicit, {}, environ={}).enabled is True
     assert HabitMeditationConfig.resolve(
-        fresh, {"habit_meditation_enabled": False}, environ={},
-    ).enabled is False
+        fresh, {"habit_meditation_enabled": True}, environ={},
+    ).enabled is True
     assert HabitMeditationConfig.resolve(
         fresh, {"habit_learning_eligible": False}, environ={},
     ).enabled is False
@@ -43,5 +47,5 @@ def test_portable_template_has_normal_function_defaults_ready():
     assert global_config["desktop_enabled"] is True
     assert HabitMeditationConfig.resolve(
         SimpleNamespace(her_providers=global_config["her_providers"]), {}, environ={},
-    ).enabled is True
+    ).enabled is False
 # HASHI-Fingerprint: hfp_f8403b975ac1423b8be894a760f037d5
