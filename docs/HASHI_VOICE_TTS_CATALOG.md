@@ -280,8 +280,13 @@ file as the recorded history of that write.
 
 A default derived at read time repairs a declaration that was bootstrapped without
 a usable catalogue: no `tts` slot, or still exactly the slot the bootstrap writes
-(`openrouter-gemini-tts` with voice `Achernar` and no options). A different voice or
-options on the same provider is an administrator's choice, so when its service
+(`openrouter-gemini-tts` with voice `Achernar` and no options) **while the
+declaration still carries the bootstrap marker this code writes**
+(`"bootstrap": {"tts": true}`). Content equality alone cannot prove provenance:
+`examples/call_profiles.openrouter.example.json` names exactly that slot, and an
+administrator who copies the example into an instance is making configuration, not
+leaving a bootstrap remnant, so the repair leaves it alone. A different voice or
+options on the same provider is an administrator's choice too, so when its service
 leaves the catalogue a new Call reports `call_target_unavailable` (409) instead of
 silently speaking through a service nobody chose.
 
