@@ -141,3 +141,40 @@ def test_other_channels_and_the_event_cap_are_unchanged() -> None:
     assert [event["summary"] for event in progress] == [
         f"step {index}" for index in range(8, 40)
     ]
+
+
+def test_a_fold_at_capacity_does_not_evict_an_event() -> None:
+    """A merged delta never grows the ring, so nothing may be evicted for it."""
+
+    store = _store(max_events=8)
+    store.start("req-capacity", source="api", created_at=1.0)
+    for index in range(store.max_events_per_request - 2):
+        store.publish_stream(
+            "req-capacity",
+            SimpleNamespace(kind="progress", summary=f"step {index}", raw_delta=""),
+        )
+    # One event short of the cap: the first delta fills the ring exactly.
+    store.publish_stream("req-capacity", _thinking("abc"))
+
+    # The next delta folds into that block instead of opening an event, so the
+    # ring must stay full instead of evicting its oldest entry.
+    store.publish_stream("req-capacity", _thinking("def"))
+    payload = store.poll("req-capacity")
+
+    assert len(payload["events"]) == store.max_events_per_request
+    assert payload["events"][0]["sequence"] == 1
+    assert payload["replay_complete"] is True
+    assert "".join(event["raw_delta"] for event in _thinking_events(payload)) == "abcdef"
+
+
+def test_an_unkeyed_delta_never_rewrites_a_keyed_event() -> None:
+    """Only the incoming id was checked; a keyed event could absorb a plain one."""
+
+    store = _store()
+    store.start("req-keyed-first", source="api", created_at=1.0)
+    store.publish_stream("req-keyed-first", _thinking("alpha", event_id="k1"))
+    store.publish_stream("req-keyed-first", _thinking("beta"))
+
+    events = _thinking_events(store.poll("req-keyed-first"))
+    assert [event["raw_delta"] for event in events] == ["alpha", "beta"]
+    assert [event.get("event_id") for event in events] == ["k1", ""]

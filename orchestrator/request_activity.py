@@ -10,7 +10,11 @@ Reasoning streams arrive one token per event, so adjacent deltas of the same
 presentation block are folded into the event that opened it.  Folding keeps the
 ring holding text instead of tokens.  An event a client has already polled is
 never covered again: the Connector appends `raw_delta` once per unseen event,
-so text folded into a delivered event could never be read.
+so text folded into a delivered event could never be read.  A fold is decided
+before the ring is trimmed: a delta that merges into the previous event adds no
+event, so evicting the oldest one first would drop text for nothing.  Keyed
+events are never folded, in either direction: their event id is the record a
+retry is de-duplicated against.
 """
 
 from __future__ import annotations
@@ -198,6 +202,7 @@ class RequestActivityStore:
         provenance: object = "",
         status: str = "running",
         timestamp: float | None = None,
+        trim: bool = True,
     ) -> dict[str, Any]:
         sequence = int(record.get("latest_sequence") or 0) + 1
         safe_current = self._safe_progress_value(current)
@@ -231,11 +236,17 @@ class RequestActivityStore:
             "timestamp": event_timestamp,
         }
         record["latest_sequence"] = sequence
-        record["events"] = [
-            *events,
-            event,
-        ][-self.max_events_per_request :]
+        record["events"] = [*events, event]
+        if trim:
+            self._trim_events_unlocked(record)
         return dict(event)
+
+    def _trim_events_unlocked(self, record: dict[str, Any]) -> None:
+        """Keep the newest events; the caller decides when to evict."""
+
+        events = record.get("events") or []
+        if len(events) > self.max_events_per_request:
+            record["events"] = events[-self.max_events_per_request :]
 
     @staticmethod
     def _safe_progress_value(value: object) -> float | None:
@@ -370,6 +381,10 @@ class RequestActivityStore:
                     for existing in record.get("events") or ()
                 ):
                     return False
+                # A delta destined for the previous event never grows the ring, so the
+                # trim must follow the fold decision: evicting first would drop the
+                # oldest event for text that was never appended.
+                may_fold = bool(str(getattr(event, "raw_delta", "") or "")) and not event_id
                 self._append_unlocked(
                     record,
                     kind=kind,
@@ -389,6 +404,7 @@ class RequestActivityStore:
                     provenance=getattr(event, "provenance", ""),
                     status=status,
                     timestamp=getattr(event, "timestamp", None),
+                    trim=not may_fold,
                 )
                 # A Connector projection of the existing delivery owner and
                 # runtime switches. Internal/unknown HER events stay closed.
@@ -463,10 +479,15 @@ class RequestActivityStore:
                     # stays stable when another transport page is interleaved.
                     previous = record["events"][-2] if len(record["events"]) > 1 else {}
                     projected["block_id"] = previous.get("block_id", previous.get("sequence")) if previous.get("presentation_channel") == channel else projected["sequence"]
-                    if enabled and self._fold_thinking_unlocked(record, projected, previous, event):
-                        return True
+                    if enabled:
+                        self._fold_thinking_unlocked(record, projected, previous, event)
+                if may_fold:
+                    self._trim_events_unlocked(record)
                 return bool(enabled)
         except Exception as exc:  # display telemetry must not break generation
+            pending = locals().get("record")
+            if isinstance(pending, dict):
+                self._trim_events_unlocked(pending)
             self.logger.warning(
                 "Request activity stream event dropped for %s (%s)",
                 _safe_text(request_id, limit=160),
@@ -497,6 +518,10 @@ class RequestActivityStore:
         delta = str(current.get("raw_delta") or "")
         if not delta or getattr(event, "event_id", ""):
             # Keyed events keep their de-duplication record.
+            return False
+        if str(previous.get("event_id") or ""):
+            # Folding into a keyed event would rewrite the de-duplication
+            # record its event id is kept for.
             return False
         if not previous or previous.get("presentation_channel") != "thinking":
             return False
