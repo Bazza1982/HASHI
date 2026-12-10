@@ -462,6 +462,8 @@ class DeviceWorkerState:
     launch_id: str = ""
     executor: Callable[[str, dict[str, Any]], Any] | None = None
     bound_port: int = 0
+    kernel_pid: int | None = None
+    restart_requested: bool = False
     stopping: threading.Event = field(default_factory=threading.Event)
     rebind_requested: threading.Event = field(default_factory=threading.Event)
     shutdown_callback: Callable[[], None] | None = None
@@ -1185,12 +1187,33 @@ def _heartbeat(state: DeviceWorkerState, bootstrap: Mapping[str, Any]) -> None:
 
 
 def registration_loop(state: DeviceWorkerState) -> None:
+    watch_core = False
+    if state.capability_kind == "computer_control":
+        try:
+            watch_core = (_windows_process_session() or 0) > 0
+        except DeviceWorkerError as exc:
+            _event(state.logger, "core_refresh_session_unavailable", error=str(exc))
     registered_bootstrap = ""
     next_heartbeat = 0.0
     backoff = 1.0
     while not state.stopping.wait(0.2):
         try:
             bootstrap = _load_bootstrap(state)
+            kernel_pid = bootstrap.get("kernel_pid")
+            if watch_core and type(kernel_pid) is int and kernel_pid > 0:
+                if state.kernel_pid is not None and kernel_pid != state.kernel_pid:
+                    _event(
+                        state.logger,
+                        "hashi_core_replaced",
+                        previous_pid=state.kernel_pid,
+                        kernel_pid=kernel_pid,
+                    )
+                    state.restart_requested = True
+                    state.stopping.set()
+                    if state.shutdown_callback is not None:
+                        state.shutdown_callback()
+                    return
+                state.kernel_pid = kernel_pid
             if state.auto_bind:
                 selected_host = _select_callback_host(bootstrap)
                 if selected_host != state.bind_host:
@@ -1415,9 +1438,14 @@ def main(argv: list[str] | None = None) -> int:
             server.server_close()
             state.status_path.unlink(missing_ok=True)
             _event(state.logger, "stopped", capability_id=state.capability_id)
+        if state.restart_requested:
+            # Task Scheduler restarts a failed action with a fresh interpreter.
+            return 1
         if not state.rebind_requested.is_set():
             return 0
+        kernel_pid = state.kernel_pid
         state = build_state(args)
+        state.kernel_pid = kernel_pid
 
 
 if __name__ == "__main__":

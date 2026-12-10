@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Optional
 
 import uvicorn
+from starlette.datastructures import State
 
 # Add parent to path if running as script
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -81,6 +82,7 @@ logger = logging.getLogger(__name__)
 
 DISCOVERY_MAINTENANCE_SECONDS = 30.0
 HASHI_LIVENESS_PROBE_SECONDS = 5.0
+CORE_REPLACED_EXIT_CODE = 75  # Consumed by the Windows Remote task runner.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 REMOTE_LOG_MAX_BYTES = 16 * 1024 * 1024
@@ -487,6 +489,9 @@ class HashiRemoteApplication:
         self._log_backup_count = max(1, int(log_backup_count))
 
         self._shutdown_event = threading.Event()
+        self._watch_local_core = False
+        self._local_core_pid: int | None = None
+        self._restart_for_core = False
         # Set once the HTTP listener actually accepts work. An installed Windows
         # service must not report RUNNING earlier than that.
         self._ready_event: Optional[threading.Event] = None
@@ -864,6 +869,7 @@ class HashiRemoteApplication:
         # Perform one initial local HASHI liveness probe so initial mDNS TXT and /health
         # immediately reflect whether local HASHI is active, starting, or inactive.
         initial_liveness = await asyncio.to_thread(refresh_hashi_liveness, timeout=0.8)
+        self._observe_local_core(initial_liveness)
 
         loop = asyncio.get_running_loop()
         self._liveness_wake_event = asyncio.Event()
@@ -923,6 +929,7 @@ class HashiRemoteApplication:
             )
         self._advertisement_task = asyncio.create_task(
             self._continuous_advertisement_loop(
+                api_state=app.state,
                 instance_info=instance_info,
                 instance_id=instance_id,
                 workbench_port=workbench_port,
@@ -1013,9 +1020,32 @@ class HashiRemoteApplication:
             remove_live_endpoint(self._hashi_root, self._instance_id)
         remove_runtime_claim(self._hashi_root, os.getpid())
 
+    def _observe_local_core(self, snapshot: dict) -> None:
+        if not self._watch_local_core or self._shutdown_event.is_set():
+            return
+        health = snapshot.get("health")
+        if not isinstance(health, dict) or health.get("ok") is not True:
+            return
+        if str(health.get("instance_id") or "").strip().upper() != self._instance_id:
+            return
+        kernel_pid = health.get("kernel_pid")
+        if type(kernel_pid) is not int or kernel_pid <= 0:
+            return
+        if self._local_core_pid is None:
+            self._local_core_pid = kernel_pid
+        elif kernel_pid != self._local_core_pid:
+            logger.info(
+                "Local HASHI Core changed from PID %s to %s; refreshing Remote",
+                self._local_core_pid,
+                kernel_pid,
+            )
+            self._restart_for_core = True
+            self.shutdown()
+
     async def _continuous_advertisement_loop(
         self,
         *,
+        api_state: State,
         instance_info: dict,
         instance_id: str,
         workbench_port: int,
@@ -1051,7 +1081,10 @@ class HashiRemoteApplication:
                 await asyncio.wait_for(wake_event.wait(), timeout=wait_seconds)
             except asyncio.TimeoutError:
                 try:
-                    await asyncio.to_thread(refresh_hashi_liveness, timeout=0.8)
+                    snapshot = await asyncio.to_thread(refresh_hashi_liveness, timeout=0.8)
+                    # A detached rescue restart still owes its durable result.
+                    if not any(not task.done() for task in getattr(api_state, "restart_tasks", ())):
+                        self._observe_local_core(snapshot)
                 except Exception as exc:
                     logger.debug("Periodic HASHI liveness probe failed: %s", exc)
 
@@ -1209,6 +1242,8 @@ class HashiRemoteApplication:
         actually answer.
         """
         self._ready_event = ready_event
+        # The legacy Windows task has a runner that can replace its child.
+        self._watch_local_core = os.name == "nt" and self._supervised and stop_event is None
         self._setup_logging()
         if stop_event is None:
             self._setup_signals()
@@ -1216,7 +1251,7 @@ class HashiRemoteApplication:
             self._follow_stop_event(stop_event)
         try:
             asyncio.run(self._run_async())
-            return 0
+            return CORE_REPLACED_EXIT_CODE if self._restart_for_core else 0
         except KeyboardInterrupt:
             logger.info("KeyboardInterrupt — bye!")
             return 0

@@ -558,6 +558,15 @@ retired, that grant is withdrawn and the instance's service SID remains the only
 runtime reader. A refused switch reports whether the restarted task answered
 `/health` itself rather than claiming recovery from a process that came up broken.
 
+The legacy supervised Windows logon task monitors its own instance's Core PID
+through the existing Backend API health probe. After a confirmed Core
+replacement, Remote lets any active rescue restart record its result before
+closing its listener and withdrawing its runtime claim. The task runner starts
+a fresh Remote child on the dedicated refresh exit code.
+A temporary outage or hot Function reboot keeps the child running. An already
+running task must load this version of the runner and Remote once before
+automatic refresh takes effect.
+
 Every instance delegates its fixed tasks to its own service SID
 (`NT SERVICE\HashiRemote-<instance-slug>`), never to the shared
 `NT AUTHORITY\LocalService` account: several instances on one host run under the
