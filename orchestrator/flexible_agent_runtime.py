@@ -12895,7 +12895,7 @@ class FlexibleAgentRuntime:
             html_text = format_herv2_card(card_data, locale=locale, surface="telegram")
             plain_text = format_herv2_card(card_data, locale=locale, surface="plain")
         except Exception:
-            self.logger.exception("herv2 routing card formatting failed")
+            self.logger.exception("HERv3 routing card formatting failed")
             return
 
         recorded = None
@@ -12916,10 +12916,10 @@ class FlexibleAgentRuntime:
                 presentation_channel="herv2",
             )
         except Exception:
-            self.logger.exception("herv2 routing card canonical event persistence failed")
+            self.logger.exception("HERv3 routing card canonical event persistence failed")
             return
         if not isinstance(recorded, Mapping):
-            self.logger.warning("herv2 routing card was not committed to the Session")
+            self.logger.warning("HERv3 routing card was not committed to the Session")
             return
         if not getattr(item, "deliver_to_telegram", True):
             return
@@ -12935,7 +12935,7 @@ class FlexibleAgentRuntime:
                 frontend_owner_id=str(getattr(item, "owner_id", "") or ""),
             )
         except Exception:
-            self.logger.exception("herv2 card connector delivery failed")
+            self.logger.exception("HERv3 card connector delivery failed")
 
     async def _send_meditation_cost_tail(
         self, job: dict[str, Any]
