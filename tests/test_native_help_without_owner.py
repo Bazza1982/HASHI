@@ -7,7 +7,6 @@ synthetic actor. On an instance without an owner that actor is the placeholder
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 
 import orchestrator.flexible_agent_runtime as far
@@ -27,10 +26,12 @@ def _runtime(*, authorized_id: int, scoped: bool = True) -> FlexibleAgentRuntime
 def test_placeholder_actor_is_admitted_when_no_owner_is_configured() -> None:
     runtime = _runtime(authorized_id=0)
 
-    from orchestrator.native_command_scope import native_command_surface
+    from orchestrator.native_command_scope import run_native_command
 
-    with native_command_surface():
+    async def body() -> None:
         assert runtime._is_authorized_user(0) is True
+
+    run_native_command(body)
 
 
 def test_a_real_actor_is_not_admitted_by_the_placeholder_branch() -> None:
@@ -46,13 +47,15 @@ def test_the_placeholder_branch_needs_the_native_command_surface() -> None:
 
 
 def test_a_float_zero_is_never_admitted_by_the_placeholder_branch() -> None:
-    from orchestrator.native_command_scope import native_command_surface
+    from orchestrator.native_command_scope import run_native_command
 
     runtime = _runtime(authorized_id=0)
 
-    with native_command_surface():
+    async def body() -> None:
         assert runtime._is_authorized_user(0.0) is False
         assert runtime._is_authorized_user(0) is True
+
+    run_native_command(body)
 
 
 def test_a_configured_owner_keeps_the_placeholder_actor_out() -> None:
@@ -90,10 +93,12 @@ def test_native_help_answers_instead_of_returning_no_messages(monkeypatch) -> No
         effective_chat=SimpleNamespace(id=0),
     )
 
-    from orchestrator.native_command_scope import native_command_surface
+    from orchestrator.native_command_scope import run_native_command
 
-    with native_command_surface():
-        asyncio.run(runtime.cmd_help(update, SimpleNamespace()))
+    async def body() -> None:
+        await runtime.cmd_help(update, SimpleNamespace())
+
+    run_native_command(body)
 
     assert sent, "/help produced no message for the authenticated native surface"
     assert "help" in sent[0].lower()

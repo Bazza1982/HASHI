@@ -13,6 +13,7 @@ import asyncio
 from orchestrator.native_command_scope import (
     native_command_surface,
     on_native_command_surface,
+    run_native_command,
 )
 
 
@@ -63,16 +64,36 @@ def test_a_task_that_outlives_the_action_loses_the_marker() -> None:
     assert seen["worker_after_return"] is False
 
 
-def test_a_marker_entered_outside_a_loop_still_covers_the_synchronous_entry() -> None:
-    """``asyncio.run`` inside a synchronous entry keeps the marker for that run."""
+def test_run_native_command_authorises_only_the_task_it_runs() -> None:
+    """The synchronous wrapper binds the marker inside the coroutine it runs."""
 
     seen: dict[str, bool] = {}
+    release = asyncio.Event()
+
+    async def child() -> None:
+        await release.wait()
+        seen["child"] = on_native_command_surface()
 
     async def body() -> None:
-        seen["inside"] = on_native_command_surface()
+        seen["body"] = on_native_command_surface()
+        task = asyncio.create_task(child())
+        release.set()
+        await task
 
-    with native_command_surface():
-        asyncio.run(body())
+    run_native_command(body)
 
-    assert seen["inside"] is True
-    assert on_native_command_surface() is False
+    assert seen["body"] is True, "the task running the command sees the marker"
+    assert seen["child"] is False, (
+        "a child task of the synchronous wrapper must not inherit the marker"
+    )
+    assert on_native_command_surface() is False, "the marker ends with the run"
+
+
+def test_entering_the_marker_outside_a_loop_is_refused() -> None:
+    """A synchronous ``with`` around ``asyncio.run`` cannot bind: it must fail."""
+
+    import pytest
+
+    with pytest.raises(RuntimeError, match="running event loop"):
+        with native_command_surface():
+            pass

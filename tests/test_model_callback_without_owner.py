@@ -136,8 +136,8 @@ def test_the_model_callback_guard_still_rejects_without_the_marker() -> None:
 
 
 def test_a_verified_model_button_action_switches_the_model(monkeypatch) -> None:
-    model_selection.model_write_denial = lambda rt: None
-    model_selection.model_is_allowed = lambda *a, **k: True
+    monkeypatch.setattr(model_selection, "model_write_denial", lambda rt: None)
+    monkeypatch.setattr(model_selection, "model_is_allowed", lambda *a, **k: True)
     runtime = _runtime(authorized_id=0)
     runtime_holder[0] = runtime
     surface_seen = _install_fake_perform_action(monkeypatch)
@@ -163,8 +163,6 @@ def test_an_owner_instance_answers_the_callback_with_the_real_403(monkeypatch) -
     list, so this case passes when it is run on its own.
     """
 
-    model_selection.model_write_denial = lambda rt: None
-    model_selection.model_is_allowed = lambda *a, **k: True
     runtime = _runtime(authorized_id=777)
     runtime_holder[0] = runtime
     seen = _install_fake_perform_action(monkeypatch)
