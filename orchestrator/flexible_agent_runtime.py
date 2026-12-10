@@ -551,6 +551,12 @@ class FlexibleAgentRuntime:
             return False
         from orchestrator.telegram_actor_scope import scoped_access_enabled
 
+        # No owner configured: the owner/scoped assertions do not apply, so the
+        # placeholder actor of the authenticated native (Workbench) command
+        # surface must not be turned away before the handler runs.
+        if user_id == 0 and not getattr(self.global_config, "authorized_id", None):
+            return True
+
         if scoped_access_enabled(self):
             from orchestrator.telegram_actor_scope import runtime_snapshot
 
