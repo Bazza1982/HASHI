@@ -436,6 +436,50 @@ class BlackboardStore:
             self._write(owner, record)
         return record
 
+    def delete(self, owner: str, blackboard_id: str) -> dict[str, Any]:
+        """Remove a board and the narration cached for it.
+
+        The record file is the authority; the TTS cache is only an
+        optimisation, so failing to unlink an audio entry must neither
+        resurrect the board nor block the deletion.
+        """
+        with self._locked():
+            record = self._read(owner, blackboard_id)
+            if record is None:
+                raise BlackboardError(
+                    "blackboard_not_found", "unknown blackboard id", status=404
+                )
+            try:
+                self._path(owner, blackboard_id).unlink()
+            except FileNotFoundError:
+                pass
+        self._drop_audio(owner, blackboard_id)
+        return record
+
+    def _drop_audio(self, owner: str, blackboard_id: str) -> None:
+        wanted = (str(owner), str(blackboard_id))
+        try:
+            entries = list(self.audio_root.glob("*.json"))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                meta = json.loads(entry.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, Mapping):
+                continue
+            found = (str(meta.get("owner") or ""), str(meta.get("blackboard_id") or ""))
+            if found != wanted:
+                continue
+            for suffix in (".ogg", ".json"):
+                try:
+                    (self.audio_root / (entry.stem + suffix)).unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+
     def record_state(
         self,
         owner: str,
@@ -978,6 +1022,18 @@ class BlackboardApi:
         payload["screenshot"] = None
         return web.json_response(payload)
 
+    async def handle_delete(self, request):
+        from aiohttp import web
+
+        try:
+            owner = self._owner(request)
+            record = self.store.delete(owner, request.match_info.get("bb_id", ""))
+        except BlackboardError as exc:
+            return self.error_response(exc)
+        return web.json_response(
+            {"ok": True, "deleted": self.store.public(record)["blackboard_id"]}
+        )
+
     async def handle_create(self, request):
         from aiohttp import web
 
@@ -1155,6 +1211,7 @@ def register_routes(server) -> BlackboardApi:
     router.add_post("/api/v1/blackboards", api.handle_create)
     router.add_get("/api/v1/blackboards/{bb_id}", api.handle_get)
     router.add_patch("/api/v1/blackboards/{bb_id}", api.handle_update)
+    router.add_delete("/api/v1/blackboards/{bb_id}", api.handle_delete)
     router.add_post("/api/v1/blackboards/{bb_id}/state", api.handle_state)
     router.add_post("/api/v1/blackboards/{bb_id}/tts", api.handle_tts)
     router.add_get("/api/v1/blackboards/{bb_id}/audio/{audio_id}", api.handle_audio)
