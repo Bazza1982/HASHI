@@ -256,9 +256,10 @@ rejection after tool activity remains non-replayable without user reconciliation
 
 A tool-free boundary report keeps a bounded selection of distinct results
 across direction changes. Repeated job polls do not displace other findings.
-The watched-job summary uses stable job identifiers and their latest trusted
-status. Terminal results remove a job from the summary, while failed queries
-and mismatched job identifiers leave the last trusted observation intact.
+The watched-job summary uses the records returned by `background_job_status`
+and `background_job_list`. A terminal record removes its job. Jobs omitted
+from a filtered or limited listing retain their prior state. Command log
+contents, failed queries, and mismatched job identifiers do not change it.
 
 ### Completed-tool checkpoint provider-call continuation
 

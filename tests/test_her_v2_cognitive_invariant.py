@@ -728,7 +728,7 @@ def test_the_report_brief_names_what_the_stage_already_did() -> None:
     """The report may cite what ran, which job is watched and why it paused."""
 
     controller = StageCognitiveController(stage="tool", goal="render the clip")
-    _observe(controller, details={"status": "running"}, tool_profile="poll")
+    _poll_report_job(controller, "render-1", "running")
 
     brief = controller.report_brief()
 
@@ -932,3 +932,51 @@ def test_report_preserves_distinct_artifacts_through_repeated_polling() -> None:
     assert brief.count("sample-render") == 1
     assert "out/first.mp4" in brief
     assert "out/second.mp4" in brief
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("smart", [False, True], ids=["native", "smart"])
+@pytest.mark.parametrize("next_tool", ["tail", "list", "status"])
+async def test_report_only_updates_from_background_job_records(tmp_path, smart, next_tool):
+    from tools import builtins
+    from tools.smart_tools import SmartToolRuntime, smart_tool_spec
+
+    jobs = {
+        "render-1": {"job_id": "render-1", "state": "running"},
+        "render-2": {"job_id": "render-2", "state": "running"},
+    }
+    manager = SimpleNamespace(
+        get=jobs.get,
+        list=lambda *, agent, limit: [jobs["render-1"]],
+        tail=lambda *args, **kwargs: '{"state":"completed","job_id":"render-1"}',
+    )
+    context = {"_kernel": SimpleNamespace(background_job_manager=manager)}
+    controller = StageCognitiveController(stage="direct", goal="watch two jobs")
+    runtime = SmartToolRuntime(tmp_path, {})
+
+    async def observe(method, args):
+        name = f"background_job_{method}"
+        output = await getattr(builtins, f"execute_{name}")(args, context)
+        if smart:
+            outcome, _, _ = runtime.complete(
+                tool_name=name, arguments=args, output=output, raw_is_error=False,
+                details={}, duration_ms=0, call_id=name, audit_context=context,
+            )
+            output = outcome.model_output()
+        controller.observe(
+            tool_name=name, arguments=args, output=output, details={},
+            is_error=False, tool_profile=smart_tool_spec(name).profile,
+        )
+
+    await observe("status", {"job_id": "render-1"})
+    await observe("status", {"job_id": "render-2"})
+    assert "jobs still being watched: render-1, render-2" in controller.report_brief()
+
+    if next_tool == "tail":
+        await observe("tail", {"job_id": "render-1"})
+        assert "jobs still being watched: render-1, render-2" in controller.report_brief()
+    else:
+        jobs["render-1"]["state"] = "succeeded"
+        await observe(next_tool, {})
+        assert "jobs still being watched: render-2" in controller.report_brief()
+        assert "render-1" not in controller.report_brief()

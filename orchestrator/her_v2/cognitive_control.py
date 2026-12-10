@@ -453,8 +453,8 @@ class StageCognitiveController:
             ),
         )
         self._history.append(observation)
-        if not self._record_report_poll(
-            observation, arguments or {}, result["output"], details or {},
+        if not self._record_background_job_report(
+            observation, arguments or {}, result["output"],
         ):
             state = (
                 "error" if observation.is_error
@@ -496,46 +496,52 @@ class StageCognitiveController:
         )
         return None
 
-    def _record_report_poll(
+    def _record_background_job_report(
         self,
         observation: ToolObservation,
         arguments: Mapping[str, Any],
         output: Any,
-        details: Mapping[str, Any],
     ) -> bool:
-        """Summarize job polls once, using their last trusted status."""
+        """Keep job records and command logs out of the generic evidence list."""
 
-        if observation.tool_profile != "poll":
+        name = observation.tool_name
+        if name == "background_job_tail":
+            return True
+        if name not in {"background_job_status", "background_job_list"}:
             return False
-        result = output if isinstance(output, Mapping) else {}
-        data = result.get("data")
-        data = data if isinstance(data, Mapping) else result
-        job = data.get("job")
-        job = job if isinstance(job, Mapping) else data
-        requested = arguments.get("job_id") or arguments.get("job")
-        returned = job.get("job_id") or details.get("job_id")
-        job_id = requested or returned
-        if not isinstance(job_id, str) or not job_id.strip():
-            return False
-        if (observation.is_error or (returned and returned != job_id)
-                or result.get("ok") is False
-                or result.get("status") in ("error", "failed", "unavailable", "needs_replan")):
+        if observation.is_error:
             return True
 
-        states = {
-            value.strip().casefold()
-            for source in (job, details)
-            for key in _ACTIVE_WAIT_KEYS
-            if isinstance(value := source.get(key), str)
-        }
-        if not states.isdisjoint(_REPORT_TERMINAL_JOB_STATES):
+        if isinstance(output, Mapping) and {"status", "effect", "data"} <= output.keys():
+            if output["status"] != "success":
+                return True
+            output = output["data"]
+
+        requested_id = str(arguments.get("job_id") or "").strip()
+        if name == "background_job_status" and requested_id:
+            if isinstance(output, Mapping) and output.get("job_id") == requested_id:
+                self._update_watched_job(output)
+        elif isinstance(output, list):
+            # Listings can be limited or filtered. Only update the jobs present.
+            for record in reversed(output):
+                if isinstance(record, Mapping):
+                    self._update_watched_job(record)
+        return True
+
+    def _update_watched_job(self, record: Mapping[str, Any]) -> None:
+        job_id = record.get("job_id")
+        state = record.get("state")
+        if not isinstance(job_id, str) or not job_id.strip() or not isinstance(state, str):
+            return
+
+        state = state.strip().casefold()
+        if state in _REPORT_TERMINAL_JOB_STATES:
             self._watched_jobs.pop(job_id, None)
-        elif not states.isdisjoint(_REPORT_ACTIVE_JOB_STATES):
+        elif state in _REPORT_ACTIVE_JOB_STATES:
             self._watched_jobs[job_id] = None
             self._watched_jobs.move_to_end(job_id)
             if len(self._watched_jobs) > _MAX_OBSERVATIONS:
                 self._watched_jobs.popitem(last=False)
-        return True
 
     def _raise_interrupt(
         self,
