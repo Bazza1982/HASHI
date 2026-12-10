@@ -18,6 +18,34 @@ adapts, and verifies in a continuous loop.
 [Documentation](https://github.com/Bazza1982/HASHI/blob/main/docs/README.md) ·
 [Changelog](https://github.com/Bazza1982/HASHI/blob/main/CHANGELOG.md)
 
+## HASHI Suite
+
+**An open-source ecosystem for human–AI collaboration.**
+
+HASHI Suite brings together four independently maintained projects. People and
+AI agents can work in a shared environment while retaining control over their
+own tools, data and infrastructure.
+
+| Project | Role |
+| --- | --- |
+| [HASHI](https://github.com/Bazza1982/HASHI) | Local-first Agent runtime, engine integration and event-driven orchestration |
+| [HASHI Workbench](https://github.com/Bazza1982/hashi-workbench-v2) | Desktop and web workspace for interacting with and managing HASHI Agents |
+| [HASHI Whiteboard](https://github.com/Bazza1982/Hashi_whiteboard) | Shared task ownership, coordination and handoffs for people and AI agents |
+| [HASHI Agent Presence](https://github.com/Bazza1982/agent-presence) | Optional local Windows desktop companion and character-based experience |
+
+Start with HASHI for Agent execution or Whiteboard for standalone team
+coordination. Workbench is an independently maintained client; Agent Presence
+is optional. Each project has its own installation instructions, release
+status, licence and third-party notices. Source availability follows each
+repository's current publication status.
+
+The Suite does not include separately distributed companion services or
+products, including Hub, SOK and Compute. Those products have their own terms.
+They are not part of this open-source commitment.
+
+Contributions, reproducible bug reports and documentation improvements are
+welcome through the relevant project's GitHub Issues and pull requests.
+
 ## Why HASHI
 
 - **Agents with continuity.** Keep each agent's persona, context, memory, and
