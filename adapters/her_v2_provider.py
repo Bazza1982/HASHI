@@ -1677,6 +1677,12 @@ class _CognitiveControlToolRegistry:
     def cognitive_final_response_required(self) -> bool:
         return self.controller.final_response_required
 
+    def correction_instruction(self) -> str:
+        return self.controller.correction_instruction()
+
+    def final_response_message(self) -> str:
+        return self.controller.final_response_message()
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._base, name)
 
@@ -2095,6 +2101,10 @@ class _CognitiveControlToolRegistry:
                     "task_state": task_snapshot,
                 }
             )
+        reminder = self.controller.take_soft_reminder()
+        if reminder:
+            output += "\n\nHASHI_COGNITIVE_REMINDER\n" + reminder
+            details.setdefault("control_disposition", "cognitive_reminder")
         if interrupt is not None:
             payload = self.controller.interrupt_payload()
             self._audit(
@@ -5381,6 +5391,52 @@ class HashiStageProvider(StageProvider):
             )
         self._visual_fallback_warning_keys.add(warning_key)
 
+    async def _settle_cognitive_completion(
+        self,
+        *,
+        backend: Any,
+        stage_prompt: str,
+        generation_kwargs: Mapping[str, Any],
+        request: StageRequest,
+        response: Any,
+        registry: Any,
+    ) -> tuple[Any, str | None]:
+        """Keep the cognitive state machine consistent at a tool-free reply.
+
+        A stage held at the decision boundary must never hand the model's raw
+        text to the user: that text can be unstructured tool-call markup. One
+        corrective replay asks for the structured decision, and a refusal after
+        it withdraws the tools and returns the controller's own plain-language
+        report instead of the model output.
+        """
+
+        verdict = registry.note_provider_completion()
+        if verdict == "CORRECTION_REQUIRED":
+            correction = registry.correction_instruction()
+            if correction:
+                replayed = await backend.generate_response(
+                    stage_prompt + "\n\n" + correction,
+                    f"{request.turn_id}:{request.stage.value}:"
+                    f"{request.attempt}:cognitive-correction",
+                    **dict(generation_kwargs),
+                )
+                if getattr(replayed, "is_success", False):
+                    replayed_usage = getattr(replayed, "usage", None)
+                    if replayed_usage is not None:
+                        self._accumulate_usage(replayed_usage)
+                    self.cost_usd += float(getattr(replayed, "cost_usd", 0.0) or 0.0)
+                    self.tool_call_count += int(
+                        getattr(replayed, "tool_call_count", 0) or 0
+                    )
+                    response = replayed
+                    verdict = registry.note_provider_completion()
+        # Only the boundary we just escalated to replaces the model output.  A
+        # legitimate FINALIZE decision also leaves the controller in the
+        # final-response mode, and there the model's own answer is correct.
+        if verdict == "FINAL_RESPONSE_REQUIRED":
+            return response, registry.final_response_message()
+        return response, None
+
     async def invoke(
         self, profile: ProviderProfile, request: StageRequest
     ) -> StageResponse:
@@ -7083,8 +7139,18 @@ class HashiStageProvider(StageProvider):
                     ),
                     details={"stop_reason": response.stop_reason},
                 )
+            cognitive_final_text: str | None = None
             if cognitive_registry is not None:
-                cognitive_registry.note_provider_completion()
+                response, cognitive_final_text = (
+                    await self._settle_cognitive_completion(
+                        backend=backend,
+                        stage_prompt=stage_prompt,
+                        generation_kwargs=generation_kwargs,
+                        request=request,
+                        response=response,
+                        registry=cognitive_registry,
+                    )
+                )
             self._accumulate_usage(response.usage)
             self.cost_usd += float(response.cost_usd or 0.0)
             self.tool_call_count += int(response.tool_call_count or 0)
@@ -7092,8 +7158,12 @@ class HashiStageProvider(StageProvider):
             tool_receipts = (
                 evidence_registry.receipts if evidence_registry is not None else ()
             )
+            if cognitive_final_text is not None:
+                stage_answer = cognitive_final_text
+            else:
+                stage_answer = _normalise_backend_text(response.text)
             return StageResponse(
-                text=_normalise_backend_text(response.text),
+                text=stage_answer,
                 data=_provider_structured_data(response),
                 reasoning_trace="".join(reasoning_chunks).strip() or None,
                 provider=profile.engine,

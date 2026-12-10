@@ -1041,9 +1041,13 @@ async def test_stage_provider_installs_control_and_exports_typed_state():
     )
 
     assert response.data["disposition"] == "COMPLETED"
-    assert response.cognitive_control["mode"] == "completed"
+    assert response.cognitive_control["mode"] == "final_response_required"
     assert response.cognitive_control["interrupt_count"] == 1
-    assert response.cognitive_control["last_decision"] == "IMPLICIT_FINALIZE"
+    assert response.cognitive_control["last_decision"] == "FINAL_RESPONSE_REQUIRED"
+    # Contract change: a tool-free reply at the boundary is never the answer.
+    # The stage hands back the controller report, not the model's raw text.
+    assert "disposition" not in response.text
+    assert "Tell me how to continue" in response.text
     assert "HASHI tool-boundary cognitive control" in manager.backend.sys_prompt
     assert "HASHI persistent TaskState" in manager.backend.sys_prompt
     assert (

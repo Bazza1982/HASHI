@@ -27,6 +27,39 @@ _PROGRESS_STALL_THRESHOLD = 3
 _MAX_CYCLE_PERIOD = 12
 _MAX_OBSERVATIONS = _CYCLE_REPETITIONS * _MAX_CYCLE_PERIOD * 2
 
+# A tool that reports an external job still making progress (render queues,
+# sampling loops) is waiting, not looping.  The first repeat inside such a
+# window earns an advisory reminder that keeps the tools available; only a
+# repeat past that reminder escalates to the tool-taking decision boundary.
+_ACTIVE_WAIT_TOKENS = frozenset(
+    {
+        "running",
+        "queued",
+        "sampling",
+        "encoding",
+        "rendering",
+        "pending",
+        "processing",
+        "in_progress",
+        "waiting",
+        "downloading",
+        "uploading",
+    }
+)
+_ACTIVE_WAIT_KEYS = ("status", "state", "phase", "run_state", "job_status")
+COGNITIVE_CORRECTION_INSTRUCTION = (
+    "HASHI_COGNITIVE_CORRECTION: this stage is at a cognitive decision "
+    "boundary, and your last message carried no tool call, so it is not the "
+    "answer. Submit the structured decision with the "
+    + COGNITIVE_DECISION_TOOL
+    + " tool (one of its allowed decisions), then carry on."
+)
+COGNITIVE_FINAL_RESPONSE_INSTRUCTION = (
+    "HASHI_FINAL_RESPONSE_REQUIRED: tools are withdrawn for this stage. Reply "
+    "in plain language: what was done, which external work is still running if "
+    "any, and what happens next. Do not emit tool-call markup."
+)
+
 _EVIDENCE_RECEIPT_RE = re.compile(r"(?m)^\s*HASHI_EVIDENCE_RECEIPT:\s*\S+\s*$")
 _TASK_STATE_RE = re.compile(r"(?m)^\s*HASHI_TASK_STATE:\s*\{.*\}\s*$")
 _HASHI_RECEIPT_RE = re.compile(r"hashi-tool:[^\s\"']+:call:[^\s\"']+:receipt:\d+")
@@ -54,6 +87,20 @@ def _normalise_result_value(value: Any) -> Any:
     if isinstance(value, str):
         return _normalise_text(value)
     return value
+
+
+def _reports_active_wait(details: Mapping[str, Any] | None) -> bool:
+    """True when a tool result describes an external job still progressing."""
+
+    if not isinstance(details, Mapping):
+        return False
+    if details.get("active_external_wait") is True:
+        return True
+    for key in _ACTIVE_WAIT_KEYS:
+        value = details.get(key)
+        if isinstance(value, str) and value.strip().casefold() in _ACTIVE_WAIT_TOKENS:
+            return True
+    return False
 
 
 def _normalise_text(value: str) -> str:
@@ -161,6 +208,7 @@ class ToolObservation:
     state_changed: bool | None
     is_error: bool
     progress_signature: str = ""
+    active_wait: bool = False
 
     @property
     def semantic_fingerprint(self) -> str:
@@ -221,6 +269,9 @@ class StageCognitiveController:
         self.task_state = task_state
         self._history: deque[ToolObservation] = deque(maxlen=_MAX_OBSERVATIONS)
         self._seen_cycle_signatures: set[str] = set()
+        self._correction_sent = False
+        self._soft_reminder_count = 0
+        self._pending_soft_reminder = ""
         self._interrupt: CognitiveInterrupt | None = None
         self._mode = "observing"
         self._active_tool_allowlist: frozenset[str] | None = None
@@ -286,6 +337,7 @@ class StageCognitiveController:
             state_changed=_state_changed(output, details),
             is_error=bool(is_error),
             progress_signature=str(progress_signature or ""),
+            active_wait=_reports_active_wait(details),
         )
         self._history.append(observation)
         detected = self._detect_cycle()
@@ -296,6 +348,8 @@ class StageCognitiveController:
                 signature in self._seen_cycle_signatures and self._recovery_epoch
             )
             self._seen_cycle_signatures.add(signature)
+            if self._remind_active_wait(block):
+                return None
             return self._raise_interrupt(
                 code=(
                     "NO_MEANINGFUL_PROGRESS" if repeated else "NO_NEW_INFORMATION_CYCLE"
@@ -660,19 +714,86 @@ class StageCognitiveController:
         )
 
     def note_provider_completion(self) -> str:
-        """Record a tool-free response at the cognitive boundary."""
+        """Record a tool-free response at the cognitive boundary.
+
+        A tool-free reply is never the answer while the stage still owes a
+        structured decision: the first one earns exactly one corrective replay,
+        and a second one withdraws the tools so the model explains in prose
+        instead of leaking unstructured tool-call markup to the user.
+        """
 
         if self.awaiting_decision:
+            if not self._correction_sent:
+                self._correction_sent = True
+                return "CORRECTION_REQUIRED"
             self._decision_count += 1
-            self._last_decision = "IMPLICIT_FINALIZE"
-            self._mode = "completed"
-            return self._last_decision
+            self._last_decision = "FINAL_RESPONSE_REQUIRED"
+            self._mode = "final_response_required"
+            return "FINAL_RESPONSE_REQUIRED"
         if self.final_response_required:
             self._mode = "completed"
             return self._last_decision or "FINALIZE"
         if self._mode == "observing":
             self._mode = "completed"
         return ""
+
+    def _remind_active_wait(self, block: Sequence[ToolObservation]) -> bool:
+        """Stage one advisory reminder for a legitimate external wait."""
+
+        if self._soft_reminder_count:
+            return False
+        if not block or not all(item.active_wait for item in block):
+            return False
+        self._soft_reminder_count += 1
+        tools = ", ".join(sorted({item.tool_name for item in block}))
+        self._pending_soft_reminder = (
+            "HASHI_COGNITIVE_REMINDER: "
+            + tools
+            + " keeps reporting an external job that is still making progress, "
+            "so this is a legitimate wait rather than a dead loop. Tools stay "
+            "available: widen the polling interval, report the progress to the "
+            "user and wait in the background, or submit a structured decision "
+            "with " + COGNITIVE_DECISION_TOOL + " if the job is really stuck."
+        )
+        return True
+
+    def take_soft_reminder(self) -> str:
+        """Return and clear the pending advisory reminder, if any."""
+
+        reminder = self._pending_soft_reminder
+        self._pending_soft_reminder = ""
+        return reminder
+
+    def correction_instruction(self) -> str:
+        """Instruction for the single corrective replay at the boundary."""
+
+        return COGNITIVE_CORRECTION_INSTRUCTION
+
+    def final_response_message(self) -> str:
+        """Plain-language report the stage returns instead of raw model text."""
+
+        lines = [
+            "I paused the tool loop for this step instead of repeating it.",
+        ]
+        if self._interrupt is not None:
+            tools = ", ".join(self._interrupt.cycle_tools)
+            if tools:
+                lines.append("Repeated tool: " + tools + ".")
+            lines.append(
+                "Reason: "
+                + self._interrupt.code.replace("_", " ").lower()
+                + "."
+            )
+        lines.append(
+            "The assistant did not submit the structured decision this stage "
+            "required, so the step stopped here rather than showing you raw "
+            "tool-call text."
+        )
+        lines.append(
+            "Tell me how to continue (resume, change direction, or stop) and I "
+            "will carry on from the last recorded step."
+        )
+        return "\n".join(lines)
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -686,6 +807,7 @@ class StageCognitiveController:
             "last_decision": self._last_decision or None,
             "progress_stall_count": self._progress_stall_count,
             "stagnation_signal_count": self._stagnation_signal_count,
+            "correction_sent": self._correction_sent,
             "stagnation_enforcement": "advisory_only",
             "last_progress_signature": self._last_progress_signature or None,
             "recovery_epoch": self._recovery_epoch,
