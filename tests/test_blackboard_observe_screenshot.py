@@ -88,8 +88,12 @@ def _workbench(tmp_path: Path, answer: dict, *, status: int = 200):
     try:
         base_url = "http://127.0.0.1:%d" % server.server_address[1]
         (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+        # The capture route belongs to the Workbench front-end, not to the
+        # Backend API the ``workbench`` entry names.
         (tmp_path / "state" / "service_endpoints.json").write_text(
-            json.dumps({"services": {"workbench": {"base_url": base_url}}}),
+            json.dumps(
+                {"services": {"workbench_frontend": {"base_url": base_url}}}
+            ),
             encoding="utf-8",
         )
         (tmp_path / "secrets.json").write_text(
@@ -157,9 +161,11 @@ def test_without_a_workbench_the_observe_still_answers(tmp_path: Path):
     assert without["screenshot"] is None
     assert without["screenshot_reason"] == "workbench_unavailable"
 
-    # An endpoint that nobody listens on: answered, not raised.
+    # A front-end that nobody listens on: answered, not raised.
     (tmp_path / "state" / "service_endpoints.json").write_text(
-        json.dumps({"services": {"workbench": {"base_url": "http://127.0.0.1:9"}}}),
+        json.dumps(
+            {"services": {"workbench_frontend": {"base_url": "http://127.0.0.1:9"}}}
+        ),
         encoding="utf-8",
     )
     unreachable = _observe(tmp_path, board, include_screenshot=True)
@@ -188,3 +194,81 @@ def test_the_reason_the_page_gave_survives_the_agent_entry(tmp_path: Path):
     assert observed["screenshot"] is None
     assert observed["screenshot_reason"] == "not_capturable"
     assert len(calls) == 1
+
+
+def test_a_backend_api_endpoint_is_never_mistaken_for_the_capture_host(tmp_path):
+    """Aiming capture at the Backend API is what reported workbench_unreachable."""
+
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    # Exactly the registry a live instance writes: ``workbench`` is the Backend
+    # API, which serves no capture route at all.
+    (tmp_path / "state" / "service_endpoints.json").write_text(
+        json.dumps({"services": {"workbench": {"base_url": "http://127.0.0.1:9"}}}),
+        encoding="utf-8",
+    )
+    board = _board(tmp_path)
+
+    result = _observe(tmp_path, board, include_screenshot=True)
+
+    assert result["screenshot"] is None
+    # Honest: nothing was configured to capture, so nothing was claimed to be
+    # unreachable either.
+    assert result["screenshot_reason"] == "workbench_unavailable"
+
+
+def test_the_configured_front_end_url_is_used_when_nothing_is_published(tmp_path):
+    """An instance may name the front-end directly instead of publishing it."""
+
+    _Workbench.calls = []
+    _Workbench.answer = {"status": "ready", "screenshot": PICTURE}
+    _Workbench.status = 200
+    server = HTTPServer(("127.0.0.1", 0), _Workbench)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = "http://127.0.0.1:%d" % server.server_address[1]
+        (tmp_path / "agents.json").write_text(
+            json.dumps({"global": {"workbench_frontend_url": base_url}}),
+            encoding="utf-8",
+        )
+        board = _board(tmp_path)
+
+        result = _observe(tmp_path, board, include_screenshot=True)
+
+        assert result["screenshot"], result
+        assert [call["path"] for call in _Workbench.calls] == [
+            "/api/v1/blackboards/%s/capture" % board["blackboard_id"]
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_the_front_end_endpoint_is_published_from_configuration(tmp_path: Path):
+    """The registry entry has to name the front-end, not the Backend API."""
+
+    from orchestrator.service_endpoints import ServiceEndpointRegistry
+    from orchestrator.service_manager import ServiceManager
+
+    class _Paths:
+        instance_id = "MSI"
+        bridge_home = tmp_path
+
+    class _Kernel:
+        paths = _Paths()
+
+    kernel = _Kernel()
+    registry = ServiceEndpointRegistry(kernel)
+    kernel.endpoint_registry = registry
+    manager = ServiceManager(kernel)
+
+    class _Cfg:
+        instance_id = "MSI"
+        workbench_frontend_url = "http://192.168.0.211:3001"
+
+    manager._publish_workbench_frontend(_Cfg())
+
+    published = registry.snapshot()["services"]
+    assert published["workbench_frontend"]["base_url"] == "http://192.168.0.211:3001"
+    assert "workbench" not in published
