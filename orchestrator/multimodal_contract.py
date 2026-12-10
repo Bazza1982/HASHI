@@ -18,6 +18,7 @@ import re
 import stat
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any, Iterable, Mapping, Sequence
 
 
@@ -248,20 +249,57 @@ def _normalise_modality(value: Any) -> str:
 # verified-registry) declaration is resolved first and always wins; this is only
 # consulted when configuration did not decide, so old nodes that report no
 # modalities keep the previous fail-closed behaviour.
-HASHI_DYNAMIC_INPUT_CAPABILITIES: dict[tuple[str, str], dict[str, Any]] = {}
+HASHI_DYNAMIC_INPUT_CAPABILITIES: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+
+def _normalise_endpoint_scope(value: Any) -> str:
+    """Normalise the endpoint a capability record belongs to."""
+
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    parsed = urlsplit(text)
+    host = (parsed.hostname or "").casefold()
+    if host:
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme.casefold()}://{host}{port}"
+    return text.rstrip("/").casefold()
+
+
+def _config_endpoint_scope(config: Mapping[str, Any] | None) -> str:
+    """Best-effort endpoint of the caller, used to scope a lookup."""
+
+    if not isinstance(config, Mapping):
+        return ""
+    for name in ("base_url", "endpoint", "openrouter_url", "api_base"):
+        scope = _normalise_endpoint_scope(config.get(name))
+        if scope:
+            return scope
+    return ""
 
 
 def record_discovered_input_capability(
     provider: str,
     model: str,
     *,
+    endpoint: str | None = None,
     input_modalities: Sequence[str] = ("text",),
     input_transports: Mapping[str, Sequence[str]] | None = None,
     modality_status: Mapping[str, str] | None = None,
 ) -> bool:
-    """Remember a modality an upstream reports; True when the entry changed."""
+    """Remember a modality an upstream reports; True when the entry changed.
 
-    key = (_normalise_provider(provider), str(model or "").strip().casefold())
+    Records are scoped to the endpoint that reported them, so two Compute
+    endpoints serving the same model name never share a vision/effort view,
+    and a later explicit withdrawal (``unsupported``) replaces the earlier
+    record for that endpoint instead of leaving it in force.
+    """
+
+    key = (
+        _normalise_provider(provider),
+        str(model or "").strip().casefold(),
+        _normalise_endpoint_scope(endpoint),
+    )
     if not key[1]:
         return False
     modalities = tuple(
@@ -289,6 +327,38 @@ def record_discovered_input_capability(
         return False
     HASHI_DYNAMIC_INPUT_CAPABILITIES[key] = entry
     return True
+
+
+def _discovered_input_capability(
+    provider: str,
+    model: str,
+    config: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Discovered record for this provider/model, scoped to its endpoint."""
+
+    scope = _config_endpoint_scope(config)
+    exact = HASHI_DYNAMIC_INPUT_CAPABILITIES.get((provider, model, scope))
+    if exact is not None:
+        return exact
+    matches = [
+        entry
+        for (candidate_provider, candidate_model, _scope), entry
+        in HASHI_DYNAMIC_INPUT_CAPABILITIES.items()
+        if candidate_provider == provider and candidate_model == model
+    ]
+    if not matches:
+        return None
+    if scope:
+        # The caller names an endpoint but nothing was reported for it: an
+        # unscoped legacy record is the only admissible fallback.
+        legacy = HASHI_DYNAMIC_INPUT_CAPABILITIES.get((provider, model, ""))
+        return legacy
+    distinct = {repr(sorted(entry.items())) for entry in matches}
+    if len(distinct) > 1:
+        # Two endpoints disagree and the caller cannot tell which one it is:
+        # refuse to guess (fails closed, exactly like an unknown model).
+        return None
+    return matches[0]
 
 
 def _normalise_output_modality(value: Any) -> str:
@@ -1047,7 +1117,9 @@ def resolve_input_capability(
                 _intersect_adapter_transports(explicit),
                 privacy_override,
             )
-    discovered = HASHI_DYNAMIC_INPUT_CAPABILITIES.get(registry_key)
+    discovered = _discovered_input_capability(
+        normalized_provider, normalized_model, config
+    )
     if discovered is not None:
         return _apply_privacy_override(
             _intersect_adapter_transports(

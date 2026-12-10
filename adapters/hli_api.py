@@ -511,16 +511,22 @@ class HLIAdapter(OpenAICompatibleAdapter):
         modalities = row.get("modalities")
         inputs = modalities.get("input") if isinstance(modalities, Mapping) else None
         image = str((inputs or {}).get("image") or "").strip().casefold() if isinstance(inputs, Mapping) else ""
-        if image == "supported":
+        image_reported = image in {"supported", "unsupported", "unknown", "negotiated"}
+        if image_reported:
+            # Record the declared status, including an explicit withdrawal:
+            # `unsupported`/`unknown` replaces this endpoint's earlier record so
+            # a stale `supported` can never keep native vision switched on.
+            supported = image == "supported"
             record_discovered_input_capability(
                 "hli-api",
                 model,
-                input_modalities=("text", "image"),
-                input_transports={"image": ("data_url",)},
-                modality_status={"image": "supported"},
+                endpoint=self._endpoint,
+                input_modalities=("text", "image") if supported else ("text",),
+                input_transports={"image": ("data_url",)} if supported else {},
+                modality_status={"image": image},
             )
         efforts = row.get("reasoning_efforts")
-        if efforts:
+        if isinstance(efforts, (list, tuple)) and efforts:
             record_discovered_model_efforts("hli-api", model, efforts)
 
     async def _observe_model_context(self):
@@ -535,9 +541,9 @@ class HLIAdapter(OpenAICompatibleAdapter):
         local_caps = extras.get("model_capabilities")
         local = (local_caps.get(model, {})
                  if isinstance(local_caps, Mapping) else {})
-        if isinstance(local, Mapping) and local.get("context_window_tokens"):
-            # Explicit per-model capacity: discovery never overrides it.
-            return
+        explicit_window = bool(
+            isinstance(local, Mapping) and local.get("context_window_tokens")
+        )
         parsed = urlsplit(self._endpoint)
         if not parsed.path.endswith("/v1/chat/completions"):
             return
@@ -566,6 +572,11 @@ class HLIAdapter(OpenAICompatibleAdapter):
                 self._hli_capacity_probes[key] = (now, False)
                 return
             self._record_hli_input_capabilities(model, row)
+            if explicit_window:
+                # An explicit window keeps its value, but vision and effort
+                # discovery still runs: they are independent capabilities.
+                self._hli_capacity_probes[key] = (now, True)
+                return
             context = row.get("context")
             if not isinstance(context, Mapping):
                 self._hli_capacity_probes[key] = (now, False)

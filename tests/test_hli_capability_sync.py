@@ -29,7 +29,10 @@ class CapabilitySyncTest(unittest.TestCase):
 
     def _adapter(self):
         # The helper only needs itself; bypass __init__ (no network, no config).
-        return object.__new__(HLIAdapter)
+        adapter = object.__new__(HLIAdapter)
+        # A real instance always carries its endpoint; records are scoped by it.
+        adapter._endpoint = "http://127.0.0.1:8080/v1/chat/completions"
+        return adapter
 
     # -- vision ---------------------------------------------------------
     def test_image_modality_enables_native_data_url_input(self) -> None:
@@ -58,12 +61,26 @@ class CapabilitySyncTest(unittest.TestCase):
         self.assertFalse(capability.supports("image"))
         self.assertEqual(multimodal_contract.HASHI_DYNAMIC_INPUT_CAPABILITIES, {})
 
-    def test_an_unsupported_modality_is_not_recorded(self) -> None:
+    def test_an_unsupported_modality_is_recorded_as_a_withdrawal(self) -> None:
+        # Contract change from the round-2 review: an endpoint that explicitly
+        # withdraws vision must retire its earlier record, so the declaration is
+        # persisted with `image: "unsupported"` instead of being ignored.
         row = {"id": MODEL, "modalities": {"input": {"image": "unsupported"}}}
 
         self._adapter()._record_hli_input_capabilities(MODEL, row)
 
-        self.assertEqual(multimodal_contract.HASHI_DYNAMIC_INPUT_CAPABILITIES, {})
+        entry = multimodal_contract.HASHI_DYNAMIC_INPUT_CAPABILITIES[
+            ("hli-api", MODEL, "http://127.0.0.1:8080")
+        ]
+        self.assertEqual(entry["modality_status"], {"image": "unsupported"})
+        self.assertNotIn("image", entry["input_modalities"])
+        self.assertFalse(
+            resolve_input_capability(
+                "hli-api",
+                MODEL,
+                config={"base_url": "http://127.0.0.1:8080/v1/chat/completions"},
+            ).supports("image")
+        )
 
     # -- reasoning efforts ----------------------------------------------
     def test_model_efforts_narrow_the_ladder(self) -> None:
