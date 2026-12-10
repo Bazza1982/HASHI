@@ -699,6 +699,46 @@ def _registry_allowed_names(registry: Any) -> tuple[str, ...]:
     return tuple(result)
 
 
+_COGNITIVE_REPORT_KEY = "report"
+_COGNITIVE_REPORT_CONTRACT = (
+    "Reply with one JSON object and nothing else: "
+    '{"report": "<plain-language update for the user>"}. '
+    "Do not call any tool."
+)
+
+
+def _cognitive_report_from_contract(text: str) -> "str | None":
+    """Accept a boundary report only when it satisfies the JSON contract.
+
+    The upstream falls back to plain text when it cannot parse a tool call, so
+    the raw reply cannot be told apart from bare ``<tool_call>`` markup by
+    inspecting ``tool_calls``.  The report is therefore requested in one
+    machine-checkable shape and only that shape is trusted; anything else
+    leaves the controller's own text to answer the user.
+    """
+
+    body = str(text or "").strip()
+    if not body:
+        return None
+    if body.startswith("```"):
+        body = body.split(chr(10), 1)[-1] if chr(10) in body else ""
+        body = body.rstrip()
+        if body.endswith("```"):
+            body = body[: -3]
+        body = body.strip()
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or set(payload) != {_COGNITIVE_REPORT_KEY}:
+        return None
+    report = payload.get(_COGNITIVE_REPORT_KEY)
+    if not isinstance(report, str):
+        return None
+    report = report.strip()
+    return report or None
+
+
 def _registry_tool_definitions(registry: Any) -> tuple[dict[str, Any], ...]:
     definitions = getattr(registry, "get_tool_definitions", None)
     if not callable(definitions):
@@ -1686,6 +1726,7 @@ class _CognitiveControlToolRegistry:
         self._model = str(model or "")
         self._turn_services = turn_services
         self._audit_serial = 0
+        self._report_only = False
         self._state_lock = threading.Lock()
         self._pending_run_questions: dict[str, dict[str, Any]] = {}
         self._run_question_poll_serial = 0
@@ -1714,6 +1755,15 @@ class _CognitiveControlToolRegistry:
 
     def final_response_message(self) -> str:
         return self.controller.final_response_message()
+
+    def set_report_only(self, value: bool) -> None:
+        """Withdraw every tool for the tool-free boundary report.
+
+        A ``REVISE_DIRECTION`` revision re-opens tools, so the report cannot
+        rely on the current mode to be tool-free; it forces an empty set.
+        """
+
+        self._report_only = bool(value)
 
     def final_response_instruction(self) -> str:
         return self.controller.final_response_instruction()
@@ -1750,6 +1800,8 @@ class _CognitiveControlToolRegistry:
         return frozenset(normalized)
 
     def get_tool_definitions(self, tiers=None):
+        if self._report_only:
+            return []
         if self.controller.awaiting_decision:
             return [self.controller.decision_schema()]
         if self.controller.final_response_required:
@@ -5580,27 +5632,40 @@ class HashiStageProvider(StageProvider):
         instruction = instruction() if callable(instruction) else ""
         if not instruction:
             return None
-        reported = await self._cognitive_replay(
-            backend=backend,
-            stage_prompt=stage_prompt,
-            generation_kwargs=generation_kwargs,
-            request=request,
-            profile=profile,
-            instruction=instruction,
-            suffix="cognitive-report",
-            recovery_kind="cognitive_report",
-        )
+        instruction = instruction + "\n\n" + _COGNITIVE_REPORT_CONTRACT
+        # The report must be tool-free on every entry path.  A REVISE_DIRECTION
+        # revision (or a committed decision) can leave the live registry with
+        # tools re-opened, and this prompt cannot restrict them on its own, so
+        # the registry is emptied for the duration of this call.
+        withdraw = getattr(registry, "set_report_only", None)
+        if callable(withdraw):
+            withdraw(True)
+        try:
+            reported = await self._cognitive_replay(
+                backend=backend,
+                stage_prompt=stage_prompt,
+                generation_kwargs=generation_kwargs,
+                request=request,
+                profile=profile,
+                instruction=instruction,
+                suffix="cognitive-report",
+                recovery_kind="cognitive_report",
+            )
+        finally:
+            if callable(withdraw):
+                withdraw(False)
         if reported is None:
             return None
-        text = _normalise_backend_text(getattr(reported, "text", "") or "")
-        if not text:
-            return None
-        # Judge the reply structurally: the boundary already withdrew the
-        # tools, so any tool call here means the model kept calling one.  Text
-        # that merely mentions the tool syntax is still a valid report.
+        # The boundary already withdrew the tools, so a tool call here means the
+        # model kept calling one.
         if getattr(reported, "tool_calls", None):
             return None
-        return text
+        text = _normalise_backend_text(getattr(reported, "text", "") or "")
+        # Only the contracted shape is a verifiable report: a parse fallback
+        # hands back the same bare tool text the boundary is trying to replace,
+        # which cannot be told apart from legal prose.  Anything else leaves the
+        # controller's own text to answer the user.
+        return _cognitive_report_from_contract(text)
 
     async def invoke(
         self, profile: ProviderProfile, request: StageRequest

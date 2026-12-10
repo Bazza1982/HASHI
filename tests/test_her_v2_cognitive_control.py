@@ -992,7 +992,7 @@ async def test_stage_provider_installs_control_and_exports_typed_state():
             if self.calls > 1:
                 # The tool-free plain-language report the boundary owes the user.
                 return BackendResponse(
-                    text="I paused before confirming the plan.",
+                    text=json.dumps({"report": "I paused before confirming the plan."}),
                     duration_ms=1,
                     cost_usd=0.02,
                     structured_data={},

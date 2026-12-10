@@ -12,6 +12,7 @@ Two field defects drove these cases (RTX Spark, local qwen4-35b/Iris):
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -190,6 +191,15 @@ class _FailedReply:
         self.cost = cost
 
 
+_CONTROLLER_REPORT = "Plain language report about the paused step."
+
+
+def _report(text: str) -> str:
+    """The contracted reporting shape the boundary accepts."""
+
+    return json.dumps({"report": text})
+
+
 class _Registry:
     """Minimal stand-in for _CognitiveControlToolRegistry in the settle path."""
 
@@ -210,7 +220,14 @@ class _Registry:
         return "HASHI_FINAL_RESPONSE_REQUIRED: report in plain language."
 
     def final_response_message(self) -> str:
-        return "Plain language report about the paused step."
+        return _CONTROLLER_REPORT
+
+    def set_report_only(self, value: bool) -> None:
+        self.report_only = bool(value)
+
+    def get_tool_definitions(self, tiers=None):
+        # Mirrors the live registry: the report call must see no tools at all.
+        return [] if getattr(self, "report_only", False) else [{"name": "probe_a"}]
 
 
 class _Backend:
@@ -304,7 +321,7 @@ RAW_MARKUP = 'I will check. <tool_call>{"name":"video_status"}</tool_call>'
 
 @pytest.mark.asyncio
 async def test_the_stage_replays_once_and_returns_the_controller_report() -> None:
-    backend = _Backend([RAW_MARKUP, "I paused to confirm the render plan."])
+    backend = _Backend([RAW_MARKUP, _report("I paused to confirm the render plan.")])
     registry = _Registry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
     provider = _provider()
 
@@ -335,7 +352,7 @@ async def test_the_stage_replays_once_and_returns_the_controller_report() -> Non
 
 @pytest.mark.asyncio
 async def test_a_failed_correction_never_leaks_the_first_text() -> None:
-    backend = _Backend([_Fail, "I paused before the render plan was confirmed."])
+    backend = _Backend([_Fail, _report("I paused before the render plan was confirmed.")])
     registry = _Registry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
     provider = _provider()
 
@@ -358,7 +375,7 @@ async def test_a_failed_correction_never_leaks_the_first_text() -> None:
 
 @pytest.mark.asyncio
 async def test_a_correction_that_raises_never_leaks_the_first_text() -> None:
-    backend = _Backend([RuntimeError("provider down"), "I stopped before deciding."])
+    backend = _Backend([RuntimeError("provider down"), _report("I stopped before deciding.")])
     registry = _Registry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
     provider = _provider()
 
@@ -473,7 +490,7 @@ async def test_a_paused_stage_never_reports_an_unconfirmed_completion() -> None:
 
     paused = await HashiStageProvider._settle_cognitive_completion(
         provider,
-        backend=_Backend(["I paused for the decision."]),
+        backend=_Backend([_report("I paused for the decision.")]),
         stage_prompt="stage prompt",
         generation_kwargs={},
         request=_request(),
@@ -555,7 +572,7 @@ async def test_a_committed_decision_with_a_failed_follow_up_never_returns_raw_te
     backend = _Backend(
         [
             _FailedReply(cost=0.03),
-            ("Plain language report about the paused step.", 0.02),
+            (_report("Plain language report about the paused step."), 0.02),
         ]
     )
     # First completion asks for a correction; the second reports the decision
@@ -591,7 +608,7 @@ async def test_a_report_that_mentions_the_tool_syntax_is_still_delivered() -> No
     backend = _Backend(
         [
             "Correction acknowledged.",
-            ("Call hashi_cognitive_decision with <tool_call> only when stuck.", 0.02),
+            (_report("Call hashi_cognitive_decision with <tool_call> only when stuck."), 0.02),
         ]
     )
     registry = _Registry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
@@ -610,3 +627,98 @@ async def test_a_report_that_mentions_the_tool_syntax_is_still_delivered() -> No
 
     assert settled is True
     assert text is not None and "hashi_cognitive_decision" in text
+
+@pytest.mark.asyncio
+async def test_a_report_that_falls_back_to_tool_markup_becomes_the_controller_text() -> None:
+    """The parse fallback hands back bare markup; that is not a report.
+
+    The upstream falls back to plain text when it cannot parse a tool call, so
+    both the first answer and the report arrive as unstructred ``<tool_call>``
+    markup with ``tool_calls=[]``.  The stage must answer with the controller's
+    own text instead of passing that markup on.
+    """
+
+    backend = _Backend(["I will just talk.", RAW_MARKUP])
+    registry = _Registry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
+    provider = _provider()
+
+    _, text, settled = await HashiStageProvider._settle_cognitive_completion(
+        provider,
+        backend=backend,
+        stage_prompt="stage prompt",
+        generation_kwargs={},
+        request=_request(),
+        profile=_profile(),
+        response=_first_response(RAW_MARKUP),
+        registry=registry,
+    )
+
+    assert settled is True
+    assert text == _CONTROLLER_REPORT
+    assert "<tool_call" not in (text or "")
+
+
+@pytest.mark.asyncio
+async def test_a_report_in_free_prose_is_not_trusted_without_the_contract() -> None:
+    """A prose answer cannot be verified, so the controller text answers."""
+
+    backend = _Backend(["I will just talk.", "Still rendering, about 30 percent left."])
+    registry = _Registry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
+    provider = _provider()
+
+    _, text, settled = await HashiStageProvider._settle_cognitive_completion(
+        provider,
+        backend=backend,
+        stage_prompt="stage prompt",
+        generation_kwargs={},
+        request=_request(),
+        profile=_profile(),
+        response=_first_response(RAW_MARKUP),
+        registry=registry,
+    )
+
+    assert settled is True
+    assert text == _CONTROLLER_REPORT
+
+
+@pytest.mark.asyncio
+async def test_the_report_call_is_tool_free_even_when_a_revision_reopened_them() -> None:
+    """A committed REVISE_DIRECTION reopens tools; the report must still be bare.
+
+    The report prompt cannot restrict tools, so the registry has to be emptied
+    for that call on every entry path.
+    """
+
+    registry = _Registry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
+    seen: list[tuple[bool, bool]] = []
+
+    class _WatchingBackend(_Backend):
+        async def generate_response(self, prompt, identity, **kwargs):
+            seen.append(
+                (
+                    "JSON object" in prompt,
+                    bool(registry.get_tool_definitions()),
+                )
+            )
+            return await super().generate_response(prompt, identity, **kwargs)
+
+    backend = _WatchingBackend(["I will just talk.", _report("Still rendering the clip.")])
+    provider = _provider()
+
+    _, text, settled = await HashiStageProvider._settle_cognitive_completion(
+        provider,
+        backend=backend,
+        stage_prompt="stage prompt",
+        generation_kwargs={},
+        request=_request(),
+        profile=_profile(),
+        response=_first_response(RAW_MARKUP),
+        registry=registry,
+    )
+
+    assert settled is True
+    assert text == "Still rendering the clip."
+    # The report call carried the contract prompt and saw an empty tool set.
+    assert seen[-1] == (True, False)
+    # Outside the report the registry still hands the tools back.
+    assert registry.get_tool_definitions() == [{"name": "probe_a"}]
