@@ -4077,3 +4077,45 @@ def test_hchat_idempotency_replays_across_transport_specific_envelopes(tmp_path)
             idempotency_key=logical_message["idempotency_key"],
             message_context={"hchat_message": conflicting},
         )
+
+
+def test_a_legacy_receipt_replays_after_the_receipt_kind_is_added(tmp_path):
+    """A same-content retry of a pre-upgrade receipt must not become a conflict.
+
+    A receipt persisted before the category existed carries no ``kind``. The
+    upgraded retry adds one, and the stored row still has to replay instead of
+    raising IdempotencyConflict on the newly added key alone.
+    """
+
+    store = _store(tmp_path)
+    owner = "user:7"
+    session = store.ensure_default_session(owner_id=owner, agent_id="lily")
+    legacy = {
+        "session_id": session["session_id"],
+        "owner_id": owner,
+        "agent_id": "lily",
+        "role": "assistant",
+        "text": "MSI has restarted and is back online.",
+        "source": "frontend.runtime_notice",
+        "idempotency_key": "notify:legacy:1",
+        "content_format": "plain-text",
+        "presentation_channel": "notification",
+        "message_context": {"publication_id": "legacy-1"},
+    }
+    first = store.append_presentation_message(**legacy)
+
+    retried = dict(legacy)
+    retried["message_context"] = {
+        "publication_id": "legacy-1",
+        "kind": "system-receipt",
+    }
+    replay = store.append_presentation_message(**retried)
+
+    assert replay["message_id"] == first["message_id"]
+    assert replay["text"] == first["text"]
+
+    # The relaxation covers only the added key: different content still conflicts.
+    conflicting = dict(legacy)
+    conflicting["text"] = "Port 40729 is listening."
+    with pytest.raises(IdempotencyConflict):
+        store.append_presentation_message(**conflicting)

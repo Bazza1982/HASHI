@@ -5529,12 +5529,23 @@ class SessionStore:
                 "SELECT * FROM messages WHERE message_id = ?", (message_id,)
             ).fetchone()
             if existing is not None:
+                persisted_context = _json_object(existing["message_context_json"])
+                retried_context = context
+                if isinstance(persisted_context, dict) and "kind" not in persisted_context:
+                    # A receipt persisted before the receipt category existed
+                    # carries no "kind". A same-content retry after the upgrade
+                    # must hand back the original result instead of conflicting
+                    # on the newly added key alone; every other key still has to
+                    # match, so different content is still a conflict.
+                    retried_context = {
+                        key: value for key, value in context.items() if key != "kind"
+                    }
                 if (
                     str(existing["session_id"]) != str(session_id)
                     or str(existing["role"]) != normalized_role
                     or str(existing["source"]) != normalized_source
                     or str(existing["content_hash"]) != content_hash
-                    or _json_object(existing["message_context_json"]) != context
+                    or persisted_context != retried_context
                     or bool(existing["history_eligible"]) != bool(history_eligible)
                 ):
                     raise IdempotencyConflict(
