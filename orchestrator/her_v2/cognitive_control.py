@@ -34,6 +34,26 @@ _PROGRESS_STALL_THRESHOLD = 3
 _MAX_CYCLE_PERIOD = 12
 _MAX_OBSERVATIONS = _CYCLE_REPETITIONS * _MAX_CYCLE_PERIOD * 2
 
+# The user-facing boundary report must name what this stage already verified.
+# Cycle detection needs only a short history and clears it when a direction
+# change is accepted, so the facts live in their own bounded, curated record
+# that survives the revision instead of being recomputed from the history.
+_EVIDENCE_LIMIT = 6
+_EVIDENCE_DETAIL_CHARS = 60
+_EVIDENCE_DETAIL_KEYS = (
+    "artifact",
+    "output_path",
+    "path",
+    "job_id",
+    "job",
+    "url",
+    "name",
+    "state",
+    "status",
+    "phase",
+    "id",
+)
+
 # A tool that reports an external job still making progress (render queues,
 # sampling loops) is waiting, not looping.  The first repeat inside such a
 # window earns an advisory reminder that keeps the tools available; only a
@@ -257,6 +277,26 @@ def _state_changed(output: str, details: Mapping[str, Any] | None) -> bool | Non
     return None
 
 
+def _evidence_detail(details: Mapping[str, Any] | None, output: str) -> str:
+    """One short, already-verified fact worth carrying into the report.
+
+    Prefers a named artifact/locator from the tool's own details and falls back
+    to the first non-empty line of its output.  Truncated on purpose: the report
+    must stay a summary, never the full tool output.
+    """
+
+    if isinstance(details, Mapping):
+        for key in _EVIDENCE_DETAIL_KEYS:
+            value = details.get(key)
+            if isinstance(value, (str, int, float, bool)) and str(value).strip():
+                return " ".join(str(value).split())[:_EVIDENCE_DETAIL_CHARS]
+    for line in str(output or "").splitlines():
+        text = " ".join(line.split())
+        if text:
+            return text[:_EVIDENCE_DETAIL_CHARS]
+    return ""
+
+
 @dataclass(frozen=True)
 class ToolObservation:
     tool_name: str
@@ -326,6 +366,10 @@ class StageCognitiveController:
         self.goal_sha256 = _digest(str(goal or ""))
         self.task_state = task_state
         self._history: deque[ToolObservation] = deque(maxlen=_MAX_OBSERVATIONS)
+        # Kept across direction changes: the report may cite what already ran.
+        self._evidence: deque[tuple[str, str, str, str]] = deque(
+            maxlen=_EVIDENCE_LIMIT
+        )
         self._seen_cycle_signatures: set[str] = set()
         self._correction_sent = False
         self._reminded_waits: set[str] = set()
@@ -401,6 +445,18 @@ class StageCognitiveController:
             ),
         )
         self._history.append(observation)
+        self._evidence.append(
+            (
+                observation.tool_name,
+                observation.tool_profile,
+                (
+                    "error"
+                    if observation.is_error
+                    else ("waiting" if observation.active_wait else "ok")
+                ),
+                _evidence_detail(details, output),
+            )
+        )
         detected = self._detect_cycle()
         if detected is not None:
             period, block = detected
@@ -890,7 +946,7 @@ class StageCognitiveController:
             f"- stage: {self.stage}",
             f"- mode: {self.mode}",
             f"- decision: {self._last_decision or 'none yet'}",
-            f"- tool calls observed: {len(self._history)}",
+            f"- tool calls since the last direction change: {len(self._history)}",
         ]
         for label, value in (
             ("revised direction", getattr(self, "_revised_direction", "")),
@@ -905,16 +961,15 @@ class StageCognitiveController:
                 "- jobs still being watched: "
                 + ", ".join(sorted(self._wait_windows)[:4])
             )
-        recent = tuple(self._history)[-6:]
-        if recent:
-            lines.append("- recent tool results:")
-            for item in recent:
-                state = (
-                    "error"
-                    if item.is_error
-                    else ("waiting" if item.active_wait else "ok")
-                )
-                lines.append(f"  - {item.tool_name} ({item.tool_profile}): {state}")
+        if self._evidence:
+            lines.append(
+                "- verified results so far (kept across direction changes):"
+            )
+            for name, profile, state, detail in tuple(self._evidence)[-6:]:
+                line = f"  - {name} ({profile}): {state}"
+                if detail:
+                    line += f" - {detail}"
+                lines.append(line)
         return "\n".join(lines)
 
     def snapshot(self) -> dict[str, Any]:

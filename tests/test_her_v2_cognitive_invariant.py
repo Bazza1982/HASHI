@@ -735,9 +735,58 @@ def test_the_report_brief_names_what_the_stage_already_did() -> None:
     brief = controller.report_brief()
 
     assert "- stage: tool" in brief
-    assert "recent tool results" in brief
-    assert "video_status (poll)" in brief
+    assert "verified results so far" in brief
+    assert "video_status (poll): waiting" in brief
     assert "jobs still being watched: render-1" in brief
+
+
+def test_the_report_brief_carries_the_verified_artifact() -> None:
+    """A named artifact the tool reported is what the report can cite."""
+
+    controller = StageCognitiveController(stage="tool", goal="render the clip")
+    controller.observe(
+        tool_name="video_render",
+        arguments={"clip": "clip-1"},
+        output="{}",
+        details={"status": "done", "artifact": "out/clip.mp4"},
+        is_error=False,
+        tool_profile="native",
+    )
+
+    brief = controller.report_brief()
+
+    assert "video_render (native): ok - out/clip.mp4" in brief
+
+
+def test_the_report_brief_keeps_evidence_across_a_direction_change() -> None:
+    """Accepting a revision clears the cycle history, not what already ran."""
+
+    controller = StageCognitiveController(stage="tool", goal="render the clip")
+    _drive_to_boundary(controller)
+    assert len(controller._history) == 3
+
+    decision, _ = controller.decide(
+        {
+            "decision": "REVISE_DIRECTION",
+            "new_focus": "the alternate artifact",
+            "revised_direction": "Inspect the alternate artifact.",
+            "expected_change": "A different artifact.",
+            "stop_condition": "One alternate inspection.",
+            "requested_tools": ["probe_a"],
+        },
+        available_tools=["probe_a"],
+    )
+
+    assert decision.get("status") == "accepted", decision
+    # The revision wiped the loop-detection history...
+    assert len(controller._history) == 0
+
+    brief = controller.report_brief()
+
+    # ...but the report can still say what this stage verified.
+    assert "- tool calls since the last direction change: 0" in brief
+    assert "verified results so far" in brief
+    assert "bash (generic): ok - done" in brief
 
 
 async def test_the_report_request_carries_this_stage_progress() -> None:
@@ -781,4 +830,59 @@ async def test_the_report_request_carries_this_stage_progress() -> None:
     assert settled is True
     assert text == "Still rendering the clip."
     assert "jobs still being watched: render-1" in prompts[-1]
+    assert "JSON object" in prompts[-1]
+
+
+async def test_the_report_request_carries_verified_evidence_after_a_revision() -> None:
+    """The report is a fresh call, so the cited facts must be in its prompt."""
+
+    controller = StageCognitiveController(stage="tool", goal="render the clip")
+    _drive_to_boundary(controller)
+    decision, _ = controller.decide(
+        {
+            "decision": "REVISE_DIRECTION",
+            "new_focus": "the alternate artifact",
+            "revised_direction": "Inspect the alternate artifact.",
+            "expected_change": "A different artifact.",
+            "stop_condition": "One alternate inspection.",
+            "requested_tools": ["probe_a"],
+        },
+        available_tools=["probe_a"],
+    )
+    assert decision.get("status") == "accepted", decision
+    brief = controller.report_brief()
+    assert "bash (generic): ok - done" in brief
+
+    class _BriefRegistry(_Registry):
+        def report_brief(self) -> str:
+            return brief
+
+    registry = _BriefRegistry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
+    prompts: list[str] = []
+
+    class _RecordingBackend(_Backend):
+        async def generate_response(self, prompt, identity, **kwargs):
+            prompts.append(prompt)
+            return await super().generate_response(prompt, identity, **kwargs)
+
+    backend = _RecordingBackend(
+        ["I will just talk.", _report("Finished the render.")]
+    )
+    provider = _provider()
+
+    _, text, settled = await HashiStageProvider._settle_cognitive_completion(
+        provider,
+        backend=backend,
+        stage_prompt="stage prompt",
+        generation_kwargs={},
+        request=_request(),
+        profile=_profile(),
+        response=_first_response(RAW_MARKUP),
+        registry=registry,
+    )
+
+    assert settled is True
+    assert text == "Finished the render."
+    assert "verified results so far" in prompts[-1]
+    assert "bash (generic): ok - done" in prompts[-1]
     assert "JSON object" in prompts[-1]
