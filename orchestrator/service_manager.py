@@ -7,6 +7,7 @@ import os
 import socket
 import sys
 import traceback
+import urllib.parse
 from contextlib import suppress
 from pathlib import Path
 from orchestrator import ui_language
@@ -93,6 +94,41 @@ class ServiceManager:
         if registry is not None:
             registry.unpublish(service)
 
+    def _publish_workbench_frontend(self, global_cfg) -> None:
+        """Publish the Workbench front-end so callers can find page capture.
+
+        Screenshots are taken by the Workbench Node service, not by this
+        Backend API, so the capture route is only reachable through an endpoint
+        of its own; the Backend API entry would report ``workbench_unreachable``
+        for a route it does not serve.
+        """
+
+        registry = getattr(self.kernel, "endpoint_registry", None)
+        raw = str(getattr(global_cfg, "workbench_frontend_url", "") or "").strip()
+        if registry is None or not raw:
+            return
+        parsed = urllib.parse.urlsplit(raw)
+        if not parsed.hostname:
+            main_logger.warning(
+                "Workbench front-end URL is malformed; page capture stays unavailable: %s",
+                raw,
+            )
+            return
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            registry.publish(
+                "workbench_frontend",
+                instance_id=getattr(global_cfg, "instance_id", None)
+                or getattr(self.kernel.paths, "instance_id", None),
+                host=parsed.hostname,
+                port=port,
+                scheme=parsed.scheme or "http",
+            )
+        except Exception as exc:  # noqa: BLE001 - capture is optional
+            main_logger.warning(
+                "Workbench front-end endpoint was not published: %s", exc
+            )
+
     def api_gateway_base_url(self) -> str | None:
         global_cfg = self.kernel.global_cfg
         if global_cfg is None:
@@ -159,6 +195,7 @@ class ServiceManager:
                 global_cfg,
                 global_cfg.workbench_port,
             )
+            self._publish_workbench_frontend(global_cfg)
             capability_broker = getattr(self.kernel, "capability_broker", None)
             if capability_broker is not None and endpoint is not None:
                 capability_broker.start(endpoint)

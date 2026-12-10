@@ -1362,7 +1362,13 @@ def _include_screenshot(arguments: Mapping[str, Any]) -> bool:
 
 
 def _workbench_endpoint(home: Path) -> tuple[str, str]:
-    """(base_url, admin_token) of the Workbench serving this instance."""
+    """(base_url, admin_token) of the Workbench front-end serving this instance.
+
+    The capture route lives on the Workbench Node service, not on this Backend
+    API: the registry's ``workbench`` entry is the Backend API, so aiming a
+    screenshot at it only ever produced ``workbench_unreachable`` for a route
+    that host does not serve. Only the front-end endpoint is a candidate.
+    """
     base_url = ""
     try:
         endpoints = json.loads(
@@ -1371,7 +1377,7 @@ def _workbench_endpoint(home: Path) -> tuple[str, str]:
             )
         )
         base_url = str(
-            ((endpoints.get("services") or {}).get("workbench") or {}).get(
+            ((endpoints.get("services") or {}).get("workbench_frontend") or {}).get(
                 "base_url"
             )
             or ""
@@ -1383,8 +1389,9 @@ def _workbench_endpoint(home: Path) -> tuple[str, str]:
             config = json.loads(
                 (Path(home) / "agents.json").read_text(encoding="utf-8-sig")
             )
-            port = int(((config.get("global") or {}).get("workbench_port") or 0))
-            base_url = f"http://127.0.0.1:{port}" if port else ""
+            base_url = str(
+                ((config.get("global") or {}).get("workbench_frontend_url") or "")
+            ).strip()
         except Exception:
             base_url = ""
     token = ""

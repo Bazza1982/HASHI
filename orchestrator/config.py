@@ -150,6 +150,10 @@ class GlobalConfig:
     # Functions-only scheduling; every Worker still performs full Core admission.
     startup_agent_concurrency: int = 8
     workbench_port: int = DEFAULT_WORKBENCH_PORT
+    # Base URL of the Workbench front-end Node service. It, not this
+    # Backend API, serves the page-capture route Blackboard screenshots go
+    # through, so the endpoint registry publishes it under its own name.
+    workbench_frontend_url: str = ""
     api_gateway_port: int = DEFAULT_API_GATEWAY_PORT
     claude_cmd: str = "claude"
     codex_cmd: str = "codex"
@@ -738,6 +742,7 @@ class ConfigManager:
         if type(startup_agent_concurrency) is not int or not 1 <= startup_agent_concurrency <= 16:
             raise ValueError("global.startup_agent_concurrency must be an integer from 1 to 16")
         workbench_port = int(g_raw.get("workbench_port", DEFAULT_WORKBENCH_PORT))
+        workbench_frontend_url = str(g_raw.get("workbench_frontend_url") or "").strip().rstrip("/")
         api_gateway_port = int(g_raw.get("api_gateway_port", workbench_port + 1))
         enterprise_database_url = (
             os.environ.get("HASHI_ENTERPRISE_DATABASE_URL")
@@ -871,6 +876,7 @@ class ConfigManager:
             startup_agent_concurrency=startup_agent_concurrency,
             workbench_port=workbench_port,
             api_gateway_port=api_gateway_port,
+            workbench_frontend_url=workbench_frontend_url,
             claude_cmd=resolve_command_value(
                 g_raw.get("claude_cmd", "claude"),
                 config_dir=config_dir,
