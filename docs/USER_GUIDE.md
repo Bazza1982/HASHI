@@ -52,7 +52,10 @@ turn it off.
 | Replay a delivered result | /resend | Repeat output without new model work |
 | Retry a request | /retry | Reset the execution context and rerun the last retryable prompt |
 
-Menus provide exact syntax, scope, and confirmation where needed. See
+Menus provide exact syntax, scope, and confirmation where needed. In an
+authenticated Workbench connection, ordinary menus such as `/help` and `/status`
+do not require a configured Telegram owner. Existing command permissions and
+configured-owner restrictions still apply. See
 [task control](https://github.com/Bazza1982/HASHI/blob/main/docs/FOCUS_RECALL_COMMANDS.md),
 [delayed messages](https://github.com/Bazza1982/HASHI/blob/main/docs/DELAY_COMMAND.md),
 and [recovery commands](https://github.com/Bazza1982/HASHI/blob/main/docs/RETRY_RESEND_COMMANDS.md)
