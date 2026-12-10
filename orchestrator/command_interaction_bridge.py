@@ -325,7 +325,14 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
         async def perform():
             try:
                 if op == "open":
-                    result = await execute_local_command(
+                    from orchestrator.native_command_scope import (
+                        native_command_surface,
+                    )
+
+                    # Only this authenticated native entry may present the
+                    # placeholder actor 0 on an instance without an owner.
+                    with native_command_surface():
+                        result = await execute_local_command(
                         runtime,
                         command_line,
                         chat_id=actor,

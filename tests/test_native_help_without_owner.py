@@ -27,13 +27,32 @@ def _runtime(*, authorized_id: int, scoped: bool = True) -> FlexibleAgentRuntime
 def test_placeholder_actor_is_admitted_when_no_owner_is_configured() -> None:
     runtime = _runtime(authorized_id=0)
 
-    assert runtime._is_authorized_user(0) is True
+    from orchestrator.native_command_scope import native_command_surface
+
+    with native_command_surface():
+        assert runtime._is_authorized_user(0) is True
 
 
 def test_a_real_actor_is_not_admitted_by_the_placeholder_branch() -> None:
     runtime = _runtime(authorized_id=0)
 
     assert runtime._is_authorized_user(4242) is False
+
+
+def test_the_placeholder_branch_needs_the_native_command_surface() -> None:
+    runtime = _runtime(authorized_id=0)
+
+    assert runtime._is_authorized_user(0) is False
+
+
+def test_a_float_zero_is_never_admitted_by_the_placeholder_branch() -> None:
+    from orchestrator.native_command_scope import native_command_surface
+
+    runtime = _runtime(authorized_id=0)
+
+    with native_command_surface():
+        assert runtime._is_authorized_user(0.0) is False
+        assert runtime._is_authorized_user(0) is True
 
 
 def test_a_configured_owner_keeps_the_placeholder_actor_out() -> None:
@@ -71,7 +90,10 @@ def test_native_help_answers_instead_of_returning_no_messages(monkeypatch) -> No
         effective_chat=SimpleNamespace(id=0),
     )
 
-    asyncio.run(runtime.cmd_help(update, SimpleNamespace()))
+    from orchestrator.native_command_scope import native_command_surface
+
+    with native_command_surface():
+        asyncio.run(runtime.cmd_help(update, SimpleNamespace()))
 
     assert sent, "/help produced no message for the authenticated native surface"
     assert "help" in sent[0].lower()
