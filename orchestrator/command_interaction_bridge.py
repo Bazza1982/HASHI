@@ -201,10 +201,21 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
             raise InteractionError("command_menu_binding_missing", 400)
         actor = metadata.get("actor_id")
         configured_actor = getattr(runtime.global_config, "authorized_id", None)
-        if type(actor) is not int or actor != configured_actor:
+        # An instance with no owner configured (``authorized_id`` is 0 when the
+        # HASHI instance has no Telegram owner, e.g. a Workbench-only host or a
+        # hub member) has no actor identity to compare with, and the Workbench
+        # bridge can only ever report the placeholder actor 0. Every other
+        # runtime gate treats "no owner" as "the owner-only checks do not
+        # apply" (callers guard with ``authorized_id is None or ...``); rejecting
+        # here instead made the whole slash-command menu answer 403
+        # ``command_menu_forbidden`` on such instances. When an owner *is*
+        # configured the strict comparison and the scoped-user check stay as
+        # they were.
+        owner_configured = bool(configured_actor)
+        if owner_configured and (type(actor) is not int or actor != configured_actor):
             raise InteractionError("command_menu_forbidden", 403)
         checker = getattr(runtime, "_is_authorized_user", None)
-        if callable(checker) and not checker(actor):
+        if owner_configured and callable(checker) and not checker(actor):
             raise InteractionError("command_menu_forbidden", 403)
         locale = _request_locale(runtime, payload, actor)
         if op == "catalogue":
