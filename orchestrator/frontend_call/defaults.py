@@ -13,6 +13,10 @@ BUILTIN_TTS_TARGET = "openrouter-gemini-tts"
 # The voice a bootstrap pairs with that target: the read-time repair only
 # follows the catalogue while the slot is still exactly this one.
 BUILTIN_TTS_VOICE = "Achernar"
+# Key written into a declaration this module bootstrapped. The read-time
+# repair follows the catalogue only while it is present: the published
+# example names exactly the same slot, and an administrator may copy it.
+BOOTSTRAP_KEY = "bootstrap"
 
 
 def default_tts_slot(candidates):
@@ -92,10 +96,13 @@ def default_call_configuration(*, voice_catalog=None):
     }
     if tts_profile is not None:
         default_profile["tts"] = tts_profile
-    return {
+    document = {
         "version": 1,
         "enabled": True,
         "targets": targets,
         "default_profile": default_profile,
         "profiles": {},
     }
+    if tts_profile is not None:
+        document[BOOTSTRAP_KEY] = {"tts": True}
+    return document
