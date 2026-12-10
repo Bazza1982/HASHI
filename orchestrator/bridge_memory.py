@@ -2985,7 +2985,7 @@ class BridgeContextAssembler:
             for section in sections
         ]
         # Exact section bodies are returned only to the in-process backend
-        # transport.  HER v2 fixed sessions use this snapshot to compute a
+        # transport.  HERv3 fixed sessions use this snapshot to compute a
         # revisioned delta against their last durable acknowledgement.  It is
         # deliberately separate from the audit envelope, which remains
         # content-free.

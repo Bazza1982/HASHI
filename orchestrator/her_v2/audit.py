@@ -1,4 +1,4 @@
-"""Durable, idempotent HER v2 audit persistence with fallback spooling."""
+"""Durable, idempotent HERv3 audit persistence with fallback spooling."""
 
 from __future__ import annotations
 
@@ -251,7 +251,7 @@ class DurableAuditLog:
                     ref = self.fallback_writer.append(record)
                 except Exception as fallback_error:
                     raise AuditPersistenceError(
-                        "HER v2 audit persistence failed in primary and fallback storage "
+                        "HERv3 audit persistence failed in primary and fallback storage "
                         f"(primary={type(primary_error).__name__}, "
                         f"fallback={type(fallback_error).__name__})"
                     ) from fallback_error

@@ -1,4 +1,4 @@
-"""Configurable OpenAI-compatible API provider for HER v2.
+"""Configurable OpenAI-compatible API provider for HERv3.
 
 This adapter is deliberately provider-neutral and is available only as a HER
 provider, never as a top-level Engine.  It lets a portable instance use an

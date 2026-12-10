@@ -1825,7 +1825,7 @@ class TaskScheduler:
             )
         except ValueError as exc:
             scheduler_logger.error(
-                "Heartbeat %s has invalid HER v2 effort policy: %s",
+                "Heartbeat %s has invalid HERv3 effort policy: %s",
                 task_id,
                 exc,
             )
@@ -1942,7 +1942,7 @@ class TaskScheduler:
             )
         except ValueError as exc:
             scheduler_logger.error(
-                "Cron %s has invalid HER v2 effort policy: %s",
+                "Cron %s has invalid HERv3 effort policy: %s",
                 task_id,
                 exc,
             )

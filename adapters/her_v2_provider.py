@@ -1,4 +1,4 @@
-"""HASHI provider, delivery, and Persona bridges for HER v2."""
+"""HASHI provider, delivery, and Persona bridges for HERv3."""
 
 from __future__ import annotations
 
@@ -162,7 +162,7 @@ def _request_recovery_kind(request: StageRequest) -> str:
 def _answer_preview_allowed(request: StageRequest) -> bool:
     """Return whether provider text is already user-visible for this stage.
 
-    HER v2 uses provider text as a structured control carrier for strategy,
+    HERv3 uses provider text as a structured control carrier for strategy,
     planning, replanning, review, and tool-enabled execution.  Those deltas
     stay internal.  The remaining presentation stages either explicitly
     accept natural-language text or have no tool loop that could emit private
@@ -4311,7 +4311,7 @@ class HashiStageProvider(StageProvider):
                 retryable=False,
                 code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR,
                 human_description=(
-                    "HER v2 must use hashi-api for configured GPT models rather "
+                    "HERv3 must use hashi-api for configured GPT models rather "
                     "than selecting the Codex backend internally."
                 ),
             )
@@ -5394,7 +5394,7 @@ class HashiStageProvider(StageProvider):
                 retryable=False,
                 code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR,
                 human_description=(
-                    "HER v2 must use hashi-api for configured GPT models rather "
+                    "HERv3 must use hashi-api for configured GPT models rather "
                     "than selecting the Codex backend internally."
                 ),
             )
@@ -5593,7 +5593,7 @@ class HashiStageProvider(StageProvider):
         evidence_registry: _EvidenceRecordingToolRegistry | None = None
         cognitive_registry: _CognitiveControlToolRegistry | None = None
         if selected_registry is not None:
-            # The Agent-level registry owns permissions, not HER v2 execution
+            # The Agent-level registry owns permissions, not HERv3 execution
             # length.  HER tool-enabled stages continue until the model
             # finishes, fails, or the request is cancelled.
             evidence_registry = _EvidenceRecordingToolRegistry(
@@ -6073,7 +6073,7 @@ class HashiStageProvider(StageProvider):
                 return
             if not event.delivery_class:
                 event.delivery_class = owner
-            # Provider-native progress is not the HER v2 commentary contract.
+            # Provider-native progress is not the HERv3 commentary contract.
             # Model-authored commentary from actual tool-enabled Direct and
             # Execution calls must cross the typed Persona pipeline before it
             # can become user-facing. The stage prompt remains helpful source
@@ -6120,7 +6120,7 @@ class HashiStageProvider(StageProvider):
                 except Exception as exc:  # noqa: BLE001 - optional presentation
                     accepted = False
                     self.logger.warning(
-                        "HER v2 provider commentary packaging failed safely at "
+                        "HERv3 provider commentary packaging failed safely at "
                         "%s/%s: %s",
                         request.stage.value,
                         request.attempt,
@@ -6384,7 +6384,7 @@ class HashiStageProvider(StageProvider):
                 if not _install_system_prompt(backend, system_prompt):
                     if primary_execution or primary_direct:
                         raise StageInvocationError(
-                            f"{request.stage.value} backend cannot isolate the HER v2 system prompt",
+                            f"{request.stage.value} backend cannot isolate the HERv3 system prompt",
                             retryable=False,
                             code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR,
                             human_description=(
@@ -6403,7 +6403,7 @@ class HashiStageProvider(StageProvider):
                         or uses_complete_system_prompt(request.stage)
                     ):
                         raise StageInvocationError(
-                            f"{request.stage.value} backend cannot isolate the HER v2 system prompt",
+                            f"{request.stage.value} backend cannot isolate the HERv3 system prompt",
                             retryable=False,
                             code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR,
                             human_description=(
@@ -6828,7 +6828,7 @@ class HashiStageProvider(StageProvider):
                         if not _install_system_prompt(fallback_backend, system_prompt):
                             raise StageInvocationError(
                                 "native voice fallback backend cannot isolate the "
-                                "HER v2 system prompt",
+                                "HERv3 system prompt",
                                 retryable=False,
                                 code=(ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR),
                             )
@@ -7441,7 +7441,7 @@ class HashiStageProvider(StageProvider):
                     },
                 )
             self.logger.warning(
-                "HER v2 Persona provider retry: label=%s attempt=%s "
+                "HERv3 Persona provider retry: label=%s attempt=%s "
                 "error_code=%s retry_after_s=%.3f fresh_connection=true",
                 message_label,
                 attempt,
@@ -7784,7 +7784,7 @@ class _ConfiguredPersonaPackager(PersonaPackager, RequiredPersonaRenderer):
             declared_failure, failure_reason = _persona_commentary_agent_failure(text)
             if declared_failure:
                 self.logger.warning(
-                    "HER v2 Persona commentary agent declared failure; "
+                    "HERv3 Persona commentary agent declared failure; "
                     "using display-name fallback: reason=%s",
                     failure_reason,
                 )
@@ -7795,7 +7795,7 @@ class _ConfiguredPersonaPackager(PersonaPackager, RequiredPersonaRenderer):
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - deterministic presentation fallback
-            self.logger.warning("HER v2 Persona packaging failed safely: %s", exc)
+            self.logger.warning("HERv3 Persona packaging failed safely: %s", exc)
             return self._fallback(commentary, type(exc).__name__)
         return PackagedCommentary(
             source_event_id=commentary.event_id,
@@ -7850,7 +7850,7 @@ class _ConfiguredPersonaPackager(PersonaPackager, RequiredPersonaRenderer):
             declared_failure, failure_reason = _persona_commentary_agent_failure(text)
             if declared_failure:
                 self.logger.warning(
-                    "HER v2 Persona commentary agent declared clarification failure; "
+                    "HERv3 Persona commentary agent declared clarification failure; "
                     "using display-name fallback: reason=%s",
                     failure_reason,
                 )
@@ -7862,7 +7862,7 @@ class _ConfiguredPersonaPackager(PersonaPackager, RequiredPersonaRenderer):
             raise
         except Exception as exc:  # noqa: BLE001 - required content has safe fallback
             self.logger.warning(
-                "HER v2 required Persona rendering failed safely: %s", exc
+                "HERv3 required Persona rendering failed safely: %s", exc
             )
             return self._required_fallback(message, type(exc).__name__)
         return RenderedRequiredMessage(

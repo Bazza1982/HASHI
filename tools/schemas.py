@@ -1,6 +1,6 @@
 """
 Tool JSON Schema definitions in model-provider function-calling format.
-HER v2 exposes the permitted subset through the HASHI Tool Gateway.
+HERv3 exposes the permitted subset through the HASHI Tool Gateway.
 """
 
 from orchestrator.session_attachment_limits import SESSION_ATTACHMENT_LIMITS

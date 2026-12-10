@@ -16,7 +16,7 @@ temporary heartbeat was then deleted and the test Agent returned to zero
 scheduler jobs.
 
 Owner: PAO runtime control with Frontend Connector, Scheduler, and
-BackgroundJobManager consumers. HER v2 continues to own its Turn internals;
+BackgroundJobManager consumers. HERv3 continues to own its Turn internals;
 protected Core is not changed.
 
 ## Decision
@@ -82,7 +82,7 @@ receive a recovery card merely because old WIP exists.
 
 This decision adds no token, time, Tool, context, or loop limit; no automatic
 checkpoint or compression; no shell reclassification; no Provider retry
-policy; and no broad HER v2 execution rewrite. It does not delete scheduler
+policy; and no broad HERv3 execution rewrite. It does not delete scheduler
 definitions and never stops another Agent.
 
 ## Required evidence

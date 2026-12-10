@@ -1,4 +1,4 @@
-"""Agent-scoped Superloop operations used by HER v2 and command adapters.
+"""Agent-scoped Superloop operations used by HERv3 and command adapters.
 
 The Superloop files are the authoritative state.  This service is deliberately
 small: it binds existing recording, compiler, control, taskboard, issue, wait,

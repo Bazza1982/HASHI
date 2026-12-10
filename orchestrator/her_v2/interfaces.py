@@ -1,4 +1,4 @@
-"""Replaceable HER v2 stage and HASHI boundary interfaces."""
+"""Replaceable HERv3 stage and HASHI boundary interfaces."""
 
 from __future__ import annotations
 
@@ -187,7 +187,7 @@ class StructuredOutputError(StageInvocationError):
 
 class TurnStopped(RuntimeError):
     def __init__(self, reason: str):
-        super().__init__(f"HER v2 turn stopped: {reason}")
+        super().__init__(f"HERv3 turn stopped: {reason}")
         self.reason = reason
 
 

@@ -1,4 +1,4 @@
-"""Runtime-selectable provider, model-slot, and reasoning configuration for HER v2.
+"""Runtime-selectable provider, model-slot, and reasoning configuration for HERv3.
 
 The persisted selection is deliberately separate from generic backend/model state.
 HER effort remains orchestration policy and is never represented here.
@@ -104,7 +104,7 @@ def _stage_roles(raw: Mapping[str, Any]) -> dict[Stage, str]:
 def profile_model_slots(raw: Mapping[str, Any]) -> dict[str, str]:
     profiles = raw.get("profiles")
     if not isinstance(profiles, Mapping) or not profiles:
-        raise ValueError("HER v2 profiles are required")
+        raise ValueError("HERv3 profiles are required")
 
     explicit: dict[str, str] = {}
     slots = raw.get("model_slots")
@@ -191,9 +191,9 @@ class ProviderModelTarget:
     def __post_init__(self) -> None:
         provider = canonical_backend_engine(self.provider)
         if not provider or provider in {HER_V2_ENGINE, HER_V2_MIXED_VALUE}:
-            raise ValueError("HER v2 target requires a concrete call provider")
+            raise ValueError("HERv3 target requires a concrete call provider")
         if not str(self.model or "").strip():
-            raise ValueError("HER v2 target requires a model")
+            raise ValueError("HERv3 target requires a model")
         object.__setattr__(self, "provider", provider)
         object.__setattr__(self, "model", str(self.model).strip())
 
@@ -219,15 +219,15 @@ def _fallback_configuration(
     if raw is None:
         return False, {}
     if not isinstance(raw, Mapping):
-        raise ValueError("HER v2 fallback configuration must be an object")
+        raise ValueError("HERv3 fallback configuration must be an object")
     enabled = raw.get("enabled", False)
     if not isinstance(enabled, bool):
-        raise ValueError("HER v2 fallback enabled must be a JSON boolean")
+        raise ValueError("HERv3 fallback enabled must be a JSON boolean")
     levels: dict[int, dict[str, ProviderModelTarget]] = {}
     for level, key in ((1, "level1"), (2, "level2")):
         value = raw.get(key) or {}
         if not isinstance(value, Mapping):
-            raise ValueError(f"HER v2 fallback {key} must be an object")
+            raise ValueError(f"HERv3 fallback {key} must be an object")
         targets: dict[str, ProviderModelTarget] = {}
         for raw_class, target in value.items():
             model_class = str(raw_class).strip().casefold()
@@ -280,7 +280,7 @@ class HERv2RuntimeConfiguration:
     def __post_init__(self) -> None:
         mode = str(self.routing_mode or "single").strip().lower()
         if mode not in HER_V2_ROUTING_MODES:
-            raise ValueError(f"invalid HER v2 routing mode: {mode!r}")
+            raise ValueError(f"invalid HERv3 routing mode: {mode!r}")
         fast = ProviderModelTarget(self.fast_provider, self.fast_model)
         pro = ProviderModelTarget(self.pro_provider, self.pro_model)
         if mode == "single" and fast.provider != pro.provider:
@@ -366,7 +366,7 @@ class HERv2RuntimeConfiguration:
             return ProviderModelTarget(self.fast_provider, self.fast_model)
         if normalized == "pro":
             return ProviderModelTarget(self.pro_provider, self.pro_model)
-        raise ValueError(f"invalid HER v2 model slot: {slot!r}")
+        raise ValueError(f"invalid HERv3 model slot: {slot!r}")
 
     def target_for_route(self, route: Route | str) -> ProviderModelTarget:
         parsed = _route(route)
@@ -429,7 +429,7 @@ def resolve_her_v2_configuration(
 ) -> HERv2RuntimeConfiguration:
     profiles = raw.get("profiles")
     if not isinstance(profiles, Mapping) or not profiles:
-        raise ValueError("HER v2 profiles are required")
+        raise ValueError("HERv3 profiles are required")
     slots = profile_model_slots(raw)
     profile_rows = {
         str(name): value
@@ -474,7 +474,7 @@ def resolve_her_v2_configuration(
     if not routing_mode:
         routing_mode = "single" if fast_provider == pro_provider else "hybrid"
     if routing_mode not in HER_V2_ROUTING_MODES:
-        raise ValueError(f"invalid HER v2 routing mode: {routing_mode!r}")
+        raise ValueError(f"invalid HERv3 routing mode: {routing_mode!r}")
 
     configured_slot_models = raw.get("slot_models")
     if isinstance(configured_slot_models, Mapping):
@@ -553,7 +553,7 @@ def resolve_her_v2_configuration(
         selected_mode = str(override.get("routing_mode") or "").strip().lower()
         if selected_mode:
             if selected_mode not in HER_V2_ROUTING_MODES:
-                raise ValueError(f"invalid HER v2 routing mode: {selected_mode!r}")
+                raise ValueError(f"invalid HERv3 routing mode: {selected_mode!r}")
             routing_mode = selected_mode
             explicit_routing_mode = True
         selected_targets = override.get("targets")
@@ -620,7 +620,7 @@ def resolve_her_v2_configuration(
     pricing_revision = HER_V2_PRICING_REVISION
 
     if not fast_provider or not pro_provider or not fast_model or not pro_model:
-        raise ValueError("HER v2 Quick/Pro provider configuration is incomplete")
+        raise ValueError("HERv3 Quick/Pro provider configuration is incomplete")
     if routing_mode == "single" and fast_provider != pro_provider:
         if explicit_routing_mode:
             raise ValueError(
@@ -841,7 +841,7 @@ def set_her_v2_slot_model(
     normalized_slot = str(slot or "").strip().lower()
     requested = str(model or "").strip()
     if normalized_slot not in HER_V2_MODEL_SLOTS:
-        raise ValueError("HER v2 model slot must be fast or pro")
+        raise ValueError("HERv3 model slot must be fast or pro")
     if requested not in allowed_models:
         selected_provider = (
             provider or current.target_for_slot(normalized_slot).provider
@@ -971,11 +971,11 @@ def apply_her_v2_runtime_configuration(
     result = deepcopy(dict(raw))
     profiles = result.get("profiles")
     if not isinstance(profiles, dict):
-        raise TypeError("HER v2 profiles must be an object")
+        raise TypeError("HERv3 profiles must be an object")
     slots = profile_model_slots(result)
     for raw_name, raw_profile in profiles.items():
         if not isinstance(raw_profile, dict):
-            raise TypeError(f"HER v2 profile {raw_name!r} must be an object")
+            raise TypeError(f"HERv3 profile {raw_name!r} must be an object")
         name = str(raw_name)
         slot = slots.get(name, "pro")
         target = selected.target_for_slot(slot)

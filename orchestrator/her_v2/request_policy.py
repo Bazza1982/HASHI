@@ -1,4 +1,4 @@
-"""Request-scoped HER v2 execution policy for deterministic HASHI actions.
+"""Request-scoped HERv3 execution policy for deterministic HASHI actions.
 
 HERV3 has one foreground execution path. Request metadata may explain why a
 turn exists, but it must never override the Agent's selected model reasoning

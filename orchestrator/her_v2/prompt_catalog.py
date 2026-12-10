@@ -1,4 +1,4 @@
-"""Load versioned HER v2 prompt templates from repository assets."""
+"""Load versioned HERv3 prompt templates from repository assets."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Mapping
 
 
 class PromptAssetError(RuntimeError):
-    """Raised when a required HER v2 prompt asset is missing or malformed."""
+    """Raised when a required HERv3 prompt asset is missing or malformed."""
 
 
 PROMPT_ASSET_ROOT = Path(__file__).with_name("prompt_assets")
@@ -87,21 +87,21 @@ def load_prompt_asset(name: str) -> str:
     asset_name = str(name or "").strip()
     expected_fields = PROMPT_ASSET_FIELDS.get(asset_name)
     if expected_fields is None:
-        raise PromptAssetError(f"unknown HER v2 prompt asset: {asset_name!r}")
+        raise PromptAssetError(f"unknown HERv3 prompt asset: {asset_name!r}")
     path = PROMPT_ASSET_ROOT / f"{asset_name}.txt"
     try:
         text = path.read_text(encoding="utf-8").strip()
     except OSError as exc:
         raise PromptAssetError(
-            f"cannot read required HER v2 prompt asset {asset_name!r}: {exc}"
+            f"cannot read required HERv3 prompt asset {asset_name!r}: {exc}"
         ) from exc
     if not text:
-        raise PromptAssetError(f"HER v2 prompt asset {asset_name!r} is empty")
+        raise PromptAssetError(f"HERv3 prompt asset {asset_name!r} is empty")
     template = Template(text)
     actual_fields = _template_fields(template)
     if actual_fields != expected_fields:
         raise PromptAssetError(
-            f"HER v2 prompt asset {asset_name!r} placeholders are invalid: "
+            f"HERv3 prompt asset {asset_name!r} placeholders are invalid: "
             f"expected {sorted(expected_fields)}, found {sorted(actual_fields)}"
         )
     return text
@@ -112,11 +112,11 @@ def render_prompt_asset(name: str, /, **values: object) -> str:
 
     expected_fields = PROMPT_ASSET_FIELDS.get(name)
     if expected_fields is None:
-        raise PromptAssetError(f"unknown HER v2 prompt asset: {name!r}")
+        raise PromptAssetError(f"unknown HERv3 prompt asset: {name!r}")
     actual_fields = frozenset(values)
     if actual_fields != expected_fields:
         raise PromptAssetError(
-            f"HER v2 prompt asset {name!r} values are invalid: "
+            f"HERv3 prompt asset {name!r} values are invalid: "
             f"expected {sorted(expected_fields)}, found {sorted(actual_fields)}"
         )
     return Template(load_prompt_asset(name)).substitute(

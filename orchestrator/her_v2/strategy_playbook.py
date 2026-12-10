@@ -1,4 +1,4 @@
-"""Versioned, data-driven Strategy Card Playbook support for HER v2."""
+"""Versioned, data-driven Strategy Card Playbook support for HERv3."""
 
 from __future__ import annotations
 
