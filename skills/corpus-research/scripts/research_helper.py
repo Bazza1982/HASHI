@@ -40,8 +40,10 @@ DEFAULT_LLM_URL = os.environ.get(
 )
 
 _REF_HEADING_RE = re.compile(
-    r"(?im)^\s*(?:\[p\.\d+\]\s*)?(?:\d+(?:\.\d+)*\.?\s+)?(references|bibliography|works\s+cited)\b.*$"
+    r"(?im)^\s*(?:\[p\.\d+\]\s*)?(?:\d+(?:\.\d+)*\.?\s+)?(references|bibliography|works\s+cited)\s*:?\s*$"
 )
+_PAGE_MARKER_RE = re.compile(r"\[p\.(\d+)\]")
+_LOCATOR_PAGE_RE = re.compile(r"(?:\[?\s*p(?:age|g)?\.?\s*(\d+)\s*\]?|\b(\d+)\b)", re.IGNORECASE)
 
 _EXCERPT_KEYS = (
     "excerpt", "verbatim_excerpt", "quote", "source_excerpt",
@@ -52,38 +54,78 @@ _CONFIDENCE_KEYS = ("confidence", "confidence_level")
 
 
 def _same_path(a: Path, b: Path) -> bool:
+    if a.exists() and b.exists():
+        try:
+            if os.path.samefile(a, b):
+                return True
+        except OSError:
+            pass
     try:
         return a.resolve() == b.resolve()
     except OSError:
         return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
 
 
-def _assert_safe_output(out_path: Path, protected_inputs: list[Path], *, allow_resume_jsonl: bool = False) -> None:
-    """Prevent overwriting or appending into any source input file or non-matching target."""
+def _record_matches_kind(obj: dict, expected_kind: str) -> bool:
+    kind = obj.get("record_kind")
+    if kind:
+        return kind == expected_kind
+    if expected_kind == "extract":
+        return ("text" in obj or "pages" in obj) and "coding" not in obj
+    if expected_kind == "coded":
+        return ("coding" in obj or "error" in obj) and "text" not in obj
+    return True
+
+
+def _assert_safe_output(
+    out_path: Path,
+    protected_inputs: list[Path],
+    *,
+    allow_resume_jsonl: bool = False,
+    expected_kind: str = "",
+) -> None:
+    """Prevent overwriting or appending into any source input file (including hardlinks) or mismatched JSONL."""
     resolved_out = out_path.resolve()
     for inp in protected_inputs:
-        if _same_path(resolved_out, inp):
+        if _same_path(out_path, inp):
             raise SystemExit(f"Refusing to overwrite protected input file: {out_path}")
         if inp.is_dir():
-            # Refuse overwriting any source file inside the input directory
+            if out_path.exists():
+                for candidate in inp.rglob("*.pdf"):
+                    if _same_path(out_path, candidate):
+                        raise SystemExit(f"Refusing to overwrite source PDF file: {out_path}")
             try:
                 resolved_out.relative_to(inp.resolve())
                 if out_path.exists() and (not allow_resume_jsonl or out_path.suffix.lower() == ".pdf"):
                     raise SystemExit(f"Refusing to overwrite existing file inside input directory: {out_path}")
             except ValueError:
                 pass
+
     if not allow_resume_jsonl and out_path.exists():
         raise SystemExit(f"Refusing to overwrite existing output file (choose a new path): {out_path}")
+
     if allow_resume_jsonl and out_path.exists():
-        # Verify existing target is valid UTF-8 JSONL before resuming
         try:
             for line in out_path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    obj = json.loads(line)
-                    if not isinstance(obj, dict):
-                        raise ValueError("non-object line")
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if not isinstance(obj, dict):
+                    raise ValueError("non-object line")
+                if expected_kind and not _record_matches_kind(obj, expected_kind):
+                    raise ValueError(f"existing JSONL does not match expected '{expected_kind}' record schema")
         except Exception as exc:
-            raise SystemExit(f"Refusing to append to non-JSONL existing file {out_path}: {exc}")
+            raise SystemExit(f"Refusing to resume incompatible output file {out_path}: {exc}")
+
+
+def _ensure_trailing_newline(path: Path) -> None:
+    """Ensure an existing non-empty JSONL file ends with a newline before appending."""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with path.open("rb+") as fh:
+        fh.seek(-1, os.SEEK_END)
+        if fh.read(1) != b"\n":
+            fh.write(b"\n")
 
 
 def _assert_valid_dir(dir_path: Path) -> Path:
@@ -93,7 +135,7 @@ def _assert_valid_dir(dir_path: Path) -> Path:
 
 
 def strip_references(text: str) -> tuple[str, bool]:
-    """Strip trailing References section only if it appears in the second half of the paper."""
+    """Strip trailing References section only if it appears as a standalone heading in the second half."""
     matches = list(_REF_HEADING_RE.finditer(text))
     if not matches:
         return text, False
@@ -103,33 +145,114 @@ def strip_references(text: str) -> tuple[str, bool]:
     return text, False
 
 
-def _has_nonempty_key(mapping: dict, candidates: tuple[str, ...]) -> bool:
+def _first_nonempty(mapping: dict, candidates: tuple[str, ...]):
     for k in candidates:
         val = mapping.get(k)
         if isinstance(val, str) and val.strip():
-            return True
+            return val.strip()
         if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return True
+            return val
         if isinstance(val, list) and any(str(x).strip() for x in val):
-            return True
-    return False
+            return val
+    return None
 
 
-def validate_coding_payload(payload: object) -> tuple[bool, list[str]]:
-    """Validate that a coded LLM JSON response is non-empty and check required audit fields.
+def _parse_locator_pages(locator_val) -> list[int]:
+    if isinstance(locator_val, int) and not isinstance(locator_val, bool):
+        return [locator_val] if locator_val > 0 else []
+    if isinstance(locator_val, list):
+        pages: list[int] = []
+        for item in locator_val:
+            pages.extend(_parse_locator_pages(item))
+        return pages
+    text = str(locator_val or "")
+    pages = []
+    for m in _LOCATOR_PAGE_RE.finditer(text):
+        num = int(m.group(1) or m.group(2))
+        if num > 0:
+            pages.append(num)
+    return pages
 
-    Returns (is_valid_object, missing_audit_fields).
+
+def _split_source_pages(source_text: str) -> dict[int, str]:
+    matches = list(_PAGE_MARKER_RE.finditer(source_text))
+    if not matches:
+        return {}
+    pages: dict[int, str] = {}
+    for idx, m in enumerate(matches):
+        pnum = int(m.group(1))
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(source_text)
+        pages[pnum] = source_text[start:end].strip()
+    return pages
+
+
+def _norm_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip().lower()
+
+
+def validate_coding_payload(
+    payload: object,
+    *,
+    source_text: str | None = None,
+    total_pages: int | None = None,
+) -> tuple[bool, list[str]]:
+    """Validate that a coded LLM JSON response is non-empty and audit its evidence fields.
+
+    Returns (is_valid_object, audit_issues).
     """
     if not isinstance(payload, dict) or not payload:
         return False, ["empty_coding_payload"]
-    missing = []
-    if not _has_nonempty_key(payload, _EXCERPT_KEYS):
-        missing.append("excerpt")
-    if not _has_nonempty_key(payload, _LOCATOR_KEYS):
-        missing.append("locator")
-    if not _has_nonempty_key(payload, _CONFIDENCE_KEYS):
-        missing.append("confidence")
-    return True, missing
+
+    issues: list[str] = []
+    excerpt_val = _first_nonempty(payload, _EXCERPT_KEYS)
+    locator_val = _first_nonempty(payload, _LOCATOR_KEYS)
+    conf_val = _first_nonempty(payload, _CONFIDENCE_KEYS)
+
+    if excerpt_val is None:
+        issues.append("missing_excerpt")
+    if locator_val is None:
+        issues.append("missing_locator")
+    if conf_val is None:
+        issues.append("missing_confidence")
+
+    locator_pages: list[int] = []
+    if locator_val is not None:
+        locator_pages = _parse_locator_pages(locator_val)
+        if not locator_pages:
+            issues.append("invalid_locator_format")
+        elif total_pages and total_pages > 0 and any(p > total_pages for p in locator_pages):
+            issues.append("locator_page_out_of_range")
+
+    if source_text is not None and excerpt_val is not None and locator_pages:
+        excerpts = excerpt_val if isinstance(excerpt_val, list) else [str(excerpt_val)]
+        page_map = _split_source_pages(source_text)
+        if page_map:
+            cited_haystack = _norm_ws(" ".join(page_map.get(p, "") for p in locator_pages))
+            if not cited_haystack:
+                issues.append("locator_page_missing_in_source")
+            else:
+                for ex in excerpts:
+                    needle = _norm_ws(str(ex))
+                    if len(needle) >= 6 and needle not in cited_haystack:
+                        issues.append("excerpt_not_found_on_cited_page")
+                        break
+
+    return True, issues
+
+
+def _resolve_existing_extract_doc_id(obj: dict, root: Path) -> str:
+    if obj.get("doc_id"):
+        return str(obj["doc_id"])
+    raw_path = obj.get("path")
+    if raw_path:
+        try:
+            return Path(raw_path).resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            pass
+    raise SystemExit(
+        f"Cannot uniquely identify legacy extract record without doc_id under {root}: {obj.get('file') or obj.get('path')}"
+    )
 
 
 def cmd_inspect_docx(args):
@@ -315,18 +438,18 @@ def cmd_pdf_inventory(args):
 def cmd_pdf_extract(args):
     root = _assert_valid_dir(Path(args.dir))
     out_p = Path(args.out)
-    _assert_safe_output(out_p, [root], allow_resume_jsonl=True)
+    _assert_safe_output(out_p, [root], allow_resume_jsonl=True, expected_kind="extract")
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
     done_ids = set()
     if out_p.exists():
         for line in out_p.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                obj = json.loads(line)
-                if obj.get("ok") is True or (obj.get("ok") is None and not obj.get("error") and obj.get("text")):
-                    key = obj.get("doc_id") or obj.get("file")
-                    if key:
-                        done_ids.add(key)
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if obj.get("ok") is True or (obj.get("ok") is None and not obj.get("error") and obj.get("text")):
+                done_ids.add(_resolve_existing_extract_doc_id(obj, root))
+        _ensure_trailing_newline(out_p)
 
     pdfs = sorted(root.rglob("*.pdf"))
     extracted = 0
@@ -344,13 +467,23 @@ def cmd_pdf_extract(args):
             pages, err = _read_pdf_pages(pdf)
             if err:
                 failed += 1
-                rec = {"doc_id": doc_id, "file": pdf.name, "path": str(pdf), "ok": False, "error": err, "pages": 0, "text": ""}
+                rec = {
+                    "record_kind": "extract",
+                    "doc_id": doc_id,
+                    "file": pdf.name,
+                    "path": str(pdf),
+                    "ok": False,
+                    "error": err,
+                    "pages": 0,
+                    "text": "",
+                }
             else:
                 joined = "\n\n".join(f"[p.{i}] {txt}" for i, txt in enumerate(pages, 1) if txt)
                 stripped = False
                 if args.strip_refs:
                     joined, stripped = strip_references(joined)
                 rec = {
+                    "record_kind": "extract",
                     "doc_id": doc_id,
                     "file": pdf.name,
                     "path": str(pdf),
@@ -414,7 +547,7 @@ def cmd_batch_code(args):
         raise SystemExit(f"Corpus file not found: {corpus_p}")
     if not prompt_p.is_file():
         raise SystemExit(f"System prompt file not found: {prompt_p}")
-    _assert_safe_output(out_p, [corpus_p, prompt_p], allow_resume_jsonl=True)
+    _assert_safe_output(out_p, [corpus_p, prompt_p], allow_resume_jsonl=True, expected_kind="coded")
 
     prompt_text = prompt_p.read_text(encoding="utf-8")
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -428,14 +561,14 @@ def cmd_batch_code(args):
                     key = obj.get("doc_id") or obj.get("file")
                     if key:
                         done.add(key)
+        _ensure_trailing_newline(out_p)
 
-    # Deduplicate corpus by doc_id keeping the latest successful extraction
     corpus_records: dict[str, dict] = {}
     for line in corpus_p.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         rec = json.loads(line)
-        key = rec.get("doc_id") or rec.get("file")
+        key = rec.get("doc_id") or rec.get("path") or rec.get("file")
         if not key:
             continue
         if key not in corpus_records or rec.get("ok") is True:
@@ -454,15 +587,22 @@ def cmd_batch_code(args):
             if args.limit and processed >= args.limit:
                 break
             fname = rec.get("file") or doc_id
-            text = rec.get("text") or ""
-            if not text.strip():
-                out_rec = {"doc_id": doc_id, "file": fname, "ok": False, "error": "empty_text_or_scanned_pdf"}
+            raw_text = rec.get("text") or ""
+            if not raw_text.strip():
+                out_rec = {
+                    "record_kind": "coded",
+                    "doc_id": doc_id,
+                    "file": fname,
+                    "ok": False,
+                    "error": "empty_text_or_scanned_pdf",
+                }
                 fh.write(json.dumps(out_rec, ensure_ascii=False) + "\n")
                 fh.flush()
                 failed += 1
                 processed += 1
                 continue
 
+            text = raw_text
             truncated = False
             if len(text) > args.max_chars:
                 head = int(args.max_chars * 0.75)
@@ -484,33 +624,45 @@ def cmd_batch_code(args):
                     time.sleep(2)
 
             if result_obj is not None:
-                valid_obj, missing_fields = validate_coding_payload(result_obj)
+                valid_obj, audit_issues = validate_coding_payload(
+                    result_obj,
+                    source_text=raw_text,
+                    total_pages=int(rec.get("pages") or 0) or None,
+                )
                 if not valid_obj:
                     out_rec = {
+                        "record_kind": "coded",
                         "doc_id": doc_id,
                         "file": fname,
                         "ok": False,
                         "error": "invalid_or_empty_coding_payload",
-                        "missing_audit_fields": missing_fields,
+                        "audit_issues": audit_issues,
                     }
                     failed += 1
                 else:
-                    flag_review = bool(missing_fields)
+                    flag_review = bool(audit_issues)
                     if flag_review:
                         needs_review += 1
                     out_rec = {
+                        "record_kind": "coded",
                         "doc_id": doc_id,
                         "file": fname,
                         "ok": True,
                         "truncated": truncated,
                         "model": args.model,
                         "needs_review": flag_review,
-                        "missing_audit_fields": missing_fields,
+                        "audit_issues": audit_issues,
                         "coding": result_obj,
                     }
                     succeeded += 1
             else:
-                out_rec = {"doc_id": doc_id, "file": fname, "ok": False, "error": last_err}
+                out_rec = {
+                    "record_kind": "coded",
+                    "doc_id": doc_id,
+                    "file": fname,
+                    "ok": False,
+                    "error": last_err,
+                }
                 failed += 1
 
             fh.write(json.dumps(out_rec, ensure_ascii=False) + "\n")
@@ -530,7 +682,6 @@ def cmd_batch_code(args):
 
 
 def summarize_coded_rows(rows: list[dict], group_by: str = "") -> dict:
-    # Keep latest record per doc_id/file when resumed
     latest: dict[str, dict] = {}
     for idx, r in enumerate(rows):
         key = r.get("doc_id") or r.get("file") or f"row_{idx}"
@@ -541,7 +692,7 @@ def summarize_coded_rows(rows: list[dict], group_by: str = "") -> dict:
     err_rows = []
     dist = Counter()
     low_conf = []
-    missing_audit = []
+    audit_flagged = []
 
     for r in deduped:
         key = r.get("doc_id") or r.get("file")
@@ -549,7 +700,7 @@ def summarize_coded_rows(rows: list[dict], group_by: str = "") -> dict:
         if not r.get("ok"):
             err_rows.append(r)
             continue
-        valid_obj, missing = validate_coding_payload(c)
+        valid_obj, fresh_issues = validate_coding_payload(c)
         if not valid_obj:
             err_rows.append(r)
             continue
@@ -559,10 +710,11 @@ def summarize_coded_rows(rows: list[dict], group_by: str = "") -> dict:
         conf = str(c.get("confidence", c.get("confidence_level", ""))).lower()
         if conf in ("low", "uncertain") or c.get("uncertain") is True:
             low_conf.append(key)
-        if missing or r.get("needs_review"):
-            missing_audit.append({"doc_id": key, "missing": missing})
+        combined_issues = list(dict.fromkeys([*(r.get("audit_issues") or []), *fresh_issues]))
+        if combined_issues or r.get("needs_review"):
+            audit_flagged.append({"doc_id": key, "issues": combined_issues})
 
-    review_queue = list(dict.fromkeys([*low_conf, *(m["doc_id"] for m in missing_audit)]))
+    review_queue = list(dict.fromkeys([*low_conf, *(m["doc_id"] for m in audit_flagged)]))
     return {
         "total_records": len(deduped),
         "ok": len(ok_rows),
@@ -571,8 +723,8 @@ def summarize_coded_rows(rows: list[dict], group_by: str = "") -> dict:
         "group_distribution": dict(dist) if group_by else {},
         "low_confidence_count": len(low_conf),
         "low_confidence_files": low_conf[:20],
-        "missing_audit_count": len(missing_audit),
-        "missing_audit_files": missing_audit[:20],
+        "audit_flagged_count": len(audit_flagged),
+        "audit_flagged_files": audit_flagged[:20],
         "review_queue_count": len(review_queue),
         "review_queue": review_queue[:20],
     }

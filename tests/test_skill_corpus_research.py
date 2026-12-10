@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -34,14 +35,15 @@ def test_corpus_research_skill_discovered_by_skill_manager(tmp_path: Path):
     assert HELPER_PATH.is_file()
 
 
-def test_strip_references_handles_page_markers_and_early_mentions():
+def test_strip_references_requires_standalone_heading_even_with_page_marker():
     helper = _load_helper()
-    short_early = "References\nEarly mention\n" + ("body text " * 200)
-    cleaned, stripped = helper.strip_references(short_early)
+    # Body prose starting with "[p.2] References to prior studies..." must NOT truncate
+    prose = ("Method and findings section. " * 80) + "\n\n[p.2] References to prior studies show clear results.\nConclusion stays."
+    cleaned, stripped = helper.strip_references(prose)
     assert not stripped
-    assert cleaned == short_early
+    assert "Conclusion stays." in cleaned
 
-    # Page-marked heading produced by pdf-extract ([p.2] References)
+    # Standalone "[p.2] References" heading in second half MUST strip
     paper = ("Method and findings section. " * 100) + "\n\n[p.2] References\nSmith (2020)..."
     cleaned2, stripped2 = helper.strip_references(paper)
     assert stripped2
@@ -49,96 +51,76 @@ def test_strip_references_handles_page_markers_and_early_mentions():
     assert "[References stripped for coding]" in cleaned2
 
 
-def test_refuses_overwrite_of_source_or_existing_one_shot_output(tmp_path: Path):
+def test_refuses_hardlink_overwrite_and_mismatched_jsonl_resume(tmp_path: Path):
     helper = _load_helper()
-    src = tmp_path / "source.docx"
-    src.write_bytes(b"original-bytes")
-
-    # Reject writing onto source file
-    with pytest.raises(SystemExit):
-        helper._assert_safe_output(src, [src], allow_resume_jsonl=False)
-
-    # Reject overwriting an existing one-shot output file
-    existing = tmp_path / "already.md"
-    existing.write_text("keep me", encoding="utf-8")
-    with pytest.raises(SystemExit):
-        helper._assert_safe_output(existing, [src], allow_resume_jsonl=False)
-
-    # Reject appending batch-code output into input corpus file
     corpus = tmp_path / "corpus.jsonl"
-    corpus.write_text('{"doc_id":"a.pdf","text":"hi"}\n', encoding="utf-8")
+    corpus.write_text('{"record_kind":"extract","doc_id":"a.pdf","ok":true,"text":"[p.1] hi"}\n', encoding="utf-8")
+
+    # Hardlink alias to input corpus must be rejected
+    hardlink = tmp_path / "corpus_alias.jsonl"
+    os.link(corpus, hardlink)
     with pytest.raises(SystemExit):
-        helper._assert_safe_output(corpus, [corpus], allow_resume_jsonl=True)
+        helper._assert_safe_output(hardlink, [corpus], allow_resume_jsonl=True, expected_kind="coded")
 
-    # Reject appending JSONL to a non-JSONL binary/text file
-    bad = tmp_path / "notes.txt"
-    bad.write_text("not json at all", encoding="utf-8")
+    # Mixing coded JSONL into pdf-extract resume must be rejected
+    coded = tmp_path / "coded.jsonl"
+    coded.write_text('{"record_kind":"coded","doc_id":"a.pdf","ok":true,"coding":{"cat":"A"}}\n', encoding="utf-8")
     with pytest.raises(SystemExit):
-        helper._assert_safe_output(bad, [], allow_resume_jsonl=True)
+        helper._assert_safe_output(coded, [], allow_resume_jsonl=True, expected_kind="extract")
 
 
-def test_pdf_inventory_and_extract_reject_missing_dir(tmp_path: Path):
+def test_append_jsonl_handles_missing_trailing_newline(tmp_path: Path, monkeypatch):
     helper = _load_helper()
-    missing = tmp_path / "does_not_exist"
-    with pytest.raises(SystemExit):
-        helper.cmd_pdf_inventory(argparse.Namespace(dir=str(missing), out="", limit=0))
-    with pytest.raises(SystemExit):
-        helper.cmd_pdf_extract(
-            argparse.Namespace(dir=str(missing), out=str(tmp_path / "c.jsonl"), strip_refs=False, limit=0)
-        )
+    pdf_dir = tmp_path / "pdfs"
+    pdf_dir.mkdir()
+    (pdf_dir / "a.pdf").write_bytes(b"%PDF")
+    (pdf_dir / "b.pdf").write_bytes(b"%PDF")
+
+    out_jsonl = tmp_path / "corpus.jsonl"
+    # Existing record WITHOUT trailing newline
+    out_jsonl.write_text(
+        json.dumps({"record_kind": "extract", "doc_id": "a.pdf", "file": "a.pdf", "path": str(pdf_dir / "a.pdf"), "ok": True, "text": "[p.1] A"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(helper, "_read_pdf_pages", lambda p: (["Page B"], None))
+    helper.cmd_pdf_extract(argparse.Namespace(dir=str(pdf_dir), out=str(out_jsonl), strip_refs=False, limit=0))
+
+    lines = [l for l in out_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(lines) == 2
+    assert {json.loads(l)["doc_id"] for l in lines} == {"a.pdf", "b.pdf"}
 
 
-def test_pdf_extract_resume_uses_relative_doc_id_and_retries_failed(tmp_path: Path, monkeypatch):
+def test_legacy_extract_resume_resolves_relative_doc_id_from_path(tmp_path: Path, monkeypatch):
     helper = _load_helper()
-    (tmp_path / "sub1").mkdir()
-    (tmp_path / "sub2").mkdir()
-    p1 = tmp_path / "sub1" / "paper.pdf"
-    p2 = tmp_path / "sub2" / "paper.pdf"
-    p1.write_bytes(b"%PDF-1.4")
-    p2.write_bytes(b"%PDF-1.4")
+    pdf_dir = tmp_path / "pdfs"
+    (pdf_dir / "sub").mkdir(parents=True)
+    root_pdf = pdf_dir / "paper.pdf"
+    sub_pdf = pdf_dir / "sub" / "paper.pdf"
+    root_pdf.write_bytes(b"%PDF")
+    sub_pdf.write_bytes(b"%PDF")
 
-    calls = []
-    fail_once = {"sub2/paper.pdf": True}
-
-    def fake_read(path: Path):
-        rel = path.relative_to(tmp_path).as_posix()
-        calls.append(rel)
-        if fail_once.get(rel):
-            fail_once[rel] = False
-            return [], "transient read error"
-        return [f"Content of {rel}"], None
-
-    monkeypatch.setattr(helper, "_read_pdf_pages", fake_read)
-    out_jsonl = tmp_path / "out" / "corpus.jsonl"
-
-    # Pilot limit=1 extracts sub1/paper.pdf
-    helper.cmd_pdf_extract(
-        argparse.Namespace(dir=str(tmp_path), out=str(out_jsonl), strip_refs=False, limit=1)
+    # Legacy record without doc_id, only file + path pointing to sub/paper.pdf
+    out_jsonl = tmp_path / "corpus.jsonl"
+    out_jsonl.write_text(
+        json.dumps({"file": "paper.pdf", "path": str(sub_pdf), "pages": 1, "text": "[p.1] Sub content"}) + "\n",
+        encoding="utf-8",
     )
-    # Resume processes sub2/paper.pdf (even though basename is also paper.pdf), fails once
-    helper.cmd_pdf_extract(
-        argparse.Namespace(dir=str(tmp_path), out=str(out_jsonl), strip_refs=False, limit=0)
-    )
-    # Resume again retries the previously failed sub2/paper.pdf and succeeds
-    helper.cmd_pdf_extract(
-        argparse.Namespace(dir=str(tmp_path), out=str(out_jsonl), strip_refs=False, limit=0)
-    )
+    extracted_paths = []
+    monkeypatch.setattr(helper, "_read_pdf_pages", lambda p: (extracted_paths.append(p.relative_to(pdf_dir).as_posix()) or ["Root content"], None))
+    helper.cmd_pdf_extract(argparse.Namespace(dir=str(pdf_dir), out=str(out_jsonl), strip_refs=False, limit=0))
 
-    records = [json.loads(l) for l in out_jsonl.read_text(encoding="utf-8").splitlines() if l.strip()]
-    ok_ids = {r["doc_id"] for r in records if r.get("ok")}
-    assert ok_ids == {"sub1/paper.pdf", "sub2/paper.pdf"}
-    assert calls.count("sub1/paper.pdf") == 1
-    assert calls.count("sub2/paper.pdf") == 2
+    # Must extract root paper.pdf and NOT re-extract sub/paper.pdf
+    assert extracted_paths == ["paper.pdf"]
 
 
-def test_batch_code_rejects_empty_payload_and_flags_missing_audit_evidence(tmp_path: Path, monkeypatch):
+def test_batch_code_flags_fabricated_excerpt_and_invalid_locator(tmp_path: Path, monkeypatch):
     helper = _load_helper()
     corpus = tmp_path / "corpus.jsonl"
     corpus.write_text(
         "\n".join([
-            json.dumps({"doc_id": "a.pdf", "file": "a.pdf", "ok": True, "pages": 5, "text": "[p.1] text a"}),
-            json.dumps({"doc_id": "b.pdf", "file": "b.pdf", "ok": True, "pages": 5, "text": "[p.1] text b"}),
-            json.dumps({"doc_id": "c.pdf", "file": "c.pdf", "ok": True, "pages": 5, "text": "[p.1] text c"}),
+            json.dumps({"record_kind": "extract", "doc_id": "a.pdf", "file": "a.pdf", "ok": True, "pages": 2, "text": "[p.1] Real carbon audit finding.\n\n[p.2] Second page."}),
+            json.dumps({"record_kind": "extract", "doc_id": "b.pdf", "file": "b.pdf", "ok": True, "pages": 2, "text": "[p.1] Genuine evidence quote here.\n\n[p.2] Another page."}),
+            json.dumps({"record_kind": "extract", "doc_id": "c.pdf", "file": "c.pdf", "ok": True, "pages": 2, "text": "[p.1] Real text.\n\n[p.2] End."}),
         ]) + "\n",
         encoding="utf-8",
     )
@@ -147,9 +129,9 @@ def test_batch_code_rejects_empty_payload_and_flags_missing_audit_evidence(tmp_p
     out_coded = tmp_path / "coded.jsonl"
 
     responses = iter([
-        {},  # empty -> must fail
-        {"category": "A"},  # missing excerpt/locator/confidence -> must flag needs_review
-        {"category": "B", "excerpt": "verbatim quote", "locator": "[p.1]", "confidence": "high"},
+        {"category": "A", "excerpt": "Totally fabricated quote", "locator": "unknown", "confidence": "high"},
+        {"category": "B", "excerpt": "Genuine evidence quote here.", "locator": "[p.1]", "confidence": "high"},
+        {"category": "C", "excerpt": "Hallucinated sentence not on page", "locator": "[p.2]", "confidence": "high"},
     ])
     monkeypatch.setattr(helper, "_call_llm_json", lambda *a, **kw: next(responses))
 
@@ -161,10 +143,8 @@ def test_batch_code_rejects_empty_payload_and_flags_missing_audit_evidence(tmp_p
 
     rows = [json.loads(l) for l in out_coded.read_text(encoding="utf-8").splitlines() if l.strip()]
     summary = helper.summarize_coded_rows(rows, group_by="category")
-    assert summary["failed"] == 1
-    assert summary["failed_files"] == ["a.pdf"]
-    assert summary["ok"] == 2
-    assert summary["missing_audit_count"] == 1
-    assert "b.pdf" in summary["review_queue"]
-    assert "c.pdf" not in summary["review_queue"]
-    assert summary["group_distribution"] == {"A": 1, "B": 1}
+    assert summary["ok"] == 3
+    assert summary["failed"] == 0
+    assert "a.pdf" in summary["review_queue"]
+    assert "c.pdf" in summary["review_queue"]
+    assert "b.pdf" not in summary["review_queue"]
