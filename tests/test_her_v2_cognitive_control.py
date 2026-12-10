@@ -1342,3 +1342,84 @@ async def test_the_report_window_withdraws_tools_at_the_execution_entry():
     registry.set_report_only(False)
     assert registry.is_allowed("probe_a") is True
     assert registry.allowed_tool_names() == ("probe_a",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revise", [False, True])
+async def test_direct_gateway_report_preserves_verified_artifact(monkeypatch, tmp_path, revise):
+    class ArtifactRegistry(_Registry):
+        async def execute(self, name, arguments, tool_call_id=""):
+            return ToolResult(
+                tool_call_id=tool_call_id,
+                output=json.dumps({
+                    "status": "success",
+                    "effect": "observed",
+                    "data": {"artifact_id": "render-output-7", "raw_log": "private-log"},
+                }),
+                details={"artifact": "out/render-output-7.mp4"},
+            )
+
+    config = SimpleNamespace(
+        name="agent1", engine="hashi-api", model="gpt-5.6-luna",
+        workspace_dir=tmp_path, system_md=None, extra={"effort": "low"},
+    )
+    global_config = SimpleNamespace(her_providers={
+        "providers": {"hashi": {"base_url": "http://127.0.0.1:18805/v1"}}
+    })
+    adapter = HashiApiAdapter(config, global_config)
+    adapter.sys_prompt = "agent persona"
+
+    def tool_call(name, arguments, call_id):
+        return _APIResult(
+            text="", finish_reason="tool_calls",
+            tool_calls=[{"id": call_id, "type": "function", "function": {
+                "name": name, "arguments": json.dumps(arguments),
+            }}],
+        )
+
+    calls = 0
+    report_requests = []
+
+    async def call_api_once(payload, headers, on_stream_event):
+        nonlocal calls
+        calls += 1
+        prompt = "\n".join(str(message.get("content") or "") for message in payload["messages"])
+        if "Reply with one JSON object and nothing else" in prompt:
+            assert not payload.get("tools")
+            report_requests.append(prompt)
+            text = (
+                "Verified artifact render-output-7. I paused further checks."
+                if "out/render-output-7.mp4" in prompt
+                else "No verified artifact available."
+            )
+            return _APIResult(text=json.dumps({"report": text}), finish_reason="stop", tool_calls=None)
+        if calls <= 3:
+            return tool_call("probe_a", {}, f"probe-{calls}")
+        if revise and calls == 5:
+            return tool_call(COGNITIVE_DECISION_TOOL, {
+                "decision": "REVISE_DIRECTION",
+                "new_focus": "alternate inspection",
+                "revised_direction": "Check the output on disk.",
+                "expected_change": "A confirmed output location.",
+                "stop_condition": "Stop after the first inspection.",
+                "requested_tools": ["probe_a"],
+            }, "revise-1")
+        if revise and calls > 5:
+            raise RuntimeError("isolated upstream failure after direction revision")
+        return _APIResult(text="still checking", finish_reason="stop", tool_calls=None)
+
+    monkeypatch.setattr(adapter, "_call_api_once", call_api_once)
+    monkeypatch.setattr(adapter, "_stream_api_once", call_api_once)
+    manager = SimpleNamespace(privacy_level=1, create_ephemeral_backend=lambda *a, **k: adapter)
+    provider = HashiStageProvider(backend_manager=manager, tool_registry=ArtifactRegistry(("probe_a",)))
+
+    response = await provider.invoke(
+        ProviderProfile("premium", "hashi-api", "gpt-5.6-luna"), _request(Stage.DIRECT),
+    )
+
+    assert len(report_requests) == 1
+    report = report_requests[0]
+    assert "out/render-output-7.mp4" in report
+    assert "private-log" not in report
+    assert ("Check the output on disk." in report) is revise
+    assert response.text == "Verified artifact render-output-7. I paused further checks."

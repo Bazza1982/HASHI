@@ -729,14 +729,11 @@ def test_the_report_brief_names_what_the_stage_already_did() -> None:
 
     controller = StageCognitiveController(stage="tool", goal="render the clip")
     _observe(controller, details={"status": "running"}, tool_profile="poll")
-    # The polling window is what the brief summarises as a watched job.
-    controller._wait_windows["render-1"] = 3
 
     brief = controller.report_brief()
 
     assert "- stage: tool" in brief
-    assert "verified results so far" in brief
-    assert "video_status (poll): waiting" in brief
+    assert "tool calls since the last direction change: 1" in brief
     assert "jobs still being watched: render-1" in brief
 
 
@@ -886,3 +883,52 @@ async def test_the_report_request_carries_verified_evidence_after_a_revision() -
     assert "verified results so far" in prompts[-1]
     assert "bash (generic): ok - done" in prompts[-1]
     assert "JSON object" in prompts[-1]
+
+
+def _poll_report_job(controller, job_id, state, *, is_error=False, returned_id=None):
+    controller.observe(
+        tool_name="background_job_status",
+        arguments={"job_id": job_id},
+        output=json.dumps({"job_id": returned_id or job_id, "state": state}),
+        details={},
+        is_error=is_error,
+        tool_profile="poll",
+    )
+
+
+def test_report_uses_latest_background_job_status() -> None:
+    controller = StageCognitiveController(stage="direct", goal="watch two jobs")
+
+    for _ in range(3):
+        _poll_report_job(controller, "render-1", "running")
+    _poll_report_job(controller, "render-2", "running")
+    _poll_report_job(controller, "render-2", "completed", is_error=True)
+    _poll_report_job(controller, "render-1", "completed", returned_id="wrong-job")
+    assert "jobs still being watched: render-1, render-2" in controller.report_brief()
+    _poll_report_job(controller, "render-1", "completed")
+    brief = controller.report_brief()
+    assert "jobs still being watched: render-2" in brief
+    assert "render-1" not in brief
+    _poll_report_job(controller, "render-2", "succeeded")
+    assert "jobs still being watched" not in controller.report_brief()
+
+
+def test_report_preserves_distinct_artifacts_through_repeated_polling() -> None:
+    controller = StageCognitiveController(stage="direct", goal="render the clips")
+    for clip in ("first", "second"):
+        controller.observe(
+            tool_name="video_render",
+            arguments={"clip": clip},
+            output="{}",
+            details={"artifact": f"out/{clip}.mp4", "status": "done"},
+            is_error=False,
+        )
+    for _ in range(6):
+        _poll_report_job(controller, "sample-render", "running")
+
+    assert controller.awaiting_decision
+    brief = controller.report_brief()
+    assert "jobs still being watched: sample-render" in brief
+    assert brief.count("sample-render") == 1
+    assert "out/first.mp4" in brief
+    assert "out/second.mp4" in brief

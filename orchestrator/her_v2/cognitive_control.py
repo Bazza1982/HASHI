@@ -16,10 +16,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from orchestrator.background_jobs import NONTERMINAL_STATES, TERMINAL_STATES
 
 from .task_state import HERTaskState
 
@@ -74,6 +76,10 @@ _ACTIVE_WAIT_TOKENS = frozenset(
     }
 )
 _ACTIVE_WAIT_KEYS = ("status", "state", "phase", "run_state", "job_status")
+_REPORT_ACTIVE_JOB_STATES = _ACTIVE_WAIT_TOKENS | NONTERMINAL_STATES
+_REPORT_TERMINAL_JOB_STATES = TERMINAL_STATES | {
+    "completed", "done", "canceled", "interrupted", "timed_out",
+}
 COGNITIVE_CORRECTION_INSTRUCTION = (
     "HASHI_COGNITIVE_CORRECTION: this stage is at a cognitive decision "
     "boundary, and your last message carried no tool call, so it is not the "
@@ -370,6 +376,7 @@ class StageCognitiveController:
         self._evidence: deque[tuple[str, str, str, str]] = deque(
             maxlen=_EVIDENCE_LIMIT
         )
+        self._watched_jobs: OrderedDict[str, None] = OrderedDict()
         self._seen_cycle_signatures: set[str] = set()
         self._correction_sent = False
         self._reminded_waits: set[str] = set()
@@ -430,13 +437,14 @@ class StageCognitiveController:
     ) -> CognitiveInterrupt | None:
         if self._mode != "observing":
             return None
+        result = canonical_tool_result(output, details)
         observation = ToolObservation(
             tool_name=str(tool_name or "unknown").strip() or "unknown",
             tool_profile=(
                 str(tool_profile or "generic").strip().casefold() or "generic"
             ),
             action_fingerprint=_digest(canonical_tool_arguments(arguments)),
-            result_fingerprint=_digest(canonical_tool_result(output, details)),
+            result_fingerprint=_digest(result),
             state_changed=_state_changed(output, details),
             is_error=bool(is_error),
             progress_signature=str(progress_signature or ""),
@@ -445,18 +453,20 @@ class StageCognitiveController:
             ),
         )
         self._history.append(observation)
-        self._evidence.append(
-            (
-                observation.tool_name,
-                observation.tool_profile,
-                (
-                    "error"
-                    if observation.is_error
-                    else ("waiting" if observation.active_wait else "ok")
-                ),
+        if not self._record_report_poll(
+            observation, arguments or {}, result["output"], details or {},
+        ):
+            state = (
+                "error" if observation.is_error
+                else ("waiting" if observation.active_wait else "ok")
+            )
+            evidence = (
+                observation.tool_name, observation.tool_profile, state,
                 _evidence_detail(details, output),
             )
-        )
+            if evidence in self._evidence:
+                self._evidence.remove(evidence)
+            self._evidence.append(evidence)
         detected = self._detect_cycle()
         if detected is not None:
             period, block = detected
@@ -485,6 +495,47 @@ class StageCognitiveController:
             boundary=bool(progress_boundary),
         )
         return None
+
+    def _record_report_poll(
+        self,
+        observation: ToolObservation,
+        arguments: Mapping[str, Any],
+        output: Any,
+        details: Mapping[str, Any],
+    ) -> bool:
+        """Summarize job polls once, using their last trusted status."""
+
+        if observation.tool_profile != "poll":
+            return False
+        result = output if isinstance(output, Mapping) else {}
+        data = result.get("data")
+        data = data if isinstance(data, Mapping) else result
+        job = data.get("job")
+        job = job if isinstance(job, Mapping) else data
+        requested = arguments.get("job_id") or arguments.get("job")
+        returned = job.get("job_id") or details.get("job_id")
+        job_id = requested or returned
+        if not isinstance(job_id, str) or not job_id.strip():
+            return False
+        if (observation.is_error or (returned and returned != job_id)
+                or result.get("ok") is False
+                or result.get("status") in ("error", "failed", "unavailable", "needs_replan")):
+            return True
+
+        states = {
+            value.strip().casefold()
+            for source in (job, details)
+            for key in _ACTIVE_WAIT_KEYS
+            if isinstance(value := source.get(key), str)
+        }
+        if not states.isdisjoint(_REPORT_TERMINAL_JOB_STATES):
+            self._watched_jobs.pop(job_id, None)
+        elif not states.isdisjoint(_REPORT_ACTIVE_JOB_STATES):
+            self._watched_jobs[job_id] = None
+            self._watched_jobs.move_to_end(job_id)
+            if len(self._watched_jobs) > _MAX_OBSERVATIONS:
+                self._watched_jobs.popitem(last=False)
+        return True
 
     def _raise_interrupt(
         self,
@@ -956,16 +1007,16 @@ class StageCognitiveController:
             text = str(value or "").strip()
             if text:
                 lines.append(f"- {label}: {text[:200]}")
-        if self._wait_windows:
+        if self._watched_jobs:
             lines.append(
                 "- jobs still being watched: "
-                + ", ".join(sorted(self._wait_windows)[:4])
+                + ", ".join(sorted(tuple(self._watched_jobs)[-4:]))
             )
         if self._evidence:
             lines.append(
                 "- verified results so far (kept across direction changes):"
             )
-            for name, profile, state, detail in tuple(self._evidence)[-6:]:
+            for name, profile, state, detail in self._evidence:
                 line = f"  - {name} ({profile}): {state}"
                 if detail:
                     line += f" - {detail}"
