@@ -206,7 +206,14 @@ function Write-BoundedCaptureRecord {
 
 Set-Location $HashiRoot
 if ($CodeRoot) {
-    $env:PYTHONPATH = [System.IO.Path]::GetFullPath($CodeRoot)
+    # The launcher runs from HashiRoot (instance data), and `python -m remote` would
+    # resolve the package from that working directory first, so an instance copy would
+    # shadow the code root after a replacement. Lead with CodeRoot, keep the instance
+    # root only as a fallback for partial code roots, and stop Python from prepending
+    # the working directory to sys.path.
+    $env:PYTHONPATH = [System.IO.Path]::GetFullPath($CodeRoot) + [IO.Path]::PathSeparator +
+        [System.IO.Path]::GetFullPath($HashiRoot)
+    $env:PYTHONSAFEPATH = "1"
 }
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
