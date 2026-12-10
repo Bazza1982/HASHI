@@ -28,7 +28,6 @@ from orchestrator import command_interaction_bridge as bridge
 from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
 from orchestrator.native_command_scope import on_native_command_surface
 
-surface_seen: list[bool] = []
 runtime_holder: list = [None]
 
 CLIENT_ID = "client_0000000001"
@@ -96,11 +95,19 @@ async def _noop(*args, **kwargs):
     return None
 
 
-def _install_fake_perform_action(monkeypatch) -> None:
+def _install_fake_perform_action(monkeypatch, seen: list[bool] | None = None) -> list[bool]:
+    """Install the fake action and hand back the list it records into.
+
+    Every case gets its own list, so no assertion depends on what an earlier
+    test left behind.
+    """
+
+    seen = [] if seen is None else seen
+
     async def fake_perform_action(
         store, binding, payload, capture, *, actor_id, authorize, invoke
     ):
-        surface_seen.append(on_native_command_surface())
+        seen.append(on_native_command_surface())
         resolved = bridge._resolve(runtime_holder[0], "model:select:new-model")
         assert resolved is not None, "the real binding table must resolve the model callback"
         update = SimpleNamespace(
@@ -118,6 +125,7 @@ def _install_fake_perform_action(monkeypatch) -> None:
         return {"ok": True, "messages": list(capture.messages), "result": handled}
 
     monkeypatch.setattr(bridge, "perform_action", fake_perform_action)
+    return seen
 
 
 def test_the_model_callback_guard_still_rejects_without_the_marker() -> None:
@@ -132,7 +140,7 @@ def test_a_verified_model_button_action_switches_the_model(monkeypatch) -> None:
     model_selection.model_is_allowed = lambda *a, **k: True
     runtime = _runtime(authorized_id=0)
     runtime_holder[0] = runtime
-    _install_fake_perform_action(monkeypatch)
+    surface_seen = _install_fake_perform_action(monkeypatch)
 
     result = asyncio.run(
         bridge.dispatch_command_interaction(runtime, _payload(), _metadata())
@@ -147,16 +155,26 @@ def test_a_verified_model_button_action_switches_the_model(monkeypatch) -> None:
     assert isinstance(result, dict)
 
 
-def test_an_owner_instance_still_rejects_the_placeholder_in_the_callback(monkeypatch) -> None:
+def test_an_owner_instance_answers_the_callback_with_the_real_403(monkeypatch) -> None:
+    """An owner instance refuses the placeholder actor at the entry itself.
+
+    The evidence is the response the operator actually receives, not a marker
+    observed by a neighbouring test: the fake callback records into a test-local
+    list, so this case passes when it is run on its own.
+    """
+
     model_selection.model_write_denial = lambda rt: None
     model_selection.model_is_allowed = lambda *a, **k: True
     runtime = _runtime(authorized_id=777)
     runtime_holder[0] = runtime
-    _install_fake_perform_action(monkeypatch)
+    seen = _install_fake_perform_action(monkeypatch)
 
-    asyncio.run(bridge.dispatch_command_interaction(runtime, _payload(), _metadata()))
-
-    assert surface_seen == [True]
-    assert runtime.backend_manager.current_backend.config.model == "old-model", (
-        "a configured owner must still reject the placeholder actor"
+    answer = asyncio.run(
+        bridge.dispatch_command_interaction(runtime, _payload(), _metadata())
     )
+
+    assert answer["ok"] is False
+    assert answer["error_code"] == "command_menu_forbidden"
+    assert answer["http_status"] == 403
+    assert seen == [], "the owner check must answer before the callback runs"
+    assert runtime.backend_manager.current_backend.config.model == "old-model"
