@@ -1465,3 +1465,38 @@ async def test_a_refused_delete_leaves_every_cached_narration_alone(tmp_path: Pa
     refused = await api.handle_delete(FakeRequest(match_info={"bb_id": "bb_0000000000000000"}))
     assert refused.status == 404
     assert sorted(entry.name for entry in store.audio_root.glob("*")) == before
+
+
+def test_a_deleted_board_never_gets_its_narration_rebuilt(tmp_path: Path):
+    """Deletion and narration publishing are serialised: a clip finished after the
+    board was removed must not resurrect its cache."""
+    store = _store(tmp_path)
+    record = _create(store, "user:1")
+    store.delete("user:1", record["blackboard_id"])
+    with pytest.raises(BlackboardError) as caught:
+        store.remember_audio(
+            "user:1|bb|may|en|voice|hello there",
+            b"OggS" + b"\x00" * 64,
+            {
+                "owner": "user:1",
+                "blackboard_id": record["blackboard_id"],
+                "language": "en",
+            },
+        )
+    assert caught.value.code == "blackboard_not_found"
+    assert list(tmp_path.rglob("*.ogg")) == [], "a deleted board keeps no narration"
+
+
+def test_a_live_board_still_remembers_its_narration(tmp_path: Path):
+    store = _store(tmp_path)
+    record = _create(store, "user:1")
+    audio_id = store.remember_audio(
+        "user:1|bb|may|en|voice|hello there",
+        b"OggS" + b"\x00" * 64,
+        {
+            "owner": "user:1",
+            "blackboard_id": record["blackboard_id"],
+            "language": "en",
+        },
+    )
+    assert store.cached_audio(audio_id) is not None
