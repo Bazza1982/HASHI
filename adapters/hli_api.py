@@ -495,6 +495,34 @@ class HLIAdapter(OpenAICompatibleAdapter):
             await self._observe_model_context()
         return initialized
 
+    def _record_hli_input_capabilities(self, model: str, row: Any) -> None:
+        """Sync the modalities/efforts Compute reported for this model.
+
+        Best effort and switch-free: an endpoint that reports neither leaves the
+        previous behaviour byte-identical, and an explicit agents.json
+        declaration is still resolved first.
+        """
+
+        if not isinstance(row, Mapping):
+            return
+        from orchestrator.multimodal_contract import record_discovered_input_capability
+        from orchestrator.runtime_effort_options import record_discovered_model_efforts
+
+        modalities = row.get("modalities")
+        inputs = modalities.get("input") if isinstance(modalities, Mapping) else None
+        image = str((inputs or {}).get("image") or "").strip().casefold() if isinstance(inputs, Mapping) else ""
+        if image == "supported":
+            record_discovered_input_capability(
+                "hli-api",
+                model,
+                input_modalities=("text", "image"),
+                input_transports={"image": ("data_url",)},
+                modality_status={"image": "supported"},
+            )
+        efforts = row.get("reasoning_efforts")
+        if efforts:
+            record_discovered_model_efforts("hli-api", model, efforts)
+
     async def _observe_model_context(self):
         """Optional best-effort metadata, never a preflight authorization step.
 
@@ -537,6 +565,7 @@ class HLIAdapter(OpenAICompatibleAdapter):
             if row.get("id") != model:
                 self._hli_capacity_probes[key] = (now, False)
                 return
+            self._record_hli_input_capabilities(model, row)
             context = row.get("context")
             if not isinstance(context, Mapping):
                 self._hli_capacity_probes[key] = (now, False)

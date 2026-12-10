@@ -20,6 +20,31 @@ from orchestrator.flexible_backend_registry import (
 )
 
 
+# Model-level reasoning efforts reported by an upstream capability endpoint
+# (Hashi Compute `/v1/model-capabilities`). A backend row's `model_efforts` still
+# wins; this registry only widens/narrows the fallback for models the config does
+# not pin, so an old node that reports no efforts keeps today's ladder.
+HASHI_DISCOVERED_MODEL_EFFORTS: dict[tuple[str, str], tuple[str, ...]] = {}
+
+
+def record_discovered_model_efforts(engine, model, efforts) -> bool:
+    """Remember upstream model-level efforts; True when the entry changed."""
+
+    name = str(model or "").strip()
+    if not name:
+        return False
+    values = tuple(
+        dict.fromkeys(str(item).strip() for item in (efforts or ()) if str(item or "").strip())
+    )
+    if not values:
+        return False
+    key = (canonical_backend_engine(engine), name)
+    if HASHI_DISCOVERED_MODEL_EFFORTS.get(key) == values:
+        return False
+    HASHI_DISCOVERED_MODEL_EFFORTS[key] = values
+    return True
+
+
 def provider_backend_rows(allowed_backends) -> list[Mapping]:
     """Read HERV3 model policies without granting their standalone Engines."""
     rows = []
@@ -145,6 +170,9 @@ def get_available_efforts(engine, model=None, *, allowed_backends=(), provider=F
             if any(set(values) != set(candidates[0]) for values in candidates[1:]):
                 raise ValueError(f"conflicting model_efforts for '{model}'")
             return list(candidates[0])
+    discovered = HASHI_DISCOVERED_MODEL_EFFORTS.get((engine, str(model or "")))
+    if discovered:
+        return list(discovered)
     if engine == "codex-cli" and not provider:
         native = native_model_catalogue().get(model)
         if native is not None:
