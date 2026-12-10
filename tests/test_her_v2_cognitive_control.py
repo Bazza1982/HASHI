@@ -971,6 +971,7 @@ async def test_stage_provider_installs_control_and_exports_typed_state():
             self.tool_registry = None
             self.sys_prompt = "configured agent persona"
             self.shutdown_called = False
+            self.calls = 0
 
         def set_reasoning_enabled(self, enabled):
             del enabled
@@ -987,6 +988,15 @@ async def test_stage_provider_installs_control_and_exports_typed_state():
             on_stream_event=None,
         ):
             del prompt, request_id, is_retry, silent, on_stream_event
+            self.calls += 1
+            if self.calls > 1:
+                # The tool-free plain-language report the boundary owes the user.
+                return BackendResponse(
+                    text="I paused before confirming the plan.",
+                    duration_ms=1,
+                    cost_usd=0.02,
+                    structured_data={},
+                )
             tool_parameters = self.tool_registry.get_tool_definitions()[0]["function"][
                 "parameters"
             ]
@@ -1009,6 +1019,7 @@ async def test_stage_provider_installs_control_and_exports_typed_state():
                     }
                 ),
                 duration_ms=1,
+                cost_usd=0.01,
                 structured_data={
                     "disposition": "COMPLETED",
                     "summary": "The unchanged evidence is sufficient.",
@@ -1040,14 +1051,20 @@ async def test_stage_provider_installs_control_and_exports_typed_state():
         _request(Stage.EXECUTION),
     )
 
-    assert response.data["disposition"] == "COMPLETED"
+    # Contract change: a stage paused at the boundary cannot keep the model's
+    # unconfirmed completion claim beside the controller's paused state.
+    assert "disposition" not in response.data
+    assert response.data["cognitive_decision_required"] is True
     assert response.cognitive_control["mode"] == "final_response_required"
     assert response.cognitive_control["interrupt_count"] == 1
     assert response.cognitive_control["last_decision"] == "FINAL_RESPONSE_REQUIRED"
     # Contract change: a tool-free reply at the boundary is never the answer.
     # The stage hands back the controller report, not the model's raw text.
     assert "disposition" not in response.text
-    assert "Tell me how to continue" in response.text
+    assert response.text == "I paused before confirming the plan."
+    # Three real provider calls ($0.01 + $0.02 + $0.02), each accounted exactly
+    # once: the double-count bug added the last response a second time ($0.07).
+    assert provider.cost_usd == pytest.approx(0.05)
     assert "HASHI tool-boundary cognitive control" in manager.backend.sys_prompt
     assert "HASHI persistent TaskState" in manager.backend.sys_prompt
     assert (

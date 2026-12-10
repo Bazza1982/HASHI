@@ -2,10 +2,13 @@
 
 The controller stores observable decisions and evidence-linked task progress,
 never hidden chain-of-thought. A repeated semantic tool/result cycle is strong
-enough to expose one typed decision boundary. A structurally unchanged
-TaskState is retained only as a low-confidence advisory signal: models can omit
-or misuse deltas while doing real work, so that signal alone never withholds
-ordinary tools.
+enough to expose one typed decision boundary, unless the cycle is a legitimate
+external wait (a render queue still sampling): that case earns one advisory
+reminder and a longer observation window owned by the job being polled, so a
+slow job is never mistaken for a dead loop.  A structurally unchanged TaskState
+is retained only as a low-confidence advisory signal: models can omit or misuse
+deltas while doing real work, so that signal alone never withholds ordinary
+tools.
 """
 
 from __future__ import annotations
@@ -23,6 +26,10 @@ from .task_state import HERTaskState
 COGNITIVE_DECISION_TOOL = "hashi_cognitive_decision"
 COGNITIVE_CONTROL_VERSION = 4
 _CYCLE_REPETITIONS = 3
+# A legitimate external wait gets its own longer window, per job: the repeat
+# count a dead loop reaches in three samples is not enough evidence that a
+# render queue has stalled.  Non-waiting cycles keep the immediate boundary.
+_ACTIVE_WAIT_OCCURRENCES = 4
 _PROGRESS_STALL_THRESHOLD = 3
 _MAX_CYCLE_PERIOD = 12
 _MAX_OBSERVATIONS = _CYCLE_REPETITIONS * _MAX_CYCLE_PERIOD * 2
@@ -63,6 +70,9 @@ COGNITIVE_FINAL_RESPONSE_INSTRUCTION = (
 _EVIDENCE_RECEIPT_RE = re.compile(r"(?m)^\s*HASHI_EVIDENCE_RECEIPT:\s*\S+\s*$")
 _TASK_STATE_RE = re.compile(r"(?m)^\s*HASHI_TASK_STATE:\s*\{.*\}\s*$")
 _HASHI_RECEIPT_RE = re.compile(r"hashi-tool:[^\s\"']+:call:[^\s\"']+:receipt:\d+")
+_WAIT_PAIR_RE = re.compile(
+    r'"?\b(status|state|phase|run_state|job_status)\b"?\s*[:=]\s*"?([A-Za-z_]+)'
+)
 
 
 def _digest(value: Any) -> str:
@@ -89,18 +99,48 @@ def _normalise_result_value(value: Any) -> Any:
     return value
 
 
-def _reports_active_wait(details: Mapping[str, Any] | None) -> bool:
-    """True when a tool result describes an external job still progressing."""
+def _wait_token(value: Any) -> str:
+    """Return the wait token a status-like value names, if any."""
 
-    if not isinstance(details, Mapping):
-        return False
-    if details.get("active_external_wait") is True:
-        return True
-    for key in _ACTIVE_WAIT_KEYS:
-        value = details.get(key)
-        if isinstance(value, str) and value.strip().casefold() in _ACTIVE_WAIT_TOKENS:
+    if not isinstance(value, str):
+        return ""
+    token = value.strip().casefold()
+    return token if token in _ACTIVE_WAIT_TOKENS else ""
+
+
+def _active_wait_in_body(output: str) -> str:
+    """Return the wait token a result body names, if any."""
+
+    text = _TASK_STATE_RE.sub("", str(output or ""))
+    for match in _WAIT_PAIR_RE.finditer(text):
+        token = _wait_token(match.group(2))
+        if token:
+            return token
+    return ""
+
+
+def _reports_active_wait(details: Mapping[str, Any] | None, output: str = "") -> bool:
+    """True when a tool result describes an external job still progressing.
+
+    Production tools disagree about where the job status lives: some put it in
+    ``details``, some nest it one level down (``details["job"]``), and some only
+    write it into the result body (``{"status": "running"}``, ``state: sampling``).
+    A wait that is not recognised loses its reminder and takes the hard
+    boundary, so every shape a real tool result uses is read here.
+    """
+
+    if isinstance(details, Mapping):
+        if details.get("active_external_wait") is True:
             return True
-    return False
+        for key in _ACTIVE_WAIT_KEYS:
+            if _wait_token(details.get(key)):
+                return True
+        for value in details.values():
+            if isinstance(value, Mapping):
+                for key in _ACTIVE_WAIT_KEYS:
+                    if _wait_token(value.get(key)):
+                        return True
+    return bool(_active_wait_in_body(output))
 
 
 def _normalise_text(value: str) -> str:
@@ -270,7 +310,8 @@ class StageCognitiveController:
         self._history: deque[ToolObservation] = deque(maxlen=_MAX_OBSERVATIONS)
         self._seen_cycle_signatures: set[str] = set()
         self._correction_sent = False
-        self._soft_reminder_count = 0
+        self._reminded_waits: set[str] = set()
+        self._wait_windows: dict[str, int] = {}
         self._pending_soft_reminder = ""
         self._interrupt: CognitiveInterrupt | None = None
         self._mode = "observing"
@@ -337,7 +378,7 @@ class StageCognitiveController:
             state_changed=_state_changed(output, details),
             is_error=bool(is_error),
             progress_signature=str(progress_signature or ""),
-            active_wait=_reports_active_wait(details),
+            active_wait=_reports_active_wait(details, output),
         )
         self._history.append(observation)
         detected = self._detect_cycle()
@@ -348,7 +389,7 @@ class StageCognitiveController:
                 signature in self._seen_cycle_signatures and self._recovery_epoch
             )
             self._seen_cycle_signatures.add(signature)
-            if self._remind_active_wait(block):
+            if self._active_wait_window(block):
                 return None
             return self._raise_interrupt(
                 code=(
@@ -737,25 +778,44 @@ class StageCognitiveController:
             self._mode = "completed"
         return ""
 
-    def _remind_active_wait(self, block: Sequence[ToolObservation]) -> bool:
-        """Stage one advisory reminder for a legitimate external wait."""
+    def _active_wait_window(self, block: Sequence[ToolObservation]) -> bool:
+        """Give a legitimate external wait its own longer observation window.
 
-        if self._soft_reminder_count:
-            return False
+        The window belongs to the job being polled, not to the stage: one job
+        that keeps sampling, and a different job later in the same stage, each
+        earn the extra repeats.  The first repeat of a job stages one advisory
+        reminder; the hard boundary only lands once the same job has repeated
+        _ACTIVE_WAIT_OCCURRENCES times.  A cycle that is not an external wait
+        still reaches the boundary on its first repeat.
+        """
+
         if not block or not all(item.active_wait for item in block):
             return False
-        self._soft_reminder_count += 1
-        tools = ", ".join(sorted({item.tool_name for item in block}))
-        self._pending_soft_reminder = (
-            "HASHI_COGNITIVE_REMINDER: "
-            + tools
-            + " keeps reporting an external job that is still making progress, "
-            "so this is a legitimate wait rather than a dead loop. Tools stay "
-            "available: widen the polling interval, report the progress to the "
-            "user and wait in the background, or submit a structured decision "
-            "with " + COGNITIVE_DECISION_TOOL + " if the job is really stuck."
-        )
+        key = self._wait_job_key(block)
+        seen = self._wait_windows.get(key, 0) + 1
+        self._wait_windows[key] = seen
+        if seen >= _ACTIVE_WAIT_OCCURRENCES:
+            return False
+        if key not in self._reminded_waits:
+            self._reminded_waits.add(key)
+            tools = ", ".join(sorted({item.tool_name for item in block}))
+            self._pending_soft_reminder = (
+                "HASHI_COGNITIVE_REMINDER: "
+                + tools
+                + " keeps reporting an external job that is still making progress, "
+                "so this is a legitimate wait rather than a dead loop. Tools stay "
+                "available: widen the polling interval, report the progress to the "
+                "user and wait in the background, or submit a structured decision "
+                "with " + COGNITIVE_DECISION_TOOL + " if the job is really stuck."
+            )
         return True
+
+    @staticmethod
+    def _wait_job_key(block: Sequence[ToolObservation]) -> str:
+        """Identity of the external job a wait block polls."""
+
+        last = block[-1]
+        return f"{last.tool_name}:{last.action_fingerprint}"
 
     def take_soft_reminder(self) -> str:
         """Return and clear the pending advisory reminder, if any."""
@@ -768,6 +828,11 @@ class StageCognitiveController:
         """Instruction for the single corrective replay at the boundary."""
 
         return COGNITIVE_CORRECTION_INSTRUCTION
+
+    def final_response_instruction(self) -> str:
+        """Instruction for the tool-free plain-language report."""
+
+        return COGNITIVE_FINAL_RESPONSE_INSTRUCTION
 
     def final_response_message(self) -> str:
         """Plain-language report the stage returns instead of raw model text."""
