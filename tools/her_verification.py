@@ -646,6 +646,7 @@ async def _run_workspace_command(
     child_env = dict(os.environ)
     child_env.setdefault("PYTHONIOENCODING", "utf-8")
     child_env.setdefault("PYTHONUTF8", "1")
+    child_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     proc = await asyncio.create_subprocess_exec(
         *invocation.argv,
         cwd=str(cwd),

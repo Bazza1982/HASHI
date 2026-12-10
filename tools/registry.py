@@ -1218,7 +1218,11 @@ class ToolRegistry:
         try:
             core_runtime = getattr(owner, "core_runtime_fingerprint", None)
             cache_key = policy_cache_key(global_config, runtime_prefix, core_runtime=core_runtime)
-            if cache_key != self._live_runtime_policy_cache_key:
+            if (
+                cache_key != self._live_runtime_policy_cache_key
+                or self._live_runtime_policy_cache is None
+                or not self._live_runtime_policy_cache.protection_complete
+            ):
                 self._live_runtime_policy_cache = load_live_runtime_policy(
                     global_config, runtime_prefix=runtime_prefix, core_runtime=core_runtime,
                     previous_policy=self._live_runtime_policy_cache,
