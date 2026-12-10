@@ -1,4 +1,4 @@
-"""Canonical HER v2 value types.
+"""Canonical HERv3 value types.
 
 These types contain no provider-specific concepts.  In particular, HER effort
 is orchestration policy and is never reused as a provider reasoning value.
@@ -86,7 +86,7 @@ _EFFORT_ALIASES: Mapping[str, Effort] = {
 
 
 def parse_effort(value: Effort | str) -> Effort:
-    """Accept model-reasoning effort plus legacy HER v2 aliases."""
+    """Accept model-reasoning effort plus legacy HERv3 aliases."""
 
     if isinstance(value, Effort):
         return value
@@ -316,7 +316,7 @@ class StageResponse:
 
 @dataclass(frozen=True)
 class ReplanningOutcome:
-    """Validated answers to the compulsory HER v2 Replanning calibration."""
+    """Validated answers to the compulsory HERv3 Replanning calibration."""
 
     plan: Mapping[str, Any]
     completion_percent: int

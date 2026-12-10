@@ -333,7 +333,7 @@ async def initialize(runtime: Any) -> bool:
 
             if ensure_route_state(runtime):
                 runtime.logger.info(
-                    "Persisted HER v2 Compact default: active Quick/Light at high effort"
+                    "Persisted HERv3 Compact default: active Quick/Light at high effort"
                 )
         migrated = migrate_legacy_memory_plus_runtime(runtime)
         if is_memory_plus_enabled(runtime.workspace_dir):

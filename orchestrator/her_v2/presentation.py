@@ -1,4 +1,4 @@
-"""Persona presentation boundary for required HER v2 clarifications.
+"""Persona presentation boundary for required HERv3 clarifications.
 
 Clarification questions remain workflow-owned required messages. This module
 changes presentation only: it cannot change delivery kind, source identity,

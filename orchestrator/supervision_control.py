@@ -415,7 +415,7 @@ def active_engines(runtime: Any) -> tuple[str, str]:
 
     The registered Provider backend is ``her-v2`` and the adapter it runs is
     built from the HERV3 target -- ``_build_adapter_config`` reads
-    ``get_her_v3_target()`` for that engine -- so the target, not the older HER v2
+    ``get_her_v3_target()`` for that engine -- so the target, not the older HERv3
     selection in the artifact, names the engine that executes the turn.  Reading
     the older selection let the two diverge: a saved on-box selection made the
     policy believe the work stayed here while the target it actually ran sent it

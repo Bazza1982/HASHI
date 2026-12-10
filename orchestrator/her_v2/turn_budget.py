@@ -11,7 +11,7 @@ the same session waits behind it.
 The budget below belongs to the task layer:
 
 * the defaults (and their environment overrides) live here, next to the
-  scheduler policy, not in the HER v2 configuration;
+  scheduler policy, not in the HERv3 configuration;
 * a job may narrow or widen them through its own record;
 * the engine honours a budget only when one is supplied per request, so an
   ordinary turn keeps no ceiling at all.

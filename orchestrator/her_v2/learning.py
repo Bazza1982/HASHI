@@ -1,4 +1,4 @@
-"""Durable HER v2 Habit, Meditation, and Dream support.
+"""Durable HERv3 Habit, Meditation, and Dream support.
 
 The orchestration core depends only on the small interfaces in ``interfaces``.
 This module owns the concrete agent-local Python implementation used by the
@@ -283,7 +283,7 @@ class HERv2Learning:
                 error = None
             if error is not None:
                 self.logger.warning(
-                    "Unhandled HER v2 Meditation task error: job=%s error=%s",
+                    "Unhandled HERv3 Meditation task error: job=%s error=%s",
                     job_id,
                     type(error).__name__,
                 )
@@ -505,7 +505,7 @@ class HERv2Learning:
             except Exception:
                 pass
             self.logger.error(
-                "HER v2 Meditation stopped before an unaudited write: job=%s error=%s",
+                "HERv3 Meditation stopped before an unaudited write: job=%s error=%s",
                 job_id,
                 exc,
             )
@@ -612,7 +612,7 @@ class HERv2Learning:
             )
         except AuditPersistenceError:
             self.logger.error(
-                "HER v2 Meditation failure audit was unavailable: job=%s", job_id
+                "HERv3 Meditation failure audit was unavailable: job=%s", job_id
             )
 
     def spawn_notification(self, job_id: str) -> bool:
@@ -890,7 +890,7 @@ class HERv2Learning:
             )
         except Exception as exc:
             self.logger.warning(
-                "HER v2 Habit notification compatibility audit failed: job=%s error=%s",
+                "HERv3 Habit notification compatibility audit failed: job=%s error=%s",
                 job_id,
                 type(exc).__name__,
             )

@@ -23,7 +23,7 @@ KIND_FILE_READ = "file_read"
 KIND_FILE_EDIT = "file_edit"
 KIND_SHELL_EXEC = "shell_exec"
 KIND_TEXT_DELTA = "text_delta"
-# A provider text delta that has already crossed the HER v2 stage visibility
+# A provider text delta that has already crossed the HERv3 stage visibility
 # boundary.  This is deliberately distinct from ``KIND_TEXT_DELTA``: the
 # latter remains provider-internal and may contain structured control JSON.
 KIND_ANSWER_PREVIEW = "answer_preview"

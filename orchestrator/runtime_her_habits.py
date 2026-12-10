@@ -249,7 +249,7 @@ def _append_audit(runtime: Any, event: str, **fields: Any) -> None:
             v2_audit(event, stage="habit_command", payload=fields)
         except Exception as exc:  # noqa: BLE001 - legacy audit remains available
             runtime.logger.warning(
-                "HER v2 Habit command audit failed: event=%s error=%s",
+                "HERv3 Habit command audit failed: event=%s error=%s",
                 event,
                 type(exc).__name__,
             )

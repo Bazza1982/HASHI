@@ -1,4 +1,4 @@
-"""Fixed-backend protocol and context projection for HER v2."""
+"""Fixed-backend protocol and context projection for HERv3."""
 
 from __future__ import annotations
 

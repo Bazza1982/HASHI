@@ -696,7 +696,7 @@ def surface_wip_recovery_warning(
     size_bytes: int,
     first_request_id: str = "",
 ) -> None:
-    """Warn visibly when unfinished HER v2 recovery state precedes a turn."""
+    """Warn visibly when unfinished HERv3 recovery state precedes a turn."""
 
     locale = ui_language.preferred_locale(
         runtime,
@@ -735,7 +735,7 @@ def surface_wip_recovery_warning(
         item,
         (warning,),
         _metadata_field="wip_recovery_warnings",
-        _log_label="HER v2 WIP recovery warning",
+        _log_label="HERv3 WIP recovery warning",
         _audit_prefix="wip_recovery",
         _purpose="wip-recovery-warning",
         _origin="hashi_wip_recovery",
@@ -764,7 +764,7 @@ def _her_v2_delivery_metadata(response: Any) -> dict[str, Any]:
 
 
 def _her_v2_stage_timings_s(response: Any) -> dict[str, float]:
-    """Read validated, optional stage wall times from HER v2 metadata."""
+    """Read validated, optional stage wall times from HERv3 metadata."""
 
     metadata = getattr(response, "stream_metadata", None)
     her_v2 = metadata.get("her_v2") if isinstance(metadata, Mapping) else None
@@ -796,7 +796,7 @@ async def record_her_v2_transport_receipt(
     completion_path: str = "foreground",
     error_type: str = "",
 ) -> bool:
-    """Write the ordinary HASHI transport result back to the HER v2 audit."""
+    """Write the ordinary HASHI transport result back to the HERv3 audit."""
 
     delivery = _her_v2_delivery_metadata(response)
     if not delivery:
@@ -805,7 +805,7 @@ async def record_her_v2_transport_receipt(
     recorder = getattr(backend, "record_transport_delivery_receipt", None)
     if not callable(recorder):
         runtime.logger.warning(
-            f"HER v2 transport receipt recorder unavailable: request={item.request_id} "
+            f"HERv3 transport receipt recorder unavailable: request={item.request_id} "
             f"delivery_id={delivery['delivery_id']}"
         )
         return False
@@ -825,7 +825,7 @@ async def record_her_v2_transport_receipt(
         return bool(result)
     except Exception as exc:  # delivery already happened; preserve and surface audit failure
         runtime.logger.warning(
-            f"HER v2 transport receipt write failed: request={item.request_id} "
+            f"HERv3 transport receipt write failed: request={item.request_id} "
             f"delivery_id={delivery['delivery_id']} error_type={type(exc).__name__}"
         )
         return False
@@ -1634,7 +1634,7 @@ async def build_turn_prompt(runtime, item, *, is_bridge_request: bool) -> TurnPr
         prepare_fixed = getattr(backend, "prepare_fixed_turn_input", None)
         if not callable(prepare_fixed):
             raise RuntimeError(
-                "HER v2 fixed mode requires the fixed-backend transport contract"
+                "HERv3 fixed mode requires the fixed-backend transport contract"
             )
         preparation_isolation = _begin_provider_session_isolation(runtime, item)
         isolated_provider_session_id = None
@@ -3982,7 +3982,7 @@ async def prepare_successful_response(runtime, item, response, *, completion_pat
 
 
 def _meter_line_items_from_response(response):
-    """Extract per-stage HER v2 line items from a response's stream metadata."""
+    """Extract per-stage HERv3 line items from a response's stream metadata."""
     metadata = getattr(response, "stream_metadata", None) or {}
     meter = metadata.get("meter") if isinstance(metadata, dict) else None
     if not isinstance(meter, dict):
@@ -4739,7 +4739,7 @@ async def recover_typed_context_capacity_rejection(
         return None
 
     runtime.logger.warning(
-        "Retrying one side-effect-free HER v2 request after typed capacity recovery: "
+        "Retrying one side-effect-free HERv3 request after typed capacity recovery: "
         "request=%s compaction=%s before=%s after=%s",
         item.request_id,
         outcome.compaction_id,

@@ -353,7 +353,7 @@ class DemoConnector:
             None,
         )
         if her is None:
-            raise DemoUnavailable("Demo Agent does not have HER v2")
+            raise DemoUnavailable("Demo Agent does not have HERv3")
         her["tools"] = {"allowed": []}
         her["effort"] = "zero"
         row["is_active"] = False

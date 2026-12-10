@@ -632,7 +632,7 @@ class FlexibleBackendManager:
         backend = self._her_v2_backend_config() or {}
         raw = backend.get("her_v2")
         if not isinstance(raw, dict):
-            raise ValueError("HER v2 backend has no her_v2 provider configuration")
+            raise ValueError("HERv3 backend has no her_v2 provider configuration")
         return raw
 
     def _her_v3_base_config(self) -> dict[str, Any]:
@@ -980,7 +980,7 @@ class FlexibleBackendManager:
             if self._her_v2_configuration_override is None:
                 raise
             self.logger.warning(
-                "Ignoring invalid persisted HER v2 runtime configuration: %s",
+                "Ignoring invalid persisted HERv3 runtime configuration: %s",
                 exc,
             )
             self._her_v2_configuration_override = None
@@ -1005,7 +1005,7 @@ class FlexibleBackendManager:
             return selected
         except (TypeError, ValueError) as exc:
             self.logger.warning(
-                "Ignoring invalid persisted HER v2 configuration draft: %s",
+                "Ignoring invalid persisted HERv3 configuration draft: %s",
                 exc,
             )
             self._her_v2_configuration_draft = None
@@ -1060,7 +1060,7 @@ class FlexibleBackendManager:
             option = self._her_v2_provider_option(target.provider)
             if option is None or not option.get("available"):
                 raise ValueError(
-                    f"HER v2 provider {target.provider!r} is not configured on this instance"
+                    f"HERv3 provider {target.provider!r} is not configured on this instance"
                 )
             if target.model not in option["models"]:
                 raise ValueError(
@@ -1075,7 +1075,7 @@ class FlexibleBackendManager:
     ) -> HERv2RuntimeConfiguration:
         option = self._her_v2_provider_option(provider)
         if option is None:
-            raise ValueError(f"unknown HER v2 provider: {provider}")
+            raise ValueError(f"unknown HERv3 provider: {provider}")
         selected = current or self.get_her_v2_configuration()
         if (
             selected.routing_mode == "single"
@@ -1114,7 +1114,7 @@ class FlexibleBackendManager:
         option = self._her_v2_provider_option(requested_provider)
         if option is None or not option.get("available"):
             raise ValueError(
-                f"HER v2 provider {requested_provider!r} is not configured on this instance"
+                f"HERv3 provider {requested_provider!r} is not configured on this instance"
             )
         selected_provider = str(option["engine"])
         return set_her_v2_slot_model(
@@ -1162,7 +1162,7 @@ class FlexibleBackendManager:
         option = self._her_v2_provider_option(provider)
         if option is None or not option.get("available"):
             raise ValueError(
-                f"HER v2 provider {provider!r} is not configured on this instance"
+                f"HERv3 provider {provider!r} is not configured on this instance"
             )
         selected_provider = str(option["engine"])
         return set_her_v2_route_target(
@@ -1190,7 +1190,7 @@ class FlexibleBackendManager:
             option = self._her_v2_provider_option(str(provider or ""))
             if option is None or not option.get("available"):
                 raise ValueError(
-                    f"HER v2 provider {provider!r} is not configured on this instance"
+                    f"HERv3 provider {provider!r} is not configured on this instance"
                 )
             requested_model = str(model or "").strip()
             if requested_model not in option["models"]:
@@ -1241,7 +1241,7 @@ class FlexibleBackendManager:
                 f"instance ({reason})"
             )
         if self.config.active_backend != HER_V2_ENGINE:
-            raise ValueError("HER v2 configuration is available only while HER v2 is active")
+            raise ValueError("HERv3 configuration is available only while HERv3 is active")
         selected = self._normalise_her_v2_target_providers(selected)
         self._validate_her_v2_selection(selected)
 
@@ -1336,7 +1336,7 @@ class FlexibleBackendManager:
         try:
             self.state_store.update(update_state)
         except Exception as exc:
-            raise OSError(f"failed to persist HER v2 configuration: {exc}") from exc
+            raise OSError(f"failed to persist HERv3 configuration: {exc}") from exc
         self._active_model_override = None
         self._her_v2_configuration_override = serialized
         self._her_v2_configuration_draft = None
@@ -1367,7 +1367,7 @@ class FlexibleBackendManager:
     ) -> HERv2RuntimeConfiguration:
         if self.config.active_backend != HER_V2_ENGINE:
             raise ValueError(
-                "HER v2 configuration is available only while HER v2 is active"
+                "HERv3 configuration is available only while HERv3 is active"
             )
         selected = self._normalise_her_v2_target_providers(selected)
         self._validate_her_v2_selection(selected)
@@ -1382,14 +1382,14 @@ class FlexibleBackendManager:
         try:
             self.state_store.update(update_state)
         except Exception as exc:
-            raise OSError(f"failed to persist HER v2 configuration draft: {exc}") from exc
+            raise OSError(f"failed to persist HERv3 configuration draft: {exc}") from exc
         self._her_v2_configuration_draft = serialized
         return selected
 
     def begin_her_v2_hybrid_draft(self) -> HERv2RuntimeConfiguration:
         if self.config.active_backend != HER_V2_ENGINE:
             raise ValueError(
-                "HER v2 configuration is available only while HER v2 is active"
+                "HERv3 configuration is available only while HERv3 is active"
             )
         existing = self.get_her_v2_draft_configuration()
         if existing is not None and existing.routing_mode == "hybrid":
@@ -1410,7 +1410,7 @@ class FlexibleBackendManager:
                 self._validate_her_v2_selection(candidate)
             except (TypeError, ValueError) as exc:
                 self.logger.warning(
-                    "Ignoring invalid saved HER v2 Hybrid preset: %s",
+                    "Ignoring invalid saved HERv3 Hybrid preset: %s",
                     exc,
                 )
         if candidate is None:
@@ -1430,7 +1430,7 @@ class FlexibleBackendManager:
         try:
             self.state_store.update(update_state)
         except Exception as exc:
-            raise OSError(f"failed to start HER v2 Hybrid draft: {exc}") from exc
+            raise OSError(f"failed to start HERv3 Hybrid draft: {exc}") from exc
         self._her_v2_configuration_draft = serialized
         return candidate
 
@@ -1443,13 +1443,13 @@ class FlexibleBackendManager:
         try:
             self.state_store.update(update_state)
         except Exception as exc:
-            raise OSError(f"failed to discard HER v2 configuration draft: {exc}") from exc
+            raise OSError(f"failed to discard HERv3 configuration draft: {exc}") from exc
         self._her_v2_configuration_draft = None
 
     def apply_her_v2_configuration_draft(self) -> HERv2RuntimeConfiguration:
         selected = self.get_her_v2_draft_configuration()
         if selected is None:
-            raise ValueError("there is no HER v2 configuration draft to apply")
+            raise ValueError("there is no HERv3 configuration draft to apply")
         self.apply_her_v2_configuration(selected)
         return selected
 
@@ -1704,7 +1704,7 @@ class FlexibleBackendManager:
     ) -> dict | None:
         """Pick allowed backend entry for engine, preferring model/provider match.
 
-        Provider-specific HER v2 routing is resolved by its dedicated runtime
+        Provider-specific HERv3 routing is resolved by its dedicated runtime
         configuration before this generic backend selector is called.
         """
         candidates = self._backend_cfg_candidates(engine)

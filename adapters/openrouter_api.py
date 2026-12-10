@@ -2894,14 +2894,14 @@ class OpenRouterAdapter(BaseBackend):
     def set_her_v2_stream_inactivity_timeout(
         self, timeout_s: float | None
     ) -> None:
-        """Enable the narrow SSE read guard for an opted-in HER v2 request."""
+        """Enable the narrow SSE read guard for an opted-in HERv3 request."""
 
         if timeout_s is None:
             self._her_v2_stream_inactivity_timeout_s = None
             return
         timeout = float(timeout_s)
         if timeout <= 0:
-            raise ValueError("HER v2 stream inactivity timeout must be positive")
+            raise ValueError("HERv3 stream inactivity timeout must be positive")
         self._her_v2_stream_inactivity_timeout_s = timeout
 
     def set_provider_fallback_port(self, port: Any) -> None:

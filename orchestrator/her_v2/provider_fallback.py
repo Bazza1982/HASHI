@@ -1,4 +1,4 @@
-"""Conservative, request-observed provider fallback policy for HER v2."""
+"""Conservative, request-observed provider fallback policy for HERv3."""
 
 from __future__ import annotations
 

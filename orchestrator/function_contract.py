@@ -114,7 +114,7 @@ FOUNDATION_PHASES = {
     "orchestrator.manager_registry": 1,
     "orchestrator.ticket_manager": 1,
     "adapters.openrouter_api": 2,
-    # HER v2 dependency order. Construct value types first and the facade only
+    # HERv3 dependency order. Construct value types first and the facade only
     # after the provider-neutral runtime graph is coherent.
     "orchestrator.her_v2.models": 0,
     "orchestrator.her_v2.audit": 0,
@@ -247,7 +247,7 @@ def validate_function_contract(
         or supported_adapter is None
     ):
         raise FunctionContractError(
-            "Function contract failed: HER v2 registry contract unavailable"
+            "Function contract failed: HERv3 registry contract unavailable"
         )
     if any(resolver(engine) is not supported_adapter for engine in ("her-v2", "her")):
         raise FunctionContractError(

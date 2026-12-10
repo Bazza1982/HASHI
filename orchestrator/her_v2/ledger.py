@@ -1,4 +1,4 @@
-"""Minimal HER v2 execution ledger and restart reconciliation."""
+"""Minimal HERv3 execution ledger and restart reconciliation."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ class ExecutionLedger:
         if not self.turn_id.strip() or not self.request_ref.strip() or not self.goal_ref.strip():
             raise LedgerInvariantError("turn, request, and goal references are required")
         if self.format not in {"her-v2-ledger-v1", "her-v2-ledger-v2"}:
-            raise LedgerInvariantError("unsupported HER v2 ledger format")
+            raise LedgerInvariantError("unsupported HERv3 ledger format")
         self._machine = LifecycleMachine(self.status)
 
     def _touch(self) -> None:
@@ -172,7 +172,7 @@ class ExecutionLedger:
                 format=ledger_format,
             )
         except (KeyError, TypeError, ValueError) as exc:
-            raise LedgerInvariantError("invalid HER v2 ledger payload") from exc
+            raise LedgerInvariantError("invalid HERv3 ledger payload") from exc
         direct_completion = (
             ledger.status is LifecycleState.COMPLETED
             and ledger.terminal_reason == "direct_response_delivered"

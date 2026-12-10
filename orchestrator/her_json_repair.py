@@ -1,4 +1,4 @@
-"""Shared, data-only input contract for the HER v2 JSON Repair specialist."""
+"""Shared, data-only input contract for the HERv3 JSON Repair specialist."""
 
 from __future__ import annotations
 

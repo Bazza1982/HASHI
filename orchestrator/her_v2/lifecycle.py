@@ -1,4 +1,4 @@
-"""Strict authoritative lifecycle graph for HER v2."""
+"""Strict authoritative lifecycle graph for HERv3."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from .models import TERMINAL_STATES, LifecycleState
 class LifecycleViolation(RuntimeError):
     def __init__(self, current: LifecycleState, requested: LifecycleState):
         super().__init__(
-            f"invalid HER v2 lifecycle transition: {current.value} -> {requested.value}"
+            f"invalid HERv3 lifecycle transition: {current.value} -> {requested.value}"
         )
         self.current = current
         self.requested = requested

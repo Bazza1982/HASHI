@@ -23,7 +23,7 @@ PERSONA_BLOCK_END = "[persona_end]"
 
 @dataclass(frozen=True)
 class HERPersonaPackagingSource:
-    """The only Persona material an HER v2 presentation lane may receive."""
+    """The only Persona material an HERv3 presentation lane may receive."""
 
     guidance: str
     display_name: str

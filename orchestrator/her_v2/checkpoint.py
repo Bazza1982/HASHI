@@ -1,4 +1,4 @@
-"""Request-local compulsory HER v2 Replanning cadence coordination.
+"""Request-local compulsory HERv3 Replanning cadence coordination.
 
 The coordinator observes safe Tool Gateway boundaries only.  The 300-second
 and 10-result values are intervals that require Replanning; they are never

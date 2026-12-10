@@ -572,7 +572,7 @@ def _format_provider_names(
 ) -> str:
     """Render the physical provider engines represented by a receipt.
 
-    HER v2 may route different stages through different providers, so this is
+    HERv3 may route different stages through different providers, so this is
     deliberately derived from every line item instead of the top-level
     backend.  Preserve first-use order while folding aliases that share the
     same user-facing brand name.
