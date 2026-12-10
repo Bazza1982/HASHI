@@ -5,6 +5,18 @@ or scheduler.  It retains a small in-memory projection of backend stream
 events so authorized local frontends can show that work is still active.
 Restarting HASHI clears this projection; durable task and audit state continue
 to be owned by their existing stores.
+
+Reasoning streams arrive one token per event, so adjacent deltas of the same
+presentation block are folded into the event that opened it.  Folding keeps the
+ring holding text instead of tokens.  An event a client has already polled is
+never covered again: the Connector appends `raw_delta` once per unseen event,
+so text folded into a delivered event could never be read.  A fold is decided
+before the ring is trimmed: a delta that merges into the previous event adds no
+event, so evicting the oldest one first would drop text for nothing.  Keyed
+events are never folded, in either direction: their event id is the record a
+retry is de-duplicated against.  Anything that can raise - the display settings
+read, the fold itself - happens either before the event is staged or inside the
+lock that also trims it, so no poll ever observes an over-capacity ring.
 """
 
 from __future__ import annotations
@@ -124,6 +136,7 @@ class RequestActivityStore:
                 "started_at": None,
                 "completed_at": None,
                 "latest_sequence": 0,
+                "served_sequence": 0,
                 "events": [],
                 "tool_activities": OrderedDict(),
                 "activity_generation": None,
@@ -191,6 +204,7 @@ class RequestActivityStore:
         provenance: object = "",
         status: str = "running",
         timestamp: float | None = None,
+        trim: bool = True,
     ) -> dict[str, Any]:
         sequence = int(record.get("latest_sequence") or 0) + 1
         safe_current = self._safe_progress_value(current)
@@ -224,11 +238,17 @@ class RequestActivityStore:
             "timestamp": event_timestamp,
         }
         record["latest_sequence"] = sequence
-        record["events"] = [
-            *events,
-            event,
-        ][-self.max_events_per_request :]
+        record["events"] = [*events, event]
+        if trim:
+            self._trim_events_unlocked(record)
         return dict(event)
+
+    def _trim_events_unlocked(self, record: dict[str, Any]) -> None:
+        """Keep the newest events; the caller decides when to evict."""
+
+        events = record.get("events") or []
+        if len(events) > self.max_events_per_request:
+            record["events"] = events[-self.max_events_per_request :]
 
     @staticmethod
     def _safe_progress_value(value: object) -> float | None:
@@ -363,26 +383,10 @@ class RequestActivityStore:
                     for existing in record.get("events") or ()
                 ):
                     return False
-                self._append_unlocked(
-                    record,
-                    kind=kind,
-                    summary=getattr(event, "summary", ""),
-                    detail=getattr(event, "detail", ""),
-                    tool_name=getattr(event, "tool_name", ""),
-                    file_path=getattr(event, "file_path", ""),
-                    current=getattr(event, "current", None),
-                    total=getattr(event, "total", None),
-                    unit=getattr(event, "unit", ""),
-                    event_id=event_id,
-                    delivery_class=getattr(event, "delivery_class", ""),
-                    origin=getattr(event, "origin", ""),
-                    phase=getattr(event, "phase", ""),
-                    revision=getattr(event, "revision", None),
-                    required=getattr(event, "required", False),
-                    provenance=getattr(event, "provenance", ""),
-                    status=status,
-                    timestamp=getattr(event, "timestamp", None),
-                )
+                # Resolve the display switches before the event is staged: this
+                # read can raise, and a raise here unwinds out of the lock, so a
+                # concurrent poll would see the ring still holding the deferred
+                # entry.  Nothing below depends on the new event.
                 # A Connector projection of the existing delivery owner and
                 # runtime switches. Internal/unknown HER events stay closed.
                 owner = (
@@ -426,44 +430,148 @@ class RequestActivityStore:
                     )
                 if channel == "commentary" and bool(getattr(event, "required", False)):
                     enabled = True
-                projected = record["events"][-1]
-                projected.update(delivery_class=owner, presentation_channel=channel or "internal",
-                                 presentation_enabled=enabled)
-                if kind == "tool_end":
-                    # Public, receipt-derived fact; no private Tool result
-                    # metadata or interpretation of its output prose.
-                    projected["outcome"] = tool_outcome
-                if model_route_fields:
-                    projected.update(model_route_fields)
-                if activity is not None:
-                    projected["tool_activity"] = activity
-                if channel == "answer":
-                    projected.update(
-                        answer_state=(
-                            "complete" if owner == DELIVERY_FINAL else "delta"
-                        ),
-                        answer_authoritative=owner == DELIVERY_FINAL,
-                        answer_ephemeral=owner != DELIVERY_FINAL,
-                    )
-                if enabled and channel == "thinking" and getattr(event, "raw_delta", ""):
-                    projected["raw_delta"] = _safe_text(event.raw_delta, limit=8_000)
-                    projected["body_truncated"] = len(str(event.raw_delta)) > 8_000
-                elif enabled:
-                    body = str(getattr(event, "summary", "") or getattr(event, "detail", "") or "")
-                    projected["body_truncated"] = len(body) > (2_000 if getattr(event, "summary", "") else 8_000)
-                if channel == "thinking":
-                    # Sequence of the first event in this contiguous source block
-                    # stays stable when another transport page is interleaved.
-                    previous = record["events"][-2] if len(record["events"]) > 1 else {}
-                    projected["block_id"] = previous.get("block_id", previous.get("sequence")) if previous.get("presentation_channel") == channel else projected["sequence"]
+                # A delta destined for the previous event never grows the ring, so the
+                # trim must follow the fold decision: evicting first would drop the
+                # oldest event for text that was never appended.  The trim itself
+                # stays inside this lock on every path (see the ``finally`` below):
+                # a reader that observes an over-capacity ring would later see the
+                # evicted event turn into a replay gap.
+                may_fold = bool(str(getattr(event, "raw_delta", "") or "")) and not event_id
+                self._append_unlocked(
+                    record,
+                    kind=kind,
+                    summary=getattr(event, "summary", ""),
+                    detail=getattr(event, "detail", ""),
+                    tool_name=getattr(event, "tool_name", ""),
+                    file_path=getattr(event, "file_path", ""),
+                    current=getattr(event, "current", None),
+                    total=getattr(event, "total", None),
+                    unit=getattr(event, "unit", ""),
+                    event_id=event_id,
+                    delivery_class=getattr(event, "delivery_class", ""),
+                    origin=getattr(event, "origin", ""),
+                    phase=getattr(event, "phase", ""),
+                    revision=getattr(event, "revision", None),
+                    required=getattr(event, "required", False),
+                    provenance=getattr(event, "provenance", ""),
+                    status=status,
+                    timestamp=getattr(event, "timestamp", None),
+                    trim=not may_fold,
+                )
+                try:
+                    projected = record["events"][-1]
+                    projected.update(delivery_class=owner, presentation_channel=channel or "internal",
+                                     presentation_enabled=enabled)
+                    if kind == "tool_end":
+                        # Public, receipt-derived fact; no private Tool result
+                        # metadata or interpretation of its output prose.
+                        projected["outcome"] = tool_outcome
+                    if model_route_fields:
+                        projected.update(model_route_fields)
+                    if activity is not None:
+                        projected["tool_activity"] = activity
+                    if channel == "answer":
+                        projected.update(
+                            answer_state=(
+                                "complete" if owner == DELIVERY_FINAL else "delta"
+                            ),
+                            answer_authoritative=owner == DELIVERY_FINAL,
+                            answer_ephemeral=owner != DELIVERY_FINAL,
+                        )
+                    if enabled and channel == "thinking" and getattr(event, "raw_delta", ""):
+                        projected["raw_delta"] = _safe_text(event.raw_delta, limit=8_000)
+                        projected["body_truncated"] = len(str(event.raw_delta)) > 8_000
+                    elif enabled:
+                        body = str(getattr(event, "summary", "") or getattr(event, "detail", "") or "")
+                        projected["body_truncated"] = len(body) > (2_000 if getattr(event, "summary", "") else 8_000)
+                    if channel == "thinking":
+                        # Sequence of the first event in this contiguous source block
+                        # stays stable when another transport page is interleaved.
+                        previous = record["events"][-2] if len(record["events"]) > 1 else {}
+                        projected["block_id"] = previous.get("block_id", previous.get("sequence")) if previous.get("presentation_channel") == channel else projected["sequence"]
+                        if enabled:
+                            self._fold_thinking_unlocked(record, projected, previous, event)
+                    if may_fold:
+                        self._trim_events_unlocked(record)
+                except Exception:
+                    # Trim under the same lock: an observer must never see a ring
+                    # that is over capacity, or the evicted event reappears as a
+                    # replay gap on the next poll.
+                    if may_fold:
+                        self._trim_events_unlocked(record)
+                    raise
                 return bool(enabled)
         except Exception as exc:  # display telemetry must not break generation
+            with self._lock:
+                pending = locals().get("record")
+                if isinstance(pending, dict):
+                    self._trim_events_unlocked(pending)
             self.logger.warning(
                 "Request activity stream event dropped for %s (%s)",
                 _safe_text(request_id, limit=160),
                 type(exc).__name__,
             )
             return False
+
+    # A reasoning token per event fills the 256-event ring during one
+    # ``effort: high`` turn and evicts the beginning of the block.  Adjacent
+    # deltas of the same reasoning block are folded together instead, so the
+    # ring holds text rather than tokens.
+    THINKING_COALESCE_LIMIT = 8_000
+
+    def _fold_thinking_unlocked(
+        self,
+        record: dict[str, Any],
+        current: dict[str, Any],
+        previous: dict[str, Any],
+        event: object,
+    ) -> bool:
+        """Fold ``current`` back into the reasoning block it continues.
+
+        Returns True when the appended event was folded away.  A block a
+        subscriber has already read is never rewritten: the Connector appends
+        ``raw_delta`` once per unseen event, so text folded into an already
+        delivered event would never be read again.
+        """
+        # Both sides must carry text of their own: folding a delta into a
+        # summary-only block would replace that block's summary and the earlier
+        # text would only survive for a poll taken between the two events.
+        delta = str(current.get("raw_delta") or "")
+        if not delta or getattr(event, "event_id", ""):
+            # Keyed events keep their de-duplication record.
+            return False
+        if str(previous.get("event_id") or ""):
+            # Folding into a keyed event would rewrite the de-duplication
+            # record its event id is kept for.
+            return False
+        if not previous or previous.get("presentation_channel") != "thinking":
+            return False
+        if previous.get("presentation_enabled") is not True:
+            return False
+        if previous.get("block_id") != current.get("block_id"):
+            return False
+        if int(previous.get("sequence") or 0) <= int(record.get("served_sequence") or 0):
+            return False
+        previous_delta = str(previous.get("raw_delta") or "")
+        if not previous_delta:
+            # A block whose text lives only in ``summary`` (a provider summary
+            # event, for instance) must never be rewritten by the delta that
+            # follows it: the summary would be replaced and the earlier text
+            # would only appear to a poll that happened between the two.
+            return False
+        folded = previous_delta + delta
+        if len(folded) > self.THINKING_COALESCE_LIMIT:
+            return False
+        events = record.get("events") or []
+        if not events or events[-1] is not current:
+            return False
+        events.pop()
+        previous["raw_delta"] = folded
+        previous["summary"] = _safe_text(folded, limit=400)
+        previous["body_truncated"] = False
+        previous["timestamp"] = current.get("timestamp", previous.get("timestamp"))
+        record["latest_sequence"] = int(previous.get("sequence") or 0)
+        return True
 
     def complete(
         self,
@@ -532,6 +640,11 @@ class RequestActivityStore:
                 for event in list(record.get("events") or [])
                 if int(event.get("sequence") or 0) > after
             ][:safe_limit]
+            if events:
+                record["served_sequence"] = max(
+                    int(record.get("served_sequence") or 0),
+                    max(int(item.get("sequence") or 0) for item in events),
+                )
             return {
                 "ok": True,
                 "request_id": record["request_id"],
