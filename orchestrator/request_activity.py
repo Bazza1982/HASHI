@@ -5,6 +5,12 @@ or scheduler.  It retains a small in-memory projection of backend stream
 events so authorized local frontends can show that work is still active.
 Restarting HASHI clears this projection; durable task and audit state continue
 to be owned by their existing stores.
+
+Reasoning streams arrive one token per event, so adjacent deltas of the same
+presentation block are folded into the event that opened it.  Folding keeps the
+ring holding text instead of tokens.  An event a client has already polled is
+never covered again: the Connector appends `raw_delta` once per unseen event,
+so text folded into a delivered event could never be read.
 """
 
 from __future__ import annotations
@@ -124,6 +130,7 @@ class RequestActivityStore:
                 "started_at": None,
                 "completed_at": None,
                 "latest_sequence": 0,
+                "served_sequence": 0,
                 "events": [],
                 "tool_activities": OrderedDict(),
                 "activity_generation": None,
@@ -456,6 +463,8 @@ class RequestActivityStore:
                     # stays stable when another transport page is interleaved.
                     previous = record["events"][-2] if len(record["events"]) > 1 else {}
                     projected["block_id"] = previous.get("block_id", previous.get("sequence")) if previous.get("presentation_channel") == channel else projected["sequence"]
+                    if enabled and self._fold_thinking_unlocked(record, projected, previous, event):
+                        return True
                 return bool(enabled)
         except Exception as exc:  # display telemetry must not break generation
             self.logger.warning(
@@ -464,6 +473,52 @@ class RequestActivityStore:
                 type(exc).__name__,
             )
             return False
+
+    # A reasoning token per event fills the 256-event ring during one
+    # ``effort: high`` turn and evicts the beginning of the block.  Adjacent
+    # deltas of the same reasoning block are folded together instead, so the
+    # ring holds text rather than tokens.
+    THINKING_COALESCE_LIMIT = 8_000
+
+    def _fold_thinking_unlocked(
+        self,
+        record: dict[str, Any],
+        current: dict[str, Any],
+        previous: dict[str, Any],
+        event: object,
+    ) -> bool:
+        """Fold ``current`` back into the reasoning block it continues.
+
+        Returns True when the appended event was folded away.  A block a
+        subscriber has already read is never rewritten: the Connector appends
+        ``raw_delta`` once per unseen event, so text folded into an already
+        delivered event would never be read again.
+        """
+        delta = str(current.get("raw_delta") or "")
+        if not delta or getattr(event, "event_id", ""):
+            # Keyed events keep their de-duplication record.
+            return False
+        if not previous or previous.get("presentation_channel") != "thinking":
+            return False
+        if previous.get("presentation_enabled") is not True:
+            return False
+        if previous.get("block_id") != current.get("block_id"):
+            return False
+        if int(previous.get("sequence") or 0) <= int(record.get("served_sequence") or 0):
+            return False
+        folded = str(previous.get("raw_delta") or "") + delta
+        if len(folded) > self.THINKING_COALESCE_LIMIT:
+            return False
+        events = record.get("events") or []
+        if not events or events[-1] is not current:
+            return False
+        events.pop()
+        previous["raw_delta"] = folded
+        previous["summary"] = _safe_text(folded, limit=400)
+        previous["body_truncated"] = False
+        previous["timestamp"] = current.get("timestamp", previous.get("timestamp"))
+        record["latest_sequence"] = int(previous.get("sequence") or 0)
+        return True
 
     def complete(
         self,
@@ -532,6 +587,11 @@ class RequestActivityStore:
                 for event in list(record.get("events") or [])
                 if int(event.get("sequence") or 0) > after
             ][:safe_limit]
+            if events:
+                record["served_sequence"] = max(
+                    int(record.get("served_sequence") or 0),
+                    max(int(item.get("sequence") or 0) for item in events),
+                )
             return {
                 "ok": True,
                 "request_id": record["request_id"],
