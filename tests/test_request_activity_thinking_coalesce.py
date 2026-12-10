@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from orchestrator.frontend_projection import project_ephemeral_feed
 from orchestrator.request_activity import RequestActivityStore
 
 THINKING = "thinking"
@@ -178,3 +179,63 @@ def test_an_unkeyed_delta_never_rewrites_a_keyed_event() -> None:
     events = _thinking_events(store.poll("req-keyed-first"))
     assert [event["raw_delta"] for event in events] == ["alpha", "beta"]
     assert [event.get("event_id") for event in events] == ["k1", ""]
+
+
+def test_a_summary_only_block_keeps_both_parts_in_one_poll() -> None:
+    """A delta must not replace the summary of the block before it (PIT-06)."""
+
+    store = _store()
+    store.start("req-summary", source="api", created_at=1.0)
+    # A provider summary carries its text in ``summary`` only.
+    store.publish_stream("req-summary", _thinking("", summary="provider summary"))
+    store.publish_stream("req-summary", _thinking("provider text"))
+
+    payload = store.poll("req-summary", after_sequence=0)
+    texts = [
+        event.get("raw_delta") or event.get("body") or event.get("summary")
+        for event in _thinking_events(payload)
+    ]
+    assert texts == ["provider summary", "provider text"]
+
+    feed = project_ephemeral_feed("ses-summary", payload, request_id="req-summary")
+    bodies = [
+        block.get("text")
+        for event in feed["ephemeral_events"]
+        for block in event["content_blocks"]
+    ]
+    assert "provider summary" in bodies
+    assert "provider text" in bodies
+
+
+def test_a_failed_fold_trims_inside_the_lock(monkeypatch) -> None:
+    """Trimming after the lock is released exposes an over-capacity ring."""
+
+    store = _store(max_events=32)
+    store.start("req-lock", source="api", created_at=1.0)
+    for index in range(store.max_events_per_request - 2):
+        store.publish_stream(
+            "req-lock",
+            SimpleNamespace(kind="progress", summary=f"step {index}", raw_delta=""),
+        )
+    store.publish_stream("req-lock", _thinking("alpha"))
+    assert len(store.poll("req-lock")["events"]) == store.max_events_per_request
+    assert hasattr(store._lock, "_is_owned")
+
+    owned: list[bool] = []
+    original_trim = store._trim_events_unlocked
+
+    def trim(record):
+        owned.append(bool(store._lock._is_owned()))
+        return original_trim(record)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("projection failed")
+
+    monkeypatch.setattr(store, "_trim_events_unlocked", trim)
+    monkeypatch.setattr(store, "_fold_thinking_unlocked", boom)
+
+    assert store.publish_stream("req-lock", _thinking("beta")) is False
+    assert owned, "the failed fold still has to restore the ring"
+    assert all(owned), owned
+    payload = store.poll("req-lock", after_sequence=0)
+    assert len(payload["events"]) == store.max_events_per_request
