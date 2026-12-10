@@ -289,7 +289,11 @@ class CallConfig:
             # example names exactly this slot and an administrator may copy it
             # verbatim. Only a declaration this code bootstrapped carries the
             # marker, so an explicit copy of the same value stays untouched.
-            if not (doc.get(BOOTSTRAP_KEY) or {}).get("tts"):
+            marker = doc.get(BOOTSTRAP_KEY)
+            # Accept only the JSON boolean this code writes: a marker that is
+            # not an object has no .get, and a string such as "false" is truthy,
+            # so both must mean "not ours" instead of raising or misfiring.
+            if not isinstance(marker, dict) or marker.get("tts") is not True:
                 return doc
             # Only the exact slot the bootstrap writes proves the default is
             # ours: an administrator who picked the same provider with another

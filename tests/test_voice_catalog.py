@@ -1084,6 +1084,58 @@ def test_the_published_example_keeps_its_explicit_openrouter_default(tmp_path):
     assert declaration_path.read_bytes() == example.read_bytes()
 
 
+@pytest.mark.parametrize(
+    "marker", ["false", {"tts": "false"}, {"tts": 1}, [True]]
+)
+def test_a_malformed_bootstrap_marker_is_never_ours(tmp_path, marker):
+    """A non-boolean marker must not raise and must not rewrite the default."""
+
+    import json as _json
+
+    from orchestrator.frontend_call.contract import CallError
+    from orchestrator.frontend_call.routes import register_call_api
+
+    example = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "call_profiles.openrouter.example.json"
+    )
+    # A marker this code never writes: a string has no .get (AttributeError on
+    # the old guard) and "false" is truthy, so it would also branch into the
+    # replacement below.
+    bridge_home = tmp_path / "bridge"
+    code_root = tmp_path / "code"
+    (bridge_home / "media").mkdir(parents=True)
+    code_root.mkdir()
+    document = _json.loads(example.read_text(encoding="utf-8"))
+    document["bootstrap"] = marker
+    declaration_path = bridge_home / "call_profiles.json"
+    declaration_path.write_text(
+        _json.dumps(document, ensure_ascii=False), encoding="utf-8"
+    )
+    _write_catalog(
+        bridge_home / "voice_catalog.json",
+        _catalog_with_every_builtin_disabled(
+            _lan_service("lan-kokoro", "zf_001"),
+            voices=[_lan_voice("lan-kokoro", "lan_one")],
+        ),
+    )
+    register_call_api(_call_api(bridge_home, code_root))
+
+    config = _call_config(bridge_home, code_root)
+    # Reading must not raise: a marker of the wrong shape means "not ours".
+    doc, _targets = config.read()
+    assert doc["default_profile"]["tts"]["target_id"] == "openrouter-gemini-tts"
+    assert doc["default_profile"]["tts"]["voice_id"] == "Achernar"
+    with pytest.raises(CallError) as excinfo:
+        config.context("owner", "agent")
+    assert excinfo.value.code == "call_target_unavailable"
+    assert excinfo.value.status == 409
+    assert declaration_path.read_text(encoding="utf-8") == _json.dumps(
+        document, ensure_ascii=False
+    )
+
+
 def test_a_bootstrapped_declaration_marks_its_own_tts_slot(tmp_path):
     """The repair is gated on a marker, so a real bootstrap still follows."""
 
