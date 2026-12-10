@@ -1823,6 +1823,8 @@ class _CognitiveControlToolRegistry:
         return selected
 
     def allowed_tool_names(self) -> tuple[str, ...]:
+        if self._report_only:
+            return ()
         if self.controller.awaiting_decision:
             return (COGNITIVE_DECISION_TOOL,)
         if self.controller.final_response_required:
@@ -1837,6 +1839,8 @@ class _CognitiveControlToolRegistry:
 
     def is_allowed(self, tool_name: str) -> bool:
         name = str(tool_name or "")
+        if self._report_only:
+            return False
         if self.controller.awaiting_decision:
             return name == COGNITIVE_DECISION_TOOL
         if self.controller.final_response_required:
@@ -1868,6 +1872,8 @@ class _CognitiveControlToolRegistry:
         """
 
         name = str(tool_name or "")
+        if self._report_only:
+            return False
         if self.controller.awaiting_decision:
             return name == COGNITIVE_DECISION_TOOL
         if self.controller.final_response_required:
@@ -2233,6 +2239,28 @@ class _CognitiveControlToolRegistry:
 
     async def execute(self, tool_name: str, arguments: dict, tool_call_id: str = ""):
         name = str(tool_name or "")
+        if self._report_only:
+            # The boundary report is tool-free on the execution side as well: a
+            # structured call the upstream still emits must reach neither an
+            # ordinary tool nor the internal decision.
+            return self._result(
+                tool_call_id=tool_call_id,
+                output=json.dumps(
+                    {
+                        "status": "blocked",
+                        "code": "COGNITIVE_REPORT_ONLY",
+                        "instruction": (
+                            "This turn is the tool-free final report; answer in "
+                            "plain natural language."
+                        ),
+                    }
+                ),
+                is_error=True,
+                details={
+                    "control_disposition": "report_only",
+                    "cognitive_control": self.controller.snapshot(),
+                },
+            )
         if name == COGNITIVE_DECISION_TOOL:
             decision, rejected = self.controller.decide(
                 arguments,

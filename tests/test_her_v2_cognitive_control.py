@@ -1304,3 +1304,41 @@ async def test_default_registry_repeat_guidance_reaches_real_provider_followup(
     for index in range(1, 4):
         assert [record["status"] for record in records
                 if record["tool_call_id"] == f"search-{index}"] == ["started", "success"]
+
+
+@pytest.mark.asyncio
+async def test_the_report_window_withdraws_tools_at_the_execution_entry():
+    """The tool-free report must hold at the execution gate, not only in the schemas."""
+
+    base = _Registry(("probe_a",))
+    registry = _CognitiveControlToolRegistry(base, _request(Stage.EXECUTION))
+
+    # Control: an ordinary window advertises and admits the tool.
+    assert registry.allowed_tool_names() == ("probe_a",)
+    assert registry.is_allowed("probe_a") is True
+
+    registry.set_report_only(True)
+
+    # Permission surface is empty for the whole report window.
+    assert registry.get_tool_definitions() == []
+    assert registry.allowed_tool_names() == ()
+    assert registry.is_allowed("probe_a") is False
+    assert registry.is_allowed(COGNITIVE_DECISION_TOOL) is False
+
+    # The dispatch entry refuses both an ordinary tool and the internal
+    # decision: neither may run while the boundary report is being produced.
+    ordinary = await registry.execute("probe_a", {})
+    assert ordinary.is_error is True
+    assert json.loads(ordinary.output)["code"] == "COGNITIVE_REPORT_ONLY"
+
+    decision = await registry.execute(
+        COGNITIVE_DECISION_TOOL,
+        {"action": "finalize", "reason": "done"},
+    )
+    assert decision.is_error is True
+    assert json.loads(decision.output)["code"] == "COGNITIVE_REPORT_ONLY"
+    assert base.calls == []
+
+    registry.set_report_only(False)
+    assert registry.is_allowed("probe_a") is True
+    assert registry.allowed_tool_names() == ("probe_a",)
