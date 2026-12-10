@@ -319,6 +319,7 @@ class CapabilityBroker(ManualDesktopBroker):
                 workbench_endpoint.base_url + "/api/device-capabilities/heartbeat"
             ),
             "worker_callback_hosts": list(discover_worker_callback_hosts()),
+            "kernel_pid": getattr(self.kernel, "kernel_pid", None),
             "bootstrap_token": self._bootstrap_token,
             "issued_at": time.time(),
         }

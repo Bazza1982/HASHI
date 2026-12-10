@@ -428,3 +428,70 @@ def test_the_service_entrypoint_can_hand_readiness_to_the_real_remote_main():
     assert parameters["ready_event"].kind is inspect.Parameter.KEYWORD_ONLY
     assert parameters["ready_event"].default is None
     assert "stop_event" in parameters
+
+
+@pytest.mark.parametrize("is_task", [True, False])
+def test_windows_remote_task_exits_for_a_new_core(tmp_path, monkeypatch, is_task):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from starlette.datastructures import State
+
+    app = HashiRemoteApplication(hashi_root=tmp_path, supervised=True)
+    app._instance_id = "TEST"
+    listener = SimpleNamespace(should_exit=False)
+    app._uvicorn_server = listener
+    monkeypatch.setattr(main_module, "os", SimpleNamespace(name="nt", getpid=main_module.os.getpid))
+    monkeypatch.setattr(main_module, "HASHI_LIVENESS_PROBE_SECONDS", 0)
+    monkeypatch.setattr(app, "_setup_logging", lambda: None)
+    monkeypatch.setattr(app, "_setup_signals", lambda: None)
+    monkeypatch.setattr(app, "_follow_stop_event", lambda event: None)
+
+    def snapshot(pid, instance_id="TEST"):
+        return {"hashi_state": "active", "health": {
+            "ok": True, "instance_id": instance_id, "kernel_pid": pid,
+        }}
+
+    observations = (
+        snapshot(101),
+        {"hashi_state": "inactive", "health": None},
+        snapshot(202, "OTHER"),
+        snapshot(None),
+        snapshot(101),
+        snapshot(202),
+        snapshot(202),
+    )
+    replies = iter(observations)
+    observed = []
+    restart = Future()
+    api_state = State({"restart_tasks": set()})
+
+    def probe(*, timeout):
+        item = next(replies, None)
+        if item is None:
+            app._shutdown_event.set()
+            return {"hashi_state": "inactive"}
+        assert not listener.should_exit
+        observed.append(item)
+        if len(observed) == len(observations) - 1:
+            api_state.restart_tasks.add(restart)
+        elif len(observed) == len(observations):
+            restart.set_result(None)
+        return item
+
+    async def maintain(**kwargs):
+        pass
+
+    async def run():
+        app._observe_local_core(probe(timeout=0.8))
+        await app._continuous_advertisement_loop(
+            api_state=api_state, instance_info={}, instance_id="TEST", workbench_port=42, local_capabilities=[],
+        )
+
+    monkeypatch.setattr(main_module, "refresh_hashi_liveness", probe)
+    monkeypatch.setattr(app, "_maintain_discovery_once", maintain)
+    monkeypatch.setattr(app, "_run_async", run)
+    result = app.run(stop_event=None if is_task else threading.Event())
+    assert observed == list(observations)
+    assert result == (75 if is_task else 0)
+    assert listener.should_exit

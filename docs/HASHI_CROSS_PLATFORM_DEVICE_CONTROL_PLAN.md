@@ -155,6 +155,15 @@ interactive input.
 
 ## WSL and Windows operating contract
 
+An interactive Windows Computer Worker remembers the Core PID from the
+instance's private capability bootstrap read by its registration and
+heartbeat loop. Missing bootstrap data and temporary broker failures leave
+that PID intact. Before registering against a replacement Core, the Worker
+releases its desktop state, closes its listener and exits with failure so the
+existing Windows Scheduled Task restart policy can launch a fresh interpreter.
+With the standard task settings, Task Scheduler waits one minute before
+retrying. A hot Function reboot retains the Core PID.
+
 The target UI determines worker placement; the OS hosting HASHI Core does not.
 
 | Core location | Target | Required execution placement |

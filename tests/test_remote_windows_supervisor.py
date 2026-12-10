@@ -2454,3 +2454,26 @@ def test_a_completed_switch_withdraws_the_fallback_credential_grant(
     # SID keeps it, so the instance stays the only runtime reader.
     assert not _aces_for(after, "NETWORK SERVICE"), after
     assert _aces_for(after, sid), after
+
+
+def test_legacy_remote_task_relaunches_after_core_change(tmp_path):
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "__init__.py").write_text("", encoding="utf-8")
+    (remote / "__main__.py").write_text(
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "runs = Path('runs.txt')\n"
+        "code = 43 if runs.exists() else 75\n"
+        "with runs.open('a', encoding='utf-8') as stream:\n"
+        "    stream.write(str(os.getpid()) + '\\n')\n"
+        "sys.exit(code)\n",
+        encoding="utf-8",
+    )
+    result = _powershell(f"""
+& {_ps_string(ROOT / 'bin/hashi_remote_task_runner.ps1')} -Python {_ps_string(sys.executable)} -HashiRoot {_ps_string(tmp_path)} -CodeRoot {_ps_string(tmp_path)} -LogPath {_ps_string(tmp_path / 'remote.log')} -PythonArgs '-m remote --supervised'
+exit $LASTEXITCODE
+""")
+    assert result.returncode == 43, result.stderr
+    first, second = (tmp_path / "runs.txt").read_text(encoding="utf-8").splitlines()
+    assert first != second

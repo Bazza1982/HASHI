@@ -260,10 +260,13 @@ $ErrorActionPreference = "Continue"
 # Legacy registrations must also preserve the sealed interpreter file closure.
 $ChildExitCode = 1
 try {
-    & $Python -B @ArgumentList 2>&1 | ForEach-Object {
-        Write-BoundedCaptureRecord -Record $_
-    }
-    $ChildExitCode = $LASTEXITCODE
+    do {
+        & $Python -B @ArgumentList 2>&1 | ForEach-Object {
+            Write-BoundedCaptureRecord -Record $_
+        }
+        $ChildExitCode = $LASTEXITCODE
+        # Remote uses 75 after a graceful shutdown on local Core replacement.
+    } while ($IsRemoteModule -and $ChildExitCode -eq 75)
 } finally {
     Close-BoundedCapture
 }
