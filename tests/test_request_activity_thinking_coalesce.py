@@ -239,3 +239,57 @@ def test_a_failed_fold_trims_inside_the_lock(monkeypatch) -> None:
     assert all(owned), owned
     payload = store.poll("req-lock", after_sequence=0)
     assert len(payload["events"]) == store.max_events_per_request
+    # Exactly one eviction: the staged delta is trimmed inside the lock, and the
+    # reader never observes the over-capacity ring in between.
+    assert payload["earliest_available_sequence"] == 2
+    assert payload["latest_sequence"] == 33
+    assert payload["replay_complete"] is False
+
+
+def test_a_failing_display_settings_read_never_stages_an_over_capacity_ring(
+    monkeypatch,
+) -> None:
+    """The display switches are resolved before the event is staged.
+
+    That read can raise, and a raise unwinds out of the lock: anything already
+    staged would be trimmed only after the lock is taken again, so a concurrent
+    poll would observe an over-capacity ring (and a replay gap on the next one).
+    """
+
+    store = _store(max_events=32)
+    store.start("req-settings", source="api", created_at=1.0)
+    for index in range(store.max_events_per_request - 1):
+        store.publish_stream(
+            "req-settings",
+            SimpleNamespace(kind="progress", summary=f"step {index}", raw_delta=""),
+        )
+    store.publish_stream("req-settings", _thinking("alpha"))
+    before = store.poll("req-settings", after_sequence=0)
+    assert len(before["events"]) == store.max_events_per_request
+
+    observed: list[tuple[int, bool]] = []
+    original_settings = store._settings_for_request_unlocked
+
+    def settings(request_id):
+        if observed:
+            return original_settings(request_id)
+        record = store._requests.get(str(request_id or ""))
+        observed.append(
+            (len(record["events"]) if record else -1, bool(store._lock._is_owned()))
+        )
+        raise RuntimeError("display settings failed")
+
+    monkeypatch.setattr(store, "_settings_for_request_unlocked", settings)
+
+    assert store.publish_stream("req-settings", _thinking("beta")) is False
+    assert observed, "the settings read has to be exercised"
+    assert all(size <= store.max_events_per_request for size, _ in observed), observed
+    assert all(owned for _, owned in observed), observed
+
+    after = store.poll("req-settings", after_sequence=0)
+    # Nothing was staged, so the ring the next poll reads is the one it read
+    # before the failure: same capacity, same window, same replay verdict.
+    assert len(after["events"]) == store.max_events_per_request
+    assert after["earliest_available_sequence"] == before["earliest_available_sequence"]
+    assert after["latest_sequence"] == before["latest_sequence"]
+    assert after["replay_complete"] == before["replay_complete"]

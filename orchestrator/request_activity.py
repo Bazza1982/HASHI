@@ -14,7 +14,9 @@ so text folded into a delivered event could never be read.  A fold is decided
 before the ring is trimmed: a delta that merges into the previous event adds no
 event, so evicting the oldest one first would drop text for nothing.  Keyed
 events are never folded, in either direction: their event id is the record a
-retry is de-duplicated against.
+retry is de-duplicated against.  Anything that can raise - the display settings
+read, the fold itself - happens either before the event is staged or inside the
+lock that also trims it, so no poll ever observes an over-capacity ring.
 """
 
 from __future__ import annotations
@@ -381,34 +383,10 @@ class RequestActivityStore:
                     for existing in record.get("events") or ()
                 ):
                     return False
-                # A delta destined for the previous event never grows the ring, so the
-                # trim must follow the fold decision: evicting first would drop the
-                # oldest event for text that was never appended.  The trim itself
-                # stays inside this lock on every path (see the ``finally`` below):
-                # a reader that observes an over-capacity ring would later see the
-                # evicted event turn into a replay gap.
-                may_fold = bool(str(getattr(event, "raw_delta", "") or "")) and not event_id
-                self._append_unlocked(
-                    record,
-                    kind=kind,
-                    summary=getattr(event, "summary", ""),
-                    detail=getattr(event, "detail", ""),
-                    tool_name=getattr(event, "tool_name", ""),
-                    file_path=getattr(event, "file_path", ""),
-                    current=getattr(event, "current", None),
-                    total=getattr(event, "total", None),
-                    unit=getattr(event, "unit", ""),
-                    event_id=event_id,
-                    delivery_class=getattr(event, "delivery_class", ""),
-                    origin=getattr(event, "origin", ""),
-                    phase=getattr(event, "phase", ""),
-                    revision=getattr(event, "revision", None),
-                    required=getattr(event, "required", False),
-                    provenance=getattr(event, "provenance", ""),
-                    status=status,
-                    timestamp=getattr(event, "timestamp", None),
-                    trim=not may_fold,
-                )
+                # Resolve the display switches before the event is staged: this
+                # read can raise, and a raise here unwinds out of the lock, so a
+                # concurrent poll would see the ring still holding the deferred
+                # entry.  Nothing below depends on the new event.
                 # A Connector projection of the existing delivery owner and
                 # runtime switches. Internal/unknown HER events stay closed.
                 owner = (
@@ -452,6 +430,34 @@ class RequestActivityStore:
                     )
                 if channel == "commentary" and bool(getattr(event, "required", False)):
                     enabled = True
+                # A delta destined for the previous event never grows the ring, so the
+                # trim must follow the fold decision: evicting first would drop the
+                # oldest event for text that was never appended.  The trim itself
+                # stays inside this lock on every path (see the ``finally`` below):
+                # a reader that observes an over-capacity ring would later see the
+                # evicted event turn into a replay gap.
+                may_fold = bool(str(getattr(event, "raw_delta", "") or "")) and not event_id
+                self._append_unlocked(
+                    record,
+                    kind=kind,
+                    summary=getattr(event, "summary", ""),
+                    detail=getattr(event, "detail", ""),
+                    tool_name=getattr(event, "tool_name", ""),
+                    file_path=getattr(event, "file_path", ""),
+                    current=getattr(event, "current", None),
+                    total=getattr(event, "total", None),
+                    unit=getattr(event, "unit", ""),
+                    event_id=event_id,
+                    delivery_class=getattr(event, "delivery_class", ""),
+                    origin=getattr(event, "origin", ""),
+                    phase=getattr(event, "phase", ""),
+                    revision=getattr(event, "revision", None),
+                    required=getattr(event, "required", False),
+                    provenance=getattr(event, "provenance", ""),
+                    status=status,
+                    timestamp=getattr(event, "timestamp", None),
+                    trim=not may_fold,
+                )
                 try:
                     projected = record["events"][-1]
                     projected.update(delivery_class=owner, presentation_channel=channel or "internal",
