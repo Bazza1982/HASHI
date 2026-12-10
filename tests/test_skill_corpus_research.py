@@ -129,9 +129,9 @@ def test_batch_code_flags_fabricated_excerpt_and_invalid_locator(tmp_path: Path,
     out_coded = tmp_path / "coded.jsonl"
 
     responses = iter([
-        {"category": "A", "excerpt": "Totally fabricated quote", "locator": "unknown", "confidence": "high"},
+        {"category": "A", "excerpt": "Real carbon audit finding.", "locator": "unknown (reference 1)", "confidence": "high"},
         {"category": "B", "excerpt": "Genuine evidence quote here.", "locator": "[p.1]", "confidence": "high"},
-        {"category": "C", "excerpt": "Hallucinated sentence not on page", "locator": "[p.2]", "confidence": "high"},
+        {"category": "C", "excerpt": "No", "locator": "[p.1]", "confidence": "high"},
     ])
     monkeypatch.setattr(helper, "_call_llm_json", lambda *a, **kw: next(responses))
 

@@ -43,7 +43,10 @@ _REF_HEADING_RE = re.compile(
     r"(?im)^\s*(?:\[p\.\d+\]\s*)?(?:\d+(?:\.\d+)*\.?\s+)?(references|bibliography|works\s+cited)\s*:?\s*$"
 )
 _PAGE_MARKER_RE = re.compile(r"\[p\.(\d+)\]")
-_LOCATOR_PAGE_RE = re.compile(r"(?:\[?\s*p(?:age|g)?\.?\s*(\d+)\s*\]?|\b(\d+)\b)", re.IGNORECASE)
+_LOCATOR_TOKEN_RE = re.compile(
+    r"^\s*(?:\[\s*)?(?:(?:pp?|pages?|pg)\.?\s*)?(\d+)(?:\s*[-–—]\s*(?:(?:pp?|pages?|pg)\.?\s*)?(\d+))?(?:\s*\])?\s*$",
+    re.IGNORECASE,
+)
 
 _EXCERPT_KEYS = (
     "excerpt", "verbatim_excerpt", "quote", "source_excerpt",
@@ -163,14 +166,24 @@ def _parse_locator_pages(locator_val) -> list[int]:
     if isinstance(locator_val, list):
         pages: list[int] = []
         for item in locator_val:
-            pages.extend(_parse_locator_pages(item))
+            parsed = _parse_locator_pages(item)
+            if not parsed:
+                return []
+            pages.extend(parsed)
         return pages
-    text = str(locator_val or "")
+    text = str(locator_val or "").strip()
+    if not text:
+        return []
     pages = []
-    for m in _LOCATOR_PAGE_RE.finditer(text):
-        num = int(m.group(1) or m.group(2))
-        if num > 0:
-            pages.append(num)
+    for part in re.split(r"[,;]+", text):
+        m = _LOCATOR_TOKEN_RE.fullmatch(part)
+        if not m:
+            return []
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else start
+        if start <= 0 or end < start or (end - start) > 200:
+            return []
+        pages.extend(range(start, end + 1))
     return pages
 
 
@@ -234,7 +247,7 @@ def validate_coding_payload(
             else:
                 for ex in excerpts:
                     needle = _norm_ws(str(ex))
-                    if len(needle) >= 6 and needle not in cited_haystack:
+                    if not needle or needle not in cited_haystack:
                         issues.append("excerpt_not_found_on_cited_page")
                         break
 
