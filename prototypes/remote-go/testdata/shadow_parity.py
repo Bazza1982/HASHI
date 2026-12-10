@@ -1,5 +1,6 @@
 """Replay synthetic traffic separately against Python Remote and the Go shadow listener."""
 import argparse
+import asyncio
 from base64 import b64encode
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -20,8 +21,9 @@ import tempfile
 from threading import Event, Thread
 import time
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+import aiohttp
 import httpx
 import uvicorn
 
@@ -35,6 +37,13 @@ from remote.security.shared_token import HEADER_NONCE, build_auth_headers, canon
 TOKEN = "synthetic-phase-two-remote-wire-token"
 PROXY = "/workbench/v1/proxy"
 SSE = PROXY + "/api/v2/frontend/events/stream"
+CHAT_SESSION = "shadow-session"
+CHAT_RUN = "shadow-run"
+CHAT_REQUEST = "shadow-request"
+CHAT_ADMISSION = f"/api/v1/sessions/{CHAT_SESSION}/runs"
+CHAT_FEED = f"/api/v2/frontend/sessions/{CHAT_SESSION}/feed"
+CHAT_TAIL = "/api/v2/shadow/release-chat"
+CHAT_PARTS = ("Hello ", "from the shadow fixture.")
 RAW = PROXY + "/api/v2/shadow/echo?a=%2F&a=+&z=last"
 
 
@@ -42,6 +51,13 @@ class Backend(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        target = urlsplit(self.path)
+        if target.path == CHAT_FEED:
+            self.chat_feed(parse_qs(target.query))
+            return
+        if target.path == "/api/v2/frontend/events/stream" and parse_qs(target.query).get("session_id") == [CHAT_SESSION]:
+            self.chat_stream()
+            return
         if self.path.startswith("/api/v1/call/route?"):
             self.respond(b'{"ok":true,"route":"fixture-call"}', "application/json")
             return
@@ -59,12 +75,54 @@ class Backend(BaseHTTPRequestHandler):
         self.write_event(tail)
         self.wfile.write(b"0\r\n\r\n")
 
+    def chat_feed(self, query):
+        if not self.server.chat_admitted.is_set() or query.get("run_id") != [CHAT_RUN] or query.get("request_id") != [CHAT_REQUEST]:
+            self.send_error(404)
+            return
+        after = int(query.get("after_ephemeral_sequence", ["0"])[0])
+        sequence = self.server.chat_sequence
+        ephemeral = [{"sequence": n, "semantic_kind": "answer_preview", "presentation_channel": "answer",
+                      "request_id": CHAT_REQUEST, "run_id": CHAT_RUN,
+                      "content_blocks": [{"type": "text", "text": CHAT_PARTS[n - 1]}]}
+                     for n in range(after + 1, min(sequence, len(CHAT_PARTS)) + 1)]
+        durable = [{"sequence": 1, "kind": "run.completed", "state": "completed", "text": "".join(CHAT_PARTS)}] if sequence == 3 else []
+        self.respond(json.dumps({"ok": True, "session_id": CHAT_SESSION, "connector_id": "backend_api",
+                                 "ephemeral_events": ephemeral, "durable_events": durable}).encode(), "application/json")
+
+    def chat_stream(self):
+        if not self.server.chat_admitted.is_set():
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for sequence in (1, 2, 3):
+            # The client has to read the first answer before it can release the
+            # rest. A buffering gateway cannot pass this scenario.
+            if sequence == 2 and not self.server.resume_chat.wait(4):
+                break
+            self.server.chat_sequence = sequence
+            payload = json.dumps({"session_id": CHAT_SESSION, "kind": "run.completed" if sequence == 3 else "run.activity",
+                                  "seq": sequence})
+            self.write_event(f"id: {sequence}\nevent: change\ndata: {payload}\n\n".encode())
+        self.wfile.write(b"0\r\n\r\n")
+
     def write_event(self, event):
         self.wfile.write(f"{len(event):x}\r\n".encode() + event + b"\r\n")
         self.wfile.flush()
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path == CHAT_ADMISSION:
+            payload = json.loads(body)
+            if payload.get("message", {}).get("content") != [{"type": "text", "text": "Synthetic shadow chat"}]:
+                self.send_error(400)
+                return
+            self.server.chat_admitted.set()
+            self.respond(json.dumps({"ok": True, "accepted": True, "request_id": CHAT_REQUEST, "run_id": CHAT_RUN,
+                                     "session_id": CHAT_SESSION}).encode(), "application/json", 202)
+            return
         if self.path == "/api/tui/speech" and json.loads(body).get("text") == "shadow speech":
             self.respond(b"synthetic speech bytes", "audio/wav")
         else:
@@ -72,6 +130,10 @@ class Backend(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path == CHAT_TAIL:
+            self.server.resume_chat.set()
+            self.respond(b'{"ok":true}', "application/json")
+            return
         if self.path == "/api/v2/shadow/release":
             self.server.resume_stream.set()
             self.respond(b'{"ok":true}', "application/json")
@@ -107,6 +169,9 @@ def serve(state, auto_approve):
     pairing = PairingManager(storage_dir=state / "pairing", lan_mode=False, auto_approve=auto_approve)
     with ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend, socket.socket() as listener:
         backend.resume_stream = Event()
+        backend.chat_admitted = Event()
+        backend.resume_chat = Event()
+        backend.chat_sequence = 0
         thread = Thread(target=backend.serve_forever, daemon=True)
         thread.start()
         listener.bind(("127.0.0.1", 0))
@@ -118,7 +183,7 @@ def serve(state, auto_approve):
         server.record_hashi_liveness(hashi_state="active", health={"ok": True})
         print(f"http://127.0.0.1:{listener.getsockname()[1]}", flush=True)
         try:
-            uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="warning", lifespan="off")).run(
+            uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="warning", lifespan="off", ws="websockets-sansio")).run(
                 sockets=[listener],
             )
         finally:
@@ -162,6 +227,68 @@ def signed(method, target, body=b"", token=TOKEN):
 def stable(response, omit=()):
     body = response.json()
     return response.status_code, {k: v for k, v in body.items() if k not in omit}
+
+
+def capture_chat(client):
+    admission = PROXY + CHAT_ADMISSION
+    payload = json.dumps({"idempotency_key": "shadow-chat", "client_id": "shadow-workbench",
+                          "message": {"content": [{"type": "text", "text": "Synthetic shadow chat"}]}}).encode()
+    reply = client.post(admission, content=payload,
+                        headers={**signed("POST", admission, payload), "Content-Type": "application/json"})
+    assert reply.status_code == 202 and reply.json()["accepted"], reply.text
+    assert (reply.json()["run_id"], reply.json()["request_id"], reply.json()["session_id"]) == (
+        CHAT_RUN, CHAT_REQUEST, CHAT_SESSION,
+    )
+    target = SSE + "?session_id=" + CHAT_SESSION
+
+    def read_feed(after):
+        url = PROXY + CHAT_FEED + f"?run_id={CHAT_RUN}&request_id={CHAT_REQUEST}&after_ephemeral_sequence={after}"
+        result = client.get(url, headers=signed("GET", url))
+        assert result.status_code == 200, result.text
+        view = result.json()
+        assert view["connector_id"] == "backend_api" and view["session_id"] == CHAT_SESSION
+        return view["ephemeral_events"], view["durable_events"]
+
+    with client.stream("GET", target, headers=signed("GET", target)) as stream:
+        assert stream.status_code == 200 and stream.headers["Content-Type"].startswith("text/event-stream")
+        frames = (json.loads(line[6:]) for line in stream.iter_lines() if line.startswith("data: "))
+        first = next(frames)
+        assert first == {"session_id": CHAT_SESSION, "kind": "run.activity", "seq": 1}
+        increments, terminal = read_feed(0)
+        assert [item["content_blocks"][0]["text"] for item in increments] == [CHAT_PARTS[0]] and terminal == []
+        release = PROXY + CHAT_TAIL
+        client.patch(release, headers=signed("PATCH", release)).raise_for_status()
+        timeline = [first, *frames]
+    assert [notice["seq"] for notice in timeline] == [1, 2, 3]
+    tail, terminal = read_feed(increments[-1]["sequence"])
+    increments += tail
+    assert [item["sequence"] for item in increments] == [1, 2]
+    assert [item["content_blocks"][0]["text"] for item in increments] == list(CHAT_PARTS)
+    assert all(item["request_id"] == CHAT_REQUEST and item["run_id"] == CHAT_RUN for item in increments)
+    assert terminal == [{"sequence": 1, "kind": "run.completed", "state": "completed", "text": "".join(CHAT_PARTS)}]
+    return {"notices": timeline, "increments": increments, "terminal": terminal}
+
+
+async def capture_websocket(url):
+    # FastAPI's Remote gateway exposes this path as HTTP today. A future
+    # WebSocket route may negotiate instead; record both wire outcomes.
+    target = SSE
+    endpoint = url.replace("http://", "ws://", 1) + target
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4), trust_env=False) as client:
+        try:
+            async with client.ws_connect(endpoint, headers=signed("GET", target),
+                                         timeout=aiohttp.ClientWSTimeout(ws_receive=3, ws_close=2)) as stream:
+                message = await stream.receive()
+                if message.type == aiohttp.WSMsgType.BINARY:
+                    frame = b64encode(message.data).decode()
+                elif message.type in {aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.CLOSE}:
+                    frame = message.data
+                else:
+                    raise AssertionError(f"unexpected first WebSocket frame: {message.type}")
+                await stream.close()
+                return {"handshake": 101, "first_frame": [message.type.name, frame], "close": stream.close_code}
+        except aiohttp.WSServerHandshakeError as error:
+            return {"handshake": error.status, "first_frame": None, "close": None}
 
 
 def capture(url, state):
@@ -240,7 +367,8 @@ def capture(url, state):
         assert events == ["data: resume=", "data: done"], events
         return {"health": health, "bad_signature": denied, "signed_binary": good_body, "replay": replay,
                 "pair_status": pair_status, "missing_bearer": denied_attachment, "paired_attachment": attachment_meta, "signed_status": status_payload,
-                "sse": events, "speech_bytes": spoken.content, "call_route": call_route}
+                "sse": events, "speech_bytes": spoken.content, "call_route": call_route, "streaming_chat": capture_chat(client),
+                "websocket": asyncio.run(capture_websocket(url))}
 
 
 def measure(direct, shadow):
@@ -302,7 +430,7 @@ def run(binary, scratch, lan_ip):
         root = Path(directory)
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("HASHI_")}
         env["HASHI_REMOTE_SHARED_TOKEN"] = TOKEN
-        env["PYTHONPATH"] = os.pathsep.join(site.getsitepackages())
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [*site.getsitepackages(), env.get("PYTHONPATH")]))
         env["NO_PROXY"] = "localhost,127.0.0.1"
 
         def start_python(label, manual_pairing=False):
@@ -325,7 +453,7 @@ def run(binary, scratch, lan_ip):
         if lan_ip:
             _, lan_owner = start_python("lan-owner", manual_pairing=True)
             lan = lan_probe(binary, root, env, lan_owner, lan_ip)
-        print(json.dumps({"matched": list(direct_contract), "lan": lan, "health_requests_per_endpoint": 120,
+        print(json.dumps({"matched": list(direct_contract), "websocket": direct_contract["websocket"], "lan": lan, "health_requests_per_endpoint": 120,
                           "direct_python": {**direct_latency, **process_mib(direct_pid)},
                           "go_shadow": {**shadow_latency, **process_mib(shadow_pid)},
                           "shadow_python_owner": process_mib(owner_pid)}, indent=2))

@@ -21,15 +21,17 @@ testdata/capture_health.py 使用当前 Python 源生成 testdata/python_health.
 C04 混合契约设置 HASHI_EXCHANGE_TEST_PYTHON 指向安装了 HASHI 与 pytest 依赖的解释器。Go 测试通过 TLS 回环运行并使用本次测试临时 SQLite；不发送真实 Agent 消息。C05 先使用 go build -trimpath -ldflags "-X main.fixtureRelease=<版本>" 分别构建 g1.exe、g2.exe、g3.exe、bad.exe，再运行 testdata/upgrade_contract.py，参数 --binaries、--node、--scratch 分别指向候选目录、Node 可执行文件及隔离临时根。
 ## P2-A 影子流量
 
-使用 Windows Go 构建隔离产物后，运行 testdata/shadow_parity.py --go-binary <Go可执行文件> --scratch <隔离临时目录>。脚本启动两套各自有独立状态的 Python Remote 和一个 Go 进程，把同一合成用例分别发往 Python 直连和 Go 监听。Python 两端使用现有真实 Remote 路由及测试用 Backend API，完全独立于现有运行中的服务。指定 --lan-ip <本机私有测试IPv4> 可附加 HTTPS LAN 验收，使用临时证书和独立的手动配对上游。依赖现有 Remote Python 环境、httpx 和 cryptography。
+使用 Windows Go 构建隔离产物后，运行 testdata/shadow_parity.py --go-binary <Go可执行文件> --scratch <隔离临时目录>。脚本启动两套各自有独立状态的 Python Remote 和一个 Go 进程，把同一合成用例分别发往 Python 直连和 Go 监听。Python 两端使用现有真实 Remote 路由及测试用 Backend API，完全独立于现有运行中的服务。指定 --lan-ip <本机私有测试IPv4> 可附加 HTTPS LAN 验收，使用临时证书和独立的手动配对上游。依赖现有 Remote Python 环境中的 aiohttp、httpx、cryptography，以及支持 websockets-sansio 的 Uvicorn 和 websockets。
 
 影子监听的默认绑定是 127.0.0.1 随机端口。可显式指定 -shadow-listen、-shadow-tls-cert 和 -shadow-tls-key。LAN 绑定前检查上游能区分本机与转发来源，并检查上游关闭 LAN 免认证和自动配对。Go 从连接取得转发来源。影子监听收到停机信号后先拒绝新请求，给在途 HTTP 留出短暂结算窗口，随后取消长 SSE 和升级连接；Python 上游由自己的进程管理器控制。
 
 | 隔离验证 | 实测 |
 |---|---|
-| 真实 Python Remote 直连与经 Go 的 HTTP/SSE | 11 组结果逐项相符，覆盖 HMAC 签名和重放、二进制请求、签名回执、配对及附件写盘、语音字节、通话路由与 SSE 首段在尾段释放前送达。两条路径的现有 Python 网关均未把 Last-Event-ID 传给 Backend API。 |
+| 真实 Python Remote 直连与经 Go 的 HTTP/SSE | 13 组结果逐项相符，覆盖 HMAC 签名和重放、二进制请求、签名回执、配对及附件写盘、语音字节、通话路由与 SSE 首段在尾段释放前送达。两条路径的现有 Python 网关均未把 Last-Event-ID 传给 Backend API。 |
 | TLS LAN | 拒绝明文绑定，校验证书，拒绝伪造回环来源，正确签名得到可信视图，未批准配对保持 pending。使用实际私有地址的同机连接和合成的上游本地地址集合。 |
-| Go WebSocket 与停机 | 真实 WebSocket 二进制帧和子协议透传，已接纳 HTTP 完成后关闭升级连接两端，超出停机窗口的 SSE 被取消。WebSocket 使用合成上游。 |
+| Go WebSocket 与停机 | 真实 WebSocket 二进制帧和子协议透传，已接纳 HTTP 完成后关闭升级连接两端，超出停机窗口的 SSE 被取消。WebSocket 正向透传使用合成上游。以同一客户端请求 Python Remote 与 Go 影子的实际 WebSocket 升级时，当前 Python 基准两条路径均返回 403。 |
 | 预热后的 120 次 /health 样本 | Python 直连 0.7325 ms 中位、0.9405 ms p95、70.72 MiB 工作集。Go 路径 0.8960 ms 中位、1.2191 ms p95，Go 14.11 MiB 加 Python 上游 70.73 MiB 工作集。两端各预热 20 次；结果是影子转发开销。 |
 
 现有 Go 原型仍需要原生接管配对、运行态与完整路由所有权，并以真实 chat、语音、通话及 WebSocket 上游验证端到端契约。影子路径的测量范围为合成状态上的传输等价。
+
+聊天影子回归通过真实 Remote 路由提交合成 Run，经 SSE 通知读取答复 feed。脚本读到首增量后才释放后续答复，核对两个增量的顺序、请求身份和完成态。Backend API 使用可控夹具。
