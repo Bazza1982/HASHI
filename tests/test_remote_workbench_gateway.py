@@ -457,6 +457,37 @@ def test_gateway_proxy_clamps_and_ignores_bad_budget_declarations(
         assert _admin_command_call(client, token, declared=bad).status_code == 200
         assert captured["timeout"] is None, bad
 
+    # A large but sane declaration still reaches the ceiling rather than being
+    # thrown away by the length guard.
+    captured.clear()
+    assert _admin_command_call(client, token, declared="9999999999").status_code == 200
+    assert captured["timeout"] == remote_server._WORKBENCH_GATEWAY_MAX_TIMEOUT_SECONDS
+
+
+def test_a_malformed_budget_header_falls_back_instead_of_raising():
+    """A digit that is not ASCII, or an absurdly long run, must not reach int().
+
+    "\u00b2" passes str.isdigit() but int() refuses it, and 4000 digits trip
+    CPython's int-string limit. Both arrive on a real HTTP/1.1 header (latin-1),
+    so the parser itself has to fall back rather than raise inside the hop.
+    """
+
+    header = remote_server._WORKBENCH_GATEWAY_BUDGET_HEADER
+    for raw in ("\u00b2", "9" * 4000, "\u0661\u0662\u0663"):
+        timeout = remote_server._workbench_gateway_declared_timeout(
+            method="POST",
+            api_path="admin/command",
+            request_headers={header: raw},
+        )
+        assert timeout is None, raw[:8]
+
+    # The same parser still honours a well-formed declaration.
+    assert remote_server._workbench_gateway_declared_timeout(
+        method="POST",
+        api_path="admin/command",
+        request_headers={header: "120000"},
+    ) == 120.0
+
 
 def test_gateway_proxy_ignores_a_declaration_on_routes_it_does_not_pace(
     tmp_path, monkeypatch

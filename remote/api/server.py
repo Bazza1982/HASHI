@@ -2477,7 +2477,11 @@ def _workbench_gateway_declared_timeout(
     if str(api_path or "").strip().strip("/") != "admin/command":
         return None
     raw = str((request_headers or {}).get(_WORKBENCH_GATEWAY_BUDGET_HEADER) or "").strip()
-    if not raw.isdigit():
+    # isdigit() accepts non-ASCII digits such as the superscript "\u00b2", which
+    # int() then refuses, and an absurdly long run of digits trips CPython's
+    # int-string limit. Stay on bounded ASCII decimals so a malformed header
+    # falls back to the route's own budget instead of raising inside the hop.
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 12:
         return None
     milliseconds = int(raw)
     if milliseconds <= 0:
