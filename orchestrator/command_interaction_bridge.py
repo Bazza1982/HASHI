@@ -468,8 +468,19 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
                             if original_send is not None:
                                 runtime._send_text = original_send
                             session.finish()
-                result = await perform_action(store, binding, payload, capture, actor_id=actor,
-                                              authorize=lambda cmd: _allowed(runtime, cmd), invoke=invoke)
+                from orchestrator.native_command_scope import (
+                    native_command_surface,
+                )
+
+                # The verified button callback acts for the same authenticated
+                # caller that opened the menu, so the native command surface
+                # marker has to cover it as well; otherwise native guards see the
+                # placeholder actor 0 and silently return (ok, nothing happened).
+                with native_command_surface():
+                    result = await perform_action(
+                        store, binding, payload, capture, actor_id=actor,
+                        authorize=lambda cmd: _allowed(runtime, cmd), invoke=invoke,
+                    )
                 result["refresh_required"] = before != _refresh_signature(runtime)
                 if typed_invocations:
                     result["command_invocation"] = typed_invocations[0]
