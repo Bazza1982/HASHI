@@ -30,13 +30,16 @@ def _observe(
     details: dict | None = None,
     output: str = "queued",
     tool_name: str = "video_status",
+    tool_profile: str = "generic",
+    is_error: bool = False,
 ):
     return controller.observe(
         tool_name=tool_name,
         arguments={"job": "render-1"},
         output=output,
         details=details or {},
-        is_error=False,
+        is_error=is_error,
+        tool_profile=tool_profile,
     )
 
 
@@ -180,6 +183,13 @@ class _Fail:
     """Marker: the provider call answers unsuccessfully."""
 
 
+class _FailedReply:
+    """Marker: the call answers unsuccessfully after costing money."""
+
+    def __init__(self, cost: float = 0.0) -> None:
+        self.cost = cost
+
+
 class _Registry:
     """Minimal stand-in for _CognitiveControlToolRegistry in the settle path."""
 
@@ -223,6 +233,16 @@ class _Backend:
                 cost_usd=0.0,
                 tool_call_count=0,
             )
+        if isinstance(answer, _FailedReply):
+            return SimpleNamespace(
+                is_success=False,
+                text="",
+                usage=None,
+                cost_usd=answer.cost,
+                tool_call_count=0,
+            )
+        if isinstance(answer, SimpleNamespace):
+            return answer
         if isinstance(answer, tuple):
             text, cost = answer
         else:
@@ -359,8 +379,17 @@ async def test_a_correction_that_raises_never_leaks_the_first_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_report_that_still_carries_markup_falls_back_to_the_template() -> None:
-    backend = _Backend([_Fail, '<tool_call>{"name":"video_status"}</tool_call>'])
+async def test_a_report_that_still_calls_a_tool_falls_back_to_the_template() -> None:
+    reported = SimpleNamespace(
+        is_success=True,
+        text='<tool_call>{"name":"video_status"}</tool_call>',
+        usage=SimpleNamespace(input_tokens=1, output_tokens=1, thinking_tokens=0),
+        cost_usd=0.0,
+        tool_call_count=1,
+        tool_loop_count=0,
+        tool_calls=[{"name": "video_status"}],
+    )
+    backend = _Backend([_Fail, reported])
     registry = _Registry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
     provider = _provider()
 
@@ -459,3 +488,125 @@ async def test_a_paused_stage_never_reports_an_unconfirmed_completion() -> None:
     assert "disposition" not in data
     assert data["cognitive_decision_required"] is True
     assert data["note"] == "kept"
+
+
+def test_a_real_poll_profile_still_earns_its_reminder() -> None:
+    """A production poll profile is a repeat; the wait window decides, not the name."""
+
+    controller = StageCognitiveController(stage="outcome", goal="wait for 8 clips")
+
+    for _ in range(3):
+        _observe(
+            controller,
+            details={"status": "running"},
+            output="running",
+            tool_name="background_job_status",
+            tool_profile="poll",
+        )
+
+    assert controller.awaiting_decision is False
+    assert "HASHI_COGNITIVE_REMINDER" in controller.take_soft_reminder()
+
+
+def test_a_failed_result_never_extends_the_wait_window() -> None:
+    """A failed call is not a progressing job, whatever its body quotes."""
+
+    controller = StageCognitiveController(stage="outcome", goal="wait for 8 clips")
+
+    for _ in range(3):
+        controller.observe(
+            tool_name="http_request",
+            arguments={"url": "http://127.0.0.1/status"},
+            output="cached status: running",
+            details={"status": "error"},
+            is_error=True,
+            tool_profile="poll",
+        )
+
+    assert controller.awaiting_decision is True
+    assert controller.take_soft_reminder() == ""
+
+
+def test_a_result_that_declares_its_own_status_ignores_a_cached_body() -> None:
+    """`status: done` wins over an old `status: running` quoted in the body."""
+
+    controller = StageCognitiveController(stage="outcome", goal="finish")
+
+    for _ in range(3):
+        _observe(
+            controller,
+            details={"status": "done"},
+            output="cached status: running",
+            tool_name="http_request",
+        )
+
+    assert controller.awaiting_decision is True
+
+
+@pytest.mark.asyncio
+async def test_a_committed_decision_with_a_failed_follow_up_never_returns_raw_text() -> None:
+    """P1: the decision tool succeeded, then the same call failed.
+
+    The controller commits the decision and reports the stage as completed. The
+    stage must still return the controller's own report, not the first raw text,
+    and the failed call's cost must reach the ledger.
+    """
+
+    backend = _Backend(
+        [
+            _FailedReply(cost=0.03),
+            ("Plain language report about the paused step.", 0.02),
+        ]
+    )
+    # First completion asks for a correction; the second reports the decision
+    # already committed (no further verdict), so only the recovered flag can
+    # keep the raw text away from the user.
+    registry = _Registry(["CORRECTION_REQUIRED", ""])
+    provider = _provider()
+
+    response, text, settled = await HashiStageProvider._settle_cognitive_completion(
+        provider,
+        backend=backend,
+        stage_prompt="stage prompt",
+        generation_kwargs={},
+        request=_request(),
+        profile=_profile(),
+        response=_first_response(RAW_MARKUP, cost=0.01),
+        registry=registry,
+    )
+
+    assert settled is True
+    assert text == "Plain language report about the paused step."
+    assert "<tool_call" not in (text or "")
+
+    kinds = [item["recovery_kind"] for item in provider.line_items]
+    assert kinds.count("cognitive_correction") == 1
+    assert round(provider.cost_usd, 2) == 0.06
+
+
+@pytest.mark.asyncio
+async def test_a_report_that_mentions_the_tool_syntax_is_still_delivered() -> None:
+    """No content-level blocking: mentioning the tool syntax is still a report."""
+
+    backend = _Backend(
+        [
+            "Correction acknowledged.",
+            ("Call hashi_cognitive_decision with <tool_call> only when stuck.", 0.02),
+        ]
+    )
+    registry = _Registry(["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"])
+    provider = _provider()
+
+    _, text, settled = await HashiStageProvider._settle_cognitive_completion(
+        provider,
+        backend=backend,
+        stage_prompt="stage prompt",
+        generation_kwargs={},
+        request=_request(),
+        profile=_profile(),
+        response=_first_response(RAW_MARKUP),
+        registry=registry,
+    )
+
+    assert settled is True
+    assert text is not None and "hashi_cognitive_decision" in text

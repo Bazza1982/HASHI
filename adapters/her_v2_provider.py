@@ -307,7 +307,6 @@ def _normalise_backend_text(value: Any) -> str:
     return str(value)
 
 
-_TOOL_MARKUP_RE = re.compile(r"<tool_call|hashi_cognitive_decision", re.I)
 _TERMINAL_CLAIM_TOKENS = frozenset(
     {
         "completed",
@@ -5451,6 +5450,7 @@ class HashiStageProvider(StageProvider):
         """
 
         self._account_stage_response(response)
+        recovered = True
         verdict = registry.note_provider_completion()
         if verdict == "CORRECTION_REQUIRED":
             correction = registry.correction_instruction()
@@ -5467,6 +5467,13 @@ class HashiStageProvider(StageProvider):
                 )
                 if replayed is not None:
                     response = replayed
+                else:
+                    # The replay failed, raised or came back unusable. The
+                    # decision it was asked for may already be committed, in
+                    # which case the controller reports the stage as completed
+                    # and the first unstructured text would be handed to the
+                    # user. Force the controller's own report instead.
+                    recovered = False
                 # The correction was attempted either way: a replay that failed,
                 # raised or came back without a decision must never fall back to
                 # the first unstructured text, so the boundary is settled again.
@@ -5476,7 +5483,7 @@ class HashiStageProvider(StageProvider):
         # Only the boundary we just escalated to replaces the model output.  A
         # legitimate FINALIZE decision also leaves the controller in the
         # final-response mode, and there the model's own answer is correct.
-        if verdict == "FINAL_RESPONSE_REQUIRED":
+        if verdict == "FINAL_RESPONSE_REQUIRED" or not recovered:
             report = await self._cognitive_plain_report(
                 backend=backend,
                 stage_prompt=stage_prompt,
@@ -5542,8 +5549,10 @@ class HashiStageProvider(StageProvider):
             raise
         except Exception:
             return None
-        if replayed is None or not getattr(replayed, "is_success", False):
+        if replayed is None:
             return None
+        # A call that failed still cost money; its receipt is the only record of
+        # that usage, so account it before deciding whether the content is used.
         self._account_stage_response(
             replayed,
             request=request,
@@ -5551,6 +5560,8 @@ class HashiStageProvider(StageProvider):
             phase_suffix=suffix,
             recovery_kind=recovery_kind,
         )
+        if not getattr(replayed, "is_success", False):
+            return None
         return replayed
 
     async def _cognitive_plain_report(
@@ -5582,7 +5593,12 @@ class HashiStageProvider(StageProvider):
         if reported is None:
             return None
         text = _normalise_backend_text(getattr(reported, "text", "") or "")
-        if not text or _TOOL_MARKUP_RE.search(text):
+        if not text:
+            return None
+        # Judge the reply structurally: the boundary already withdrew the
+        # tools, so any tool call here means the model kept calling one.  Text
+        # that merely mentions the tool syntax is still a valid report.
+        if getattr(reported, "tool_calls", None):
             return None
         return text
 

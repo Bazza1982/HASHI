@@ -119,7 +119,12 @@ def _active_wait_in_body(output: str) -> str:
     return ""
 
 
-def _reports_active_wait(details: Mapping[str, Any] | None, output: str = "") -> bool:
+def _reports_active_wait(
+    details: Mapping[str, Any] | None,
+    output: str = "",
+    *,
+    is_error: bool = False,
+) -> bool:
     """True when a tool result describes an external job still progressing.
 
     Production tools disagree about where the job status lives: some put it in
@@ -127,19 +132,32 @@ def _reports_active_wait(details: Mapping[str, Any] | None, output: str = "") ->
     write it into the result body (``{"status": "running"}``, ``state: sampling``).
     A wait that is not recognised loses its reminder and takes the hard
     boundary, so every shape a real tool result uses is read here.
+
+    Two results must never count as a wait: a failed call (the job is not
+    progressing, the call is), and a result whose own status field is present
+    but is not a wait token (its body may quote an older state, e.g. a cached
+    ``status: running`` inside an error payload).
     """
 
+    if is_error:
+        return False
+    declared = False
     if isinstance(details, Mapping):
         if details.get("active_external_wait") is True:
             return True
         for key in _ACTIVE_WAIT_KEYS:
-            if _wait_token(details.get(key)):
-                return True
+            value = details.get(key)
+            if isinstance(value, str) and value.strip():
+                declared = True
+                if _wait_token(value):
+                    return True
         for value in details.values():
             if isinstance(value, Mapping):
                 for key in _ACTIVE_WAIT_KEYS:
                     if _wait_token(value.get(key)):
                         return True
+    if declared:
+        return False
     return bool(_active_wait_in_body(output))
 
 
@@ -378,7 +396,9 @@ class StageCognitiveController:
             state_changed=_state_changed(output, details),
             is_error=bool(is_error),
             progress_signature=str(progress_signature or ""),
-            active_wait=_reports_active_wait(details, output),
+            active_wait=_reports_active_wait(
+                details, output, is_error=bool(is_error)
+            ),
         )
         self._history.append(observation)
         detected = self._detect_cycle()
@@ -514,8 +534,6 @@ class StageCognitiveController:
                 tuple(item.semantic_fingerprint for item in block) for block in blocks
             )
             if any(block != semantic_blocks[0] for block in semantic_blocks[1:]):
-                continue
-            if all(item.tool_profile == "poll" for item in suffix):
                 continue
             if any(item.state_changed is True for item in suffix):
                 continue
