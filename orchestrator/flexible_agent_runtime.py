@@ -551,6 +551,20 @@ class FlexibleAgentRuntime:
             return False
         from orchestrator.telegram_actor_scope import scoped_access_enabled
 
+        # No owner configured: the owner/scoped assertions do not apply to the
+        # placeholder actor, but only for the authenticated native (Workbench)
+        # command entry and only for the exact integer 0. 0.0, booleans and any
+        # call that did not come from that entry keep the previous rejection.
+        if (
+            type(user_id) is int
+            and user_id == 0
+            and not getattr(self.global_config, "authorized_id", None)
+        ):
+            from orchestrator.native_command_scope import on_native_command_surface
+
+            if on_native_command_surface():
+                return True
+
         if scoped_access_enabled(self):
             from orchestrator.telegram_actor_scope import runtime_snapshot
 
