@@ -722,3 +722,63 @@ async def test_the_report_call_is_tool_free_even_when_a_revision_reopened_them()
     assert seen[-1] == (True, False)
     # Outside the report the registry still hands the tools back.
     assert registry.get_tool_definitions() == [{"name": "probe_a"}]
+
+
+def test_the_report_brief_names_what_the_stage_already_did() -> None:
+    """The report may cite what ran, which job is watched and why it paused."""
+
+    controller = StageCognitiveController(stage="tool", goal="render the clip")
+    _observe(controller, details={"status": "running"}, tool_profile="poll")
+    # The polling window is what the brief summarises as a watched job.
+    controller._wait_windows["render-1"] = 3
+
+    brief = controller.report_brief()
+
+    assert "- stage: tool" in brief
+    assert "recent tool results" in brief
+    assert "video_status (poll)" in brief
+    assert "jobs still being watched: render-1" in brief
+
+
+async def test_the_report_request_carries_this_stage_progress() -> None:
+    """A tool-free report is a fresh call, so the stage facts must be in it."""
+
+    class _BriefRegistry(_Registry):
+        def __init__(self, verdicts: list[str], brief: str) -> None:
+            super().__init__(verdicts)
+            self._brief = brief
+
+        def report_brief(self) -> str:
+            return self._brief
+
+    registry = _BriefRegistry(
+        ["CORRECTION_REQUIRED", "FINAL_RESPONSE_REQUIRED"],
+        "- jobs still being watched: render-1",
+    )
+    prompts: list[str] = []
+
+    class _RecordingBackend(_Backend):
+        async def generate_response(self, prompt, identity, **kwargs):
+            prompts.append(prompt)
+            return await super().generate_response(prompt, identity, **kwargs)
+
+    backend = _RecordingBackend(
+        ["I will just talk.", _report("Still rendering the clip.")]
+    )
+    provider = _provider()
+
+    _, text, settled = await HashiStageProvider._settle_cognitive_completion(
+        provider,
+        backend=backend,
+        stage_prompt="stage prompt",
+        generation_kwargs={},
+        request=_request(),
+        profile=_profile(),
+        response=_first_response(RAW_MARKUP),
+        registry=registry,
+    )
+
+    assert settled is True
+    assert text == "Still rendering the clip."
+    assert "jobs still being watched: render-1" in prompts[-1]
+    assert "JSON object" in prompts[-1]

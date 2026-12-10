@@ -1765,6 +1765,11 @@ class _CognitiveControlToolRegistry:
 
         self._report_only = bool(value)
 
+    def report_brief(self) -> str:
+        """This stage's recorded progress, for the tool-free report."""
+
+        return self.controller.report_brief()
+
     def final_response_instruction(self) -> str:
         return self.controller.final_response_instruction()
 
@@ -5660,6 +5665,10 @@ class HashiStageProvider(StageProvider):
         instruction = instruction() if callable(instruction) else ""
         if not instruction:
             return None
+        brief = getattr(registry, "report_brief", None)
+        brief = brief() if callable(brief) else ""
+        if brief:
+            instruction = instruction + "\n\n" + brief
         instruction = instruction + "\n\n" + _COGNITIVE_REPORT_CONTRACT
         # The report must be tool-free on every entry path.  A REVISE_DIRECTION
         # revision (or a committed decision) can leave the live registry with

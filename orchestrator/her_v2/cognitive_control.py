@@ -878,6 +878,45 @@ class StageCognitiveController:
         )
         return "\n".join(lines)
 
+    def report_brief(self) -> str:
+        """Facts this stage already established, for the tool-free report.
+
+        The boundary report is a fresh call: without this it only sees the
+        original stage prompt and cannot say what finished, what is still
+        running, or why the stage paused.
+        """
+
+        lines = [
+            f"- stage: {self.stage}",
+            f"- mode: {self.mode}",
+            f"- decision: {self._last_decision or 'none yet'}",
+            f"- tool calls observed: {len(self._history)}",
+        ]
+        for label, value in (
+            ("revised direction", getattr(self, "_revised_direction", "")),
+            ("expected change", getattr(self, "_expected_change", "")),
+            ("stop condition", getattr(self, "_stop_condition", "")),
+        ):
+            text = str(value or "").strip()
+            if text:
+                lines.append(f"- {label}: {text[:200]}")
+        if self._wait_windows:
+            lines.append(
+                "- jobs still being watched: "
+                + ", ".join(sorted(self._wait_windows)[:4])
+            )
+        recent = tuple(self._history)[-6:]
+        if recent:
+            lines.append("- recent tool results:")
+            for item in recent:
+                state = (
+                    "error"
+                    if item.is_error
+                    else ("waiting" if item.active_wait else "ok")
+                )
+                lines.append(f"  - {item.tool_name} ({item.tool_profile}): {state}")
+        return "\n".join(lines)
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "version": COGNITIVE_CONTROL_VERSION,
