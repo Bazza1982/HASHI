@@ -13,6 +13,21 @@ from tools import release_update
 from tests.test_release_update import _git, _source_repository
 
 
+@pytest.fixture(autouse=True)
+def _stub_cold_start_gate(monkeypatch):
+    """Cold-start preflight is verified in test_deploy_cold_start_*.py; these tests use synthetic TEST instances."""
+    monkeypatch.setattr(
+        release_update,
+        "_cold_start_gate",
+        lambda _root, commit, *, instance_id=None, trigger="cli:deploy": {
+            "ok": True,
+            "commit": commit,
+            "instance_id": instance_id or "TEST",
+            "trigger": trigger,
+        },
+    )
+
+
 @pytest.mark.parametrize("command", ["update", "deploy"])
 def test_source_preparation_has_an_explicit_cli_mode(command):
     argv = ["--instance", "alpha", command, "--confirm", "alpha"]
