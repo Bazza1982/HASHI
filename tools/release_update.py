@@ -1520,11 +1520,123 @@ def _cold_start_handoff(
     if not evidence:
         return argv, environment
     handoff = os.urandom(16).hex()
+    home = str(environment.get("BRIDGE_HOME") or "").strip()
+    if home:
+        _record_cold_start_handoff(
+            Path(home), handoff,
+            commit=str(evidence.get("commit") or ""),
+            instance=str(environment.get("HASHI_INSTANCE_ID") or ""),
+        )
     receipt = {**evidence, "handoff": handoff, "previous_commit": previous_commit}
     return [
         *argv, "--trigger", str(trigger),
         "--cold-start-evidence", json.dumps(receipt, ensure_ascii=False, sort_keys=True),
     ], {**environment, HANDOFF_ENV: handoff}
+
+
+HANDOFF_DIRNAME = "cold-start-handoff"
+
+
+def _git_line(code_root: Path, arguments: Sequence[str]) -> str | None:
+    """One line of ``git`` output, or None when the query itself failed."""
+    completed = subprocess.run(
+        ["git", "-C", str(code_root), *arguments],
+        capture_output=True, text=True,
+    )
+    if completed.returncode != 0:
+        return None
+    return (completed.stdout or "").rstrip("\n")
+
+
+def _handoff_record_path(home: Path, nonce: str) -> Path:
+    return Path(home) / HANDOFF_DIRNAME / f"handoff-{nonce}.json"
+
+
+def _record_cold_start_handoff(
+    home: Path, nonce: str, *, commit: str, instance: str,
+) -> None:
+    """Leave the record that lets the child prove where its receipt came from.
+
+    A matching nonce only shows that two inputs agree.  The record names the
+    coordinator's own process and lives in the release home only this account
+    can write, so a caller that pastes JSON into argv cannot produce one.
+    """
+    path = _handoff_record_path(home, nonce)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    record = {
+        "nonce": nonce,
+        "commit": str(commit or ""),
+        "instance": str(instance or ""),
+        "coordinator_pid": os.getpid(),
+        "created_at": time.time(),
+    }
+    payload = json.dumps(record, ensure_ascii=False, sort_keys=True)
+    if os.name == "nt":
+        path.write_text(payload, encoding="utf-8")
+    else:
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+
+
+def _consume_cold_start_handoff(
+    payload: Mapping[str, Any], *, home: Path | None, commit: str,
+    instance_id: str | None, refuse: Callable[..., None],
+) -> None:
+    """Require a record this coordinator wrote, not just a matching string."""
+    nonce = str(payload.get("handoff") or "").strip()
+    handed = str(os.environ.get(HANDOFF_ENV) or "").strip()
+    if not nonce or not handed or not hmac.compare_digest(nonce, handed):
+        refuse(
+            "cold_start_evidence_untrusted",
+            "the cold-start evidence was not handed down by the coordinator"
+            " that ran the gate",
+        )
+    if home is None:
+        refuse(
+            "cold_start_evidence_untrusted",
+            "the cold-start evidence cannot be tied to a release home",
+        )
+    path = _handoff_record_path(home, nonce)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        refuse(
+            "cold_start_evidence_untrusted",
+            "the handoff record this receipt names is missing",
+        )
+    if not isinstance(record, dict) or str(record.get("nonce") or "") != nonce:
+        refuse(
+            "cold_start_evidence_untrusted",
+            "the handoff record does not match the receipt it came with",
+        )
+    if (
+        str(record.get("commit") or "") != str(commit or "")
+        or str(record.get("instance") or "") != str(instance_id or "")
+    ):
+        refuse(
+            "cold_start_evidence_stale",
+            "the handoff record was written for another deployment",
+            recorded_commit=str(record.get("commit") or ""),
+            expected_commit=str(commit or ""),
+        )
+    created = record.get("created_at")
+    # The record is the channel: it only exists in the release home this
+    # account can write, it names the deployment, and it is consumed once.  A
+    # receipt replayed from an earlier deployment finds nothing to consume.
+    if not isinstance(created, (int, float)) or (time.time() - created) > 600:
+        refuse(
+            "cold_start_evidence_untrusted",
+            "the handoff record was not written for this deployment",
+        )
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def _verify_release_source(root: Path, home: Path, instance_id: str, runtime_command: Sequence[str]) -> None:
@@ -2052,7 +2164,10 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _restore_checkout(code_root: Path | None, commit: str) -> bool:
+def _restore_checkout(
+    code_root: Path | None, commit: str, *,
+    switched_to: str | None = None, blocked: dict[str, Any] | None = None,
+) -> bool:
     """Put the checkout back on the commit the gate was locked against.
 
     A receipt can stop matching between the coordinator's gate and this
@@ -2061,7 +2176,32 @@ def _restore_checkout(code_root: Path | None, commit: str) -> bool:
     instance boots from a version nobody qualified.
     """
     previous = str(commit or "").strip()
+    if blocked is None:
+        blocked = {}
     if code_root is None or not previous:
+        blocked["reason"] = "no_previous_commit"
+        return False
+    head = _git_line(code_root, ["rev-parse", "HEAD"])
+    if head is None:
+        blocked["reason"] = "checkout_unreadable"
+        return False
+    if switched_to and head != str(switched_to).strip():
+        # Another deployment (or a person) owns this checkout now.  Rewinding
+        # it would fight whoever moved it, so the tree is left where it is.
+        blocked["reason"] = "checkout_moved"
+        blocked["head"] = head
+        return False
+    if head == previous:
+        return True
+    dirty = _git_line(code_root, ["status", "--porcelain"])
+    if dirty is None:
+        blocked["reason"] = "checkout_unreadable"
+        return False
+    if dirty.strip():
+        # A hard reset would delete work written after the switch.  Keep the
+        # edits and report the tree as unrestored instead of destroying them.
+        blocked["reason"] = "worktree_dirty"
+        blocked["paths"] = dirty.splitlines()[:10]
         return False
     completed = subprocess.run(
         ["git", "-C", str(code_root), "reset", "--hard", previous],
@@ -2072,7 +2212,7 @@ def _restore_checkout(code_root: Path | None, commit: str) -> bool:
 
 def _reuse_cold_start_evidence(
     raw: str, *, commit: str, instance_id: str | None,
-    code_root: Path | None = None,
+    code_root: Path | None = None, home: Path | None = None,
 ) -> dict[str, Any]:
     """Accept the receipt a coordinator locked before the source moved.
 
@@ -2119,14 +2259,9 @@ def _reuse_cold_start_evidence(
             recorded_instance=str(payload.get("instance") or ""),
             expected_instance=str(instance_id or ""),
         )
-    token = str(payload.get("handoff") or "").strip()
-    handed = str(os.environ.get(HANDOFF_ENV) or "").strip()
-    if not token or not handed or not hmac.compare_digest(token, handed):
-        refuse(
-            "cold_start_evidence_untrusted",
-            "the cold-start evidence was not handed down by the coordinator"
-            " that ran the gate",
-        )
+    _consume_cold_start_handoff(
+        payload, home=home, commit=commit, instance_id=instance_id, refuse=refuse,
+    )
     recorded_root = str(payload.get("runtime_data_root") or "").strip()
     core = payload.get("core") if isinstance(payload.get("core"), dict) else {}
     functions = (
@@ -2162,7 +2297,10 @@ def _reuse_cold_start_evidence(
             }
     if drift is not None:
         previous = str(payload.get("previous_commit") or "").strip()
-        restored = _restore_checkout(code_root, previous)
+        blocked: dict[str, Any] = {}
+        restored = _restore_checkout(
+            code_root, previous, switched_to=commit, blocked=blocked,
+        )
         refuse(
             "cold_start_evidence_stale",
             "the cold-start evidence was locked for another runtime directory",
@@ -2170,6 +2308,7 @@ def _reuse_cold_start_evidence(
             expected_root=str(expected_root) if expected_root is not None else "",
             previous_commit=previous,
             restored=restored,
+            restore_blocked=blocked or None,
             cause=drift.get("error"),
         )
     evidence = dict(payload)
@@ -2193,6 +2332,11 @@ def _preflight_for(args: argparse.Namespace) -> dict[str, Any]:
         return _reuse_cold_start_evidence(
             supplied, commit=str(args.expected_commit), instance_id=instance_id,
             code_root=Path(args.code_root),
+            home=Path(str(
+                getattr(args, "release_home", None)
+                or getattr(args, "bridge_home", None)
+                or ".",
+            )).expanduser(),
         )
     return require_cold_start_preflight(
         Path(args.code_root), args.expected_commit,

@@ -200,3 +200,17 @@ invocation still runs its own gate.
 - A receipt that stops matching after the switch performs
   `git reset --hard <previous_commit>` and reports `restored` in the refusal
   details, instead of leaving the candidate deployed for the next boot.
+
+## Trusted handoff (round 6)
+
+The nonce a coordinator hands down now travels with a record it writes into the
+release home: nonce, commit, instance, and when it was written.  The child
+requires that record, checks it against the commit and instance it is deploying,
+refuses anything older than ten minutes, and deletes it, so a receipt cannot be
+replayed by another deployment and a caller that only pastes JSON into argv
+cannot skip the gate.  Both entries share the mechanism.
+
+When a receipt turns out to be stale, the checkout is only rewound while this
+deployment still owns it: another owner moving HEAD, or a worktree that gained
+edits after the switch, blocks the rewind and is reported instead of destroying
+the work.

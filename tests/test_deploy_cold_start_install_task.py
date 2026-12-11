@@ -13,7 +13,9 @@ Review findings this file answers:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -178,6 +180,23 @@ def test_the_functions_probe_reports_why_it_could_not_answer(tmp_path):
     assert "unavailable" in probe["error"]
 
 
+def _write_handoff_record(home, nonce, *, commit, instance):
+    """Write the record the coordinator leaves next to the receipt it hands down."""
+    directory = Path(home) / "cold-start-handoff"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"handoff-{nonce}.json").write_text(
+        json.dumps({
+            "nonce": nonce,
+            "commit": commit,
+            "instance": instance,
+            "coordinator_pid": os.getpid(),
+            "created_at": time.time(),
+        }),
+        encoding="utf-8",
+    )
+    return Path(home)
+
+
 def _stage_entry(monkeypatch, tmp_path, trigger, evidence=None):
     """Drive the stage subcommand with the gate and receipt stubbed out."""
     from tools import release_update
@@ -218,6 +237,10 @@ def _stage_entry(monkeypatch, tmp_path, trigger, evidence=None):
         evidence.setdefault("core", {"python": "core-python"})
         evidence.setdefault("functions", {"command": ["functions-python"]})
         monkeypatch.setenv(release_update.HANDOFF_ENV, str(evidence["handoff"]))
+        _write_handoff_record(
+            tmp_path / "home", str(evidence["handoff"]),
+            commit=str(evidence.get("commit") or ""), instance="HASHI4",
+        )
 
     exit_code = release_update.main([
         "stage",
@@ -370,6 +393,9 @@ def test_a_receipt_missing_a_gate_field_is_refused(tmp_path, monkeypatch):
     with pytest.raises(release_update.ReleaseUpdateError) as caught:
         release_update._reuse_cold_start_evidence(
             json.dumps(receipt), commit="a" * 40, instance_id="HASHI4",
+            home=_write_handoff_record(
+                tmp_path / "home", "token", commit="a" * 40, instance="HASHI4",
+            ),
         )
     assert caught.value.phase == "cold_start_evidence_invalid"
     assert "runtime_data_root" in caught.value.details["missing"]
@@ -397,6 +423,9 @@ def test_a_stale_receipt_puts_the_checkout_back(tmp_path, monkeypatch):
         release_update._reuse_cold_start_evidence(
             json.dumps(receipt), commit=_second, instance_id="HASHI4",
             code_root=repo,
+            home=_write_handoff_record(
+                tmp_path / "home", "token", commit=_second, instance="HASHI4",
+            ),
         )
     assert caught.value.phase == "cold_start_evidence_stale"
     assert caught.value.details["restored"] is True
