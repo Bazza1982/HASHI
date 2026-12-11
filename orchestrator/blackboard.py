@@ -607,6 +607,23 @@ def deep_link(instance: str, blackboard_id: str) -> str:
     """Relative deep link. A hard-coded host would be wrong for every Remote."""
     return f"/blackboard/{instance}/{blackboard_id}"
 
+
+LINK_FALLBACK_TITLE = "Open Blackboard"
+
+
+def markdown_link(title: Any, url: str) -> str:
+    """Ready-to-send ``[label](url)`` for the answering agent.
+
+    The link stays relative on purpose: a caller that prepends ``127.0.0.1`` or
+    ``localhost`` builds an address that only resolves on the answering machine.
+    """
+    label = " ".join(str(title or "").split()) or LINK_FALLBACK_TITLE
+    for char in ("\\", "[", "]"):
+        label = label.replace(char, "\\" + char)
+    target = url.replace("(", "%28").replace(")", "%29").replace(" ", "%20")
+    return f"[{label}]({target})"
+
+
 class BlackboardTts:
     """Reuse the shared TTS platform, then fall back to local CPU Kokoro.
 
@@ -1081,15 +1098,16 @@ class BlackboardApi:
             )
         except BlackboardError as exc:
             return self.error_response(exc)
+        url = deep_link(
+            str(record.get("instance") or self.instance), record["blackboard_id"]
+        )
         return web.json_response(
             {
                 "ok": True,
                 "blackboard_id": record["blackboard_id"],
                 "version": record["version"],
-                "url": deep_link(
-                    str(record.get("instance") or self.instance),
-                    record["blackboard_id"],
-                ),
+                "url": url,
+                "markdown_link": markdown_link(record.get("title"), url),
             },
             status=201,
         )
@@ -1323,11 +1341,13 @@ def show(
         libraries=arguments.get("libraries"),
         narration=arguments.get("narration"),
     )
+    url = deep_link(str(record["instance"]), record["blackboard_id"])
     return {
         "ok": True,
         "blackboard_id": record["blackboard_id"],
         "version": record["version"],
-        "url": deep_link(str(record["instance"]), record["blackboard_id"]),
+        "url": url,
+        "markdown_link": markdown_link(record.get("title"), url),
     }
 
 
@@ -1361,6 +1381,7 @@ def update(
     payload["url"] = deep_link(
         str(record.get("instance") or ""), record["blackboard_id"]
     )
+    payload["markdown_link"] = markdown_link(record.get("title"), payload["url"])
     return payload
 
 
@@ -1406,6 +1427,7 @@ __all__ = [
     "deep_link",
     "execute_tool",
     "instance_name",
+    "markdown_link",
     "observe",
     "register_routes",
     "show",
