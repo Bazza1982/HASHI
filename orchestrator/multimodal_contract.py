@@ -18,6 +18,7 @@ import re
 import stat
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from orchestrator.endpoint_identity import endpoint_scope, scope_from_config
 from typing import Any, Iterable, Mapping, Sequence
 
 
@@ -241,6 +242,117 @@ def _normalise_modality(value: Any) -> str:
         "file": "document",
     }
     return aliases.get(modality, modality)
+
+
+# Input modalities an upstream capability endpoint reported for one model
+# (Hashi Compute `/v1/model-capabilities`). An explicit `agents.json` (or
+# verified-registry) declaration is resolved first and always wins; this is only
+# consulted when configuration did not decide, so old nodes that report no
+# modalities keep the previous fail-closed behaviour.
+HASHI_DYNAMIC_INPUT_CAPABILITIES: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+
+def _normalise_endpoint_scope(value: Any) -> str:
+    """Normalise the endpoint a capability record belongs to."""
+
+    # Shared with the adapter that writes these records: same URL rule,
+    # same path prefix, so a record and its lookup always meet.
+    return endpoint_scope(value)
+
+
+def _config_endpoint_scope(
+    config: Mapping[str, Any] | None, provider: str = ""
+) -> str:
+    """Endpoint of the caller, used to scope a lookup.
+
+    *provider* supplies the default endpoint when the caller's row names no
+    URL, so the lookup meets the record written for that same default.
+    """
+
+    return scope_from_config(config, engine=provider)
+
+
+def record_discovered_input_capability(
+    provider: str,
+    model: str,
+    *,
+    endpoint: str | None = None,
+    input_modalities: Sequence[str] = ("text",),
+    input_transports: Mapping[str, Sequence[str]] | None = None,
+    modality_status: Mapping[str, str] | None = None,
+) -> bool:
+    """Remember a modality an upstream reports; True when the entry changed.
+
+    Records are scoped to the endpoint that reported them, so two Compute
+    endpoints serving the same model name never share a vision/effort view,
+    and a later explicit withdrawal (``unsupported``) replaces the earlier
+    record for that endpoint instead of leaving it in force.
+    """
+
+    key = (
+        _normalise_provider(provider),
+        str(model or "").strip().casefold(),
+        _normalise_endpoint_scope(endpoint),
+    )
+    if not key[1]:
+        return False
+    modalities = tuple(
+        dict.fromkeys(
+            _normalise_modality(item)
+            for item in input_modalities
+            if str(item or "").strip()
+        )
+    )
+    transports = {
+        _normalise_modality(name): tuple(str(value) for value in values)
+        for name, values in (input_transports or {}).items()
+        if values
+    }
+    status = {
+        _normalise_modality(name): str(value)
+        for name, value in (modality_status or {}).items()
+    }
+    entry = {
+        "input_modalities": modalities or ("text",),
+        "input_transports": transports,
+        "modality_status": status,
+    }
+    if HASHI_DYNAMIC_INPUT_CAPABILITIES.get(key) == entry:
+        return False
+    HASHI_DYNAMIC_INPUT_CAPABILITIES[key] = entry
+    return True
+
+
+def _discovered_input_capability(
+    provider: str,
+    model: str,
+    config: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Discovered record for this provider/model, scoped to its endpoint."""
+
+    scope = _config_endpoint_scope(config, provider)
+    exact = HASHI_DYNAMIC_INPUT_CAPABILITIES.get((provider, model, scope))
+    if exact is not None:
+        return exact
+    matches = [
+        entry
+        for (candidate_provider, candidate_model, _scope), entry
+        in HASHI_DYNAMIC_INPUT_CAPABILITIES.items()
+        if candidate_provider == provider and candidate_model == model
+    ]
+    if not matches:
+        return None
+    if scope:
+        # The caller names an endpoint but nothing was reported for it: an
+        # unscoped legacy record is the only admissible fallback.
+        legacy = HASHI_DYNAMIC_INPUT_CAPABILITIES.get((provider, model, ""))
+        return legacy
+    distinct = {repr(sorted(entry.items())) for entry in matches}
+    if len(distinct) > 1:
+        # Two endpoints disagree and the caller cannot tell which one it is:
+        # refuse to guess (fails closed, exactly like an unknown model).
+        return None
+    return matches[0]
 
 
 def _normalise_output_modality(value: Any) -> str:
@@ -999,6 +1111,23 @@ def resolve_input_capability(
                 _intersect_adapter_transports(explicit),
                 privacy_override,
             )
+    discovered = _discovered_input_capability(
+        normalized_provider, normalized_model, config
+    )
+    if discovered is not None:
+        return _apply_privacy_override(
+            _intersect_adapter_transports(
+                InputCapability(
+                    provider=normalized_provider,
+                    model=normalized_model,
+                    input_modalities=frozenset(discovered["input_modalities"]),
+                    input_transports=dict(discovered["input_transports"]),
+                    modality_status=dict(discovered["modality_status"]),
+                    source="dynamic_hashi_compute",
+                )
+            ),
+            privacy_override,
+        )
     dynamic: InputCapability | None = None
     if capability_cache_path is not None:
         try:

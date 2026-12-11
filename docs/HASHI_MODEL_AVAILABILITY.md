@@ -41,6 +41,13 @@ live/offline metadata derive from `runtime_effort_options`. Direct Engine
 selection never expands this nested policy into an Engine grant. Reusing the
 created Agent as a template retains the sanitized policy.
 
+For HLI, live effort choices and the value saved during a Provider switch
+resolve through the configuration used to open that Provider's adapter.
+Discovered ladders belong to the endpoint that reported them. Explicit
+Provider or endpoint policies apply to that selection, and a lookup with
+multiple possible endpoints uses qualified defaults when it lacks an exact
+ladder.
+
 Shared HERV3 catalogue choices derive from
 `global.her_providers.providers.<provider>`. Register verified exact-model
 `model_efforts` there when the Provider has no qualified reasoning baseline.

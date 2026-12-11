@@ -11,9 +11,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 from adapters.openrouter_api import OpenRouterAdapter
+from orchestrator.endpoint_identity import chat_completions_url
 from orchestrator.pcm import load_pcm_document
 
 _RESERVED_PAYLOAD_FIELDS = frozenset(
@@ -27,25 +27,10 @@ _RESERVED_HEADER_NAMES = frozenset(
 def normalize_chat_completions_url(value: object) -> str:
     """Validate a base URL and resolve its chat-completions endpoint."""
 
-    raw = str(value or "").strip()
-    if not raw:
-        raise ValueError(
-            "openai-compatible-api requires base_url or chat_completions_url"
-        )
-    parsed = urlsplit(raw)
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("openai-compatible-api endpoint must be a plain HTTP(S) URL")
-    path = parsed.path.rstrip("/")
-    if not path.endswith("/chat/completions"):
-        path = f"{path}/chat/completions"
-    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+    # Capability records, lookups and the transport itself must name an
+    # endpoint the same way, path prefix included; one rule lives in
+    # orchestrator.endpoint_identity.
+    return chat_completions_url(value)
 
 
 class OpenAICompatibleAdapter(OpenRouterAdapter):

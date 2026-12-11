@@ -20,9 +20,12 @@ from adapters.openai_compatible_api import (
     normalize_chat_completions_url,
 )
 from adapters.openrouter_api import OpenRouterAdapter
+from orchestrator.endpoint_identity import DEFAULT_CHAT_COMPLETIONS_URLS
 
 
-DEFAULT_HLI_URL = "http://127.0.0.1:19446/v1/chat/completions"
+# Same default the capability lookups resolve, so a record and its lookup meet
+# even when the row names no URL. See orchestrator.endpoint_identity.
+DEFAULT_HLI_URL = DEFAULT_CHAT_COMPLETIONS_URLS["hli-api"]
 
 HASHI_COMPACTION_CAPABILITIES = {
     "prompt_isolation": True,
@@ -495,6 +498,42 @@ class HLIAdapter(OpenAICompatibleAdapter):
             await self._observe_model_context()
         return initialized
 
+    def _record_hli_input_capabilities(self, model: str, row: Any) -> None:
+        """Sync the modalities/efforts Compute reported for this model.
+
+        Best effort and switch-free: an endpoint that reports neither leaves the
+        previous behaviour byte-identical, and an explicit agents.json
+        declaration is still resolved first.
+        """
+
+        if not isinstance(row, Mapping):
+            return
+        from orchestrator.multimodal_contract import record_discovered_input_capability
+        from orchestrator.runtime_effort_options import record_discovered_model_efforts
+
+        modalities = row.get("modalities")
+        inputs = modalities.get("input") if isinstance(modalities, Mapping) else None
+        image = str((inputs or {}).get("image") or "").strip().casefold() if isinstance(inputs, Mapping) else ""
+        image_reported = image in {"supported", "unsupported", "unknown", "negotiated"}
+        if image_reported:
+            # Record the declared status, including an explicit withdrawal:
+            # `unsupported`/`unknown` replaces this endpoint's earlier record so
+            # a stale `supported` can never keep native vision switched on.
+            supported = image == "supported"
+            record_discovered_input_capability(
+                "hli-api",
+                model,
+                endpoint=self._endpoint,
+                input_modalities=("text", "image") if supported else ("text",),
+                input_transports={"image": ("data_url",)} if supported else {},
+                modality_status={"image": image},
+            )
+        efforts = row.get("reasoning_efforts")
+        if isinstance(efforts, (list, tuple)) and efforts:
+            record_discovered_model_efforts(
+                "hli-api", model, efforts, endpoint=self._endpoint
+            )
+
     async def _observe_model_context(self):
         """Optional best-effort metadata, never a preflight authorization step.
 
@@ -507,9 +546,9 @@ class HLIAdapter(OpenAICompatibleAdapter):
         local_caps = extras.get("model_capabilities")
         local = (local_caps.get(model, {})
                  if isinstance(local_caps, Mapping) else {})
-        if isinstance(local, Mapping) and local.get("context_window_tokens"):
-            # Explicit per-model capacity: discovery never overrides it.
-            return
+        explicit_window = bool(
+            isinstance(local, Mapping) and local.get("context_window_tokens")
+        )
         parsed = urlsplit(self._endpoint)
         if not parsed.path.endswith("/v1/chat/completions"):
             return
@@ -536,6 +575,12 @@ class HLIAdapter(OpenAICompatibleAdapter):
             row = response.json().get("model", {})
             if row.get("id") != model:
                 self._hli_capacity_probes[key] = (now, False)
+                return
+            self._record_hli_input_capabilities(model, row)
+            if explicit_window:
+                # An explicit window keeps its value, but vision and effort
+                # discovery still runs: they are independent capabilities.
+                self._hli_capacity_probes[key] = (now, True)
                 return
             context = row.get("context")
             if not isinstance(context, Mapping):

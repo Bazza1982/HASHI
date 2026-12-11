@@ -3169,12 +3169,7 @@ class FlexibleAgentRuntime:
                         "model": target.model,
                         "models": list(option.get("models") or []) if option else [],
                         "effort": effort,
-                        "efforts": get_available_efforts(
-                            target.provider,
-                            target.model,
-                            allowed_backends=self.config.allowed_backends,
-                            provider=True,
-                        ),
+                        "efforts": self._her_v3_efforts(target),
                     }
                 )
                 provider_id = str(getattr(target, "provider_id", "") or "").strip()
@@ -10425,15 +10420,19 @@ class FlexibleAgentRuntime:
     def _get_available_efforts(self) -> list[str]:
         return self._get_available_efforts_for(self.config.active_backend, self.get_current_model())
 
+    def _her_v3_efforts(self, target: Any) -> list[str]:
+        resolved = getattr(self.backend_manager, "get_her_v3_available_efforts", None)
+        if callable(resolved):
+            return resolved(target)
+        return get_available_efforts(
+            target.provider, target.model, allowed_backends=self.config.allowed_backends,
+            provider=True, provider_id=str(getattr(target, "provider_id", "") or ""),
+        )
+
     def _get_available_efforts_for(self, engine: str, model: str | None = None) -> list[str]:
         if canonical_backend_engine(engine) == HER_V2_ENGINE:
             target = self.backend_manager.get_her_v3_target()
-            return get_available_efforts(
-                target.provider,
-                target.model,
-                allowed_backends=self.config.allowed_backends,
-                provider=True,
-            )
+            return self._her_v3_efforts(target)
         return get_available_efforts(engine, model, allowed_backends=self.config.allowed_backends)
 
     def _get_backend_cfg(

@@ -92,6 +92,7 @@ from orchestrator.privacy_levels import (
     require_herv3_provider_compatibility,
     require_level_available,
 )
+from orchestrator.endpoint_identity import scope_from_config
 from orchestrator.runtime_effort_options import (
     get_available_efforts as runtime_available_efforts, model_is_allowed,
 )
@@ -853,13 +854,33 @@ class FlexibleBackendManager:
         self._validate_her_v3_target(target)
         return target
 
+    def get_her_v3_available_efforts(self, target: HERv3ModelTarget) -> list[str]:
+        """Resolve settings and requests against the same serving Provider."""
+        engine = canonical_backend_engine(target.provider)
+        provider_id = target.provider_id or ""
+        endpoint = ""
+        if engine == "hli-api":
+            try:
+                raw, _ = self._provider_call_config(
+                    engine, target_model=target.model, provider_id=provider_id
+                )
+                config = self._build_adapter_config(
+                    engine, raw, target_model=target.model, apply_persisted_timeout=False,
+                    _permission_provider=True,
+                )
+            except ValueError:
+                pass  # The target validator owns details for unavailable Providers.
+            else:
+                endpoint = scope_from_config({"extra": config.extra}, engine=engine)
+        return runtime_available_efforts(
+            engine, target.model, allowed_backends=self.config.allowed_backends,
+            provider=True, provider_id=provider_id, endpoint=endpoint,
+        )
+
     def _supported_her_v3_effort(self, target: HERv3ModelTarget, raw: str | None) -> str:
         normalized = str(raw or "").strip().casefold()
         normalized = {"none": "off", "zero": "off"}.get(normalized, normalized)
-        choices = runtime_available_efforts(
-            target.provider, target.model,
-            allowed_backends=self.config.allowed_backends, provider=True,
-        )
+        choices = self.get_her_v3_available_efforts(target)
         if normalized in choices:
             return normalized
         main = self._her_v3_base_config().get("main") or {}

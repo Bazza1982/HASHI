@@ -7,6 +7,7 @@ observations and instance opt-ins derive views without mutating that registry.
 from collections.abc import Mapping
 
 from adapters.codex_models import native_model_catalogue
+from orchestrator.endpoint_identity import endpoint_scope, scope_from_config
 from orchestrator.flexible_backend_registry import (
     HER_V2_ENGINE,
     canonical_backend_engine,
@@ -18,6 +19,33 @@ from orchestrator.flexible_backend_registry import (
     get_provider_reasoning_efforts as registry_provider_efforts,
     normalize_effort as registry_normalize,
 )
+
+
+# Model-level reasoning efforts reported by an upstream capability endpoint
+# (Hashi Compute `/v1/model-capabilities`). A backend row's `model_efforts` still
+# wins; this registry only widens/narrows the fallback for models the config does
+# not pin, so an old node that reports no efforts keeps today's ladder.
+HASHI_DISCOVERED_MODEL_EFFORTS: dict[tuple[str, str, str], tuple[str, ...]] = {}
+
+
+def record_discovered_model_efforts(engine, model, efforts, endpoint=None) -> bool:
+    """Remember upstream model-level efforts; True when the entry changed."""
+
+    name = str(model or "").strip()
+    if not name:
+        return False
+    values = tuple(
+        dict.fromkeys(str(item).strip() for item in (efforts or ()) if str(item or "").strip())
+    )
+    if not values:
+        return False
+    # The same model ID can be served by several Compute endpoints with
+    # different ladders; the record belongs to the endpoint that served it.
+    key = (canonical_backend_engine(engine), name, endpoint_scope(endpoint))
+    if HASHI_DISCOVERED_MODEL_EFFORTS.get(key) == values:
+        return False
+    HASHI_DISCOVERED_MODEL_EFFORTS[key] = values
+    return True
 
 
 def provider_backend_rows(allowed_backends) -> list[Mapping]:
@@ -125,26 +153,104 @@ def configured_model_efforts(backend: Mapping, model: str | None) -> list[str] |
     return list(dict.fromkeys(value.strip().casefold() for value in raw))
 
 
-def get_available_efforts(engine, model=None, *, allowed_backends=(), provider=False):
+def _row_provider_identity(backend: Mapping) -> str:
+    """Provider identity of a configuration row, when the row carries one."""
+
+    for key in ("provider_id", "id", "name"):
+        value = str(backend.get(key) or "").strip()
+        if value:
+            return value.casefold()
+    raw = backend.get("her_v2")
+    if isinstance(raw, Mapping):
+        for key in ("provider_id", "id", "name"):
+            value = str(raw.get(key) or "").strip()
+            if value:
+                return value.casefold()
+        main = raw.get("main")
+        if isinstance(main, Mapping):
+            value = str(main.get("provider_id") or "").strip()
+            if value:
+                return value.casefold()
+    return ""
+
+
+def _serving_rows(
+    allowed_backends, engine: str, *, provider_id: str = "", endpoint: str = ""
+) -> list[Mapping]:
+    """Rows that serve a lookup, narrowed to the Provider it names when possible."""
+
+    rows = []
+    for backend in allowed_backends or ():
+        if not isinstance(backend, Mapping):
+            continue
+        owner = canonical_backend_engine(backend.get("engine"))
+        if owner == engine or (
+            engine == "hashi-api" and get_backend_entry(owner).get("gateway_enabled")
+        ):
+            rows.append(backend)
+    wanted = str(provider_id or "").strip().casefold()
+    if wanted:
+        picked = [row for row in rows if _row_provider_identity(row) == wanted]
+        if picked:
+            return picked
+        rows = [row for row in rows if not _row_provider_identity(row)]
+    if endpoint:
+        picked = [row for row in rows if scope_from_config(row) == endpoint]
+        if picked:
+            return picked
+        return [row for row in rows if not scope_from_config(row)]
+    return rows
+
+
+def get_available_efforts(
+    engine,
+    model=None,
+    *,
+    allowed_backends=(),
+    provider=False,
+    provider_id: str = "",
+    endpoint: str = "",
+):
     engine = canonical_backend_engine(engine)
     if provider:
         allowed_backends = provider_backend_rows(allowed_backends)
+    scope_hint = endpoint_scope(endpoint)
+    rows = _serving_rows(
+        allowed_backends, engine, provider_id=provider_id, endpoint=scope_hint
+    )
     # HERV3 uses Provider/model reasoning levels; instance opt-ins still belong
     # to the selected concrete Provider rather than the compatibility Engine ID.
     if engine != HER_V2_ENGINE:
         candidates = []
-        for backend in allowed_backends:
-            owner = canonical_backend_engine(backend.get("engine"))
-            if owner == engine or (
-                engine == "hashi-api" and get_backend_entry(owner).get("gateway_enabled")
-            ):
-                efforts = configured_model_efforts(backend, model)
-                if efforts is not None:
-                    candidates.append(efforts)
+        for backend in rows:
+            efforts = configured_model_efforts(backend, model)
+            if efforts is not None:
+                candidates.append(efforts)
         if candidates:
             if any(set(values) != set(candidates[0]) for values in candidates[1:]):
                 raise ValueError(f"conflicting model_efforts for '{model}'")
             return list(candidates[0])
+    model_key = str(model or "")
+    scopes = {scope_from_config(row, engine=engine) for row in rows} - {""}
+    scope = scope_hint or (next(iter(scopes)) if len(scopes) == 1 else "")
+    ambiguous = not scope and (len(scopes) > 1 or bool(provider_id))
+    discovered = None if ambiguous else HASHI_DISCOVERED_MODEL_EFFORTS.get((engine, model_key, scope))
+    if discovered is None and scope:
+        # A record written before endpoints were part of the key still
+        # answers, and only when this row named no endpoint of its own.
+        discovered = HASHI_DISCOVERED_MODEL_EFFORTS.get((engine, model_key, ""))
+    if discovered is None and not scope and not ambiguous:
+        # A legacy lookup with no endpoint identity may use a single observed
+        # ladder. Multiple possible endpoints must keep their own records.
+        found = {
+            values
+            for (owner, name, _endpoint), values in HASHI_DISCOVERED_MODEL_EFFORTS.items()
+            if owner == engine and name == model_key
+        }
+        if len(found) == 1:
+            discovered = next(iter(found))
+    if discovered:
+        return list(discovered)
     if engine == "codex-cli" and not provider:
         native = native_model_catalogue().get(model)
         if native is not None:
