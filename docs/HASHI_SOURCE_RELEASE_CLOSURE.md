@@ -154,3 +154,32 @@ Round 2 (review #408) tightened four things the first cut got wrong:
 * the cold-start verdict is written into the **staged** receipt too
   (`ready.json`), with `online_health` kept as its own record: a 200 or a
   successful `reboot max` never stands in for the gate.
+
+### Whose runtime directory the gate reads
+
+The gate models the logon task, so it resolves runtimes in that task's
+directory, never in one a deployment chose for itself:
+
+* `-RuntimeDataRoot` on the task wins.
+* Otherwise the account's persisted `HASHI_DATA_ROOT`
+  (`HKCU\Environment`) is read. A deployment hands its children a temporary
+  `HASHI_DATA_ROOT`; that value belongs to the deployment, not to the account,
+  so it is never treated as the task's.
+* Otherwise the profile default (`%LOCALAPPDATA%\HASHI`, `~/.local/share/hashi`)
+  is used, computed without consulting `HASHI_DATA_ROOT`.
+* A task that runs as another account and passes no root is refused
+  (`cold_start_runtime_root_unknown`) rather than guessed.
+
+A disagreement between the caller's environment and the resolved root is
+recorded as `runtime_data_root_conflict` in the receipt.
+
+### One gate per deployment
+
+A coordinator that owns the checkout gates the candidate before the source
+moves and passes the receipt to the subcommand it spawns
+(`--cold-start-evidence`, bound to the commit, the instance and the resolved
+runtime directory). The subcommand verifies that receipt instead of gating
+again: a second gate would run after the switch, where a refusal can only be
+reported as `post_change`, and its receipt would record the subcommand's
+default trigger instead of the real one. A bare `stage` or `deploy`
+invocation still runs its own gate.

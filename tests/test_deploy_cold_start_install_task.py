@@ -99,18 +99,48 @@ def test_a_foreign_task_account_without_a_root_is_refused(tmp_path, monkeypatch)
     assert caught.value.details["task_name"] == "HASHI4-User-Runtime"
 
 
-def test_this_accounts_task_may_use_the_environment(tmp_path, monkeypatch):
-    env_root = tmp_path / "env-root"
-    monkeypatch.setenv("HASHI_DATA_ROOT", str(env_root))
+def test_the_deployment_process_environment_is_never_the_accounts_root(
+    tmp_path, monkeypatch,
+):
+    """P1: a deployment's temporary HASHI_DATA_ROOT is not the account's root."""
+    from orchestrator import deploy_cold_start as dcs
+
+    caller_root = tmp_path / "caller-root"
+    profile_root = tmp_path / "profile-root"
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(caller_root))
+    monkeypatch.setenv("USERNAME", "barry")
+    monkeypatch.setattr(dcs, "profile_default_root", lambda: profile_root)
+
+    root, source, conflict = resolve_runtime_data_root(
+        None, "HASHI4",
+        query=lambda name: _task(None, identity=r"MACHINE\barry"),
+        user_environment=lambda: None,
+    )
+
+    assert root == profile_root
+    assert source == "login_task_profile_default"
+    # The caller's root disagreed with the account's, and that is reported
+    # rather than silently resolved either way.
+    assert conflict is True
+
+
+def test_the_accounts_persisted_root_outranks_the_deployment_environment(
+    tmp_path, monkeypatch,
+):
+    caller_root = tmp_path / "caller-root"
+    persisted = tmp_path / "persisted-root"
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(caller_root))
     monkeypatch.setenv("USERNAME", "barry")
 
     root, source, conflict = resolve_runtime_data_root(
-        None, "HASHI4", query=lambda name: _task(None, identity=r"MACHINE\barry"),
+        None, "HASHI4",
+        query=lambda name: _task(None, identity=r"MACHINE\barry"),
+        user_environment=lambda: str(persisted),
     )
 
-    assert root == env_root
-    assert source == "login_task_environment"
-    assert conflict is False
+    assert root == persisted
+    assert source == "login_task_user_environment"
+    assert conflict is True
 
 
 def test_the_evidence_records_both_launch_commands():
@@ -148,7 +178,7 @@ def test_the_functions_probe_reports_why_it_could_not_answer(tmp_path):
     assert "unavailable" in probe["error"]
 
 
-def _stage_entry(monkeypatch, tmp_path, trigger):
+def _stage_entry(monkeypatch, tmp_path, trigger, evidence=None):
     """Drive the stage subcommand with the gate and receipt stubbed out."""
     from tools import release_update
 
@@ -162,6 +192,7 @@ def _stage_entry(monkeypatch, tmp_path, trigger):
 
     def gate(root, commit, *, instance_id, trigger):
         seen["trigger"] = trigger
+        seen.setdefault("gate_calls", []).append(commit)
         return dict(locked)
 
     def prepare(**kwargs):
@@ -178,6 +209,8 @@ def _stage_entry(monkeypatch, tmp_path, trigger):
         "--instance-id", "HASHI4",
         "--expected-commit", "a" * 40,
         "--trigger", trigger,
+        *(["--cold-start-evidence", json.dumps(evidence)]
+          if evidence is not None else []),
     ])
     return exit_code, seen, locked
 
@@ -195,3 +228,78 @@ def test_the_stage_receipt_carries_the_evidence_locked_before_the_switch(tmp_pat
     _exit, seen, locked = _stage_entry(monkeypatch, tmp_path, "cli:stage")
 
     assert seen["evidence"] == locked
+
+
+def _coordinator_receipt(**overrides):
+    from tools import release_update
+
+    receipt = {
+        "kind": release_update.GATE_KIND,
+        "ok": True,
+        "commit": "a" * 40,
+        "instance": "HASHI4",
+        "trigger": "auto:staged",
+        "runtime_data_root": "",
+    }
+    receipt.update(overrides)
+    return receipt
+
+
+def test_a_receipt_locked_by_the_coordinator_is_verified_not_regated(
+    tmp_path, monkeypatch, capsys,
+):
+    """P1: the subcommand must not gate again after the source already moved."""
+    exit_code, seen, _locked = _stage_entry(
+        monkeypatch, tmp_path, "auto:staged",
+        evidence=_coordinator_receipt(),
+    )
+
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert exit_code == 0
+    assert payload["ok"] is True
+    assert seen.get("gate_calls", []) == []
+    assert seen["evidence"]["reused"] is True
+
+
+def test_a_receipt_for_another_commit_is_refused(tmp_path, monkeypatch, capsys):
+    exit_code, seen, _locked = _stage_entry(
+        monkeypatch, tmp_path, "auto:staged",
+        evidence=_coordinator_receipt(commit="b" * 40),
+    )
+
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert exit_code == 1
+    assert payload["phase"] == "cold_start_evidence_stale"
+    assert "evidence" not in seen
+    assert seen.get("gate_calls", []) == []
+
+
+def test_a_receipt_for_another_instance_is_refused(tmp_path, monkeypatch, capsys):
+    exit_code, _seen, _locked = _stage_entry(
+        monkeypatch, tmp_path, "auto:staged",
+        evidence=_coordinator_receipt(instance="HASHI5"),
+    )
+
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert exit_code == 1
+    assert payload["phase"] == "cold_start_evidence_stale"
+
+
+def test_a_receipt_for_another_runtime_directory_is_refused(
+    tmp_path, monkeypatch, capsys,
+):
+    from tools import release_update
+
+    monkeypatch.setattr(
+        release_update, "resolve_runtime_data_root",
+        lambda *args, **kwargs: (tmp_path / "account-root", "login_task", False),
+    )
+    exit_code, _seen, _locked = _stage_entry(
+        monkeypatch, tmp_path, "auto:staged",
+        evidence=_coordinator_receipt(runtime_data_root=str(tmp_path / "somewhere")),
+    )
+
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert exit_code == 1
+    assert payload["phase"] == "cold_start_evidence_stale"
+    assert "another runtime directory" in payload["error"]

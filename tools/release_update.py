@@ -27,7 +27,12 @@ _HEX_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _MAX_HTTP_BODY = 1024 * 1024
 
 
-from orchestrator.deploy_cold_start import ColdStartBlocked, require_cold_start_preflight
+from orchestrator.deploy_cold_start import (
+    GATE_KIND,
+    ColdStartBlocked,
+    require_cold_start_preflight,
+    resolve_runtime_data_root,
+)
 
 
 class ReleaseUpdateError(RuntimeError):
@@ -1479,11 +1484,13 @@ def _runtime_release_argv(
     api_port: int,
     expected_commit: str,
     timeout: float,
+    trigger: str | None = None,
+    cold_start_evidence: str | None = None,
 ) -> list[str]:
     # bridge_ctl.ps1 identifies Core-owned Python processes by --bridge-home.
     # This coordinator must survive the Core restart, so it uses a distinct
     # private option that the runtime controller cannot mistake for ownership.
-    return [
+    argv = [
         *runtime_command,
         "-m",
         "tools.release_update",
@@ -1501,6 +1508,11 @@ def _runtime_release_argv(
         "--timeout",
         str(int(timeout)),
     ]
+    if cold_start_evidence is not None:
+        argv += ["--cold-start-evidence", str(cold_start_evidence)]
+        if trigger:
+            argv += ["--trigger", str(trigger)]
+    return argv
 
 
 def _verify_release_source(root: Path, home: Path, instance_id: str, runtime_command: Sequence[str]) -> None:
@@ -1787,6 +1799,15 @@ def run_staged_source_release(
                     "stashed_dirty_count": source.get("stashed_dirty_count"),
                     "stashed_paths": source.get("stashed_paths"),
                 }, ensure_ascii=False, sort_keys=True)]
+            if evidence:
+                # The gate ran before the checkout moved; the subcommand
+                # verifies this receipt instead of repeating it after the
+                # source has already switched.
+                argv += [
+                    "--trigger", str(trigger),
+                    "--cold-start-evidence",
+                    json.dumps(evidence, ensure_ascii=False, sort_keys=True),
+                ]
             completed = _run(
                 argv, cwd=root, phase="stage_qualification",
                 timeout=float(timeout) + 180.0,
@@ -1931,6 +1952,11 @@ def run_source_release(
         api_port=api_port,
         expected_commit=str(source["target_commit"]),
         timeout=timeout,
+        trigger=trigger,
+        cold_start_evidence=(
+            json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+            if evidence else None
+        ),
     )
     _progress("continuing with the coordinator from the fetched commit")
     completed = _run(
@@ -2005,6 +2031,7 @@ def _parser() -> argparse.ArgumentParser:
     deploy.add_argument("--api-port", type=int, required=True)
     deploy.add_argument("--expected-commit", required=True)
     deploy.add_argument("--trigger", default=None)
+    deploy.add_argument("--cold-start-evidence", default=None)
     deploy.add_argument("--timeout", type=float, default=300.0)
     stage = commands.add_parser("stage", add_help=False)
     stage.add_argument("--code-root", type=Path, required=True)
@@ -2013,7 +2040,102 @@ def _parser() -> argparse.ArgumentParser:
     stage.add_argument("--expected-commit", required=True)
     stage.add_argument("--source-meta", default=None)
     stage.add_argument("--trigger", default=None)
+    stage.add_argument("--cold-start-evidence", default=None)
     return parser
+
+
+def _reuse_cold_start_evidence(
+    raw: str, *, commit: str, instance_id: str | None,
+) -> dict[str, Any]:
+    """Accept the receipt a coordinator locked before the source moved.
+
+    The receipt is only usable for the deployment it was locked for: same
+    commit, same instance and the runtime directory this process resolves the
+    way the logon task would.  Anything else is refused before any work, so a
+    stale receipt cannot stand in for a gate that never ran.
+    """
+
+    def refuse(code: str, message: str, **details: Any) -> None:
+        raise ReleaseUpdateError(code, message, details=dict(details))
+
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        refuse(
+            "cold_start_evidence_invalid",
+            "the cold-start evidence handed to this command is not JSON",
+            cause=str(exc),
+        )
+        raise AssertionError("unreachable")  # pragma: no cover
+    if not isinstance(payload, dict) or payload.get("kind") != GATE_KIND:
+        refuse(
+            "cold_start_evidence_invalid",
+            "the cold-start evidence handed to this command is not a gate receipt",
+        )
+    if payload.get("ok") is not True:
+        refuse(
+            "cold_start_evidence_invalid",
+            "the cold-start evidence handed to this command records a refusal",
+        )
+    recorded = str(payload.get("commit") or "")
+    if recorded.casefold() != str(commit or "").casefold():
+        refuse(
+            "cold_start_evidence_stale",
+            "the cold-start evidence was locked for a different commit",
+            recorded_commit=recorded,
+            expected_commit=str(commit or ""),
+        )
+    if str(payload.get("instance") or "") != str(instance_id or ""):
+        refuse(
+            "cold_start_evidence_stale",
+            "the cold-start evidence was locked for a different instance",
+            recorded_instance=str(payload.get("instance") or ""),
+            expected_instance=str(instance_id or ""),
+        )
+    recorded_root = str(payload.get("runtime_data_root") or "").strip()
+    try:
+        expected_root, _source, _conflict = resolve_runtime_data_root(
+            None, instance_id,
+        )
+    except ColdStartBlocked as exc:
+        raise ReleaseUpdateError(
+            "cold_start_runtime_root_unknown", str(exc),
+            details={"cause": exc.to_payload()},
+        ) from exc
+    if recorded_root and os.path.normcase(recorded_root) != os.path.normcase(
+        str(expected_root),
+    ):
+        refuse(
+            "cold_start_evidence_stale",
+            "the cold-start evidence was locked for another runtime directory",
+            recorded_root=recorded_root,
+            expected_root=str(expected_root),
+        )
+    evidence = dict(payload)
+    evidence["reused"] = True
+    return evidence
+
+
+def _preflight_for(args: argparse.Namespace) -> dict[str, Any]:
+    """Gate the candidate commit, or accept the gate a coordinator already ran.
+
+    A coordinator that owns the checkout gates the candidate before the source
+    moves and hands the receipt down.  Re-gating here would run after the
+    switch, where a refusal can only be reported as ``post_change`` and the
+    receipt would record this command's default trigger.  A bare
+    ``stage``/``deploy`` call still gates for itself.
+    """
+    instance_id = getattr(args, "instance_id", None)
+    supplied = str(getattr(args, "cold_start_evidence", None) or "").strip()
+    if supplied:
+        return _reuse_cold_start_evidence(
+            supplied, commit=str(args.expected_commit), instance_id=instance_id,
+        )
+    return require_cold_start_preflight(
+        Path(args.code_root), args.expected_commit,
+        instance_id=instance_id,
+        trigger=getattr(args, "trigger", None) or ("cli:" + str(args.command)),
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2023,12 +2145,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         # the instance registry, so a hot-update acceptance (reboot max / 200) is
         # never enough on its own.  Nothing is switched, stopped or restarted here.
         try:
-            args.cold_start_preflight = require_cold_start_preflight(
-                Path(args.code_root), args.expected_commit,
-                instance_id=getattr(args, "instance_id", None),
-                trigger=getattr(args, "trigger", None) or ("cli:" + str(args.command)),
-            )
+            args.cold_start_preflight = _preflight_for(args)
         except ColdStartBlocked as exc:
+            print(json.dumps(exc.to_payload(), ensure_ascii=False, sort_keys=True))
+            return 1
+        except ReleaseUpdateError as exc:
+            # A receipt that does not belong to this deployment is refused
+            # here, before any work is done.
             print(json.dumps(exc.to_payload(), ensure_ascii=False, sort_keys=True))
             return 1
     if args.command == "deploy":

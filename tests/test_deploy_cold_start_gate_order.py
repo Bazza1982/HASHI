@@ -318,3 +318,109 @@ def test_the_deploy_entry_gates_before_the_checkout_moves(tmp_path, isolated_roo
     assert seen == [deployed]
     assert _git(work, "rev-parse", "HEAD") == deployed
     assert _git(work, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+def _task_without_a_root() -> str:
+    """The installer's normal task: an identity, no -RuntimeDataRoot."""
+    return (
+        "<Task><Actions><Exec><Command>cmd.exe</Command>"
+        "<Arguments>/c \"\"%s\"\" -InstanceId lane3-test</Arguments>"
+        "</Exec></Actions></Task>" % (r"C:\hashi\bin\bridge_ctl.ps1",)
+    )
+
+
+def test_a_root_the_deployment_chose_never_passes_the_gate(tmp_path, monkeypatch):
+    """P1: the caller's temporary root is not the account's, so it cannot pass."""
+    from orchestrator import deploy_cold_start as dcs
+
+    repo_root, _deployed, candidate = _deployed_repo(tmp_path)
+    caller_root = tmp_path / "caller-root"
+    caller_root.mkdir()
+    profile_root = tmp_path / "profile-root"
+    profile_root.mkdir()
+    seen: list[str] = []
+
+    def resolver_only_in_the_caller(tree, **kwargs):
+        # The gate hands the resolved root to the launcher through the
+        # environment, and that is what the launcher reads.
+        current = str(os.environ.get("HASHI_DATA_ROOT") or "")
+        seen.append(current)
+        if Path(current) == caller_root:
+            return [sys.executable], {"install_id": "functions-live"}
+        raise InstanceRegistryError("no runtime is registered for this version")
+
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(caller_root))
+    monkeypatch.setattr(dcs, "profile_default_root", lambda: profile_root)
+
+    with pytest.raises(ColdStartBlocked) as caught:
+        cold_start_preflight(
+            repo_root, candidate,
+            resolver=resolver_only_in_the_caller,
+            instance_id="lane3-test",
+            task_query=lambda name: _task_without_a_root(),
+            user_environment=lambda: None,
+        )
+
+    assert caught.value.to_payload()["code"] == "cold_start_runtime_unregistered"
+    # The gate looked in the account's root, never in the caller's directory.
+    assert seen and Path(seen[0]) == profile_root
+
+
+def test_the_coordinator_hands_its_gate_to_the_subcommand(tmp_path, monkeypatch):
+    """P1: one gate per deployment, locked before the source moved."""
+    from tools import release_update
+
+    work, _deployed, candidate = _deployed_repo(tmp_path)
+    receipt = {
+        "kind": release_update.GATE_KIND,
+        "ok": True,
+        "commit": candidate,
+        "instance": "lane3-test",
+        "trigger": "auto:staged",
+        "runtime_data_root": "",
+    }
+    captured: list[list[str]] = []
+
+    monkeypatch.setattr(
+        release_update, "_cold_start_gate",
+        lambda root, commit, *, instance_id, trigger: dict(receipt),
+    )
+    monkeypatch.setattr(
+        release_update, "_verify_release_source", lambda *args, **kwargs: None,
+    )
+
+    real_run = release_update._run
+
+    def fake_run(argv, **kwargs):
+        parts = [str(part) for part in argv]
+        if "tools.release_update" in parts and "stage" in parts:
+            captured.append(parts)
+            staged = json.dumps({
+                "ok": True,
+                "state": "ready_to_reboot",
+                "target_commit": candidate,
+                "instance_id": "lane3-test",
+                "restarts_performed": False,
+                "running_verified": False,
+            })
+            return subprocess.CompletedProcess(argv, 0, staged, "")
+        # Git and the protected-core check still have to run for real.
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(release_update, "_run", fake_run)
+
+    result = release_update.run_staged_source_release(
+        code_root=work,
+        bridge_home=tmp_path / "home",
+        instance_id="lane3-test",
+        runtime_command=[sys.executable],
+        trigger="auto:staged",
+    )
+
+    assert result["ok"] is True
+    argv = captured[-1]
+    assert argv[argv.index("--trigger") + 1] == "auto:staged"
+    handed = json.loads(argv[argv.index("--cold-start-evidence") + 1])
+    assert handed["commit"] == candidate
+    assert handed["instance"] == "lane3-test"
+    assert handed["trigger"] == "auto:staged"

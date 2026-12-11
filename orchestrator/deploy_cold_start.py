@@ -236,11 +236,53 @@ def _same_root(left: Path, right: Path) -> bool:
         return os.path.normcase(str(left)) == os.path.normcase(str(right))
 
 
+def persistent_user_data_root() -> str | None:
+    """The account's persisted ``HASHI_DATA_ROOT``, or ``None``.
+
+    A logon task inherits the environment of the account it runs as, so this --
+    not the environment of whatever process happens to run a deployment -- is
+    the value its launcher would see.  Only the current account's hive can be
+    read, and that is exactly the account whose task this process may speak
+    for; anything else is refused rather than guessed.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover - Windows always ships winreg
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            value, _kind = winreg.QueryValueEx(key, "HASHI_DATA_ROOT")
+    except OSError:
+        return None
+    text = str(value or "").strip()
+    return text or None
+
+
+def profile_default_root() -> Path:
+    """The default root a launcher picks when nothing overrides it.
+
+    ``tools.instance_registry.default_data_root`` also honours
+    ``HASHI_DATA_ROOT`` from the process, which is the directory a deployment
+    sets for its own children; that is not the account's default, so the
+    profile is resolved here without consulting it.
+    """
+    if sys.platform == "win32":
+        local = str(os.environ.get("LOCALAPPDATA") or "").strip()
+        base = Path(local) if local else Path.home() / "AppData" / "Local"
+        return (base / "HASHI").resolve()
+    xdg = str(os.environ.get("XDG_DATA_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
+    return (base / "hashi").resolve()
+
+
 def resolve_runtime_data_root(
     explicit: Path | None = None,
     instance_id: str | None = None,
     *,
     query: Callable[[str], str] | None = None,
+    user_environment: Callable[[], str | None] | None = None,
 ) -> tuple[Path, str, bool]:
     """Pick the directory the boot task resolves runtimes in.
 
@@ -277,9 +319,24 @@ def resolve_runtime_data_root(
                 " directory it resolves runtimes in cannot be proven from this process",
                 details={"task_name": task.get("task_name"), "identity": identity},
             )
-        if environment:
-            return Path(environment), "login_task_environment", False
-        return default_data_root(), "login_task_default", False
+        # The task passes no -RuntimeDataRoot, so its launcher resolves the
+        # root of the account it runs as.  This process's HASHI_DATA_ROOT is
+        # a directory the caller chose -- a deployment hands its children a
+        # temporary one -- so it is never treated as the task's: only the
+        # account's persisted value counts, and the profile default when the
+        # account sets none.  A disagreement is still reported.
+        account_root = (user_environment or persistent_user_data_root)()
+        if account_root:
+            persisted = Path(account_root)
+            conflict = bool(environment) and not _same_root(
+                persisted, Path(environment),
+            )
+            return persisted, "login_task_user_environment", conflict
+        profile_root = profile_default_root()
+        conflict = bool(environment) and not _same_root(
+            profile_root, Path(environment),
+        )
+        return profile_root, "login_task_profile_default", conflict
     if environment:
         return Path(environment), "environment", False
     return default_data_root(), "default", False
@@ -294,6 +351,7 @@ def cold_start_preflight(
     keep_tree: bool = False,
     instance_id: str | None = None,
     task_query: Callable[[str], str] | None = None,
+    user_environment: Callable[[], str | None] | None = None,
     trigger: str = DEFAULT_TRIGGER,
     actor: str | None = None,
     online_health: dict[str, Any] | None = None,
@@ -306,6 +364,7 @@ def cold_start_preflight(
     resolved = candidate_commit(code_root, commit)
     data_root, root_source, root_conflict = resolve_runtime_data_root(
         data_root, instance_id, query=task_query,
+        user_environment=user_environment,
     )
     holder = Path(tempfile.mkdtemp(prefix="hashi-coldstart-"))
     tree = holder / "candidate"
@@ -331,6 +390,7 @@ def cold_start_preflight(
         evidence = _evidence(
             resolved, version, (command, runtime), interpreter,
             trigger=trigger, actor=actor, data_root=data_root,
+            instance_id=instance_id,
             root_source=root_source, root_conflict=root_conflict,
             online_health=online_health, functions=_functions_selection(runtime, tree),
         )
@@ -440,6 +500,7 @@ def _evidence(
     data_root: Path | None = None,
     root_source: str = "",
     root_conflict: bool = False,
+    instance_id: str | None = None,
     online_health: dict[str, Any] | None = None,
     functions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -461,6 +522,7 @@ def _evidence(
         "kind": GATE_KIND,
         "ok": True,
         "commit": commit,
+        "instance": str(instance_id or ""),
         "version": version,
         "core": {
             "python": str(interpreter),
