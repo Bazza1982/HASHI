@@ -17,8 +17,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import getpass
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +30,7 @@ from typing import Any, Callable
 
 PRODUCTION_EXIT_RUNTIME = 78
 GATE_KIND = "cold_start_preflight"
+DEFAULT_TRIGGER = "cli:deploy"
 
 _BLOCKED = {
     "cold_start_commit_missing": "the candidate commit could not be resolved in the source checkout",
@@ -109,7 +112,97 @@ def _installation_id(runtime: Any) -> str:
             value = runtime.get(key)
             if value:
                 return str(value)
+        return str(runtime)[:200]
+    if isinstance(runtime, (list, tuple)):
+        # The launcher hands back the Functions command itself, not a record.
+        # Keep the command verbatim in the evidence and derive a stable id from
+        # it, so a receipt identifies the installation it actually qualified.
+        parts = [str(part) for part in runtime if str(part).strip()]
+        if not parts:
+            return ""
+        digest = hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:16]
+        return "functions:" + digest
     return str(runtime)[:200] if runtime is not None else ""
+
+
+def _scheduled_task_xml(task_name: str) -> str:
+    """Read one scheduled task definition; an unreadable task is simply unknown."""
+    completed = subprocess.run(
+        ["schtasks", "/query", "/tn", task_name, "/xml"],
+        capture_output=True,
+    )
+    if completed.returncode != 0:
+        return ""
+    raw = completed.stdout or b""
+    for encoding in ("utf-16", "utf-8", "mbcs"):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return ""
+
+
+def login_task_runtime_data_root(
+    instance_id: str | None = None,
+    *,
+    query: Callable[[str], str] | None = None,
+) -> Path | None:
+    """Return the ``-RuntimeDataRoot`` the boot task passes to its launcher.
+
+    The gate has to resolve runtimes in *that* directory.  A CLI run from an
+    operator shell carries whatever ``HASHI_DATA_ROOT`` that shell has, which is
+    not necessarily the one the login task uses; resolving against the wrong
+    directory passes or blocks the wrong deployment.
+    """
+    name = "HASHI-" + str(instance_id or "").strip() + "-User-Runtime"
+    if not str(instance_id or "").strip():
+        return None
+    try:
+        xml = (query or _scheduled_task_xml)(name)
+    except Exception:
+        return None
+    if not xml:
+        return None
+    match = re.search(r'-RuntimeDataRoot\s+(?:"([^"]+)"|(\S+))', xml)
+    if match is None:
+        return None
+    value = (match.group(1) or match.group(2) or "").strip()
+    return Path(value) if value else None
+
+
+def _same_root(left: Path, right: Path) -> bool:
+    try:
+        return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(
+            str(Path(right).resolve())
+        )
+    except OSError:
+        return os.path.normcase(str(left)) == os.path.normcase(str(right))
+
+
+def resolve_runtime_data_root(
+    explicit: Path | None = None,
+    instance_id: str | None = None,
+    *,
+    query: Callable[[str], str] | None = None,
+) -> tuple[Path, str, bool]:
+    """Pick the directory the boot task resolves runtimes in.
+
+    Returns ``(root, source, conflict)``.  The login task's own configuration
+    outranks this process's environment, and a disagreement is reported rather
+    than silently resolved either way.
+    """
+    if explicit is not None:
+        return Path(explicit), "argument", False
+    from tools.instance_registry import default_data_root
+
+    task_root = login_task_runtime_data_root(instance_id, query=query)
+    environment = str(os.environ.get("HASHI_DATA_ROOT") or "").strip()
+    if task_root is not None:
+        conflict = bool(environment) and not _same_root(task_root, Path(environment))
+        return task_root, "login_task", conflict
+    if environment:
+        return Path(environment), "environment", False
+    return default_data_root(), "default", False
 
 
 def cold_start_preflight(
@@ -119,6 +212,11 @@ def cold_start_preflight(
     data_root: Path | None = None,
     resolver: Callable[..., Any] | None = None,
     keep_tree: bool = False,
+    instance_id: str | None = None,
+    task_query: Callable[[str], str] | None = None,
+    trigger: str = DEFAULT_TRIGGER,
+    actor: str | None = None,
+    online_health: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve the candidate commit the way the login task would, without switching.
 
@@ -126,6 +224,9 @@ def cold_start_preflight(
     """
     code_root = Path(code_root)
     resolved = candidate_commit(code_root, commit)
+    data_root, root_source, root_conflict = resolve_runtime_data_root(
+        data_root, instance_id, query=task_query,
+    )
     holder = Path(tempfile.mkdtemp(prefix="hashi-coldstart-"))
     tree = holder / "candidate"
     added = False
@@ -147,7 +248,12 @@ def cold_start_preflight(
                 "the login-task resolver chose " + str(interpreter) + ", which does not exist",
                 details={"version": version, "commit": resolved, "interpreter": str(interpreter)},
             )
-        evidence = _evidence(resolved, version, (command, runtime), interpreter)
+        evidence = _evidence(
+            resolved, version, (command, runtime), interpreter,
+            trigger=trigger, actor=actor, data_root=data_root,
+            root_source=root_source, root_conflict=root_conflict,
+            online_health=online_health,
+        )
         if keep_tree:
             evidence["worktree"] = str(tree)
         return evidence
@@ -199,19 +305,57 @@ def _resolve(tree: Path, *, data_root: Path | None, resolver: Callable[..., Any]
     return [str(part) for part in command], runtime
 
 
-def _evidence(commit: str, version: str, selection: Any, interpreter: Path) -> dict[str, Any]:
+def _core_installation(interpreter: Path, runtime: Any) -> str:
+    if isinstance(runtime, dict):
+        core = runtime.get("core")
+        if isinstance(core, dict):
+            for key in ("install_id", "installation_id", "id", "path"):
+                if core.get(key):
+                    return str(core[key])
+    return str(interpreter.parent)
+
+
+def _evidence(
+    commit: str,
+    version: str,
+    selection: Any,
+    interpreter: Path,
+    *,
+    trigger: str = DEFAULT_TRIGGER,
+    actor: str | None = None,
+    data_root: Path | None = None,
+    root_source: str = "",
+    root_conflict: bool = False,
+    online_health: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     command, runtime = selection
+    core_installation = _core_installation(interpreter, runtime)
+    functions_installation = _installation_id(runtime)
+    resolved_actor = (
+        str(actor or "").strip()
+        or str(os.environ.get("HASHI_DEPLOY_ACTOR") or "").strip()
+        or getpass.getuser()
+    )
     return {
         "kind": GATE_KIND,
         "ok": True,
         "commit": commit,
         "version": version,
+        "core": {"python": str(interpreter), "installation": core_installation},
+        "functions": {
+            "installation": functions_installation,
+            "command": [str(part) for part in command] if command else [],
+        },
         "core_python": str(interpreter),
-        "core_installation": str(interpreter.parent),
-        "functions_installation": _installation_id(runtime),
+        "core_installation": core_installation,
+        "functions_installation": functions_installation,
         "selection": command,
-        "actor": str(os.environ.get("HASHI_DEPLOY_ACTOR") or "").strip() or getpass.getuser(),
-        "trigger": "cli:deploy",
+        "actor": resolved_actor,
+        "trigger": str(trigger or DEFAULT_TRIGGER),
+        "runtime_data_root": str(data_root) if data_root is not None else "",
+        "runtime_data_root_source": str(root_source),
+        "runtime_data_root_conflict": bool(root_conflict),
+        "online_health": online_health if online_health is not None else {"checked": False},
         "note": "resolved with the login task's own resolver; no source was switched",
     }
 

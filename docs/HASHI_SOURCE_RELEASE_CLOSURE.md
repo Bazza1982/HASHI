@@ -134,3 +134,23 @@ anything is checked out, stopped or restarted:
 * the accepted verdict is written into the deploy receipt as `cold_start_preflight`
   (commit, version, Core interpreter/installation, Functions installation, actor, trigger)
   next to the existing online health results.
+
+Round 2 (review #408) tightened four things the first cut got wrong:
+
+* the gate runs **inside the coordinator's deployment lock, after the candidate
+  commit is known and before anything moves** -- `fast_forward_checkout` and
+  `force_align_checkout` take a `preflight` callback, so the normal entry, the
+  force entry and the automatic upgrade all refuse while the checkout still sits
+  on the deployed commit (previously they fast-forwarded first and only the
+  child verb blocked);
+* the runtime directory is the **login task's** one: the scheduled task's
+  `-RuntimeDataRoot` is read from the task definition and outranks this process's
+  `HASHI_DATA_ROOT`; a disagreement is recorded as
+  `runtime_data_root_conflict` instead of being resolved silently either way;
+* the evidence is structured rather than a stringified selection:
+  `core {python, installation}`, `functions {installation, command}`,
+  `runtime_data_root`, `runtime_data_root_source`, and the real `trigger`/`actor`
+  of the entry that ran the gate;
+* the cold-start verdict is written into the **staged** receipt too
+  (`ready.json`), with `online_health` kept as its own record: a 200 or a
+  successful `reboot max` never stands in for the gate.

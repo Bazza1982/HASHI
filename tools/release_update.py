@@ -17,7 +17,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 from remote.security.shared_token import load_shared_token
 from tools.remote_rescue import probe_capabilities, rescue_restart
@@ -406,6 +406,7 @@ def fast_forward_checkout(
     branch: str = "main",
     switch_to_branch: bool = True,
     expected_commit: str | None = None,
+    preflight: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Fetch one branch and advance the selected checkout by fast-forward only.
 
@@ -537,6 +538,12 @@ def fast_forward_checkout(
             },
         )
 
+    if preflight is not None:
+        # Runs inside the deployment lock, after the fetched target is known and
+        # before anything moves: a candidate that cannot cold start leaves this
+        # checkout exactly where it was.
+        preflight(target_commit)
+
     changed = target_commit != old_commit
     switched = switch_to_branch and previous_branch != selected_branch
     target_branch_commit: str | None = None
@@ -642,6 +649,7 @@ def force_align_checkout(
     *,
     remote: str = "origin",
     branch: str = "main",
+    preflight: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Explicit force: preserve local work, then check out the fetched target.
 
@@ -731,6 +739,11 @@ def force_align_checkout(
                 previous_branch=previous_branch, previous_commit=previous_commit,
             )},
         )
+
+    if preflight is not None:
+        # Force stashes and re-points the branch below; the gate runs first so a
+        # refused candidate leaves the working tree untouched.
+        preflight(target_commit)
 
     target_branch_commit = _local_branch_tip(
         root, selected_branch, phase="source_preflight"
@@ -1586,6 +1599,7 @@ def _normalize_source_meta(value: Any) -> dict[str, Any]:
 def prepare_staged_release(
     *, code_root: Path | str, bridge_home: Path | str,
     instance_id: str, expected_commit: str, source_meta: Any = None,
+    cold_start_preflight: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Qualify committed source and persist a receipt; never activate it."""
     from datetime import datetime
@@ -1638,6 +1652,7 @@ def prepare_staged_release(
         "forced": bool(meta.get("forced")),
         "force": meta if meta.get("forced") else {},
         "qualification": qualification, "receipt_path": str(receipt_path),
+        "cold_start_preflight": cold_start_preflight or {},
         "validated_at": datetime.now().astimezone().isoformat(),
         "next_action": "Adopt the prepared Functions with /reboot when ready, then "
                        "check /version full. Core and Remote adoption remain separate.",
@@ -1664,7 +1679,7 @@ def run_staged_source_release(
     *, code_root: Path | str, bridge_home: Path | str, instance_id: str,
     runtime_command: Sequence[str], remote: str = "origin", branch: str = "main",
     timeout: float = 300.0, force: bool = False,
-    expected_commit: str | None = None,
+    expected_commit: str | None = None, trigger: str = "cli:stage",
 ) -> dict[str, Any]:
     """Fetch, verify and prepare source without any live lifecycle adapter.
 
@@ -1690,13 +1705,22 @@ def run_staged_source_release(
             # A live automatic upgrade pins the checkout to the commit it has
             # already checked; anything else would change the candidate the
             # Kernel qualifies when it adopts that reboot.
+            evidence: dict[str, Any] = {}
+
+            def _gate(commit: str, _root: Path = root) -> None:
+                evidence.update(require_cold_start_preflight(
+                    _root, commit, instance_id=instance_id, trigger=trigger,
+                ))
+
             _refuse_pinned_checkout(root, expected_commit=expected_commit)
             if force:
-                source = force_align_checkout(root, remote=remote, branch=branch)
+                source = force_align_checkout(
+                    root, remote=remote, branch=branch, preflight=_gate,
+                )
             else:
                 source = fast_forward_checkout(
                     root, remote=remote, branch=branch,
-                    expected_commit=expected_commit,
+                    expected_commit=expected_commit, preflight=_gate,
                 )
             pinned = str(expected_commit or "").strip().casefold()
             if pinned and str(source.get("target_commit") or "").casefold() != pinned:
@@ -1844,7 +1868,16 @@ def run_source_release(
     try:
         with file_write_lock(checkout_lease.deployment_lock_file(root)):
             _refuse_pinned_checkout(root, expected_commit=None)
-            source = fast_forward_checkout(root, remote=remote, branch=branch)
+            evidence: dict[str, Any] = {}
+
+            def _gate(commit: str, _root: Path = root) -> None:
+                evidence.update(require_cold_start_preflight(
+                    _root, commit, instance_id=instance_id, trigger=trigger,
+                ))
+
+            source = fast_forward_checkout(
+                root, remote=remote, branch=branch, preflight=_gate,
+            )
     except TimeoutError as exc:
         raise ReleaseUpdateError(
             "source_deployment_busy",
@@ -1901,6 +1934,7 @@ def run_source_release(
     return {
         **child_payload,
         "source": source,
+        "cold_start_preflight": evidence,
     }
 
 
@@ -1956,7 +1990,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         # never enough on its own.  Nothing is switched, stopped or restarted here.
         try:
             args.cold_start_preflight = require_cold_start_preflight(
-                Path(args.code_root), args.expected_commit
+                Path(args.code_root), args.expected_commit,
+                instance_id=getattr(args, "instance_id", None),
+                trigger="cli:" + str(args.command),
             )
         except ColdStartBlocked as exc:
             print(json.dumps(exc.to_payload(), ensure_ascii=False, sort_keys=True))
@@ -1977,6 +2013,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 code_root=args.code_root, bridge_home=args.bridge_home,
                 instance_id=args.instance_id, expected_commit=args.expected_commit,
                 source_meta=source_meta,
+                cold_start_preflight=getattr(args, "cold_start_preflight", None),
             )
         except ReleaseUpdateError as exc:
             print(json.dumps(exc.to_payload(), ensure_ascii=False, sort_keys=True))
