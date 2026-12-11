@@ -7,6 +7,7 @@ Core, Functions, every Worker, and the independently supervised Remote process.
 from __future__ import annotations
 
 import argparse
+import hmac
 import http.client
 import json
 import os
@@ -25,6 +26,9 @@ from tools.remote_rescue import probe_capabilities, rescue_restart
 
 _HEX_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _MAX_HTTP_BODY = 1024 * 1024
+
+
+HANDOFF_ENV = "HASHI_COLD_START_HANDOFF"
 
 
 from orchestrator.deploy_cold_start import (
@@ -1799,19 +1803,29 @@ def run_staged_source_release(
                     "stashed_dirty_count": source.get("stashed_dirty_count"),
                     "stashed_paths": source.get("stashed_paths"),
                 }, ensure_ascii=False, sort_keys=True)]
+            pass_env = _release_environment(root, home, instance_id)
             if evidence:
                 # The gate ran before the checkout moved; the subcommand
                 # verifies this receipt instead of repeating it after the
-                # source has already switched.
+                # source has already switched.  The nonce travels in the
+                # environment, not in argv: a caller that only writes the JSON
+                # cannot make the subcommand skip the gate, and the receipt
+                # stays bound to the commit this switch is deploying.
+                handoff = os.urandom(16).hex()
+                evidence = dict(evidence)
+                evidence["handoff"] = handoff
+                evidence["previous_commit"] = str(source.get("old_commit") or "")
                 argv += [
                     "--trigger", str(trigger),
                     "--cold-start-evidence",
                     json.dumps(evidence, ensure_ascii=False, sort_keys=True),
                 ]
+                pass_env = dict(pass_env)
+                pass_env[HANDOFF_ENV] = handoff
             completed = _run(
                 argv, cwd=root, phase="stage_qualification",
                 timeout=float(timeout) + 180.0,
-                env=_release_environment(root, home, instance_id), check=False,
+                env=pass_env, check=False,
                 stderr=None,
             )
             try:
@@ -2044,8 +2058,27 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _restore_checkout(code_root: Path | None, commit: str) -> bool:
+    """Put the checkout back on the commit the gate was locked against.
+
+    A receipt can stop matching between the coordinator's gate and this
+    process -- the logon task's definition may change in between.  The switch
+    has to be undone while the deployment still owns it, otherwise the
+    instance boots from a version nobody qualified.
+    """
+    previous = str(commit or "").strip()
+    if code_root is None or not previous:
+        return False
+    completed = subprocess.run(
+        ["git", "-C", str(code_root), "reset", "--hard", previous],
+        capture_output=True, text=True,
+    )
+    return completed.returncode == 0
+
+
 def _reuse_cold_start_evidence(
     raw: str, *, commit: str, instance_id: str | None,
+    code_root: Path | None = None,
 ) -> dict[str, Any]:
     """Accept the receipt a coordinator locked before the source moved.
 
@@ -2092,26 +2125,61 @@ def _reuse_cold_start_evidence(
             recorded_instance=str(payload.get("instance") or ""),
             expected_instance=str(instance_id or ""),
         )
+    token = str(payload.get("handoff") or "").strip()
+    handed = str(os.environ.get(HANDOFF_ENV) or "").strip()
+    if not token or not handed or not hmac.compare_digest(token, handed):
+        refuse(
+            "cold_start_evidence_untrusted",
+            "the cold-start evidence was not handed down by the coordinator"
+            " that ran the gate",
+        )
     recorded_root = str(payload.get("runtime_data_root") or "").strip()
+    core = payload.get("core") if isinstance(payload.get("core"), dict) else {}
+    functions = (
+        payload.get("functions")
+        if isinstance(payload.get("functions"), dict) else {}
+    )
+    missing = [
+        name for name, value in (
+            ("runtime_data_root", recorded_root),
+            ("core.python", str(core.get("python") or "").strip()),
+            ("functions.command", str(functions.get("command") or "").strip()),
+        ) if not value
+    ]
+    if missing:
+        refuse(
+            "cold_start_evidence_invalid",
+            "the cold-start evidence is missing the fields a real gate records",
+            missing=missing,
+        )
+    expected_root: Path | None = None
+    drift: dict[str, Any] | None = None
     try:
         expected_root, _source, _conflict = resolve_runtime_data_root(
             None, instance_id,
         )
     except ColdStartBlocked as exc:
-        raise ReleaseUpdateError(
-            "cold_start_runtime_root_unknown", str(exc),
-            details={"cause": exc.to_payload()},
-        ) from exc
-    if recorded_root and os.path.normcase(recorded_root) != os.path.normcase(
-        str(expected_root),
-    ):
+        drift = {"error": exc.to_payload()}
+    else:
+        if os.path.normcase(recorded_root) != os.path.normcase(str(expected_root)):
+            drift = {
+                "recorded_root": recorded_root,
+                "expected_root": str(expected_root),
+            }
+    if drift is not None:
+        previous = str(payload.get("previous_commit") or "").strip()
+        restored = _restore_checkout(code_root, previous)
         refuse(
             "cold_start_evidence_stale",
             "the cold-start evidence was locked for another runtime directory",
             recorded_root=recorded_root,
-            expected_root=str(expected_root),
+            expected_root=str(expected_root) if expected_root is not None else "",
+            previous_commit=previous,
+            restored=restored,
+            cause=drift.get("error"),
         )
     evidence = dict(payload)
+    evidence.pop("handoff", None)
     evidence["reused"] = True
     return evidence
 
@@ -2130,6 +2198,7 @@ def _preflight_for(args: argparse.Namespace) -> dict[str, Any]:
     if supplied:
         return _reuse_cold_start_evidence(
             supplied, commit=str(args.expected_commit), instance_id=instance_id,
+            code_root=Path(args.code_root),
         )
     return require_cold_start_preflight(
         Path(args.code_root), args.expected_commit,

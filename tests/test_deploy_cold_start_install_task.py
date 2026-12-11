@@ -202,6 +202,23 @@ def _stage_entry(monkeypatch, tmp_path, trigger, evidence=None):
     monkeypatch.setattr(release_update, "require_cold_start_preflight", gate)
     monkeypatch.setattr(release_update, "prepare_staged_release", prepare)
 
+    root = tmp_path / "runtime-root"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setattr(
+        release_update, "resolve_runtime_data_root",
+        lambda *args, **kwargs: (root, "login_task", False),
+    )
+    if evidence is not None:
+        # A coordinator hands the receipt down together with the nonce it
+        # carries in the environment; only that pair proves the gate ran.
+        evidence = dict(evidence)
+        evidence["handoff"] = evidence.get("handoff") or "handoff-token"
+        if not evidence.get("runtime_data_root"):
+            evidence["runtime_data_root"] = str(root)
+        evidence.setdefault("core", {"python": "core-python"})
+        evidence.setdefault("functions", {"command": ["functions-python"]})
+        monkeypatch.setenv(release_update.HANDOFF_ENV, str(evidence["handoff"]))
+
     exit_code = release_update.main([
         "stage",
         "--code-root", str(repo),
@@ -303,3 +320,118 @@ def test_a_receipt_for_another_runtime_directory_is_refused(
     assert exit_code == 1
     assert payload["phase"] == "cold_start_evidence_stale"
     assert "another runtime directory" in payload["error"]
+
+
+def _repo_with_two_commits(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run = lambda *a: subprocess.run(
+        ["git", "-C", str(repo), *a], check=True, capture_output=True, text=True,
+    )
+    run("init", "-q")
+    run("config", "user.email", "t@example.com")
+    run("config", "user.name", "t")
+    (repo / "f.txt").write_text("one\n", encoding="utf-8")
+    run("add", "f.txt")
+    run("commit", "-qm", "one")
+    first = run("rev-parse", "HEAD").stdout.strip()
+    (repo / "f.txt").write_text("two\n", encoding="utf-8")
+    run("commit", "-qam", "two")
+    second = run("rev-parse", "HEAD").stdout.strip()
+    return repo, first, second
+
+
+def test_a_receipt_without_the_coordinator_token_is_refused(tmp_path, monkeypatch, capsys):
+    """P1: a caller that only writes the JSON cannot skip the gate."""
+    from tools import release_update
+
+    receipt = _coordinator_receipt()
+    receipt["core"] = {"python": "c:/core/python.exe"}
+    receipt["functions"] = {"command": ["c:/functions/python.exe"]}
+    monkeypatch.delenv(release_update.HANDOFF_ENV, raising=False)
+    with pytest.raises(release_update.ReleaseUpdateError) as caught:
+        release_update._reuse_cold_start_evidence(
+            json.dumps(receipt), commit="a" * 40, instance_id="HASHI4",
+        )
+    assert caught.value.phase == "cold_start_evidence_untrusted"
+
+
+def test_a_receipt_missing_a_gate_field_is_refused(tmp_path, monkeypatch):
+    """P1: an empty runtime directory used to skip the matching check."""
+    from tools import release_update
+
+    receipt = _coordinator_receipt(runtime_data_root="")
+    receipt["handoff"] = "token"
+    receipt["core"] = {"python": "c:/core/python.exe"}
+    receipt["functions"] = {"command": ["c:/functions/python.exe"]}
+    monkeypatch.setenv(release_update.HANDOFF_ENV, "token")
+    with pytest.raises(release_update.ReleaseUpdateError) as caught:
+        release_update._reuse_cold_start_evidence(
+            json.dumps(receipt), commit="a" * 40, instance_id="HASHI4",
+        )
+    assert caught.value.phase == "cold_start_evidence_invalid"
+    assert "runtime_data_root" in caught.value.details["missing"]
+
+
+def test_a_stale_receipt_puts_the_checkout_back(tmp_path, monkeypatch):
+    """P1: the refusal must not leave the candidate commit deployed."""
+    from tools import release_update
+
+    repo, first, _second = _repo_with_two_commits(tmp_path)
+    receipt = _coordinator_receipt(
+        runtime_data_root=str(tmp_path / "elsewhere"),
+        previous_commit=first,
+        handoff="token",
+        commit=_second,
+    )
+    receipt["core"] = {"python": "c:/core/python.exe"}
+    receipt["functions"] = {"command": ["c:/functions/python.exe"]}
+    monkeypatch.setenv(release_update.HANDOFF_ENV, "token")
+    monkeypatch.setattr(
+        release_update, "resolve_runtime_data_root",
+        lambda *a, **k: (tmp_path / "runtime-root", "login_task", False),
+    )
+    with pytest.raises(release_update.ReleaseUpdateError) as caught:
+        release_update._reuse_cold_start_evidence(
+            json.dumps(receipt), commit=_second, instance_id="HASHI4",
+            code_root=repo,
+        )
+    assert caught.value.phase == "cold_start_evidence_stale"
+    assert caught.value.details["restored"] is True
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert head == first
+
+def test_an_unreadable_task_never_falls_back_to_the_process_environment(
+    tmp_path, monkeypatch,
+):
+    """P1: a denied task query used to hand the gate this process's root."""
+    from orchestrator import deploy_cold_start as dcs
+
+    caller = tmp_path / "caller-root"
+    caller.mkdir()
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(caller))
+
+    def denied(name):
+        raise PermissionError("access denied")
+
+    with pytest.raises(dcs.ColdStartBlocked) as caught:
+        dcs.resolve_runtime_data_root(None, "HASHI4", query=denied)
+    assert caught.value.code == "cold_start_runtime_root_unknown"
+    assert "could not be read" in str(caught.value)
+
+
+def test_an_empty_task_xml_is_refused_not_guessed(tmp_path, monkeypatch):
+    """P1: schtasks returning nothing is not proof that the root is unknown-safe."""
+    from orchestrator import deploy_cold_start as dcs
+
+    caller = tmp_path / "caller-root"
+    caller.mkdir()
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(caller))
+    with pytest.raises(dcs.ColdStartBlocked) as caught:
+        dcs.resolve_runtime_data_root(None, "HASHI4", query=lambda name: "")
+    assert caught.value.code == "cold_start_runtime_root_unknown"

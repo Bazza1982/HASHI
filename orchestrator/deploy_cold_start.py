@@ -176,9 +176,14 @@ def login_task_definition(
     try:
         xml = (query or _scheduled_task_xml)(name)
     except Exception:
-        return {}
+        xml = ""
     if not xml:
-        return {}
+        # The task exists -- the installer registered this name -- but its
+        # definition could not be read: access denied, a failed query, empty
+        # output.  Reporting that as "no task" made the gate fall back to this
+        # process's own environment, which is exactly the guess it must not
+        # make about the directory the logon task resolves runtimes in.
+        return {"task_name": name, "task_xml": "", "unreadable": True}
     return {"task_name": name, "task_xml": xml}
 
 
@@ -301,6 +306,14 @@ def resolve_runtime_data_root(
         login_task_definition(instance_id, query=query)
         if (query is not None or sys.platform == "win32") else {}
     )
+    if task and task.get("unreadable"):
+        raise ColdStartBlocked(
+            "cold_start_runtime_root_unknown",
+            "the login task " + str(task.get("task_name") or "")
+            + " could not be read from this process, so the directory it"
+            " resolves runtimes in cannot be proven",
+            details={"task_name": task.get("task_name"), "readable": False},
+        )
     task_root = login_task_runtime_data_root(instance_id, definition=task)
     if task_root is not None:
         conflict = bool(environment) and not _same_root(task_root, Path(environment))
@@ -337,7 +350,9 @@ def resolve_runtime_data_root(
             profile_root, Path(environment),
         )
         return profile_root, "login_task_profile_default", conflict
-    if environment:
+    if sys.platform != "win32" and query is None and environment:
+        # No logon task exists to read here, so nothing can contradict the
+        # caller.  On Windows an unreadable task is refused above instead.
         return Path(environment), "environment", False
     return default_data_root(), "default", False
 
