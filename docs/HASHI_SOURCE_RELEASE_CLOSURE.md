@@ -116,3 +116,101 @@ stay in place. Packaged installs remain a separate verified release channel;
 these source commands do not convert them into Git checkouts. A source/root
 permission error is reported, without widening ordinary Agent tool permissions
 or disguising a protected write as a read.
+
+## Cold-start preflight gate (2026-12-12)
+
+A hot-update acceptance is no longer sufficient. `tools/release_update.py deploy` and
+`... stage` now run `orchestrator.deploy_cold_start.require_cold_start_preflight()` before
+anything is checked out, stopped or restarted:
+
+* it materialises the candidate commit in a throwaway `git worktree` (production stays put);
+* it resolves that tree through the login task's own resolver
+  (`scripts/hashi_instance_cli._select_core_runtime`, the call behind
+  `scripts/resolve_launch_runtime.py`), so registration, version and the Core/Functions
+  qualification rules are the boot-time ones -- never a second parser;
+* a missing registration, a missing interpreter or an unusable selection aborts with
+  `deploy_cold_start_blocked` and the code that names the cause, mapping to the same exit
+  code 78 the login task surfaces;
+* the accepted verdict is written into the deploy receipt as `cold_start_preflight`
+  (commit, version, Core interpreter/installation, Functions installation, actor, trigger)
+  next to the existing online health results.
+
+Round 2 (review #408) tightened four things the first cut got wrong:
+
+* the gate runs **inside the coordinator's deployment lock, after the candidate
+  commit is known and before anything moves** -- `fast_forward_checkout` and
+  `force_align_checkout` take a `preflight` callback, so the normal entry, the
+  force entry and the automatic upgrade all refuse while the checkout still sits
+  on the deployed commit (previously they fast-forwarded first and only the
+  child verb blocked);
+* the runtime directory is the **login task's** one: the scheduled task's
+  `-RuntimeDataRoot` is read from the task definition and outranks this process's
+  `HASHI_DATA_ROOT`; a disagreement is recorded as
+  `runtime_data_root_conflict` instead of being resolved silently either way;
+* the evidence is structured rather than a stringified selection:
+  `core {python, installation}`, `functions {installation, command}`,
+  `runtime_data_root`, `runtime_data_root_source`, and the real `trigger`/`actor`
+  of the entry that ran the gate;
+* the cold-start verdict is written into the **staged** receipt too
+  (`ready.json`), with `online_health` kept as its own record: a 200 or a
+  successful `reboot max` never stands in for the gate.
+
+### Whose runtime directory the gate reads
+
+The gate models the logon task, so it resolves runtimes in that task's
+directory, never in one a deployment chose for itself:
+
+* `-RuntimeDataRoot` on the task wins.
+* Otherwise the account's persisted `HASHI_DATA_ROOT`
+  (`HKCU\Environment`) is read. A deployment hands its children a temporary
+  `HASHI_DATA_ROOT`; that value belongs to the deployment, not to the account,
+  so it is never treated as the task's.
+* Otherwise the profile default (`%LOCALAPPDATA%\HASHI`, `~/.local/share/hashi`)
+  is used, computed without consulting `HASHI_DATA_ROOT`.
+* A task that runs as another account and passes no root is refused
+  (`cold_start_runtime_root_unknown`) rather than guessed.
+
+A disagreement between the caller's environment and the resolved root is
+recorded as `runtime_data_root_conflict` in the receipt.
+
+### One gate per deployment
+
+A coordinator that owns the checkout gates the candidate before the source
+moves and passes the receipt to the subcommand it spawns
+(`--cold-start-evidence`, bound to the commit, the instance and the resolved
+runtime directory). The subcommand verifies that receipt instead of gating
+again: a second gate would run after the switch, where a refusal can only be
+reported as `post_change`, and its receipt would record the subcommand's
+default trigger instead of the real one. A bare `stage` or `deploy`
+invocation still runs its own gate.
+
+### Cold-start preflight: trusted handoff (round 4)
+
+- An unreadable logon-task definition is **refused**
+  (`cold_start_runtime_root_unknown`), not folded into "no task".  Folding it
+  used to let the gate fall back to the deployment process's own
+  `HASHI_DATA_ROOT` and pass with `runtime_data_root_source=environment`.
+- The stage and deploy coordinators use one handoff helper to pair the receipt
+  with a nonce in
+  `HASHI_COLD_START_HANDOFF` and the commit the gate ran against.  The
+  subcommand requires the nonce, the matching commit and instance, and the
+  `runtime_data_root` / `core.python` / `functions.command` fields a real gate
+  records (`cold_start_evidence_untrusted` / `cold_start_evidence_invalid`).
+  A caller that only writes the JSON can no longer skip the gate.
+- A receipt that stops matching after the switch performs
+  `git reset --hard <previous_commit>` and reports `restored` in the refusal
+  details, instead of leaving the candidate deployed for the next boot.
+
+## Trusted handoff (round 6)
+
+The nonce a coordinator hands down now travels with a record it writes into the
+release home: nonce, commit, instance, and when it was written.  The child
+requires that record, checks it against the commit and instance it is deploying,
+refuses anything older than ten minutes, and deletes it, so a receipt cannot be
+replayed by another deployment and a caller that only pastes JSON into argv
+cannot skip the gate.  Both entries share the mechanism.
+
+When a receipt turns out to be stale, the checkout is only rewound while this
+deployment still owns it: another owner moving HEAD, or a worktree that gained
+edits after the switch, blocks the rewind and is reported instead of destroying
+the work.

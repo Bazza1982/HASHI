@@ -1080,6 +1080,7 @@ def _prepare_release(
         instance_id=instance,
         runtime_command=[sys.executable, "-B"],
         expected_commit=str(expected_commit or "") or None,
+        trigger="auto:staged",
     )
 
 
