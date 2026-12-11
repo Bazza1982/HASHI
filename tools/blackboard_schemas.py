@@ -65,9 +65,7 @@ BLACKBOARD_SCHEMAS = [
             "description": (
                 "Read one Blackboard's persisted state and recent meaningful "
                 "events. It never captures a screenshot on demand; the screenshot "
-                "field is always null and the call never blocks. "
-                "The answer carries a ready-to-send markdown_link; send that "
-                "string verbatim and never prepend a host such as 127.0.0.1 or localhost."
+                "field is always null and the call never blocks."
             ),
             "parameters": {
                 "type": "object",

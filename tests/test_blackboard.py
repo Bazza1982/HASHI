@@ -31,6 +31,23 @@ def _config(tmp_path: Path, instance_id: str = "msi"):
     return SimpleNamespace(bridge_home=tmp_path, instance_id=instance_id)
 
 
+class TestSchemaCopy:
+    """A schema must not promise a field the answer omits."""
+
+    def test_only_the_writing_tools_promise_a_ready_to_send_link(self):
+        from tools.blackboard_schemas import BLACKBOARD_SCHEMAS
+
+        described = {
+            tool["function"]["name"]: tool["function"]["description"]
+            for tool in BLACKBOARD_SCHEMAS
+        }
+        for name in ("blackboard_show", "blackboard_update"):
+            assert "markdown_link" in described[name]
+        observe = described["blackboard_observe"]
+        assert "markdown_link" not in observe
+        assert "127.0.0.1" not in observe
+
+
 def _store(tmp_path: Path) -> BlackboardStore:
     return BlackboardStore(tmp_path / "state" / "blackboards")
 
