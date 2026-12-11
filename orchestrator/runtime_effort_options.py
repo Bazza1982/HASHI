@@ -164,9 +164,7 @@ def _backend_endpoint_scope(allowed_backends, engine: str) -> str:
             engine == "hashi-api" and get_backend_entry(owner).get("gateway_enabled")
         ):
             continue
-        scope = scope_from_config(backend.get("extra"), engine=engine) or scope_from_config(
-            backend, engine=engine
-        )
+        scope = scope_from_config(backend, engine=engine)
         if scope:
             return scope
     return ""

@@ -107,6 +107,21 @@ class DefaultEndpointScope(unittest.TestCase):
             ).supports("image")
         )
 
+    def test_an_empty_extra_does_not_shadow_the_rows_own_url(self):
+        # ``agents.json`` rows often carry ``extra: {}`` next to a top-level
+        # ``hli_url``. An empty mapping must not answer "the default endpoint"
+        # and short-circuit the URL the row really connects to.
+        record_discovered_model_efforts(
+            "hli-api", MODEL, list(REMOTE_LADDER), endpoint=REMOTE
+        )
+        row = {"engine": "hli-api", "extra": {}, "hli_url": REMOTE}
+        self.assertEqual(
+            scope_from_config(row, engine="hli-api"), endpoint_scope(REMOTE)
+        )
+        self.assertEqual(
+            get_available_efforts("hli-api", MODEL, allowed_backends=[row]),
+            list(REMOTE_LADDER),
+        )
 
 if __name__ == "__main__":
     unittest.main()
