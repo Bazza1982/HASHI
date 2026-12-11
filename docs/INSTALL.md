@@ -539,7 +539,7 @@ Before stopping an existing supervisor, Windows checks the interpreter's effecti
 read and execute access using the `LocalService` service logon token and the
 instance service SID. The check covers the launcher, virtual environment
 configuration, base interpreter and runtime DLLs, including explicit deny
-rules. On hosts such as MSI where the instance `.venv` uses a user-private
+rules. On hosts such as EXAMPLE-LAN-PEER where the instance `.venv` uses a user-private
 Python, pass the path to a machine-wide interpreter with Remote's installed
 dependencies:
 

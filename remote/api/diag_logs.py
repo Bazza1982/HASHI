@@ -155,7 +155,7 @@ def _is_unsafe_root(resolved: Path, instance_root: Path) -> bool:
 
     if resolved == instance_root:
         return True
-    # A parent of the instance root (``C:\``, ``C:\Users\thene``, a bare ``..``)
+    # A parent of the instance root (``C:\``, ``C:\Users\example``, a bare ``..``)
     # would publish agents.json, secrets.json and every sibling project.
     try:
         instance_root.relative_to(resolved)

@@ -765,12 +765,12 @@ def test_registry_rebuild_keeps_observed_host_for_same_host_wsl_peer(tmp_path):
                     "hashi2": {
                         "instance_id": "HASHI2",
                         "platform": "wsl",
-                        "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\lily\\projects\\hashi2",
+                        "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\example\\projects\\hashi2",
                     },
                     "hashi1": {
                         "instance_id": "HASHI1",
                         "platform": "wsl",
-                        "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\lily\\projects\\hashi",
+                        "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\example\\projects\\hashi",
                         "host_identity": "sample-host",
                     },
                 }
@@ -1391,7 +1391,7 @@ def test_same_machine_hint_recognizes_same_host_wsl_siblings():
         "hashi2": {
             "instance_id": "HASHI2",
             "platform": "wsl",
-            "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\lily\\projects\\hashi2",
+            "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\example\\projects\\hashi2",
         }
     }
 
@@ -1399,7 +1399,7 @@ def test_same_machine_hint_recognizes_same_host_wsl_siblings():
         "instance_id": "HASHI1",
         "platform": "wsl",
         "host_identity": "sample-host",
-        "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\lily\\projects\\hashi",
+        "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\example\\projects\\hashi",
         "lan_ip": "192.168.50.21",
     }
 
@@ -1419,7 +1419,7 @@ def test_same_machine_hint_does_not_falsely_match_wsl_siblings_on_different_host
             "instance_id": "HASHI2",
             "platform": "wsl",
             "host_identity": "sample-host",
-            "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\lily\\projects\\hashi2",
+            "wsl_root_from_windows": r"\\\\wsl$\\Ubuntu-22.04\\home\\example\\projects\\hashi2",
         }
     }
 

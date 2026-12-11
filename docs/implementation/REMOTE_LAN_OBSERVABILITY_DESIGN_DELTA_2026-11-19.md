@@ -93,7 +93,7 @@ Reads on `/health` never touch the file.
 
 ## Testing environment and risks
 
-Environment: native Windows host (`a9_max`), HASHI3 venv Python 3.12 for the
+Environment: native Windows host (`EXAMPLE-WINDOWS-HOST`), HASHI3 venv Python 3.12 for the
 isolated LANLAB1 test instance on port 8779; real `Get-NetFirewallRule` inspection
 is read-only in the live doctor validation run; no firewall rule is created on this
 machine without the explicit `-Repair` path, which is tested only with mocked

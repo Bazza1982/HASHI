@@ -245,7 +245,7 @@ and speech concurrency remain separate user acceptance work.
 ## Owner and approval
 
 HERV3 owns this Function-level provider adaptation. On 2026-10-15 the user
-authorized branch `feature-ollama`, an MSI Agent6 trial with Ollama/Qwen at
+authorized branch `feature-ollama`, an EXAMPLE-LAN-PEER Agent6 trial with Ollama/Qwen at
 65,536 tokens, provider-specific fixes, and GPU observation before deciding
 whether to retain the development. This is not a Core migration, PCM redesign,
 merge approval, or authority to restart unrelated Agents/shared services.
@@ -447,7 +447,7 @@ stability. Gemma's configured capacity is not evidence that Gemma was tested.
 ### 2026-10-16 deployment authorization
 
 The user subsequently explicitly approved committing this scoped Ollama change,
-deploying the 48K profile and rebooting MSI Agent6, with further task testing
+deploying the 48K profile and rebooting EXAMPLE-LAN-PEER Agent6, with further task testing
 reserved for the user. This authorizes the supported Agent6-only hot adoption,
 not a merge/push, Core migration, shared Function restart, Ollama restart,
 other-Agent reboot, old-business-task replay or speech stress test.

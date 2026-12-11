@@ -599,7 +599,7 @@ async def test_the_same_agent_name_on_another_instance_is_still_reported_to(
     runtime = _runtime(tmp_path)
     runtime_debug_reporting.enable(
         runtime,
-        target="source@A9_MAX",
+        target="source@EXAMPLE-WINDOWS-HOST",
         journal="journal.md",
     )
     calls: list[tuple[str, str, str]] = []
@@ -615,7 +615,7 @@ async def test_the_same_agent_name_on_another_instance_is_still_reported_to(
         "req-source-other-instance",
         {"success": False, "error": "backend failed", "source": "text"},
     )
-    assert [call[0] for call in calls] == ["source@A9_MAX"]
+    assert [call[0] for call in calls] == ["source@EXAMPLE-WINDOWS-HOST"]
 
 
 @pytest.mark.asyncio

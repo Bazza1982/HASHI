@@ -18,7 +18,7 @@ Audio metadata reports requested/applied status, reason, plan correlation ID and
 
 ## Adoption and validation
 
-Implementation and offline checks do not hot-adopt a Function generation. MSI adoption must verify both the shared service and Agent Workers after the user-directed hot `/reboot max`; do not cold restart Core. Compute and Workbench use their own immutable deployment paths.
+Implementation and offline checks do not hot-adopt a Function generation. EXAMPLE-LAN-PEER adoption must verify both the shared service and Agent Workers after the user-directed hot `/reboot max`; do not cold restart Core. Compute and Workbench use their own immutable deployment paths.
 
 Validation covers default OFF, persistence and command/button controls, one plan across chunking, no stale ON-to-OFF state, failed preparation, cancellation, unchanged text/voice payloads, native audio delivery and existing Function handoff checks. Live checks and source/runtime identities belong in dated receipts; they are separate from this protocol.
 

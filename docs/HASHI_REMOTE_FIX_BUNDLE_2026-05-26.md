@@ -2,6 +2,8 @@
 
 **Status:** Implemented on `hashi_remote_fix`  
 **Date:** 2026-05-26  
+The deployment-specific watchdog discussed below remains in private operations. The public runtime includes the shared routing and status changes.
+
 **Scope:** Remote routing, peer visibility, split-home runtime state, operator callback safety, and HASHI2 watchdog validation
 
 ## 1. Summary

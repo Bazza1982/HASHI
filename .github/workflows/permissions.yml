@@ -142,6 +142,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
+        persist-credentials: false
         fetch-depth: 0
     - uses: actions/setup-python@v5
       with:
@@ -160,6 +161,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       with:
+        persist-credentials: false
         fetch-depth: 0
     - uses: astral-sh/setup-uv@v6
       with:
@@ -236,6 +238,8 @@ jobs:
     timeout-minutes: 3
     steps:
     - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12'

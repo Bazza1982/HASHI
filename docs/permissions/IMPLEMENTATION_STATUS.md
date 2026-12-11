@@ -10,7 +10,7 @@ PR #133 集成版本的软件／Windows 文件及管道组合检查93通过；�
 
 完整受测提交 `ce3d63b0eb51aae44b347f7a08ece043ef0bdac7` 的权限及直接消费者728通过，主要运行回归881通过、1项POSIX文件模式在Windows跳过。Intel同版真实SCM/LPAC/Job/IPC/HERV3、普通Core/shared/Worker公开入口、正式人类登录批准及原任务一次续跑、36项系统级拒绝、网络正反对照、真实TTL、Workzone变更和两服务故障恢复均有独立效果及权威记录证据。仅模型推理合成，不用模型结语判通过。
 
-删除用户profile前已核对47份Runner账本、122条retired记录，无active、scratch或测试服务/进程。两份安装身份的profile经独立Intel正常Windows维护后由原recover接口完整回收，原组件失败回执保留；这不等于即时卸载资格，也不消除共享A9_MAX上的历史profile事项。详细范围、回执与发布门见[本轮原生验收](L2_INTEL_LOCAL_QUALIFICATION_20261105.md)。
+删除用户profile前已核对47份Runner账本、122条retired记录，无active、scratch或测试服务/进程。两份安装身份的profile经独立Intel正常Windows维护后由原recover接口完整回收，原组件失败回执保留；这不等于即时卸载资格，也不消除共享EXAMPLE-WINDOWS-HOST上的历史profile事项。详细范围、回执与发布门见[本轮原生验收](L2_INTEL_LOCAL_QUALIFICATION_20261105.md)。
 
 本地关键链里程碑不等于全部WAC、外部前端人工验收、Compute执行端或生产上线。以下是逐轮故障与修复历史；其“待复验”按该轮时间解释，最终同版结果以上述报告为准。源码本地提交、正常HASHI3运行采用、GitHub及生产交付继续分别核实。
 
