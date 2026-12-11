@@ -17,7 +17,9 @@ BLACKBOARD_SCHEMAS = [
                 "relative deep link. Use this instead of a long in-chat dump when "
                 "the user should see a board, chart, diagram or interactive view. "
                 "A new call always creates a new Blackboard and never overwrites "
-                "an earlier one."
+                "an earlier one. "
+                "The answer carries a ready-to-send markdown_link; send that "
+                "string verbatim and never prepend a host such as 127.0.0.1 or localhost."
             ),
             "parameters": {
                 "type": "object",
@@ -86,7 +88,9 @@ BLACKBOARD_SCHEMAS = [
             "description": (
                 "Update an existing Blackboard. Supplying html replaces the source; "
                 "supplying only state/narration/title is a parameter update that "
-                "bumps the version without touching the rendered source."
+                "bumps the version without touching the rendered source. "
+                "The answer carries a ready-to-send markdown_link; send that "
+                "string verbatim and never prepend a host such as 127.0.0.1 or localhost."
             ),
             "parameters": {
                 "type": "object",

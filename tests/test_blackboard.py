@@ -21,6 +21,7 @@ from orchestrator.blackboard import (
     BlackboardStore,
     BlackboardTts,
     execute_tool,
+    markdown_link,
     register_routes,
     store_for,
 )
@@ -28,6 +29,23 @@ from orchestrator.blackboard import (
 
 def _config(tmp_path: Path, instance_id: str = "msi"):
     return SimpleNamespace(bridge_home=tmp_path, instance_id=instance_id)
+
+
+class TestSchemaCopy:
+    """A schema must not promise a field the answer omits."""
+
+    def test_only_the_writing_tools_promise_a_ready_to_send_link(self):
+        from tools.blackboard_schemas import BLACKBOARD_SCHEMAS
+
+        described = {
+            tool["function"]["name"]: tool["function"]["description"]
+            for tool in BLACKBOARD_SCHEMAS
+        }
+        for name in ("blackboard_show", "blackboard_update"):
+            assert "markdown_link" in described[name]
+        observe = described["blackboard_observe"]
+        assert "markdown_link" not in observe
+        assert "127.0.0.1" not in observe
 
 
 def _store(tmp_path: Path) -> BlackboardStore:
@@ -1500,3 +1518,63 @@ def test_a_live_board_still_remembers_its_narration(tmp_path: Path):
         },
     )
     assert store.cached_audio(audio_id) is not None
+
+
+class TestMarkdownLink:
+    """The link an agent sends is built here, never assembled by the model."""
+
+    def test_show_carries_a_ready_to_send_markdown_link(self, tmp_path: Path):
+        payload = json.loads(
+            execute_tool(
+                "blackboard_show",
+                {"title": "Coverage", "html": "<p/>"},
+                audit_context=_tool_context(tmp_path),
+            )
+        )
+        assert payload["url"] == f"/blackboard/msi/{payload['blackboard_id']}"
+        assert payload["markdown_link"] == f"[Coverage]({payload['url']})"
+        assert "127.0.0.1" not in payload["markdown_link"]
+        assert "localhost" not in payload["markdown_link"]
+
+    def test_an_empty_title_falls_back_to_the_generic_label(self, tmp_path: Path):
+        payload = json.loads(
+            execute_tool(
+                "blackboard_show",
+                {"title": "   ", "html": "<p/>"},
+                audit_context=_tool_context(tmp_path),
+            )
+        )
+        assert payload["markdown_link"] == f"[Open Blackboard]({payload['url']})"
+
+    def test_the_label_escapes_markdown_brackets(self, tmp_path: Path):
+        payload = json.loads(
+            execute_tool(
+                "blackboard_show",
+                {"title": "A [draft] board", "html": "<p/>"},
+                audit_context=_tool_context(tmp_path),
+            )
+        )
+        assert payload["markdown_link"].startswith("[A \\[draft\\] board](")
+
+    def test_update_keeps_the_relative_url_and_the_same_link(self, tmp_path: Path):
+        context = _tool_context(tmp_path)
+        shown = json.loads(
+            execute_tool(
+                "blackboard_show", {"title": "Live", "html": "<p/>"}, audit_context=context
+            )
+        )
+        updated = json.loads(
+            execute_tool(
+                "blackboard_update",
+                {"blackboard_id": shown["blackboard_id"], "state": {"step": 2}},
+                audit_context=context,
+            )
+        )
+        assert updated["url"] == shown["url"]
+        assert updated["markdown_link"] == shown["markdown_link"]
+
+    def test_a_problematic_url_cannot_break_the_link(self):
+        assert (
+            markdown_link("T", "/blackboard/msi/(bb_1)")
+            == "[T](/blackboard/msi/%28bb_1%29)"
+        )
