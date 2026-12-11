@@ -193,36 +193,13 @@ def _serving_rows(
         picked = [row for row in rows if _row_provider_identity(row) == wanted]
         if picked:
             return picked
-    scope_wanted = str(endpoint or "").strip()
-    if scope_wanted:
-        picked = [
-            row for row in rows if scope_from_config(row, engine=engine) == scope_wanted
-        ]
+        rows = [row for row in rows if not _row_provider_identity(row)]
+    if endpoint:
+        picked = [row for row in rows if scope_from_config(row) == endpoint]
         if picked:
             return picked
+        return [row for row in rows if not scope_from_config(row)]
     return rows
-
-
-def _backend_endpoint_scope(
-    allowed_backends, engine: str, *, provider_id: str = "", endpoint: str = ""
-) -> str:
-    """Endpoint of the serving row, used to pick the ladder it reported.
-
-    Two Providers can share one adapter engine.  When more than one row answers
-    for that engine, a lookup that names no Provider cannot know whose ladder
-    applies, so it answers unknown instead of handing back the first row.
-    """
-
-    scopes: list[str] = []
-    for backend in _serving_rows(
-        allowed_backends, engine, provider_id=provider_id, endpoint=endpoint
-    ):
-        scope = scope_from_config(backend, engine=engine)
-        if not scope:
-            continue
-        scopes.append(scope)
-    distinct = list(dict.fromkeys(scopes))
-    return distinct[0] if len(distinct) == 1 else ""
 
 
 def get_available_efforts(
@@ -237,13 +214,15 @@ def get_available_efforts(
     engine = canonical_backend_engine(engine)
     if provider:
         allowed_backends = provider_backend_rows(allowed_backends)
+    scope_hint = endpoint_scope(endpoint)
+    rows = _serving_rows(
+        allowed_backends, engine, provider_id=provider_id, endpoint=scope_hint
+    )
     # HERV3 uses Provider/model reasoning levels; instance opt-ins still belong
     # to the selected concrete Provider rather than the compatibility Engine ID.
     if engine != HER_V2_ENGINE:
         candidates = []
-        for backend in _serving_rows(
-            allowed_backends, engine, provider_id=provider_id, endpoint=endpoint
-        ):
+        for backend in rows:
             efforts = configured_model_efforts(backend, model)
             if efforts is not None:
                 candidates.append(efforts)
@@ -252,17 +231,17 @@ def get_available_efforts(
                 raise ValueError(f"conflicting model_efforts for '{model}'")
             return list(candidates[0])
     model_key = str(model or "")
-    scope = str(endpoint or "").strip() or _backend_endpoint_scope(
-        allowed_backends, engine, provider_id=provider_id, endpoint=endpoint
-    )
-    discovered = HASHI_DISCOVERED_MODEL_EFFORTS.get((engine, model_key, scope))
+    scopes = {scope_from_config(row, engine=engine) for row in rows} - {""}
+    scope = scope_hint or (next(iter(scopes)) if len(scopes) == 1 else "")
+    ambiguous = not scope and (len(scopes) > 1 or bool(provider_id))
+    discovered = None if ambiguous else HASHI_DISCOVERED_MODEL_EFFORTS.get((engine, model_key, scope))
     if discovered is None and scope:
         # A record written before endpoints were part of the key still
         # answers, and only when this row named no endpoint of its own.
         discovered = HASHI_DISCOVERED_MODEL_EFFORTS.get((engine, model_key, ""))
-    if discovered is None and not scope:
-        # No endpoint hint at all: one reported ladder is still the answer,
-        # two disagreeing ladders are not (the default ladder stays).
+    if discovered is None and not scope and not ambiguous:
+        # A legacy lookup with no endpoint identity may use a single observed
+        # ladder. Multiple possible endpoints must keep their own records.
         found = {
             values
             for (owner, name, _endpoint), values in HASHI_DISCOVERED_MODEL_EFFORTS.items()

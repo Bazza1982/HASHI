@@ -141,5 +141,63 @@ class ProviderSwitchEfforts(unittest.TestCase):
         self.assertNotEqual(endpoint_scope(URL_A), endpoint_scope(URL_B))
 
 
+def test_herv3_switch_uses_the_serving_adapter_profile_and_persists_a_valid_effort(tmp_path, monkeypatch):
+    from orchestrator.config import FlexibleAgentConfig, GlobalConfig
+    from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
+    from orchestrator.flexible_backend_manager import FlexibleBackendManager
+
+    monkeypatch.setattr(runtime_effort_options, "HASHI_DISCOVERED_MODEL_EFFORTS", {})
+    runtime_effort_options.record_discovered_model_efforts("hli-api", MODEL, LADDER_A, URL_A)
+    runtime_effort_options.record_discovered_model_efforts("hli-api", MODEL, LADDER_B, URL_B)
+    allowed = [{
+        "engine": "her-v2", "effort": "xhigh",
+        "her_v2": {"main": {"engine": "hli-api", "provider_id": "compute-a",
+                           "model": MODEL, "reasoning": "high"}},
+    }]
+    config = FlexibleAgentConfig(
+        name="hli-test", workspace_dir=tmp_path, system_md=tmp_path / "agent.md",
+        telegram_token_key="test", active_backend="her-v2", allowed_backends=allowed,
+        project_root=tmp_path,
+    )
+    global_config = GlobalConfig(
+        authorized_id=1, base_logs_dir=tmp_path / "logs", base_media_dir=tmp_path / "media",
+        project_root=tmp_path, her_providers={"providers": {
+            "compute-a": {"engine": "hli-api", "models": [MODEL], "hli_url": URL_A},
+            "compute-b": {"engine": "hli-api", "models": [MODEL], "hli_url": URL_B},
+        }},
+    )
+    manager = FlexibleBackendManager(config, global_config, secrets={})
+    runtime = FlexibleAgentRuntime.__new__(FlexibleAgentRuntime)
+    runtime.config = config
+    runtime.backend_manager = manager
+
+    assert runtime._get_available_efforts_for("her-v2") == LADDER_A
+    target = manager.prepare_her_v3_provider("compute-b")
+    manager.apply_her_v3_target(target)
+
+    assert manager.get_her_v3_target().provider_id == "compute-b"
+    assert runtime._get_available_efforts_for("her-v2") == LADDER_B
+    assert allowed[0]["effort"] in LADDER_B
+    assert manager.state_store.read()["backend_efforts"]["her-v2"] == allowed[0]["effort"]
+    adapter = manager.create_herv3_provider_backend("hli-api", MODEL, provider_id=target.provider_id)
+    assert adapter._endpoint == URL_B
+
+
+def test_unprobed_twin_does_not_inherit_the_only_discovered_ladder(monkeypatch):
+    monkeypatch.setattr(runtime_effort_options, "HASHI_DISCOVERED_MODEL_EFFORTS", {})
+    runtime_effort_options.record_discovered_model_efforts("hli-api", MODEL, LADDER_A, URL_A)
+    rows = [provider_row("compute-a", URL_A), provider_row("compute-b", URL_B)]
+    assert get_available_efforts("hli-api", MODEL, allowed_backends=rows, provider=True) != LADDER_A
+
+
+def test_exact_selected_endpoint_does_not_inherit_another_providers_pin(monkeypatch):
+    monkeypatch.setattr(runtime_effort_options, "HASHI_DISCOVERED_MODEL_EFFORTS", {})
+    runtime_effort_options.record_discovered_model_efforts("hli-api", MODEL, LADDER_B, URL_B)
+    rows = [provider_row("compute-a", URL_A, {MODEL: ["off", "xhigh"]})]
+    assert get_available_efforts(
+        "hli-api", MODEL, allowed_backends=rows, provider=True, provider_id="compute-b", endpoint=URL_B,
+    ) == LADDER_B
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -137,7 +137,6 @@ from orchestrator.runtime_effort_options import (
 from orchestrator.memory_index import MemoryIndex
 from orchestrator.memory_search_mode import apply_memory_injection_preferences
 from orchestrator.handoff_builder import HandoffBuilder
-from orchestrator.endpoint_identity import scope_from_config
 from orchestrator.her_v2.v3_config import resolve_provider_option
 from orchestrator.media_utils import is_image_file, normalize_image_file
 from orchestrator.parked_topics import ParkedTopicStore
@@ -10421,37 +10420,13 @@ class FlexibleAgentRuntime:
     def _get_available_efforts(self) -> list[str]:
         return self._get_available_efforts_for(self.config.active_backend, self.get_current_model())
 
-    def _her_v3_provider_endpoint(self, target: Any) -> str:
-        """Endpoint the selected Provider actually serves, for ladder lookups."""
-
-        try:
-            option = self.backend_manager._her_v3_provider_option_for_target(target)
-        except (AttributeError, TypeError, ValueError):
-            return ""
-        if not isinstance(option, Mapping):
-            return ""
-        engine = canonical_backend_engine(target.provider)
-        scope = scope_from_config(option, engine=engine)
-        if scope:
-            return scope
-        for key in ("profile", "config", "backend"):
-            nested = option.get(key)
-            if isinstance(nested, Mapping):
-                scope = scope_from_config(nested, engine=engine)
-                if scope:
-                    return scope
-        return ""
-
     def _her_v3_efforts(self, target: Any) -> list[str]:
-        """Ladder of the Provider this target selects, never of its adapter twin."""
-
+        resolved = getattr(self.backend_manager, "get_her_v3_available_efforts", None)
+        if callable(resolved):
+            return resolved(target)
         return get_available_efforts(
-            target.provider,
-            target.model,
-            allowed_backends=self.config.allowed_backends,
-            provider=True,
-            provider_id=str(getattr(target, "provider_id", "") or ""),
-            endpoint=self._her_v3_provider_endpoint(target),
+            target.provider, target.model, allowed_backends=self.config.allowed_backends,
+            provider=True, provider_id=str(getattr(target, "provider_id", "") or ""),
         )
 
     def _get_available_efforts_for(self, engine: str, model: str | None = None) -> list[str]:
