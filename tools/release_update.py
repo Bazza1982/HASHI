@@ -27,6 +27,9 @@ _HEX_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _MAX_HTTP_BODY = 1024 * 1024
 
 
+from orchestrator.deploy_cold_start import ColdStartBlocked, require_cold_start_preflight
+
+
 class ReleaseUpdateError(RuntimeError):
     """A release phase failed without claiming a completed deployment."""
 
@@ -1919,6 +1922,9 @@ def _deploy_command(args: argparse.Namespace) -> int:
     except ReleaseUpdateError as exc:
         print(json.dumps(exc.to_payload(), ensure_ascii=False, sort_keys=True))
         return 1
+    receipt = getattr(args, "cold_start_preflight", None)
+    if receipt is not None:
+        result["cold_start_preflight"] = receipt
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
 
@@ -1944,6 +1950,17 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(list(argv) if argv is not None else None)
+    if args.command in ("deploy", "stage"):
+        # Cold-start gate: the login task resolves the candidate version against
+        # the instance registry, so a hot-update acceptance (reboot max / 200) is
+        # never enough on its own.  Nothing is switched, stopped or restarted here.
+        try:
+            args.cold_start_preflight = require_cold_start_preflight(
+                Path(args.code_root), args.expected_commit
+            )
+        except ColdStartBlocked as exc:
+            print(json.dumps(exc.to_payload(), ensure_ascii=False, sort_keys=True))
+            return 1
     if args.command == "deploy":
         return _deploy_command(args)
     if args.command == "stage":

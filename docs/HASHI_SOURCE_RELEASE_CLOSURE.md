@@ -116,3 +116,21 @@ stay in place. Packaged installs remain a separate verified release channel;
 these source commands do not convert them into Git checkouts. A source/root
 permission error is reported, without widening ordinary Agent tool permissions
 or disguising a protected write as a read.
+
+## Cold-start preflight gate (2026-12-12)
+
+A hot-update acceptance is no longer sufficient. `tools/release_update.py deploy` and
+`... stage` now run `orchestrator.deploy_cold_start.require_cold_start_preflight()` before
+anything is checked out, stopped or restarted:
+
+* it materialises the candidate commit in a throwaway `git worktree` (production stays put);
+* it resolves that tree through the login task's own resolver
+  (`scripts/hashi_instance_cli._select_core_runtime`, the call behind
+  `scripts/resolve_launch_runtime.py`), so registration, version and the Core/Functions
+  qualification rules are the boot-time ones -- never a second parser;
+* a missing registration, a missing interpreter or an unusable selection aborts with
+  `deploy_cold_start_blocked` and the code that names the cause, mapping to the same exit
+  code 78 the login task surfaces;
+* the accepted verdict is written into the deploy receipt as `cold_start_preflight`
+  (commit, version, Core interpreter/installation, Functions installation, actor, trigger)
+  next to the existing online health results.
