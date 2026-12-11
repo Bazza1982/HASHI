@@ -5,7 +5,9 @@ from __future__ import annotations
 import unittest
 
 from adapters.hli_api import HLIAdapter
-from orchestrator import multimodal_contract, runtime_effort_options
+from orchestrator import multimodal_contract
+from orchestrator import runtime_effort_options
+from orchestrator.endpoint_identity import endpoint_scope
 from orchestrator.multimodal_contract import resolve_input_capability
 from orchestrator.runtime_effort_options import get_available_efforts
 
@@ -70,7 +72,7 @@ class CapabilitySyncTest(unittest.TestCase):
         self._adapter()._record_hli_input_capabilities(MODEL, row)
 
         entry = multimodal_contract.HASHI_DYNAMIC_INPUT_CAPABILITIES[
-            ("hli-api", MODEL, "http://127.0.0.1:8080")
+            ("hli-api", MODEL, endpoint_scope("http://127.0.0.1:8080/v1/chat/completions"))
         ]
         self.assertEqual(entry["modality_status"], {"image": "unsupported"})
         self.assertNotIn("image", entry["input_modalities"])

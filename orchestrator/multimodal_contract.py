@@ -18,7 +18,7 @@ import re
 import stat
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from urllib.parse import urlsplit
+from orchestrator.endpoint_identity import endpoint_scope, scope_from_config
 from typing import Any, Iterable, Mapping, Sequence
 
 
@@ -255,27 +255,15 @@ HASHI_DYNAMIC_INPUT_CAPABILITIES: dict[tuple[str, str, str], dict[str, Any]] = {
 def _normalise_endpoint_scope(value: Any) -> str:
     """Normalise the endpoint a capability record belongs to."""
 
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    parsed = urlsplit(text)
-    host = (parsed.hostname or "").casefold()
-    if host:
-        port = f":{parsed.port}" if parsed.port else ""
-        return f"{parsed.scheme.casefold()}://{host}{port}"
-    return text.rstrip("/").casefold()
+    # Shared with the adapter that writes these records: same URL rule,
+    # same path prefix, so a record and its lookup always meet.
+    return endpoint_scope(value)
 
 
 def _config_endpoint_scope(config: Mapping[str, Any] | None) -> str:
     """Best-effort endpoint of the caller, used to scope a lookup."""
 
-    if not isinstance(config, Mapping):
-        return ""
-    for name in ("base_url", "endpoint", "openrouter_url", "api_base"):
-        scope = _normalise_endpoint_scope(config.get(name))
-        if scope:
-            return scope
-    return ""
+    return scope_from_config(config)
 
 
 def record_discovered_input_capability(

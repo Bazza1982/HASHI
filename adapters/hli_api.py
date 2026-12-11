@@ -527,7 +527,9 @@ class HLIAdapter(OpenAICompatibleAdapter):
             )
         efforts = row.get("reasoning_efforts")
         if isinstance(efforts, (list, tuple)) and efforts:
-            record_discovered_model_efforts("hli-api", model, efforts)
+            record_discovered_model_efforts(
+                "hli-api", model, efforts, endpoint=self._endpoint
+            )
 
     async def _observe_model_context(self):
         """Optional best-effort metadata, never a preflight authorization step.

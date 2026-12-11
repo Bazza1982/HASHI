@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 from adapters.hli_api import HASHI_MODEL_CAPACITY_PROFILES, HLIAdapter
 from orchestrator import multimodal_contract, runtime_effort_options
+from orchestrator.endpoint_identity import endpoint_scope
 from orchestrator.multimodal_contract import resolve_input_capability
 from orchestrator.runtime_effort_options import get_available_efforts
 
@@ -138,7 +139,7 @@ class EndpointScopedCapabilityTest(unittest.TestCase):
         self.assertFalse(after.supports("image"))
         self.assertEqual(after.source, "dynamic_hashi_compute")
         entry = multimodal_contract.HASHI_DYNAMIC_INPUT_CAPABILITIES[
-            ("hli-api", MODEL.casefold(), "http://10.0.0.5:8080")
+            ("hli-api", MODEL.casefold(), endpoint_scope(ENDPOINT_A))
         ]
         self.assertEqual(entry["modality_status"], {"image": "unsupported"})
 
