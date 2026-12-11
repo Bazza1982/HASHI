@@ -20,9 +20,12 @@ from adapters.openai_compatible_api import (
     normalize_chat_completions_url,
 )
 from adapters.openrouter_api import OpenRouterAdapter
+from orchestrator.endpoint_identity import DEFAULT_CHAT_COMPLETIONS_URLS
 
 
-DEFAULT_HLI_URL = "http://127.0.0.1:19446/v1/chat/completions"
+# Same default the capability lookups resolve, so a record and its lookup meet
+# even when the row names no URL. See orchestrator.endpoint_identity.
+DEFAULT_HLI_URL = DEFAULT_CHAT_COMPLETIONS_URLS["hli-api"]
 
 HASHI_COMPACTION_CAPABILITIES = {
     "prompt_isolation": True,

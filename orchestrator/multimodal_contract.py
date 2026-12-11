@@ -260,10 +260,16 @@ def _normalise_endpoint_scope(value: Any) -> str:
     return endpoint_scope(value)
 
 
-def _config_endpoint_scope(config: Mapping[str, Any] | None) -> str:
-    """Best-effort endpoint of the caller, used to scope a lookup."""
+def _config_endpoint_scope(
+    config: Mapping[str, Any] | None, provider: str = ""
+) -> str:
+    """Endpoint of the caller, used to scope a lookup.
 
-    return scope_from_config(config)
+    *provider* supplies the default endpoint when the caller's row names no
+    URL, so the lookup meets the record written for that same default.
+    """
+
+    return scope_from_config(config, engine=provider)
 
 
 def record_discovered_input_capability(
@@ -324,7 +330,7 @@ def _discovered_input_capability(
 ) -> dict[str, Any] | None:
     """Discovered record for this provider/model, scoped to its endpoint."""
 
-    scope = _config_endpoint_scope(config)
+    scope = _config_endpoint_scope(config, provider)
     exact = HASHI_DYNAMIC_INPUT_CAPABILITIES.get((provider, model, scope))
     if exact is not None:
         return exact

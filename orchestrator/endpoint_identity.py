@@ -31,6 +31,22 @@ BASE_URL_KEYS = (
 )
 
 
+# The endpoint an engine connects to when its row names no URL. It lives here
+# so the adapter that records a capability and the lookups that resolve one
+# cannot disagree about where the default endpoint is.
+DEFAULT_CHAT_COMPLETIONS_URLS = {
+    "hli-api": "http://127.0.0.1:19446/v1/chat/completions",
+}
+
+
+def default_chat_completions_url(engine: object) -> str:
+    """URL *engine* connects to when its configuration names none, or ``""``."""
+
+    return DEFAULT_CHAT_COMPLETIONS_URLS.get(
+        str(engine or "").strip().casefold(), ""
+    )
+
+
 def chat_completions_url(value: object) -> str:
     """Validate a base URL and resolve its chat-completions endpoint."""
 
@@ -77,18 +93,21 @@ def endpoint_scope(value: object) -> str:
     return f"{parsed.scheme.casefold()}://{host}{port}{parsed.path.rstrip('/')}"
 
 
-def scope_from_config(config: object) -> str:
+def scope_from_config(config: object, *, engine: str = "") -> str:
     """Endpoint identity declared by *config*, or ``""`` when it names none.
 
     Accepts either a flat endpoint mapping or an ``agents.json`` row whose
     endpoint lives under ``extra`` (which is where the HLI adapter reads it).
+    A row that names no endpoint still connects somewhere, so *engine*'s own
+    default endpoint applies: the lookup has to meet the record the adapter
+    wrote for that same default instead of treating it as unknown.
     """
 
     if not isinstance(config, Mapping):
         return ""
     extra = config.get("extra")
     scope = _first_scope(extra) or _first_scope(config)
-    return scope
+    return scope or endpoint_scope(default_chat_completions_url(engine))
 
 
 def _first_scope(config: object) -> str:
