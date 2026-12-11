@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 PRODUCTION_EXIT_RUNTIME = 78
 GATE_KIND = "cold_start_preflight"
+TASK_OVERRIDE_ENV = "HASHI_USER_RUNTIME_TASK"
 DEFAULT_TRIGGER = "cli:deploy"
 
 _BLOCKED = {
@@ -39,6 +40,10 @@ _BLOCKED = {
     "cold_start_runtime_unregistered": "no registered Core/Functions runtime answers for the candidate source version",
     "cold_start_interpreter_missing": "the resolved interpreter path does not exist",
     "cold_start_selection_invalid": "the launcher resolver returned no usable interpreter command",
+    "cold_start_runtime_root_unknown": (
+        "the login task runs as another account and passes no -RuntimeDataRoot, so"
+        " the directory it resolves runtimes in cannot be proven from here"
+    ),
 }
 
 
@@ -142,10 +147,71 @@ def _scheduled_task_xml(task_name: str) -> str:
     return ""
 
 
+def installer_task_name(instance_id: str | None = None) -> str:
+    """The task name the native installer registers for this instance.
+
+    ``packaging/windows/install-native-hashi-user-runtime.ps1`` defaults to
+    ``"$InstanceId-User-Runtime"`` and lets the operator pass another name, so
+    an override wins and the default stays exactly the installer's default.
+    Prefixing the instance id again (``HASHI-<id>-User-Runtime``) queries a task
+    that never exists, and the gate then falls back to whatever environment the
+    caller happens to carry.
+    """
+    override = str(os.environ.get(TASK_OVERRIDE_ENV) or "").strip()
+    if override:
+        return override
+    name = str(instance_id or "").strip()
+    return (name + "-User-Runtime") if name else ""
+
+
+def login_task_definition(
+    instance_id: str | None = None,
+    *,
+    query: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """Read the boot task the installer registered; an unreadable task is empty."""
+    name = installer_task_name(instance_id)
+    if not name:
+        return {}
+    try:
+        xml = (query or _scheduled_task_xml)(name)
+    except Exception:
+        return {}
+    if not xml:
+        return {}
+    return {"task_name": name, "task_xml": xml}
+
+
+def _task_argument(xml: str, flag: str) -> str:
+    match = re.search(re.escape(flag) + r'\s+(?:"([^"]+)"|(\S+))', str(xml or ""))
+    if match is None:
+        return ""
+    return (match.group(1) or match.group(2) or "").strip()
+
+
+def _current_identity() -> str:
+    name = str(os.environ.get("USERNAME") or "").strip()
+    if name:
+        return name
+    try:
+        return str(getpass.getuser() or "").strip()
+    except Exception:
+        return ""
+
+
+def _same_identity(task_identity: str, current: str) -> bool:
+    def tail(value: str) -> str:
+        parts = [part for part in re.split(r"[\\/]+", str(value or "").strip()) if part]
+        return parts[-1].casefold() if parts else ""
+    left, right = tail(task_identity), tail(current)
+    return bool(left) and left == right
+
+
 def login_task_runtime_data_root(
     instance_id: str | None = None,
     *,
     query: Callable[[str], str] | None = None,
+    definition: dict[str, Any] | None = None,
 ) -> Path | None:
     """Return the ``-RuntimeDataRoot`` the boot task passes to its launcher.
 
@@ -154,19 +220,10 @@ def login_task_runtime_data_root(
     not necessarily the one the login task uses; resolving against the wrong
     directory passes or blocks the wrong deployment.
     """
-    name = "HASHI-" + str(instance_id or "").strip() + "-User-Runtime"
-    if not str(instance_id or "").strip():
-        return None
-    try:
-        xml = (query or _scheduled_task_xml)(name)
-    except Exception:
-        return None
-    if not xml:
-        return None
-    match = re.search(r'-RuntimeDataRoot\s+(?:"([^"]+)"|(\S+))', xml)
-    if match is None:
-        return None
-    value = (match.group(1) or match.group(2) or "").strip()
+    task = definition if definition is not None else login_task_definition(
+        instance_id, query=query,
+    )
+    value = _task_argument(str(task.get("task_xml") or ""), "-RuntimeDataRoot")
     return Path(value) if value else None
 
 
@@ -195,11 +252,34 @@ def resolve_runtime_data_root(
         return Path(explicit), "argument", False
     from tools.instance_registry import default_data_root
 
-    task_root = login_task_runtime_data_root(instance_id, query=query)
     environment = str(os.environ.get("HASHI_DATA_ROOT") or "").strip()
+    # A caller that injects a lookup is asking for the task path on any
+    # platform; otherwise only Windows has a logon task to read.
+    task = (
+        login_task_definition(instance_id, query=query)
+        if (query is not None or sys.platform == "win32") else {}
+    )
+    task_root = login_task_runtime_data_root(instance_id, definition=task)
     if task_root is not None:
         conflict = bool(environment) and not _same_root(task_root, Path(environment))
         return task_root, "login_task", conflict
+    if task:
+        # The task exists but passes no -RuntimeDataRoot: its launcher falls back
+        # to the default root of the account it runs as.  Reading this process's
+        # environment would then resolve in a directory that may belong to a
+        # different user, so an unprovable root is refused instead of guessed.
+        identity = _task_argument(str(task.get("task_xml") or ""), "-ExpectedIdentity")
+        if identity and not _same_identity(identity, _current_identity()):
+            raise ColdStartBlocked(
+                "cold_start_runtime_root_unknown",
+                "the login task " + str(task.get("task_name") or "")
+                + " runs as " + identity + " and passes no -RuntimeDataRoot, so the"
+                " directory it resolves runtimes in cannot be proven from this process",
+                details={"task_name": task.get("task_name"), "identity": identity},
+            )
+        if environment:
+            return Path(environment), "login_task_environment", False
+        return default_data_root(), "login_task_default", False
     if environment:
         return Path(environment), "environment", False
     return default_data_root(), "default", False
@@ -252,7 +332,7 @@ def cold_start_preflight(
             resolved, version, (command, runtime), interpreter,
             trigger=trigger, actor=actor, data_root=data_root,
             root_source=root_source, root_conflict=root_conflict,
-            online_health=online_health,
+            online_health=online_health, functions=_functions_selection(runtime, tree),
         )
         if keep_tree:
             evidence["worktree"] = str(tree)
@@ -315,6 +395,40 @@ def _core_installation(interpreter: Path, runtime: Any) -> str:
     return str(interpreter.parent)
 
 
+def _functions_selection(runtime: Any, tree: Path) -> dict[str, Any]:
+    """Ask the same checker for the Functions half of the qualified pair.
+
+    The Core command cannot stand in for it: the receipt has to record what
+    Functions would actually run.
+    """
+    checker = Path(tree) / "scripts" / "check_runtime_selection.py"
+    prefix = [str(part) for part in (runtime or ()) if str(part).strip()]
+    if not prefix or not checker.is_file():
+        return {"error": "the functions probe is unavailable"}
+    try:
+        result = subprocess.run(
+            [*prefix, "-I", "-B", str(checker), "--code-root", str(tree)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=180, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"[:300]}
+    if result.returncode:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        return {"error": (detail[-1] if detail else "the functions probe failed")[:300]}
+    try:
+        payload = json.loads((result.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError) as exc:
+        return {"error": f"the functions probe returned no JSON: {exc}"[:300]}
+    chosen = payload.get("functions") if isinstance(payload, dict) else None
+    if not isinstance(chosen, dict):
+        return {"error": "the functions probe returned no fingerprint"}
+    return {
+        "python": str(chosen.get("python") or chosen.get("executable") or ""),
+        "installation": str(payload.get("FR_ID") or chosen.get("installation_digest") or ""),
+        "role": str(chosen.get("role") or ""),
+    }
+
+
 def _evidence(
     commit: str,
     version: str,
@@ -327,10 +441,17 @@ def _evidence(
     root_source: str = "",
     root_conflict: bool = False,
     online_health: dict[str, Any] | None = None,
+    functions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     command, runtime = selection
     core_installation = _core_installation(interpreter, runtime)
     functions_installation = _installation_id(runtime)
+    picked = functions if isinstance(functions, dict) else {}
+    functions_python = str(picked.get("python") or "")
+    functions_role = str(picked.get("role") or "")
+    functions_error = str(picked.get("error") or "")
+    if picked.get("installation"):
+        functions_installation = str(picked["installation"])
     resolved_actor = (
         str(actor or "").strip()
         or str(os.environ.get("HASHI_DEPLOY_ACTOR") or "").strip()
@@ -341,10 +462,17 @@ def _evidence(
         "ok": True,
         "commit": commit,
         "version": version,
-        "core": {"python": str(interpreter), "installation": core_installation},
-        "functions": {
-            "installation": functions_installation,
+        "core": {
+            "python": str(interpreter),
+            "installation": core_installation,
             "command": [str(part) for part in command] if command else [],
+        },
+        "functions": {
+            "python": functions_python,
+            "installation": functions_installation,
+            "command": [functions_python] if functions_python else [],
+            "role": functions_role,
+            "identity_error": functions_error,
         },
         "core_python": str(interpreter),
         "core_installation": core_installation,

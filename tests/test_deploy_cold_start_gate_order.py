@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from orchestrator.deploy_cold_start import ColdStartBlocked, cold_start_preflight  # noqa: E402
+from tools.release_update import ReleaseUpdateError  # noqa: E402
 from tools.instance_registry import InstanceRegistryError  # noqa: E402
 
 
@@ -79,6 +80,10 @@ def isolated_root(tmp_path, monkeypatch):
         "orchestrator.deploy_cold_start.login_task_runtime_data_root",
         lambda *args, **kwargs: None,
     )
+    monkeypatch.setattr(
+        "orchestrator.deploy_cold_start.login_task_definition",
+        lambda *args, **kwargs: {},
+    )
     return data
 
 
@@ -106,7 +111,7 @@ def test_the_staged_entry_refuses_before_the_checkout_moves(
     assert candidate != deployed
     seen = _witness_gate(monkeypatch, work)
 
-    with pytest.raises(ColdStartBlocked) as caught:
+    with pytest.raises(ReleaseUpdateError) as caught:
         run_staged_source_release(
             code_root=work,
             bridge_home=tmp_path / "home",
@@ -114,7 +119,7 @@ def test_the_staged_entry_refuses_before_the_checkout_moves(
             runtime_command=[sys.executable],
         )
 
-    assert caught.value.to_payload()["code"] == "cold_start_runtime_unregistered"
+    assert caught.value.details["cause"]["cold_start"]["code"] == "cold_start_runtime_unregistered"
     # The gate saw the *deployed* commit, so it ran before the checkout moved.
     assert seen == [deployed]
     assert _git(work, "rev-parse", "HEAD") == deployed
@@ -131,7 +136,7 @@ def test_the_force_entry_refuses_before_the_checkout_moves(
     work, deployed, _candidate = _deployed_repo(tmp_path)
     seen = _witness_gate(monkeypatch, work)
 
-    with pytest.raises(ColdStartBlocked) as caught:
+    with pytest.raises(ReleaseUpdateError) as caught:
         run_staged_source_release(
             code_root=work,
             bridge_home=tmp_path / "home",
@@ -140,7 +145,7 @@ def test_the_force_entry_refuses_before_the_checkout_moves(
             force=True,
         )
 
-    assert caught.value.to_payload()["code"] == "cold_start_runtime_unregistered"
+    assert caught.value.details["cause"]["cold_start"]["code"] == "cold_start_runtime_unregistered"
     assert seen == [deployed]
     assert _git(work, "rev-parse", "HEAD") == deployed
     assert _git(work, "stash", "list") == ""
@@ -271,3 +276,45 @@ def test_the_login_launcher_exits_78_when_the_gate_would_refuse(tmp_path):
             ["git", "-C", str(ROOT), "worktree", "remove", "--force", str(tree)],
             capture_output=True, text=True,
         )
+
+
+def test_the_deploy_entry_gates_before_the_checkout_moves(tmp_path, isolated_root, monkeypatch):
+    """The full deployment used to die with NameError before it ever gated."""
+    from tools import release_update
+
+    work, deployed, candidate = _deployed_repo(tmp_path)
+    assert candidate != deployed
+    seen: list[str] = []
+
+    def refuse(commit, *args, **kwargs):
+        seen.append(_git(work, "rev-parse", "HEAD"))
+        from orchestrator.deploy_cold_start import ColdStartBlocked as Blocked
+
+        raise Blocked("cold_start_runtime_unregistered", "no registered pair")
+
+    monkeypatch.setattr(release_update, "require_cold_start_preflight", refuse)
+    class _Adapter:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def preflight(self):
+            return None
+
+    monkeypatch.setattr(release_update, "LocalReleaseAdapter", _Adapter)
+
+    with pytest.raises(ReleaseUpdateError) as caught:
+        release_update.run_source_release(
+            code_root=work,
+            bridge_home=tmp_path / "home",
+            instance_id="lane3-test",
+            api_port=1,
+            runtime_command=[sys.executable],
+        )
+
+    assert caught.value.phase == "cold_start_runtime_unregistered"
+    details = caught.value.details
+    block = details.get("cold_start") or details["cause"]["cold_start"]
+    assert block["code"] == "cold_start_runtime_unregistered"
+    assert seen == [deployed]
+    assert _git(work, "rev-parse", "HEAD") == deployed
+    assert _git(work, "worktree", "list", "--porcelain").count("worktree ") == 1

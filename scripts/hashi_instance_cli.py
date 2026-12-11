@@ -1284,6 +1284,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
                     branch=args.branch,
                     timeout=args.timeout,
                     stage_only=args.stage_only,
+                    trigger=getattr(args, "trigger", None) or ("cli:" + str(command)),
                 )
             except ReleaseUpdateError as exc:
                 _emit(exc.to_payload(), as_json=args.json)

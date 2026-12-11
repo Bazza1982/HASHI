@@ -1,0 +1,197 @@
+"""Round 3 of PR #408.
+
+Review findings this file answers:
+
+* P1 - the gate queried ``HASHI-<id>-User-Runtime`` while the native installer
+  registers ``<id>-User-Runtime``, so it read no task and fell back to whatever
+  environment the caller had.
+* P1 - with no ``-RuntimeDataRoot`` in the task, the root belongs to the account
+  the task runs as; reading this process's environment proved nothing.
+* P2 - the receipt repeated Core's command for Functions and lost the real
+  trigger.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from orchestrator.deploy_cold_start import (  # noqa: E402
+    ColdStartBlocked,
+    _evidence,
+    _functions_selection,
+    installer_task_name,
+    resolve_runtime_data_root,
+)
+
+TASK_XML = """<Task><Actions><Exec><Command>{command}</Command><Arguments>{arguments}</Arguments></Exec>
+</Actions></Task>"""
+
+
+def _task(root: Path | None = None, identity: str | None = None) -> str:
+    arguments = '-InstanceId HASHI4'
+    if root is not None:
+        arguments += ' -RuntimeDataRoot "%s"' % root
+    if identity is not None:
+        arguments += ' -ExpectedIdentity "%s"' % identity
+    return TASK_XML.format(command=r"C:\hashi\bin\launcher.ps1", arguments=arguments)
+
+
+def test_the_task_name_matches_what_the_installer_registers(monkeypatch):
+    monkeypatch.delenv("HASHI_USER_RUNTIME_TASK", raising=False)
+    # install-native-hashi-user-runtime.ps1: $TaskName = "$InstanceId-User-Runtime"
+    assert installer_task_name("HASHI4") == "HASHI4-User-Runtime"
+    assert not installer_task_name("HASHI4").startswith("HASHI-HASHI4")
+
+
+def test_an_operator_configured_task_name_wins(monkeypatch):
+    monkeypatch.setenv("HASHI_USER_RUNTIME_TASK", "Custom-Runtime")
+    assert installer_task_name("HASHI4") == "Custom-Runtime"
+
+
+def test_the_gate_queries_the_registered_task_name(monkeypatch):
+    monkeypatch.delenv("HASHI_USER_RUNTIME_TASK", raising=False)
+    monkeypatch.delenv("HASHI_DATA_ROOT", raising=False)
+    asked: list[str] = []
+
+    def query(name: str) -> str:
+        asked.append(name)
+        return _task(Path(r"C:\ProgramData\HASHI"))
+
+    root, source, conflict = resolve_runtime_data_root(None, "HASHI4", query=query)
+
+    assert asked == ["HASHI4-User-Runtime"]
+    assert root == Path(r"C:\ProgramData\HASHI")
+    assert source == "login_task"
+    assert conflict is False
+
+
+def test_an_explicit_task_root_outranks_the_caller_environment(tmp_path, monkeypatch):
+    login_root = tmp_path / "login-root"
+    env_root = tmp_path / "env-root"
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(env_root))
+
+    root, source, conflict = resolve_runtime_data_root(
+        None, "HASHI4", query=lambda name: _task(login_root),
+    )
+
+    assert root == login_root
+    assert source == "login_task"
+    assert conflict is True
+
+
+def test_a_foreign_task_account_without_a_root_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(tmp_path / "env-root"))
+
+    with pytest.raises(ColdStartBlocked) as caught:
+        resolve_runtime_data_root(
+            None, "HASHI4",
+            query=lambda name: _task(None, identity=r"OTHERHOST\someone-else"),
+        )
+
+    assert caught.value.code == "cold_start_runtime_root_unknown"
+    assert caught.value.details["task_name"] == "HASHI4-User-Runtime"
+
+
+def test_this_accounts_task_may_use_the_environment(tmp_path, monkeypatch):
+    env_root = tmp_path / "env-root"
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(env_root))
+    monkeypatch.setenv("USERNAME", "barry")
+
+    root, source, conflict = resolve_runtime_data_root(
+        None, "HASHI4", query=lambda name: _task(None, identity=r"MACHINE\barry"),
+    )
+
+    assert root == env_root
+    assert source == "login_task_environment"
+    assert conflict is False
+
+
+def test_the_evidence_records_both_launch_commands():
+    evidence = _evidence(
+        "abc123", "6.0.0b1",
+        (["C:/core/python.exe", "main.py"], {"install_id": "core-1"}),
+        Path("C:/core/python.exe"),
+        trigger="auto:staged",
+        functions={"python": "C:/functions/python.exe", "installation": "fr-9",
+                   "role": "functions"},
+    )
+
+    assert evidence["core"]["command"][0] == "C:/core/python.exe"
+    assert evidence["functions"]["python"] == "C:/functions/python.exe"
+    assert evidence["functions"]["command"] == ["C:/functions/python.exe"]
+    assert evidence["functions"]["installation"] == "fr-9"
+    assert evidence["trigger"] == "auto:staged"
+
+
+def test_the_evidence_keeps_a_failed_functions_probe_visible():
+    evidence = _evidence(
+        "abc123", "6.0.0b1",
+        (["C:/core/python.exe"], {}),
+        Path("C:/core/python.exe"),
+        functions={"error": "the functions probe is unavailable"},
+    )
+
+    assert evidence["functions"]["command"] == []
+    assert "unavailable" in evidence["functions"]["identity_error"]
+
+
+def test_the_functions_probe_reports_why_it_could_not_answer(tmp_path):
+    probe = _functions_selection([sys.executable], tmp_path)
+
+    assert "unavailable" in probe["error"]
+
+
+def _stage_entry(monkeypatch, tmp_path, trigger):
+    """Drive the stage subcommand with the gate and receipt stubbed out."""
+    from tools import release_update
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text(
+        '[project]\nname = "hashi"\nversion = "6.0.0b1"\n', encoding="utf-8",
+    )
+    locked = {"commit": "a" * 40, "trigger": trigger, "ok": True}
+    seen: dict[str, object] = {}
+
+    def gate(root, commit, *, instance_id, trigger):
+        seen["trigger"] = trigger
+        return dict(locked)
+
+    def prepare(**kwargs):
+        seen["evidence"] = kwargs.get("cold_start_preflight")
+        return {"ok": True, "state": "ready_to_reboot"}
+
+    monkeypatch.setattr(release_update, "require_cold_start_preflight", gate)
+    monkeypatch.setattr(release_update, "prepare_staged_release", prepare)
+
+    exit_code = release_update.main([
+        "stage",
+        "--code-root", str(repo),
+        "--release-home", str(tmp_path / "home"),
+        "--instance-id", "HASHI4",
+        "--expected-commit", "a" * 40,
+        "--trigger", trigger,
+    ])
+    return exit_code, seen, locked
+
+
+def test_the_stage_entry_records_the_real_trigger(tmp_path, monkeypatch, capsys):
+    exit_code, seen, _locked = _stage_entry(monkeypatch, tmp_path, "auto:staged")
+
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert exit_code == 0
+    assert payload["ok"] is True
+    assert seen["trigger"] == "auto:staged"
+
+
+def test_the_stage_receipt_carries_the_evidence_locked_before_the_switch(tmp_path, monkeypatch):
+    _exit, seen, locked = _stage_entry(monkeypatch, tmp_path, "cli:stage")
+
+    assert seen["evidence"] == locked

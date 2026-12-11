@@ -1675,11 +1675,32 @@ def prepare_staged_release(
     return result
 
 
+def _cold_start_gate(
+    root: Path, commit: str, *, instance_id: str | None, trigger: str,
+) -> dict[str, Any]:
+    """Gate one candidate commit and report a refusal as a release receipt.
+
+    ``ColdStartBlocked`` used to escape callers that only handle
+    ``ReleaseUpdateError``, so a refusal arrived as a traceback instead of the
+    structured receipt the deployment contract promises.
+    """
+    try:
+        return require_cold_start_preflight(
+            root, commit, instance_id=instance_id, trigger=trigger,
+        )
+    except ColdStartBlocked as exc:
+        raise ReleaseUpdateError(
+            exc.code, exc.message,
+            details={"cold_start": exc.to_payload(), "restarts_performed": False},
+        ) from exc
+
+
 def run_staged_source_release(
     *, code_root: Path | str, bridge_home: Path | str, instance_id: str,
     runtime_command: Sequence[str], remote: str = "origin", branch: str = "main",
     timeout: float = 300.0, force: bool = False,
     expected_commit: str | None = None, trigger: str = "cli:stage",
+    cold_start_preflight: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch, verify and prepare source without any live lifecycle adapter.
 
@@ -1705,10 +1726,14 @@ def run_staged_source_release(
             # A live automatic upgrade pins the checkout to the commit it has
             # already checked; anything else would change the candidate the
             # Kernel qualifies when it adopts that reboot.
-            evidence: dict[str, Any] = {}
+            evidence: dict[str, Any] = dict(cold_start_preflight or {})
 
             def _gate(commit: str, _root: Path = root) -> None:
-                evidence.update(require_cold_start_preflight(
+                held = str(evidence.get("commit") or "")
+                if held and (held == commit or held.startswith(commit)):
+                    return
+                evidence.clear()
+                evidence.update(_cold_start_gate(
                     _root, commit, instance_id=instance_id, trigger=trigger,
                 ))
 
@@ -1834,6 +1859,8 @@ def run_source_release(
     branch: str = "main",
     timeout: float = 300.0,
     stage_only: bool = False,
+    trigger: str = "cli:deploy",
+    cold_start_preflight: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Preflight, fast-forward, re-exec updated coordinator, and require closure."""
 
@@ -1841,6 +1868,7 @@ def run_source_release(
         return run_staged_source_release(
             code_root=code_root, bridge_home=bridge_home, instance_id=instance_id,
             runtime_command=runtime_command, remote=remote, branch=branch, timeout=timeout,
+            trigger=trigger, cold_start_preflight=cold_start_preflight,
         )
 
     root = Path(code_root).expanduser().resolve()
@@ -1868,10 +1896,14 @@ def run_source_release(
     try:
         with file_write_lock(checkout_lease.deployment_lock_file(root)):
             _refuse_pinned_checkout(root, expected_commit=None)
-            evidence: dict[str, Any] = {}
+            evidence: dict[str, Any] = dict(cold_start_preflight or {})
 
             def _gate(commit: str, _root: Path = root) -> None:
-                evidence.update(require_cold_start_preflight(
+                held = str(evidence.get("commit") or "")
+                if held and (held == commit or held.startswith(commit)):
+                    return
+                evidence.clear()
+                evidence.update(_cold_start_gate(
                     _root, commit, instance_id=instance_id, trigger=trigger,
                 ))
 
@@ -1972,6 +2004,7 @@ def _parser() -> argparse.ArgumentParser:
     deploy.add_argument("--instance-id", required=True)
     deploy.add_argument("--api-port", type=int, required=True)
     deploy.add_argument("--expected-commit", required=True)
+    deploy.add_argument("--trigger", default=None)
     deploy.add_argument("--timeout", type=float, default=300.0)
     stage = commands.add_parser("stage", add_help=False)
     stage.add_argument("--code-root", type=Path, required=True)
@@ -1979,6 +2012,7 @@ def _parser() -> argparse.ArgumentParser:
     stage.add_argument("--instance-id", required=True)
     stage.add_argument("--expected-commit", required=True)
     stage.add_argument("--source-meta", default=None)
+    stage.add_argument("--trigger", default=None)
     return parser
 
 
@@ -1992,7 +2026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.cold_start_preflight = require_cold_start_preflight(
                 Path(args.code_root), args.expected_commit,
                 instance_id=getattr(args, "instance_id", None),
-                trigger="cli:" + str(args.command),
+                trigger=getattr(args, "trigger", None) or ("cli:" + str(args.command)),
             )
         except ColdStartBlocked as exc:
             print(json.dumps(exc.to_payload(), ensure_ascii=False, sort_keys=True))
