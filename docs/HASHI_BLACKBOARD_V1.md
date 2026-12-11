@@ -8,11 +8,12 @@ routes inside one guarded try/except, so a broken install loses only Blackboard.
 
 * Persistence: one JSON document per Blackboard.
 * Three Agent tools: `blackboard_show`, `blackboard_observe`, `blackboard_update`.
-* Backend API: list, detail, state report, TTS, source update and audio playback.
+* Backend API: list, detail, state report, TTS, source update, deletion and audio playback.
 * A short Skill (`skills/blackboard/SKILL.md`).
 * Speech through the shared TTS platform with a local CPU Kokoro fallback.
 
-Not in M1: screenshot capture, Agent Turn from a board, the Workbench board view.
+A compatible Workbench exposes the board view. The backend described here
+still does not capture screenshots or start an Agent Turn directly from a board.
 
 ## Tool names carry no dot
 
@@ -20,6 +21,10 @@ The PRD writes `blackboard.show`; the exposed tool name is `blackboard_show`.
 OpenAI-compatible providers reject dots in a function name, and HASHI already
 sanitises them for Codex. The Skill and every description use the underscore
 form so a model never sees two names for one tool.
+
+`blackboard_show` and `blackboard_update` return the board path as `url` and a
+ready-to-send `markdown_link` for the conversation. Use the returned Markdown
+as-is; it is scoped to the instance and does not require a guessed hostname.
 
 ## Storage
 
@@ -54,6 +59,7 @@ GET   /api/v1/blackboards?agent=&session_id=&limit=
 POST  /api/v1/blackboards                     {instance?, agent, session_id, title, html, libraries, narration, state?}
 GET   /api/v1/blackboards/{bb_id}
 PATCH /api/v1/blackboards/{bb_id}             {html?, state?, narration?, title?}
+DELETE /api/v1/blackboards/{bb_id}
 POST  /api/v1/blackboards/{bb_id}/state       {state?, events?, request_reply?}
 POST  /api/v1/blackboards/{bb_id}/tts         {text, language?}
 GET   /api/v1/blackboards/{bb_id}/audio/{audio_id}.ogg
@@ -67,6 +73,11 @@ Every route resolves the caller through the Backend API's strict entry
 (`_strict_authenticated_owner`), not through `_v1_owner_id`: the loose lookup
 hands a personal instance request the configured owner even when no credential
 was presented, and the listener middleware only gates the whole listener.
+
+`DELETE` returns `{"ok": true, "deleted": "<bb_id>"}` for a board owned by the
+authenticated caller, or `404` for a missing or foreign board. It removes the
+board and clears only its cached narration. In-flight narration cannot
+recreate a deleted board’s audio cache.
 
 `GET` always returns `screenshot: null`. `POST /state` records `request_reply`
 as an event and answers `agent_turn: null`: a board never starts a Turn, because
