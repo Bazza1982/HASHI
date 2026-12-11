@@ -1488,13 +1488,11 @@ def _runtime_release_argv(
     api_port: int,
     expected_commit: str,
     timeout: float,
-    trigger: str | None = None,
-    cold_start_evidence: str | None = None,
 ) -> list[str]:
     # bridge_ctl.ps1 identifies Core-owned Python processes by --bridge-home.
     # This coordinator must survive the Core restart, so it uses a distinct
     # private option that the runtime controller cannot mistake for ownership.
-    argv = [
+    return [
         *runtime_command,
         "-m",
         "tools.release_update",
@@ -1512,11 +1510,21 @@ def _runtime_release_argv(
         "--timeout",
         str(int(timeout)),
     ]
-    if cold_start_evidence is not None:
-        argv += ["--cold-start-evidence", str(cold_start_evidence)]
-        if trigger:
-            argv += ["--trigger", str(trigger)]
-    return argv
+
+
+def _cold_start_handoff(
+    argv: list[str], environment: dict[str, str], *,
+    evidence: Mapping[str, Any], trigger: str, previous_commit: str,
+) -> tuple[list[str], dict[str, str]]:
+    """Pair the coordinator's receipt with the child's handoff environment."""
+    if not evidence:
+        return argv, environment
+    handoff = os.urandom(16).hex()
+    receipt = {**evidence, "handoff": handoff, "previous_commit": previous_commit}
+    return [
+        *argv, "--trigger", str(trigger),
+        "--cold-start-evidence", json.dumps(receipt, ensure_ascii=False, sort_keys=True),
+    ], {**environment, HANDOFF_ENV: handoff}
 
 
 def _verify_release_source(root: Path, home: Path, instance_id: str, runtime_command: Sequence[str]) -> None:
@@ -1803,25 +1811,11 @@ def run_staged_source_release(
                     "stashed_dirty_count": source.get("stashed_dirty_count"),
                     "stashed_paths": source.get("stashed_paths"),
                 }, ensure_ascii=False, sort_keys=True)]
-            pass_env = _release_environment(root, home, instance_id)
-            if evidence:
-                # The gate ran before the checkout moved; the subcommand
-                # verifies this receipt instead of repeating it after the
-                # source has already switched.  The nonce travels in the
-                # environment, not in argv: a caller that only writes the JSON
-                # cannot make the subcommand skip the gate, and the receipt
-                # stays bound to the commit this switch is deploying.
-                handoff = os.urandom(16).hex()
-                evidence = dict(evidence)
-                evidence["handoff"] = handoff
-                evidence["previous_commit"] = str(source.get("old_commit") or "")
-                argv += [
-                    "--trigger", str(trigger),
-                    "--cold-start-evidence",
-                    json.dumps(evidence, ensure_ascii=False, sort_keys=True),
-                ]
-                pass_env = dict(pass_env)
-                pass_env[HANDOFF_ENV] = handoff
+            argv, pass_env = _cold_start_handoff(
+                argv, _release_environment(root, home, instance_id),
+                evidence=evidence, trigger=trigger,
+                previous_commit=str(source.get("old_commit") or ""),
+            )
             completed = _run(
                 argv, cwd=root, phase="stage_qualification",
                 timeout=float(timeout) + 180.0,
@@ -1966,11 +1960,11 @@ def run_source_release(
         api_port=api_port,
         expected_commit=str(source["target_commit"]),
         timeout=timeout,
-        trigger=trigger,
-        cold_start_evidence=(
-            json.dumps(evidence, ensure_ascii=False, sort_keys=True)
-            if evidence else None
-        ),
+    )
+    argv, pass_env = _cold_start_handoff(
+        argv, _release_environment(root, home, instance_id),
+        evidence=evidence, trigger=trigger,
+        previous_commit=str(source.get("old_commit") or ""),
     )
     _progress("continuing with the coordinator from the fetched commit")
     completed = _run(
@@ -1978,7 +1972,7 @@ def run_source_release(
         cwd=root,
         phase="runtime_release",
         timeout=float(timeout) + 180.0,
-        env=_release_environment(root, home, instance_id),
+        env=pass_env,
         check=False,
         stdout=subprocess.PIPE,
         stderr=None,

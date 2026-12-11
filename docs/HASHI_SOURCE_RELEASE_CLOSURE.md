@@ -190,7 +190,8 @@ invocation still runs its own gate.
   (`cold_start_runtime_root_unknown`), not folded into "no task".  Folding it
   used to let the gate fall back to the deployment process's own
   `HASHI_DATA_ROOT` and pass with `runtime_data_root_source=environment`.
-- The coordinator hands its receipt down with a nonce in
+- The stage and deploy coordinators use one handoff helper to pair the receipt
+  with a nonce in
   `HASHI_COLD_START_HANDOFF` and the commit the gate ran against.  The
   subcommand requires the nonce, the matching commit and instance, and the
   `runtime_data_root` / `core.python` / `functions.command` fields a real gate

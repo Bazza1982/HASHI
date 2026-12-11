@@ -435,3 +435,81 @@ def test_an_empty_task_xml_is_refused_not_guessed(tmp_path, monkeypatch):
     with pytest.raises(dcs.ColdStartBlocked) as caught:
         dcs.resolve_runtime_data_root(None, "HASHI4", query=lambda name: "")
     assert caught.value.code == "cold_start_runtime_root_unknown"
+
+
+@pytest.mark.parametrize("allowed", [True, False], ids=["allow", "refuse"])
+def test_full_deploy_hands_the_gate_to_the_child_or_keeps_old_head(
+    tmp_path, monkeypatch, allowed
+):
+    from tests.test_deploy_cold_start_gate_order import _deployed_repo, _git
+    from tools import release_update
+
+    repo, deployed, candidate = _deployed_repo(tmp_path)
+    root = tmp_path / "runtime"
+    root.mkdir()
+    gate_observations = []
+
+    def gate(code_root, commit, *, instance_id, trigger):
+        gate_observations.append((_git(code_root, "rev-parse", "HEAD"), commit))
+        if not allowed:
+            raise ColdStartBlocked("cold_start_runtime_unregistered", "candidate is not registered")
+        return {
+            "kind": release_update.GATE_KIND, "ok": True, "commit": commit,
+            "instance": instance_id, "trigger": trigger, "runtime_data_root": str(root),
+            "core": {"python": sys.executable}, "functions": {"command": [sys.executable]},
+        }
+
+    child_started = tmp_path / "child-started"
+    child = tmp_path / "child.py"
+    child.write_text(
+        f'''import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, {str(ROOT)!r})
+from tools import release_update
+
+Path({str(child_started)!r}).touch()
+assert sys.argv[1:3] == ["-m", "tools.release_update"]
+
+def forbid_second_gate(*args, **kwargs):
+    raise AssertionError("child must reuse the coordinator preflight")
+
+def complete(adapter, *, expected_commit, expected_instance):
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    assert expected_commit == head == {candidate!r}
+    assert expected_instance == "lane3-test"
+    return dict(ok=True, completed_commit=head)
+
+release_update.load_shared_token = lambda home: "fixture-only"
+release_update.require_cold_start_preflight = forbid_second_gate
+release_update.resolve_runtime_data_root = lambda *args: (Path({str(root)!r}), "login_task", False)
+release_update.complete_runtime_release = complete
+raise SystemExit(release_update.main(sys.argv[3:]))
+''',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(release_update, "require_cold_start_preflight", gate)
+    monkeypatch.setattr(release_update, "load_shared_token", lambda home: "fixture-only")
+    monkeypatch.setattr(release_update.LocalReleaseAdapter, "preflight", lambda self: None)
+    monkeypatch.setattr(release_update, "_verify_release_source", lambda *args: None)
+    kwargs = dict(
+        code_root=repo, bridge_home=tmp_path / "home", instance_id="lane3-test",
+        api_port=18804, runtime_command=[sys.executable, "-B", str(child)],
+        trigger="cli:deploy",
+    )
+
+    if allowed:
+        result = release_update.run_source_release(**kwargs)
+        assert result["completed_commit"] == candidate
+        assert result["cold_start_preflight"]["trigger"] == "cli:deploy"
+        assert "handoff" not in result["cold_start_preflight"]
+        assert child_started.exists()
+        assert _git(repo, "rev-parse", "HEAD") == candidate
+    else:
+        with pytest.raises(release_update.ReleaseUpdateError) as caught:
+            release_update.run_source_release(**kwargs)
+        assert caught.value.details["cold_start"]["code"] == "cold_start_runtime_unregistered"
+        assert not child_started.exists()
+        assert _git(repo, "rev-parse", "HEAD") == deployed
+    assert gate_observations == [(deployed, candidate)]
