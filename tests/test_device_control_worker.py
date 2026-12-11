@@ -650,3 +650,80 @@ def test_manual_secure_desktop_locks_target_session_not_service_session(tmp_path
 
 
 # HASHI-Fingerprint: hfp_f530098a390146678247e1cfe36cfefa
+
+
+def test_windows_computer_worker_cleans_up_before_registering_with_a_new_core(
+    tmp_path, monkeypatch
+):
+    from orchestrator.capability_broker import CapabilityBroker
+    from orchestrator.service_endpoints import ServiceEndpoint
+
+    state = _state(tmp_path)
+    state.capability_kind = "computer_control"
+    cleaned = []
+    monkeypatch.setattr(device_worker, "build_state", lambda args: state)
+    kernel = types.SimpleNamespace(
+        paths=types.SimpleNamespace(bridge_home=tmp_path, instance_id=state.instance_id),
+        kernel_pid=101,
+    )
+    broker = CapabilityBroker(kernel)
+    endpoint = ServiceEndpoint(
+        service="workbench", instance_id=state.instance_id, scheme="http",
+        host="127.0.0.1", port=18804, revision=1, published_at=time.time(),
+    )
+    monkeypatch.setattr("orchestrator.capability_broker.discover_worker_callback_hosts", lambda: ())
+    broker.start(endpoint)
+    bootstrap_file = broker.bootstrap_path
+    original_bootstrap = bootstrap_file.read_bytes()
+    load_bootstrap = device_worker._load_bootstrap
+    polls = iter(("initial", "missing", "legacy", "same-core", "new-core"))
+    observed = []
+
+    def advance_bootstrap(worker):
+        poll = next(polls)
+        observed.append(poll)
+        if poll == "missing":
+            bootstrap_file.unlink()
+        elif poll == "legacy":
+            legacy = json.loads(original_bootstrap)
+            legacy.pop("kernel_pid", None)
+            bootstrap_file.write_text(json.dumps(legacy), encoding="utf-8")
+        elif poll in {"same-core", "new-core"}:
+            kernel.kernel_pid = 202 if poll == "new-core" else 101
+            broker.start(endpoint)
+        return load_bootstrap(worker)
+
+    monkeypatch.setattr(device_worker, "_load_bootstrap", advance_bootstrap)
+    monkeypatch.setattr(device_worker, "HEARTBEAT_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(state, "cleanup", lambda *, reason: cleaned.append(reason))
+    monkeypatch.setattr(device_worker, "_windows_process_session", lambda: 1)
+    monkeypatch.setattr(device_worker, "_registration_payload", lambda state: {})
+    reported = []
+
+    def broker_request(url, **kwargs):
+        reported.append(kernel.kernel_pid)
+        return {"ok": True, "registration": {"instance_id": state.instance_id}}
+
+    class LocalServer:
+        server_address = ("127.0.0.1", 12345)
+
+        def __init__(self, address, worker):
+            pass
+
+        def shutdown(self):
+            state.stopping.set()
+
+        def serve_forever(self, *, poll_interval):
+            state.stopping.wait(5)
+
+        def server_close(self):
+            cleaned.append("server-closed")
+
+    monkeypatch.setattr(device_worker, "DeviceWorkerServer", LocalServer)
+    monkeypatch.setattr(device_worker, "_http_json", broker_request)
+    result = device_worker.main(["--kind", "computer_control", "--log-dir", str(tmp_path)])
+    assert result == 1
+    assert observed == ["initial", "missing", "legacy", "same-core", "new-core"]
+    assert reported == [101, 101, 101]
+    assert cleaned == ["worker-started", "worker-stopped", "server-closed"]
+    assert not state.status_path.exists()

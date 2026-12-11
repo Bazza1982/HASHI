@@ -1,4 +1,4 @@
-"""Provider invocation and structured recovery for HER v2."""
+"""Provider invocation and structured recovery for HERv3."""
 
 from __future__ import annotations
 
@@ -1518,7 +1518,7 @@ class RuntimeInvocationMixin:
     ) -> None:
         """Forward optional model-authored prose without workflow authority.
 
-        Direct has no Strategy/Planning stages. In the three public HER v2
+        Direct has no Strategy/Planning stages. In the three public HERv3
         modes, observable Execution activity belongs to ``/verbose`` and the
         completed outcome belongs to the final response, so a second semantic
         message at Execution completion would only duplicate those lanes.
@@ -1543,7 +1543,7 @@ class RuntimeInvocationMixin:
             )
         except CommentaryValidationError as exc:
             self.logger.warning(
-                "HER v2 ignored invalid optional commentary at %s/%s: %s",
+                "HERv3 ignored invalid optional commentary at %s/%s: %s",
                 stage.value,
                 attempt,
                 exc,
@@ -1573,7 +1573,7 @@ class RuntimeInvocationMixin:
         except Exception as exc:  # noqa: BLE001 - presentation is optional
             error_type = type(exc).__name__
             self.logger.warning(
-                "HER v2 commentary lane failed safely at %s/%s: %s",
+                "HERv3 commentary lane failed safely at %s/%s: %s",
                 stage.value,
                 attempt,
                 exc,
@@ -1702,7 +1702,7 @@ class RuntimeInvocationMixin:
             except Exception as exc:  # noqa: BLE001 - provisional display is optional
                 error_type = type(exc).__name__
                 self.logger.warning(
-                    "HER v2 draft commentary lane failed safely: %s", exc
+                    "HERv3 draft commentary lane failed safely: %s", exc
                 )
         self._audit_optional_commentary(
             state,
@@ -1748,7 +1748,7 @@ class RuntimeInvocationMixin:
             )
         except AuditPersistenceError as exc:
             self.logger.warning(
-                "HER v2 optional commentary audit failed without changing workflow: %s",
+                "HERv3 optional commentary audit failed without changing workflow: %s",
                 exc,
             )
 

@@ -345,6 +345,11 @@ _WORKBENCH_GATEWAY_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"}
 _WORKBENCH_SESSION_RUN_API_PATH = re.compile(r"^v1/sessions/[^/]+/runs/?$")
 _WORKBENCH_ADMIN_COMMAND_PATH = "/api/admin/command"
 _BRIDGE_HANDOFF_PROXY_TIMEOUT_SECONDS = 3590.0
+# A request may declare the budget it needs on the request itself; this hop
+# honours the declaration for the admin command route only, clamped to the same
+# ceiling its own default already uses.
+_WORKBENCH_GATEWAY_BUDGET_HEADER = "x-hashi-gateway-budget-ms"
+_WORKBENCH_GATEWAY_MAX_TIMEOUT_SECONDS = 120.0
 _WORKBENCH_GATEWAY_REQUEST_HEADERS = frozenset(
     {
         "accept",
@@ -2454,8 +2459,38 @@ def _workbench_gateway_timeout() -> float:
         return 30.0
 
 
+def _workbench_gateway_declared_timeout(
+    *, method: str, api_path: str, request_headers: dict[str, str] | None
+) -> float | None:
+    """The budget the caller declared for this one request, if it asked.
+
+    A single heavy command (/hashideploy fetches, verifies and prepares before
+    it answers) cannot fit the ordinary 30 s this hop grants, and the caller's
+    own wider deadline cannot extend this hop's pacing. So the admin command
+    route honours a declared budget, clamped to the same ceiling this module
+    already applies, and only when the caller states one. Every other route
+    keeps the budget this hop owns: a declared value there buys nothing.
+    """
+
+    if str(method or "").upper() != "POST":
+        return None
+    if str(api_path or "").strip().strip("/") != "admin/command":
+        return None
+    raw = str((request_headers or {}).get(_WORKBENCH_GATEWAY_BUDGET_HEADER) or "").strip()
+    # isdigit() accepts non-ASCII digits such as the superscript "\u00b2", which
+    # int() then refuses, and an absurdly long run of digits trips CPython's
+    # int-string limit. Stay on bounded ASCII decimals so a malformed header
+    # falls back to the route's own budget instead of raising inside the hop.
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 12:
+        return None
+    milliseconds = int(raw)
+    if milliseconds <= 0:
+        return None
+    return max(1.0, min(milliseconds / 1000.0, _WORKBENCH_GATEWAY_MAX_TIMEOUT_SECONDS))
+
+
 def _workbench_gateway_route_timeout(
-    *, method: str, api_path: str
+    *, method: str, api_path: str, request_headers: dict[str, str] | None = None
 ) -> float | None:
     normalized_path = str(api_path or "").strip().strip("/")
     if str(method or "").upper() == "POST" and normalized_path in {
@@ -2471,7 +2506,9 @@ def _workbench_gateway_route_timeout(
         )
 
         return float(AGENT_LIFECYCLE_REQUEST_TIMEOUT_SECONDS)
-    return None
+    return _workbench_gateway_declared_timeout(
+        method=method, api_path=api_path, request_headers=request_headers
+    )
 
 
 def _workbench_admin_token() -> str:
@@ -4299,6 +4336,7 @@ def create_app(
             timeout=_workbench_gateway_route_timeout(
                 method=request.method,
                 api_path=api_path,
+                request_headers=request_headers,
             ),
         ))
         try:

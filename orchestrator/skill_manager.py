@@ -1579,7 +1579,7 @@ class SkillManager:
     ) -> dict[str, Any]:
         """Create or update one Agent-owned interval heartbeat.
 
-        This is the typed write path for HER v2.  It deliberately accepts only
+        This is the typed write path for HERv3.  It deliberately accepts only
         the prompt action; privileged actions such as transcript export and
         Dream maintenance remain owned by their existing runtime managers.
         """

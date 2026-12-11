@@ -1,4 +1,4 @@
-"""Configuration and provider-role routing for HER v2."""
+"""Configuration and provider-role routing for HERv3."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ def _reject_removed_limits(
         return
     raise HERv2ConfigurationError(
         f"{location} contains removed execution limit field(s): "
-        f"{', '.join(sorted(found))}. HER v2 permits the meaningful-progress "
+        f"{', '.join(sorted(found))}. HERv3 permits the meaningful-progress "
         "liveness detector, one typed fresh-connection provider recovery, and the "
         "explicitly designed Reviewed remediation boundary; legacy generic ceilings "
         "must not be applied to Execution, Replanning, or Assured Review."
@@ -120,7 +120,7 @@ def _reject_removed_safety_switches(raw: Mapping[str, Any]) -> None:
     raise HERv2ConfigurationError(
         "her_v2 contains removed safety switch field(s): "
         f"{', '.join(sorted(found))}. Cognitive control is permanently active "
-        "for every HER v2 Agent and cannot be configured or disabled."
+        "for every HERv3 Agent and cannot be configured or disabled."
     )
 
 
@@ -169,10 +169,10 @@ class ProviderTarget:
     def __post_init__(self) -> None:
         if not self.engine.strip() or self.engine in {"her", "her-v2"}:
             raise HERv2ConfigurationError(
-                "HER v2 target must select a non-HER provider engine"
+                "HERv3 target must select a non-HER provider engine"
             )
         if not self.model.strip():
-            raise HERv2ConfigurationError("HER v2 target must select a model")
+            raise HERv2ConfigurationError("HERv3 target must select a model")
 
 
 DEFAULT_STAGE_ROLES: Mapping[Stage, str] = {
@@ -243,13 +243,13 @@ class HERv2Config:
     def __post_init__(self) -> None:
         if self.shadow_mode:
             raise HERv2ConfigurationError(
-                "HER v2 shadow mode has been permanently retired; use normal mode"
+                "HERv3 shadow mode has been permanently retired; use normal mode"
             )
         if self.routing_revision < 1 or self.capability_revision < 1:
-            raise HERv2ConfigurationError("HER v2 revisions must be positive")
+            raise HERv2ConfigurationError("HERv3 revisions must be positive")
         if self.routing_mode not in {"single", "hybrid"}:
             raise HERv2ConfigurationError(
-                f"unknown HER v2 routing mode: {self.routing_mode!r}"
+                f"unknown HERv3 routing mode: {self.routing_mode!r}"
             )
         target_providers = {target.engine for target in self.targets.values()}
         if self.routing_mode == "single" and len(target_providers) > 1:
@@ -306,7 +306,7 @@ class HERv2Config:
                 voice_providers.add(self.voice_fallback_text_target.engine)
             if voice_providers.difference(normal_providers):
                 raise HERv2ConfigurationError(
-                    "cross-provider voice routes require HER v2 Hybrid mode"
+                    "cross-provider voice routes require HERv3 Hybrid mode"
                 )
         if self.user_idle_timeout_s <= 0:
             raise HERv2ConfigurationError("idle-progress timeout must be positive")
@@ -382,7 +382,7 @@ class HERv2Config:
                 stage = Stage(str(stage_name).strip().lower())
             except ValueError as exc:
                 raise HERv2ConfigurationError(
-                    f"unknown HER v2 stage role: {stage_name!r}"
+                    f"unknown HERv3 stage role: {stage_name!r}"
                 ) from exc
             if stage is Stage.JSON_REPAIR:
                 raise HERv2ConfigurationError(

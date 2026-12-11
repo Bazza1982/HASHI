@@ -258,7 +258,7 @@ def normalise_v3_config(raw: Mapping[str, Any]) -> dict[str, Any]:
                 {
                     "field": key,
                     "action": "ignored_by_v3",
-                    "detail": f"legacy HERV2 field {key!r} is retired in HERV3 single-model routing",
+                    "detail": f"legacy v2 routing field {key!r} is retired in HERv3 single-model routing",
                 }
             )
     if raw.get("strategy_tools_enabled") is True:
@@ -301,7 +301,7 @@ def normalise_v3_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     if new_warnings:
         import logging
 
-        # Retired HERV2 routing fields stay silently compatible: they are
+        # Retired v2 routing fields stay silently compatible: they are
         # dropped into ``migration_warnings`` for diagnostics, but they are
         # not an operational fault and must not spam the log on every load.
         logging.getLogger(__name__).debug(

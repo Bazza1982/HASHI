@@ -439,7 +439,7 @@ def record_usage(
 ):
     """Append a usage record and return a structured :class:`UsageReceipt`.
 
-    ``line_items`` may carry a per-stage HER v2 breakdown.  When omitted, a
+    ``line_items`` may carry a per-stage HERv3 breakdown.  When omitted, a
     single aggregate line item is derived from the positional token arguments.
     The JSONL write remains a single aggregate record for backwards
     compatibility with :func:`get_summary`.

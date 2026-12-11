@@ -252,6 +252,15 @@ in force, and provider-confirmed overflow retains the existing typed capacity
 code. Native-media accounting follows the selected Provider. A capacity
 rejection after tool activity remains non-replayable without user reconciliation.
 
+### Cognitive boundary progress reports
+
+A tool-free boundary report keeps a bounded selection of distinct results
+across direction changes. Repeated job polls do not displace other findings.
+The watched-job summary uses the records returned by `background_job_status`
+and `background_job_list`. A terminal record removes its job. Jobs omitted
+from a filtered or limited listing retain their prior state. Command log
+contents, failed queries, and mismatched job identifiers do not change it.
+
 ### Completed-tool checkpoint provider-call continuation
 
 HERV3 may make a bounded transport retry of only the unfinished physical Model

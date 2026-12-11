@@ -1,4 +1,4 @@
-"""Provider-neutral stage envelopes for HER v2 model roles."""
+"""Provider-neutral stage envelopes for HERv3 model roles."""
 
 from __future__ import annotations
 
@@ -308,7 +308,7 @@ def render_stage_prompt(request: StageRequest) -> str:
         # Keep the user turn as data only so there is a single prompt document
         # defining sub-agent behaviour.
         return request.goal
-    raise ValueError(f"unsupported HER v2 stage: {request.stage!r}")
+    raise ValueError(f"unsupported HERv3 stage: {request.stage!r}")
 
 
 _SYSTEM_PROMPT_ASSETS = {
@@ -328,7 +328,7 @@ def uses_complete_system_prompt(stage: Stage) -> bool:
 
 
 def render_internal_stage_system_prompt(request: StageRequest) -> str | None:
-    """Render the tool/authority envelope for one internal HER v2 role."""
+    """Render the tool/authority envelope for one internal HERv3 role."""
 
     if request.role.startswith("sub_agent:"):
         raw_definition = request.context.get("assignment_definition")

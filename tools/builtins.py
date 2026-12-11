@@ -235,8 +235,15 @@ def _execution_receipt(
     return receipt
 
 
+def _child_process_environment() -> dict[str, str]:
+    """Keep Agent subprocesses from writing bytecode into a sealed runtime."""
+    env = dict(os.environ)
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    return env
+
+
 def _bash_process_kwargs() -> dict[str, Any]:
-    return process_group_kwargs()
+    return {**process_group_kwargs(), "env": _child_process_environment()}
 
 
 def _bash_process_group_id(proc: asyncio.subprocess.Process) -> int | None:

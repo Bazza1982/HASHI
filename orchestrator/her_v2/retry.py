@@ -1,4 +1,4 @@
-"""Side-effect-aware provider recovery policy for HER v2."""
+"""Side-effect-aware provider recovery policy for HERv3."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ class ProviderRetryPolicy:
 
     def __post_init__(self) -> None:
         if self.max_provider_retries != 1:
-            raise ValueError("HER v2 provider recovery must be exactly one retry")
+            raise ValueError("HERv3 provider recovery must be exactly one retry")
 
 
 DEFAULT_PROVIDER_RETRY_POLICY = ProviderRetryPolicy()

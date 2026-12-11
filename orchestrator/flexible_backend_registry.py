@@ -108,7 +108,7 @@ BACKEND_REGISTRY: dict[str, dict] = {
         "label": "HERV3",
         "privacy_levels": [0, 1, 2],
         # Provider, model and reasoning choices are instance-derived. Keeping
-        # placeholders here would leak the retired HER v2 route matrix.
+        # placeholders here would leak the retired HERv3 route matrix.
         "models": [],
         "default_model": None,
         "efforts": [],
@@ -271,7 +271,7 @@ def canonical_backend_engine(engine: str | None) -> str:
 
     ``her`` remains a public migration alias. ``claw-cli`` is deliberately not
     an alias: it named the removed upstream-derived runtime and must not imply
-    that the clean-room HER v2 implementation is Claw-compatible.
+    that the clean-room HERv3 implementation is Claw-compatible.
     """
 
     value = str(engine or "").strip()
@@ -326,7 +326,7 @@ def removed_backend_reason(engine: str | None) -> str | None:
 def apply_backend_policy_defaults(backend: dict) -> dict:
     """Apply backend-owned defaults without overriding explicit authority.
 
-    HER v2 is intentionally YOLO out of the box for personal HASHI agents:
+    HERv3 is intentionally YOLO out of the box for personal HASHI agents:
     full-drive scope, unrestricted HASHI tools, and the corresponding
     permission-mode marker.  Every field remains individually overridable in
     an Agent's explicit ``her-v2`` backend row.
@@ -351,10 +351,10 @@ def apply_backend_policy_defaults(backend: dict) -> dict:
 def normalize_allowed_backends(backends: list) -> list[dict]:
     """Normalize backend IDs and apply each explicit backend's default policy.
 
-    HER v2 requires explicit provider-role grants, so synthesising a generic
+    HERv3 requires explicit provider-role grants, so synthesising a generic
     HER row would be both unusable and an authority expansion.  If an explicit
     ``her-v2`` row is present, obsolete alias rows are discarded rather than
-    allowed to shadow its configuration.  An explicit HER v2 row receives the
+    allowed to shadow its configuration.  An explicit HERv3 row receives the
     backend-owned YOLO defaults, while any authority fields supplied by the
     user remain unchanged.
     """
@@ -387,7 +387,7 @@ def is_cli_backend(engine: str | None) -> bool:
 def is_selectable_backend(engine: str | None) -> bool:
     """Return whether an engine may be selected as a top-level runtime.
 
-    Provider-only engines remain registered because HER v2 profiles and
+    Provider-only engines remain registered because HERv3 profiles and
     internal renderers still use their adapters.  They are intentionally
     absent from user-facing backend selection.
     """
@@ -403,11 +403,11 @@ def is_selectable_backend(engine: str | None) -> bool:
 def migrate_provider_only_active_backend(
     engine: str | None, backends: list[dict]
 ) -> str:
-    """Move a legacy direct provider selection onto the HER v2 runtime.
+    """Move a legacy direct provider selection onto the HERv3 runtime.
 
     The provider rows remain in ``allowed_backends`` as HER authorisation and
     model catalogues.  Migration is safe only when the Agent explicitly grants
-    HER v2; otherwise startup fails with an actionable configuration error.
+    HERv3; otherwise startup fails with an actionable configuration error.
     """
 
     if reason := removed_backend_reason(engine):

@@ -551,6 +551,20 @@ class FlexibleAgentRuntime:
             return False
         from orchestrator.telegram_actor_scope import scoped_access_enabled
 
+        # No owner configured: the owner/scoped assertions do not apply to the
+        # placeholder actor, but only for the authenticated native (Workbench)
+        # command entry and only for the exact integer 0. 0.0, booleans and any
+        # call that did not come from that entry keep the previous rejection.
+        if (
+            type(user_id) is int
+            and user_id == 0
+            and not getattr(self.global_config, "authorized_id", None)
+        ):
+            from orchestrator.native_command_scope import on_native_command_surface
+
+            if on_native_command_surface():
+                return True
+
         if scoped_access_enabled(self):
             from orchestrator.telegram_actor_scope import runtime_snapshot
 
@@ -12881,7 +12895,7 @@ class FlexibleAgentRuntime:
             html_text = format_herv2_card(card_data, locale=locale, surface="telegram")
             plain_text = format_herv2_card(card_data, locale=locale, surface="plain")
         except Exception:
-            self.logger.exception("herv2 routing card formatting failed")
+            self.logger.exception("HERv3 routing card formatting failed")
             return
 
         recorded = None
@@ -12902,10 +12916,10 @@ class FlexibleAgentRuntime:
                 presentation_channel="herv2",
             )
         except Exception:
-            self.logger.exception("herv2 routing card canonical event persistence failed")
+            self.logger.exception("HERv3 routing card canonical event persistence failed")
             return
         if not isinstance(recorded, Mapping):
-            self.logger.warning("herv2 routing card was not committed to the Session")
+            self.logger.warning("HERv3 routing card was not committed to the Session")
             return
         if not getattr(item, "deliver_to_telegram", True):
             return
@@ -12921,7 +12935,7 @@ class FlexibleAgentRuntime:
                 frontend_owner_id=str(getattr(item, "owner_id", "") or ""),
             )
         except Exception:
-            self.logger.exception("herv2 card connector delivery failed")
+            self.logger.exception("HERv3 card connector delivery failed")
 
     async def _send_meditation_cost_tail(
         self, job: dict[str, Any]

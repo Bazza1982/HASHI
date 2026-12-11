@@ -1,4 +1,4 @@
-"""Evidence-aware, provider-neutral working state for one HER v2 Turn.
+"""Evidence-aware, provider-neutral working state for one HERv3 Turn.
 
 The projection stores task conclusions and evidence references, never hidden
 chain-of-thought.  Models own the semantics of each delta; runtime validates

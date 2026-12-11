@@ -56,9 +56,22 @@ func readHealthCases() ([]goldenHealthCase, error) {
 
 func main() {
 	selected := flag.String("fixture", "", "synthetic profile: ready, degraded, or disabled")
+	shadow := flag.String("shadow-upstream", "", "isolated loopback Python Remote origin")
+	listen := flag.String("shadow-listen", "127.0.0.1:0", "isolated IP address and port for shadow traffic")
+	cert := flag.String("shadow-tls-cert", "", "PEM certificate for the shadow listener")
+	key := flag.String("shadow-tls-key", "", "PEM private key for the shadow listener")
 	flag.Parse()
+	if *shadow != "" {
+		if *selected != "" {
+			log.Fatal("choose either -shadow-upstream or -fixture")
+		}
+		if err := runShadow(*shadow, *listen, *cert, *key); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *selected == "" {
-		fmt.Fprintln(os.Stderr, "Remote protocol prototype: select a synthetic -fixture to run the loopback test server")
+		fmt.Fprintln(os.Stderr, "Remote protocol prototype: select -fixture or -shadow-upstream to run an isolated listener")
 		os.Exit(2)
 	}
 	cases, err := readHealthCases()

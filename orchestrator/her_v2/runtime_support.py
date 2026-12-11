@@ -1,4 +1,4 @@
-"""Lifecycle, delivery, audit, and result support for HER v2."""
+"""Lifecycle, delivery, audit, and result support for HERv3."""
 
 from __future__ import annotations
 
@@ -129,7 +129,7 @@ class RuntimeSupportMixin:
             )
         except Exception as exc:
             self.logger.warning(
-                "HER v2 activity delivery failed safely: turn=%s event=%s error=%s",
+                "HERv3 activity delivery failed safely: turn=%s event=%s error=%s",
                 state.ledger.turn_id,
                 event_id,
                 type(exc).__name__,
@@ -294,7 +294,7 @@ class RuntimeSupportMixin:
                 error_type=type(exc).__name__,
             )
             self.logger.warning(
-                "HER v2 required Persona rendering degraded safely: %s", exc
+                "HERv3 required Persona rendering degraded safely: %s", exc
             )
 
         self._audit(
@@ -341,7 +341,7 @@ class RuntimeSupportMixin:
             raise
         except Exception as exc:  # noqa: BLE001 - final delivery remains required
             self.logger.warning(
-                "HER v2 commentary close failed before terminal delivery: %s",
+                "HERv3 commentary close failed before terminal delivery: %s",
                 exc,
             )
 
@@ -428,7 +428,7 @@ class RuntimeSupportMixin:
             delivered = False
             disposition = "transport_exception"
             self.logger.warning(
-                "HER v2 %s delivery failed without changing workflow authority: %s",
+                "HERv3 %s delivery failed without changing workflow authority: %s",
                 kind,
                 exc,
             )
@@ -518,7 +518,7 @@ class RuntimeSupportMixin:
         except Exception as exc:
             disposition = "provisional_resolution_exception"
             self.logger.warning(
-                "HER v2 initial %s resolution failed without changing workflow "
+                "HERv3 initial %s resolution failed without changing workflow "
                 "authority: %s",
                 resolution,
                 exc,
@@ -726,7 +726,7 @@ class RuntimeSupportMixin:
                     terminal_state=terminal,
                 )
             except Exception as exc:
-                self.logger.warning("HER v2 Meditation failed safely: %s", exc)
+                self.logger.warning("HERv3 Meditation failed safely: %s", exc)
 
         task = asyncio.create_task(_run())
         self._background_tasks.add(task)

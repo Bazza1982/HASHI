@@ -1,4 +1,4 @@
-"""Meaningful-progress tracking for HER v2 idle timeout enforcement."""
+"""Meaningful-progress tracking for HERv3 idle timeout enforcement."""
 
 from __future__ import annotations
 

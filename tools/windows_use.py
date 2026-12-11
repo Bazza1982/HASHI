@@ -120,7 +120,13 @@ function Resolve-UsecomputerPath {
         return $env:HASHI_WINDOWS_USECOMPUTER_BIN
     }
 
-    $candidates = @(
+    $candidates = @()
+    if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") {
+        # Upstream usecomputer JS wrapper rejects win32-arm64 Node; invoke its bundled
+        # win32-x64 executable directly so Windows 11 Prism runs it without Node.
+        $candidates += (Join-Path $env:APPDATA "npm\node_modules\usecomputer\dist\win32-x64\usecomputer.exe")
+    }
+    $candidates += @(
         (Join-Path $env:APPDATA "npm\usecomputer.cmd"),
         (Join-Path $env:APPDATA "npm\usecomputer.ps1")
     )

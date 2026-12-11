@@ -1,4 +1,4 @@
-"""Modular, provider-neutral HER v2 stage orchestrator."""
+"""Modular, provider-neutral HERv3 stage orchestrator."""
 
 from __future__ import annotations
 
@@ -253,7 +253,7 @@ class _TurnState:
 
 
 class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
-    """Execute one HER v2 turn while enforcing the locked runtime invariants."""
+    """Execute one HERv3 turn while enforcing the locked runtime invariants."""
 
     def __init__(
         self,
@@ -323,7 +323,7 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
     ) -> TurnResult:
         prompt = str(request or "").strip()
         if not prompt:
-            raise ValueError("HER v2 requires a non-empty authoritative request")
+            raise ValueError("HERv3 requires a non-empty authoritative request")
         effort_value = parse_effort(effort)
         identity = turn_id or f"{request_id}-{uuid.uuid4().hex[:12]}"
         request_ref = f"hashi-request:{request_id}"
@@ -342,7 +342,7 @@ class HERv2Runtime(RuntimeInvocationMixin, RuntimeSupportMixin):
             request_mode=(
                 str(request_mode or "text").strip().casefold() or "text"
             ),
-            # Cognitive control is a permanent HER v2 safety invariant, not an
+            # Cognitive control is a permanent HERv3 safety invariant, not an
             # Agent/configuration capability. Every Turn therefore owns one
             # lifecycle-wide TaskState before any stage is invoked.
             task_state=HERTaskState(

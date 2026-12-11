@@ -115,7 +115,14 @@ async def try_dispatch_command_interaction_transport(
         except (OSError, ValueError, TypeError, LookupError):
             raise InteractionError("command_menu_forbidden", 403) from None
         checker = getattr(runtime, "_is_authorized_user", None)
-        if type(actor) is not int or (callable(checker) and not checker(actor)):
+        # No primary user configured: the placeholder actor (0) is not an
+        # identity, so the owner/scoped assertion does not apply here either;
+        # command_interaction_bridge applies the same rule downstream.
+        # Instances that do configure an owner keep the strict check.
+        owner_configured = bool(getattr(config, "authorized_id", None))
+        if type(actor) is not int or (
+            owner_configured and callable(checker) and not checker(actor)
+        ):
             raise InteractionError("command_menu_forbidden", 403)
         metadata: dict[str, Any] = {
             "actor_id": actor,

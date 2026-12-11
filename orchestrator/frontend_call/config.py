@@ -269,7 +269,12 @@ class CallConfig:
         rather than silently speaking through a service nobody chose.
         """
 
-        from .defaults import BUILTIN_TTS_TARGET, BUILTIN_TTS_VOICE, default_tts_slot
+        from .defaults import (
+            BOOTSTRAP_KEY,
+            BUILTIN_TTS_TARGET,
+            BUILTIN_TTS_VOICE,
+            default_tts_slot,
+        )
 
         default = doc.get("default_profile")
         if not isinstance(default, dict):
@@ -279,6 +284,16 @@ class CallConfig:
             return doc
         if isinstance(slot, dict):
             if slot.get("target_id") in targets:
+                return doc
+            # Content equality cannot prove provenance: the published OpenRouter
+            # example names exactly this slot and an administrator may copy it
+            # verbatim. Only a declaration this code bootstrapped carries the
+            # marker, so an explicit copy of the same value stays untouched.
+            marker = doc.get(BOOTSTRAP_KEY)
+            # Accept only the JSON boolean this code writes: a marker that is
+            # not an object has no .get, and a string such as "false" is truthy,
+            # so both must mean "not ours" instead of raising or misfiring.
+            if not isinstance(marker, dict) or marker.get("tts") is not True:
                 return doc
             # Only the exact slot the bootstrap writes proves the default is
             # ours: an administrator who picked the same provider with another

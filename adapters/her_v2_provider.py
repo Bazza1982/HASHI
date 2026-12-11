@@ -1,4 +1,4 @@
-"""HASHI provider, delivery, and Persona bridges for HER v2."""
+"""HASHI provider, delivery, and Persona bridges for HERv3."""
 
 from __future__ import annotations
 
@@ -162,7 +162,7 @@ def _request_recovery_kind(request: StageRequest) -> str:
 def _answer_preview_allowed(request: StageRequest) -> bool:
     """Return whether provider text is already user-visible for this stage.
 
-    HER v2 uses provider text as a structured control carrier for strategy,
+    HERv3 uses provider text as a structured control carrier for strategy,
     planning, replanning, review, and tool-enabled execution.  Those deltas
     stay internal.  The remaining presentation stages either explicitly
     accept natural-language text or have no tool loop that could emit private
@@ -305,6 +305,38 @@ def _normalise_backend_text(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         return "".join(_normalise_backend_text(item) for item in value)
     return str(value)
+
+
+_TERMINAL_CLAIM_TOKENS = frozenset(
+    {
+        "completed",
+        "complete",
+        "done",
+        "succeeded",
+        "success",
+        "finished",
+        "goal_achieved",
+    }
+)
+
+
+def _paused_structured_data(response: BackendResponse) -> Mapping[str, Any]:
+    """Structured result for a stage paused at the cognitive boundary.
+
+    The controller's report replaces the model text, so the model's own
+    unconfirmed "completed" disposition cannot stand beside it: the text, the
+    structured result and the controller state have to say the same thing.
+    """
+
+    data = dict(_provider_structured_data(response))
+    for key in ("disposition", "status", "state", "phase", "run_state", "job_status"):
+        value = data.get(key)
+        if not isinstance(value, str):
+            continue
+        if value.strip().casefold() in _TERMINAL_CLAIM_TOKENS:
+            data.pop(key, None)
+    data["cognitive_decision_required"] = True
+    return data
 
 
 def _provider_structured_data(response: BackendResponse) -> Mapping[str, Any]:
@@ -665,6 +697,46 @@ def _registry_allowed_names(registry: Any) -> tuple[str, ...]:
         if name:
             result.append(name)
     return tuple(result)
+
+
+_COGNITIVE_REPORT_KEY = "report"
+_COGNITIVE_REPORT_CONTRACT = (
+    "Reply with one JSON object and nothing else: "
+    '{"report": "<plain-language update for the user>"}. '
+    "Do not call any tool."
+)
+
+
+def _cognitive_report_from_contract(text: str) -> "str | None":
+    """Accept a boundary report only when it satisfies the JSON contract.
+
+    The upstream falls back to plain text when it cannot parse a tool call, so
+    the raw reply cannot be told apart from bare ``<tool_call>`` markup by
+    inspecting ``tool_calls``.  The report is therefore requested in one
+    machine-checkable shape and only that shape is trusted; anything else
+    leaves the controller's own text to answer the user.
+    """
+
+    body = str(text or "").strip()
+    if not body:
+        return None
+    if body.startswith("```"):
+        body = body.split(chr(10), 1)[-1] if chr(10) in body else ""
+        body = body.rstrip()
+        if body.endswith("```"):
+            body = body[: -3]
+        body = body.strip()
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict) or set(payload) != {_COGNITIVE_REPORT_KEY}:
+        return None
+    report = payload.get(_COGNITIVE_REPORT_KEY)
+    if not isinstance(report, str):
+        return None
+    report = report.strip()
+    return report or None
 
 
 def _registry_tool_definitions(registry: Any) -> tuple[dict[str, Any], ...]:
@@ -1654,6 +1726,7 @@ class _CognitiveControlToolRegistry:
         self._model = str(model or "")
         self._turn_services = turn_services
         self._audit_serial = 0
+        self._report_only = False
         self._state_lock = threading.Lock()
         self._pending_run_questions: dict[str, dict[str, Any]] = {}
         self._run_question_poll_serial = 0
@@ -1676,6 +1749,29 @@ class _CognitiveControlToolRegistry:
     @property
     def cognitive_final_response_required(self) -> bool:
         return self.controller.final_response_required
+
+    def correction_instruction(self) -> str:
+        return self.controller.correction_instruction()
+
+    def final_response_message(self) -> str:
+        return self.controller.final_response_message()
+
+    def set_report_only(self, value: bool) -> None:
+        """Withdraw every tool for the tool-free boundary report.
+
+        A ``REVISE_DIRECTION`` revision re-opens tools, so the report cannot
+        rely on the current mode to be tool-free; it forces an empty set.
+        """
+
+        self._report_only = bool(value)
+
+    def report_brief(self) -> str:
+        """This stage's recorded progress, for the tool-free report."""
+
+        return self.controller.report_brief()
+
+    def final_response_instruction(self) -> str:
+        return self.controller.final_response_instruction()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._base, name)
@@ -1709,6 +1805,8 @@ class _CognitiveControlToolRegistry:
         return frozenset(normalized)
 
     def get_tool_definitions(self, tiers=None):
+        if self._report_only:
+            return []
         if self.controller.awaiting_decision:
             return [self.controller.decision_schema()]
         if self.controller.final_response_required:
@@ -1730,6 +1828,8 @@ class _CognitiveControlToolRegistry:
         return selected
 
     def allowed_tool_names(self) -> tuple[str, ...]:
+        if self._report_only:
+            return ()
         if self.controller.awaiting_decision:
             return (COGNITIVE_DECISION_TOOL,)
         if self.controller.final_response_required:
@@ -1744,6 +1844,8 @@ class _CognitiveControlToolRegistry:
 
     def is_allowed(self, tool_name: str) -> bool:
         name = str(tool_name or "")
+        if self._report_only:
+            return False
         if self.controller.awaiting_decision:
             return name == COGNITIVE_DECISION_TOOL
         if self.controller.final_response_required:
@@ -1775,6 +1877,8 @@ class _CognitiveControlToolRegistry:
         """
 
         name = str(tool_name or "")
+        if self._report_only:
+            return False
         if self.controller.awaiting_decision:
             return name == COGNITIVE_DECISION_TOOL
         if self.controller.final_response_required:
@@ -2095,6 +2199,10 @@ class _CognitiveControlToolRegistry:
                     "task_state": task_snapshot,
                 }
             )
+        reminder = self.controller.take_soft_reminder()
+        if reminder:
+            output += "\n\nHASHI_COGNITIVE_REMINDER\n" + reminder
+            details.setdefault("control_disposition", "cognitive_reminder")
         if interrupt is not None:
             payload = self.controller.interrupt_payload()
             self._audit(
@@ -2136,6 +2244,28 @@ class _CognitiveControlToolRegistry:
 
     async def execute(self, tool_name: str, arguments: dict, tool_call_id: str = ""):
         name = str(tool_name or "")
+        if self._report_only:
+            # The boundary report is tool-free on the execution side as well: a
+            # structured call the upstream still emits must reach neither an
+            # ordinary tool nor the internal decision.
+            return self._result(
+                tool_call_id=tool_call_id,
+                output=json.dumps(
+                    {
+                        "status": "blocked",
+                        "code": "COGNITIVE_REPORT_ONLY",
+                        "instruction": (
+                            "This turn is the tool-free final report; answer in "
+                            "plain natural language."
+                        ),
+                    }
+                ),
+                is_error=True,
+                details={
+                    "control_disposition": "report_only",
+                    "cognitive_control": self.controller.snapshot(),
+                },
+            )
         if name == COGNITIVE_DECISION_TOOL:
             decision, rejected = self.controller.decide(
                 arguments,
@@ -4311,7 +4441,7 @@ class HashiStageProvider(StageProvider):
                 retryable=False,
                 code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR,
                 human_description=(
-                    "HER v2 must use hashi-api for configured GPT models rather "
+                    "HERv3 must use hashi-api for configured GPT models rather "
                     "than selecting the Codex backend internally."
                 ),
             )
@@ -5381,6 +5511,199 @@ class HashiStageProvider(StageProvider):
             )
         self._visual_fallback_warning_keys.add(warning_key)
 
+    async def _settle_cognitive_completion(
+        self,
+        *,
+        backend: Any,
+        stage_prompt: str,
+        generation_kwargs: Mapping[str, Any],
+        request: StageRequest,
+        profile: Any = None,
+        response: Any = None,
+        registry: Any = None,
+    ) -> tuple[Any, str | None, bool]:
+        """Keep the cognitive state machine consistent at a tool-free reply.
+
+        A stage held at the decision boundary must never hand the model's raw
+        text to the user: that text can be unstructured tool-call markup. One
+        corrective replay asks for the structured decision, and a refusal after
+        it withdraws the tools and returns the controller's own plain-language
+        report.  When that report is produced it also replaces the model text,
+        so the model's own unconfirmed completion claim never survives beside it.
+        Every provider call made inside this settle is accounted exactly once,
+        which is why the caller skips its own accumulation afterwards.
+        """
+
+        self._account_stage_response(response)
+        recovered = True
+        verdict = registry.note_provider_completion()
+        if verdict == "CORRECTION_REQUIRED":
+            correction = registry.correction_instruction()
+            if correction:
+                replayed = await self._cognitive_replay(
+                    backend=backend,
+                    stage_prompt=stage_prompt,
+                    generation_kwargs=generation_kwargs,
+                    request=request,
+                    profile=profile,
+                    instruction=correction,
+                    suffix="cognitive-correction",
+                    recovery_kind="cognitive_correction",
+                )
+                if replayed is not None:
+                    response = replayed
+                else:
+                    # The replay failed, raised or came back unusable. The
+                    # decision it was asked for may already be committed, in
+                    # which case the controller reports the stage as completed
+                    # and the first unstructured text would be handed to the
+                    # user. Force the controller's own report instead.
+                    recovered = False
+                # The correction was attempted either way: a replay that failed,
+                # raised or came back without a decision must never fall back to
+                # the first unstructured text, so the boundary is settled again.
+                verdict = registry.note_provider_completion()
+                if verdict == "CORRECTION_REQUIRED":
+                    verdict = "FINAL_RESPONSE_REQUIRED"
+        # Only the boundary we just escalated to replaces the model output.  A
+        # legitimate FINALIZE decision also leaves the controller in the
+        # final-response mode, and there the model's own answer is correct.
+        if verdict == "FINAL_RESPONSE_REQUIRED" or not recovered:
+            report = await self._cognitive_plain_report(
+                backend=backend,
+                stage_prompt=stage_prompt,
+                generation_kwargs=generation_kwargs,
+                request=request,
+                profile=profile,
+                registry=registry,
+            )
+            return response, report or registry.final_response_message(), True
+        return response, None, True
+
+    def _account_stage_response(
+        self,
+        response: Any,
+        *,
+        request: Any = None,
+        profile: Any = None,
+        phase_suffix: str = "",
+        recovery_kind: str = "none",
+    ) -> None:
+        """Account one real provider call exactly once."""
+
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self._accumulate_usage(usage)
+        self.cost_usd += float(getattr(response, "cost_usd", 0.0) or 0.0)
+        self.tool_call_count += int(getattr(response, "tool_call_count", 0) or 0)
+        self.tool_loop_count += int(getattr(response, "tool_loop_count", 0) or 0)
+        if request is None or profile is None or not phase_suffix:
+            return
+        self._record_usage_line_item(
+            request_id=getattr(request, "request_ref", "") or request.turn_id,
+            phase=request.stage.value,
+            engine=profile.engine,
+            model=profile.model,
+            response=response,
+            invocation_id=f"{getattr(request, 'invocation_id', '')}:{phase_suffix}",
+            attempt=getattr(request, "attempt", 1),
+            recovery_kind=recovery_kind,
+        )
+
+    async def _cognitive_replay(
+        self,
+        *,
+        backend: Any,
+        stage_prompt: str,
+        generation_kwargs: Mapping[str, Any],
+        request: StageRequest,
+        profile: Any,
+        instruction: str,
+        suffix: str,
+        recovery_kind: str = "none",
+    ) -> Any:
+        """Run one extra provider call for the boundary, tolerating a failure."""
+
+        try:
+            replayed = await backend.generate_response(
+                stage_prompt + "\n\n" + instruction,
+                f"{request.turn_id}:{request.stage.value}:{request.attempt}:{suffix}",
+                **dict(generation_kwargs),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
+        if replayed is None:
+            return None
+        # A call that failed still cost money; its receipt is the only record of
+        # that usage, so account it before deciding whether the content is used.
+        self._account_stage_response(
+            replayed,
+            request=request,
+            profile=profile,
+            phase_suffix=suffix,
+            recovery_kind=recovery_kind,
+        )
+        if not getattr(replayed, "is_success", False):
+            return None
+        return replayed
+
+    async def _cognitive_plain_report(
+        self,
+        *,
+        backend: Any,
+        stage_prompt: str,
+        generation_kwargs: Mapping[str, Any],
+        request: StageRequest,
+        profile: Any,
+        registry: Any,
+    ) -> str | None:
+        """Run the tool-free plain-language report the boundary owes the user."""
+
+        instruction = getattr(registry, "final_response_instruction", None)
+        instruction = instruction() if callable(instruction) else ""
+        if not instruction:
+            return None
+        brief = getattr(registry, "report_brief", None)
+        brief = brief() if callable(brief) else ""
+        if brief:
+            instruction = instruction + "\n\n" + brief
+        instruction = instruction + "\n\n" + _COGNITIVE_REPORT_CONTRACT
+        # The report must be tool-free on every entry path.  A REVISE_DIRECTION
+        # revision (or a committed decision) can leave the live registry with
+        # tools re-opened, and this prompt cannot restrict them on its own, so
+        # the registry is emptied for the duration of this call.
+        withdraw = getattr(registry, "set_report_only", None)
+        if callable(withdraw):
+            withdraw(True)
+        try:
+            reported = await self._cognitive_replay(
+                backend=backend,
+                stage_prompt=stage_prompt,
+                generation_kwargs=generation_kwargs,
+                request=request,
+                profile=profile,
+                instruction=instruction,
+                suffix="cognitive-report",
+                recovery_kind="cognitive_report",
+            )
+        finally:
+            if callable(withdraw):
+                withdraw(False)
+        if reported is None:
+            return None
+        # The boundary already withdrew the tools, so a tool call here means the
+        # model kept calling one.
+        if getattr(reported, "tool_calls", None):
+            return None
+        text = _normalise_backend_text(getattr(reported, "text", "") or "")
+        # Only the contracted shape is a verifiable report: a parse fallback
+        # hands back the same bare tool text the boundary is trying to replace,
+        # which cannot be told apart from legal prose.  Anything else leaves the
+        # controller's own text to answer the user.
+        return _cognitive_report_from_contract(text)
+
     async def invoke(
         self, profile: ProviderProfile, request: StageRequest
     ) -> StageResponse:
@@ -5394,7 +5717,7 @@ class HashiStageProvider(StageProvider):
                 retryable=False,
                 code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR,
                 human_description=(
-                    "HER v2 must use hashi-api for configured GPT models rather "
+                    "HERv3 must use hashi-api for configured GPT models rather "
                     "than selecting the Codex backend internally."
                 ),
             )
@@ -5593,7 +5916,7 @@ class HashiStageProvider(StageProvider):
         evidence_registry: _EvidenceRecordingToolRegistry | None = None
         cognitive_registry: _CognitiveControlToolRegistry | None = None
         if selected_registry is not None:
-            # The Agent-level registry owns permissions, not HER v2 execution
+            # The Agent-level registry owns permissions, not HERv3 execution
             # length.  HER tool-enabled stages continue until the model
             # finishes, fails, or the request is cancelled.
             evidence_registry = _EvidenceRecordingToolRegistry(
@@ -6073,7 +6396,7 @@ class HashiStageProvider(StageProvider):
                 return
             if not event.delivery_class:
                 event.delivery_class = owner
-            # Provider-native progress is not the HER v2 commentary contract.
+            # Provider-native progress is not the HERv3 commentary contract.
             # Model-authored commentary from actual tool-enabled Direct and
             # Execution calls must cross the typed Persona pipeline before it
             # can become user-facing. The stage prompt remains helpful source
@@ -6120,7 +6443,7 @@ class HashiStageProvider(StageProvider):
                 except Exception as exc:  # noqa: BLE001 - optional presentation
                     accepted = False
                     self.logger.warning(
-                        "HER v2 provider commentary packaging failed safely at "
+                        "HERv3 provider commentary packaging failed safely at "
                         "%s/%s: %s",
                         request.stage.value,
                         request.attempt,
@@ -6384,7 +6707,7 @@ class HashiStageProvider(StageProvider):
                 if not _install_system_prompt(backend, system_prompt):
                     if primary_execution or primary_direct:
                         raise StageInvocationError(
-                            f"{request.stage.value} backend cannot isolate the HER v2 system prompt",
+                            f"{request.stage.value} backend cannot isolate the HERv3 system prompt",
                             retryable=False,
                             code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR,
                             human_description=(
@@ -6403,7 +6726,7 @@ class HashiStageProvider(StageProvider):
                         or uses_complete_system_prompt(request.stage)
                     ):
                         raise StageInvocationError(
-                            f"{request.stage.value} backend cannot isolate the HER v2 system prompt",
+                            f"{request.stage.value} backend cannot isolate the HERv3 system prompt",
                             retryable=False,
                             code=ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR,
                             human_description=(
@@ -6828,7 +7151,7 @@ class HashiStageProvider(StageProvider):
                         if not _install_system_prompt(fallback_backend, system_prompt):
                             raise StageInvocationError(
                                 "native voice fallback backend cannot isolate the "
-                                "HER v2 system prompt",
+                                "HERv3 system prompt",
                                 retryable=False,
                                 code=(ProviderFailureCode.PROVIDER_CONFIGURATION_ERROR),
                             )
@@ -7083,18 +7406,36 @@ class HashiStageProvider(StageProvider):
                     ),
                     details={"stop_reason": response.stop_reason},
                 )
+            cognitive_final_text: str | None = None
+            cognitive_settled = False
             if cognitive_registry is not None:
-                cognitive_registry.note_provider_completion()
-            self._accumulate_usage(response.usage)
-            self.cost_usd += float(response.cost_usd or 0.0)
-            self.tool_call_count += int(response.tool_call_count or 0)
-            self.tool_loop_count += int(response.tool_loop_count or 0)
+                response, cognitive_final_text, cognitive_settled = (
+                    await self._settle_cognitive_completion(
+                        backend=backend,
+                        stage_prompt=stage_prompt,
+                        generation_kwargs=generation_kwargs,
+                        request=request,
+                        profile=profile,
+                        response=response,
+                        registry=cognitive_registry,
+                    )
+                )
+            if not cognitive_settled:
+                self._account_stage_response(response)
             tool_receipts = (
                 evidence_registry.receipts if evidence_registry is not None else ()
             )
+            if cognitive_final_text is not None:
+                stage_answer = cognitive_final_text
+            else:
+                stage_answer = _normalise_backend_text(response.text)
             return StageResponse(
-                text=_normalise_backend_text(response.text),
-                data=_provider_structured_data(response),
+                text=stage_answer,
+                data=(
+                    _paused_structured_data(response)
+                    if cognitive_final_text is not None
+                    else _provider_structured_data(response)
+                ),
                 reasoning_trace="".join(reasoning_chunks).strip() or None,
                 provider=profile.engine,
                 model=profile.model,
@@ -7441,7 +7782,7 @@ class HashiStageProvider(StageProvider):
                     },
                 )
             self.logger.warning(
-                "HER v2 Persona provider retry: label=%s attempt=%s "
+                "HERv3 Persona provider retry: label=%s attempt=%s "
                 "error_code=%s retry_after_s=%.3f fresh_connection=true",
                 message_label,
                 attempt,
@@ -7784,7 +8125,7 @@ class _ConfiguredPersonaPackager(PersonaPackager, RequiredPersonaRenderer):
             declared_failure, failure_reason = _persona_commentary_agent_failure(text)
             if declared_failure:
                 self.logger.warning(
-                    "HER v2 Persona commentary agent declared failure; "
+                    "HERv3 Persona commentary agent declared failure; "
                     "using display-name fallback: reason=%s",
                     failure_reason,
                 )
@@ -7795,7 +8136,7 @@ class _ConfiguredPersonaPackager(PersonaPackager, RequiredPersonaRenderer):
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - deterministic presentation fallback
-            self.logger.warning("HER v2 Persona packaging failed safely: %s", exc)
+            self.logger.warning("HERv3 Persona packaging failed safely: %s", exc)
             return self._fallback(commentary, type(exc).__name__)
         return PackagedCommentary(
             source_event_id=commentary.event_id,
@@ -7850,7 +8191,7 @@ class _ConfiguredPersonaPackager(PersonaPackager, RequiredPersonaRenderer):
             declared_failure, failure_reason = _persona_commentary_agent_failure(text)
             if declared_failure:
                 self.logger.warning(
-                    "HER v2 Persona commentary agent declared clarification failure; "
+                    "HERv3 Persona commentary agent declared clarification failure; "
                     "using display-name fallback: reason=%s",
                     failure_reason,
                 )
@@ -7862,7 +8203,7 @@ class _ConfiguredPersonaPackager(PersonaPackager, RequiredPersonaRenderer):
             raise
         except Exception as exc:  # noqa: BLE001 - required content has safe fallback
             self.logger.warning(
-                "HER v2 required Persona rendering failed safely: %s", exc
+                "HERv3 required Persona rendering failed safely: %s", exc
             )
             return self._required_fallback(message, type(exc).__name__)
         return RenderedRequiredMessage(

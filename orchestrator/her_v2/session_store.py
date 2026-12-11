@@ -1,4 +1,4 @@
-"""Durable provider-neutral state for HER v2 fixed-backend sessions.
+"""Durable provider-neutral state for HERv3 fixed-backend sessions.
 
 The HASHI SessionStore owns the external conversation binding.  This store owns
 HER's logical thread after that binding enters the backend: accepted messages,

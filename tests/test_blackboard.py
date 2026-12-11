@@ -1365,3 +1365,138 @@ def test_the_voice_state_rpc_reports_the_voice_that_speaks():
     assert state["profile"] == "warm_female"
     assert state["voice_provider"] == "edge"
     assert state["voice_name"] == "zh-CN-B"
+
+
+# ---- delete route (the board being erased) -------------------------------
+
+
+def test_the_router_accepts_the_delete_verb(tmp_path: Path):
+    import aiohttp.web as web
+
+    server = _StubServer(web.Application(), _config(tmp_path))
+    register_routes(server)
+    routes = {(route.method, route.resource.canonical) for route in server.app.router.routes()}
+    assert ("DELETE", "/api/v1/blackboards/{bb_id}") in routes
+
+
+async def test_deleting_a_board_drops_its_narration_and_keeps_the_others(
+    tmp_path: Path,
+):
+    api = _api(tmp_path)
+    store = api.store
+    doomed = _body(
+        await api.handle_create(
+            FakeRequest(
+                payload={
+                    "instance": "msi",
+                    "agent": "yun",
+                    "session_id": "ses_1",
+                    "title": "Plan",
+                    "html": "<p>x</p>",
+                }
+            )
+        )
+    )["blackboard_id"]
+    kept = _body(
+        await api.handle_create(
+            FakeRequest(
+                payload={
+                    "instance": "msi",
+                    "agent": "yun",
+                    "session_id": "ses_2",
+                    "title": "Keep",
+                    "html": "<p>y</p>",
+                }
+            )
+        )
+    )["blackboard_id"]
+    store.remember_audio(
+        "key-doomed", b"OGG-DOOMED", {"owner": "user:1", "blackboard_id": doomed}
+    )
+    store.remember_audio(
+        "key-kept", b"OGG-KEPT", {"owner": "user:1", "blackboard_id": kept}
+    )
+
+    removed = await api.handle_delete(FakeRequest(match_info={"bb_id": doomed}))
+    assert removed.status == 200
+    assert _body(removed)["deleted"] == doomed
+
+    assert (await api.handle_get(FakeRequest(match_info={"bb_id": doomed}))).status == 404
+    assert (await api.handle_get(FakeRequest(match_info={"bb_id": kept}))).status == 200
+    listing = _body(await api.handle_list(FakeRequest()))["blackboards"]
+    assert [row["blackboard_id"] for row in listing] == [kept]
+
+    remaining = sorted(store.audio_root.glob("*.json"))
+    narrations = [
+        json.loads(entry.read_text(encoding="utf-8"))["blackboard_id"]
+        for entry in remaining
+    ]
+    assert narrations == [kept], "only the deleted board's narration may be dropped"
+    assert len(sorted(store.audio_root.glob("*.ogg"))) == len(remaining)
+
+
+async def test_deleting_an_unknown_board_reports_not_found(tmp_path: Path):
+    api = _api(tmp_path)
+    missing = await api.handle_delete(FakeRequest(match_info={"bb_id": "bb_0000000000000000"}))
+    assert missing.status == 404
+    assert _body(missing)["error"] == "blackboard_not_found"
+
+
+async def test_a_refused_delete_leaves_every_cached_narration_alone(tmp_path: Path):
+    api = _api(tmp_path)
+    store = api.store
+    board = _body(
+        await api.handle_create(
+            FakeRequest(
+                payload={
+                    "instance": "msi",
+                    "agent": "yun",
+                    "session_id": "ses_1",
+                    "title": "Plan",
+                    "html": "<p>x</p>",
+                }
+            )
+        )
+    )["blackboard_id"]
+    store.remember_audio(
+        "key-a", b"OGG", {"owner": "user:1", "blackboard_id": board}
+    )
+    before = sorted(entry.name for entry in store.audio_root.glob("*"))
+    refused = await api.handle_delete(FakeRequest(match_info={"bb_id": "bb_0000000000000000"}))
+    assert refused.status == 404
+    assert sorted(entry.name for entry in store.audio_root.glob("*")) == before
+
+
+def test_a_deleted_board_never_gets_its_narration_rebuilt(tmp_path: Path):
+    """Deletion and narration publishing are serialised: a clip finished after the
+    board was removed must not resurrect its cache."""
+    store = _store(tmp_path)
+    record = _create(store, "user:1")
+    store.delete("user:1", record["blackboard_id"])
+    with pytest.raises(BlackboardError) as caught:
+        store.remember_audio(
+            "user:1|bb|may|en|voice|hello there",
+            b"OggS" + b"\x00" * 64,
+            {
+                "owner": "user:1",
+                "blackboard_id": record["blackboard_id"],
+                "language": "en",
+            },
+        )
+    assert caught.value.code == "blackboard_not_found"
+    assert list(tmp_path.rglob("*.ogg")) == [], "a deleted board keeps no narration"
+
+
+def test_a_live_board_still_remembers_its_narration(tmp_path: Path):
+    store = _store(tmp_path)
+    record = _create(store, "user:1")
+    audio_id = store.remember_audio(
+        "user:1|bb|may|en|voice|hello there",
+        b"OggS" + b"\x00" * 64,
+        {
+            "owner": "user:1",
+            "blackboard_id": record["blackboard_id"],
+            "language": "en",
+        },
+    )
+    assert store.cached_audio(audio_id) is not None

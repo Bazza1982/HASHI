@@ -1,4 +1,4 @@
-"""HER v2 commentary lane.
+"""HERv3 commentary lane.
 
 Ordinary stage commentary is optional; compulsory Replanning builds its
 required event from a successful validated stage result. Strategy and Planning
