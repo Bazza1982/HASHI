@@ -26,22 +26,15 @@ HASHI Suite brings together four independently maintained projects. People and
 AI agents can work in a shared environment while retaining control over their
 own tools, data and infrastructure.
 
-| Project | Role |
-| --- | --- |
-| [HASHI](https://github.com/Bazza1982/HASHI) | Local-first Agent runtime, engine integration and event-driven orchestration |
-| [HASHI Workbench](https://github.com/Bazza1982/hashi-workbench-v2) | Desktop and web workspace for interacting with and managing HASHI Agents |
-| [HASHI Whiteboard](https://github.com/Bazza1982/Hashi_whiteboard) | Shared task ownership, coordination and handoffs for people and AI agents |
-| [HASHI Agent Presence](https://github.com/Bazza1982/agent-presence) | Optional local Windows desktop companion and character-based experience |
+| Project | Role | Licence |
+| --- | --- | --- |
+| [HASHI](https://github.com/Bazza1982/HASHI) | Agent runtime and orchestration. Start here to run agents, connect engines, and manage workflows. | MIT |
+| [HASHI Workbench](https://github.com/Bazza1982/hashi-workbench) | Human–AI workspace for working with and managing HASHI agents. | AGPL-3.0-only, with optional commercial licensing |
+| [HASHI Whiteboard](https://github.com/Bazza1982/Hashi_whiteboard) | Human–AI team coordination for shared tasks, ownership, and handoffs. | MIT |
+| [HASHI Agent Presence](https://github.com/Bazza1982/hashi-agent-presence) | Local desktop experience with optional character packs. | MIT for software code. Barry Li's included character packs have their own asset scope in that repository. |
 
-Start with HASHI for Agent execution or Whiteboard for standalone team
-coordination. Workbench is an independently maintained client; Agent Presence
-is optional. Each project has its own installation instructions, release
-status, licence and third-party notices. Source availability follows each
-repository's current publication status.
-
-The Suite does not include separately distributed companion services or
-products, including Hub, SOK and Compute. Those products have their own terms.
-They are not part of this open-source commitment.
+Each project maintains its own installation instructions and release status.
+Hub, SOK, and Compute are separate closed-source products.
 
 Contributions, reproducible bug reports and documentation improvements are
 welcome through the relevant project's GitHub Issues and pull requests.
@@ -86,15 +79,10 @@ otherwise qualified installation, and connector failure is local. See
 
 ## Project Status
 
-Current development source metadata is **v6.0.0-beta.1** (Python:
-**6.0.0b1**). The local-first product is in Beta after stable internal use; this is
-not a stable production release. The most recent published GitHub pre-release remains
-v4.0.0-beta.1 until a separate v6 publication is completed.
-
-The repository, npm registry, and GitHub Releases can be at different points.
-A source version does not prove that a matching npm package or installer has
-been published. Check the [release and distribution guide](docs/RELEASES.md)
-before downloading.
+The development source is **v6.0.0-beta.1** (Python **6.0.0b1**).
+The local-first runtime is in Beta, and team and enterprise features are in
+Alpha. For available GitHub releases, npm versions, and installers, see the
+[release and distribution guide](docs/RELEASES.md).
 
 | Area | Current boundary |
 |---|---|
@@ -145,6 +133,23 @@ private runtime on another Windows PC. The separate
 bootstrap that requires prepared trial configuration and pinned download
 assets. Its presence in source does not mean a trial installer is published. HASHI runs from the verified local
 installation; an npm tarball alone is not a self-contained offline installer.
+
+## Quick start
+
+1. Follow the [first-run instructions](docs/INSTALL.md) for your platform. For
+   this Beta source tree, follow the [source install](docs/INSTALL.md#source-install).
+2. Set up an instance and configure a supported engine or model provider. Keep
+   credentials in local configuration. See [Configuration](docs/CONFIGURATION.md).
+3. Start the configured instance and open the terminal UI.
+
+   ```bash
+   hashi start
+   hashi tui
+   ```
+
+4. Select an agent and send a short prompt. Run `hashi status` if the instance
+   does not appear. For a graphical workspace, follow the separate installation
+   instructions in [HASHI Workbench](https://github.com/Bazza1982/hashi-workbench).
 
 ## Using HASHI
 
@@ -232,7 +237,8 @@ changes need static checks; a complete CI run is scheduled separately and is not
 a daily pull-request step.
 [GitHub Issues](https://github.com/Bazza1982/HASHI/issues) is the current public
 support and feedback channel. Include versions, reproduction steps, and
-redacted logs with bug reports.
+redacted logs with bug reports. Report suspected vulnerabilities privately
+using the [security policy](SECURITY.md).
 
 HASHI is released under the [MIT License](LICENSE). See
 [third-party notices](THIRD_PARTY_NOTICES.md) for bundled components.

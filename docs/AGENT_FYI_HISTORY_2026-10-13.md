@@ -139,7 +139,7 @@ prompt ended with repeated ten-second `AbortError` results; Workbench now clears
 the prior Call identity before redial, treats a rejection arriving after hangup
 as cancellation, and keeps voice active with an explicit device/permission
 notice. The phone's background failure sound came from intermittent read-only
-502 responses through `a9_max.local`, which resolved to multiple unrelated
+502 responses through `EXAMPLE-WINDOWS-HOST.local`, which resolved to multiple unrelated
 interfaces. The same-host Workbench route is now `127.0.0.1:8771`; its
 authenticated probe returned HASHI4/200 and 20/20 Call availability checks
 passed. One in-flight automatic-discovery scan initially restored the stale

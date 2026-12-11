@@ -84,7 +84,7 @@ Windows 用例通过实际认证私有 IPC 连接执行通道及原 Worker 回�
 
 发布前仍须完成 [ACCEPTANCE](ACCEPTANCE.md) 的完整实体 CASE-L2/WAC。2026-11-05 同版的受限 HERV3、真实普通 Worker、公开批准续跑、OS拒绝、网络、到期、Workzone变更、故障和任务资源回收已通过[本轮关键链原生验收](L2_INTEL_LOCAL_QUALIFICATION_20261105.md)，不以部分覆盖代替完整表项。Compute 若有实际远端执行，还须独立完成上节服务和端到端验收。
 
-独立 Intel 的两份安装身份 profile 经正常 Windows 维护后完整回收，原即时清理失败不改写。共享 A9_MAX 上的旧 profile 仍是另一个环境的事项；不能用 Intel 结果宣称已清理，也不在共享主机制造新账户或强行操作系统服务。
+独立 Intel 的两份安装身份 profile 经正常 Windows 维护后完整回收，原即时清理失败不改写。共享 EXAMPLE-WINDOWS-HOST 上的旧 profile 仍是另一个环境的事项；不能用 Intel 结果宣称已清理，也不在共享主机制造新账户或强行操作系统服务。
 
 源码实现、离线验证、Windows 组件资格、完整本地安装验收、Compute 端到端验收、运行采用、GitHub/生产发布分别记录；任何一项的完成不能替代其余项。当前证据见 [实施状态](IMPLEMENTATION_STATUS.md)。
 

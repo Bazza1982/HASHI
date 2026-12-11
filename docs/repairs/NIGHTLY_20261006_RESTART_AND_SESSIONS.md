@@ -285,7 +285,7 @@ deterministic read receipt: arbitrary browser scripts are intentionally outside
 the verified-read allowlist, so its unknown status cannot be upgraded from
 model prose. Dedicated read tools are supported but a new actual Phone query
 canary, mobile/hearing/other configured modes and camera interaction remain
-unverified. Cross-machine INTEL/MSI attachment acceptance and HASHI1/2/4/main or
+unverified. Cross-machine INTEL/EXAMPLE-LAN-PEER attachment acceptance and HASHI1/2/4/main or
 installed production Workbench publication are outside this HASHI3 batch.
 Historical missing exit/authentication/Telegram logs cannot be reconstructed.
 

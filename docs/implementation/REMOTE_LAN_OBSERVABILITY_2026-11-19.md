@@ -4,7 +4,7 @@ Date: 2026-11-19 (Australia/Sydney). Status: **planning-only handover**, not an 
 Repository: `Bazza1982/HASHI`.
 Work branch: `feat/remote-lan-observability-20261119`, forked from `main` at `682f0fe997d625f44ad7144644db768bebf69e15`.
 Companion: `Bazza1982/hashi-workbench-v2` / `feat/remote-lan-workbench-20261119`.
-Companion plan: https://github.com/Bazza1982/hashi-workbench-v2/blob/feat/remote-lan-workbench-20261119/docs/implementation/REMOTE_LAN_WORKBENCH_2026-11-19.md
+Companion plan: https://github.com/Bazza1982/hashi-workbench/blob/feat/remote-lan-workbench-20261119/docs/implementation/REMOTE_LAN_WORKBENCH_2026-11-19.md
 
 ## 0. Goal and definition of done
 

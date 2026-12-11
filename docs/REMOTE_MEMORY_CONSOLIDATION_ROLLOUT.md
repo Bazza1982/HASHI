@@ -21,7 +21,7 @@ It does not require HASHI runtime command wiring or reboot.
 
 ## Remote Startup Flow
 
-On INTEL/MSI:
+On INTEL/EXAMPLE-LAN-PEER:
 
 ```bash
 cd /path/to/hashi
@@ -29,12 +29,12 @@ python3 scripts/remote_memory_consolidation.py --root /path/to/hashi export --in
 python3 scripts/remote_memory_consolidation.py --root /path/to/hashi export --instance-id INTEL --agent sakura
 ```
 
-For MSI, use the MSI instance id and the local agent ids:
+For EXAMPLE-LAN-PEER, use the EXAMPLE-LAN-PEER instance id and the local agent ids:
 
 ```bash
 cd /path/to/hashi
-python3 scripts/remote_memory_consolidation.py --root /path/to/hashi export --instance-id MSI --agent ying --check
-python3 scripts/remote_memory_consolidation.py --root /path/to/hashi export --instance-id MSI --agent ying
+python3 scripts/remote_memory_consolidation.py --root /path/to/hashi export --instance-id EXAMPLE-LAN-PEER --agent ying --check
+python3 scripts/remote_memory_consolidation.py --root /path/to/hashi export --instance-id EXAMPLE-LAN-PEER --agent ying
 ```
 
 The batch is written under:

@@ -58,7 +58,7 @@ Success means:
 
 - Do not test destructive WatchTower start/restart actions against HASHI2 unless
   explicitly authorized at test time.
-- Do not roll out to HASHI9/Windows, INTEL, or MSI in this phase.
+- Do not roll out to HASHI9/Windows, INTEL, or EXAMPLE-LAN-PEER in this phase.
 - Do not reset HASHI2 ports unless a rollback or explicit allocator reset test
   is being performed.
 - Do not touch unrelated dirty files in HASHI1:

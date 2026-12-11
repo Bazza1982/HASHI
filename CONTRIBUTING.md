@@ -1,5 +1,7 @@
 # Contributing to HASHI
 
+For bugs and proposals, use the [issue forms](https://github.com/Bazza1982/HASHI/issues/new/choose). Report vulnerabilities through the [security policy](SECURITY.md). Keep credentials, private logs, machine names, and customer data out of issues, patches, and test fixtures.
+
 The canonical engineering rule is:
 
 > Design for high cohesion, low coupling, a single source of truth, and

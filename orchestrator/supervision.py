@@ -271,7 +271,7 @@ def _endpoint(
         raise SupervisionError("invalid_field", f"{field} is required")
     if not ENDPOINT_RE.match(text):
         raise SupervisionError(
-            "invalid_field", f"{field} must be an http(s) origin such as http://192.168.0.20:8779"
+            "invalid_field", f"{field} must be an http(s) origin such as http://agent.example.test:8779"
         )
     parts = urlsplit(text)
     if parts.username or parts.password:

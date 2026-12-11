@@ -491,7 +491,7 @@ Verify live combinations:
 3. `HASHI9 -> HASHI2`
 4. `HASHI9 -> HASHI1`  
    Dependency: Phase 2 must complete first if `HASHI1 remote` is currently unhealthy
-5. `HASHI2 -> MSI`
+5. `HASHI2 -> EXAMPLE-LAN-PEER`
 6. `HASHI2 -> INTEL`
 
 ### 8.3 Verification discipline
