@@ -64,10 +64,15 @@ class ProposalTests(unittest.TestCase):
 
 class ProviderTests(unittest.TestCase):
     def test_gpt_live_billing_is_voice_only_and_per_minute(self):
-        billing = OpenAILiveProvider().billing_descriptor("gpt-live-1")
-        self.assertEqual(billing["scope"], "voice_media")
-        self.assertEqual(billing["usd_per_minute"], 0.05)
-        self.assertIn("backend_text_model", billing["excludes"])
+        provider = OpenAILiveProvider()
+        for model in ("gpt-live-1.1", "gpt-live-1", "gpt-live-2"):
+            billing = provider.billing_descriptor(model)
+            self.assertIsNotNone(billing)
+            self.assertEqual(billing["scope"], "voice_media")
+            self.assertEqual(billing["usd_per_minute"], 0.05)
+            self.assertIn("backend_text_model", billing["excludes"])
+        for invalid in ("gpt-4o", "", "gpt-live-", " gpt-live-1.1"):
+            self.assertIsNone(provider.billing_descriptor(invalid))
 
     def test_exact_provider_count_drops_only_oldest_complete_history_units(self):
         weights = {
@@ -185,12 +190,23 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(req['session']['input'],history)
         self.assertEqual(req['transport']['type'],'webrtc')
     def test_unqualified_model_not_silently_selected(self):
-        with self.assertRaises(LiveVoiceError):session_request('v=0','style','other')
+        provider = OpenAILiveProvider()
+        for valid in ("gpt-live-1.1", "gpt-live-1", "gpt-live-2"):
+            provider.validate_selection(valid, "marin")
+            req = session_request("v=0", "style", valid)
+            self.assertEqual(req["session"]["model"], valid)
+        for invalid in ("other", "gpt-4o", "", "gpt-live-", " gpt-live-1.1"):
+            with self.assertRaises(LiveVoiceError) as caught:
+                session_request("v=0", "style", invalid)
+            self.assertEqual(caught.exception.code, "live_model_unqualified")
+            with self.assertRaises(LiveVoiceError) as caught_provider:
+                provider.validate_selection(invalid, "marin")
+            self.assertEqual(caught_provider.exception.code, "live_model_unqualified")
     def test_unqualified_voice_not_silently_selected(self):
         with self.assertRaises(LiveVoiceError):session_request('v=0','style',voice='other')
     def test_cjk_instructions_use_character_projection_not_utf8_byte_count(self):
         req=session_request('v=0','温柔地说话。'*1200)
-        self.assertEqual(req['session']['model'],'gpt-live-1')
+        self.assertEqual(req['session']['model'],'gpt-live-1.1')
     def test_instruction_budget_uses_provider_token_limit_not_old_14k_character_cap(self):
         req=session_request('v=0','S'*20000)
         self.assertEqual(req['session']['instructions'],'S'*20000)

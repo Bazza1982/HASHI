@@ -58,7 +58,7 @@ def test_defaults_resolve_full_authoritative_pcm_and_history(tmp_path: Path):
     )
 
     assert resolved["provider"] == "openai"
-    assert resolved["model"] == "gpt-live-1"
+    assert resolved["model"] == "gpt-live-1.1"
     assert resolved["voice"] == "marin"
     assert resolved["public"]["persona_projected"] is True
     assert resolved["public"]["revision"]
@@ -340,7 +340,7 @@ def test_custom_style_is_bounded(tmp_path: Path):
 def test_every_exposed_voice_is_qualified_for_the_selected_model(tmp_path: Path):
     manager = PhoneManager(_workspace(tmp_path))
     exposed = {voice for voice, _label in manager.voice_options()}
-    qualified = set(manager.PROVIDERS["openai"]["models"]["gpt-live-1"]["voices"])
+    qualified = set(manager.PROVIDERS["openai"]["models"]["gpt-live-1.1"]["voices"])
     assert exposed == qualified
 
 
@@ -351,6 +351,6 @@ def test_voice_presentations_use_only_official_metadata(tmp_path: Path):
     assert manager.voice_presentation("quartz") == "feminine"
     assert manager.voice_presentation("ripple") == "masculine"
     assert manager.voice_presentation("default") is None
-    openai_voices = set(manager.PROVIDERS["openai"]["models"]["gpt-live-1"]["voices"])
+    openai_voices = set(manager.PROVIDERS["openai"]["models"]["gpt-live-1.1"]["voices"])
     assert set(manager.VOICE_PRESENTATIONS) == openai_voices - {"marin"}
     assert set(manager.VOICE_PRESENTATIONS.values()) == {"feminine", "masculine"}

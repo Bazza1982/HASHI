@@ -33,6 +33,10 @@ PHONE_PROVIDERS = {
     "openai": {
         "label": "OpenAI",
         "models": {
+            "gpt-live-1.1": {
+                "label": "GPT Live 1.1",
+                "voices": OPENAI_LIVE_VOICES,
+            },
             "gpt-live-1": {
                 "label": "GPT Live 1",
                 "voices": OPENAI_LIVE_VOICES,

@@ -55,7 +55,7 @@ class PhoneManager:
     DEFAULT_STATE = {
         "schema_version": SCHEMA_VERSION,
         "provider": "openai",
-        "model": "gpt-live-1",
+        "model": "gpt-live-1.1",
         "voice": "marin",
         "language": "auto",
         "style": "natural",
