@@ -153,24 +153,87 @@ def configured_model_efforts(backend: Mapping, model: str | None) -> list[str] |
     return list(dict.fromkeys(value.strip().casefold() for value in raw))
 
 
-def _backend_endpoint_scope(allowed_backends, engine: str) -> str:
-    """Endpoint of the serving row, used to pick the ladder it reported."""
+def _row_provider_identity(backend: Mapping) -> str:
+    """Provider identity of a configuration row, when the row carries one."""
 
+    for key in ("provider_id", "id", "name"):
+        value = str(backend.get(key) or "").strip()
+        if value:
+            return value.casefold()
+    raw = backend.get("her_v2")
+    if isinstance(raw, Mapping):
+        for key in ("provider_id", "id", "name"):
+            value = str(raw.get(key) or "").strip()
+            if value:
+                return value.casefold()
+        main = raw.get("main")
+        if isinstance(main, Mapping):
+            value = str(main.get("provider_id") or "").strip()
+            if value:
+                return value.casefold()
+    return ""
+
+
+def _serving_rows(
+    allowed_backends, engine: str, *, provider_id: str = "", endpoint: str = ""
+) -> list[Mapping]:
+    """Rows that serve a lookup, narrowed to the Provider it names when possible."""
+
+    rows = []
     for backend in allowed_backends or ():
         if not isinstance(backend, Mapping):
             continue
         owner = canonical_backend_engine(backend.get("engine"))
-        if owner != engine and not (
+        if owner == engine or (
             engine == "hashi-api" and get_backend_entry(owner).get("gateway_enabled")
         ):
-            continue
+            rows.append(backend)
+    wanted = str(provider_id or "").strip().casefold()
+    if wanted:
+        picked = [row for row in rows if _row_provider_identity(row) == wanted]
+        if picked:
+            return picked
+    scope_wanted = str(endpoint or "").strip()
+    if scope_wanted:
+        picked = [
+            row for row in rows if scope_from_config(row, engine=engine) == scope_wanted
+        ]
+        if picked:
+            return picked
+    return rows
+
+
+def _backend_endpoint_scope(
+    allowed_backends, engine: str, *, provider_id: str = "", endpoint: str = ""
+) -> str:
+    """Endpoint of the serving row, used to pick the ladder it reported.
+
+    Two Providers can share one adapter engine.  When more than one row answers
+    for that engine, a lookup that names no Provider cannot know whose ladder
+    applies, so it answers unknown instead of handing back the first row.
+    """
+
+    scopes: list[str] = []
+    for backend in _serving_rows(
+        allowed_backends, engine, provider_id=provider_id, endpoint=endpoint
+    ):
         scope = scope_from_config(backend, engine=engine)
-        if scope:
-            return scope
-    return ""
+        if not scope:
+            continue
+        scopes.append(scope)
+    distinct = list(dict.fromkeys(scopes))
+    return distinct[0] if len(distinct) == 1 else ""
 
 
-def get_available_efforts(engine, model=None, *, allowed_backends=(), provider=False):
+def get_available_efforts(
+    engine,
+    model=None,
+    *,
+    allowed_backends=(),
+    provider=False,
+    provider_id: str = "",
+    endpoint: str = "",
+):
     engine = canonical_backend_engine(engine)
     if provider:
         allowed_backends = provider_backend_rows(allowed_backends)
@@ -178,20 +241,20 @@ def get_available_efforts(engine, model=None, *, allowed_backends=(), provider=F
     # to the selected concrete Provider rather than the compatibility Engine ID.
     if engine != HER_V2_ENGINE:
         candidates = []
-        for backend in allowed_backends:
-            owner = canonical_backend_engine(backend.get("engine"))
-            if owner == engine or (
-                engine == "hashi-api" and get_backend_entry(owner).get("gateway_enabled")
-            ):
-                efforts = configured_model_efforts(backend, model)
-                if efforts is not None:
-                    candidates.append(efforts)
+        for backend in _serving_rows(
+            allowed_backends, engine, provider_id=provider_id, endpoint=endpoint
+        ):
+            efforts = configured_model_efforts(backend, model)
+            if efforts is not None:
+                candidates.append(efforts)
         if candidates:
             if any(set(values) != set(candidates[0]) for values in candidates[1:]):
                 raise ValueError(f"conflicting model_efforts for '{model}'")
             return list(candidates[0])
     model_key = str(model or "")
-    scope = _backend_endpoint_scope(allowed_backends, engine)
+    scope = str(endpoint or "").strip() or _backend_endpoint_scope(
+        allowed_backends, engine, provider_id=provider_id, endpoint=endpoint
+    )
     discovered = HASHI_DISCOVERED_MODEL_EFFORTS.get((engine, model_key, scope))
     if discovered is None and scope:
         # A record written before endpoints were part of the key still
