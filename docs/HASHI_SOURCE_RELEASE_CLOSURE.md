@@ -183,3 +183,19 @@ again: a second gate would run after the switch, where a refusal can only be
 reported as `post_change`, and its receipt would record the subcommand's
 default trigger instead of the real one. A bare `stage` or `deploy`
 invocation still runs its own gate.
+
+### Cold-start preflight: trusted handoff (round 4)
+
+- An unreadable logon-task definition is **refused**
+  (`cold_start_runtime_root_unknown`), not folded into "no task".  Folding it
+  used to let the gate fall back to the deployment process's own
+  `HASHI_DATA_ROOT` and pass with `runtime_data_root_source=environment`.
+- The coordinator hands its receipt down with a nonce in
+  `HASHI_COLD_START_HANDOFF` and the commit the gate ran against.  The
+  subcommand requires the nonce, the matching commit and instance, and the
+  `runtime_data_root` / `core.python` / `functions.command` fields a real gate
+  records (`cold_start_evidence_untrusted` / `cold_start_evidence_invalid`).
+  A caller that only writes the JSON can no longer skip the gate.
+- A receipt that stops matching after the switch performs
+  `git reset --hard <previous_commit>` and reports `restored` in the refusal
+  details, instead of leaving the candidate deployed for the next boot.
