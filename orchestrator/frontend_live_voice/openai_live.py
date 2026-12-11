@@ -188,10 +188,22 @@ def _normalise_input_messages(
     return normalized_input
 
 
+DEFAULT_OPENAI_LIVE_MODEL = "gpt-live-1.1"
+
+
+def _is_valid_openai_live_model(model: Any) -> bool:
+    return (
+        isinstance(model, str)
+        and model == model.strip()
+        and model.startswith("gpt-live-")
+        and len(model) > len("gpt-live-")
+    )
+
+
 def session_request(
     sdp: str,
     instructions: str,
-    model: str = "gpt-live-1",
+    model: str = DEFAULT_OPENAI_LIVE_MODEL,
     voice: str = "marin",
     input_messages: Sequence[Mapping[str, Any]] | None = None,
     token_count: Callable[[str], int] = estimate_tokens,
@@ -205,7 +217,7 @@ def session_request(
         or token_count(instructions) > MAX_LIVE_INSTRUCTION_TOKENS
     ):
         raise LiveVoiceError("live_instructions_invalid")
-    if model != "gpt-live-1":  # Extend only with a separately qualified configured model.
+    if not _is_valid_openai_live_model(model):
         raise LiveVoiceError("live_model_unqualified")
     if voice not in OPENAI_LIVE_VOICES:
         raise LiveVoiceError("live_voice_unqualified")
@@ -272,7 +284,7 @@ async def fit_live_session_input(
     as chronological complete units; only the oldest whole units may yield.
     """
 
-    if model != "gpt-live-1":
+    if not _is_valid_openai_live_model(model):
         raise LiveVoiceError("live_model_unqualified")
     normalized = _normalise_input_messages(input_messages, enforce_message_limit=False)
     if (
@@ -466,7 +478,7 @@ class OpenAILiveProvider:
         return bool(self.credential(secrets))
 
     def validate_selection(self, model: str, voice: str) -> None:
-        if model != "gpt-live-1":
+        if not _is_valid_openai_live_model(model):
             raise LiveVoiceError("live_model_unqualified", 503)
         if voice not in OPENAI_LIVE_VOICES:
             raise LiveVoiceError("live_voice_unqualified", 503)
@@ -476,7 +488,7 @@ class OpenAILiveProvider:
                 "data_channel": "oai-events", "version": 1}
 
     def billing_descriptor(self, model: str) -> dict[str, Any] | None:
-        if model != "gpt-live-1":
+        if not _is_valid_openai_live_model(model):
             return None
         return {
             "scope": "voice_media",
