@@ -179,3 +179,62 @@ def test_the_admin_endpoint_accepts_and_forwards_the_field():
     source = inspect.getsource(workbench_api)
     assert '"allowed_backends",' in source
     assert '"allowed_backends": allowed_backends,' in source
+def _mixed_provider_paths(tmp_path):
+    """Two HERV3 Providers: the first has no credential, the second works."""
+
+    paths = _paths_for_root(tmp_path)
+    (paths.bridge_home / "workspaces").mkdir(parents=True)
+    raw = {
+        "global": {
+            "her_providers": {
+                "providers": {
+                    "zz-no-key": {
+                        "engine": "openrouter-api",
+                        "default_model": "m-a",
+                        "models": ["m-a"],
+                        "label": "No credential",
+                    },
+                    "compute-b": {
+                        "engine": "ollama-api",
+                        "default_model": "llama",
+                        "models": ["llama"],
+                        "label": "Local",
+                    },
+                }
+            }
+        },
+        "agents": [],
+    }
+    paths.config_path.write_text(json.dumps(raw), encoding="utf-8")
+    return paths, raw["global"]
+
+
+def test_the_granted_herv3_provider_is_one_the_catalogue_marks_available(tmp_path):
+    """A Provider without credentials must not become the landed default."""
+
+    paths, global_config = _mixed_provider_paths(tmp_path)
+    service = AgentCreationService(paths, global_config=global_config)
+    raw = json.loads(paths.config_path.read_text(encoding="utf-8"))
+    _policy, _availability, view = service._creation_view(raw)
+    providers = (view["backends"].get("her-v3") or {}).get("providers") or {}
+    assert providers["zz-no-key"]["available"] is False
+    assert providers["compute-b"]["available"] is True
+
+    engines = _available(service)
+    active = next(engine for engine in engines if engine != "her-v3")
+    service.create(
+        AgentCreationSpec(
+            name="granted-agent",
+            backend=active,
+            allowed_backends=(active, "her-v3"),
+        )
+    )
+
+    row, granted = _stored(paths, "granted-agent")
+    assert granted == [active, "her-v2"]
+    her = next(item for item in row["allowed_backends"] if item["engine"] == "her-v2")
+    main = her["her_v2"]["main"]
+    assert main["provider"] == "compute-b", (
+        "the landed default must follow the creation catalogue availability result"
+    )
+    assert main["model"] == "llama"

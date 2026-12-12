@@ -684,6 +684,59 @@ class AgentCreationService:
             config_revision=receipt.config_revision,
         )
 
+def _available_catalogue_providers(entry: dict, profiles: dict) -> list[tuple[str, dict]]:
+    """Providers the creation catalogue marks available, in its own order."""
+
+    providers = entry.get("providers") if isinstance(entry, dict) else None
+    if not isinstance(providers, dict):
+        return []
+    configured = {canonical_model_provider(name) for name in (profiles or {})}
+    return [
+        (canonical_model_provider(name), value)
+        for name, value in providers.items()
+        if isinstance(value, dict)
+        and value.get("available")
+        # Only an instance Provider has a persistable identity; adapter-only
+        # catalogue entries cannot carry an Agent's HERV3 route.
+        and canonical_model_provider(name) in configured
+    ]
+
+
+def _prefer_available_provider(row: dict, entry: dict, profiles: dict) -> dict:
+    """Point a HERV3 row at a Provider this instance can actually use.
+
+    A creation template's default Provider, or the row builder's first
+    configured Provider, can lack credentials.  The catalogue's ``available``
+    flag is the only evidence that a Provider authenticates, so it decides the
+    default: keep the row's own Provider when the catalogue marks it available,
+    otherwise take the first available one.
+    """
+
+    options = _available_catalogue_providers(entry, profiles)
+    if not options:
+        # Nothing is available: leave the choice alone so the failure surfaces
+        # with the row's own diagnostics instead of a silent rewrite.
+        return row
+    her_v2 = row.get("her_v2")
+    if not isinstance(her_v2, dict):
+        her_v2 = {}
+        row["her_v2"] = her_v2
+    main = dict(her_v2.get("main") or {})
+    current = canonical_model_provider(main.get("provider"))
+    name, option = next(
+        ((name, value) for name, value in options if name == current),
+        options[0],
+    )
+    model = str(option.get("default_model") or main.get("model") or "").strip()
+    her_v2["main"] = {"provider": name, "model": model}
+    allow = her_v2.get("v3_provider_allowlist")
+    if isinstance(allow, list) and name not in {
+        canonical_model_provider(item) for item in allow
+    }:
+        allow.append(name)
+    return row
+
+
 def _explicit_granted_rows(spec, rows, catalogue, selected, provider_profiles=None):
     """Rows for the backends the caller named, with no per-model whitelist.
 
@@ -714,11 +767,17 @@ def _explicit_granted_rows(spec, rows, catalogue, selected, provider_profiles=No
         source = sources.get(engine)
         if engine == HER_V2_ENGINE:
             # HERV3 is granted through one of its configured Providers, using the
-            # same row builder the selected backend goes through.
+            # same row builder the selected backend goes through.  Either
+            # default can name a Provider without credentials, so the creation
+            # catalogue's availability result decides the default.
             result.append(
-                deepcopy(source)
-                if source is not None
-                else build_her_backend_row(DEFAULT_HER_EFFORT, provider_profiles or {})
+                _prefer_available_provider(
+                    deepcopy(source)
+                    if source is not None
+                    else build_her_backend_row(DEFAULT_HER_EFFORT, provider_profiles or {}),
+                    entry,
+                    provider_profiles or {},
+                )
             )
             continue
         if source is not None:
