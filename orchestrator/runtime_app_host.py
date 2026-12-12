@@ -60,6 +60,7 @@ class RuntimeAppHost:
         self.ingress = []
         self.whatsapp_paused = False
         self.connector_task = None
+        self._warmup_task: asyncio.Task | None = None
         self.connector_lock = asyncio.Lock()
         self.bootstrapped_agents = set()
         self.onboarding_paths = None
@@ -451,6 +452,11 @@ class RuntimeAppHost:
             self.connector_task = asyncio.create_task(
                 self._start_committed_connectors(), name="connector-activation"
             )
+        # Opt-in local model warm-up: off by default, background, best effort.
+        if self._warmup_task is None or self._warmup_task.done():
+            self._warmup_task = asyncio.create_task(
+                self._maybe_warm_local_models(), name="local-model-warmup"
+            )
         errors = dict(app.startup_status.get("connector_errors") or {})
         # Starting an ingress schedules its own connection/retry loop. A clean
         # activation call is not evidence of a successful poll; use the health
@@ -460,6 +466,42 @@ class RuntimeAppHost:
             "degraded": bool(errors or app.startup_status.get("degraded") or app._connector_activation_pending),
             "connector_errors": errors,
         }
+
+    async def _maybe_warm_local_models(self):
+        """Warm the local HLI model when the owner turned /localmodelwarmup on.
+
+        Strictly best effort: any failure is logged and recorded, never raised
+        into the commit or connector path.
+        """
+        try:
+            from orchestrator import local_model_warmup
+            from orchestrator.connector_delivery_preferences import (
+                get_instance_preference,
+            )
+
+            app = self.app
+            bridge_home = getattr(getattr(app, "global_cfg", None), "bridge_home", None)
+            if bridge_home is None:
+                return
+            enabled = get_instance_preference(
+                bridge_home,
+                "localmodelwarmup",
+                "enabled",
+                default=local_model_warmup.DEFAULT_ENABLED,
+            )
+            if not enabled:
+                return
+            task = local_model_warmup.schedule_instance_warmup(
+                bridge_home, app.runtimes
+            )
+            if task is not None:
+                await task
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.warning(
+                "Local model warm-up skipped after startup failure", exc_info=True
+            )
 
     async def _start_committed_connectors(self):
         try:

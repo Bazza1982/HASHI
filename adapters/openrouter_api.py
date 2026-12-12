@@ -2339,6 +2339,7 @@ def compact_intra_turn_tool_messages(
     min_payload_chars: int = 1_200,
     head_chars: int = 300,
     tail_chars: int = 300,
+    strip_older_reasoning: bool = True,
 ) -> int:
     """Stateless high/low watermark batch compaction for intra-turn tool outputs.
 
@@ -2440,8 +2441,47 @@ def compact_intra_turn_tool_messages(
         compacted += 1
         return True
 
-    # Phase A: batch-compact older tool outputs down to low_watermark_tokens.
+    def _strip_group_assistant_reasoning(group: Sequence[int]) -> bool:
+        """Drop bulky reasoning drafts from the older assistant turn owning `group`.
+
+        When a long intra-turn tool loop has already folded older tool outputs,
+        retained `reasoning_content` / `reasoning` on older assistant messages
+        can keep `upcoming_tokens` pinned above `high_watermark_tokens`, causing
+        compaction to refire on every single round and thrash the KV prefix
+        cache. Stripping reasoning from older compacted rounds restores low-
+        watermark headroom while preserving `tool_calls` and the newest round's
+        reasoning intact.
+        """
+        nonlocal upcoming_tokens, compacted
+        if not group:
+            return False
+        owner_idx = group[0] - 1
+        if owner_idx < 0 or owner_idx >= len(messages):
+            return False
+        owner = messages[owner_idx]
+        if not isinstance(owner, dict) or owner.get("role") != "assistant":
+            return False
+        removed_any = False
+        for key in ("reasoning_content", "reasoning"):
+            if key in owner and owner.get(key):
+                owner.pop(key, None)
+                removed_any = True
+        if not removed_any:
+            return False
+        old_tok = msg_tokens[owner_idx]
+        new_tok = _estimate_message_tokens(owner)
+        msg_tokens[owner_idx] = new_tok
+        upcoming_tokens = max(0, upcoming_tokens - max(0, old_tok - new_tok))
+        compacted += 1
+        return True
+
+    # Phase A: batch-compact older tool outputs (and their assistant reasoning
+    # drafts when the adapter contract allows it) down to low_watermark_tokens.
     for group in older_groups:
+        if upcoming_tokens <= active_budget.low_watermark_tokens:
+            return compacted
+        if strip_older_reasoning:
+            _strip_group_assistant_reasoning(group)
         for idx in group:
             if upcoming_tokens <= active_budget.low_watermark_tokens:
                 return compacted
@@ -2462,6 +2502,10 @@ def compact_intra_turn_tool_messages(
 
     # Phase B1: fold earlier groups inside recent_groups (keeping newest last).
     for group in recent_groups[:-1]:
+        if upcoming_tokens <= active_budget.low_watermark_tokens:
+            return compacted
+        if strip_older_reasoning:
+            _strip_group_assistant_reasoning(group)
         for idx in group:
             if upcoming_tokens <= active_budget.low_watermark_tokens:
                 return compacted
@@ -2740,6 +2784,8 @@ class OpenRouterAdapter(BaseBackend):
         except Exception:
             return 0
 
+    _PRESERVE_INTRA_TURN_REASONING = False
+
     def _maintain_intra_turn_context(
         self,
         messages: list[dict[str, Any]],
@@ -2757,6 +2803,9 @@ class OpenRouterAdapter(BaseBackend):
             tool_schema_tokens=tool_schema_tokens,
             last_input_tokens=last_input_tokens,
             new_messages_start=new_messages_start,
+            strip_older_reasoning=not bool(
+                getattr(self, "_PRESERVE_INTRA_TURN_REASONING", False)
+            ),
         )
         if compacted:
             self.logger.info(

@@ -401,6 +401,7 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
     "api": _simple(SCOPE_GLOBAL, "remote"),
     "remote": _simple(SCOPE_GLOBAL, "remote"),
     "agentpresence": _simple(SCOPE_GLOBAL, "channels"),
+    "localmodelwarmup": _simple(SCOPE_GLOBAL, "models"),
     "wa_off": _simple(SCOPE_GLOBAL, "channels", danger=True),
     "wa_on": _simple(SCOPE_GLOBAL, "channels"),
     "wa_send": _simple(SCOPE_GLOBAL, "channels"),
