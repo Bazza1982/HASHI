@@ -29,6 +29,45 @@ DEFAULT_ENABLED = False
 STATE_FILENAME = "local_model_warmup.json"
 SCHEMA_VERSION = 1
 WARMUP_TIMEOUT_SECONDS = 900.0
+DEFAULT_HLI_BASE_URL = "http://127.0.0.1:19446/v1"
+_CONNECTOR_ID = "localmodelwarmup"
+_PREFERENCE_KEY = "enabled"
+_ACTIVE_TASKS: dict[str, asyncio.Task[Any]] = {}
+
+
+def _instance_key(bridge_home: Any) -> str:
+    return str(Path(bridge_home).resolve()).casefold()
+
+
+def _normalize_completions_url(base_url: str) -> str:
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.casefold().endswith("/chat/completions"):
+        return cleaned
+    return f"{cleaned}/chat/completions"
+
+
+def _normalize_base_url(base_url: str) -> str:
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if cleaned.casefold().endswith("/chat/completions"):
+        return cleaned[: -len("/chat/completions")]
+    return cleaned
+
+
+def _active_backend_name(runtime: Any) -> str:
+    metadata = getattr(runtime, "metadata", None)
+    if isinstance(metadata, dict):
+        for key in ("active_backend", "engine"):
+            val = str(metadata.get(key) or "").strip().casefold()
+            if val:
+                return val
+    config = getattr(runtime, "config", None)
+    for attr in ("active_backend", "engine"):
+        val = str(getattr(config, attr, None) or "").strip().casefold()
+        if val:
+            return val
+    return ""
 
 
 def state_path(bridge_home: Any) -> Path:
@@ -104,14 +143,15 @@ def _agent_backends(runtime: Any) -> list[Any]:
 
 
 def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
-    """De-duplicated primary local HLI targets from active Agents' configs.
+    """De-duplicated active local HLI targets from live Agents' configurations.
 
-    A target is one ``base_url`` + ``model`` pair.  Each active Agent warms its
-    primary local HLI model (``her-v2`` ``main`` with ``provider: hli`` —
-    falling back to a sibling ``hli-api`` ``base_url`` when omitted — or the
-    ``hli-api`` ``default_model`` / ``model`` / first entry in ``models``).
-    Alternate models listed only as selectable options are not preloaded so
-    multi-model configs never evict each other out of VRAM.
+    Only warms an Agent whose currently active backend is ``hli-api`` or
+    ``her-v2`` with ``main.provider == "hli"`` (or when no explicit
+    ``active_backend`` is set and only HLI entries exist).  If an Agent's active
+    backend is a remote engine (e.g. ``openrouter-api``), standby HLI entries
+    are never preloaded.  When a local HLI backend omits ``base_url``, it falls
+    back to the adapter default (``DEFAULT_HLI_BASE_URL``), and full
+    ``.../chat/completions`` URLs are normalized so paths are never doubled.
     """
 
     targets: dict[tuple[str, str], dict[str, str]] = {}
@@ -122,14 +162,19 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
         if isinstance(entries, (str, bytes)) or not isinstance(entries, Iterable):
             continue
         entry_list = [e for e in entries if isinstance(e, dict)]
+        active_backend = _active_backend_name(runtime)
+        if active_backend and active_backend not in {"hli-api", "her-v2"}:
+            continue
+
         hli_base_url = ""
         hli_primary_model = ""
         her_target: tuple[str, str] | None = None
         for entry in entry_list:
             engine = str(entry.get("engine") or "").strip().casefold()
-            base_url = str(entry.get("base_url") or "").strip()
-            if engine == "hli-api" and base_url:
-                if not hli_base_url:
+            raw_url = str(entry.get("base_url") or "").strip()
+            base_url = _normalize_base_url(raw_url) if raw_url else ""
+            if engine == "hli-api":
+                if base_url and not hli_base_url:
                     hli_base_url = base_url
                 if not hli_primary_model:
                     candidates = [entry.get("default_model"), entry.get("model")]
@@ -151,25 +196,42 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
                 model = _clean_model(main.get("model"))
                 if model:
                     her_target = (base_url, model)
-        if her_target is not None:
-            resolved_url = her_target[0] or hli_base_url
-            if resolved_url:
+
+        if active_backend == "her-v2":
+            if her_target is not None:
+                resolved_url = her_target[0] or hli_base_url or DEFAULT_HLI_BASE_URL
                 targets.setdefault(
                     (resolved_url, her_target[1]),
                     {"base_url": resolved_url, "model": her_target[1], "engine": "her-v2"},
                 )
-        elif hli_base_url and hli_primary_model:
-            targets.setdefault(
-                (hli_base_url, hli_primary_model),
-                {"base_url": hli_base_url, "model": hli_primary_model, "engine": "hli-api"},
-            )
+        elif active_backend == "hli-api":
+            if hli_primary_model:
+                resolved_url = hli_base_url or DEFAULT_HLI_BASE_URL
+                targets.setdefault(
+                    (resolved_url, hli_primary_model),
+                    {"base_url": resolved_url, "model": hli_primary_model, "engine": "hli-api"},
+                )
+        else:
+            # No explicit active_backend declared on the runtime/metadata.
+            if her_target is not None:
+                resolved_url = her_target[0] or hli_base_url or DEFAULT_HLI_BASE_URL
+                targets.setdefault(
+                    (resolved_url, her_target[1]),
+                    {"base_url": resolved_url, "model": her_target[1], "engine": "her-v2"},
+                )
+            elif hli_primary_model:
+                resolved_url = hli_base_url or DEFAULT_HLI_BASE_URL
+                targets.setdefault(
+                    (resolved_url, hli_primary_model),
+                    {"base_url": resolved_url, "model": hli_primary_model, "engine": "hli-api"},
+                )
     return [targets[key] for key in sorted(targets)]
 
 
 def warm_one(target: dict[str, str], *, timeout: float = WARMUP_TIMEOUT_SECONDS) -> None:
     """Send one lightweight completion request; raises on failure."""
 
-    base_url = str(target["base_url"]).rstrip("/")
+    endpoint_url = _normalize_completions_url(str(target["base_url"]))
     payload = json.dumps(
         {
             "model": target["model"],
@@ -179,7 +241,7 @@ def warm_one(target: dict[str, str], *, timeout: float = WARMUP_TIMEOUT_SECONDS)
         }
     ).encode("utf-8")
     request = urllib.request.Request(
-        f"{base_url}/chat/completions",
+        endpoint_url,
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -189,19 +251,37 @@ def warm_one(target: dict[str, str], *, timeout: float = WARMUP_TIMEOUT_SECONDS)
         response.read(4096)
 
 
+def _is_enabled_for_instance(bridge_home: Any) -> bool:
+    from orchestrator.connector_delivery_preferences import get_instance_preference
+
+    return bool(
+        get_instance_preference(
+            bridge_home,
+            _CONNECTOR_ID,
+            _PREFERENCE_KEY,
+            default=DEFAULT_ENABLED,
+        )
+    )
+
+
 async def run_warmup(
     bridge_home: Any,
     runtimes: Iterable[Any],
     *,
     timeout: float = WARMUP_TIMEOUT_SECONDS,
+    require_enabled: bool = False,
 ) -> dict[str, Any]:
     """Warm every distinct target; record the outcome; never raises."""
 
+    if require_enabled and not _is_enabled_for_instance(bridge_home):
+        return read_state(bridge_home)
     targets = collect_warmup_targets(runtimes)
     started = time.monotonic()
     succeeded: list[str] = []
     failed: dict[str, str] = {}
     for target in targets:
+        if require_enabled and not _is_enabled_for_instance(bridge_home):
+            return read_state(bridge_home)
         name = f"{target['model']} @ {target['base_url']}"
         try:
             await asyncio.to_thread(warm_one, target, timeout=timeout)
@@ -220,13 +300,72 @@ async def run_warmup(
     )
 
 
+def schedule_instance_warmup(
+    bridge_home: Any,
+    runtimes: Iterable[Any],
+    *,
+    timeout: float = WARMUP_TIMEOUT_SECONDS,
+) -> asyncio.Task[Any] | None:
+    """Coalesce and schedule one instance-wide background warm-up task.
+
+    If a warm-up task for `bridge_home` is already running, returns it instead
+    of queuing a duplicate.  Re-checks the persisted `enabled` flag before
+    issuing any HTTP request so a quick `on -> off` sequence never starts a
+    stale warm-up.
+    """
+
+    key = _instance_key(bridge_home)
+    existing = _ACTIVE_TASKS.get(key)
+    if existing is not None and not existing.done():
+        return existing
+
+    runtime_list = list(runtimes)
+
+    async def _runner() -> None:
+        try:
+            await run_warmup(
+                bridge_home,
+                runtime_list,
+                timeout=timeout,
+                require_enabled=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # warm-up must never surface as a crash
+            LOGGER.warning("Local model warm-up task failed safely: %s", exc)
+
+    task = asyncio.create_task(_runner(), name="local-model-warmup")
+    _ACTIVE_TASKS[key] = task
+
+    def _cleanup(done_task: asyncio.Task[Any]) -> None:
+        if _ACTIVE_TASKS.get(key) is done_task:
+            _ACTIVE_TASKS.pop(key, None)
+
+    task.add_done_callback(_cleanup)
+    return task
+
+
+def cancel_instance_warmup(bridge_home: Any) -> bool:
+    """Cancel any in-flight warm-up task for `bridge_home`."""
+
+    key = _instance_key(bridge_home)
+    task = _ACTIVE_TASKS.pop(key, None)
+    if task is not None and not task.done():
+        task.cancel()
+        return True
+    return False
+
+
 __all__ = [
     "DEFAULT_ENABLED",
+    "DEFAULT_HLI_BASE_URL",
     "STATE_FILENAME",
+    "cancel_instance_warmup",
     "collect_warmup_targets",
     "record_warmup",
     "read_state",
     "run_warmup",
+    "schedule_instance_warmup",
     "state_path",
     "warm_one",
 ]

@@ -72,22 +72,16 @@ def _warmup_targets(runtime: Any) -> list[dict[str, str]]:
 
 
 def _schedule_warmup(runtime: Any) -> None:
-    """Fire the warm-up in the background; the command never waits for it."""
+    """Fire the warm-up in the background via the single instance-wide task."""
 
     bridge_home = _bridge_home(runtime)
     if bridge_home is None:
         return
-    runtimes = _live_runtimes(runtime)
-
-    async def warm() -> None:
-        try:
-            await local_model_warmup.run_warmup(bridge_home, runtimes)
-        except Exception as exc:  # warm-up must never surface as a crash
-            local_model_warmup.LOGGER.warning(
-                "Local model warm-up task failed safely: %s", exc
-            )
-
-    task = asyncio.create_task(warm(), name="local-model-warmup")
+    task = local_model_warmup.schedule_instance_warmup(
+        bridge_home, _live_runtimes(runtime)
+    )
+    if task is None:
+        return
     background_tasks = getattr(runtime, "_background_tasks", None)
     if isinstance(background_tasks, set):
         background_tasks.add(task)
@@ -131,6 +125,8 @@ async def localmodelwarmup_command(runtime: Any, update: Any, context: Any) -> N
                 )
                 if enabled:
                     _schedule_warmup(runtime)
+                else:
+                    local_model_warmup.cancel_instance_warmup(bridge_home)
                 notice = ui_language.tr(
                     f"menu.localmodelwarmup.notice.{action}"
                 )

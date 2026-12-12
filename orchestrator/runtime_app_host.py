@@ -491,7 +491,11 @@ class RuntimeAppHost:
             )
             if not enabled:
                 return
-            await local_model_warmup.run_warmup(bridge_home, app.runtimes)
+            task = local_model_warmup.schedule_instance_warmup(
+                bridge_home, app.runtimes
+            )
+            if task is not None:
+                await task
         except asyncio.CancelledError:
             raise
         except Exception:

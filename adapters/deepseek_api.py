@@ -260,6 +260,9 @@ class DeepSeekAdapter(OpenRouterAdapter):
     # Retry only that unfinished HTTP call; the base adapter never replays the
     # completed tool loops.
     TRANSIENT_PROVIDER_CALL_RETRIES = 3
+    # DeepSeek thinking mode requires reasoning_content to be sent back on
+    # subsequent tool-call turns within the same turn (omitting it returns 400).
+    _PRESERVE_INTRA_TURN_REASONING = True
 
     def _provider_evidence_url(self) -> str:
         return _DEEPSEEK_URL

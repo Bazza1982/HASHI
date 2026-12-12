@@ -2339,6 +2339,7 @@ def compact_intra_turn_tool_messages(
     min_payload_chars: int = 1_200,
     head_chars: int = 300,
     tail_chars: int = 300,
+    strip_older_reasoning: bool = True,
 ) -> int:
     """Stateless high/low watermark batch compaction for intra-turn tool outputs.
 
@@ -2475,11 +2476,12 @@ def compact_intra_turn_tool_messages(
         return True
 
     # Phase A: batch-compact older tool outputs (and their assistant reasoning
-    # drafts) down to low_watermark_tokens.
+    # drafts when the adapter contract allows it) down to low_watermark_tokens.
     for group in older_groups:
         if upcoming_tokens <= active_budget.low_watermark_tokens:
             return compacted
-        _strip_group_assistant_reasoning(group)
+        if strip_older_reasoning:
+            _strip_group_assistant_reasoning(group)
         for idx in group:
             if upcoming_tokens <= active_budget.low_watermark_tokens:
                 return compacted
@@ -2502,7 +2504,8 @@ def compact_intra_turn_tool_messages(
     for group in recent_groups[:-1]:
         if upcoming_tokens <= active_budget.low_watermark_tokens:
             return compacted
-        _strip_group_assistant_reasoning(group)
+        if strip_older_reasoning:
+            _strip_group_assistant_reasoning(group)
         for idx in group:
             if upcoming_tokens <= active_budget.low_watermark_tokens:
                 return compacted
@@ -2781,6 +2784,8 @@ class OpenRouterAdapter(BaseBackend):
         except Exception:
             return 0
 
+    _PRESERVE_INTRA_TURN_REASONING = False
+
     def _maintain_intra_turn_context(
         self,
         messages: list[dict[str, Any]],
@@ -2798,6 +2803,9 @@ class OpenRouterAdapter(BaseBackend):
             tool_schema_tokens=tool_schema_tokens,
             last_input_tokens=last_input_tokens,
             new_messages_start=new_messages_start,
+            strip_older_reasoning=not bool(
+                getattr(self, "_PRESERVE_INTRA_TURN_REASONING", False)
+            ),
         )
         if compacted:
             self.logger.info(

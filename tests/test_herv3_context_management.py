@@ -1040,3 +1040,70 @@ def test_intra_turn_compaction_strips_older_assistant_reasoning_to_restore_headr
     )
     assert messages[: len(snapshot_prefix)] == snapshot_prefix
 
+
+def test_deepseek_adapter_preserves_reasoning_content_during_intra_turn_compaction(
+    tmp_path: Path,
+):
+    """DeepSeek thinking mode requires reasoning_content on subsequent tool turns."""
+    agent_md = tmp_path / "agent.md"
+    agent_md.write_text(
+        render_pcm_document(persona="Concise.", system="Rules."),
+        encoding="utf-8",
+    )
+    gcfg = GlobalConfig(
+        authorized_id=1,
+        project_root=tmp_path,
+        bridge_home=tmp_path,
+        base_logs_dir=tmp_path / "logs",
+    )
+    ds = DeepSeekAdapter(
+        AgentConfig(
+            name="ds",
+            engine="deepseek-api",
+            workspace_dir=tmp_path,
+            system_md=agent_md,
+            model="deepseek-reasoner",
+            is_active=True,
+        ),
+        gcfg,
+        api_key="test-key",
+    )
+    messages: list[dict] = [
+        {"role": "system", "content": "System prompt."},
+        {"role": "user", "content": "Solve this."},
+    ]
+    for i in range(10):
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": f"Thinking {i} " + ("r" * 2_500),
+                "tool_calls": [
+                    {
+                        "id": f"ds_call_{i}",
+                        "type": "function",
+                        "function": {"name": "file_read", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"ds_call_{i}",
+                "content": "x" * 3_000,
+            }
+        )
+
+    # Trigger compaction via DeepSeekAdapter's inherited maintenance hook.
+    ds._resolve_intra_turn_context_budget = lambda: build_intra_turn_context_budget(
+        context_window_tokens=10_000,
+        response_headroom_tokens=1_000,
+        provenance="test",
+    )
+    compacted = ds._maintain_intra_turn_context(messages, request_id="req-ds")
+    assert compacted >= 1
+    # Tool payloads were compacted, while every assistant reasoning_content stayed intact.
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            assert msg.get("reasoning_content"), "DeepSeek reasoning_content must be preserved"

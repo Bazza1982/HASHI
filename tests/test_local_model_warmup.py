@@ -283,6 +283,100 @@ def test_collect_targets_uses_primary_model_and_sibling_hli_base_url():
     ]
 
 
+def test_collect_targets_respects_active_backend_default_url_and_full_endpoint():
+    # Active backend is openrouter-api -> standby HLI must NOT be warmed.
+    remote_active = SimpleNamespace(
+        metadata={
+            "active_backend": "openrouter-api",
+            "allowed_backends": [
+                {"engine": "openrouter-api", "model": "anthropic/claude"},
+                {
+                    "engine": "hli-api",
+                    "model": "qwen4-35b-a3b-q8-0",
+                    "base_url": "http://127.0.0.1:19446/v1",
+                },
+            ],
+        }
+    )
+    assert local_model_warmup.collect_warmup_targets([remote_active]) == []
+
+    # Active backend is hli-api without explicit base_url -> uses adapter default.
+    default_url_hli = SimpleNamespace(
+        metadata={
+            "active_backend": "hli-api",
+            "allowed_backends": [
+                {"engine": "hli-api", "model": "qwen4-35b-a3b-q8-0"},
+            ],
+        }
+    )
+    assert local_model_warmup.collect_warmup_targets([default_url_hli]) == [
+        {
+            "base_url": local_model_warmup.DEFAULT_HLI_BASE_URL,
+            "model": "qwen4-35b-a3b-q8-0",
+            "engine": "hli-api",
+        }
+    ]
+
+    # Full /v1/chat/completions URL is normalized and never doubled.
+    full_url_hli = SimpleNamespace(
+        metadata={
+            "active_backend": "hli-api",
+            "allowed_backends": [
+                {
+                    "engine": "hli-api",
+                    "model": "qwen4-35b-a3b-q8-0",
+                    "base_url": "http://127.0.0.1:19446/v1/chat/completions",
+                }
+            ],
+        }
+    )
+    targets = local_model_warmup.collect_warmup_targets([full_url_hli])
+    assert targets == [
+        {
+            "base_url": "http://127.0.0.1:19446/v1",
+            "model": "qwen4-35b-a3b-q8-0",
+            "engine": "hli-api",
+        }
+    ]
+    assert (
+        local_model_warmup._normalize_completions_url(
+            "http://127.0.0.1:19446/v1/chat/completions"
+        )
+        == "http://127.0.0.1:19446/v1/chat/completions"
+    )
+
+
+def test_rapid_on_on_off_coalesces_and_aborts_before_warmup(
+    tmp_path, no_transport_dispatch, monkeypatch
+):
+    warm_calls = []
+
+    def fake_warm_one(target, *, timeout=None):
+        warm_calls.append(target)
+
+    monkeypatch.setattr(local_model_warmup, "warm_one", fake_warm_one)
+    runtime = _fake_runtime(tmp_path, backends=list(_HLI_BACKENDS))
+
+    async def scenario():
+        await alt.try_execute_slash_command_text(
+            runtime, "/localmodelwarmup on", source_channel="api_chat",
+            session_metadata={"owner_id": "owner-a"},
+        )
+        await alt.try_execute_slash_command_text(
+            runtime, "/localmodelwarmup on", source_channel="api_chat",
+            session_metadata={"owner_id": "owner-a"},
+        )
+        await alt.try_execute_slash_command_text(
+            runtime, "/localmodelwarmup off", source_channel="api_chat",
+            session_metadata={"owner_id": "owner-a"},
+        )
+        await asyncio.sleep(0.05)
+
+    asyncio.run(scenario())
+    assert _pref(tmp_path) is False
+    assert warm_calls == []
+
+
 def test_collect_targets_skips_inactive_and_junk():
     inactive = SimpleNamespace(is_active=False, config=SimpleNamespace(
         allowed_backends=list(_HLI_BACKENDS)))
