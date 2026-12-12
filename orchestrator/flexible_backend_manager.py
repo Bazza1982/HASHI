@@ -49,6 +49,8 @@ from orchestrator.flexible_backend_registry import (
     PROVIDER_ONLY_ENGINE_IDS,
     canonical_backend_engine,
     canonical_model_provider,
+    get_backend_entry,
+    get_default_model,
     get_secret_lookup_order,
     public_backend_engine,
 )
@@ -1884,6 +1886,163 @@ class FlexibleBackendManager:
             herv3_provider=False,
             provider_id=provider_id,
         )
+
+    @staticmethod
+    def _engine_supports_tool_free(engine: str) -> bool:
+        """Return True when the adapter module declares tool-free prompt isolation."""
+
+        canonical = canonical_backend_engine(engine)
+        if not canonical or canonical in (HER_V2_ENGINE, "shadow"):
+            return False
+        try:
+            from adapters.registry import get_backend_class
+
+            backend_cls = get_backend_class(canonical)
+            caps = getattr(
+                __import__(
+                    backend_cls.__module__,
+                    fromlist=["HASHI_COMPACTION_CAPABILITIES"],
+                ),
+                "HASHI_COMPACTION_CAPABILITIES",
+                {},
+            )
+            return bool(caps.get("prompt_isolation") and caps.get("tool_disablement"))
+        except Exception:
+            return False
+
+    def create_instance_tool_free_backend(self) -> tuple[Any, str, str] | None:
+        """Resolve an instance-level tool-free ephemeral backend for /call.
+
+        Used when an Agent's active backend is non-shadow (e.g. pure CLI) and
+        has no HERV3 auxiliary lane configured, so /call opening & spoken
+        judgment stay tool-free, isolated, and low-latency without requiring
+        manual HERV3 rows in agents.json.
+        """
+
+        try:
+            require_level_available(self.privacy_level)
+        except PrivacyPolicyError:
+            return None
+
+        def _pick_model(engine: str, cfg: Mapping[str, Any]) -> str:
+            for key in ("fast_model", "default_model", "model", "pro_model"):
+                value = str(cfg.get(key) or "").strip()
+                if value and value.casefold() != "role-configured":
+                    return value
+            models = cfg.get("models")
+            if isinstance(models, list):
+                for item in models:
+                    value = str(item or "").strip()
+                    if value and value.casefold() != "role-configured":
+                        return value
+            entry = get_backend_entry(engine)
+            for candidate in (
+                entry.get("fast_model"),
+                get_default_model(engine),
+                *(entry.get("models") or ()),
+            ):
+                value = str(candidate or "").strip()
+                if value:
+                    return value
+            return ""
+
+        def _try_build(engine: str, cfg: dict[str, Any], model: str):
+            canonical = canonical_backend_engine(engine)
+            if not model or not self._engine_supports_tool_free(canonical):
+                return None
+            try:
+                require_backend_compatibility(canonical, self.privacy_level)
+            except PrivacyPolicyError:
+                return None
+            if canonical == "openai-compatible-api" and not (
+                cfg.get("chat_completions_url") or cfg.get("base_url")
+            ):
+                return None
+            try:
+                api_key, _slot_id = self._resolve_api_key_and_slot(canonical, cfg)
+            except ValueError:
+                return None
+            explicit_secret = str(
+                cfg.get("api_key_secret") or cfg.get("secret") or ""
+            ).strip()
+            secret_keys = get_backend_entry(canonical).get("secret_keys") or []
+            if (
+                explicit_secret
+                or (secret_keys and canonical != "openai-compatible-api")
+            ) and not api_key:
+                return None
+            try:
+                adapter_cfg = self._build_adapter_config(
+                    canonical,
+                    cfg,
+                    target_model=model,
+                    apply_persisted_timeout=False,
+                    _permission_provider=False,
+                )
+                self._attach_runtime_context(adapter_cfg)
+                from adapters.registry import get_backend_class
+
+                BackendClass = get_backend_class(canonical)
+                backend = BackendClass(adapter_cfg, self.global_config, api_key)
+                backend.privacy_level = self.privacy_level
+                return backend, canonical, model
+            except Exception as exc:
+                self.logger.debug(
+                    "Skipping tool-free /call fallback candidate %s (%s): %s",
+                    canonical,
+                    model,
+                    exc,
+                )
+                return None
+
+        # 1. Any tool-free API backend already present on this Agent.
+        for row in self.config.allowed_backends:
+            if not isinstance(row, Mapping):
+                continue
+            engine = canonical_backend_engine(row.get("engine"))
+            if not self._engine_supports_tool_free(engine):
+                continue
+            cfg = dict(row)
+            built = _try_build(engine, cfg, _pick_model(engine, cfg))
+            if built is not None:
+                return built
+
+        # 2. Instance-level configured Providers (her_providers.json).
+        for provider_id, profile in self._her_provider_profiles().items():
+            if str(profile.get("status") or "stable").strip().casefold() == "disabled":
+                continue
+            raw_engine = str(
+                profile.get("engine")
+                or (provider_id if provider_id.endswith("-api") else f"{provider_id}-api")
+            ).strip()
+            engine = canonical_model_provider(raw_engine)
+            if not self._engine_supports_tool_free(engine):
+                continue
+            cfg = {**profile, "engine": engine}
+            if str(profile.get("api_key_secret") or profile.get("secret") or "").strip():
+                cfg["provider_id"] = provider_id
+            built = _try_build(engine, cfg, _pick_model(engine, cfg))
+            if built is not None:
+                return built
+
+        # 3. Instance-level API credentials in secrets.json (fast models).
+        for engine, preferred_model in (
+            ("openrouter-api", "google/gemini-3.8-flash"),
+            ("deepseek-api", "deepseek-flash"),
+        ):
+            entry = get_backend_entry(engine)
+            models = list(entry.get("models") or ())
+            model = (
+                preferred_model
+                if preferred_model in models
+                else (get_default_model(engine) or (models[0] if models else ""))
+            )
+            cfg = {"engine": engine, "model": model, "default_model": model}
+            built = _try_build(engine, cfg, model)
+            if built is not None:
+                return built
+
+        return None
 
     def create_batch_service(
         self,

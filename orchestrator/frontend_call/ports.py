@@ -34,6 +34,34 @@ class HashiPorts:
         if binding["agent_id"] not in self.api._runtime_map():
             raise CallError("call_agent_unavailable", 503)
 
+    def active_backend(self, agent) -> str:
+        from orchestrator.flexible_backend_registry import canonical_backend_engine
+
+        runtime = self.api._runtime_map().get(agent)
+        if runtime is None:
+            return ""
+        manager = getattr(runtime, "backend_manager", None)
+        current = getattr(manager, "current_backend", None)
+        raw = (
+            getattr(getattr(current, "config", None), "engine", "")
+            or getattr(current, "ENGINE_NAME", "")
+            or getattr(getattr(manager, "config", None), "active_backend", "")
+        )
+        if not raw:
+            get_meta = getattr(runtime, "get_runtime_metadata", None)
+            if callable(get_meta):
+                meta = get_meta() or {}
+                raw = meta.get("active_backend") or meta.get("engine") or ""
+        return canonical_backend_engine(str(raw or ""))
+
+    def validate_call_backend(self, agent) -> None:
+        if self.active_backend(agent) == "shadow":
+            raise CallError(
+                "call_shadow_backend_unsupported",
+                400,
+                "Voice calls (/call) are not supported for shadow backend agents.",
+            )
+
     def privacy_level(self, agent):
         runtime = self.api._runtime_map().get(agent)
         manager = getattr(runtime, "backend_manager", None)
@@ -93,6 +121,7 @@ class HashiPorts:
         """Ask the selected Agent for a tool-free once-only call greeting."""
 
         self.validate(owner, binding)
+        self.validate_call_backend(binding["agent_id"])
         runtime = self.api._runtime_map()[binding["agent_id"]]
         context = resolve_call_spoken_context(
             self.api,
@@ -156,7 +185,10 @@ class HashiPorts:
             code = str(getattr(exc, "code", "call_opening_failed"))
             if not code.startswith(("call_", "live_")):
                 code = "call_opening_failed"
-            raise CallError(code, int(getattr(exc, "status", 502))) from exc
+            message = getattr(exc, "message", None)
+            raise CallError(
+                code, int(getattr(exc, "status", 502)), message=message
+            ) from exc
         text = result.get("text") if isinstance(result, dict) else None
         if not isinstance(text, str) or not text.strip() or len(text) > 1200:
             raise CallError("call_opening_invalid", 502)
@@ -205,6 +237,7 @@ class HashiPorts:
         frames=(),
     ):
         self.validate(owner, binding)
+        self.validate_call_backend(binding["agent_id"])
         runtime = self.api._runtime_map()[binding["agent_id"]]
         # Speech stays verbatim; sealed media facts enter PCM through its typed
         # current-message projection, never through another user instruction.

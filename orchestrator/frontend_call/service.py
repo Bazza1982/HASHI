@@ -1287,6 +1287,9 @@ class CallService:
                 ),
             }
         if op == "start":
+            validate_backend = getattr(self.ports, "validate_call_backend", None)
+            if callable(validate_backend):
+                validate_backend(body["agent_id"])
             if body.get("generation") != self.generation:
                 raise CallError("call_generation_changed", 409)
             call_id = identifier(body.get("call_id"))
@@ -2373,6 +2376,8 @@ class CallService:
                 turn["error"] = (
                     exc.code if isinstance(exc, CallError) else "call_opening_failed"
                 )
+                if isinstance(exc, CallError) and exc.message:
+                    turn["error_message"] = exc.message
             emit(
                 "opening_failed",
                 **self._facts(call, turn),

@@ -12,7 +12,10 @@ import logging
 from collections.abc import Mapping
 from pathlib import Path
 
-from adapters.openrouter_api import OpenRouterAdapter
+from adapters.openrouter_api import (
+    HASHI_COMPACTION_CAPABILITIES,  # noqa: F401 - reflected by Phone isolation gate
+    OpenRouterAdapter,
+)
 from orchestrator.endpoint_identity import chat_completions_url
 from orchestrator.pcm import load_pcm_document
 

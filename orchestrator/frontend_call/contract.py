@@ -217,9 +217,11 @@ OPERATIONS = {
 
 
 class CallError(ValueError):
-    def __init__(self, code: str, status: int = 400):
-        super().__init__(code)
-        self.code, self.status = code, status
+    def __init__(self, code: str, status: int = 400, message: str | None = None):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+        self.status = status
+        self.message = message
 
 
 def identifier(value):
