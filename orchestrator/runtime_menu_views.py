@@ -1364,6 +1364,64 @@ def agentpresence_menu_text(
     )
 
 
+def localmodelwarmup_menu_text(
+    *,
+    enabled: bool,
+    targets: Sequence[dict[str, str]] = (),
+    last: dict[str, Any] | None = None,
+    notice: str | None = None,
+) -> str:
+    facts: list[str] = []
+    if notice:
+        facts.insert(0, f"✅ {html.escape(str(notice))}")
+    if targets:
+        target_values = ", ".join(
+            f"<code>{html.escape(str(target.get('model') or ''))}</code>"
+            for target in targets
+        )
+    else:
+        target_values = html.escape(_tr("menu.localmodelwarmup.no_targets"))
+    facts.append(_fact("menu.localmodelwarmup.targets", target_values))
+    facts.append(
+        _fact("menu.localmodelwarmup.last", html.escape(_last_warmup_summary(last)))
+    )
+    return setting_card(
+        "🔥",
+        _tr("menu.localmodelwarmup.title"),
+        current=f"<b>{status_label(enabled)}</b>",
+        facts=facts,
+        consequence=(
+            _tr("menu.localmodelwarmup.enabled")
+            if enabled
+            else _tr("menu.localmodelwarmup.disabled")
+        ),
+        action=_tr("menu.localmodelwarmup.action"),
+    )
+
+
+def _last_warmup_summary(last: dict[str, Any] | None) -> str:
+    if not isinstance(last, dict):
+        return _tr("menu.localmodelwarmup.last_none")
+    succeeded = last.get("succeeded") or []
+    failed = last.get("failed") or {}
+    if not succeeded and not failed:
+        return _tr("menu.localmodelwarmup.last_none")
+    when = str(last.get("at") or "").strip() or "?"
+    duration = last.get("duration_seconds")
+    parts = [when]
+    if isinstance(duration, (int, float)):
+        parts.append(f"{float(duration):.1f}s")
+    if succeeded:
+        parts.append(
+            _tr("menu.localmodelwarmup.last_ok", count=len(succeeded))
+        )
+    if failed:
+        parts.append(
+            _tr("menu.localmodelwarmup.last_failed", count=len(failed))
+        )
+    return " · ".join(parts)
+
+
 def telegram_keyboard(*, enabled: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
