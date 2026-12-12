@@ -59,6 +59,8 @@ def _provider_paths(tmp_path):
         "agents": [],
     }
     paths.config_path.write_text(json.dumps(raw), encoding="utf-8")
+    # The catalogue reads credentials from the secrets file, not inline keys.
+    paths.secrets_path.write_text(json.dumps({"openrouter_key": "k"}), encoding="utf-8")
     return paths, raw["global"]
 
 
@@ -144,7 +146,8 @@ def test_an_herv3_backend_can_be_granted_by_name(tmp_path):
     her = next(item for item in row["allowed_backends"] if item["engine"] == "her-v2")
     main = her["her_v2"]["main"]
     assert main, "HERV3 must resolve a Provider"
-    assert main.get("provider"), "the default Provider must be named"
+    assert main.get("provider") == "openrouter", "provider names the adapter"
+    assert main.get("provider_id") == "compute-a", "provider_id names the configured Provider"
     assert main.get("model") == "m-a"
 
 
@@ -234,7 +237,51 @@ def test_the_granted_herv3_provider_is_one_the_catalogue_marks_available(tmp_pat
     assert granted == [active, "her-v2"]
     her = next(item for item in row["allowed_backends"] if item["engine"] == "her-v2")
     main = her["her_v2"]["main"]
-    assert main["provider"] == "compute-b", (
+    assert main["provider"] == "ollama", (
+        "the adapter field must name the engine, not the Provider id"
+    )
+    assert main["provider_id"] == "compute-b", (
         "the landed default must follow the creation catalogue availability result"
     )
     assert main["model"] == "llama"
+
+def _unauthenticated_provider_paths(tmp_path):
+    """One HERV3 Provider, and it has no credential."""
+
+    paths = _paths_for_root(tmp_path)
+    (paths.bridge_home / "workspaces").mkdir(parents=True)
+    raw = {
+        "global": {
+            "her_providers": {
+                "providers": {
+                    "zz-no-key": {
+                        "engine": "openrouter-api",
+                        "default_model": "m-a",
+                        "models": ["m-a"],
+                        "label": "No credential",
+                    }
+                }
+            }
+        },
+        "agents": [],
+    }
+    paths.config_path.write_text(json.dumps(raw), encoding="utf-8")
+    return paths, raw["global"]
+
+
+def test_granting_herv3_without_an_authenticated_provider_is_rejected(tmp_path):
+    """A Provider that cannot authenticate must fail the creation, not be stored."""
+
+    paths, global_config = _unauthenticated_provider_paths(tmp_path)
+    service = AgentCreationService(paths, global_config=global_config)
+    with pytest.raises(InvalidBackendError) as caught:
+        service.create(
+            AgentCreationSpec(
+                name="call-agent",
+                backend="codex-cli",
+                allowed_backends=("her-v3",),
+            )
+        )
+    assert "Provider" in str(caught.value) or "provider" in str(caught.value)
+    raw = json.loads(paths.config_path.read_text(encoding="utf-8"))
+    assert raw["agents"] == [], "a refused grant must not write an Agent"

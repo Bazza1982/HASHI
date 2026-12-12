@@ -714,9 +714,11 @@ def _prefer_available_provider(row: dict, entry: dict, profiles: dict) -> dict:
 
     options = _available_catalogue_providers(entry, profiles)
     if not options:
-        # Nothing is available: leave the choice alone so the failure surfaces
-        # with the row's own diagnostics instead of a silent rewrite.
-        return row
+        # No Provider this instance authenticates: storing one anyway would
+        # create an Agent that only fails on first use, so refuse the grant.
+        raise InvalidBackendError(
+            f"no configured Provider of the HERV3 backend is available: {HER_V2_ENGINE}"
+        )
     her_v2 = row.get("her_v2")
     if not isinstance(her_v2, dict):
         her_v2 = {}
@@ -728,7 +730,20 @@ def _prefer_available_provider(row: dict, entry: dict, profiles: dict) -> dict:
         options[0],
     )
     model = str(option.get("default_model") or main.get("model") or "").strip()
-    her_v2["main"] = {"provider": name, "model": model}
+    profile = profiles.get(name) if isinstance(profiles, dict) else None
+    engine = str(
+        option.get("engine")
+        or (profile.get("engine") if isinstance(profile, dict) else "")
+        or main.get("provider")
+        or name
+    ).strip()
+    her_v2["main"] = {
+        # The adapter field names the engine; provider_id names the configured
+        # Provider, which is what makes same-adapter Providers distinguishable.
+        "provider": public_model_provider(engine),
+        "model": model,
+        "provider_id": name,
+    }
     allow = her_v2.get("v3_provider_allowlist")
     if isinstance(allow, list) and name not in {
         canonical_model_provider(item) for item in allow
