@@ -20,6 +20,14 @@ An agent has its own identity, memory, permissions, and workspace. A
 conversation has its own session and execution history. Switching an engine
 does not make all engines share one native conversation thread.
 
+### Warm up local models
+
+`/localmodelwarmup status` shows the instance setting and eligible local HLI
+targets. Warm-up is off by default. `/localmodelwarmup on` schedules a
+background warm-up and enables it for subsequent instance starts;
+`/localmodelwarmup off` disables it. Only active local HLI targets are warmed,
+not standby models or remote providers.
+
 ### When a provider connection drops
 
 On current main, network auto-resume is enabled by default. After an eligible
@@ -227,6 +235,11 @@ the current route. /say 2 through /say 4 read that many recent replies, and
 progress messages are skipped. A range such as /say 2-4 selects the second
 through fourth most recent replies. Speech stays within the current Agent and
 conversation; Telegram only reads replies confirmed delivered to that chat.
+
+`/call` supports non-shadow Agents when the instance has an available voice
+service and a tool-free text renderer. The renderer can differ from the
+Agent's normal chat backend; the call does not switch that backend. Shadow
+Agents still cannot use `/call`.
 
 Use `/notify` to choose how delivered Telegram messages alert you.
 `/telegram` controls mirroring, instance-wide safety silence, or a bot
