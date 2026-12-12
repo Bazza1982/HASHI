@@ -216,6 +216,12 @@ OPERATIONS = {
 }
 
 
+# A phone action that fails inside a Function Worker keeps its Call facts in
+# this key of the result: the Core worker protocol only carries an exception
+# type name and a message, so the Functions layer transports code/status here.
+PHONE_ACTION_ERROR_KEY = "__hashi_phone_action_error__"
+
+
 class CallError(ValueError):
     def __init__(self, code: str, status: int = 400, message: str | None = None):
         super().__init__(f"{code}: {message}" if message else code)

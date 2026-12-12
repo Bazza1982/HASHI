@@ -151,6 +151,14 @@ class HashiPorts:
             "instructions": context["instructions"],
             "recent": context["recent"],
         }
+        pin = (
+            str((profile or {}).get("renderer") or "").strip()
+            if isinstance(profile, dict)
+            else ""
+        )
+        if pin:
+            # The Worker reads the pin from the opening state it is handed.
+            state["phone_config"] = {"renderer": pin}
         payload = {
             "owner_id": owner,
             "scope": {

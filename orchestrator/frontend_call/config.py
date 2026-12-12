@@ -18,6 +18,27 @@ from orchestrator.config_json import (
 from orchestrator.voice_catalog import VoiceCatalog, VoiceCatalogError
 from .contract import CallError, digest, identifier
 
+_RENDERER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def validate_renderer(value) -> str:
+    """Return the Provider id a phone profile pins for /call rendering.
+
+    The pin only names a Provider; resolving it happens where the opening
+    runs, so an unusable pin fails loudly instead of being replaced.
+    """
+
+    if isinstance(value, dict):
+        value = value.get("provider_id") or value.get("provider") or ""
+    if not isinstance(value, str):
+        raise CallError("call_profile_invalid")
+    text = value.strip()
+    if not text:
+        return ""
+    if not _RENDERER_ID.fullmatch(text):
+        raise CallError("call_profile_invalid")
+    return text
+
 RESERVED = {
     "model",
     "input",
@@ -518,6 +539,7 @@ class CallConfig:
             "tts",
             "vision",
             "manual_direction",
+            "renderer",
         }:
             raise CallError("call_profile_invalid")
         result = {}
@@ -525,6 +547,8 @@ class CallConfig:
             from orchestrator.manual_speech_direction import validate
 
             result["manual_direction"] = validate(value["manual_direction"])
+        if "renderer" in value:
+            result["renderer"] = validate_renderer(value["renderer"])
         for kind in ("stt", "tts", "vision"):
             slot = value.get(kind)
             if kind == "vision" and slot is None:

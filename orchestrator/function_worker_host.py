@@ -2392,10 +2392,25 @@ class FunctionWorkerHost:
         if method == "runtime.cos_query":
             return await runtime.cos_query(str(params.get("question") or ""))
         if method == "runtime.phone_action":
+            from orchestrator.frontend_call.contract import PHONE_ACTION_ERROR_KEY
             from orchestrator.frontend_live_voice.worker_actions import handle_phone_action_operation
 
-            return await handle_phone_action_operation(runtime, str(params.get("operation") or ""),
-                                                       dict(params.get("payload") or {}))
+            try:
+                return await handle_phone_action_operation(runtime, str(params.get("operation") or ""),
+                                                           dict(params.get("payload") or {}))
+            except Exception as exc:
+                # The Core protocol sends only a type name and a message, so a
+                # phone failure keeps its Call facts in the result instead.
+                code = getattr(exc, "code", "")
+                if not isinstance(code, str) or not code:
+                    raise
+                return {
+                    PHONE_ACTION_ERROR_KEY: {
+                        "code": code,
+                        "status": int(getattr(exc, "status", 500) or 500),
+                        "message": str(getattr(exc, "message", "") or ""),
+                    }
+                }
         if method == "runtime.cancel_session_run":
             from orchestrator.runtime_cancel import cancel_session_run
 
