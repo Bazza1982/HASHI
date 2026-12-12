@@ -59,14 +59,16 @@ async def _send(runtime: Any, update: Any, text: str) -> None:
         )
 
 
+def _live_runtimes(runtime: Any) -> list[Any]:
+    orchestrator = getattr(runtime, "orchestrator", None)
+    runtimes = list(getattr(orchestrator, "runtimes", ()) or ())
+    return runtimes if runtimes else [runtime]
+
+
 def _warmup_targets(runtime: Any) -> list[dict[str, str]]:
     """Distinct local HLI targets of the instance's live Agent runtimes."""
 
-    orchestrator = getattr(runtime, "orchestrator", None)
-    runtimes = list(getattr(orchestrator, "runtimes", ()) or ())
-    if not runtimes:
-        runtimes = [runtime]
-    return local_model_warmup.collect_warmup_targets(runtimes)
+    return local_model_warmup.collect_warmup_targets(_live_runtimes(runtime))
 
 
 def _schedule_warmup(runtime: Any) -> None:
@@ -75,11 +77,11 @@ def _schedule_warmup(runtime: Any) -> None:
     bridge_home = _bridge_home(runtime)
     if bridge_home is None:
         return
-    targets = _warmup_targets(runtime)
+    runtimes = _live_runtimes(runtime)
 
     async def warm() -> None:
         try:
-            await local_model_warmup.run_warmup(bridge_home, targets)
+            await local_model_warmup.run_warmup(bridge_home, runtimes)
         except Exception as exc:  # warm-up must never surface as a crash
             local_model_warmup.LOGGER.warning(
                 "Local model warm-up task failed safely: %s", exc
@@ -104,9 +106,7 @@ async def localmodelwarmup_command(runtime: Any, update: Any, context: Any) -> N
         for arg in (getattr(context, "args", None) or ())
         if str(arg).strip()
     ]
-    owner_id = runtime_session.owner_id(
-        runtime, str(getattr(update, "_hashi_session_owner_id", None) or "").strip() or None
-    )
+    owner_id = INSTANCE_SCOPE_OWNER
     enabled = get_connector_preference(
         bridge_home,
         owner_id,

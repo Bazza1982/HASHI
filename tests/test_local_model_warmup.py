@@ -19,7 +19,9 @@ from orchestrator import local_model_warmup
 from orchestrator.command_registry import load_runtime_commands
 from orchestrator.command_scopes import SCOPE_GLOBAL, scope_spec
 from orchestrator.connector_delivery_preferences import (
+    INSTANCE_SCOPE_OWNER,
     get_connector_preference,
+    get_instance_preference,
     set_connector_preference,
 )
 
@@ -74,9 +76,9 @@ def _run(runtime, text, *, owner="owner-a"):
     )
 
 
-def _pref(tmp_path, owner="owner-a"):
-    return get_connector_preference(
-        tmp_path, owner, CONNECTOR, PREFERENCE,
+def _pref(tmp_path):
+    return get_instance_preference(
+        tmp_path, CONNECTOR, PREFERENCE,
         default=local_model_warmup.DEFAULT_ENABLED,
     )
 
@@ -137,18 +139,15 @@ def test_on_persists_and_off_persists(tmp_path, no_transport_dispatch, monkeypat
 def test_on_triggers_background_warmup_without_blocking(
     tmp_path, no_transport_dispatch, monkeypatch
 ):
+    warmed = []
     started = asyncio.Event()
-    release = asyncio.Event()
 
-    async def fake_run_warmup(bridge_home, runtimes, *, timeout=None):
+    def fake_warm_one(target, *, timeout=None):
+        warmed.append(target)
         started.set()
-        await release.wait()
-        return local_model_warmup.record_warmup(
-            bridge_home, succeeded=["m"], failed={}, duration_seconds=0.1
-        )
 
-    monkeypatch.setattr(local_model_warmup, "run_warmup", fake_run_warmup)
-    runtime = _fake_runtime(tmp_path)
+    monkeypatch.setattr(local_model_warmup, "warm_one", fake_warm_one)
+    runtime = _fake_runtime(tmp_path, backends=list(_HLI_BACKENDS))
 
     async def scenario():
         result = await alt.try_execute_slash_command_text(
@@ -156,13 +155,17 @@ def test_on_triggers_background_warmup_without_blocking(
             session_metadata={"owner_id": "owner-a"},
         )
         assert result["ok"] is True
-        # The command returned immediately; the warm-up runs in background.
+        # The command returned immediately; the warm-up runs in background
+        # and actually warms the live runtime's local HLI model.
         await asyncio.wait_for(started.wait(), timeout=2)
-        release.set()
-        await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
 
     asyncio.run(scenario())
     assert _pref(tmp_path) is True
+    assert [t["model"] for t in warmed] == ["qwen4-35b-a3b-q8-0"]
+    assert local_model_warmup.read_state(tmp_path)["last"]["succeeded"] == [
+        "qwen4-35b-a3b-q8-0 @ http://127.0.0.1:19446/v1"
+    ]
 
 
 def test_invalid_argument_shows_usage(tmp_path, no_transport_dispatch):
@@ -173,7 +176,7 @@ def test_invalid_argument_shows_usage(tmp_path, no_transport_dispatch):
     assert _pref(tmp_path) is False
 
 
-def test_switch_is_owner_scoped_like_agentpresence(
+def test_switch_is_instance_wide_and_matches_startup_reader(
     tmp_path, no_transport_dispatch, monkeypatch
 ):
     monkeypatch.setattr(
@@ -182,10 +185,17 @@ def test_switch_is_owner_scoped_like_agentpresence(
     )
     runtime = _fake_runtime(tmp_path)
     _run(runtime, "/localmodelwarmup on", owner="owner-a")
-    assert _pref(tmp_path, "owner-a") is True
-    # Another owner keeps the independent default (off).
-    assert _run(runtime, "/localmodelwarmup", owner="owner-b")["ok"] is True
-    assert _pref(tmp_path, "owner-b") is False
+    assert _pref(tmp_path) is True
+    assert (
+        get_connector_preference(
+            tmp_path, INSTANCE_SCOPE_OWNER, CONNECTOR, PREFERENCE, default=False
+        )
+        is True
+    )
+    # Any authorized owner sees the same instance-wide state.
+    status_b = _run(runtime, "/localmodelwarmup status", owner="owner-b")
+    assert status_b["ok"] is True
+    assert _pref(tmp_path) is True
 
 
 # --------------------------------------------------------------------------
@@ -231,7 +241,44 @@ def test_collect_targets_deduplicates_and_ignores_remote():
         {
             "base_url": "http://127.0.0.1:19446/v1",
             "model": "qwen4-35b-a3b-q8-0",
-            "engine": "hli-api",
+            "engine": "her-v2",
+        }
+    ]
+
+
+def test_collect_targets_uses_primary_model_and_sibling_hli_base_url():
+    """her-v2 without its own base_url inherits sibling hli-api base_url and
+    never preloads secondary alternate models listed in hli-api.models."""
+    lanlan_like = SimpleNamespace(
+        metadata={
+            "allowed_backends": [
+                {
+                    "engine": "her-v2",
+                    "model": "role-configured",
+                    "her_v2": {
+                        "main": {
+                            "provider": "hli",
+                            "model": "qwen4-35b-a3b-q8-0",
+                        }
+                    },
+                },
+                {
+                    "engine": "hli-api",
+                    "models": [
+                        "qwen4-35b-a3b-q8-0",
+                        "qwen4-35b-a3b-uncensored-q8-0",
+                    ],
+                    "default_model": "qwen4-35b-a3b-q8-0",
+                    "base_url": "http://127.0.0.1:19446/v1",
+                },
+            ]
+        }
+    )
+    assert local_model_warmup.collect_warmup_targets([lanlan_like]) == [
+        {
+            "base_url": "http://127.0.0.1:19446/v1",
+            "model": "qwen4-35b-a3b-q8-0",
+            "engine": "her-v2",
         }
     ]
 

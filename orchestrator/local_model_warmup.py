@@ -104,12 +104,14 @@ def _agent_backends(runtime: Any) -> list[Any]:
 
 
 def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
-    """De-duplicated local HLI targets from the active Agents' configurations.
+    """De-duplicated primary local HLI targets from active Agents' configs.
 
-    A target is one ``base_url`` + ``model`` pair.  Both the hli-api backend
-    entries and the her-v2 ``provider: hli`` main configuration count; anything
-    without an explicit ``base_url`` is ignored (remote providers are not a
-    cold-load problem).
+    A target is one ``base_url`` + ``model`` pair.  Each active Agent warms its
+    primary local HLI model (``her-v2`` ``main`` with ``provider: hli`` —
+    falling back to a sibling ``hli-api`` ``base_url`` when omitted — or the
+    ``hli-api`` ``default_model`` / ``model`` / first entry in ``models``).
+    Alternate models listed only as selectable options are not preloaded so
+    multi-model configs never evict each other out of VRAM.
     """
 
     targets: dict[tuple[str, str], dict[str, str]] = {}
@@ -119,25 +121,26 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
         entries = _agent_backends(runtime)
         if isinstance(entries, (str, bytes)) or not isinstance(entries, Iterable):
             continue
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            base_url = str(entry.get("base_url") or "").strip()
-            if not base_url:
-                continue
+        entry_list = [e for e in entries if isinstance(e, dict)]
+        hli_base_url = ""
+        hli_primary_model = ""
+        her_target: tuple[str, str] | None = None
+        for entry in entry_list:
             engine = str(entry.get("engine") or "").strip().casefold()
-            if engine == "hli-api":
-                candidates = [entry.get("model")]
-                extra = entry.get("models")
-                if isinstance(extra, (list, tuple)):
-                    candidates.extend(extra)
-                for model in candidates:
-                    model = _clean_model(model)
-                    if model:
-                        targets.setdefault(
-                            (base_url, model),
-                            {"base_url": base_url, "model": model, "engine": "hli-api"},
-                        )
+            base_url = str(entry.get("base_url") or "").strip()
+            if engine == "hli-api" and base_url:
+                if not hli_base_url:
+                    hli_base_url = base_url
+                if not hli_primary_model:
+                    candidates = [entry.get("default_model"), entry.get("model")]
+                    extra = entry.get("models")
+                    if isinstance(extra, (list, tuple)) and extra:
+                        candidates.append(extra[0])
+                    for cand in candidates:
+                        model = _clean_model(cand)
+                        if model:
+                            hli_primary_model = model
+                            break
             elif engine == "her-v2":
                 her_v2 = entry.get("her_v2")
                 main = her_v2.get("main") if isinstance(her_v2, dict) else None
@@ -147,10 +150,19 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
                     continue
                 model = _clean_model(main.get("model"))
                 if model:
-                    targets.setdefault(
-                        (base_url, model),
-                        {"base_url": base_url, "model": model, "engine": "her-v2"},
-                    )
+                    her_target = (base_url, model)
+        if her_target is not None:
+            resolved_url = her_target[0] or hli_base_url
+            if resolved_url:
+                targets.setdefault(
+                    (resolved_url, her_target[1]),
+                    {"base_url": resolved_url, "model": her_target[1], "engine": "her-v2"},
+                )
+        elif hli_base_url and hli_primary_model:
+            targets.setdefault(
+                (hli_base_url, hli_primary_model),
+                {"base_url": hli_base_url, "model": hli_primary_model, "engine": "hli-api"},
+            )
     return [targets[key] for key in sorted(targets)]
 
 
