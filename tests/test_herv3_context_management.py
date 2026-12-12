@@ -930,3 +930,113 @@ async def test_interrupted_task_with_native_history_projects_pcm_update_and_revo
     assert "FALLBACK_HCC_V3" in sent_4[-1]["content"]
     assert '"op": "remove", "key": "project_notes"' in sent_4[-1]["content"]
     assert "Turn 3 fallback recovery" in sent_4[-1]["content"]
+
+
+def test_intra_turn_compaction_strips_older_assistant_reasoning_to_restore_headroom():
+    """Older assistant reasoning_content must be stripped during batch compaction.
+
+    Otherwise, once older tool outputs are already folded, retained reasoning
+    drafts keep upcoming_tokens pinned above high_watermark and force compaction
+    (and KV prefix cache invalidation) on every subsequent round.
+    """
+    budget = build_intra_turn_context_budget(
+        context_window_tokens=16_000,
+        response_headroom_tokens=2_000,
+        provenance="test",
+    )
+    messages: list[dict] = [
+        {"role": "system", "content": "System prompt."},
+        {"role": "user", "content": "Investigate and fix the bug."},
+    ]
+    # Simulate 10 older tool rounds whose tool outputs are already small/folded,
+    # while bulky reasoning_content pushes the turn past high_watermark.
+    for i in range(10):
+        messages.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": f"Deep reasoning round {i} " + ("r" * 4_500),
+                "tool_calls": [
+                    {
+                        "id": f"call_{i}",
+                        "type": "function",
+                        "function": {"name": "file_read", "arguments": '{"path":"a.py"}'},
+                    }
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"call_{i}",
+                "content": f"short result {i}",
+            }
+        )
+    # Newest round has both reasoning_content and a fresh tool result that must
+    # stay intact after batch compaction restores low-watermark headroom.
+    messages.append(
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Latest reasoning that must be preserved.",
+            "tool_calls": [
+                {
+                    "id": "call_latest",
+                    "type": "function",
+                    "function": {"name": "file_read", "arguments": '{"path":"b.py"}'},
+                }
+            ],
+        }
+    )
+    messages.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_latest",
+            "content": "freshly read 30 lines of code",
+        }
+    )
+
+    compacted = compact_intra_turn_tool_messages(
+        messages, budget=budget, tool_schema_tokens=500
+    )
+    assert compacted >= 1
+    # Older assistant rounds had their reasoning_content stripped, while
+    # tool_calls and tool_call_id pairing remain intact.
+    assert "reasoning_content" not in messages[2]
+    assert messages[2]["tool_calls"][0]["id"] == "call_0"
+    # Newest assistant reasoning and newest tool output remain untouched.
+    assert messages[-2]["reasoning_content"] == "Latest reasoning that must be preserved."
+    assert messages[-1]["content"] == "freshly read 30 lines of code"
+
+    # Follow-up round appends a new small tool call/result: because headroom was
+    # restored to low_watermark, compaction must NOT refire (KV prefix stable).
+    snapshot_prefix = [dict(m) for m in messages]
+    messages.append(
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Follow-up check.",
+            "tool_calls": [
+                {
+                    "id": "call_next",
+                    "type": "function",
+                    "function": {"name": "file_read", "arguments": '{"path":"c.py"}'},
+                }
+            ],
+        }
+    )
+    messages.append(
+        {
+            "role": "tool",
+            "tool_call_id": "call_next",
+            "content": "next 30 lines of code",
+        }
+    )
+    assert (
+        compact_intra_turn_tool_messages(
+            messages, budget=budget, tool_schema_tokens=500
+        )
+        == 0
+    )
+    assert messages[: len(snapshot_prefix)] == snapshot_prefix
+
