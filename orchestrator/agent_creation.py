@@ -699,8 +699,14 @@ def _available_catalogue_providers(entry: dict, profiles: dict) -> list[tuple[st
         if isinstance(value, dict)
         and value.get("available")
         # Only an instance Provider has a persistable identity; adapter-only
-        # catalogue entries cannot carry an Agent's HERV3 route.
-        and canonical_model_provider(name) in configured
+        # catalogue entries cannot carry an Agent's HERV3 route.  A Provider may
+        # carry a custom configuration id (``team-deepseek``) whose adapter name
+        # is what the instance actually configures, so the entry's own engine is
+        # an equally valid identity.
+        and (
+            canonical_model_provider(name) in configured
+            or canonical_model_provider(str(value.get("engine") or "")) in configured
+        )
     ]
 
 
@@ -739,6 +745,17 @@ def _prefer_available_provider(row: dict, entry: dict, profiles: dict) -> dict:
                 (name for name, _ in options if canonical_model_provider(name) == declared),
                 "",
             )
+            if not current:
+                # A Provider may carry a custom configuration id
+                # (``team-deepseek``) whose adapter is what the template named.
+                current = next(
+                    (
+                        name
+                        for name, value in options
+                        if canonical_model_provider(str(value.get("engine") or name)) == declared
+                    ),
+                    "",
+                )
     kept = next(((name, value) for name, value in options if name == current), None)
     if kept is not None:
         name, option = kept
