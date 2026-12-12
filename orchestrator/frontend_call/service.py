@@ -703,6 +703,7 @@ class CallService:
                 "message_id",
                 "request_id",
                 "error",
+                "error_message",
                 "vision_error",
                 "captured_at",
                 "speech_segments",
