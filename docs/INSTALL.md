@@ -303,6 +303,10 @@ Stop the exact instance before replacing an existing task. See the
 [Windows deployment assets](../packaging/windows/README.md) for log locations,
 transaction behavior, and verification boundaries.
 
+### Windows System Service & Session 0 coordination
+
+When HASHI runs as a **Windows System Service (`SYSTEM` in Session 0)**, Windows isolates Session 0 from interactive user sessions, per-user `HKCU` settings, and signed-in desktop applications. For deployments that need authorized coordination across `SYSTEM`, logged-on user accounts, and elevated local-administrator tasks (including guarded task/service restarts without exporting user credentials), see **[HASHI Sidecar](https://github.com/Bazza1982/Hashi-Sidecar)** — an optional, standalone native CLI backed by on-demand Windows Task Scheduler workers.
+
 ---
 
 ## macOS
