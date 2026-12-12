@@ -377,6 +377,49 @@ def test_rapid_on_on_off_coalesces_and_aborts_before_warmup(
     assert warm_calls == []
 
 
+def test_inflight_on_off_on_does_not_launch_duplicate_warmup_request(
+    tmp_path, no_transport_dispatch, monkeypatch
+):
+    """If a blocking warm_one() thread is already running, off -> on must not
+    start a second concurrent warm-up request for the same instance."""
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    warm_calls = []
+
+    def blocking_warm_one(target, *, timeout=None):
+        warm_calls.append(target)
+        entered.set()
+        release.wait(timeout=5)
+
+    monkeypatch.setattr(local_model_warmup, "warm_one", blocking_warm_one)
+    runtime = _fake_runtime(tmp_path, backends=list(_HLI_BACKENDS))
+
+    async def scenario():
+        await alt.try_execute_slash_command_text(
+            runtime, "/localmodelwarmup on", source_channel="api_chat",
+            session_metadata={"owner_id": "owner-a"},
+        )
+        # Wait until the first warm-up request is genuinely inside warm_one().
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        await alt.try_execute_slash_command_text(
+            runtime, "/localmodelwarmup off", source_channel="api_chat",
+            session_metadata={"owner_id": "owner-a"},
+        )
+        await alt.try_execute_slash_command_text(
+            runtime, "/localmodelwarmup on", source_channel="api_chat",
+            session_metadata={"owner_id": "owner-a"},
+        )
+        await asyncio.sleep(0.1)
+        assert len(warm_calls) == 1
+        release.set()
+        await asyncio.sleep(0.1)
+
+    asyncio.run(scenario())
+    assert len(warm_calls) == 1
+
+
 def test_collect_targets_skips_inactive_and_junk():
     inactive = SimpleNamespace(is_active=False, config=SimpleNamespace(
         allowed_backends=list(_HLI_BACKENDS)))

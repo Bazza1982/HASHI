@@ -14,19 +14,23 @@ file and logged, and can never block or crash the main flow.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import os
+import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from orchestrator.config_json import read_config_json
 
 LOGGER = logging.getLogger("BridgeU.LocalModelWarmup")
 DEFAULT_ENABLED = False
 STATE_FILENAME = "local_model_warmup.json"
+LOCK_FILENAME = "local_model_warmup.lock"
 SCHEMA_VERSION = 1
 WARMUP_TIMEOUT_SECONDS = 900.0
 DEFAULT_HLI_BASE_URL = "http://127.0.0.1:19446/v1"
@@ -264,6 +268,103 @@ def _is_enabled_for_instance(bridge_home: Any) -> bool:
     )
 
 
+def lock_path(bridge_home: Any) -> Path:
+    return Path(bridge_home) / "state" / LOCK_FILENAME
+
+
+@contextlib.contextmanager
+def _try_acquire_instance_lock(bridge_home: Any) -> Iterator[bool]:
+    """Non-blocking cross-process, cross-thread lock for an instance's warm-up.
+
+    Held for the entire lifetime of the active warm-up request (including
+    inside the worker thread), so neither Core startup + Worker command nor a
+    rapid `on -> off -> on` sequence while a blocking request is still in
+    flight can ever fire two concurrent warm-ups for the same instance.
+    """
+
+    path = lock_path(bridge_home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                acquired = True
+            except OSError:
+                acquired = False
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _run_warmup_sync(
+    bridge_home: Any,
+    targets: list[dict[str, str]],
+    *,
+    timeout: float,
+    require_enabled: bool,
+) -> dict[str, Any]:
+    with _try_acquire_instance_lock(bridge_home) as acquired:
+        if not acquired:
+            LOGGER.debug(
+                "Local model warm-up already in progress for %s; skipping duplicate",
+                bridge_home,
+            )
+            return read_state(bridge_home)
+        if require_enabled and not _is_enabled_for_instance(bridge_home):
+            return read_state(bridge_home)
+        started = time.monotonic()
+        succeeded: list[str] = []
+        failed: dict[str, str] = {}
+        for target in targets:
+            if require_enabled and not _is_enabled_for_instance(bridge_home):
+                return read_state(bridge_home)
+            name = f"{target['model']} @ {target['base_url']}"
+            try:
+                warm_one(target, timeout=timeout)
+            except Exception as exc:  # warm-up is best effort, always
+                failed[name] = f"{type(exc).__name__}: {exc}"
+                LOGGER.warning("Local model warm-up failed for %s: %s", name, exc)
+            else:
+                succeeded.append(name)
+                LOGGER.info("Local model warmed: %s", name)
+        duration = time.monotonic() - started
+        return record_warmup(
+            bridge_home,
+            succeeded=succeeded,
+            failed=failed,
+            duration_seconds=duration,
+        )
+
+
 async def run_warmup(
     bridge_home: Any,
     runtimes: Iterable[Any],
@@ -276,27 +377,12 @@ async def run_warmup(
     if require_enabled and not _is_enabled_for_instance(bridge_home):
         return read_state(bridge_home)
     targets = collect_warmup_targets(runtimes)
-    started = time.monotonic()
-    succeeded: list[str] = []
-    failed: dict[str, str] = {}
-    for target in targets:
-        if require_enabled and not _is_enabled_for_instance(bridge_home):
-            return read_state(bridge_home)
-        name = f"{target['model']} @ {target['base_url']}"
-        try:
-            await asyncio.to_thread(warm_one, target, timeout=timeout)
-        except Exception as exc:  # warm-up is best effort, always
-            failed[name] = f"{type(exc).__name__}: {exc}"
-            LOGGER.warning("Local model warm-up failed for %s: %s", name, exc)
-        else:
-            succeeded.append(name)
-            LOGGER.info("Local model warmed: %s", name)
-    duration = time.monotonic() - started
-    return record_warmup(
+    return await asyncio.to_thread(
+        _run_warmup_sync,
         bridge_home,
-        succeeded=succeeded,
-        failed=failed,
-        duration_seconds=duration,
+        targets,
+        timeout=timeout,
+        require_enabled=require_enabled,
     )
 
 
