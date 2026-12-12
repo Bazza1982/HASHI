@@ -1910,13 +1910,17 @@ class FlexibleBackendManager:
         except Exception:
             return False
 
-    def create_instance_tool_free_backend(self) -> tuple[Any, str, str] | None:
+    def tool_free_call_renderer(self, provider: str = "") -> tuple[Any, str, str] | None:
         """Resolve an instance-level tool-free ephemeral backend for /call.
 
         Used when an Agent's active backend is non-shadow (e.g. pure CLI) and
         has no HERV3 auxiliary lane configured, so /call opening & spoken
         judgment stay tool-free, isolated, and low-latency without requiring
         manual HERV3 rows in agents.json.
+
+        ``provider`` pins the search to one configured instance Provider; the
+        phone settings use that to honour an explicit renderer choice instead of
+        silently substituting the instance default.
         """
 
         try:
@@ -1996,7 +2000,7 @@ class FlexibleBackendManager:
                 return None
 
         # 1. Any tool-free API backend already present on this Agent.
-        for row in self.config.allowed_backends:
+        for row in (() if provider else self.config.allowed_backends):
             if not isinstance(row, Mapping):
                 continue
             engine = canonical_backend_engine(row.get("engine"))
@@ -2009,6 +2013,8 @@ class FlexibleBackendManager:
 
         # 2. Instance-level configured Providers (her_providers.json).
         for provider_id, profile in self._her_provider_profiles().items():
+            if provider and provider_id != provider:
+                continue
             if str(profile.get("status") or "stable").strip().casefold() == "disabled":
                 continue
             raw_engine = str(
@@ -2024,6 +2030,9 @@ class FlexibleBackendManager:
             built = _try_build(engine, cfg, _pick_model(engine, cfg))
             if built is not None:
                 return built
+
+        if provider:
+            return None
 
         # 3. Instance-level API credentials in secrets.json (fast models).
         for engine, preferred_model in (
@@ -2043,6 +2052,9 @@ class FlexibleBackendManager:
                 return built
 
         return None
+
+    # Retained name for callers written before the explicit renderer contract.
+    create_instance_tool_free_backend = tool_free_call_renderer
 
     def create_batch_service(
         self,

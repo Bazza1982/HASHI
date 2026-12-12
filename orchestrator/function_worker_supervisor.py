@@ -60,6 +60,16 @@ class FunctionWorkerError(RuntimeError):
     """A Function Worker could not be prepared, switched, or recovered."""
 
 
+class PhoneActionFailed(RuntimeError):
+    """A phone action failed inside the Worker; carries its Call facts."""
+
+    def __init__(self, code: str, status: int, message: str = "") -> None:
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+        self.status = status
+        self.message = message or None
+
+
 def _manifest_receipt_from_dict(value: Mapping[str, Any]) -> CandidateProbeReceipt:
     runtime_value = value["runtime"]
     from orchestrator.runtime_contract import RuntimeFingerprint
@@ -1177,7 +1187,24 @@ class AgentRuntimeHandle:
         )
 
     async def phone_action_operation(self, operation: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return dict(await self._route("runtime.phone_action", {"operation": operation, "payload": dict(payload)}, timeout=12) or {})
+        from orchestrator.frontend_call.contract import PHONE_ACTION_ERROR_KEY
+
+        result = dict(
+            await self._route(
+                "runtime.phone_action",
+                {"operation": operation, "payload": dict(payload)},
+                timeout=12,
+            )
+            or {}
+        )
+        failure = result.get(PHONE_ACTION_ERROR_KEY)
+        if isinstance(failure, Mapping):
+            raise PhoneActionFailed(
+                str(failure.get("code") or ""),
+                int(failure.get("status") or 502),
+                str(failure.get("message") or ""),
+            )
+        return result
 
     async def cancel_session_run(
         self, *, owner_id: str, session_id: str, run_id: str,

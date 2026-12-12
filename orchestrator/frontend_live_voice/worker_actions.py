@@ -146,6 +146,34 @@ def _bounded_verification_state(actions: list[dict[str, Any]], candidates: Mappi
     return state
 
 
+def _explicit_call_renderer(state: Mapping[str, Any]) -> str:
+    """Return the renderer Provider the phone settings pinned, if any.
+
+    The setting is only read; nothing writes it yet. When present the
+    explicit choice wins over the instance default, and an unusable pin
+    fails loudly instead of being silently replaced.
+    """
+
+    raw: Any = None
+    if isinstance(state, Mapping):
+        raw = state.get("phone_config")
+        if raw is None:
+            raw = state.get("phone_config_json")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except ValueError:
+            return ""
+    if not isinstance(raw, Mapping):
+        return ""
+    renderer = raw.get("renderer")
+    if isinstance(renderer, str):
+        return renderer.strip()
+    if isinstance(renderer, Mapping):
+        return str(renderer.get("provider_id") or renderer.get("provider") or "").strip()
+    return ""
+
+
 async def invoke_phone_judgment(runtime: Any, state: Mapping[str, Any], *, verify: bool = False,
                                 speech: bool = False, observe_usage: Any = None) -> dict[str, Any]:
     """Use the configured auxiliary/active model, or an instance-level tool-free fallback."""
@@ -191,9 +219,21 @@ async def invoke_phone_judgment(runtime: Any, state: Mapping[str, Any], *, verif
             {},
         )
 
-    fallback_factory = getattr(manager, "create_instance_tool_free_backend", None)
+    explicit_renderer = _explicit_call_renderer(state)
+    fallback_factory = getattr(manager, "tool_free_call_renderer", None)
     supports_check = getattr(manager, "_engine_supports_tool_free", None)
-    if (
+    if explicit_renderer and callable(fallback_factory):
+        resolved = fallback_factory(explicit_renderer)
+        if resolved is None:
+            raise LiveVoiceError(
+                "live_call_model_unconfigured",
+                503,
+                "The call renderer pinned in this agent's phone settings "
+                "is unavailable. Pick a configured Provider in the phone "
+                "settings or clear the pin.",
+            )
+        backend, engine, model = resolved
+    elif (
         callable(fallback_factory)
         and callable(supports_check)
         and not supports_check(engine)
@@ -201,7 +241,7 @@ async def invoke_phone_judgment(runtime: Any, state: Mapping[str, Any], *, verif
         resolved = fallback_factory()
         if resolved is None:
             raise LiveVoiceError(
-                "call_no_tool_free_provider",
+                "live_call_model_unconfigured",
                 503,
                 "No tool-free conversational model provider is configured for /call. "
                 "Configure an API provider (e.g. OpenRouter or DeepSeek in secrets.json "
@@ -223,7 +263,7 @@ async def invoke_phone_judgment(runtime: Any, state: Mapping[str, Any], *, verif
         resolved = fallback_factory()
         if resolved is None:
             raise LiveVoiceError(
-                "call_no_tool_free_provider",
+                "live_call_model_unconfigured",
                 503,
                 "No tool-free conversational model provider is configured for /call. "
                 "Configure an API provider (e.g. OpenRouter or DeepSeek in secrets.json "
