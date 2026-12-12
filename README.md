@@ -179,6 +179,20 @@ Back up instance data before upgrades. Tools can modify real files and invoke
 external services. Enterprise features remain Alpha and do not imply a
 security certification or general production readiness.
 
+## HASHI Suite
+
+HASHI is the core Agent runtime in the independently maintained **HASHI Suite**:
+
+| Project | Role | License |
+|---|---|---|
+| **[HASHI](https://github.com/Bazza1982/HASHI)** *(this repo)* | Local-first Agent runtime, engine integration, and event-driven orchestration | MIT |
+| [HASHI Workbench](https://github.com/Bazza1982/hashi-workbench) | Desktop and web workspace for interacting with and managing HASHI Agents | AGPL-3.0-only with optional commercial licensing |
+| [HASHI Whiteboard](https://github.com/Bazza1982/Hashi_whiteboard) | Shared task ownership, coordination, and handoffs for people and AI agents | MIT |
+| [HASHI Agent Presence](https://github.com/Bazza1982/hashi-agent-presence) | Optional local Windows desktop companion and character-based experience | MIT for software; separate character-pack terms |
+| [HASHI Sidecar](https://github.com/Bazza1982/Hashi-Sidecar) | Optional standalone Windows System Service (Session 0) bridge for coordinating authorized user-account and elevated administrator tasks | UNLICENSED (public source) |
+
+Each project has its own installation instructions, release status, license, and third-party notices. On Windows deployments where HASHI runs as a System Service (Session 0), [HASHI Sidecar](https://github.com/Bazza1982/Hashi-Sidecar) provides explicit SID-routed execution across `SYSTEM`, Limited logged-on user, and elevated local-administrator contexts via on-demand Task Scheduler workers without exporting user credentials.
+
 ## Name and Credits
 
 HASHI (橋) means **bridge** in Japanese.
