@@ -692,7 +692,9 @@ def _available_catalogue_providers(entry: dict, profiles: dict) -> list[tuple[st
         return []
     configured = {canonical_model_provider(name) for name in (profiles or {})}
     return [
-        (canonical_model_provider(name), value)
+        # Keep the catalogue's own provider key: it is the configuration id the
+        # runtime looks up, and it need not equal the adapter engine name.
+        (name, value)
         for name, value in providers.items()
         if isinstance(value, dict)
         and value.get("available")
@@ -729,14 +731,31 @@ def _prefer_available_provider(row: dict, entry: dict, profiles: dict) -> dict:
     # adapter field instead, so accept that spelling when it resolves.
     current = str(main.get("provider_id") or "").strip()
     if not current:
-        declared = str(main.get("provider") or "").strip()
-        if any(name == declared for name, _ in options):
-            current = declared
+        declared = canonical_model_provider(str(main.get("provider") or "").strip())
+        if declared:
+            # Legacy rows name only the adapter; resolve it to a catalogue key
+            # and store that original configuration id.
+            current = next(
+                (name for name, _ in options if canonical_model_provider(name) == declared),
+                "",
+            )
     kept = next(((name, value) for name, value in options if name == current), None)
     if kept is not None:
         name, option = kept
-        # The row's own default target stays authoritative while it works.
-        model = str(main.get("model") or option.get("default_model") or "").strip()
+        # The row's own target stays authoritative only while the catalogue still
+        # offers that model; a retired one would leave the new Agent unusable.
+        offered = option.get("models")
+        names = set()
+        if isinstance(offered, (list, tuple)):
+            for item in offered:
+                if isinstance(item, dict):
+                    names.add(str(item.get("id") or item.get("name") or ""))
+                else:
+                    names.add(str(item))
+        model = str(main.get("model") or "").strip()
+        if names and model not in names:
+            model = ""
+        model = model or str(option.get("default_model") or "").strip()
     else:
         name, option = options[0]
         model = str(option.get("default_model") or "").strip()
