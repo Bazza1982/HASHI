@@ -236,6 +236,8 @@ def register_call_api(api):
                     exc, body=body, stage=stage, authenticated=authenticated
                 )
             response = {"ok": False, "error_code": exc.code}
+            if getattr(exc, "message", None):
+                response["message"] = exc.message
             if exc.code.startswith(("call_video_", "call_output_")):
                 from orchestrator import ui_language
 

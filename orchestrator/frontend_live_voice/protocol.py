@@ -9,9 +9,11 @@ from typing import Any, Mapping
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
 
 class LiveVoiceError(ValueError):
-    def __init__(self, code: str, status: int = 400):
-        super().__init__(code)
-        self.code, self.status = code, status
+    def __init__(self, code: str, status: int = 400, message: str | None = None):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+        self.status = status
+        self.message = message
 
 
 def identifier(value: object) -> str:

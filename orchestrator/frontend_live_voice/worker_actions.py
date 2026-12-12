@@ -148,9 +148,23 @@ def _bounded_verification_state(actions: list[dict[str, Any]], candidates: Mappi
 
 async def invoke_phone_judgment(runtime: Any, state: Mapping[str, Any], *, verify: bool = False,
                                 speech: bool = False, observe_usage: Any = None) -> dict[str, Any]:
-    """Use the configured auxiliary/active model, with no tools or hidden fallback."""
+    """Use the configured auxiliary/active model, or an instance-level tool-free fallback."""
+    from orchestrator.flexible_backend_registry import canonical_backend_engine
+
     manager = runtime.backend_manager
     current = manager.current_backend
+    active_engine = canonical_backend_engine(
+        getattr(getattr(current, "config", None), "engine", "")
+        or getattr(current, "ENGINE_NAME", "")
+        or getattr(getattr(manager, "config", None), "active_backend", "")
+    )
+    if active_engine == "shadow":
+        raise LiveVoiceError(
+            "call_shadow_backend_unsupported",
+            400,
+            "Voice calls (/call) are not supported for shadow backend agents.",
+        )
+
     config = getattr(current, "_v2_config", None)
     profile = getattr(config, "profiles", {}).get("auxiliary")
     if profile is not None:
@@ -169,9 +183,55 @@ async def invoke_phone_judgment(runtime: Any, state: Mapping[str, Any], *, verif
     else:
         engine = str(getattr(manager.config, "active_backend", ""))
         model = str(getattr(getattr(current, "config", None), "model", ""))
-    backend = manager.create_ephemeral_backend(engine, target_model=model)
-    capabilities = getattr(__import__(type(backend).__module__, fromlist=["HASHI_COMPACTION_CAPABILITIES"]),
-                           "HASHI_COMPACTION_CAPABILITIES", {})
+
+    def _compaction_caps(candidate: Any) -> Mapping[str, Any]:
+        return getattr(
+            __import__(type(candidate).__module__, fromlist=["HASHI_COMPACTION_CAPABILITIES"]),
+            "HASHI_COMPACTION_CAPABILITIES",
+            {},
+        )
+
+    fallback_factory = getattr(manager, "create_instance_tool_free_backend", None)
+    supports_check = getattr(manager, "_engine_supports_tool_free", None)
+    if (
+        callable(fallback_factory)
+        and callable(supports_check)
+        and not supports_check(engine)
+    ):
+        resolved = fallback_factory()
+        if resolved is None:
+            raise LiveVoiceError(
+                "call_no_tool_free_provider",
+                503,
+                "No tool-free conversational model provider is configured for /call. "
+                "Configure an API provider (e.g. OpenRouter or DeepSeek in secrets.json "
+                "or her_providers.json) or a local model (HLI/Ollama).",
+            )
+        backend, engine, model = resolved
+    else:
+        backend = manager.create_ephemeral_backend(engine, target_model=model)
+
+    capabilities = _compaction_caps(backend)
+    if (
+        (not capabilities.get("prompt_isolation") or not capabilities.get("tool_disablement"))
+        and callable(fallback_factory)
+    ):
+        try:
+            await asyncio.wait_for(backend.shutdown(), timeout=0.25)
+        except Exception:
+            pass
+        resolved = fallback_factory()
+        if resolved is None:
+            raise LiveVoiceError(
+                "call_no_tool_free_provider",
+                503,
+                "No tool-free conversational model provider is configured for /call. "
+                "Configure an API provider (e.g. OpenRouter or DeepSeek in secrets.json "
+                "or her_providers.json) or a local model (HLI/Ollama).",
+            )
+        backend, engine, model = resolved
+        capabilities = _compaction_caps(backend)
+
     request_id = "phone-judgment-" + uuid4().hex
     started = time.monotonic()
     response = None
