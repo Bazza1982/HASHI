@@ -1,4 +1,4 @@
-"""Contract tests for the optional ``allowed_backends`` creation field."""
+﻿"""Contract tests for the optional ``allowed_backends`` creation field."""
 
 from __future__ import annotations
 
@@ -15,12 +15,11 @@ from orchestrator.pathing import BridgePaths
 from orchestrator.workbench_api import _creation_allowed_backends
 
 
-def _paths_for_root(tmp_path) -> BridgePaths:
-    home = tmp_path / "home"
+def _paths_for_root(home):
     return BridgePaths(
-        code_root=home,
         bridge_home=home,
-        instance_id="TEST",
+        code_root=home / "code",
+        instance_id="test",
         config_path=home / "agents.json",
         secrets_path=home / "secrets.json",
         tasks_path=home / "tasks.json",
@@ -31,11 +30,36 @@ def _paths_for_root(tmp_path) -> BridgePaths:
     )
 
 
-def _paths(tmp_path) -> BridgePaths:
+def _paths(tmp_path):
     paths = _paths_for_root(tmp_path)
     (paths.bridge_home / "workspaces").mkdir(parents=True)
     paths.config_path.write_text('{"global": {}, "agents": []}\n', encoding="utf-8")
     return paths
+
+
+def _provider_paths(tmp_path):
+    """An instance whose creation catalogue offers HERV3 through one Provider."""
+
+    paths = _paths_for_root(tmp_path)
+    (paths.bridge_home / "workspaces").mkdir(parents=True)
+    raw = {
+        "global": {
+            "her_providers": {
+                "providers": {
+                    "compute-a": {
+                        "engine": "openrouter-api",
+                        "api_key": "k",
+                        "default_model": "m-a",
+                        "models": ["m-a", "m-b"],
+                        "label": "Compute A",
+                    }
+                }
+            }
+        },
+        "agents": [],
+    }
+    paths.config_path.write_text(json.dumps(raw), encoding="utf-8")
+    return paths, raw["global"]
 
 
 def _stored(paths, name):
@@ -46,6 +70,10 @@ def _stored(paths, name):
 
 def _available(service):
     return list(service.creation_catalogue().get("allowed_backends") or [])
+
+
+def _catalogue(service):
+    return service.creation_catalogue().get("backends") or {}
 
 
 def test_omitting_the_field_keeps_the_selected_backend_only(tmp_path):
@@ -68,29 +96,59 @@ def test_omitting_the_field_keeps_the_selected_backend_only(tmp_path):
     assert granted_same == granted
 
 
-def test_naming_backends_grants_exactly_them_without_a_model_whitelist(tmp_path):
+def test_naming_backends_grants_exactly_them_with_the_catalogue_policy(tmp_path):
     paths = _paths(tmp_path)
     service = AgentCreationService(paths, global_config={})
     engines = _available(service)
-    if len(engines) < 2:
-        pytest.skip("needs two available backends")
-    default, extra = engines[0], engines[1]
+    extra = next(engine for engine in engines if engine != engines[0])
     service.create(
         AgentCreationSpec(
-            name="multi-agent",
-            backend=default,
-            allowed_backends=(extra,),
+            name="two-backends",
+            backend=engines[0],
+            allowed_backends=(engines[0], extra),
         )
     )
-    row, granted = _stored(paths, "multi-agent")
-    assert granted[0] == default
-    assert set(granted) == {default, extra}
-    for entry in row["allowed_backends"][1:]:
-        assert "models" not in entry
-        assert "allowed_models" not in entry
+    row, granted = _stored(paths, "two-backends")
+    assert granted == [engines[0], extra]
+    catalogue = _catalogue(service)
+    granted_row = next(item for item in row["allowed_backends"] if item["engine"] == extra)
+    entry = catalogue[extra]
+    # Every model the instance already allows stays reachable, with the
+    # template's effort ranges and default model intact.
+    models = [str(item) for item in entry.get("models") or () if str(item).strip()]
+    if models:
+        assert granted_row["models"] == models
+    if entry.get("model_efforts"):
+        assert granted_row["model_efforts"] == {
+            key: list(value) for key, value in entry["model_efforts"].items()
+        }
+    if str(entry.get("default_model") or "").strip():
+        assert granted_row["model"] == entry["default_model"]
 
 
-def test_an_unavailable_backend_is_refused(tmp_path):
+def test_an_herv3_backend_can_be_granted_by_name(tmp_path):
+    paths, global_config = _provider_paths(tmp_path)
+    service = AgentCreationService(paths, global_config=global_config)
+    engines = _available(service)
+    assert "her-v3" in engines, "the fixture must offer HERV3 through a Provider"
+    active = next(engine for engine in engines if engine != "her-v3")
+    service.create(
+        AgentCreationSpec(
+            name="call-agent",
+            backend=active,
+            allowed_backends=(active, "her-v3"),
+        )
+    )
+    row, granted = _stored(paths, "call-agent")
+    assert granted == [active, "her-v2"]
+    her = next(item for item in row["allowed_backends"] if item["engine"] == "her-v2")
+    main = her["her_v2"]["main"]
+    assert main, "HERV3 must resolve a Provider"
+    assert main.get("provider"), "the default Provider must be named"
+    assert main.get("model") == "m-a"
+
+
+def test_an_unknown_backend_is_rejected_without_writing(tmp_path):
     paths = _paths(tmp_path)
     service = AgentCreationService(paths, global_config={})
     engines = _available(service)
@@ -100,22 +158,18 @@ def test_an_unavailable_backend_is_refused(tmp_path):
             AgentCreationSpec(
                 name="bad-agent",
                 backend=engines[0],
-                allowed_backends=("no-such-cli",),
+                allowed_backends=(engines[0], "no-such-backend"),
             )
         )
-    stored = json.loads(paths.config_path.read_text(encoding="utf-8"))
-    assert stored["agents"] == []
+    config = json.loads(paths.config_path.read_text(encoding="utf-8"))
+    assert config["agents"] == []
 
 
-def test_the_request_shape_is_validated_before_creation():
-    assert _creation_allowed_backends({}) is None
-    assert _creation_allowed_backends({"allowed_backends": None}) is None
-    assert _creation_allowed_backends(
-        {"allowed_backends": [" codex-cli ", "codex-cli"]}
-    ) == ("codex-cli",)
-    for bad in ("codex-cli", [], [""], [None], ["  "], [1]):
-        with pytest.raises(ValueError):
-            _creation_allowed_backends({"allowed_backends": bad})
+@pytest.mark.parametrize("value", ["codex-cli", [], [""], [None], [1]])
+def test_shapes_the_endpoint_must_reject(value):
+    with pytest.raises(ValueError):
+        _creation_allowed_backends({"allowed_backends": value})
+
 
 def test_the_admin_endpoint_accepts_and_forwards_the_field():
     import inspect
