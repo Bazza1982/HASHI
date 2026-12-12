@@ -128,6 +128,7 @@ class AgentCreationSpec:
     is_active: bool = False
     provider: str | None = None
     restricted: bool = False
+    allowed_backends: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -378,9 +379,15 @@ def build_agent_config(spec: AgentCreationSpec, provider_profiles: dict, *, crea
         "is_active": bool(spec.is_active),
         "active_backend": backend,
         "allowed_backends": (
-            _granted_policy_rows(spec, creation_rows, catalogue or {}, backend_row)
-            if creation_rows is not None and grant_mode == "template" and not spec.restricted
-            else _selected_policy_rows(creation_rows or [], backend_row)
+            _explicit_granted_rows(
+                spec, creation_rows, catalogue or {}, backend_row, provider_profiles
+            )
+            if spec.allowed_backends is not None
+            else (
+                _granted_policy_rows(spec, creation_rows, catalogue or {}, backend_row)
+                if creation_rows is not None and grant_mode == "template" and not spec.restricted
+                else _selected_policy_rows(creation_rows or [], backend_row)
+            )
         ),
         "default_mode": default_agent_mode_for_backend(backend),
     }
@@ -600,6 +607,7 @@ class AgentCreationService:
                 effort=spec.effort,
                 is_active=spec.is_active,
                 restricted=spec.restricted,
+                allowed_backends=spec.allowed_backends,
             ),
             provider_profiles,
             creation_rows=policy["rows"],
@@ -675,3 +683,182 @@ class AgentCreationService:
             durability_warning=not receipt.durability_confirmed,
             config_revision=receipt.config_revision,
         )
+
+def _available_catalogue_providers(entry: dict, profiles: dict) -> list[tuple[str, dict]]:
+    """Providers the creation catalogue marks available, in its own order."""
+
+    providers = entry.get("providers") if isinstance(entry, dict) else None
+    if not isinstance(providers, dict):
+        return []
+    configured = {canonical_model_provider(name) for name in (profiles or {})}
+    return [
+        # Keep the catalogue's own provider key: it is the configuration id the
+        # runtime looks up, and it need not equal the adapter engine name.
+        (name, value)
+        for name, value in providers.items()
+        if isinstance(value, dict)
+        and value.get("available")
+        # Only an instance Provider has a persistable identity; adapter-only
+        # catalogue entries cannot carry an Agent's HERV3 route.  A Provider may
+        # carry a custom configuration id (``team-deepseek``) whose adapter name
+        # is what the instance actually configures, so the entry's own engine is
+        # an equally valid identity.
+        and (
+            canonical_model_provider(name) in configured
+            or canonical_model_provider(str(value.get("engine") or "")) in configured
+        )
+    ]
+
+
+def _prefer_available_provider(row: dict, entry: dict, profiles: dict) -> dict:
+    """Point a HERV3 row at a Provider this instance can actually use.
+
+    A creation template's default Provider, or the row builder's first
+    configured Provider, can lack credentials.  The catalogue's ``available``
+    flag is the only evidence that a Provider authenticates, so it decides the
+    default: keep the row's own Provider when the catalogue marks it available,
+    otherwise take the first available one.
+    """
+
+    options = _available_catalogue_providers(entry, profiles)
+    if not options:
+        # No Provider this instance authenticates: storing one anyway would
+        # create an Agent that only fails on first use, so refuse the grant.
+        raise InvalidBackendError(
+            f"no configured Provider of the HERV3 backend is available: {HER_V2_ENGINE}"
+        )
+    her_v2 = row.get("her_v2")
+    if not isinstance(her_v2, dict):
+        her_v2 = {}
+        row["her_v2"] = her_v2
+    main = dict(her_v2.get("main") or {})
+    # Match on the configured Provider id first: Providers that share one adapter
+    # are only distinguishable by it.  Older rows named the Provider in the
+    # adapter field instead, so accept that spelling when it resolves.
+    current = str(main.get("provider_id") or "").strip()
+    if not current:
+        declared = canonical_model_provider(str(main.get("provider") or "").strip())
+        if declared:
+            # Legacy rows name only the adapter; resolve it to a catalogue key
+            # and store that original configuration id.
+            current = next(
+                (name for name, _ in options if canonical_model_provider(name) == declared),
+                "",
+            )
+            if not current:
+                # A Provider may carry a custom configuration id
+                # (``team-deepseek``) whose adapter is what the template named.
+                current = next(
+                    (
+                        name
+                        for name, value in options
+                        if canonical_model_provider(str(value.get("engine") or name)) == declared
+                    ),
+                    "",
+                )
+    kept = next(((name, value) for name, value in options if name == current), None)
+    if kept is not None:
+        name, option = kept
+        # The row's own target stays authoritative only while the catalogue still
+        # offers that model; a retired one would leave the new Agent unusable.
+        offered = option.get("models")
+        names = set()
+        if isinstance(offered, (list, tuple)):
+            for item in offered:
+                if isinstance(item, dict):
+                    names.add(str(item.get("id") or item.get("name") or ""))
+                else:
+                    names.add(str(item))
+        model = str(main.get("model") or "").strip()
+        if names and model not in names:
+            model = ""
+        model = model or str(option.get("default_model") or "").strip()
+    else:
+        name, option = options[0]
+        model = str(option.get("default_model") or "").strip()
+    profile = profiles.get(name) if isinstance(profiles, dict) else None
+    engine = str(
+        option.get("engine")
+        or (profile.get("engine") if isinstance(profile, dict) else "")
+        or main.get("provider")
+        or name
+    ).strip()
+    her_v2["main"] = {
+        # The adapter field names the engine; provider_id names the configured
+        # Provider, which is what makes same-adapter Providers distinguishable.
+        "provider": public_model_provider(engine),
+        "model": model,
+        "provider_id": name,
+    }
+    allow = her_v2.get("v3_provider_allowlist")
+    if isinstance(allow, list) and name not in {
+        canonical_model_provider(item) for item in allow
+    }:
+        allow.append(name)
+    return row
+
+
+def _explicit_granted_rows(spec, rows, catalogue, selected, provider_profiles=None):
+    """Rows for the backends the caller named, with no per-model whitelist.
+
+    The caller chooses backends, not models: every available model of a chosen
+    engine stays reachable at runtime through ``/model`` or a backend switch.
+    """
+    active = canonical_backend_engine(spec.backend)
+    granted = [active]
+    for value in spec.allowed_backends or ():
+        engine = canonical_backend_engine(str(value))
+        if engine not in granted:
+            granted.append(engine)
+    sources = {
+        canonical_backend_engine(row["engine"]): row
+        for row in rows or ()
+        if isinstance(row, dict) and row.get("engine")
+    }
+    result = []
+    for engine in granted:
+        if engine == active:
+            result.append(deepcopy(selected))
+            continue
+        entry = catalogue.get(public_backend_engine(engine)) or {}
+        if not entry.get("available"):
+            raise InvalidBackendError(
+                f"backend is not available for this creation: {engine}"
+            )
+        source = sources.get(engine)
+        if engine == HER_V2_ENGINE:
+            # HERV3 is granted through one of its configured Providers, using the
+            # same row builder the selected backend goes through.  Either
+            # default can name a Provider without credentials, so the creation
+            # catalogue's availability result decides the default.
+            result.append(
+                _prefer_available_provider(
+                    deepcopy(source)
+                    if source is not None
+                    else build_her_backend_row(DEFAULT_HER_EFFORT, provider_profiles or {}),
+                    entry,
+                    provider_profiles or {},
+                )
+            )
+            continue
+        if source is not None:
+            # Keep the creation template: every model it allows, its effort
+            # ranges and its default model survive for the granted backend.
+            result.append(deepcopy(source))
+            continue
+        row = build_ordinary_backend_row(engine, None, None)
+        # The generic registry is not the creation catalogue: hand the granted
+        # row the instance's own limits instead of the wider runtime list.
+        models = [str(item) for item in entry.get("models") or () if str(item).strip()]
+        if models:
+            row["models"] = models
+        efforts = entry.get("model_efforts") or {}
+        if efforts:
+            row["model_efforts"] = {
+                str(model): list(choices) for model, choices in efforts.items()
+            }
+        default_model = str(entry.get("default_model") or "").strip()
+        if default_model:
+            row["model"] = default_model
+        result.append(row)
+    return result

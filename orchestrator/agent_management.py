@@ -155,6 +155,7 @@ class AgentManagementAction:
                 "effort",
                 "is_active",
                 "restricted",
+                "allowed_backends",
             }:
                 raise ValueError("unknown Agent creation action field")
             if not isinstance(payload.get("backend"), str) or not str(
@@ -165,6 +166,18 @@ class AgentManagementAction:
                 raise ValueError("Agent creation is_active must be boolean")
             if not isinstance(payload.get("restricted", False), bool):
                 raise ValueError("Agent creation restricted must be boolean")
+            requested = payload.get("allowed_backends")
+            if requested is not None and (
+                not isinstance(requested, (list, tuple))
+                or not requested
+                or any(
+                    not isinstance(item, str) or not item.strip()
+                    for item in requested
+                )
+            ):
+                raise ValueError(
+                    "Agent creation allowed_backends must be a list of backend names"
+                )
             for field in ("display_name", "model", "provider", "effort"):
                 value = payload.get(field)
                 if value is not None and not isinstance(value, str):
@@ -681,6 +694,11 @@ class AgentManagementManager:
                 effort=str(payload["effort"]) if payload.get("effort") is not None else None,
                 is_active=bool(payload.get("is_active", False)),
                 restricted=bool(payload.get("restricted", False)),
+                allowed_backends=(
+                    tuple(str(entry) for entry in payload["allowed_backends"])
+                    if payload.get("allowed_backends") is not None
+                    else None
+                ),
             )
             phase = "provision"
             observed["agent_created"] = None

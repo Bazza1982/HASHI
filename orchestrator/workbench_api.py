@@ -6283,6 +6283,7 @@ class WorkbenchApiServer:
             "effort",
             "is_active",
             "restricted",
+            "allowed_backends",
         }
         unknown = set(payload) - allowed_keys
         if unknown:
@@ -6291,6 +6292,17 @@ class WorkbenchApiServer:
                     "ok": False,
                     "error": f"unknown field: {sorted(unknown)[0]}",
                     "error_code": "invalid_request",
+                },
+                status=400,
+            )
+        try:
+            allowed_backends = _creation_allowed_backends(payload)
+        except ValueError as exc:
+            return web.json_response(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "error_code": "invalid_backend",
                 },
                 status=400,
             )
@@ -6370,6 +6382,7 @@ class WorkbenchApiServer:
                 payload={
                     "display_name": display_name,
                     "backend": backend.strip(),
+                    "allowed_backends": allowed_backends,
                     "model": payload.get("model"),
                     "provider": payload.get("provider"),
                     "effort": payload.get("effort"),
@@ -18323,3 +18336,24 @@ class WorkbenchApiServer:
             {"ok": True, "agent": agent_name, "chat_id": int(chat_id)}
         )
 # HASHI-Fingerprint: hfp_5536aae0751c41c2acb3188fe2d4a8c9
+
+
+def _creation_allowed_backends(payload):
+    """Optional backend list for the new Agent.
+
+    ``None`` keeps the historical behaviour: every available backend is granted
+    to the Agent.  A caller that names backends restricts the grant to those
+    engines (plus the chosen default), which is how "tick a backend, get all of
+    its models" is expressed without a per-model whitelist.
+    """
+    requested = payload.get("allowed_backends")
+    if requested is None:
+        return None
+    if not isinstance(requested, list) or not requested:
+        raise ValueError("allowed_backends must be a non-empty list of backend names")
+    engines = []
+    for entry in requested:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("allowed_backends must be a list of backend names")
+        engines.append(entry.strip())
+    return tuple(dict.fromkeys(engines))
