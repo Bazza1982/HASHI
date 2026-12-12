@@ -142,6 +142,7 @@ class Adapters:
         self.text = "Please check the task."
         self.stt_segments = None
         self.has_speech = None
+        self.stt_language = None
 
     async def transcribe(self, *args):
         self.stt += 1
@@ -151,6 +152,7 @@ class Adapters:
             "text": self.text,
             "segments": self.stt_segments,
             "has_speech": self.has_speech,
+            "language": self.stt_language,
             "provider_receipt": self.stt_receipt,
         }
 

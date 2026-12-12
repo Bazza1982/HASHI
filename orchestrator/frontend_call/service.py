@@ -42,6 +42,7 @@ from .contract import (
     complete_speech_segments,
     complete_video_speech_segments,
     filler_phrases,
+    detect_filler_locale,
     MAX_SPEECH_SEGMENTS,
     speech_segments,
     video_speech_segments,
@@ -92,6 +93,10 @@ class Call:
     started: float
     allow_cloud: bool = True  # Saved targets and effective privacy own eligibility.
     locale: str = "en"
+    # Filler language for the current turn; None keeps the call (Workbench UI)
+    # language. Updated after each STT result so fillers follow the caller's
+    # spoken language instead of the interface language.
+    turn_filler_locale: str | None = None
     tts_catalog: object | None = None
     tts_effective_service: str = ""
     tts_effective_voice: str | None = None
@@ -432,13 +437,15 @@ class CallService:
                         call.speech_index,
                     ),
                 )
-        for slot, task in call.filler_tasks.items():
+        for key, task in call.filler_tasks.items():
+            filler_locale, slot = key if isinstance(key, tuple) else (call.locale, key)
             if task.cancel():
                 emit(
                     "filler_prepare_cancel_requested",
                     **self._facts(call),
                     reason=reason,
                     filler=slot,
+                    locale=filler_locale,
                 )
         call.speech_cache.clear()
         call.speech_routes.clear()
@@ -712,6 +719,7 @@ class CallService:
                 "run_state",
                 "provider_receipts",
                 "ignore_reason",
+                "filler_locale",
             }
         }
         return {
@@ -723,6 +731,8 @@ class CallService:
             "phase": call.phase if call.start_ready.is_set() else "starting",
             "sequence": call.sequence,
             "turn": turn,
+            # Additive: lets the client mirror the turn's filler language.
+            "filler_locale": call.turn_filler_locale or call.locale,
             "rows": list(call.rows),
             "duration_seconds": int(self.clock() - call.started),
             "billing": call.billing.view(call.targets),
@@ -1635,7 +1645,12 @@ class CallService:
                 }
             return await call.output.status(asset)
         if op == "filler":
-            slot = integer(body.get("slot"), 0, len(filler_phrases(call.locale)) - 1)
+            # The filler follows the language spoken this turn, not the UI
+            # locale, so the same slot in another language never reuses audio.
+            effective_locale = call.turn_filler_locale or call.locale
+            slot = integer(
+                body.get("slot"), 0, len(filler_phrases(effective_locale)) - 1
+            )
             if call.output is not None and call.output.video_enabled:
                 return {
                     "ok": True,
@@ -1643,31 +1658,44 @@ class CallService:
                     "skipped": True,
                     "output": call.output.view(),
                 }
-            text = filler_phrases(call.locale)[slot]
-            cached = call.filler_cache.get(slot)
-            route = call.filler_routes.get(slot)
+            text = filler_phrases(effective_locale)[slot]
+            cached = call.filler_cache.get((effective_locale, slot))
+            route = call.filler_routes.get((effective_locale, slot))
             if cached is None:
-                shared = self._filler_cache.get(self._filler_key(call, text))
+                shared = self._filler_cache.get(
+                    self._filler_key(call, text, effective_locale)
+                )
                 if isinstance(shared, tuple) and len(shared) == 2:
                     cached, route = shared
                 else:
                     cached = shared
             if cached is None:
-                task = call.filler_tasks.get(slot)
+                task = call.filler_tasks.get((effective_locale, slot))
                 if task is None:
-                    task = asyncio.create_task(self._prepare_filler(call, slot, text))
-                    call.filler_tasks[slot] = task
+                    task = asyncio.create_task(
+                        self._prepare_filler(call, effective_locale, slot, text)
+                    )
+                    call.filler_tasks[(effective_locale, slot)] = task
                 try:
                     cached = await asyncio.shield(task)
                 finally:
-                    if task.done() and call.filler_tasks.get(slot) is task:
-                        call.filler_tasks.pop(slot, None)
-            route = call.filler_routes.get(slot, route)
+                    if task.done() and call.filler_tasks.get(
+                        (effective_locale, slot)
+                    ) is task:
+                        call.filler_tasks.pop((effective_locale, slot), None)
+            route = call.filler_routes.get((effective_locale, slot), route)
             self._privacy(call, "tts", route)
-            call.filler_cache[slot] = cached
+            call.filler_cache[(effective_locale, slot)] = cached
             if route:
-                call.filler_routes[slot] = route
-            return {"ok": True, "ready": True, "filler": slot, "text": text, **cached}
+                call.filler_routes[(effective_locale, slot)] = route
+            return {
+                "ok": True,
+                "ready": True,
+                "filler": slot,
+                "text": text,
+                "filler_locale": effective_locale,
+                **cached,
+            }
         if op == "speech":
             if (
                 call.output is not None
@@ -1766,12 +1794,14 @@ class CallService:
         call.rows.append(row)
         call.rows = call.rows[-24:]
 
-    def _filler_key(self, call, text):
+    def _filler_key(self, call, text, locale=None):
         return digest(
             {
                 "target": call.targets.get("tts"),
                 "profile": call.profile.get("tts"),
-                "locale": call.locale,
+                # The filler text already differs per locale; keeping the
+                # locale in the key keeps cross-call sharing honest as well.
+                "locale": locale or call.locale,
                 "text": text,
             }
         )
@@ -1788,13 +1818,17 @@ class CallService:
             "selected_service_id": str(slot.get("target_id") or service_id),
         }
 
-    async def _synthesize_audio_tts(self, call, text, *, request_id):
+    async def _synthesize_audio_tts(self, call, text, *, request_id, source_language=None):
         if self.tts_synthesizer is not None:
+            kwargs = {
+                "privacy_level": self.ports.privacy_level(call.binding["agent_id"]),
+                "request_id": request_id,
+            }
+            # Fillers may be spoken in a language other than the call locale.
+            if source_language:
+                kwargs["source_language"] = source_language
             result = await self.tts_synthesizer.synthesize(
-                call,
-                text,
-                privacy_level=self.ports.privacy_level(call.binding["agent_id"]),
-                request_id=request_id,
+                call, text, **kwargs
             )
         else:
             result = await self.adapters.synthesize(
@@ -1861,9 +1895,11 @@ class CallService:
         call.tts_error_reason = ""
         return value
 
-    async def _audio_for_segment(self, call, text, *, request_id):
+    async def _audio_for_segment(self, call, text, *, request_id, source_language=None):
         self._audio_privacy(call)
-        result = await self._synthesize_audio_tts(call, text, request_id=request_id)
+        result = await self._synthesize_audio_tts(
+            call, text, request_id=request_id, source_language=source_language
+        )
         self._audio_privacy(call, result.get("_tts_route"))
         return result
 
@@ -1982,7 +2018,9 @@ class CallService:
                 await video_wait
             raise
 
-    async def _synthesize_tts(self, call, text, *, request_id, segment=None):
+    async def _synthesize_tts(
+        self, call, text, *, request_id, segment=None, source_language=None
+    ):
         output = call.output
         if output is not None and output.video_enabled:
             try:
@@ -2038,7 +2076,7 @@ class CallService:
         call.tts_error_reason = ""
         return result
 
-    async def _prepare_filler(self, call, slot, text):
+    async def _prepare_filler(self, call, locale, slot, text):
         started = self.clock()
         try:
             opening_turn = call.turn if call.turn.get("kind") == "opening" else None
@@ -2062,13 +2100,14 @@ class CallService:
                 **self._facts(call),
                 stage="tts",
                 filler=slot,
-                locale=call.locale,
+                locale=locale,
             )
             with diagnostic_context(**self._facts(call), stage="tts", filler=slot):
                 result = await self._synthesize_tts(
                     call,
                     text,
                     request_id=f"{call.binding['call_id']}-filler-{slot}",
+                    source_language=locale,
                 )
             route = result.pop("_tts_route", None)
             billing_target = result.pop("_billing_target", call.targets["tts"])
@@ -2081,19 +2120,19 @@ class CallService:
                 raise CallError("call_ended", 410)
             self.ports.validate(call.owner, call.binding)
             self._privacy(call, "tts", route)
-            key = self._filler_key(call, text)
+            key = self._filler_key(call, text, locale)
             while len(self._filler_cache) >= 64:
                 self._filler_cache.pop(next(iter(self._filler_cache)))
             self._filler_cache[key] = (result, route)
-            call.filler_cache[slot] = result
+            call.filler_cache[(locale, slot)] = result
             if route:
-                call.filler_routes[slot] = route
+                call.filler_routes[(locale, slot)] = route
             emit(
                 "filler_prepare_completed",
                 **self._facts(call),
                 stage="tts",
                 filler=slot,
-                locale=call.locale,
+                locale=locale,
                 duration_ms=elapsed_ms(self.clock, started),
             )
             return result
@@ -2105,7 +2144,7 @@ class CallService:
                 **self._facts(call),
                 stage="tts",
                 filler=slot,
-                locale=call.locale,
+                locale=locale,
                 duration_ms=elapsed_ms(self.clock, started),
                 **error_facts(exc, "call_filler_unavailable"),
             )
@@ -2408,6 +2447,14 @@ class CallService:
                 transcription.pop("_billing_usage", None),
             )
             text, ignore_reason = spoken_transcription(transcription)
+            # Filler words follow the language the caller actually spoke this
+            # turn; undecidable transcripts keep the call (Workbench UI) locale.
+            call.turn_filler_locale = detect_filler_locale(
+                text,
+                call.locale,
+                stt_language=transcription.get("language"),
+            )
+            turn["filler_locale"] = call.turn_filler_locale
             emit(
                 "stt_completed",
                 **self._facts(call, turn),
