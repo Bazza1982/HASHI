@@ -128,6 +128,7 @@ class AgentCreationSpec:
     is_active: bool = False
     provider: str | None = None
     restricted: bool = False
+    allowed_backends: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -378,9 +379,13 @@ def build_agent_config(spec: AgentCreationSpec, provider_profiles: dict, *, crea
         "is_active": bool(spec.is_active),
         "active_backend": backend,
         "allowed_backends": (
-            _granted_policy_rows(spec, creation_rows, catalogue or {}, backend_row)
-            if creation_rows is not None and grant_mode == "template" and not spec.restricted
-            else _selected_policy_rows(creation_rows or [], backend_row)
+            _explicit_granted_rows(spec, creation_rows, catalogue or {}, backend_row)
+            if spec.allowed_backends is not None
+            else (
+                _granted_policy_rows(spec, creation_rows, catalogue or {}, backend_row)
+                if creation_rows is not None and grant_mode == "template" and not spec.restricted
+                else _selected_policy_rows(creation_rows or [], backend_row)
+            )
         ),
         "default_mode": default_agent_mode_for_backend(backend),
     }
@@ -600,6 +605,7 @@ class AgentCreationService:
                 effort=spec.effort,
                 is_active=spec.is_active,
                 restricted=spec.restricted,
+                allowed_backends=spec.allowed_backends,
             ),
             provider_profiles,
             creation_rows=policy["rows"],
@@ -675,3 +681,45 @@ class AgentCreationService:
             durability_warning=not receipt.durability_confirmed,
             config_revision=receipt.config_revision,
         )
+
+def _explicit_granted_rows(spec, rows, catalogue, selected):
+    """Rows for the backends the caller named, with no per-model whitelist.
+
+    The caller chooses backends, not models: every available model of a chosen
+    engine stays reachable at runtime through ``/model`` or a backend switch.
+    """
+    active = canonical_backend_engine(spec.backend)
+    from orchestrator.flexible_backend_registry import BACKEND_REGISTRY
+
+    available = {}
+    for engine in BACKEND_REGISTRY:
+        if not is_selectable_backend(engine):
+            continue
+        entry = catalogue.get(public_backend_engine(engine)) or {}
+        if entry.get("available"):
+            available[engine] = entry
+    for row in rows or ():
+        entry = catalogue.get(public_backend_engine(row["engine"])) or {}
+        if entry.get("available"):
+            available.setdefault(row["engine"], entry)
+    granted = [active]
+    for value in spec.allowed_backends or ():
+        engine = canonical_backend_engine(str(value))
+        if engine not in available:
+            raise InvalidBackendError(
+                f"backend is not available for this creation: {value}"
+            )
+        if engine not in granted:
+            granted.append(engine)
+    result = []
+    for engine in granted:
+        if engine == active:
+            result.append(deepcopy(selected))
+        elif engine == HER_V2_ENGINE:
+            raise InvalidBackendError(
+                "the HER backend cannot be granted by name without a creation template; "
+                "select its Providers instead"
+            )
+        else:
+            result.append(build_ordinary_backend_row(engine, None, None))
+    return result
