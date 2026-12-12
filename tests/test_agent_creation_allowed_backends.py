@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from orchestrator.flexible_backend_registry import canonical_model_provider
 from orchestrator.agent_creation import (
     AgentCreationService,
     AgentCreationSpec,
@@ -285,3 +286,88 @@ def test_granting_herv3_without_an_authenticated_provider_is_rejected(tmp_path):
     assert "Provider" in str(caught.value) or "provider" in str(caught.value)
     raw = json.loads(paths.config_path.read_text(encoding="utf-8"))
     assert raw["agents"] == [], "a refused grant must not write an Agent"
+
+
+def _same_adapter_provider_paths(tmp_path):
+    """Two Providers share the Ollama adapter; the template prefers the second."""
+
+    paths = _paths_for_root(tmp_path)
+    (paths.bridge_home / "workspaces").mkdir(parents=True)
+    raw = {
+        "global": {
+            "agent_creation": {"template_agent": "seed", "grant_mode": "template"},
+            "her_providers": {
+                "providers": {
+                    "compute-a": {
+                        "engine": "ollama-api",
+                        "default_model": "llama-a",
+                        "models": ["llama-a"],
+                        "label": "A",
+                    },
+                    "compute-b": {
+                        "engine": "ollama-api",
+                        "default_model": "llama-b",
+                        "models": ["llama-b"],
+                        "label": "B",
+                    },
+                }
+            },
+        },
+        "agents": [
+            {
+                "name": "seed",
+                "active_backend": "codex-cli",
+                "allowed_backends": [
+                    {
+                        "engine": "codex-cli",
+                        "default_model": "gpt-6-sol",
+                        "models": ["gpt-6.1-sol"],
+                    },
+                    {
+                        "engine": "her-v2",
+                        "default_model": "llama-b",
+                        "models": ["llama-a", "llama-b"],
+                        "her_v2": {
+                            "main": {
+                                "provider": "ollama",
+                                "provider_id": "compute-b",
+                                "model": "llama-b",
+                            }
+                        },
+                    },
+                ],
+            }
+        ],
+    }
+    paths.config_path.write_text(json.dumps(raw), encoding="utf-8")
+    return paths, raw["global"]
+
+
+def test_a_same_adapter_template_default_keeps_the_landed_target(tmp_path):
+    """The adapter field alone cannot tell two Providers of one adapter apart."""
+
+    from orchestrator.her_v2.v3_config import HERv3ModelTarget
+
+    paths, global_config = _same_adapter_provider_paths(tmp_path)
+    service = AgentCreationService(paths, global_config=global_config)
+    service.create(
+        AgentCreationSpec(
+            name="dual",
+            backend="codex-cli",
+            allowed_backends=["codex-cli", "her-v3"],
+        )
+    )
+    row, _engines = _stored(paths, "dual")
+    her = next(item for item in row["allowed_backends"] if item["engine"] == "her-v2")
+    main = her["her_v2"]["main"]
+    assert main["provider_id"] == "compute-b", (
+        "the template default Provider must survive while the catalogue admits it"
+    )
+    assert main["provider"] == "ollama", "the adapter field names the engine"
+    assert main["model"] == "llama-b", "the template default model must survive too"
+    target = HERv3ModelTarget.from_mapping(main)
+    assert target.provider == canonical_model_provider("ollama"), (
+        "the runtime target resolves the adapter the row was checked against"
+    )
+    assert target.provider_id == "compute-b"
+    assert target.model == "llama-b"

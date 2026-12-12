@@ -724,12 +724,22 @@ def _prefer_available_provider(row: dict, entry: dict, profiles: dict) -> dict:
         her_v2 = {}
         row["her_v2"] = her_v2
     main = dict(her_v2.get("main") or {})
-    current = canonical_model_provider(main.get("provider"))
-    name, option = next(
-        ((name, value) for name, value in options if name == current),
-        options[0],
-    )
-    model = str(option.get("default_model") or main.get("model") or "").strip()
+    # Match on the configured Provider id first: Providers that share one adapter
+    # are only distinguishable by it.  Older rows named the Provider in the
+    # adapter field instead, so accept that spelling when it resolves.
+    current = str(main.get("provider_id") or "").strip()
+    if not current:
+        declared = str(main.get("provider") or "").strip()
+        if any(name == declared for name, _ in options):
+            current = declared
+    kept = next(((name, value) for name, value in options if name == current), None)
+    if kept is not None:
+        name, option = kept
+        # The row's own default target stays authoritative while it works.
+        model = str(main.get("model") or option.get("default_model") or "").strip()
+    else:
+        name, option = options[0]
+        model = str(option.get("default_model") or "").strip()
     profile = profiles.get(name) if isinstance(profiles, dict) else None
     engine = str(
         option.get("engine")
