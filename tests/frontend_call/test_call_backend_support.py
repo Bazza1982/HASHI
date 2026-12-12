@@ -368,7 +368,7 @@ async def test_no_tool_free_provider_configured_returns_actionable_error(
             {"kind": "opening", "instructions": "PCM", "goal": "Greet", "recent": []},
             speech=True,
         )
-    assert exc_info.value.code == "call_no_tool_free_provider"
+    assert exc_info.value.code == "live_call_model_unconfigured"
     assert exc_info.value.status == 503
     assert exc_info.value.message
     assert "provider" in exc_info.value.message.lower()
@@ -406,6 +406,6 @@ async def test_no_tool_free_provider_configured_returns_actionable_error(
     }
     with pytest.raises(CallError) as open_exc:
         await ports.opening("owner", binding, {"tts": {}}, {"tts": {"model": "tts"}})
-    assert open_exc.value.code == "call_no_tool_free_provider"
+    assert open_exc.value.code == "live_call_model_unconfigured"
     assert open_exc.value.status == 503
     assert open_exc.value.message == exc_info.value.message
