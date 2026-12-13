@@ -13,10 +13,12 @@ Protected Core and the browser's microphone/playback implementation are unchange
 
 ## Selection and behavior
 
-The independent Translate entry exposes HY-SimulMT and two directions:
-`hy-simulmt-en-zh` and `hy-simulmt-zh-en`. Selecting the language also changes
-the direction; unsupported languages and conversational speaking styles are
-rejected. The first implementation has one fixed CPU voice per target language.
+The independent Translate entry defaults to `hy-simulmt-auto` (English ⇄ Chinese)
+and also offers `hy-simulmt-en-zh` and `hy-simulmt-zh-en` as fixed directions.
+When a Compute service cannot provide Auto but can provide `hy-simulmt-en-zh`,
+HASHI falls back to that fixed direction for the active session and reports the
+effective selection. Unsupported languages and conversational speaking styles
+are rejected. The sidecar uses a fixed CPU voice per target language.
 The selected model owns the target language in saved-state reads and frozen call
 snapshots. A stale language field cannot reverse the displayed or effective
 direction; read-time projection does not rewrite the configuration file.
@@ -65,8 +67,9 @@ invented when both are missing.
 
 The node uses the deployed Compute origin and the formal discovery path
 `/v1/translation/manifest`; health path is `/health`. It can be local or LAN.
-No cloud fallback is selected. Choose the direction through
-`/translate direction en-zh` or `/translate direction zh-en` and connect through
+No cloud fallback is selected. Choose the mode through
+`/translate direction auto`, `/translate direction en-zh` or
+`/translate direction zh-en` and connect through
 the external frontend's simultaneous interpretation control. Conversational
 Phone no longer offers interpretation in its provider menu.
 

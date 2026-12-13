@@ -20,7 +20,12 @@ selection directs the user to `/translate` and does not silently rewrite files.
 ## Entry and interaction
 
 The slash menu shows the saved direction and the audio/privacy boundaries.
-`/translate direction en-zh|zh-en` persists the direction for the next session.
+`/translate direction auto|en-zh|zh-en` persists the direction for the next
+session. Auto (English ⇄ Chinese) is the default. The fixed options are
+English → Chinese (`en-zh`) and Chinese → English (`zh-en`). When the selected
+Compute service cannot provide Auto but can provide `en-zh`, HASHI uses
+English → Chinese for that call and reports the effective direction without
+changing the saved preference.
 `/translate status` reads it; `/translate reset` resets only translation settings.
 Capture begins through the external client's simultaneous interpretation action.
 
@@ -45,10 +50,12 @@ and cannot be treated as released resources.
 Interpretation sends no Agent Persona, memory, conversation history, task results
 or tool definitions. Spoken instructions are content to interpret. Proactive
 greetings and delegation are unavailable. Background chat remains in its normal
-destination and is not queued to the translation provider. Translation fragments
-remain durable live-session subtitles for recovery; ending interpretation does
-not automatically publish a Phone transcript message to ordinary chat.
-Source subtitles are not invented when the model only emits target subtitles.
+destination and is not queued to the translation provider. Translation fragments remain durable live-session subtitles for recovery. When
+an interpretation session ends with transcript content, HASHI groups the chunks
+into timestamped paragraphs and saves one Live translation transcript record in
+the originating chat. It is a display-only record, not an Agent reply or input
+to future Agent turns. Source subtitles are not invented when the model only
+emits target subtitles.
 
 ## Shared transport contract
 
@@ -77,7 +84,7 @@ API admission and durable lifecycle remain in `frontend_live_voice`.
 
 Focused verification covers independent preferences, frozen direction, zero PCM
 input, route-derived entry identity, cross-entry controls, chat inbox isolation,
-no automatic chat projection, and conversational Phone regression. Live
+display-only transcript projection, and conversational Phone regression. Live
 qualification must use the assigned non-production instance and external client,
 both directions, subtitles/audio, mute, close confirmation, reconnect, product
 switching and final released capacity. Synthetic audio, actual frontend delivery
