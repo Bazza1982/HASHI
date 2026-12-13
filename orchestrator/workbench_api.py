@@ -69,6 +69,7 @@ from orchestrator.agent_overview import build_agent_overview
 from orchestrator.chat_transcript_projection import (
     build_agent_history_projection,
     build_chat_projection,
+    iter_agent_history_projection,
 )
 from orchestrator.capability_broker import CapabilityBrokerError
 from orchestrator.config_json import (
@@ -9763,7 +9764,7 @@ class WorkbenchApiServer:
                 next_after = page["next_after"]
                 complete = page["complete"]
                 messages = page["messages"]
-                rows = build_agent_history_projection(
+                rows = iter_agent_history_projection(
                     self.session_store, messages=messages, owner_id=owner,
                     catalogue_snapshot=True,
                 )

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterator
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -140,24 +141,30 @@ def build_agent_history_projection(
     *,
     messages: list[dict],
     owner_id: str,
-    catalogue_snapshot: bool = False,
 ) -> list[dict]:
-    """Project durable cross-Session history without reviving live controls.
+    """Project durable cross-Session history without reviving live controls."""
+    return list(iter_agent_history_projection(store, messages=messages, owner_id=owner_id))
+
+
+def iter_agent_history_projection(
+    store: SessionStore,
+    *,
+    messages: list[dict],
+    owner_id: str,
+    catalogue_snapshot: bool = False,
+) -> Iterator[dict]:
+    """Project rows in order, resolving attachments only as each row is consumed.
 
     The attachment catalogue has already selected visible, owner-scoped
     messages in one read snapshot. Their canonical media parts need no reread.
     """
-
-    return [
-        _canonical_projection_row(
+    for message in messages:
+        yield _canonical_projection_row(
             store,
             message,
             owner_id=owner_id,
-            include_command_ui=False,
             catalogue_snapshot=catalogue_snapshot,
         )
-        for message in messages
-    ]
 
 
 def _canonical_projection_row(

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -257,11 +258,14 @@ async def test_catalogue_projects_a_full_page_once_and_resumes_after_truncation(
         ).fetchone()[0]
 
     batches = []
-    project = workbench_api.build_agent_history_projection
+    consumed = []
+    project = workbench_api.iter_agent_history_projection
 
     def observe_projection(store, *, messages, **kwargs):
         batches.append(len(messages))
-        return project(store, messages=messages, **kwargs)
+        for row in project(store, messages=messages, **kwargs):
+            consumed.append(row["message_id"])
+            yield row
 
     statements = []
     connect = store._connect
@@ -271,7 +275,7 @@ async def test_catalogue_projects_a_full_page_once_and_resumes_after_truncation(
         connection.set_trace_callback(statements.append)
         return connection
 
-    monkeypatch.setattr(workbench_api, "build_agent_history_projection", observe_projection)
+    monkeypatch.setattr(workbench_api, "iter_agent_history_projection", observe_projection)
     monkeypatch.setattr(store, "_connect", trace_connection)
     response = await server.handle_v1_attachment_catalogue(_Request(query={"limit": "50"}))
 
@@ -285,6 +289,7 @@ async def test_catalogue_projects_a_full_page_once_and_resumes_after_truncation(
         agents=["lily"], key=server._agent_history_cursor_key(),
     ) == sequence - 1
     assert batches == [50]
+    assert consumed == ids[:3]
     read_queries = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
     assert len(read_queries) == 2
 
@@ -294,3 +299,55 @@ async def test_catalogue_projects_a_full_page_once_and_resumes_after_truncation(
     second = json.loads(resumed.text)
     assert [row["message_id"] for row in second["messages"]] == ids[2:]
     assert second["history_complete"] is True
+
+
+@pytest.mark.asyncio
+async def test_catalogue_truncates_before_resolving_missing_legacy_attachment(tmp_path):
+    from orchestrator import attachment_catalogue
+    from tests.test_session_api import _server, _Request
+
+    server, _ = _server(tmp_path)
+    store = server.session_store
+    ids = [
+        publish(store, agent="lily", key=str(index))[1]["message_id"]
+        for index in range(3)
+    ]
+    _, missing, part = publish(store, agent="lily", key="missing")
+    Path(missing["content"][0]["local_ref"]).unlink()
+    with sqlite3.connect(store.db_path) as connection:
+        connection.executemany(
+            "UPDATE messages SET text=? WHERE message_id=?",
+            [(chr(0x6D4B) * 300_000, message_id) for message_id in ids],
+        )
+        connection.execute(
+            "UPDATE messages SET content_json=? WHERE message_id=?",
+            (json.dumps([{"type": "attachment", "attachment_id": part["attachment_id"]}]),
+             missing["message_id"]),
+        )
+        sequence = connection.execute(
+            "SELECT sequence FROM attachment_catalogue_entries WHERE message_id=?",
+            (ids[2],),
+        ).fetchone()[0]
+
+    response = await server.handle_v1_attachment_catalogue(_Request(query={"limit": "50"}))
+    assert response.status == 200
+    page = json.loads(response.text)
+    assert [row["message_id"] for row in page["messages"]] == ids[:2]
+    assert page["history_complete"] is False
+    assert attachment_catalogue.decode_cursor(
+        page["next_cursor"], instance=store.instance_id, owner="user:7",
+        agents=["lily"], key=server._agent_history_cursor_key(),
+    ) == sequence - 1
+
+    third = await server.handle_v1_attachment_catalogue(
+        _Request(query={"cursor": page["next_cursor"], "limit": "1"})
+    )
+    assert third.status == 200
+    resumed = json.loads(third.text)
+    assert [row["message_id"] for row in resumed["messages"]] == ids[2:]
+    assert resumed["history_complete"] is False
+
+    unavailable = await server.handle_v1_attachment_catalogue(
+        _Request(query={"cursor": resumed["next_cursor"]})
+    )
+    assert unavailable.status == 409
