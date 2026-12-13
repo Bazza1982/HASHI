@@ -116,6 +116,9 @@ def _keep_released_status(snapshot: dict, live: dict) -> dict:
 # instances to prepare in one wave.
 INITIAL_AGENT_STARTUP_CONCURRENCY = 8
 STARTUP_PROGRESS_HEARTBEAT_SECONDS = 5.0
+# A failed gating Agent must not end the boot while a deferred Agent is still
+# starting; the wait is bounded so a hung start cannot hold startup open.
+DEFERRED_AGENT_RECOVERY_WAIT_SECONDS = 120.0
 STARTUP_STALL_NOTICE_SECONDS = 15.0
 REMOTE_STATUS_RECONCILE_INTERVAL_SECONDS = 2.0
 
@@ -320,6 +323,9 @@ class StartupManager:
         )
 
         if not self.kernel.runtimes:
+            # The gating Agent failed: wait for the first healthy Worker, or for
+            # every candidate to fail, before deciding to exit.
+            await self._await_first_healthy_deferred()
             if tolerate_empty:
                 main_logger.warning(
                     "No Function Worker started. Continuing in a degraded "
@@ -620,6 +626,26 @@ class StartupManager:
         bridge_logger.info(message)
 
     @timed("startup.agents_and_services")
+    async def _await_first_healthy_deferred(self) -> None:
+        """Let a deferred Agent decide the boot when the gating Agent failed."""
+        pending = [
+            task
+            for task in getattr(self.kernel, "_deferred_agent_starts", ()) or ()
+            if not task.done()
+        ]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + DEFERRED_AGENT_RECOVERY_WAIT_SECONDS
+        while pending and not getattr(self.kernel, "runtimes", None):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                bridge_logger.warning(
+                    "Deferred Agent starts did not become ready within %.0fs.",
+                    DEFERRED_AGENT_RECOVERY_WAIT_SECONDS,
+                )
+                return
+            await asyncio.wait(pending, timeout=remaining)
+            pending = [task for task in pending if not task.done()]
+
     async def _run_startup_banner(self, initial_agent_names, global_cfg, wa_cfg, skipped, inactive_agent_names, isolated=()):
         boot_state = {name: "pending" for name in initial_agent_names}
         boot_reason = {}
@@ -831,6 +857,8 @@ class StartupManager:
 
         _deferred_agents = _deferred_agent_names(initial_agent_names)
         _background_agent_starts: list[asyncio.Task] = []
+        # Shutdown must be able to cancel these, so the runtime owns the list.
+        self.kernel._deferred_agent_starts = _background_agent_starts
 
         async def _start_or_defer(agent_name: str):
             """Start the gating Agent now; the remaining Agents start in the background."""
