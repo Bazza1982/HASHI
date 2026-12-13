@@ -321,6 +321,12 @@ class ComputeImageLimits:
 class ComputeAudioFormats:
     input_formats: tuple[str, ...] = ()
     output_formats: tuple[str, ...] = ()
+    max_duration_seconds: float | None = None
+
+
+def _audio_duration(audio: Any) -> float | None:
+    value = audio.get("max_duration_seconds") if isinstance(audio, Mapping) else None
+    return value if type(value) in (int, float) and 1 <= value <= 86400 else None
 
 
 @dataclass(frozen=True)
@@ -727,6 +733,8 @@ def _legacy_capabilities(
         input_values = set(input_values) | {"image"}
     if "audio" in flags and not input_values and not output_values:
         input_values, output_values = {"audio"}, {"audio"}
+    contract = model.get("contract")
+    audio = contract.get("audio") if isinstance(contract, Mapping) else None
     details = model.get("details") if isinstance(model.get("details"), Mapping) else {}
     context = details.get("context_length")
     if context is not None and (type(context) is not int or context <= 0):
@@ -736,6 +744,7 @@ def _legacy_capabilities(
         frozenset(output_values),
         ComputeImageLimits(),
         ComputeAudioFormats(
+            max_duration_seconds=_audio_duration(audio),
             input_formats=(
                 _formats(
                     details.get("input_audio_formats"),
@@ -829,6 +838,7 @@ def _formal_capabilities(
     }.issubset(audio):
         raise ComputeServiceError("manifest_capabilities_incomplete")
     audio_formats = ComputeAudioFormats(
+        max_duration_seconds=_audio_duration(audio),
         input_formats=_formats(
             audio.get("input_formats"), code="manifest_capabilities_invalid"
         ),
@@ -1223,6 +1233,7 @@ def _parse_hashi_compute_manifest(
         if not isinstance(audio_raw, Mapping):
             raise ComputeServiceError("manifest_capabilities_incomplete")
         audio_formats = ComputeAudioFormats(
+            max_duration_seconds=_audio_duration(audio_raw),
             input_formats=(
                 _formats(
                     audio_raw.get("input_formats"),
@@ -1721,6 +1732,8 @@ class ComputeServiceClient:
                     **request_body,
                     allow_redirects=False,
                 ) as response:
+                    if response.status == 413 and protocol == "openai.audio.transcriptions":
+                        raise ComputeServiceError("compute_audio_limit")
                     if response.status != 200:
                         raise ComputeServiceError("compute_invocation_rejected")
                     media_type = response.headers.get("Content-Type", "").split(";", 1)[

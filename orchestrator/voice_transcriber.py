@@ -24,12 +24,13 @@ from pathlib import Path
 
 from orchestrator import voice_transcription_worker
 from orchestrator.config_json import read_config_json
+from orchestrator.media_runtime import configured_media_executable
 from orchestrator.voice_transcription_result import (
     TranscriptionFailed, TranscriptionFailure, TranscriptionProtocolError,
     TranscriptionResult, transcription_failure, transcription_segments,
 )
 from orchestrator.compute_services import (
-    ComputeReference, ComputeRequirements, ComputeServiceClient,
+    ComputeReference, ComputeRequirements, ComputeServiceClient, ComputeServiceError,
     ComputeServiceDirectory, ComputeServicesConfig,
 )
 
@@ -80,6 +81,76 @@ def _external_python() -> str:
     if not isinstance(python, str):
         raise ValueError("transcription platform python must be a string")
     return python.strip()
+
+
+_SAMPLE_RATE = 16_000
+_PCM_SECOND = 2 * _SAMPLE_RATE
+_MAX_RECORDING_SECONDS = 2 * 60 * 60
+
+
+def _quiet_cut(pcm: bytes, end: int) -> int:
+    """Prefer the latest quiet 20 ms in the last two seconds. Never drop samples."""
+    step = _PCM_SECOND // 50
+    start = max(end // 2, end - 2 * _PCM_SECOND)
+    samples = memoryview(pcm).cast("h")
+    return min(range(end, start, -step),
+               key=lambda i: sum(abs(v) for v in samples[(i - step)//2:i//2]))
+
+
+async def transcribe_parts(path: Path, submit, *, seconds: int = 29) -> str:
+    """Decode once. Bound memory and let the service pace the decoder."""
+    import io
+    import wave
+
+    # Force a local audio demuxer. Never let an uploaded playlist select URLs.
+    demux = {".wav": "wav", ".mp3": "mp3", ".flac": "flac", ".m4a": "mov",
+             ".mp4": "mov", ".webm": "matroska", ".ogg": "ogg", ".aac": "aac"}
+    proc = await asyncio.create_subprocess_exec(
+        configured_media_executable("ffmpeg") or "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+        "-f", demux[path.suffix.lower()], "-i", str(path.resolve()),
+        "-map", "0:a:0", "-ac", "1", "-ar", str(_SAMPLE_RATE), "-f", "s16le",
+        "pipe:1", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    limit = seconds * _PCM_SECOND
+    total = 0
+    pending = b""
+    parts = []
+    try:
+        while True:
+            try:
+                pending += await asyncio.wait_for(
+                    proc.stdout.readexactly(limit + 2 - len(pending)), timeout=45)
+            except asyncio.IncompleteReadError as eof:
+                pending += eof.partial
+                if await asyncio.wait_for(proc.wait(), 10) or not pending:
+                    raise ValueError("Cannot decode recording")
+                final = True
+            else:
+                final = False
+            # Allow the final MediaRecorder timeslice and encoder padding.
+            if total + len(pending) > (_MAX_RECORDING_SECONDS + 1) * _PCM_SECOND:
+                raise ValueError("Recording exceeds two hours")
+            cut = len(pending) if final else _quiet_cut(pending, limit)
+            block, pending = pending[:cut], pending[cut:]
+            total += cut
+            if any(block):
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as out:
+                    out.setparams((1, 2, _SAMPLE_RATE, 0, "NONE", ""))
+                    out.writeframes(block)
+                text = (await submit(buf.getvalue())).strip()
+                if not text:
+                    raise TranscriptionProtocolError()
+                parts.append(text)
+            if final:
+                return "\n".join(parts)
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.communicate()
 
 
 class VoiceTranscriber:
@@ -195,11 +266,10 @@ class VoiceTranscriber:
         suffix = audio_path.suffix.casefold()
         if suffix not in {".wav", ".ogg", ".mp3", ".m4a", ".webm", ".flac", ".mp4", ".aac"}:
             raise ValueError("transcription audio format is unsupported")
-        # Bound the read as well as the HTTP upload, including files that grow.
-        with audio_path.open("rb") as handle:
-            audio = handle.read(8 * 1024 * 1024 + 1)
-        if not 1 <= len(audio) <= 8 * 1024 * 1024:
-            raise ValueError("transcription audio exceeds the service upload limit")
+        from orchestrator.audio_assets import MAX_AUDIO_ASSET_BYTES
+        size = audio_path.stat().st_size
+        if not 1 <= size <= MAX_AUDIO_ASSET_BYTES:
+            raise ValueError("Invalid recording size")
         async with self._lock:
             client = ComputeServiceClient()
             directory = ComputeServiceDirectory(
@@ -215,11 +285,31 @@ class VoiceTranscriber:
                     locations=frozenset({"local", "lan"}),
                 ),
             )
-            result = await client.transcribe(
-                resolved, audio, filename="utterance" + suffix, language=self.language
-            )
-        logger.info("Compute transcription complete: %d chars", len(result["text"]))
-        return str(result["text"]).strip()
+
+        async def submit(audio: bytes, extension: str = ".wav") -> str:
+            # Release the shared lock between parts so short messages can proceed.
+            async with self._lock:
+                result = await client.transcribe(
+                    resolved, audio, filename="utterance" + extension, language=self.language
+                )
+            return result["text"].strip()
+
+        request_limit = 8 * 1024 * 1024
+        if size <= request_limit:
+            with audio_path.open("rb") as handle:
+                audio = handle.read(request_limit + 1)
+            if len(audio) != size:
+                raise ValueError("Recording changed during read")
+            try:
+                return await submit(audio, suffix)
+            except ComputeServiceError as error:
+                if error.code != "compute_audio_limit":
+                    raise
+        # Keep decoder output below the server duration limit, including padding.
+        audio_caps = getattr(resolved.offering, "audio", None)
+        duration = getattr(audio_caps, "max_duration_seconds", None)
+        seconds = min(29, max(1, int(duration) - 1)) if duration else 29
+        return await transcribe_parts(audio_path, submit, seconds=seconds)
 
     def _detach_external_process(self):
         process = self._external_process

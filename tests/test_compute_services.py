@@ -986,3 +986,12 @@ async def test_compute_transcription_rejects_redirects_invalid_and_unbounded_res
     client = ComputeServiceClient(session_factory=_FakeSessionFactory(response))
     with pytest.raises(ComputeServiceError):
         await client.transcribe(_resolved_stt(), b"audio")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,code", [(413, "compute_audio_limit"), (503, "compute_invocation_rejected")])
+async def test_only_explicit_audio_limit_permits_splitting(status, code):
+    client = ComputeServiceClient(session_factory=_FakeSessionFactory(_FakeResponse({}, status=status)))
+    with pytest.raises(ComputeServiceError) as error:
+        await client.transcribe(_resolved_stt(), b"audio")
+    assert error.value.code == code

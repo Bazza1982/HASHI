@@ -273,8 +273,15 @@ The node origin and manifest remain in `compute_services.json`. Each new
 transcription rereads this selector, discovers and resolves that exact local/LAN
 audio-to-text service and POSTs multipart audio to its advertised
 `openai.audio.transcriptions` interface. There is no internet/local Whisper
-fallback after an explicit Compute selection. Uploads are bounded to 8 MiB;
-the service enforces its advertised duration limit. Redirects, malformed JSON,
+fallback after an explicit Compute selection. Each Compute upload stays within 8 MiB.
+For recordings larger than that or a definitive HTTP 413 on a smaller
+recording, PAO streams a local FFmpeg decode into mono 16 kHz WAV parts.
+It cuts near quiet points at most 29 seconds apart (shorter for a lower
+advertised limit). The two-hour recorder retains the standard 64 MiB
+asset boundary. Allow one second for final recorder padding. Errors or
+cancellation stop the decoder without publishing a partial transcript.
+Only the ordered, joined transcript enters Safe Voice once. No raw PCM is
+staged on disk. A disconnected or suspended browser cannot guarantee capture. Redirects, malformed JSON,
 oversized responses and invalid text fail closed. Cancellation propagates.
 Missing configuration preserves the existing isolated/local transcription
 contract. No native transcription dependency is installed in Core.
