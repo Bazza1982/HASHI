@@ -11,7 +11,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import multiprocessing
+import multiprocessing.connection
+import threading
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -20,6 +24,10 @@ FUNCTION_WORKER_PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 120.0
 READER_POLL_INTERVAL_SECONDS = 0.1
+# Windows WaitForMultipleObjects is capped at 64 handles; reserve 1 handle for
+# the bucket wakeup pipe and keep a small safety margin.
+IPC_MUX_MAX_CONNECTIONS_PER_BUCKET = 60
+_IPC_MUX_WAIT_TIMEOUT_SECONDS = 0.5
 
 REQUEST = "request"
 RESPONSE = "response"
@@ -168,6 +176,255 @@ RequestHandler = Callable[[str, dict[str, Any]], Awaitable[Any] | Any]
 EventHandler = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 
+@dataclass(slots=True)
+class _WaitEntry:
+    token: int
+    connection: Any
+    loop: asyncio.AbstractEventLoop
+    event: asyncio.Event
+
+    def notify(self) -> None:
+        try:
+            self.loop.call_soon_threadsafe(self.event.set)
+        except RuntimeError:
+            pass
+
+
+class _WaitBucket:
+    """Dedicated daemon waiter multiplexing up to 60 IPC connections."""
+
+    def __init__(self, bucket_id: int) -> None:
+        self.bucket_id = bucket_id
+        self._lock = threading.Lock()
+        self._entries: dict[int, _WaitEntry] = {}
+        self._armed: set[int] = set()
+        self._wake_recv, self._wake_send = multiprocessing.Pipe(duplex=False)
+        self._wake_pending = False
+        self._stopping = False
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"worker-ipc-mux-{bucket_id}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def thread(self) -> threading.Thread:
+        return self._thread
+
+    def _wake_locked(self) -> None:
+        if self._wake_pending:
+            return
+        self._wake_pending = True
+        try:
+            self._wake_send.send_bytes(b"1")
+        except (OSError, ValueError):
+            pass
+
+    def _drain_wake_locked(self) -> None:
+        try:
+            while self._wake_recv.poll(0):
+                self._wake_recv.recv_bytes()
+        except (EOFError, OSError, ValueError):
+            pass
+        self._wake_pending = False
+
+    def try_add(self, entry: _WaitEntry, *, capacity: int) -> bool:
+        with self._lock:
+            if self._stopping or len(self._entries) >= capacity:
+                return False
+            self._entries[entry.token] = entry
+            return True
+
+    def arm(self, token: int) -> None:
+        with self._lock:
+            if self._stopping or token not in self._entries:
+                return
+            self._armed.add(token)
+            self._wake_locked()
+
+    def remove(self, token: int) -> bool:
+        """Remove a token; return True if this bucket is now empty and stopping."""
+        with self._lock:
+            self._entries.pop(token, None)
+            self._armed.discard(token)
+            if self._entries or self._stopping:
+                self._wake_locked()
+                return False
+            self._stopping = True
+            self._wake_locked()
+            return True
+
+    def _run(self) -> None:
+        try:
+            while True:
+                with self._lock:
+                    if self._wake_pending:
+                        self._drain_wake_locked()
+                    if self._stopping:
+                        break
+                    wait_entries: list[_WaitEntry] = []
+                    closed_entries: list[_WaitEntry] = []
+                    for token in tuple(self._armed):
+                        entry = self._entries.get(token)
+                        if entry is None:
+                            self._armed.discard(token)
+                            continue
+                        if getattr(entry.connection, "closed", False):
+                            self._armed.discard(token)
+                            closed_entries.append(entry)
+                        else:
+                            wait_entries.append(entry)
+
+                if closed_entries:
+                    for entry in closed_entries:
+                        entry.notify()
+                    continue
+
+                wait_objects = [
+                    self._wake_recv,
+                    *(entry.connection for entry in wait_entries),
+                ]
+                try:
+                    ready = multiprocessing.connection.wait(
+                        wait_objects,
+                        timeout=_IPC_MUX_WAIT_TIMEOUT_SECONDS,
+                    )
+                except (OSError, ValueError):
+                    ready_entries: list[_WaitEntry] = []
+                    for entry in wait_entries:
+                        try:
+                            if getattr(entry.connection, "closed", False) or (
+                                multiprocessing.connection.wait(
+                                    [entry.connection], timeout=0
+                                )
+                            ):
+                                ready_entries.append(entry)
+                        except (OSError, ValueError):
+                            ready_entries.append(entry)
+                    if ready_entries:
+                        with self._lock:
+                            for entry in ready_entries:
+                                self._armed.discard(entry.token)
+                        for entry in ready_entries:
+                            entry.notify()
+                    continue
+
+                if not ready:
+                    continue
+
+                ready_ids = {id(obj) for obj in ready}
+                wake_id = id(self._wake_recv)
+                if wake_id in ready_ids:
+                    with self._lock:
+                        self._drain_wake_locked()
+                    ready_ids.discard(wake_id)
+
+                if ready_ids:
+                    to_notify: list[_WaitEntry] = []
+                    with self._lock:
+                        for entry in wait_entries:
+                            if id(entry.connection) in ready_ids:
+                                self._armed.discard(entry.token)
+                                to_notify.append(entry)
+                    for entry in to_notify:
+                        entry.notify()
+        finally:
+            for endpoint in (self._wake_recv, self._wake_send):
+                try:
+                    endpoint.close()
+                except (OSError, ValueError):
+                    pass
+
+
+class _MuxRegistration:
+    """Handle for one peer's registration inside the read multiplexer."""
+
+    __slots__ = ("_mux", "_bucket", "_token", "_active")
+
+    def __init__(
+        self,
+        mux: _ConnectionReadMultiplexer,
+        bucket: _WaitBucket,
+        token: int,
+    ) -> None:
+        self._mux = mux
+        self._bucket = bucket
+        self._token = token
+        self._active = True
+
+    def arm(self) -> None:
+        if self._active:
+            self._bucket.arm(self._token)
+
+    def unregister(self) -> threading.Thread | None:
+        if not self._active:
+            return None
+        self._active = False
+        return self._mux.unregister(self._bucket, self._token)
+
+
+class _ConnectionReadMultiplexer:
+    """Multiplexes readable readiness for multiprocessing connections."""
+
+    def __init__(
+        self,
+        *,
+        max_connections_per_bucket: int = IPC_MUX_MAX_CONNECTIONS_PER_BUCKET,
+    ) -> None:
+        self._max_connections_per_bucket = max(1, int(max_connections_per_bucket))
+        self._lock = threading.Lock()
+        self._buckets: list[_WaitBucket] = []
+        self._next_token = 1
+        self._next_bucket_id = 1
+
+    def register(
+        self,
+        connection: Any,
+        loop: asyncio.AbstractEventLoop,
+        event: asyncio.Event,
+    ) -> _MuxRegistration:
+        with self._lock:
+            token = self._next_token
+            self._next_token += 1
+            entry = _WaitEntry(
+                token=token,
+                connection=connection,
+                loop=loop,
+                event=event,
+            )
+            for bucket in self._buckets:
+                if bucket.try_add(entry, capacity=self._max_connections_per_bucket):
+                    return _MuxRegistration(self, bucket, token)
+            bucket = _WaitBucket(self._next_bucket_id)
+            self._next_bucket_id += 1
+            bucket.try_add(entry, capacity=self._max_connections_per_bucket)
+            self._buckets.append(bucket)
+            return _MuxRegistration(self, bucket, token)
+
+    def unregister(
+        self,
+        bucket: _WaitBucket,
+        token: int,
+    ) -> threading.Thread | None:
+        with self._lock:
+            became_empty = bucket.remove(token)
+            if became_empty:
+                try:
+                    self._buckets.remove(bucket)
+                except ValueError:
+                    pass
+                return bucket.thread
+            return None
+
+
+_READ_MULTIPLEXER = _ConnectionReadMultiplexer()
+
+
+def _is_waitable_connection(connection: Any) -> bool:
+    return isinstance(connection, multiprocessing.connection._ConnectionBase)
+
+
 class JsonConnectionPeer:
     """Concurrent bidirectional request/event peer over a private byte pipe."""
 
@@ -187,6 +444,7 @@ class JsonConnectionPeer:
         self._pending: dict[str, tuple[str, asyncio.Future[Any]]] = {}
         self._dispatch_tasks: set[asyncio.Task[Any]] = set()
         self._reader_task: asyncio.Task[None] | None = None
+        self._mux_registration: _MuxRegistration | None = None
         self._closed = asyncio.Event()
         self._closing = False
         self._disconnect_error: BaseException | None = None
@@ -262,22 +520,43 @@ class JsonConnectionPeer:
                     f"{self.label} send failed: {type(exc).__name__}: {exc}"
                 ) from exc
 
+    def _unregister_mux(self) -> threading.Thread | None:
+        registration = self._mux_registration
+        self._mux_registration = None
+        if registration is None:
+            return None
+        return registration.unregister()
+
     async def _reader_loop(self) -> None:
         error: BaseException | None = None
+        loop = asyncio.get_running_loop()
+        ready_event: asyncio.Event | None = None
+        if _is_waitable_connection(self.connection):
+            ready_event = asyncio.Event()
+            self._mux_registration = _READ_MULTIPLEXER.register(
+                self.connection,
+                loop,
+                ready_event,
+            )
         try:
             while not self._closing:
-                # ``asyncio.to_thread(connection.recv_bytes)`` cannot be
-                # cancelled once the OS read has started.  A closed peer could
-                # therefore leave an executor thread blocked forever and make
-                # both Worker shutdown and interpreter teardown hang.  Poll in
-                # a bounded slice before receiving so cancellation/close is
-                # observed without relying on cross-thread fd interruption.
-                readable = await asyncio.to_thread(
-                    self.connection.poll,
-                    READER_POLL_INTERVAL_SECONDS,
-                )
-                if not readable:
-                    continue
+                if self._mux_registration is not None and ready_event is not None:
+                    # Wait via the shared daemon read multiplexer so idle
+                    # workers never occupy asyncio's default ThreadPoolExecutor
+                    # or spin on per-worker poll timers.
+                    ready_event.clear()
+                    self._mux_registration.arm()
+                    await ready_event.wait()
+                    if self._closing:
+                        break
+                else:
+                    # Fallback for non-OS mock/fake connections in unit tests.
+                    readable = await asyncio.to_thread(
+                        self.connection.poll,
+                        READER_POLL_INTERVAL_SECONDS,
+                    )
+                    if not readable:
+                        continue
                 payload = self.connection.recv_bytes(MAX_FRAME_BYTES)
                 envelope = decode_envelope(payload)
                 kind = envelope["kind"]
@@ -295,7 +574,15 @@ class JsonConnectionPeer:
         except (EOFError, BrokenPipeError, OSError, FunctionWorkerProtocolError) as exc:
             error = exc
         finally:
-            await self._mark_disconnected(error)
+            try:
+                stopping_thread = self._unregister_mux()
+                if stopping_thread is not None:
+                    try:
+                        await asyncio.to_thread(stopping_thread.join, 2.0)
+                    except RuntimeError:
+                        stopping_thread.join(timeout=2.0)
+            finally:
+                await self._mark_disconnected(error)
 
     def _dispatch_done(self, task: asyncio.Task[Any]) -> None:
         self._dispatch_tasks.discard(task)
@@ -411,6 +698,7 @@ class JsonConnectionPeer:
         if self._closing and self._closed.is_set():
             return
         self._closing = True
+        stopping_thread = self._unregister_mux()
         try:
             self.connection.close()
         except (OSError, ValueError):
@@ -422,6 +710,8 @@ class JsonConnectionPeer:
                 await reader
             except (asyncio.CancelledError, Exception):
                 pass
+        if stopping_thread is not None:
+            await asyncio.to_thread(stopping_thread.join, 2.0)
         for task in tuple(self._dispatch_tasks):
             task.cancel()
         if self._dispatch_tasks:
