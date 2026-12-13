@@ -4257,6 +4257,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                 context_generation=binding.context_generation,
                 call_id=binding.call_id,
                 call_epoch=None,
+                merge_phone_chunks=not is_interpretation,
             )
 
             if is_interpretation:

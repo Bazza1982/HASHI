@@ -183,13 +183,21 @@ def test_persist_call_record_projects_interpretation_paragraphs_without_agent_co
 
     asyncio.run(manager.append_fragment_once(binding, Fragment(
         provider_event_id="tr-1", speaker="assistant",
-        text="Because there is a large group,", start_ms=0, end_ms=3000,
+        text="Demand keeps", start_ms=0, end_ms=1000,
     )))
     asyncio.run(manager.append_fragment_once(binding, Fragment(
         provider_event_id="tr-2", speaker="assistant",
-        text="we should merge paragraphs cleanly.", start_ms=6500, end_ms=9500,
+        text="growing every year.", start_ms=1100, end_ms=3000,
     )))
     manager._persist_call_record(binding)
+
+    # Raw interpretation fragments must NOT leak into Agent recent_history_messages().
+    history = store.recent_history_messages(
+        binding.session_id,
+        owner_id=binding.owner_id,
+        context_generation=binding.context_generation,
+    )
+    assert all("Demand keeps" not in str(item.get("content") or "") for item in history)
 
     with store._lock, store._connection() as connection:
         rows = connection.execute(
@@ -198,7 +206,8 @@ def test_persist_call_record_projects_interpretation_paragraphs_without_agent_co
     assert len(rows) == 1
     assert rows[0]["source"] == "live-translate"
     assert rows[0]["history_eligible"] == 0
-    assert "Because there is a large group, we should merge paragraphs cleanly." in rows[0]["content_json"]
+    # Adjacent 100ms chunks must have a space (not "Demand keepsgrowing").
+    assert "Demand keeps growing every year." in rows[0]["content_json"]
     ctx = json.loads(rows[0]["message_context_json"])
     assert ctx["live_call_record"]["mode"] == "interpretation"
     assert ctx["live_call_record"]["segment_count"] == 1
@@ -216,3 +225,16 @@ def test_persist_call_record_projects_interpretation_paragraphs_without_agent_co
     assert len(rows2) == 1
     assert "Next paragraph after a long pause." in rows2[0]["content_json"]
     assert json.loads(rows2[0]["message_context_json"])["live_call_record"]["segment_count"] == 2
+
+    # Interleaved overlapping source fragment preserves chronological 3-row order.
+    interleaved = [
+        {"role": "assistant", "start_ms": 0, "end_ms": 1000, "text": "First translation,"},
+        {"role": "user", "start_ms": 900, "end_ms": 2200, "text": "Overlapping source"},
+        {"role": "assistant", "start_ms": 1500, "end_ms": 2500, "text": "second translation."},
+    ]
+    from orchestrator.frontend_live_voice.manager import merge_interpretation_paragraphs
+    assert [p["text"] for p in merge_interpretation_paragraphs(interleaved)] == [
+        "First translation,",
+        "Overlapping source",
+        "second translation.",
+    ]
