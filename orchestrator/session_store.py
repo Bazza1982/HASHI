@@ -5803,7 +5803,7 @@ class SessionStore:
             ).fetchone()
             existing = connection.execute(
                 """SELECT * FROM messages WHERE message_id=? AND session_id=?
-                   AND role='assistant' AND source='live-phone' AND run_id IS NULL
+                   AND role='assistant' AND source IN ('live-phone', 'live-translate') AND run_id IS NULL
                    AND history_eligible=0 AND visibility='visible' AND author_id=?""",
                 (message_id, str(session_id), str(agent_id).lower()),
             ).fetchone()
@@ -10184,6 +10184,8 @@ class SessionStore:
         context_generation: int | None = None,
         call_id: str | None = None,
         call_epoch: int | None = None,
+        exclude_interpretation: bool = False,
+        merge_phone_chunks: bool = True,
     ) -> list[dict[str, Any]]:
         """Return a derived, role-preserving view of durable Live fragments."""
 
@@ -10217,7 +10219,7 @@ class SessionStore:
                 f"""
                 SELECT f.call_id, f.call_epoch, f.provider_event_id,
                        f.speaker, f.start_ms, f.end_ms, f.sequence,
-                       f.created_at, e.detail_json, c.started_at
+                       f.created_at, e.detail_json, c.started_at, c.phone_config_json
                 FROM live_fragments AS f
                 JOIN live_calls AS c ON c.call_id = f.call_id
                 JOIN run_events AS e ON e.event_id = f.event_id
@@ -10236,6 +10238,13 @@ class SessionStore:
         segments: list[dict[str, Any]] = []
         latest_by_speaker: dict[tuple[str, int, str], dict[str, Any]] = {}
         for row in rows:
+            if exclude_interpretation:
+                try:
+                    call_cfg = json.loads(row["phone_config_json"] or "{}")
+                except (TypeError, ValueError):
+                    call_cfg = {}
+                if isinstance(call_cfg, Mapping) and (call_cfg.get("public") or {}).get("mode") == "interpretation":
+                    continue
             try:
                 detail = json.loads(row["detail_json"] or "{}")
             except (TypeError, ValueError):
@@ -10260,7 +10269,8 @@ class SessionStore:
                 )
             )
             if (
-                previous is not None
+                merge_phone_chunks
+                and previous is not None
                 and start_ms - int(previous["end_ms"]) <= 1200
                 and not complete_reply_between
             ):
@@ -10304,6 +10314,7 @@ class SessionStore:
             session_id,
             owner_id=owner_id,
             context_generation=context_generation,
+            exclude_interpretation=True,
         )
         result: list[dict[str, Any]] = []
         current_call: tuple[str, int] | None = None

@@ -141,3 +141,100 @@ def test_simulmt_provider_falls_back_from_auto_on_legacy_node_and_handles_plaint
     assert created["effective_model"] == "hy-simulmt-en-zh"
     assert created["effective_direction"] == "en-zh"
     assert created["effective_language"] == "zh-CN"
+
+
+def test_merge_interpretation_paragraphs_joins_mid_sentence_and_breaks_naturally():
+    from orchestrator.frontend_live_voice.manager import (
+        merge_interpretation_paragraphs,
+        render_interpretation_record,
+    )
+
+    segments = [
+        {"role": "assistant", "start_ms": 129_000, "end_ms": 135_000, "text": "Because there is a very large number of people,"},
+        {"role": "assistant", "start_ms": 138_500, "end_ms": 144_000, "text": "the demand keeps growing every year."},
+        {"role": "assistant", "start_ms": 150_000, "end_ms": 154_000, "text": "Now let us look at the next topic."},
+        {"role": "assistant", "start_ms": 155_000, "end_ms": 158_000, "text": "接下来我们看看中文部分的翻译，"},
+        {"role": "assistant", "start_ms": 161_000, "end_ms": 164_000, "text": "这里不需要额外插空格。"},
+    ]
+    paragraphs = merge_interpretation_paragraphs(segments)
+    assert len(paragraphs) == 3
+    assert paragraphs[0]["text"] == "Because there is a very large number of people, the demand keeps growing every year."
+    assert paragraphs[0]["start_ms"] == 129_000
+    assert paragraphs[1]["text"] == "Now let us look at the next topic."
+    assert paragraphs[2]["text"] == "接下来我们看看中文部分的翻译，这里不需要额外插空格。"
+
+    rendered = render_interpretation_record(segments)
+    assert rendered.startswith("🌐 Live translation transcript\n\n[2:09] Because there is a very large number of people, the demand keeps growing every year.")
+    assert "\n\n[2:30] Now let us look at the next topic." in rendered
+    assert "\n\n[2:35] 接下来我们看看中文部分的翻译，这里不需要额外插空格。" in rendered
+
+
+def test_persist_call_record_projects_interpretation_paragraphs_without_agent_context(tmp_path):
+    import asyncio
+    import json
+    from orchestrator.frontend_live_voice.manager import Fragment
+    from tests.test_translate_entry import translation_call
+
+    store, manager, binding = translation_call(tmp_path)
+    # Empty session should not create a blank chat message.
+    manager._persist_call_record(binding)
+    with store._lock, store._connection() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM messages WHERE source='live-translate'").fetchone()[0] == 0
+
+    asyncio.run(manager.append_fragment_once(binding, Fragment(
+        provider_event_id="tr-1", speaker="assistant",
+        text="Demand keeps", start_ms=0, end_ms=1000,
+    )))
+    asyncio.run(manager.append_fragment_once(binding, Fragment(
+        provider_event_id="tr-2", speaker="assistant",
+        text="growing every year.", start_ms=1100, end_ms=3000,
+    )))
+    manager._persist_call_record(binding)
+
+    # Raw interpretation fragments must NOT leak into Agent recent_history_messages().
+    history = store.recent_history_messages(
+        binding.session_id,
+        owner_id=binding.owner_id,
+        context_generation=binding.context_generation,
+    )
+    assert history == []
+
+    with store._lock, store._connection() as connection:
+        rows = connection.execute(
+            "SELECT source, history_eligible, content_json, message_context_json FROM messages WHERE source='live-translate'"
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["source"] == "live-translate"
+    assert rows[0]["history_eligible"] == 0
+    # Adjacent 100ms chunks must have a space (not "Demand keepsgrowing").
+    assert "Demand keeps growing every year." in rows[0]["content_json"]
+    ctx = json.loads(rows[0]["message_context_json"])
+    assert ctx["live_call_record"]["mode"] == "interpretation"
+    assert ctx["live_call_record"]["segment_count"] == 1
+
+    # Late fragment arriving triggers IdempotencyConflict -> update_live_call_record cleanly.
+    asyncio.run(manager.append_fragment_once(binding, Fragment(
+        provider_event_id="tr-3", speaker="assistant",
+        text="Next paragraph after a long pause.", start_ms=16000, end_ms=19000,
+    )))
+    manager._persist_call_record(binding)
+    with store._lock, store._connection() as connection:
+        rows2 = connection.execute(
+            "SELECT content_json, message_context_json FROM messages WHERE source='live-translate'"
+        ).fetchall()
+    assert len(rows2) == 1
+    assert "Next paragraph after a long pause." in rows2[0]["content_json"]
+    assert json.loads(rows2[0]["message_context_json"])["live_call_record"]["segment_count"] == 2
+
+    # Interleaved overlapping source fragment preserves chronological 3-row order.
+    interleaved = [
+        {"role": "assistant", "start_ms": 0, "end_ms": 1000, "text": "First translation,"},
+        {"role": "user", "start_ms": 900, "end_ms": 2200, "text": "Overlapping source"},
+        {"role": "assistant", "start_ms": 1500, "end_ms": 2500, "text": "second translation."},
+    ]
+    from orchestrator.frontend_live_voice.manager import merge_interpretation_paragraphs
+    assert [p["text"] for p in merge_interpretation_paragraphs(interleaved)] == [
+        "First translation,",
+        "Overlapping source",
+        "second translation.",
+    ]

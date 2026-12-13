@@ -10,6 +10,7 @@ import inspect
 import json
 import logging
 from pathlib import Path
+import re
 import sqlite3
 from time import monotonic
 from typing import Any
@@ -79,6 +80,99 @@ def render_live_call_record(segments: list[Mapping[str, Any]]) -> str:
     for segment in segments:
         marker = "🎙️" if segment["role"] == "user" else "🔊"
         lines.extend(("", f"[{timestamp(segment['start_ms'])}] {marker} {segment['text']}"))
+    return "\n".join(lines)
+
+
+_SENTENCE_END_RE = re.compile(r"""[.!?。！？]["'”’)\]]*\s*$""")
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+_INTERP_PAUSE_NEW_PARAGRAPH_MS = 5_000
+_INTERP_MID_SENTENCE_MAX_GAP_MS = 15_000
+_INTERP_PARAGRAPH_SOFT_LIMIT = 280
+
+
+def _dominant_script(text: str) -> str:
+    cjk = len(_CJK_CHAR_RE.findall(text))
+    latin = len(_LATIN_CHAR_RE.findall(text))
+    if cjk == 0 and latin == 0:
+        return ""
+    return "cjk" if cjk >= latin else "latin"
+
+
+def _join_translation_chunks(left: str, right: str) -> str:
+    left_part = left.rstrip()
+    right_part = right.lstrip()
+    if not left_part:
+        return right_part
+    if not right_part:
+        return left_part
+    needs_space = (
+        left_part[-1].isascii()
+        and (left_part[-1].isalnum() or left_part[-1] in ",.;:!?)]\"'")
+        and right_part[0].isascii()
+        and (right_part[0].isalnum() or right_part[0] in "([\"'")
+    )
+    return f"{left_part} {right_part}" if needs_space else f"{left_part}{right_part}"
+
+
+def merge_interpretation_paragraphs(segments: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Merge streaming interpretation chunks into readable paragraphs."""
+    paragraphs: list[dict[str, Any]] = []
+    for segment in segments:
+        raw_text = str(segment.get("text") or "").strip()
+        if not raw_text:
+            continue
+        role = str(segment.get("role") or "assistant")
+        start_ms = max(0, int(segment.get("start_ms") or 0))
+        end_ms = max(start_ms, int(segment.get("end_ms") or start_ms))
+        script = _dominant_script(raw_text)
+        if paragraphs and paragraphs[-1]["role"] == role:
+            prev = paragraphs[-1]
+            gap_ms = start_ms - int(prev["end_ms"])
+            prev_script = prev["_script"]
+            script_switched = bool(prev_script and script and prev_script != script)
+            sentence_ended = bool(_SENTENCE_END_RE.search(prev["text"]))
+            should_merge = not script_switched and (
+                (not sentence_ended and gap_ms < _INTERP_MID_SENTENCE_MAX_GAP_MS)
+                or (
+                    sentence_ended
+                    and gap_ms < _INTERP_PAUSE_NEW_PARAGRAPH_MS
+                    and len(prev["text"]) < _INTERP_PARAGRAPH_SOFT_LIMIT
+                )
+            )
+            if should_merge:
+                prev["text"] = _join_translation_chunks(prev["text"], raw_text)
+                prev["end_ms"] = max(int(prev["end_ms"]), end_ms)
+                if script:
+                    prev["_script"] = script
+                continue
+        paragraphs.append({
+            "role": role,
+            "text": raw_text,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "_script": script,
+        })
+    return [
+        {k: v for k, v in item.items() if k != "_script"}
+        for item in paragraphs
+    ]
+
+
+def render_interpretation_record(segments: list[Mapping[str, Any]]) -> str:
+    """Render merged interpretation paragraphs as one chat transcript record."""
+
+    def timestamp(milliseconds: int) -> str:
+        seconds = max(0, int(milliseconds) // 1000)
+        return f"{seconds // 60}:{seconds % 60:02d}"
+
+    paragraphs = merge_interpretation_paragraphs(segments)
+    lines = ["🌐 Live translation transcript"]
+    if not paragraphs:
+        lines.extend(("", "(No speech was translated.)"))
+    for paragraph in paragraphs:
+        prefix = "🎙️ " if paragraph["role"] == "user" else ""
+        lines.extend(("", f"[{timestamp(paragraph['start_ms'])}] {prefix}{paragraph['text']}"))
     return "\n".join(lines)
 
 
@@ -4150,10 +4244,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                 ).fetchone()
             if call is None:
                 return
-            if (self._stored_phone_public(call) or {}).get("mode") == "interpretation":
-                # Translation fragments remain in their dedicated live session;
-                # they are not automatically published as an Agent chat reply.
-                return
+            is_interpretation = (self._stored_phone_public(call) or {}).get("mode") == "interpretation"
             if self.session_store.has_pending_live_provider_fragments(binding.call_id):
                 self.audit.record(
                     binding, "call.transcript_projection_deferred",
@@ -4166,9 +4257,30 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                 context_generation=binding.context_generation,
                 call_id=binding.call_id,
                 call_epoch=None,
+                merge_phone_chunks=not is_interpretation,
             )
 
-            record_text = render_live_call_record(segments)
+            if is_interpretation:
+                paragraphs = merge_interpretation_paragraphs(segments)
+                if not paragraphs:
+                    return
+                record_text = render_interpretation_record(segments)
+                record_source = "live-translate"
+                record_segment_count = len(paragraphs)
+            else:
+                record_text = render_live_call_record(segments)
+                record_source = "live-phone"
+                record_segment_count = len(segments)
+            live_call_record = {
+                "schema": "hashi.live_voice.transcript.v2",
+                "call_id": binding.call_id,
+                "call_epoch": binding.call_epoch,
+                "started_at": str(call["started_at"] or ""),
+                "ended_at": str(call["ended_at"] or ""),
+                "segment_count": record_segment_count,
+            }
+            if is_interpretation:
+                live_call_record["mode"] = "interpretation"
             try:
                 self.session_store.append_presentation_message(
                     session_id=binding.session_id,
@@ -4176,21 +4288,12 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                     agent_id=binding.agent_id,
                     role="assistant",
                     text=record_text,
-                    source="live-phone",
+                    source=record_source,
                     idempotency_key=f"live-call-record:{binding.call_id}:{binding.call_epoch}",
                     content_format="plain-text",
                     presentation_channel="final",
                     history_eligible=False,
-                    message_context={
-                        "live_call_record": {
-                            "schema": "hashi.live_voice.transcript.v2",
-                            "call_id": binding.call_id,
-                            "call_epoch": binding.call_epoch,
-                            "started_at": str(call["started_at"] or ""),
-                            "ended_at": str(call["ended_at"] or ""),
-                            "segment_count": len(segments),
-                        }
-                    },
+                    message_context={"live_call_record": live_call_record},
                 )
             except IdempotencyConflict:
                 self.session_store.update_live_call_record(
@@ -4200,7 +4303,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                     call_id=binding.call_id,
                     call_epoch=binding.call_epoch,
                     text=record_text,
-                    segment_count=len(segments),
+                    segment_count=record_segment_count,
                 )
             self.audit.record(
                 binding,
