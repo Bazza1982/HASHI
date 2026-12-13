@@ -109,6 +109,135 @@ def normalized_hli_effort(value: object) -> str | None:
     return None
 
 
+_HLI_OMITTED_HISTORY_MARKER = (
+    "[Earlier conversation history omitted to fit the local model context window.]"
+)
+_RUNTIME_GUARD_PREFIX = "[Runtime guard]"
+
+
+def _is_runtime_guard_message(msg: Any) -> bool:
+    if not isinstance(msg, Mapping):
+        return False
+    if str(msg.get("role") or "") != "user":
+        return False
+    content = msg.get("content")
+    return isinstance(content, str) and content.lstrip().startswith(_RUNTIME_GUARD_PREFIX)
+
+
+def _trim_local_payload_to_budget(
+    payload: Mapping[str, Any],
+    *,
+    usable_input_tokens: int,
+    estimate_fn,
+) -> dict[str, Any] | None:
+    """Deterministic, zero-LLM last-resort trim for oversized local HLI payloads.
+
+    Preserves leading system messages and the final active user turn (plus any
+    trailing assistant/tool chain belonging to that turn). Returns None when no
+    older history or foldable tool outputs can be trimmed (e.g. single-turn
+    payloads), preserving existing fail-open semantics.
+    """
+    raw_messages = payload.get("messages")
+    if not isinstance(raw_messages, list) or len(raw_messages) < 2:
+        return None
+    target_tokens = max(1, int(usable_input_tokens * 0.85))
+    messages = [
+        dict(msg) if isinstance(msg, Mapping) else msg
+        for msg in raw_messages
+    ]
+    changed = False
+
+    # 1. Fold bulky older tool results first without dropping conversation turns.
+    from adapters.openrouter_api import (
+        build_intra_turn_context_budget,
+        compact_intra_turn_tool_messages,
+    )
+
+    fold_budget = build_intra_turn_context_budget(
+        context_window_tokens=max(2_048, int(usable_input_tokens)),
+        usable_input_tokens=max(1_024, int(usable_input_tokens)),
+        working_target_cap_tokens=max(1_024, int(usable_input_tokens)),
+        provenance="hli_preflight_trim",
+    )
+    if compact_intra_turn_tool_messages(messages, budget=fold_budget) > 0:
+        changed = True
+        candidate = dict(payload)
+        candidate["messages"] = messages
+        if estimate_fn(candidate) <= target_tokens:
+            return candidate
+
+    # 2. Drop oldest completed history turns before the final user message.
+    first_non_system = 0
+    while (
+        first_non_system < len(messages)
+        and isinstance(messages[first_non_system], Mapping)
+        and str(messages[first_non_system].get("role") or "") == "system"
+    ):
+        first_non_system += 1
+
+    last_user_idx = -1
+    for idx in range(len(messages) - 1, first_non_system - 1, -1):
+        msg = messages[idx]
+        if (
+            isinstance(msg, Mapping)
+            and str(msg.get("role") or "") == "user"
+            and not _is_runtime_guard_message(msg)
+        ):
+            last_user_idx = idx
+            break
+
+    if last_user_idx <= first_non_system:
+        if not changed:
+            return None
+        candidate = dict(payload)
+        candidate["messages"] = messages
+        return candidate
+
+    leading_system = messages[:first_non_system]
+    older_history = messages[first_non_system:last_user_idx]
+    current_turn = messages[last_user_idx:]
+
+    # Group older_history into turn slices starting at each real `user` message
+    # (ignoring runtime guard advisories) so assistant(tool_calls) + tool
+    # messages are never orphaned.
+    slices: list[list[Any]] = []
+    for msg in older_history:
+        is_real_user = (
+            isinstance(msg, Mapping)
+            and str(msg.get("role") or "") == "user"
+            and not _is_runtime_guard_message(msg)
+        )
+        if is_real_user or not slices:
+            slices.append([msg])
+        else:
+            slices[-1].append(msg)
+
+    omitted_marker = {"role": "system", "content": _HLI_OMITTED_HISTORY_MARKER}
+    trimmed_any = False
+    while slices:
+        slices.pop(0)
+        trimmed_any = True
+        remaining_history = [m for grp in slices for m in grp]
+        candidate_messages = (
+            leading_system
+            + [omitted_marker]
+            + remaining_history
+            + current_turn
+        )
+        candidate = dict(payload)
+        candidate["messages"] = candidate_messages
+        if estimate_fn(candidate) <= target_tokens:
+            return candidate
+
+    if trimmed_any or changed:
+        candidate = dict(payload)
+        candidate["messages"] = (
+            leading_system + ([omitted_marker] if trimmed_any else []) + current_turn
+        )
+        return candidate
+    return None
+
+
 class HLIAdapter(OpenAICompatibleAdapter):
     """Keyless, model-agnostic HERV3 adapter; not a separate HASHI Engine."""
 
@@ -414,6 +543,30 @@ class HLIAdapter(OpenAICompatibleAdapter):
         history_key = "extra:" + MANAGED_HISTORY_TITLE.lower().replace(" ", "_")
         return self._substitute_managed_history(payload, history_key, history_text)
 
+    def _fallback_trim_payload(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        capacity,
+        request_id: str,
+    ) -> Mapping[str, Any] | None:
+        trimmed = _trim_local_payload_to_budget(
+            payload,
+            usable_input_tokens=int(capacity.usable_input_tokens),
+            estimate_fn=lambda p: _hli_native_estimate(self._payload_serialization(p)),
+        )
+        if trimmed is None:
+            return None
+        self.logger.warning(
+            "HLI deterministic preflight trim applied for %s/%s "
+            "(usable_input_tokens=%d, request_id=%s)",
+            capacity.provider,
+            capacity.model,
+            int(capacity.usable_input_tokens),
+            request_id,
+        )
+        return trimmed
+
     async def _prepare_payload_capacity(
         self,
         payload: Mapping[str, Any],
@@ -425,8 +578,11 @@ class HLIAdapter(OpenAICompatibleAdapter):
 
         A successful Compact rebuilds the current payload from the freshly
         Compacted managed history, so the request actually sent to llama.cpp
-        reflects the reduction. Compact availability or failure never rejects
-        the request: llama-server's per-slot context remains the real limit.
+        reflects the reduction. When Compact is unavailable, fails, already ran
+        for this payload digest, or still leaves older multi-turn history above
+        the local model's usable input budget, a deterministic zero-LLM trim
+        drops oldest completed history turns while preserving system
+        instructions and the active user turn.
         Compact maintenance calls are excluded to prevent recursive Compact.
         """
         # Problem C: maintenance requests execute against native capacity only.
@@ -440,56 +596,70 @@ class HLIAdapter(OpenAICompatibleAdapter):
         except Exception as exc:
             self.logger.debug("HLI preflight estimate unavailable (non-blocking): %s", exc)
             return None
-        runtime = getattr(self.config, "_hashi_runtime", None)
-        if runtime is None:
-            return None
         digest = self._payload_digest(payload)
-        if digest and self._already_compacted(str(request_id or ""), digest):
-            # The same unchanged payload was already Compacted; never loop.
-            return None
-        try:
-            from orchestrator.context_compaction import (
-                coordinator_for,
-                estimate_tokens,
-            )
-
-            coordinator = coordinator_for(runtime, request_ref=str(request_id or ""))
-            if coordinator is None:
-                return None
-            serialized = self._payload_serialization(payload)
-            native_tokens = max(1, _hli_native_estimate(serialized))
-            coordinator_tokens = max(1, int(estimate_tokens(serialized)))
-            native_budget = max(1, int(capacity.usable_input_tokens * 0.80))
-            # Problem B: express the reduction target in the coordinator's own
-            # estimator units, converted from the same payload measurement.
-            required_reduction = max(
-                1,
-                int(coordinator_tokens
-                    - (coordinator_tokens * native_budget / native_tokens)),
-            )
-            outcome = await coordinator.compact(
-                trigger="hli_preflight",
-                request_ref=str(request_id or ""),
-                force=False,
-                required_reduction_tokens=required_reduction,
-                continue_request_on_failure=True,
-            )
-        except Exception as exc:
-            self.logger.debug("HLI preflight compaction unavailable (non-blocking): %s", exc)
-            return None
-        if not bool(getattr(outcome, "changed", False)):
-            return None
-        if digest:
-            self._mark_compacted(str(request_id or ""), digest)
-        rebuilt = self._rebuild_payload_after_compact(payload, runtime)
-        if rebuilt is None:
-            return None
-        self.logger.info(
-            "HLI proactive Compact applied for %s/%s; rebuilt provider payload "
-            "with Compacted managed history",
-            capacity.provider, capacity.model,
+        already_compacted = bool(
+            digest and self._already_compacted(str(request_id or ""), digest)
         )
-        return rebuilt
+        runtime = getattr(self.config, "_hashi_runtime", None)
+        rebuilt: Mapping[str, Any] | None = None
+        if runtime is not None and already_compacted:
+            rebuilt = self._rebuild_payload_after_compact(payload, runtime)
+            if rebuilt is not None:
+                rebuilt_est = _hli_native_estimate(self._payload_serialization(rebuilt))
+                if rebuilt_est <= capacity.usable_input_tokens:
+                    return rebuilt
+                return self._fallback_trim_payload(
+                    rebuilt, capacity=capacity, request_id=request_id,
+                )
+        if runtime is not None and not already_compacted:
+            try:
+                from orchestrator.context_compaction import (
+                    coordinator_for,
+                    estimate_tokens,
+                )
+
+                coordinator = coordinator_for(runtime, request_ref=str(request_id or ""))
+                if coordinator is not None:
+                    serialized = self._payload_serialization(payload)
+                    native_tokens = max(1, _hli_native_estimate(serialized))
+                    coordinator_tokens = max(1, int(estimate_tokens(serialized)))
+                    native_budget = max(1, int(capacity.usable_input_tokens * 0.80))
+                    # Problem B: express the reduction target in the coordinator's own
+                    # estimator units, converted from the same payload measurement.
+                    required_reduction = max(
+                        1,
+                        int(coordinator_tokens
+                            - (coordinator_tokens * native_budget / native_tokens)),
+                    )
+                    outcome = await coordinator.compact(
+                        trigger="hli_preflight",
+                        request_ref=str(request_id or ""),
+                        force=False,
+                        required_reduction_tokens=required_reduction,
+                        continue_request_on_failure=True,
+                    )
+                    if bool(getattr(outcome, "changed", False)):
+                        if digest:
+                            self._mark_compacted(str(request_id or ""), digest)
+                        rebuilt = self._rebuild_payload_after_compact(payload, runtime)
+            except Exception as exc:
+                self.logger.debug("HLI preflight compaction unavailable (non-blocking): %s", exc)
+        if rebuilt is not None:
+            rebuilt_est = _hli_native_estimate(self._payload_serialization(rebuilt))
+            if rebuilt_est <= capacity.usable_input_tokens:
+                self.logger.info(
+                    "HLI proactive Compact applied for %s/%s; rebuilt provider payload "
+                    "with Compacted managed history",
+                    capacity.provider, capacity.model,
+                )
+                return rebuilt
+            trimmed = self._fallback_trim_payload(
+                rebuilt, capacity=capacity, request_id=request_id,
+            )
+            return trimmed if trimmed is not None else rebuilt
+        return self._fallback_trim_payload(
+            payload, capacity=capacity, request_id=request_id,
+        )
 
     async def initialize(self) -> bool:
         initialized = await super().initialize()

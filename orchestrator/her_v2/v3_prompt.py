@@ -57,6 +57,12 @@ results do not prove absence.
 
 Report only real findings and verified results; never describe a failed
 operation as success. Return the actual answer in the user's requested form.
+
+When reading source or test files, read enough surrounding context in one call
+(about 80-200 lines) rather than tiny 5-20 line slices. Run related tests
+together by directory or file group instead of one test file per shell call.
+If a command or test fails twice in a row, stop tweaking commands and re-read
+the failing code lines before editing.
 """
 
 NO_TOOLS_CONTRACT = """No tools are available for this model call. Do not claim to

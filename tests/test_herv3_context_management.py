@@ -1107,3 +1107,451 @@ def test_deepseek_adapter_preserves_reasoning_content_during_intra_turn_compacti
     for msg in messages:
         if msg.get("role") == "assistant":
             assert msg.get("reasoning_content"), "DeepSeek reasoning_content must be preserved"
+
+
+def test_local_hli_262k_uses_responsive_working_context_target(tmp_path):
+    """262k local HLI models compact at ~81.6k instead of letting prefill crawl to 208k."""
+    from adapters.openrouter_api import DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    key = _hli_endpoint_key(hli._endpoint, "qwen4-35b-a3b-q8-0")
+    HLI_CAPACITY_PROFILES[key] = {
+        "context_window_tokens": 262_144,
+        "response_headroom_tokens": 16_384,
+        "capacity_provenance": "test_262k_hli",
+    }
+    try:
+        budget = hli._resolve_intra_turn_context_budget()
+    finally:
+        HLI_CAPACITY_PROFILES.pop(key, None)
+
+    assert budget.context_window_tokens == 262_144
+    assert budget.working_input_target_tokens == DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS
+    assert budget.high_watermark_tokens == int(DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS * 0.85)
+    assert budget.low_watermark_tokens == int(DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS * 0.55)
+
+
+def test_hli_deterministic_preflight_trim_drops_oldest_turns_when_over_budget():
+    """Oversized multi-turn history is deterministically trimmed while keeping system + current turn."""
+    from adapters.hli_api import (
+        _HLI_OMITTED_HISTORY_MARKER,
+        _trim_local_payload_to_budget,
+    )
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract."},
+            {"role": "user", "content": "Old turn 1 " + ("a" * 4_000)},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "old_call_1",
+                        "type": "function",
+                        "function": {"name": "file_read", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "old_call_1", "content": "r" * 4_000},
+            {"role": "assistant", "content": "Old answer 1 " + ("b" * 2_000)},
+            {"role": "user", "content": "Old turn 2 " + ("c" * 4_000)},
+            {"role": "assistant", "content": "Old answer 2 " + ("d" * 2_000)},
+            {"role": "user", "content": "Current active task: fix filler locale."},
+        ],
+    }
+
+    def estimate_fn(p):
+        return len(json.dumps(p, ensure_ascii=False)) // 4
+
+    trimmed = _trim_local_payload_to_budget(
+        payload,
+        usable_input_tokens=1_200,
+        estimate_fn=estimate_fn,
+    )
+    assert trimmed is not None
+    msgs = trimmed["messages"]
+    assert msgs[0] == {"role": "system", "content": "System contract."}
+    assert any(
+        m.get("role") == "system" and _HLI_OMITTED_HISTORY_MARKER in str(m.get("content", ""))
+        for m in msgs
+    )
+    assert msgs[-1] == {"role": "user", "content": "Current active task: fix filler locale."}
+    # Never leaves an orphaned tool message without its assistant tool_call.
+    tool_ids = {m.get("tool_call_id") for m in msgs if m.get("role") == "tool"}
+    declared_ids = {
+        tc.get("id")
+        for m in msgs
+        if m.get("role") == "assistant"
+        for tc in (m.get("tool_calls") or [])
+    }
+    assert tool_ids.issubset(declared_ids)
+    assert estimate_fn(trimmed) <= 1_200
+
+
+@pytest.mark.asyncio
+async def test_hli_prepare_payload_capacity_falls_back_to_deterministic_trim(tmp_path, monkeypatch):
+    """When HLI runtime/compact is absent or fails on oversized multi-turn history, trim still protects llama.cpp."""
+    from types import SimpleNamespace
+    from adapters.hli_api import _HLI_OMITTED_HISTORY_MARKER
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract."},
+            {"role": "user", "content": "Old task " + ("x" * 10_000)},
+            {"role": "assistant", "content": "Old reply " + ("y" * 10_000)},
+            {"role": "user", "content": "Fresh task."},
+        ],
+    }
+    hli.config._hashi_runtime = SimpleNamespace()
+    cap = SimpleNamespace(usable_input_tokens=1_000, provider="hli-api", model="qwen4-35b-a3b-q8-0")
+    monkeypatch.setattr(hli, "capacity_profile_for", lambda _model: cap)
+
+    rebuilt = await hli._prepare_payload_capacity(
+        payload, request_id="req-oversized", provider_calls=[],
+    )
+    assert rebuilt is not None
+    assert rebuilt["messages"][-1]["content"] == "Fresh task."
+    assert any(
+        _HLI_OMITTED_HISTORY_MARKER in str(m.get("content", ""))
+        for m in rebuilt["messages"]
+    )
+
+
+def test_local_contract_includes_batch_read_and_test_guidance():
+    from orchestrator.her_v2.v3_prompt import MAIN_CONTRACT_LOCAL
+
+    assert "80-200 lines" in MAIN_CONTRACT_LOCAL
+    assert "fails twice in a row" in MAIN_CONTRACT_LOCAL
+    assert len(MAIN_CONTRACT_LOCAL) < 2000
+
+
+def test_hli_trim_preserves_active_task_and_tool_chain_before_runtime_guard():
+    """PIT-06: Runtime guard advisories must not masquerade as the active user turn boundary."""
+    from adapters.hli_api import (
+        _HLI_OMITTED_HISTORY_MARKER,
+        _trim_local_payload_to_budget,
+    )
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract."},
+            {"role": "user", "content": "Stale old task " + ("z" * 8_000)},
+            {"role": "assistant", "content": "Stale old answer " + ("w" * 8_000)},
+            {"role": "user", "content": "REAL ACTIVE TASK: repair filler locale."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "active_call_1",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": "{\"command\":\"pytest\"}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "active_call_1", "content": "1 failed"},
+            {
+                "role": "user",
+                "content": "[Runtime guard] You have run 6 consecutive shell commands without editing any file.",
+            },
+        ],
+    }
+
+    trimmed = _trim_local_payload_to_budget(
+        payload,
+        usable_input_tokens=1_200,
+        estimate_fn=lambda p: len(json.dumps(p, ensure_ascii=False)) // 4,
+    )
+    assert trimmed is not None
+    msgs = trimmed["messages"]
+    contents = [str(m.get("content") or "") for m in msgs]
+    assert any(_HLI_OMITTED_HISTORY_MARKER in c for c in contents)
+    assert "REAL ACTIVE TASK: repair filler locale." in contents
+    assert any(
+        m.get("role") == "assistant"
+        and any(tc.get("id") == "active_call_1" for tc in (m.get("tool_calls") or []))
+        for m in msgs
+    )
+    assert any(
+        m.get("role") == "tool" and m.get("tool_call_id") == "active_call_1"
+        for m in msgs
+    )
+    assert contents[-1].startswith("[Runtime guard]")
+
+
+@pytest.mark.asyncio
+async def test_hli_prepare_payload_capacity_trims_repeated_same_payload_retries(tmp_path, monkeypatch):
+    """PIT-10: Retrying the same oversized multi-turn payload must stay trimmed, never fall back to raw."""
+    from types import SimpleNamespace
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    hli.config._hashi_runtime = SimpleNamespace()
+    cap = SimpleNamespace(usable_input_tokens=1_000, provider="hli-api", model="qwen4-35b-a3b-q8-0")
+    monkeypatch.setattr(hli, "capacity_profile_for", lambda _model: cap)
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract."},
+            {"role": "user", "content": "Old task " + ("x" * 10_000)},
+            {"role": "assistant", "content": "Old reply " + ("y" * 10_000)},
+            {"role": "user", "content": "Fresh task."},
+        ],
+    }
+    first = await hli._prepare_payload_capacity(
+        payload, request_id="req-retry-same", provider_calls=[],
+    )
+    second = await hli._prepare_payload_capacity(
+        payload, request_id="req-retry-same", provider_calls=[],
+    )
+    assert first is not None
+    assert second is not None
+    assert len(second["messages"]) < len(payload["messages"])
+    assert second["messages"][-1]["content"] == "Fresh task."
+
+
+@pytest.mark.asyncio
+async def test_local_tool_loop_limit_refuses_tool_dispatch_on_wrapup_round(tmp_path, monkeypatch):
+    """PIT-04: Once LOCAL_MAX_TOOL_LOOPS is hit, wrap-up round strips tools and refuses any returned tool_calls."""
+    import adapters.openrouter_api as or_mod
+    from adapters.openrouter_api import _APIResult
+
+    monkeypatch.setattr(or_mod, "LOCAL_MAX_TOOL_LOOPS", 2)
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+
+    class _FakeTools:
+        def get_tool_definitions(self, *args, **kwargs):
+            return [
+                {
+                    "type": "function",
+                    "function": {"name": "shell", "parameters": {"type": "object", "properties": {}}},
+                }
+            ]
+
+    hli.tool_registry = _FakeTools()
+    hli.client = object()
+    seen_payloads: list[dict] = []
+    dispatched_batches: list[list] = []
+
+    async def fake_call_api(payload, *args, **kwargs):
+        seen_payloads.append(dict(payload))
+        call_no = len(seen_payloads)
+        return _APIResult(
+            text=f"attempt {call_no}",
+            tool_calls=[
+                {
+                    "id": f"tc_{call_no}",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": "{}"},
+                }
+            ],
+            finish_reason="tool_calls",
+        )
+
+    async def fake_run_tools(tool_calls, messages, on_stream_event=None, **kwargs):
+        dispatched_batches.append(list(tool_calls))
+        for tc in tool_calls:
+            messages.append(
+                {"role": "tool", "tool_call_id": tc["id"], "content": "ok"}
+            )
+        return []
+
+    monkeypatch.setattr(hli, "_call_api_once", fake_call_api)
+    monkeypatch.setattr(hli, "_run_tool_calls", fake_run_tools)
+
+    resp = await hli.generate_response(
+        prompt="Run until limit",
+        request_id="req-loop-limit",
+    )
+    assert resp.is_success is True
+    assert len(seen_payloads) == 3
+    assert "tools" in seen_payloads[0]
+    assert "tools" in seen_payloads[1]
+    assert "tools" not in seen_payloads[2]
+    # Round 3 returned tool_calls despite tools being removed, and execution refused dispatch.
+    assert len(dispatched_batches) == 2
+
+
+@pytest.mark.asyncio
+async def test_hli_prepare_payload_capacity_rebuilds_from_compacted_history_on_retry(tmp_path, monkeypatch):
+    """PIT-10: After LLM Compact succeeds, retrying the same payload rebuilds from compacted history without re-running Compact."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    calls: list[dict] = []
+
+    class FakeCoordinator:
+        async def compact(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(changed=True)
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    hli.config._hashi_runtime = SimpleNamespace(
+        _context_compaction_coordinator=FakeCoordinator(),
+        managed_history_text=lambda: "compact capsule.",
+    )
+    cap = SimpleNamespace(usable_input_tokens=1_000, provider="hli-api", model="qwen4-35b-a3b-q8-0")
+    monkeypatch.setattr(hli, "capacity_profile_for", lambda _model: cap)
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract.\n\n## Managed History\n" + ("raw " * 5_000)},
+            {"role": "user", "content": "Current single-turn question."},
+        ],
+    }
+    compacted_payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract.\n\n## Managed History\ncompact capsule."},
+            {"role": "user", "content": "Current single-turn question."},
+        ],
+    }
+    monkeypatch.setattr(hli, "_rebuild_payload_after_compact", lambda _p, _rt: dict(compacted_payload))
+
+    with patch("orchestrator.context_compaction.coordinator_for", return_value=FakeCoordinator()):
+        first = await hli._prepare_payload_capacity(
+            payload, request_id="req-compact-retry", provider_calls=[],
+        )
+        second = await hli._prepare_payload_capacity(
+            payload, request_id="req-compact-retry", provider_calls=[],
+        )
+
+    assert len(calls) == 1
+    assert first is not None and "compact capsule." in first["messages"][0]["content"]
+    assert second is not None and "compact capsule." in second["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_hli_prepare_payload_capacity_rebuilds_then_trims_on_retry(tmp_path, monkeypatch):
+    """PIT-10: When rebuilt compacted payload still exceeds budget, retry keeps rebuilt and trims it too."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from adapters.hli_api import _HLI_OMITTED_HISTORY_MARKER, _hli_native_estimate
+
+    calls: list[dict] = []
+
+    class FakeCoordinator:
+        async def compact(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(changed=True)
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    hli.config._hashi_runtime = SimpleNamespace(
+        _context_compaction_coordinator=FakeCoordinator(),
+        managed_history_text=lambda: "compact capsule.",
+    )
+    cap = SimpleNamespace(usable_input_tokens=1_200, provider="hli-api", model="qwen4-35b-a3b-q8-0")
+    monkeypatch.setattr(hli, "capacity_profile_for", lambda _model: cap)
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract.\n\n## Managed History\n" + ("raw " * 20_000)},
+            {"role": "user", "content": "Old turn " + ("a" * 8_000)},
+            {"role": "assistant", "content": "Old answer " + ("b" * 8_000)},
+            {"role": "user", "content": "Current active task."},
+        ],
+    }
+    rebuilt_still_over = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract.\n\n## Managed History\ncompact capsule."},
+            {"role": "user", "content": "Old turn " + ("a" * 8_000)},
+            {"role": "assistant", "content": "Old answer " + ("b" * 8_000)},
+            {"role": "user", "content": "Current active task."},
+        ],
+    }
+    monkeypatch.setattr(
+        hli,
+        "_rebuild_payload_after_compact",
+        lambda _p, _rt: {"model": rebuilt_still_over["model"], "messages": [dict(m) for m in rebuilt_still_over["messages"]]},
+    )
+
+    with patch("orchestrator.context_compaction.coordinator_for", return_value=FakeCoordinator()):
+        first = await hli._prepare_payload_capacity(
+            payload, request_id="req-rebuild-trim-retry", provider_calls=[],
+        )
+        second = await hli._prepare_payload_capacity(
+            payload, request_id="req-rebuild-trim-retry", provider_calls=[],
+        )
+
+    assert len(calls) == 1
+    for res in (first, second):
+        assert res is not None
+        assert "compact capsule." in res["messages"][0]["content"]
+        assert any(_HLI_OMITTED_HISTORY_MARKER in str(m.get("content") or "") for m in res["messages"])
+        assert res["messages"][-1]["content"] == "Current active task."
+        assert _hli_native_estimate(hli._payload_serialization(res)) <= 1_200
