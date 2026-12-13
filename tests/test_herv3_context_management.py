@@ -1249,3 +1249,174 @@ def test_local_contract_includes_batch_read_and_test_guidance():
     assert "80-200 lines" in MAIN_CONTRACT_LOCAL
     assert "fails twice in a row" in MAIN_CONTRACT_LOCAL
     assert len(MAIN_CONTRACT_LOCAL) < 2000
+
+
+def test_hli_trim_preserves_active_task_and_tool_chain_before_runtime_guard():
+    """PIT-06: Runtime guard advisories must not masquerade as the active user turn boundary."""
+    from adapters.hli_api import (
+        _HLI_OMITTED_HISTORY_MARKER,
+        _trim_local_payload_to_budget,
+    )
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract."},
+            {"role": "user", "content": "Stale old task " + ("z" * 8_000)},
+            {"role": "assistant", "content": "Stale old answer " + ("w" * 8_000)},
+            {"role": "user", "content": "REAL ACTIVE TASK: repair filler locale."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "active_call_1",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": "{\"command\":\"pytest\"}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "active_call_1", "content": "1 failed"},
+            {
+                "role": "user",
+                "content": "[Runtime guard] You have run 6 consecutive shell commands without editing any file.",
+            },
+        ],
+    }
+
+    trimmed = _trim_local_payload_to_budget(
+        payload,
+        usable_input_tokens=1_200,
+        estimate_fn=lambda p: len(json.dumps(p, ensure_ascii=False)) // 4,
+    )
+    assert trimmed is not None
+    msgs = trimmed["messages"]
+    contents = [str(m.get("content") or "") for m in msgs]
+    assert any(_HLI_OMITTED_HISTORY_MARKER in c for c in contents)
+    assert "REAL ACTIVE TASK: repair filler locale." in contents
+    assert any(
+        m.get("role") == "assistant"
+        and any(tc.get("id") == "active_call_1" for tc in (m.get("tool_calls") or []))
+        for m in msgs
+    )
+    assert any(
+        m.get("role") == "tool" and m.get("tool_call_id") == "active_call_1"
+        for m in msgs
+    )
+    assert contents[-1].startswith("[Runtime guard]")
+
+
+@pytest.mark.asyncio
+async def test_hli_prepare_payload_capacity_trims_repeated_same_payload_retries(tmp_path, monkeypatch):
+    """PIT-10: Retrying the same oversized multi-turn payload must stay trimmed, never fall back to raw."""
+    from types import SimpleNamespace
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    hli.config._hashi_runtime = SimpleNamespace()
+    cap = SimpleNamespace(usable_input_tokens=1_000, provider="hli-api", model="qwen4-35b-a3b-q8-0")
+    monkeypatch.setattr(hli, "capacity_profile_for", lambda _model: cap)
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract."},
+            {"role": "user", "content": "Old task " + ("x" * 10_000)},
+            {"role": "assistant", "content": "Old reply " + ("y" * 10_000)},
+            {"role": "user", "content": "Fresh task."},
+        ],
+    }
+    first = await hli._prepare_payload_capacity(
+        payload, request_id="req-retry-same", provider_calls=[],
+    )
+    second = await hli._prepare_payload_capacity(
+        payload, request_id="req-retry-same", provider_calls=[],
+    )
+    assert first is not None
+    assert second is not None
+    assert len(second["messages"]) < len(payload["messages"])
+    assert second["messages"][-1]["content"] == "Fresh task."
+
+
+@pytest.mark.asyncio
+async def test_local_tool_loop_limit_refuses_tool_dispatch_on_wrapup_round(tmp_path, monkeypatch):
+    """PIT-04: Once LOCAL_MAX_TOOL_LOOPS is hit, wrap-up round strips tools and refuses any returned tool_calls."""
+    import adapters.openrouter_api as or_mod
+    from adapters.openrouter_api import _APIResult
+
+    monkeypatch.setattr(or_mod, "LOCAL_MAX_TOOL_LOOPS", 2)
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+
+    class _FakeTools:
+        def get_tool_definitions(self, *args, **kwargs):
+            return [
+                {
+                    "type": "function",
+                    "function": {"name": "shell", "parameters": {"type": "object", "properties": {}}},
+                }
+            ]
+
+    hli.tool_registry = _FakeTools()
+    hli.client = object()
+    seen_payloads: list[dict] = []
+    dispatched_batches: list[list] = []
+
+    async def fake_call_api(payload, *args, **kwargs):
+        seen_payloads.append(dict(payload))
+        call_no = len(seen_payloads)
+        return _APIResult(
+            text=f"attempt {call_no}",
+            tool_calls=[
+                {
+                    "id": f"tc_{call_no}",
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": "{}"},
+                }
+            ],
+            finish_reason="tool_calls",
+        )
+
+    async def fake_run_tools(tool_calls, messages, on_stream_event=None, **kwargs):
+        dispatched_batches.append(list(tool_calls))
+        for tc in tool_calls:
+            messages.append(
+                {"role": "tool", "tool_call_id": tc["id"], "content": "ok"}
+            )
+        return []
+
+    monkeypatch.setattr(hli, "_call_api_once", fake_call_api)
+    monkeypatch.setattr(hli, "_run_tool_calls", fake_run_tools)
+
+    resp = await hli.generate_response(
+        prompt="Run until limit",
+        request_id="req-loop-limit",
+    )
+    assert resp.is_success is True
+    assert len(seen_payloads) == 3
+    assert "tools" in seen_payloads[0]
+    assert "tools" in seen_payloads[1]
+    assert "tools" not in seen_payloads[2]
+    # Round 3 returned tool_calls despite tools being removed, and execution refused dispatch.
+    assert len(dispatched_batches) == 2

@@ -6729,6 +6729,24 @@ class OpenRouterAdapter(BaseBackend):
                     terminal_decision = dict(decision)
                     break
 
+                if local_loop_limit_reached:
+                    self.logger.warning(
+                        "Local model returned %d tool call(s) after tool-loop limit (%d) "
+                        "for request_id=%s; refusing dispatch and terminating cleanly.",
+                        len(result.tool_calls),
+                        LOCAL_MAX_TOOL_LOOPS,
+                        request_id,
+                    )
+                    final_text = (result.text or "").strip() or (
+                        "Stopped after reaching the local model tool-loop limit "
+                        f"({LOCAL_MAX_TOOL_LOOPS} rounds)."
+                    )
+                    terminal_decision = {
+                        "decision": "accept_text",
+                        "reason": "local_tool_loop_limit",
+                        "success": True,
+                    }
+                    break
                 if (
                     provider_call_limit is not None
                     and provider_attempt_serial >= int(provider_call_limit)

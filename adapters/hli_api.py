@@ -112,6 +112,16 @@ def normalized_hli_effort(value: object) -> str | None:
 _HLI_OMITTED_HISTORY_MARKER = (
     "[Earlier conversation history omitted to fit the local model context window.]"
 )
+_RUNTIME_GUARD_PREFIX = "[Runtime guard]"
+
+
+def _is_runtime_guard_message(msg: Any) -> bool:
+    if not isinstance(msg, Mapping):
+        return False
+    if str(msg.get("role") or "") != "user":
+        return False
+    content = msg.get("content")
+    return isinstance(content, str) and content.lstrip().startswith(_RUNTIME_GUARD_PREFIX)
 
 
 def _trim_local_payload_to_budget(
@@ -168,7 +178,11 @@ def _trim_local_payload_to_budget(
     last_user_idx = -1
     for idx in range(len(messages) - 1, first_non_system - 1, -1):
         msg = messages[idx]
-        if isinstance(msg, Mapping) and str(msg.get("role") or "") == "user":
+        if (
+            isinstance(msg, Mapping)
+            and str(msg.get("role") or "") == "user"
+            and not _is_runtime_guard_message(msg)
+        ):
             last_user_idx = idx
             break
 
@@ -183,12 +197,17 @@ def _trim_local_payload_to_budget(
     older_history = messages[first_non_system:last_user_idx]
     current_turn = messages[last_user_idx:]
 
-    # Group older_history into turn slices starting at each `user` message so
-    # assistant(tool_calls) + tool messages are never orphaned.
+    # Group older_history into turn slices starting at each real `user` message
+    # (ignoring runtime guard advisories) so assistant(tool_calls) + tool
+    # messages are never orphaned.
     slices: list[list[Any]] = []
     for msg in older_history:
-        role = str(msg.get("role") or "") if isinstance(msg, Mapping) else ""
-        if role == "user" or not slices:
+        is_real_user = (
+            isinstance(msg, Mapping)
+            and str(msg.get("role") or "") == "user"
+            and not _is_runtime_guard_message(msg)
+        )
+        if is_real_user or not slices:
             slices.append([msg])
         else:
             slices[-1].append(msg)
@@ -530,7 +549,6 @@ class HLIAdapter(OpenAICompatibleAdapter):
         *,
         capacity,
         request_id: str,
-        digest: str,
     ) -> Mapping[str, Any] | None:
         trimmed = _trim_local_payload_to_budget(
             payload,
@@ -539,8 +557,6 @@ class HLIAdapter(OpenAICompatibleAdapter):
         )
         if trimmed is None:
             return None
-        if digest:
-            self._mark_compacted(str(request_id or ""), digest)
         self.logger.warning(
             "HLI deterministic preflight trim applied for %s/%s "
             "(usable_input_tokens=%d, request_id=%s)",
@@ -562,10 +578,11 @@ class HLIAdapter(OpenAICompatibleAdapter):
 
         A successful Compact rebuilds the current payload from the freshly
         Compacted managed history, so the request actually sent to llama.cpp
-        reflects the reduction. When Compact is unavailable, fails, or still
-        leaves older multi-turn history above the local model's usable input
-        budget, a deterministic zero-LLM trim drops oldest completed history
-        turns while preserving system instructions and the active user turn.
+        reflects the reduction. When Compact is unavailable, fails, already ran
+        for this payload digest, or still leaves older multi-turn history above
+        the local model's usable input budget, a deterministic zero-LLM trim
+        drops oldest completed history turns while preserving system
+        instructions and the active user turn.
         Compact maintenance calls are excluded to prevent recursive Compact.
         """
         # Problem C: maintenance requests execute against native capacity only.
@@ -580,12 +597,12 @@ class HLIAdapter(OpenAICompatibleAdapter):
             self.logger.debug("HLI preflight estimate unavailable (non-blocking): %s", exc)
             return None
         digest = self._payload_digest(payload)
-        if digest and self._already_compacted(str(request_id or ""), digest):
-            # The same unchanged payload was already Compacted; never loop.
-            return None
+        already_compacted = bool(
+            digest and self._already_compacted(str(request_id or ""), digest)
+        )
         runtime = getattr(self.config, "_hashi_runtime", None)
         rebuilt: Mapping[str, Any] | None = None
-        if runtime is not None:
+        if runtime is not None and not already_compacted:
             try:
                 from orchestrator.context_compaction import (
                     coordinator_for,
@@ -628,11 +645,11 @@ class HLIAdapter(OpenAICompatibleAdapter):
                 )
                 return rebuilt
             trimmed = self._fallback_trim_payload(
-                rebuilt, capacity=capacity, request_id=request_id, digest=digest,
+                rebuilt, capacity=capacity, request_id=request_id,
             )
             return trimmed if trimmed is not None else rebuilt
         return self._fallback_trim_payload(
-            payload, capacity=capacity, request_id=request_id, digest=digest,
+            payload, capacity=capacity, request_id=request_id,
         )
 
     async def initialize(self) -> bool:
