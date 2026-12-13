@@ -171,3 +171,41 @@ def test_the_recovered_boot_is_credited_before_the_failure_path():
     assert credited != -1, "the caller must consult the wait result"
     assert -1 not in (tolerate, critical)
     assert credited < tolerate < critical
+
+
+@pytest.mark.asyncio
+async def test_one_hung_deferred_start_does_not_block_a_healthy_one(monkeypatch):
+    """A hung deferred start must not hold the boot behind it.
+
+    R8 review (card dcead33a): ``asyncio.wait`` used its default
+    ``ALL_COMPLETED`` policy, so a single task that never finished kept the
+    caller waiting for the whole budget even after another deferred Agent had
+    registered its Worker and decided the boot.
+    """
+    monkeypatch.setattr(sm, "DEFERRED_AGENT_RECOVERY_WAIT_SECONDS", 2.0)
+    kernel = _Kernel()
+    manager = _manager(kernel)
+
+    async def _healthy_after_one_tick():
+        await asyncio.sleep(0)
+        kernel.runtimes["support"] = object()
+
+    healthy = asyncio.create_task(_healthy_after_one_tick())
+    hung = asyncio.create_task(asyncio.sleep(3600))
+    kernel._deferred_agent_starts.extend([healthy, hung])
+
+    started = asyncio.get_running_loop().time()
+    assert await manager._await_first_healthy_deferred() is True
+    elapsed = asyncio.get_running_loop().time() - started
+    assert elapsed < 0.5, (
+        "the wait must return once one deferred Agent is healthy, "
+        f"but it took {elapsed:.2f}s of the 2.0s budget"
+    )
+    hung.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await hung
+
+
+def test_the_wait_returns_after_the_first_completion():
+    source = inspect.getsource(sm.StartupManager._await_first_healthy_deferred)
+    assert "return_when=asyncio.FIRST_COMPLETED" in source

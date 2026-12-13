@@ -649,7 +649,12 @@ class StartupManager:
                     DEFERRED_AGENT_RECOVERY_WAIT_SECONDS,
                 )
                 return bool(getattr(self.kernel, "runtimes", None))
-            await asyncio.wait(pending, timeout=remaining)
+            # FIRST_COMPLETED: a deferred Agent that registers a Worker has
+            # already decided the boot, so one hung start must not hold the
+            # caller until the whole budget expires.
+            await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
             pending = [task for task in pending if not task.done()]
         return bool(getattr(self.kernel, "runtimes", None))
 
