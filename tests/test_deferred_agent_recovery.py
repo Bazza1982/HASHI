@@ -123,3 +123,51 @@ async def test_shutdown_ignores_starts_that_already_finished():
 def test_full_shutdown_cancels_before_it_stops_the_agents():
     source = inspect.getsource(ShutdownManager.full_shutdown)
     assert source.index("_cancel_pending_startups") < source.index("_shutdown_all_agents")
+
+@pytest.mark.asyncio
+async def test_a_deferred_agent_that_starts_during_the_wait_keeps_the_boot():
+    """The caller must credit the boot a deferred Agent kept alive.
+
+    R7 review (card dcead33a): waiting was implemented, but the caller still
+    returned False when a deferred Agent registered a Worker during the wait,
+    so runtime_app closed the Workbench API anyway.
+    """
+    kernel = _Kernel()
+    manager = _manager(kernel)
+
+    async def _healthy_after_one_tick():
+        await asyncio.sleep(0)
+        kernel.runtimes["support"] = object()
+
+    task = asyncio.create_task(_healthy_after_one_tick())
+    kernel._deferred_agent_starts.append(task)
+
+    assert await manager._await_first_healthy_deferred() is True
+    assert await manager._await_first_healthy_deferred() is True
+
+
+@pytest.mark.asyncio
+async def test_a_wait_that_sees_every_candidate_fail_reports_false():
+    kernel = _Kernel()
+    manager = _manager(kernel)
+
+    async def _broken():
+        await asyncio.sleep(0)
+        raise RuntimeError("worker refused")
+
+    for _ in range(2):
+        task = asyncio.create_task(_broken())
+        task.add_done_callback(lambda t: t.exception())
+        kernel._deferred_agent_starts.append(task)
+
+    assert await manager._await_first_healthy_deferred() is False
+
+
+def test_the_recovered_boot_is_credited_before_the_failure_path():
+    source = inspect.getsource(sm.StartupManager.start_initial_agents)
+    credited = source.find("if await self._await_first_healthy_deferred():")
+    tolerate = source.find("if tolerate_empty:")
+    critical = source.find("All agents failed to start")
+    assert credited != -1, "the caller must consult the wait result"
+    assert -1 not in (tolerate, critical)
+    assert credited < tolerate < critical

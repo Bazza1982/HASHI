@@ -325,7 +325,13 @@ class StartupManager:
         if not self.kernel.runtimes:
             # The gating Agent failed: wait for the first healthy Worker, or for
             # every candidate to fail, before deciding to exit.
-            await self._await_first_healthy_deferred()
+            if await self._await_first_healthy_deferred():
+                # A deferred Agent carries the boot when the gating Agent failed.
+                main_logger.warning(
+                    "The gating Agent did not start; a deferred Agent keeps "
+                    "this boot alive."
+                )
+                return True, wa_cfg
             if tolerate_empty:
                 main_logger.warning(
                     "No Function Worker started. Continuing in a degraded "
@@ -626,7 +632,7 @@ class StartupManager:
         bridge_logger.info(message)
 
     @timed("startup.agents_and_services")
-    async def _await_first_healthy_deferred(self) -> None:
+    async def _await_first_healthy_deferred(self) -> bool:
         """Let a deferred Agent decide the boot when the gating Agent failed."""
         pending = [
             task
@@ -642,9 +648,10 @@ class StartupManager:
                     "Deferred Agent starts did not become ready within %.0fs.",
                     DEFERRED_AGENT_RECOVERY_WAIT_SECONDS,
                 )
-                return
+                return bool(getattr(self.kernel, "runtimes", None))
             await asyncio.wait(pending, timeout=remaining)
             pending = [task for task in pending if not task.done()]
+        return bool(getattr(self.kernel, "runtimes", None))
 
     async def _run_startup_banner(self, initial_agent_names, global_cfg, wa_cfg, skipped, inactive_agent_names, isolated=()):
         boot_state = {name: "pending" for name in initial_agent_names}
