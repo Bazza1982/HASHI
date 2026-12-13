@@ -597,6 +597,7 @@ def _show_animated_startup_banner(
     inactive_agents: list | None = None,
     boot_reason: dict | None = None,
     startup_progress: dict | None = None,
+    gate_agents: "frozenset | None" = None,
 ) -> None:
     """
     HASHI startup animation.
@@ -824,9 +825,18 @@ def _show_animated_startup_banner(
 
         if logo_only:
             if live:
+                gate = (
+                    {
+                        name: state
+                        for name, state in boot_state.items()
+                        if name in gate_agents
+                    }
+                    if gate_agents
+                    else boot_state
+                ) or boot_state
                 while not all(
                     value in ("online", "local", "failed")
-                    for value in boot_state.values()
+                    for value in gate.values()
                 ):
                     _sleep(0.12)
                 _clear_bar()
@@ -947,6 +957,7 @@ def show_startup_banner(
     inactive_agents: list | None = None,
     boot_reason: dict | None = None,
     startup_progress: dict | None = None,
+    gate_agents: "frozenset | None" = None,
     *,
     audit_root: object | None = None,
     fallback_to_static: bool = True,
@@ -972,6 +983,7 @@ def show_startup_banner(
                     api_gateway_enabled=api_gateway_enabled,
                     skipped_agents=skipped_agents,
                     logo_only=logo_only,
+                    gate_agents=gate_agents,
                     inactive_agents=inactive_agents,
                     startup_progress=startup_progress,
                 )
@@ -1006,6 +1018,7 @@ def show_startup_banner(
             api_gateway_enabled=api_gateway_enabled,
             skipped_agents=skipped_agents,
             logo_only=logo_only,
+            gate_agents=gate_agents,
             inactive_agents=inactive_agents,
             boot_reason=boot_reason,
             startup_progress=startup_progress,
@@ -1034,6 +1047,7 @@ def show_startup_banner(
                     api_gateway_enabled=api_gateway_enabled,
                     skipped_agents=skipped_agents,
                     logo_only=logo_only,
+                    gate_agents=gate_agents,
                     inactive_agents=inactive_agents,
                     startup_progress=startup_progress,
                 )

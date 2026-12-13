@@ -6,7 +6,7 @@ import pytest
 from orchestrator import startup_manager as sm
 
 
-@pytest.mark.parametrize(    
+@pytest.mark.parametrize(
     "value,expected",
     [("1", True), (" 1 ", True), ("0", False), ("", False), ("true", False), ("yes", False)],
 )
@@ -61,3 +61,52 @@ def test_the_banner_starts_agents_through_the_deferral_wrapper():
     assert "if agent_name in _deferred_agents:" in source
     assert "_background_agent_starts.append(deferred)" in source
     assert "deferred.add_done_callback(_note_deferred_agent)" in source
+
+
+def test_the_display_gate_matches_the_release_gate(monkeypatch):
+    monkeypatch.setenv("HASHI_HUB_MANAGED", "1")
+    boot = {"assistant": "online", "support": "pending"}
+    assert sm._gating_boot_states(boot) == {"assistant": "online"}
+
+
+def test_every_agent_gates_a_local_boot(monkeypatch):
+    monkeypatch.delenv("HASHI_HUB_MANAGED", raising=False)
+    boot = {"assistant": "online", "support": "pending"}
+    assert sm._gating_boot_states(boot) == boot
+
+
+def test_a_released_boot_keeps_its_readiness_and_phase():
+    released = {
+        "ready": True,
+        "services_ready": True,
+        "phase": "agents_ready",
+        "percent": 100,
+        "agent_percent": 100,
+        "degraded": False,
+    }
+    late = {
+        "ready": False,
+        "services_ready": False,
+        "phase": "agents_degraded",
+        "percent": 80,
+        "agent_percent": 80,
+        "degraded": True,
+        "agent_states": {"assistant": "online", "support": "online"},
+    }
+    merged = sm._keep_released_status(late, released)
+    assert merged["services_ready"] is True
+    assert merged["ready"] is True
+    assert merged["phase"] == "agents_ready"
+    assert merged["percent"] == 100
+    assert merged["agent_states"] == {"assistant": "online", "support": "online"}
+
+
+def test_a_boot_that_never_released_publishes_the_snapshot_as_is():
+    late = {"ready": False, "services_ready": False, "percent": 40}
+    assert sm._keep_released_status(late, {"services_ready": False}) == late
+
+
+def test_the_deferred_wrapper_keeps_the_startup_task_result_contract():
+    source = Path(sm.__file__).read_text(encoding="utf-8")
+    assert 'return agent_name, (True, "deferred to the background")' in source
+    assert "return await _start_initial_agent(agent_name)" in source
