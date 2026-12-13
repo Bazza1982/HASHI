@@ -526,6 +526,10 @@ class ToolRegistry:
         scoped_context.setdefault("_execution_cwd", str(self.workspace_dir))
         token = self._audit_context_override.set(scoped_context)
         try:
+            if tool_name.startswith("browser_") or tool_name == "tool_find":
+                status = await self._refresh_browser_registration()
+                if status is not None:
+                    scoped_context["_browser_capability_snapshot"] = status
             return await self.execute(tool_name, arguments, tool_call_id)
         finally:
             self._audit_context_override.reset(token)
@@ -580,6 +584,28 @@ class ToolRegistry:
             return result
         finally:
             self._audit_context_override.reset(token)
+
+    async def browser_catalogue_for_request(self, audit_context: dict) -> list[dict]:
+        """Rebuild the current Run's catalogue from live broker registration."""
+        token = self._audit_context_override.set(dict(audit_context))
+        try:
+            status = await self._refresh_browser_registration()
+            if status is not None:
+                self._effective_audit_context()["_browser_capability_snapshot"] = status
+            return self.get_tool_definitions()
+        finally:
+            self._audit_context_override.reset(token)
+
+    async def _refresh_browser_registration(self) -> dict | None:
+        facade = self._function_worker_capability_facade()
+        reader = getattr(facade, "refresh_capability_status", None)
+        if self.browser_route() != "extension" or not callable(reader):
+            return None
+        try:
+            status = await asyncio.wait_for(reader(), 2)
+            return status if isinstance(status, dict) else {}
+        except Exception:
+            return {}
 
     def get_tool_definitions(self, tiers: list[str] | None = None) -> list[dict]:
         """Return OpenAI-format tool definitions filtered to allowed tools.
@@ -643,20 +669,11 @@ class ToolRegistry:
                     f"{total_bytes} bytes total; budgets are shared across this Run."
                 )
         if any(item["function"]["name"].startswith("browser_") for item in definitions):
-            snapshot = self._capability_status_snapshot() or {}
-            topology = self._is_worker_capability_topology(snapshot)
-            now = time.time()
-            route = self.browser_route()
-            browsers = [
-                row for row in snapshot.get("capabilities") or []
-                if isinstance(row, dict)
-                and row.get("capability_kind") == "browser_control"
-                and (
-                    route != "extension"
-                    or _browser_provider(row) == "extension"
-                )
-                and _registration_available(row, now=now, topology=topology)
-            ]
+            browsers = (
+                self._connected_browsers(provider_id="extension")
+                if self.browser_route() == "extension"
+                else self._connected_browsers()
+            )
             choices = ", ".join(
                 f"{row.get('browser_name') or 'Browser'} "
                 f"[{row.get('browser_id') or row.get('capability_id')}]"
@@ -770,6 +787,15 @@ class ToolRegistry:
 
     def _connected_browsers(self, *, provider_id: str = "") -> list[dict]:
         snapshot = self._capability_status_snapshot() or {}
+        if provider_id == "extension":
+            from orchestrator.browser_readiness import registered_extension_browsers
+
+            audit = self._effective_audit_context()
+            expected = audit.get("instance_id") or getattr(audit.get("global_config"), "instance_id", "")
+            return list(registered_extension_browsers(
+                snapshot, expected or snapshot.get("instance_id"),
+                topology=self._is_worker_capability_topology(snapshot),
+            ))
         topology = self._is_worker_capability_topology(snapshot)
         now = time.time()
         return [
@@ -832,6 +858,9 @@ class ToolRegistry:
         legacy executor instead of inventing an unavailable state.
         """
 
+        scoped = self._effective_audit_context().get("_browser_capability_snapshot")
+        if isinstance(scoped, dict):
+            return scoped
         facade = self._function_worker_capability_facade()
         if facade is not None:
             status = getattr(facade, "capability_status", None)
@@ -888,6 +917,11 @@ class ToolRegistry:
         if requirement is None:
             return {"available": True, "source": "local_executor"}
         kind, action = requirement
+        source = self._effective_audit_context().get("request_source")
+        if kind == "browser_control" and source in {"browser:brave", "browser:native-cli"}:
+            return {"available": False, "code": "capability_unavailable",
+                    "reason": "different_browser_route",
+                    "next_step": "Use the search tools of the route selected for this request."}
         if kind == "browser_control" and self.browser_route() == "headless":
             # Every registered browser worker speaks for the user's logged-in
             # browser (provider extension/embedded) and the CDP bridge attaches
@@ -933,8 +967,9 @@ class ToolRegistry:
                 "action": action,
             }
         status = self._capability_status_snapshot()
-        if status is None:
+        if status is None and not (kind == "browser_control" and self.browser_route() == "extension"):
             return {"available": True, "source": "standalone_legacy_executor"}
+        status = status or {}
         proxy = self._effective_audit_context().get("browser_gateway_proxy")
         gateway_browser = kind == "browser_control" and isinstance(proxy, dict)
         if self._function_worker_capability_facade() is None and not gateway_browser:
@@ -973,12 +1008,11 @@ class ToolRegistry:
             matching_kind = []
             active = False
             supporting_action = 0
-            for row in status.get("capabilities") or ():
+            registrations = self._connected_browsers(provider_id="extension") if extension_only else status.get("capabilities") or ()
+            for row in registrations:
                 if not isinstance(row, dict):
                     continue
                 if str(row.get("capability_kind") or "").casefold() != kind:
-                    continue
-                if extension_only and _browser_provider(row) != "extension":
                     continue
                 matching_kind.append(row)
                 if not _registration_available(row, now=now, topology=topology):
@@ -1008,8 +1042,8 @@ class ToolRegistry:
                 reason = "worker_not_registered"
         if reason == "extension_bridge_not_connected":
             next_step = (
-                "Connect the HASHI Browser Bridge extension for the logged-in "
-                "browser, or use /browser 1 for the standalone headless browser."
+                "The logged-in browser is disconnected. Open the selected browser "
+                "and reconnect its HASHI extension. Check any previous action before repeating it."
             )
         else:
             next_step = (

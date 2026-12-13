@@ -17,17 +17,53 @@ from uuid import uuid4
 from tools.registry import ToolResult
 
 
-async def execute_via_owner(descriptor, name, arguments, call_id, *, on_tool_activity=None):
+def _owner_address(descriptor):
     parsed = urlsplit(str((descriptor or {}).get("url") or ""))
     token = str((descriptor or {}).get("token") or "")
     if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1"
             or not parsed.port or parsed.path != "/tool"
             or parsed.username or parsed.password or parsed.query or parsed.fragment
             or not token):
+        return None
+    return parsed, token
+
+
+async def read_owner_tool_catalogue(descriptor):
+    """Read the canonical Run's catalogue without dispatching a tool."""
+    address = _owner_address(descriptor)
+    if address is None:
+        return None
+    parsed, token = address
+
+    def request():
+        connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=4)
+        try:
+            connection.request("POST", "/tool-catalogue", body=b"{}", headers={
+                "Authorization": "Bearer " + token, "Content-Type": "application/json",
+            })
+            response = connection.getresponse()
+            limit = 2 * 1024 * 1024
+            payload = response.read(limit + 1)
+            if response.status == 200 and len(payload) <= limit:
+                definitions = json.loads(payload)
+                if isinstance(definitions, list):
+                    return definitions
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+        finally:
+            connection.close()
+
+    return await asyncio.to_thread(request)
+
+
+async def execute_via_owner(descriptor, name, arguments, call_id, *, on_tool_activity=None):
+    address = _owner_address(descriptor)
+    if address is None:
         return ToolResult(tool_call_id=call_id, is_error=True,
             output="Error: runtime_protection_context_unavailable; invoke through the owning HASHI Run.",
             details={"control_disposition":"denied", "tool_executed":False,
                      "error_code":"runtime_protection_context_unavailable", "retryable":False})
+    parsed, token = address
     dispatch_id = uuid4().hex
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=None)

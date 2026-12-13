@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import escape
+from typing import TYPE_CHECKING
 
 from orchestrator import ui_language
 from orchestrator.command_ui import card_title
@@ -9,7 +10,8 @@ from orchestrator.command_ui import card_title
 
 BROWSER_MODE_SOURCE_PREFIX = "browser"
 
-CLI_NATIVE_BROWSER_BACKENDS = frozenset({"codex-cli", "claude-cli"})
+if TYPE_CHECKING:
+    from orchestrator.browser_readiness import BrowserReadiness
 
 
 @dataclass(frozen=True)
@@ -41,9 +43,8 @@ BROWSER_ROUTES: dict[str, BrowserRoute] = {
         source="browser:native-cli",
         summary="Browser task via CLI-native browsing",
         instruction=(
-            "Use the CLI backend's own browsing or search capability when it is available. "
-            "This route is instruction-only from HASHI's perspective and is intended for "
-            "Codex CLI and Claude CLI backends."
+            "Use only this CLI backend's native web search and page retrieval for browsing. "
+            "Report any provider or account error without switching routes."
         ),
     ),
     "3": BrowserRoute(
@@ -54,7 +55,7 @@ BROWSER_ROUTES: dict[str, BrowserRoute] = {
         instruction=(
             "Use HASHI web_search first for discovery, then web_fetch or other direct HTTP "
             "fetching for public source pages. Prefer source links and concise citations. "
-            "Do not use browser GUI control unless the task later requires it."
+            "Stay on this search route for the whole task."
         ),
     ),
     "4": BrowserRoute(
@@ -66,8 +67,9 @@ BROWSER_ROUTES: dict[str, BrowserRoute] = {
             "Use the HASHI browser extension bridge for the real logged-in Windows browser "
             "when authentication, cookies, or the user's live browser state are required. "
             "Use the connected browser choices shown by HASHI tools. If the user named "
-            "Chrome or Edge, pass its browser_target. Otherwise try any connected "
-            "browser; keep that browser for the whole task. "
+            "Chrome or Edge, pass its browser_target. Otherwise use the sole connected "
+            "browser, or ask which browser to use when several are available. Keep the selected browser for the whole task. "
+            "If an action may have run before a disconnect, report the uncertain outcome and do not repeat it. "
             "Read and inspect freely when authorized by the task, but ask for explicit "
             "confirmation before destructive actions, submissions, purchases, account changes, "
             "or bulk edits. "
@@ -98,43 +100,31 @@ def get_browser_examples_text() -> str:
     )
 
 
+def browser_readiness_text(result: BrowserReadiness) -> str:
+    message = ui_language.tr("browser.available" if result.ready else f"browser.preflight.{result.reason}")
+    if result.recovery:
+        message += " " + ui_language.tr(f"browser.preflight.{result.recovery}")
+    return message
+
+
 def get_browser_status_text(
-    *,
-    active_backend: str | None = None,
-    brave_configured: bool | None = None,
-    extension_bridge_configured: bool | None = None,
-    connected_browsers: list[dict] | None = None,
+    *, active_backend: str | None = None, readiness: dict[str, BrowserReadiness] | None = None,
 ) -> str:
     backend = (active_backend or "unknown").strip() or "unknown"
-    native_status = ui_language.tr(
-        "browser.native.available"
-        if backend in CLI_NATIVE_BROWSER_BACKENDS
-        else "browser.native.unknown"
-    )
+    readiness = readiness or {}
 
-    if brave_configured is None:
-        brave_icon = "🟡"
-        brave_status = ui_language.tr("browser.not_checked")
-    else:
-        brave_icon = "🟢" if brave_configured else "🔴"
-        brave_status = ui_language.tr(
-            "browser.configured" if brave_configured else "browser.missing_brave"
-        )
+    def line(route: str) -> tuple[str, str]:
+        result = readiness.get(route)
+        if result is None:
+            return "🟡", ui_language.tr("browser.not_checked")
+        return ("🟢" if result.ready else "🔴"), browser_readiness_text(result)
 
-    if extension_bridge_configured is None:
-        extension_icon = "🟡"
-        extension_status = ui_language.tr("browser.not_checked")
-    else:
-        extension_icon = "🟢" if extension_bridge_configured else "🔴"
-        extension_status = ui_language.tr(
-            "browser.extension.connected"
-            if extension_bridge_configured
-            else "browser.extension.unavailable"
-        )
-
-    native_icon = "🟢" if backend in CLI_NATIVE_BROWSER_BACKENDS else "🟡"
-    headless_icon = "🟢"
-    headless_status = ui_language.tr("browser.available")
+    headless_icon, headless_status = line("1")
+    native_icon, native_status = line("2")
+    brave_icon, brave_status = line("3")
+    extension_icon, extension_status = line("4")
+    extension = readiness.get("4")
+    connected_browsers = extension.browsers if extension else ()
 
     browser_choices = ""
     if connected_browsers:

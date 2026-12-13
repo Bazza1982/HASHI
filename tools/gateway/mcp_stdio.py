@@ -232,6 +232,8 @@ class ToolGateway:
     def __init__(self, context: GatewayContext):
         self.context = context
         self.registry = None if context.audit.get("tool_gateway_required") else context.build_registry()
+        self._owner_tool_definitions = context.owner_tool_definitions
+        self._catalogue_lock = asyncio.Lock()
         self.call_count = 0
         self.consecutive_errors = 0
         self.fingerprints: Counter[str] = Counter()
@@ -254,9 +256,29 @@ class ToolGateway:
 
         return walk(payload)
 
+    @property
+    def live_browser_catalogue(self) -> bool:
+        return self.registry is None and self.context.audit.get("request_source") == "browser:extension"
+
+    async def refresh_browser_catalogue(self) -> bool:
+        if not self.live_browser_catalogue:
+            return False
+        from tools.gateway.owner_proxy import read_owner_tool_catalogue
+
+        async with self._catalogue_lock:
+            definitions = await read_owner_tool_catalogue(self.context.audit.get("tool_gateway_proxy"))
+            if definitions is None:
+                definitions = [
+                    item for item in self._owner_tool_definitions
+                    if not item["function"]["name"].startswith("browser_")
+                ]
+            changed = definitions != self._owner_tool_definitions
+            self._owner_tool_definitions = definitions
+            return changed
+
     def tool_definitions(self) -> list[dict[str, Any]]:
         definitions = []
-        catalog = (self.context.owner_tool_definitions if self.registry is None
+        catalog = (self._owner_tool_definitions if self.registry is None
                    else self.registry.get_tool_definitions())
         for definition in catalog:
             function = definition["function"]
@@ -455,10 +477,11 @@ async def _dispatch(gateway: ToolGateway, request: dict[str, Any]) -> dict[str, 
     if method == "initialize":
         result = {
             "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {"listChanged": True} if gateway.live_browser_catalogue else {}},
             "serverInfo": {"name": "hashi-tools", "version": SERVER_VERSION},
         }
     elif method == "tools/list":
+        await gateway.refresh_browser_catalogue()
         result = {"tools": gateway.tool_definitions()}
     elif method == "tools/call":
         params = request.get("params") or {}
@@ -485,12 +508,20 @@ async def serve(context_path: Path, stdin: BinaryIO, stdout: BinaryIO, *,
     gateway = ToolGateway(context)
     pending: dict[str, asyncio.Task] = {}
     write_lock = asyncio.Lock()
+    catalogue_watcher = None
 
     async def send(response, transport):
         async with write_lock:
             await asyncio.to_thread(_write_frame, stdout, response, transport=transport)
 
+    async def watch_catalogue(transport):
+        while True:
+            await asyncio.sleep(2)
+            if await gateway.refresh_browser_catalogue():
+                await send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}, transport)
+
     async def handle(request, transport):
+        nonlocal catalogue_watcher
         request_id = request.get("id")
         try:
             if request.get("method") == "tools/call":
@@ -521,6 +552,9 @@ async def serve(context_path: Path, stdin: BinaryIO, stdout: BinaryIO, *,
             response = _error(request_id, -32603, f"internal gateway error: {exc}")
         if response is not None:
             await send(response, transport)
+        if (gateway.live_browser_catalogue and catalogue_watcher is None
+                and request.get("method") == "tools/list" and response and "result" in response):
+            catalogue_watcher = asyncio.create_task(watch_catalogue(transport))
 
     try:
         while True:
@@ -543,6 +577,9 @@ async def serve(context_path: Path, stdin: BinaryIO, stdout: BinaryIO, *,
         if pending:
             await asyncio.gather(*tuple(pending.values()))
     finally:
+        if catalogue_watcher is not None:
+            catalogue_watcher.cancel()
+            await asyncio.gather(catalogue_watcher, return_exceptions=True)
         for task in tuple(pending.values()):
             task.cancel()
         if pending:

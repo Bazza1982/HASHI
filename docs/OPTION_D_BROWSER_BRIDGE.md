@@ -92,6 +92,16 @@ extension is loaded and its authenticated health handshake succeeds. During
 that interval the shared Tool Registry omits browser tools rather than exposing
 calls that cannot execute.
 
+The task is registered for the user who owns the interactive desktop, resolved
+from the console session or the `explorer.exe` owner. Running the installer from
+an elevated or SYSTEM context therefore no longer binds the Worker to SYSTEM,
+which would put it in session 0, isolated from the Chrome session it drives. Because a service account can carry an ordinary domain user name while its process sits in session 0, the launching identity only counts as a fallback when the installer itself runs inside an interactive session; otherwise the installer refuses to guess. The
+task starts at logon and a five-minute repetition relaunches it if it exited
+without a failure code, while `-MultipleInstances IgnoreNew` keeps exactly one
+instance. Re-running the installer repairs a task that an earlier install bound
+to the wrong identity: it stops the task, re-registers it for the resolved user,
+and starts it again.
+
 From WSL for Windows Chrome (legacy WSL-backed transport):
 
 ```bash
@@ -169,6 +179,28 @@ HASHI browser tools auto-detect this bridge when:
 
 - no explicit `cdp_url` is supplied
 - `HASHI_BROWSER_BACKEND` is `auto` or `extension`
+
+### Browser route readiness
+
+`/browser status` and `/browser <route> <task>` use the same readiness probe.
+Route 1 starts and closes isolated headless Chromium. Route 2 checks the
+configured CLI for native search and a local login. Builds that intentionally
+disable native search remain unavailable on that route. Route 3 makes a
+one-result Brave request with a fixed public query. Route 4 reads the current
+instance's live extension Worker registration from the capability broker.
+A successful preflight does not check a destination page, provider quota, or
+browser login for a specific site.
+
+Only an explicit route 4 task can start the already installed Windows Browser
+Worker task. HASHI does this only when one matching task is installed and waits
+briefly for it to register. Status checks never start the task. If the Worker
+does not register, the command reports what happened and how to recover.
+An existing CLI Run refreshes its browser tool catalogue through its owning
+Worker and notifies list-change-aware MCP clients. A refresh never dispatches a
+browser action. Browser selection and action authorization continue to use
+the original Run and broker binding. A model connection failure does not
+enqueue a generic recovery Run for a browser turn. If an action's outcome was
+uncertain after disconnect, inspect its state before taking another action.
 
 ## Supported actions
 

@@ -14,12 +14,111 @@ from orchestrator.lifecycle_timing import emit, timed
 main_logger = logging.getLogger("BridgeU.Orchestrator")
 bridge_logger = logging.getLogger("BridgeU.Bridge")
 
+def _hub_managed_startup_enabled() -> bool:
+    """True when this HASHI serves a Hub-managed deployment.
+
+    Hub sets `HASHI_HUB_MANAGED=1` for its guests. Every other deployment --
+    local desktop, private install -- keeps the original blocking startup.
+    """
+    return (os.environ.get("HASHI_HUB_MANAGED") or "").strip() == "1"
+
+
+def _primary_agent_name(agent_names) -> "str | None":
+    """The Agent whose readiness lets the Workbench open."""
+    names = [str(name) for name in agent_names]
+    if not names:
+        return None
+    if "assistant" in names:
+        return "assistant"
+    return names[0]
+
+
+def _deferred_agent_names(agent_names) -> frozenset:
+    """Agents that become ready in the background (empty outside Hub management)."""
+    if not _hub_managed_startup_enabled():
+        return frozenset()
+    primary = _primary_agent_name(agent_names)
+    if primary is None:
+        return frozenset()
+    return frozenset(str(name) for name in agent_names if str(name) != primary)
+
+
+def _note_deferred_agent(task: "asyncio.Task") -> None:
+    """Keep a background Agent failure visible instead of losing it with the task."""
+    try:
+        error = task.exception()
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:  # pragma: no cover - defensive
+        bridge_logger.warning("Deferred Agent startup unavailable: %s", type(exc).__name__)
+        return
+    if error is not None:
+        bridge_logger.warning(
+            "Deferred Agent startup failed: %s: %s", type(error).__name__, error
+        )
+
+
+def _gating_counts(boot_state: dict, gating_names) -> "tuple[int, int]":
+    """Count ready and failed gating Agents from the live ``boot_state``.
+
+    ``boot_state`` is mutated in place while Agents settle.  Counting a copy
+    taken before startup began reported 0/N ready with the Agent already
+    online, so the progress bar never advanced past its first frame.
+    """
+    ready = sum(
+        boot_state.get(name) in {"online", "local"} for name in gating_names
+    )
+    failed = sum(boot_state.get(name) == "failed" for name in gating_names)
+    return ready, failed
+
+
+def _gating_boot_states(boot_state: dict) -> dict:
+    """The states that decide the boot gate.
+
+    Deferred Hub-managed Agents are excluded, so the terminal display and the
+    service release share one boundary: whichever Agent gates the release also
+    gates the progress the person is watching.
+    """
+    deferred = _deferred_agent_names(list(boot_state))
+    return {name: state for name, state in boot_state.items() if name not in deferred}
+
+
+RELEASED_STATUS_KEYS = (
+    "ready",
+    "services_ready",
+    "phase",
+    "percent",
+    "agent_percent",
+    "degraded",
+)
+
+
+def _keep_released_status(snapshot: dict, live: dict) -> dict:
+    """A late background Agent must not un-publish a boot that already released.
+
+    Once the runtime published ``services_ready`` the progress heartbeat keeps
+    only the Agent bookkeeping current; service readiness, phase and percent
+    stay at the released values instead of snapping back to the boot snapshot.
+    """
+    if not (live or {}).get("services_ready"):
+        return snapshot
+    merged = dict(snapshot)
+    for key in RELEASED_STATUS_KEYS:
+        if key in live:
+            merged[key] = live[key]
+    merged["services_ready"] = True
+    return merged
+
+
 # Worker startup is dominated by isolated imports and backend I/O.  A limit of
 # two serialized six configured Agents into three avoidable waves.  Eight is a
 # bounded default for larger installations while allowing common 4-8 Agent
 # instances to prepare in one wave.
 INITIAL_AGENT_STARTUP_CONCURRENCY = 8
 STARTUP_PROGRESS_HEARTBEAT_SECONDS = 5.0
+# A failed gating Agent must not end the boot while a deferred Agent is still
+# starting; the wait is bounded so a hung start cannot hold startup open.
+DEFERRED_AGENT_RECOVERY_WAIT_SECONDS = 120.0
 STARTUP_STALL_NOTICE_SECONDS = 15.0
 REMOTE_STATUS_RECONCILE_INTERVAL_SECONDS = 2.0
 
@@ -224,6 +323,15 @@ class StartupManager:
         )
 
         if not self.kernel.runtimes:
+            # The gating Agent failed: wait for the first healthy Worker, or for
+            # every candidate to fail, before deciding to exit.
+            if await self._await_first_healthy_deferred():
+                # A deferred Agent carries the boot when the gating Agent failed.
+                main_logger.warning(
+                    "The gating Agent did not start; a deferred Agent keeps "
+                    "this boot alive."
+                )
+                return True, wa_cfg
             if tolerate_empty:
                 main_logger.warning(
                     "No Function Worker started. Continuing in a degraded "
@@ -524,6 +632,32 @@ class StartupManager:
         bridge_logger.info(message)
 
     @timed("startup.agents_and_services")
+    async def _await_first_healthy_deferred(self) -> bool:
+        """Let a deferred Agent decide the boot when the gating Agent failed."""
+        pending = [
+            task
+            for task in getattr(self.kernel, "_deferred_agent_starts", ()) or ()
+            if not task.done()
+        ]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + DEFERRED_AGENT_RECOVERY_WAIT_SECONDS
+        while pending and not getattr(self.kernel, "runtimes", None):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                bridge_logger.warning(
+                    "Deferred Agent starts did not become ready within %.0fs.",
+                    DEFERRED_AGENT_RECOVERY_WAIT_SECONDS,
+                )
+                return bool(getattr(self.kernel, "runtimes", None))
+            # FIRST_COMPLETED: a deferred Agent that registers a Worker has
+            # already decided the boot, so one hung start must not hold the
+            # caller until the whole budget expires.
+            await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            pending = [task for task in pending if not task.done()]
+        return bool(getattr(self.kernel, "runtimes", None))
+
     async def _run_startup_banner(self, initial_agent_names, global_cfg, wa_cfg, skipped, inactive_agent_names, isolated=()):
         boot_state = {name: "pending" for name in initial_agent_names}
         boot_reason = {}
@@ -556,7 +690,8 @@ class StartupManager:
             "skipped_agents": list(skipped),
         }
         started = getattr(self.kernel, "_startup_started_monotonic", time.monotonic())
-        total = len(boot_state)
+        _gating_names = tuple(_gating_boot_states(boot_state) or dict(boot_state))
+        total = len(_gating_names)
         last_progress_signature: tuple[Any, ...] | None = None
         last_progress_at = started
         reported_stall_signature: tuple[Any, ...] | None = None
@@ -564,12 +699,7 @@ class StartupManager:
         def _publish_progress(*, report_stall: bool = False) -> None:
             nonlocal last_progress_signature, last_progress_at, reported_stall_signature
             now = time.monotonic()
-            ready_agents = sum(
-                state in {"online", "local"} for state in boot_state.values()
-            )
-            failed_agents = sum(
-                state == "failed" for state in boot_state.values()
-            )
+            ready_agents, failed_agents = _gating_counts(boot_state, _gating_names)
             completed = ready_agents + failed_agents
             agent_percent = round((completed / total) * 100) if total else 100
             generation_ready = bool(startup_progress.get("generation_id"))
@@ -605,7 +735,9 @@ class StartupManager:
                 "elapsed_seconds": round(now - started, 1),
             }
             startup_progress.update(snapshot)
-            self.kernel.startup_status = dict(snapshot)
+            self.kernel.startup_status = _keep_released_status(
+                dict(snapshot), dict(getattr(self.kernel, "startup_status", {}) or {})
+            )
             signature = (
                 snapshot["phase"],
                 snapshot.get("generation_id"),
@@ -735,6 +867,23 @@ class StartupManager:
                     return
                 _publish_progress(report_stall=True)
 
+        _deferred_agents = _deferred_agent_names(initial_agent_names)
+        _background_agent_starts: list[asyncio.Task] = []
+        # Shutdown must be able to cancel these, so the runtime owns the list.
+        self.kernel._deferred_agent_starts = _background_agent_starts
+
+        async def _start_or_defer(agent_name: str):
+            """Start the gating Agent now; the remaining Agents start in the background."""
+            if agent_name in _deferred_agents:
+                deferred = asyncio.create_task(
+                    _start_initial_agent(agent_name),
+                    name=f"boot-deferred-{agent_name}",
+                )
+                _background_agent_starts.append(deferred)
+                deferred.add_done_callback(_note_deferred_agent)
+                return agent_name, (True, "deferred to the background")
+            return await _start_initial_agent(agent_name)
+
         startup_tasks = []
         if initial_agent_names:
             prepared_generation_task = asyncio.create_task(
@@ -742,7 +891,7 @@ class StartupManager:
                 name="boot-function-generation",
             )
             startup_tasks = [
-                asyncio.create_task(_start_initial_agent(name), name=f"boot-{name}")
+                asyncio.create_task(_start_or_defer(name), name=f"boot-{name}")
                 for name in initial_agent_names
             ]
         progress_heartbeat = asyncio.create_task(
@@ -766,6 +915,7 @@ class StartupManager:
                 inactive_agents=inactive_agent_names,
                 boot_reason=boot_reason,
                 startup_progress=startup_progress,
+                gate_agents=frozenset(_gating_names),
                 audit_root=instance_path if instance_path != "-" else None,
                 fallback_to_static=False,
             )
@@ -898,9 +1048,10 @@ class StartupManager:
             )
         startup_progress["issues"] = issues
         startup_progress["degraded"] = bool(issues)
+        _final_gating = _gating_boot_states(boot_state) or dict(boot_state)
         startup_progress["phase"] = (
             "agents_ready"
-            if all(state == "online" for state in boot_state.values()) and not skipped
+            if all(state == "online" for state in _final_gating.values()) and not skipped
             else "agents_degraded"
         )
         _publish_progress()
@@ -908,7 +1059,10 @@ class StartupManager:
         command_notices = self._command_registry_notices()
         if command_notices:
             startup_progress["notices"] = command_notices
-            self.kernel.startup_status = dict(startup_progress)
+            self.kernel.startup_status = _keep_released_status(
+                dict(startup_progress),
+                dict(getattr(self.kernel, "startup_status", {}) or {}),
+            )
         self._publish_startup_issues(list(startup_progress.get("issues") or ()))
         if command_notices:
             self._publish_command_registry_notice(command_notices)

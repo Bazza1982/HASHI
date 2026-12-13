@@ -74,6 +74,25 @@ def _find_chrome_executable() -> Optional[str]:
     return None
 
 
+def _standalone_launch_options(*, headed: bool = False) -> dict:
+    options: dict = {"headless": not headed}
+    if executable := _find_chrome_executable():
+        options["executable_path"] = executable
+    return options
+
+
+async def probe_standalone_headless() -> None:
+    """Launch a disposable browser without a profile, CDP or navigation."""
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(**_standalone_launch_options())
+        try:
+            await browser.new_page()
+        finally:
+            await browser.close()
+
+
 async def _get_page(
     cdp_url: Optional[str] = None,
     headed: bool = False,
@@ -122,14 +141,7 @@ async def _get_page(
         pages = context.pages
         page = pages[0] if pages else await context.new_page()
     else:
-        launch_opts: dict = {
-            "headless": not headed,
-        }
-        exe = _find_chrome_executable()
-        if exe:
-            launch_opts["executable_path"] = exe
-
-        browser = await pw.chromium.launch(**launch_opts)
+        browser = await pw.chromium.launch(**_standalone_launch_options(headed=headed))
         context = await browser.new_context(
             viewport={"width": 1280, "height": 900},
             user_agent="Mozilla/5.0 (compatible; HASHI-Browser/2.2)",

@@ -413,6 +413,20 @@ def test_non_network_errors_do_not_arm(monkeypatch, code):
     assert nar.current(runtime) is None
 
 
+def test_browser_disconnect_does_not_enqueue_a_generic_recovery():
+    runtime = FakeRuntime()
+    item = _Item()
+    item.source = "browser:extension"
+
+    armed = asyncio.run(_arm_with_failed_endpoint(
+        runtime, item, {"error_code": "PROVIDER_CONNECTION_FAILED", "side_effects_possible": True}
+    ))
+
+    assert not armed
+    assert nar.current(runtime) is None
+    assert runtime.attempts == []
+
+
 def test_internal_sources_are_not_human_intervention():
     assert nar.should_cancel_for_source("text") is True
     assert nar.should_cancel_for_source("photo") is True
