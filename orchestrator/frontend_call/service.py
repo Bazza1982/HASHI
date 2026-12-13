@@ -1807,7 +1807,7 @@ class CallService:
         )
 
     @staticmethod
-    def _configured_audio_route(call):
+    def _configured_audio_route(call, source_language=None):
         target = call.targets.get("tts") or {}
         slot = call.profile.get("tts") or {}
         service_id = str(target.get("id") or slot.get("target_id") or "audio_tts")
@@ -1816,6 +1816,9 @@ class CallService:
             "service_label": str(target.get("label") or service_id),
             "location": str(target.get("location") or ""),
             "selected_service_id": str(slot.get("target_id") or service_id),
+            # Additive receipt of the language actually routed to, so the
+            # client can verify audio matches the turn's filler locale.
+            "source_language": source_language or call.locale,
         }
 
     async def _synthesize_audio_tts(self, call, text, *, request_id, source_language=None):
@@ -1835,7 +1838,10 @@ class CallService:
                 call.targets["tts"], call.profile["tts"], text
             )
         if not isinstance(result.get("_tts_route"), dict):
-            result = {**result, "_tts_route": self._configured_audio_route(call)}
+            result = {
+                **result,
+                "_tts_route": self._configured_audio_route(call, source_language),
+            }
         return result
 
     @staticmethod
@@ -1904,10 +1910,13 @@ class CallService:
         return result
 
     async def _race_deferred_video_with_audio(
-        self, call, output, deferred, text, *, request_id, segment
+        self, call, output, deferred, text, *, request_id, segment,
+        source_language=None,
     ):
         audio_task = asyncio.create_task(
-            self._audio_for_segment(call, text, request_id=request_id)
+            self._audio_for_segment(
+                call, text, request_id=request_id, source_language=source_language
+            )
         )
         video_wait = asyncio.create_task(deferred.wait())
         try:
@@ -2024,9 +2033,10 @@ class CallService:
         output = call.output
         if output is not None and output.video_enabled:
             try:
-                return await output.synthesize(
+                result = await output.synthesize(
                     text, request_id=request_id, segment=segment
                 )
+                return result
             except asyncio.CancelledError:
                 raise
             except VideoTTSDeferred as deferred:
@@ -2037,6 +2047,7 @@ class CallService:
                     text,
                     request_id=request_id,
                     segment=segment,
+                    source_language=source_language,
                 )
             except Exception as exc:
                 if (
@@ -2050,6 +2061,9 @@ class CallService:
                     if isinstance(exc, CallError)
                     else "call_video_generation_failed"
                 )
+                # The video path failed before returning a receipt, so this
+                # exception cannot be a VideoTTSDeferred; fall through to the
+                # audio path with the same source language as _prepare_filler.
                 if output.requires_permanent_fallback(exc):
                     first_failure = output.activate_audio_fallback(reason_code)
                     if first_failure:
@@ -2066,12 +2080,15 @@ class CallService:
                 else:
                     output.note_transient_fallback(reason_code)
                     result = await self._audio_for_segment(
-                        call, text, request_id=request_id
+                        call, text, request_id=request_id,
+                        source_language=source_language,
                     )
                     return self._publish_segment_audio(
                         call, output, result, reason_code, segment
                     )
-        result = await self._audio_for_segment(call, text, request_id=request_id)
+        result = await self._audio_for_segment(
+            call, text, request_id=request_id, source_language=source_language
+        )
         call.tts_error_code = ""
         call.tts_error_reason = ""
         return result

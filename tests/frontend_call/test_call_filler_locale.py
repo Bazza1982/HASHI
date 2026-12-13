@@ -214,6 +214,33 @@ async def test_filler_cache_is_keyed_by_locale_and_slot(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_filler_preparation_routes_tts_in_the_effective_locale(tmp_path):
+    # The TTS route must receive the turn's language, not just the UI locale,
+    # and the route receipt handed to the client must report that language.
+    service, _ports, adapters, binding = await _start_locale(tmp_path, "en")
+    seen = {}
+    original = service_module.CallService._synthesize_tts
+
+    async def recorder(self, call, text, *, request_id, segment=None,
+                       source_language=None):
+        seen["source_language"] = source_language
+        return await original(self, call, text, request_id=request_id,
+                              segment=segment, source_language=source_language)
+
+    service_module.CallService._synthesize_tts = recorder
+    try:
+        await _submit_turn(service, adapters, binding, "请讲。", "turn-1", 1)
+        result = await service.invoke(
+            "owner", {**binding, "operation": "filler", "slot": 0}
+        )
+        assert seen["source_language"] == "zh-CN"
+        assert result["filler_locale"] == "zh-CN"
+    finally:
+        service_module.CallService._synthesize_tts = original
+        await service.close()
+
+
+@pytest.mark.asyncio
 async def test_filler_preparation_reports_the_effective_locale(tmp_path):
     service, _ports, adapters, binding = await _start_locale(tmp_path, "en")
     events = []

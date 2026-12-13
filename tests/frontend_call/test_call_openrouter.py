@@ -170,6 +170,42 @@ def test_whisper_transcription_uses_openrouter_multipart_and_secret_reference():
     assert "language" not in fields
 
 
+def test_stt_adapter_keeps_the_provider_language_hint():
+    # verbose_json reports the detected language; the real adapter entry
+    # must normalize and keep it so filler selection can follow the caller.
+    calls = []
+    adapter = MediaAdapters(
+        session_factory=lambda **_kw: _Session(
+            calls, json.dumps({"text": "はい、どうぞ。", "language": "ja"}).encode(),
+            "application/json",
+        ),
+    )
+    target = {**_target("stt", "openai/whisper-large-v3"), "credential_ref": None}
+    result = asyncio.run(adapter.transcribe(target, {"options": {}}, b"RIFFtest"))
+    assert result["text"] == "はい、どうぞ。"
+    assert result["language"] == "ja"
+
+
+def test_stt_adapter_normalizes_or_drops_unusable_language_hints():
+    adapter = MediaAdapters(
+        session_factory=lambda **_kw: _Session(
+            [], json.dumps({"text": "你好", "language": "  zh-CN  "}).encode(),
+            "application/json",
+        ),
+    )
+    target = {**_target("stt", "openai/whisper-large-v3"), "credential_ref": None}
+    assert asyncio.run(adapter.transcribe(target, {"options": {}}, b"RIFFtest"))[
+        "language"
+    ] == "zh-CN"
+    for value in (None, 42, {"tag": "ja"}):
+        payload = json.dumps({"text": "hello", "language": value}).encode()
+        adapter = MediaAdapters(
+            session_factory=lambda **_kw: _Session([], payload, "application/json")
+        )
+        result = asyncio.run(adapter.transcribe(target, {"options": {}}, b"RIFFtest"))
+        assert result["language"] is None
+
+
 @pytest.mark.parametrize(
     "payload",
     [

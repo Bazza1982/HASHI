@@ -209,9 +209,14 @@ class MediaAdapters:
         text = result.get("text")
         if not isinstance(text, str) or len(text) > 12000:
             raise CallError("call_transcription_empty_or_invalid", 502)
+        # Verbose JSON carries the detected language; keep it as a trimmed
+        # hint so filler selection can follow what the caller spoke.
+        language = result.get("language")
+        language = language.strip() if isinstance(language, str) else None
         return {
             "text": text.strip(),
             "segments": result.get("segments"),
+            "language": language or None,
             "provider_receipt": receipt,
             "_billing_usage": self._billing_usage(result.get("usage")),
         }
