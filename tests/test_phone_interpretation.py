@@ -197,7 +197,7 @@ def test_persist_call_record_projects_interpretation_paragraphs_without_agent_co
         owner_id=binding.owner_id,
         context_generation=binding.context_generation,
     )
-    assert all("Demand keeps" not in str(item.get("content") or "") for item in history)
+    assert history == []
 
     with store._lock, store._connection() as connection:
         rows = connection.execute(
