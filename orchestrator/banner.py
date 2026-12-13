@@ -586,6 +586,38 @@ def _timed_refresh(
 
 # ── main entry point ──────────────────────────────────────────────────────────
 
+GATE_SETTLED_STATES = frozenset({"online", "local", "failed"})
+
+
+def wait_for_gate_states(boot_state: dict, gate_agents=None, *, sleep=None) -> None:
+    """Block until every gating Agent reaches a settled state.
+
+    ``boot_state`` is re-read on every tick.  Capturing it once kept the gate
+    closed for an Agent that was still ``pending`` when the wait began and
+    came online a moment later, which stalled the whole release path.
+
+    Args:
+        boot_state:  shared dict the Agent tasks keep updating
+        gate_agents: names that decide the release; ``None`` gates on all
+        sleep:       nap function (defaults to :func:`time.sleep`)
+    """
+    nap = sleep or time.sleep
+
+    def _gated_states() -> dict:
+        # Look the gating Agents up by name in the shared ``boot_state`` on
+        # every tick.  Holding a copy kept the gate shut for an Agent that was
+        # still ``pending`` when the wait began and settled a moment later.
+        if not gate_agents:
+            return boot_state
+        scoped = {
+            name: boot_state[name] for name in gate_agents if name in boot_state
+        }
+        # An empty selection must not pass vacuously before any Agent reports.
+        return scoped or boot_state
+
+    while not all(value in GATE_SETTLED_STATES for value in _gated_states().values()):
+        nap(0.12)
+
 def _show_animated_startup_banner(
     agent_names: list,
     boot_state: dict | None = None,
@@ -597,6 +629,7 @@ def _show_animated_startup_banner(
     inactive_agents: list | None = None,
     boot_reason: dict | None = None,
     startup_progress: dict | None = None,
+    gate_agents: "frozenset | None" = None,
 ) -> None:
     """
     HASHI startup animation.
@@ -824,11 +857,7 @@ def _show_animated_startup_banner(
 
         if logo_only:
             if live:
-                while not all(
-                    value in ("online", "local", "failed")
-                    for value in boot_state.values()
-                ):
-                    _sleep(0.12)
+                wait_for_gate_states(boot_state, gate_agents, sleep=_sleep)
                 _clear_bar()
             _line()
             time.sleep(0.3)
@@ -947,6 +976,7 @@ def show_startup_banner(
     inactive_agents: list | None = None,
     boot_reason: dict | None = None,
     startup_progress: dict | None = None,
+    gate_agents: "frozenset | None" = None,
     *,
     audit_root: object | None = None,
     fallback_to_static: bool = True,
@@ -972,6 +1002,7 @@ def show_startup_banner(
                     api_gateway_enabled=api_gateway_enabled,
                     skipped_agents=skipped_agents,
                     logo_only=logo_only,
+                    gate_agents=gate_agents,
                     inactive_agents=inactive_agents,
                     startup_progress=startup_progress,
                 )
@@ -1006,6 +1037,7 @@ def show_startup_banner(
             api_gateway_enabled=api_gateway_enabled,
             skipped_agents=skipped_agents,
             logo_only=logo_only,
+            gate_agents=gate_agents,
             inactive_agents=inactive_agents,
             boot_reason=boot_reason,
             startup_progress=startup_progress,
@@ -1034,6 +1066,7 @@ def show_startup_banner(
                     api_gateway_enabled=api_gateway_enabled,
                     skipped_agents=skipped_agents,
                     logo_only=logo_only,
+                    gate_agents=gate_agents,
                     inactive_agents=inactive_agents,
                     startup_progress=startup_progress,
                 )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import threading
@@ -17,8 +18,26 @@ class ShutdownManager:
     def __init__(self, kernel):
         self.kernel = kernel
 
+    async def _cancel_pending_startups(self) -> int:
+        """Cancel deferred Agent starts so nothing registers once shutdown began."""
+        pending = [
+            task
+            for task in getattr(self.kernel, "_deferred_agent_starts", ()) or ()
+            if not task.done()
+        ]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        return len(pending)
+
     async def full_shutdown(self):
         self.kernel.is_stopping = True
+        cancelled = await self._cancel_pending_startups()
+        if cancelled:
+            bridge_logger.warning(
+                "Cancelled %d pending Agent start(s) during shutdown.", cancelled
+            )
         startup_status = dict(getattr(self.kernel, "startup_status", {}) or {})
         startup_status.update(
             {
