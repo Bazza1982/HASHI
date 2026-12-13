@@ -435,6 +435,50 @@ def test_a_stale_receipt_puts_the_checkout_back(tmp_path, monkeypatch):
     ).stdout.strip()
     assert head == first
 
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "access-denied"])
+def test_task_lookup_distinguishes_missing_from_access_denied(tmp_path, monkeypatch, missing):
+    from orchestrator import deploy_cold_start as dcs
+    from tests.test_deploy_cold_start_preflight import _registered, _repo
+
+    repo = _repo(tmp_path)
+    monkeypatch.delenv("HASHI_USER_RUNTIME_TASK", raising=False)
+    monkeypatch.delenv("HASHI_DATA_ROOT", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    run = subprocess.run
+
+    def query_result(args, **kwargs):
+        executable = Path(args[0]).stem.lower()
+        if executable == "schtasks":
+            # The old command reused status 1 for both Task Scheduler errors.
+            error = b"The system cannot find the file specified." if missing else b"Access is denied."
+            return subprocess.CompletedProcess(args, 1, b"", error)
+        if executable == "powershell":
+            return subprocess.CompletedProcess(
+                args, 0 if missing else 1, b"ABSENT\r\n" if missing else b"", b"",
+            )
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(dcs.subprocess, "run", query_result)
+
+    def preflight():
+        return dcs.cold_start_preflight(
+            repo, "HEAD", instance_id="test", resolver=_registered, task_query=dcs._scheduled_task_xml,
+        )
+
+    if missing:
+        evidence = preflight()
+        expected = tmp_path / ("HASHI" if sys.platform == "win32" else "hashi")
+        assert evidence["ok"] is True
+        assert Path(evidence["runtime_data_root"]) == expected
+        assert evidence["runtime_data_root_source"] == "default"
+    else:
+        with pytest.raises(ColdStartBlocked) as caught:
+            preflight()
+        assert caught.value.code == "cold_start_runtime_root_unknown"
+        assert caught.value.details == {"task_name": "test-User-Runtime", "readable": False}
+
+
 def test_an_unreadable_task_never_falls_back_to_the_process_environment(
     tmp_path, monkeypatch,
 ):

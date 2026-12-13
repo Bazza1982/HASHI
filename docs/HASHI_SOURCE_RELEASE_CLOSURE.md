@@ -190,6 +190,9 @@ invocation still runs its own gate.
   (`cold_start_runtime_root_unknown`), not folded into "no task".  Folding it
   used to let the gate fall back to the deployment process's own
   `HASHI_DATA_ROOT` and pass with `runtime_data_root_source=environment`.
+- When Windows Task Scheduler confirms that the exact task is absent, the gate
+  uses the ordinary instance data-root resolver and still qualifies the
+  candidate runtime. Access denied and other query failures remain blocked.
 - The stage and deploy coordinators use one handoff helper to pair the receipt
   with a nonce in
   `HASHI_COLD_START_HANDOFF` and the commit the gate ran against.  The

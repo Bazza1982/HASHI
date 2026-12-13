@@ -130,21 +130,39 @@ def _installation_id(runtime: Any) -> str:
     return str(runtime)[:200] if runtime is not None else ""
 
 
-def _scheduled_task_xml(task_name: str) -> str:
-    """Read one scheduled task definition; an unreadable task is simply unknown."""
+def _scheduled_task_xml(task_name: str) -> str | None:
+    """Read an exact Windows task: None means absent, while empty means unreadable."""
+    powershell = (
+        Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$service = New-Object -ComObject 'Schedule.Service'
+$service.Connect()
+$folder = $service.GetFolder('\')
+try {
+    $task = $folder.GetTask($env:HASHI_COLD_START_TASK_NAME)
+} catch {
+    # HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND); schtasks uses one exit
+    # code for this and access denied, with localized diagnostics.
+    if ($_.Exception.GetBaseException().HResult -ne -2147024894) { throw }
+    [Console]::WriteLine('ABSENT')
+    exit 0
+}
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::Write([string]$task.Xml)
+"""
     completed = subprocess.run(
-        ["schtasks", "/query", "/tn", task_name, "/xml"],
+        [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+        env={**os.environ, "HASHI_COLD_START_TASK_NAME": task_name},
         capture_output=True,
     )
     if completed.returncode != 0:
         return ""
-    raw = completed.stdout or b""
-    for encoding in ("utf-16", "utf-8", "mbcs"):
-        try:
-            return raw.decode(encoding)
-        except (UnicodeDecodeError, LookupError):
-            continue
-    return ""
+    if completed.stdout.strip() == b"ABSENT":
+        return None
+    return completed.stdout.decode("utf-8").strip()
 
 
 def installer_task_name(instance_id: str | None = None) -> str:
@@ -153,9 +171,8 @@ def installer_task_name(instance_id: str | None = None) -> str:
     ``packaging/windows/install-native-hashi-user-runtime.ps1`` defaults to
     ``"$InstanceId-User-Runtime"`` and lets the operator pass another name, so
     an override wins and the default stays exactly the installer's default.
-    Prefixing the instance id again (``HASHI-<id>-User-Runtime``) queries a task
-    that never exists, and the gate then falls back to whatever environment the
-    caller happens to carry.
+    Prefixing the instance id again (``HASHI-<id>-User-Runtime``) queries the
+    wrong task.
     """
     override = str(os.environ.get(TASK_OVERRIDE_ENV) or "").strip()
     if override:
@@ -167,9 +184,9 @@ def installer_task_name(instance_id: str | None = None) -> str:
 def login_task_definition(
     instance_id: str | None = None,
     *,
-    query: Callable[[str], str] | None = None,
+    query: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Read the boot task the installer registered; an unreadable task is empty."""
+    """Return an empty mapping only when no login task applies or it is absent."""
     name = installer_task_name(instance_id)
     if not name:
         return {}
@@ -177,12 +194,9 @@ def login_task_definition(
         xml = (query or _scheduled_task_xml)(name)
     except Exception:
         xml = ""
+    if xml is None:
+        return {}
     if not xml:
-        # The task exists -- the installer registered this name -- but its
-        # definition could not be read: access denied, a failed query, empty
-        # output.  Reporting that as "no task" made the gate fall back to this
-        # process's own environment, which is exactly the guess it must not
-        # make about the directory the logon task resolves runtimes in.
         return {"task_name": name, "task_xml": "", "unreadable": True}
     return {"task_name": name, "task_xml": xml}
 
@@ -215,7 +229,7 @@ def _same_identity(task_identity: str, current: str) -> bool:
 def login_task_runtime_data_root(
     instance_id: str | None = None,
     *,
-    query: Callable[[str], str] | None = None,
+    query: Callable[[str], str | None] | None = None,
     definition: dict[str, Any] | None = None,
 ) -> Path | None:
     """Return the ``-RuntimeDataRoot`` the boot task passes to its launcher.
@@ -286,7 +300,7 @@ def resolve_runtime_data_root(
     explicit: Path | None = None,
     instance_id: str | None = None,
     *,
-    query: Callable[[str], str] | None = None,
+    query: Callable[[str], str | None] | None = None,
     user_environment: Callable[[], str | None] | None = None,
 ) -> tuple[Path, str, bool]:
     """Pick the directory the boot task resolves runtimes in.
@@ -365,7 +379,7 @@ def cold_start_preflight(
     resolver: Callable[..., Any] | None = None,
     keep_tree: bool = False,
     instance_id: str | None = None,
-    task_query: Callable[[str], str] | None = None,
+    task_query: Callable[[str], str | None] | None = None,
     user_environment: Callable[[], str | None] | None = None,
     trigger: str = DEFAULT_TRIGGER,
     actor: str | None = None,
