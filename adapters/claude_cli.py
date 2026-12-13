@@ -311,6 +311,9 @@ class ClaudeCLIAdapter(BaseBackend):
             self.effort,
             "--dangerously-skip-permissions",
         ]
+        audit = getattr(getattr(self, "tool_registry", None), "audit_context", None) or {}
+        if audit.get("request_source") == "browser:native-cli":
+            cmd.extend(["--tools", "WebSearch,WebFetch"])
         for directory in self.effective_add_dirs:
             cmd.extend(["--add-dir", str(directory)])
         descriptor = (

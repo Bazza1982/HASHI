@@ -1417,6 +1417,16 @@ async def test_codex_adapter_serializes_concurrent_direct_requests(tmp_path, mon
     assert maximum == 1
 
 
+def test_codex_native_browser_flag_is_request_scoped(tmp_path):
+    from types import SimpleNamespace
+
+    adapter = _build_adapter(tmp_path)
+    adapter.tool_registry = SimpleNamespace(audit_context={"request_source": "browser:native-cli"})
+    assert adapter._build_cmd("research", tmp_path / "out.txt")[1:3] == ["--search", "exec"]
+    adapter.tool_registry.audit_context["request_source"] = "browser:extension"
+    assert "--search" not in adapter._build_cmd("research", tmp_path / "out.txt")
+
+
 def test_codex_add_dir_uses_access_root_when_workzone_off(tmp_path):
     adapter = _build_adapter(tmp_path / "workspace")
     project_root = tmp_path / "project"

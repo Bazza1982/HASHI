@@ -511,6 +511,10 @@ async def arm(
 ) -> bool:
     """Arm the Agent's single slot after a genuine network failure."""
 
+    # A generic continuation would start a new Run without the browser route
+    # or its broker binding, and a prior browser action may already have run.
+    if str(_item_field(item, "source") or "").startswith("browser:"):
+        return False
     if not is_enabled(runtime):
         return False
     if not is_trigger(failure_fields):

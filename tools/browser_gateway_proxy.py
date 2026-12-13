@@ -74,7 +74,7 @@ class BrowserGatewayProxy:
                 self.wfile.write(response)
 
             def do_POST(self) -> None:
-                if self.path not in {"/browser-tool", "/tool", "/tool-cancel", "/tool-status"}:
+                if self.path not in {"/browser-tool", "/tool", "/tool-cancel", "/tool-status", "/tool-catalogue"}:
                     self.send_error(404)
                     return
                 length = self.headers.get("Content-Length", "")
@@ -108,6 +108,19 @@ class BrowserGatewayProxy:
                     payload = json.loads(self.rfile.read(size))
                     if not isinstance(payload, dict):
                         raise ValueError("request must be an object")
+                    if self.path == "/tool-catalogue":
+                        operation = asyncio.run_coroutine_threadsafe(proxy._catalogue_scoped(matched), proxy.loop)
+                        try:
+                            catalogue = operation.result(timeout=3)
+                        except TimeoutError:
+                            operation.cancel()
+                            self.send_error(503)
+                            return
+                        if catalogue is None:
+                            self.send_error(403)
+                            return
+                        self.send_json(json.dumps(catalogue).encode("utf-8"))
+                        return
                     dispatch_id = str(payload.get("dispatch_id") or "")
                     if self.path in {"/tool-cancel", "/tool-status"}:
                         if not audit_context.get("_gateway_all_tools") or not dispatch_id:
@@ -192,6 +205,9 @@ class BrowserGatewayProxy:
                 except Exception as exc:
                     self.failure(exc, phase=phase, dispatched=dispatched, audit_context=audit_context)
                     return
+                self.send_json(response)
+
+            def send_json(self, response):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(response)))
@@ -270,6 +286,23 @@ class BrowserGatewayProxy:
                 yield
         else:
             yield
+
+    async def _catalogue_scoped(self, token):
+        from orchestrator.session_store import SessionConflict
+
+        with self._lock:
+            scope = self._scopes.get(token)
+        if (not scope or not scope.get("_gateway_all_tools")
+                or scope.get("request_source") != "browser:extension"):
+            return None
+        try:
+            with self._dispatch_guard(token, scope):
+                pass
+            definitions = await self.registry.browser_catalogue_for_request(scope)
+            with self._dispatch_guard(token, scope):
+                return definitions
+        except SessionConflict:
+            return None
 
     async def _execute_scoped(self, token, tool_name, arguments, call_id, audit_context, dispatch_id=""):
         with self._lock:
