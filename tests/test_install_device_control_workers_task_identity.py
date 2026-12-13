@@ -1,4 +1,4 @@
-"""Task identity, self-recovery and repair for the device-control worker installer.
+﻿"""Task identity, self-recovery and repair for the device-control worker installer.
 
 `scripts/install_device_control_workers.ps1` registers the Windows Browser Worker as a
 scheduled task. When the installer runs from an elevated or SYSTEM context,
@@ -41,7 +41,8 @@ foreach ($fn in $ast.FindAll({ $args[0] -is [System.Management.Automation.Langua
 $results = @()
 foreach ($case in ($Cases | ConvertFrom-Json)) {
     try {
-        $resolved = Resolve-InteractiveTaskUser -CurrentUser $case.current -ConsoleUser $case.console -DesktopOwners @($case.owners) -LauncherSessionId ([int]$case.session)
+        $interactive = if ($case.PSObject.Properties.Name -contains 'interactive') { [bool]$case.interactive } else { $true }
+        $resolved = Resolve-InteractiveTaskUser -CurrentUser $case.current -ConsoleUser $case.console -DesktopOwners @($case.owners) -LauncherSessionId ([int]$case.session) -LauncherInteractive $interactive
         $results += [pscustomobject]@{ name = $case.name; user = $resolved; error = $null }
     }
     catch {
@@ -153,5 +154,22 @@ def test_the_launcher_session_gate_is_wired_into_the_installer():
     text = SCRIPT.read_text(encoding="utf-8")
     assert "function Test-InteractiveLauncherSession" in text
     assert "$Candidates = @(@($ConsoleUser) + @($DesktopOwners))" in text
-    assert "if (Test-InteractiveLauncherSession -SessionId $LauncherSessionId) {" in text
+    assert "if (Test-InteractiveLauncherSession -SessionId $LauncherSessionId -Interactive $LauncherInteractive) {" in text
     assert "-LauncherSessionId (Get-LauncherSessionId)" in text
+
+
+def test_a_non_interactive_launcher_never_supplies_the_worker_identity(tmp_path):
+    rows = _resolve(
+        tmp_path,
+        [
+            {"name": "session-zero", "current": "LAB\\ServiceRunner", "console": "", "owners": [], "session": 0, "interactive": True},
+            {"name": "non-interactive-session", "current": "LAB\\ServiceRunner", "console": "", "owners": [], "session": 1, "interactive": False},
+            {"name": "interactive-same-user", "current": "LAB\\kqs", "console": "", "owners": [], "session": 1, "interactive": True},
+        ],
+    )
+    for name in ("session-zero", "non-interactive-session"):
+        assert rows[name]["user"] is None, name
+    assert rows["interactive-same-user"]["user"] == "LAB\\kqs"
+    text = SCRIPT.read_text(encoding="utf-8-sig")
+    assert "[bool]$LauncherInteractive = [Environment]::UserInteractive" in text
+    assert "-Interactive $LauncherInteractive" in text

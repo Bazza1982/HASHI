@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$BridgeHome = (Split-Path -Parent $PSScriptRoot),
     [string]$CodeRoot = "",
     [string]$PythonwExe = "",
@@ -87,9 +87,14 @@ function Test-InteractiveTaskUser {
 }
 
 function Test-InteractiveLauncherSession {
-    param([int]$SessionId = -1)
+    param(
+        [int]$SessionId = -1,
+        [bool]$Interactive = [Environment]::UserInteractive
+    )
     # Session 0 hosts services and never owns a desktop, so only a higher session counts.
-    return ($SessionId -gt 0)
+    # A non-interactive process cannot own a desktop either, even inside a user session, so
+    # both facts have to agree before the launching identity is trusted.
+    return ($SessionId -gt 0 -and $Interactive)
 }
 
 function Get-LauncherSessionId {
@@ -102,14 +107,15 @@ function Resolve-InteractiveTaskUser {
         [string]$CurrentUser,
         [string]$ConsoleUser,
         [string[]]$DesktopOwners = @(),
-        [int]$LauncherSessionId = -1
+        [int]$LauncherSessionId = -1,
+        [bool]$LauncherInteractive = [Environment]::UserInteractive
     )
     # An elevated or SYSTEM install reports the wrong identity, so prefer the user who
     # actually owns the interactive desktop over whatever launched this script. A service
     # account can carry an ordinary domain user name while running in Session 0, so the
     # launching identity only counts inside an interactive session.
     $Candidates = @(@($ConsoleUser) + @($DesktopOwners))
-    if (Test-InteractiveLauncherSession -SessionId $LauncherSessionId) {
+    if (Test-InteractiveLauncherSession -SessionId $LauncherSessionId -Interactive $LauncherInteractive) {
         $Candidates += @($CurrentUser)
     }
     foreach ($Candidate in $Candidates) {
