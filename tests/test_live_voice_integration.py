@@ -950,6 +950,52 @@ class LiveVoiceManagerStoreTests(unittest.TestCase):
         self.assertEqual(snap["snapshot"]["phase"], "connecting")
         self.assertEqual(snap["snapshot"]["scope"]["call_epoch"], 2)
 
+    def test_transport_resume_updates_snapshot_on_provider_model_fallback(self):
+        with self.store._lock, self.store._connection() as connection:
+            connection.execute("UPDATE live_calls SET phase = 'recovering' WHERE call_id = ?", (self.call_id,))
+        manager = self.manager
+        async def fit(_http, *, key, model, input_messages, required_message_count, history_unit_message_counts):
+            return list(input_messages), {"input_tokens_exact": 123, "history_omitted_units": 0}
+        async def create(_http, *, key, request):
+            return {
+                "provider_session_id": "prov-fallback-2",
+                "sdp_answer": "v=0\r\n",
+                "effective_model": "hy-simulmt-en-zh",
+                "effective_direction": "en-zh",
+                "effective_language": "zh-CN",
+                "effective_model_label": "Hy-SimulMT (English → 中文)",
+            }
+        async def close(_key, _provider_id, **_kwargs):
+            return "confirmed", None
+        async def sideband(binding, _key, _provider_id):
+            manager._sideband_ready_events[binding.call_id].set()
+        @asynccontextmanager
+        async def fake_http(): yield object()
+        manager._close_provider_session = close
+        manager._run_sideband = sideband
+        resume_payload = {
+            **self.scope, "sdp": "v=0\r\n", "idempotency_key": "resume-fallback-1",
+            "phone_revision": PHONE_REVISION,
+        }
+        with patch("orchestrator.frontend_live_voice.openai_live.provider_http_session", fake_http), \
+             patch("orchestrator.frontend_live_voice.openai_live.fit_live_session_input", fit), \
+             patch("orchestrator.frontend_live_voice.openai_live.create_provider_session", create):
+            result = asyncio.run(manager._op_resume(self.owner_id, resume_payload))
+        self.assertEqual(result["phone"]["model"], "hy-simulmt-en-zh")
+        self.assertEqual(result["phone"]["direction"], "en-zh")
+        self.assertEqual(result["phone"]["language"], "zh-CN")
+        snap = asyncio.run(manager._op_snapshot(self.owner_id, self.scope))
+        self.assertEqual(snap["snapshot"]["phone"]["model"], "hy-simulmt-en-zh")
+        self.assertEqual(snap["snapshot"]["phone"]["direction"], "en-zh")
+        self.assertEqual(snap["snapshot"]["phone"]["language"], "zh-CN")
+        with self.store._lock, self.store._connection() as connection:
+            row = connection.execute(
+                "SELECT phone_config_json FROM live_calls WHERE call_id = ?", (self.call_id,)
+            ).fetchone()
+        persisted = json.loads(row["phone_config_json"])
+        self.assertEqual(persisted["public"]["direction"], "en-zh")
+        self.assertEqual(persisted["selection"]["model"], "hy-simulmt-en-zh")
+
     def test_repeated_failed_resume_attempts_terminalize_the_call(self):
         with self.store._lock, self.store._connection() as connection:
             connection.execute(

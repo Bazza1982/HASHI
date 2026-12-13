@@ -76,3 +76,68 @@ def test_interpreter_model_owns_direction_in_saved_and_frozen_selection(tmp_path
     assert result["model"] == model
     assert result["selection"]["language"] == result["public"]["language"] == target
     assert manager.state_path.read_text(encoding="utf-8") == original
+
+
+def test_simulmt_provider_falls_back_from_auto_on_legacy_node_and_handles_plaintext_503():
+    import asyncio
+    from orchestrator.compute_services import ComputeServiceError
+
+    class FakeResolved:
+        snapshot = SimpleNamespace(node=object())
+        def __init__(self, model_id):
+            self.model_id = model_id
+        def interface_url(self, proto, **_kw):
+            return "http://127.0.0.1:19446/v1/live/sessions"
+
+    class FakeCatalogue:
+        def resolve(self, ref, req):
+            if ref.model_id == "hy-simulmt-auto":
+                raise ComputeServiceError("compute_model_not_found")
+            return FakeResolved(ref.model_id)
+
+    class FakeDirectory:
+        client = SimpleNamespace(request_headers=lambda _n: {})
+        async def refresh(self):
+            return SimpleNamespace(errors={}, catalogue=FakeCatalogue())
+
+    class PlainText503Response:
+        status = 503
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        @property
+        def content(self):
+            class _Stream:
+                async def iter_chunked(self, _n):
+                    yield b"Service Unavailable"
+            return _Stream()
+
+    seen_models = []
+    class FakeHttp:
+        def post(self, url, *, json=None, **_kw):
+            seen_models.append(json["session"]["model"])
+            return PlainText503Response()
+
+    adapter = SimulMTProvider(directory=FakeDirectory(), node_id="legacy", service_id="simulmt")
+    with pytest.raises(LiveVoiceError, match="live_provider_unavailable"):
+        asyncio.run(adapter.create(FakeHttp(), key="", sdp="v=0\r\n", model="hy-simulmt-auto", voice="default"))
+    assert seen_models == ["hy-simulmt-en-zh"]
+
+    class Ok201Response:
+        status = 201
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        @property
+        def content(self):
+            class _Stream:
+                async def iter_chunked(self, _n):
+                    yield json.dumps({"session": {"id": "hy_123456"}, "transport": {"sdp": "v=0\r\n"}}).encode()
+            return _Stream()
+
+    class OkHttp:
+        def post(self, url, *, json=None, **_kw):
+            return Ok201Response()
+
+    created = asyncio.run(adapter.create(OkHttp(), key="", sdp="v=0\r\n", model="hy-simulmt-auto", voice="default"))
+    assert created["effective_model"] == "hy-simulmt-en-zh"
+    assert created["effective_direction"] == "en-zh"
+    assert created["effective_language"] == "zh-CN"

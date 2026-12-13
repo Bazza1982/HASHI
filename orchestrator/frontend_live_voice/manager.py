@@ -3099,6 +3099,34 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
             ).fetchone()
         return bool(active or pending)
 
+    @staticmethod
+    def _apply_effective_provider_metadata(
+        phone_session: dict[str, Any],
+        record: dict[str, Any],
+        provider: Mapping[str, Any],
+    ) -> bool:
+        effective_model = provider.get("effective_model")
+        if not effective_model or effective_model == phone_session.get("model"):
+            return False
+        phone_session["model"] = effective_model
+        if isinstance(record.get("selection"), dict):
+            record["selection"]["model"] = effective_model
+            if provider.get("effective_language"):
+                record["selection"]["language"] = provider["effective_language"]
+        if isinstance(record.get("public"), dict):
+            record["public"]["model"] = effective_model
+            if provider.get("effective_model_label"):
+                record["public"]["model_label"] = provider["effective_model_label"]
+            if provider.get("effective_direction"):
+                record["public"]["direction"] = provider["effective_direction"]
+            if provider.get("effective_language"):
+                eff_lang = provider["effective_language"]
+                record["public"]["language"] = eff_lang
+                record["public"]["language_label"] = (
+                    "中文" if eff_lang == "zh-CN" else ("English" if eff_lang == "en" else "Auto (English ⇄ 中文)")
+                )
+        return True
+
     async def _op_start(self, owner_id: str, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         if self.external_call_busy(owner_id):
             raise LiveVoiceError("live_other_call_active", 409)
@@ -3270,6 +3298,8 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
             raise
         self._remember_provider_availability(phone_session, key)
         provider_id, answer = provider["provider_session_id"], provider["sdp_answer"]
+        if self._apply_effective_provider_metadata(phone_session, phone_record, provider):
+            phone_record_json = json.dumps(phone_record, ensure_ascii=False, separators=(",", ":"))
         self._connection_providers[provider_id] = adapter
         self.audit.record_attempt(
             attempt_id,
@@ -3671,6 +3701,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
             raise LiveVoiceError("live_provider_replacement_failed", 502) from exc
         self._remember_provider_availability(phone_session, key)
         provider_id, answer = provider["provider_session_id"], provider["sdp_answer"]
+        self._apply_effective_provider_metadata(phone_session, config, provider)
         self._connection_providers[provider_id] = adapter
         new_epoch = binding.call_epoch
         current_row = None

@@ -95,26 +95,41 @@ class SimulMTProvider(OpenAILiveProvider):
             refreshed = await self.directory.refresh()
             if node_id in refreshed.errors:
                 raise ComputeServiceError(refreshed.errors[node_id])
-            resolved = refreshed.catalogue.resolve(
-                ComputeReference(node_id, service_id, model),
-                ComputeRequirements(input_modalities=frozenset({"audio"}),
-                    output_modalities=frozenset({"audio", "text"}),
-                    protocols=frozenset({CREATE_PROTOCOL, ATTACH_PROTOCOL}),
-                    locations=frozenset({"local", "lan"})),
+            requirements = ComputeRequirements(
+                input_modalities=frozenset({"audio"}),
+                output_modalities=frozenset({"audio", "text"}),
+                protocols=frozenset({CREATE_PROTOCOL, ATTACH_PROTOCOL}),
+                locations=frozenset({"local", "lan"}),
             )
+            effective_model = model
+            try:
+                resolved = refreshed.catalogue.resolve(
+                    ComputeReference(node_id, service_id, effective_model),
+                    requirements,
+                )
+            except ComputeServiceError:
+                # Backward compatibility: legacy Compute nodes only advertise fixed-direction models.
+                if model != "hy-simulmt-auto":
+                    raise
+                effective_model = "hy-simulmt-en-zh"
+                resolved = refreshed.catalogue.resolve(
+                    ComputeReference(node_id, service_id, effective_model),
+                    requirements,
+                )
         except ComputeServiceError as exc:
             raise LiveVoiceError(exc.code, 503) from exc
         headers = self.directory.client.request_headers(resolved.snapshot.node)
         try:
             async with http.post(resolved.interface_url(CREATE_PROTOCOL),
-                json={"session": {"model": model, "audio": {"output": {"voice": voice}}},
+                json={"session": {"model": effective_model, "audio": {"output": {"voice": voice}}},
                       "transport": {"type": "webrtc", "sdp": sdp}},
                 headers=headers, allow_redirects=False) as response:
-                payload = json.loads(await _response_bytes(response, limit=1048576))
+                raw = await _response_bytes(response, limit=1048576)
                 if response.status not in {200, 201}:
                     if response.status in {429, 503}:
                         raise LiveVoiceError("live_provider_unavailable", response.status)
                     raise LiveVoiceError("live_provider_create_rejected", 502)
+                payload = json.loads(raw)
         except LiveVoiceError:
             raise
         except Exception as exc:
@@ -131,7 +146,16 @@ class SimulMTProvider(OpenAILiveProvider):
         websocket = urlunsplit(("wss" if parsed.scheme == "https" else "ws",
                                parsed.netloc, parsed.path, "", ""))
         self.bindings[session_id] = (websocket, headers, time.monotonic())
-        return {"provider_session_id": session_id, "sdp_answer": answer}
+        from orchestrator.phone_catalog import PHONE_PROVIDERS
+        model_meta = PHONE_PROVIDERS["hy-simulmt"]["models"][effective_model]
+        return {
+            "provider_session_id": session_id,
+            "sdp_answer": answer,
+            "effective_model": effective_model,
+            "effective_direction": model_meta["direction"],
+            "effective_language": model_meta["target_language"],
+            "effective_model_label": model_meta["label"],
+        }
 
     async def attach(self, http, *, key, provider_session_id):
         binding = self.bindings.get(provider_session_id)
