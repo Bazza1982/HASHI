@@ -3270,6 +3270,26 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
             raise
         self._remember_provider_availability(phone_session, key)
         provider_id, answer = provider["provider_session_id"], provider["sdp_answer"]
+        effective_model = provider.get("effective_model")
+        if effective_model and effective_model != phone_session.get("model"):
+            phone_session["model"] = effective_model
+            if isinstance(phone_record.get("selection"), dict):
+                phone_record["selection"]["model"] = effective_model
+                if provider.get("effective_language"):
+                    phone_record["selection"]["language"] = provider["effective_language"]
+            if isinstance(phone_record.get("public"), dict):
+                phone_record["public"]["model"] = effective_model
+                if provider.get("effective_model_label"):
+                    phone_record["public"]["model_label"] = provider["effective_model_label"]
+                if provider.get("effective_direction"):
+                    phone_record["public"]["direction"] = provider["effective_direction"]
+                if provider.get("effective_language"):
+                    eff_lang = provider["effective_language"]
+                    phone_record["public"]["language"] = eff_lang
+                    phone_record["public"]["language_label"] = (
+                        "中文" if eff_lang == "zh-CN" else ("English" if eff_lang == "en" else "Auto (English ⇄ 中文)")
+                    )
+            phone_record_json = json.dumps(phone_record, ensure_ascii=False, sort_keys=True)
         self._connection_providers[provider_id] = adapter
         self.audit.record_attempt(
             attempt_id,
@@ -3671,6 +3691,26 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
             raise LiveVoiceError("live_provider_replacement_failed", 502) from exc
         self._remember_provider_availability(phone_session, key)
         provider_id, answer = provider["provider_session_id"], provider["sdp_answer"]
+        effective_model = provider.get("effective_model")
+        if effective_model and effective_model != phone_session.get("model"):
+            phone_session["model"] = effective_model
+            if isinstance(phone_record.get("selection"), dict):
+                phone_record["selection"]["model"] = effective_model
+                if provider.get("effective_language"):
+                    phone_record["selection"]["language"] = provider["effective_language"]
+            if isinstance(phone_record.get("public"), dict):
+                phone_record["public"]["model"] = effective_model
+                if provider.get("effective_model_label"):
+                    phone_record["public"]["model_label"] = provider["effective_model_label"]
+                if provider.get("effective_direction"):
+                    phone_record["public"]["direction"] = provider["effective_direction"]
+                if provider.get("effective_language"):
+                    eff_lang = provider["effective_language"]
+                    phone_record["public"]["language"] = eff_lang
+                    phone_record["public"]["language_label"] = (
+                        "中文" if eff_lang == "zh-CN" else ("English" if eff_lang == "en" else "Auto (English ⇄ 中文)")
+                    )
+            phone_record_json = json.dumps(phone_record, ensure_ascii=False, sort_keys=True)
         self._connection_providers[provider_id] = adapter
         new_epoch = binding.call_epoch
         current_row = None

@@ -146,7 +146,16 @@ class SimulMTProvider(OpenAILiveProvider):
         websocket = urlunsplit(("wss" if parsed.scheme == "https" else "ws",
                                parsed.netloc, parsed.path, "", ""))
         self.bindings[session_id] = (websocket, headers, time.monotonic())
-        return {"provider_session_id": session_id, "sdp_answer": answer}
+        from orchestrator.phone_catalog import PHONE_PROVIDERS
+        model_meta = PHONE_PROVIDERS["hy-simulmt"]["models"][effective_model]
+        return {
+            "provider_session_id": session_id,
+            "sdp_answer": answer,
+            "effective_model": effective_model,
+            "effective_direction": model_meta["direction"],
+            "effective_language": model_meta["target_language"],
+            "effective_model_label": model_meta["label"],
+        }
 
     async def attach(self, http, *, key, provider_session_id):
         binding = self.bindings.get(provider_session_id)

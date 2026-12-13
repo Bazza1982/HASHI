@@ -121,3 +121,23 @@ def test_simulmt_provider_falls_back_from_auto_on_legacy_node_and_handles_plaint
     with pytest.raises(LiveVoiceError, match="live_provider_unavailable"):
         asyncio.run(adapter.create(FakeHttp(), key="", sdp="v=0\r\n", model="hy-simulmt-auto", voice="default"))
     assert seen_models == ["hy-simulmt-en-zh"]
+
+    class Ok201Response:
+        status = 201
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        @property
+        def content(self):
+            class _Stream:
+                async def iter_chunked(self, _n):
+                    yield json.dumps({"session": {"id": "hy_123456"}, "transport": {"sdp": "v=0\r\n"}}).encode()
+            return _Stream()
+
+    class OkHttp:
+        def post(self, url, *, json=None, **_kw):
+            return Ok201Response()
+
+    created = asyncio.run(adapter.create(OkHttp(), key="", sdp="v=0\r\n", model="hy-simulmt-auto", voice="default"))
+    assert created["effective_model"] == "hy-simulmt-en-zh"
+    assert created["effective_direction"] == "en-zh"
+    assert created["effective_language"] == "zh-CN"
