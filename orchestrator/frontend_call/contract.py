@@ -285,6 +285,12 @@ _STT_LANGUAGE_ALIASES = {
     "jp": "ja",
     "jpn": "ja",
     "zh-cmn": "zh-CN",
+    # Whisper reports full language names instead of codes.
+    "english": "en",
+    "chinese": "zh-CN",
+    "mandarin": "zh-CN",
+    "cantonese": "zh-TW",
+    "japanese": "ja",
 }
 
 

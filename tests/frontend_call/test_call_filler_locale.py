@@ -40,6 +40,11 @@ def test_detect_filler_locale_prefers_the_stt_language_hint():
     assert detect_filler_locale("請講", "en", stt_language="zh-Hant") == "zh-TW"
     # An unknown hint never wins over the transcript's own script evidence.
     assert detect_filler_locale("はい", "en", stt_language="ko") == "ja"
+    # Whisper reports full language names, not codes.
+    assert detect_filler_locale("Hello", "zh-CN", stt_language="english") == "en"
+    assert detect_filler_locale("你好", "en", stt_language="chinese") == "zh-CN"
+    assert detect_filler_locale("你好", "en", stt_language="Mandarin") == "zh-CN"
+    assert detect_filler_locale("你好", "en", stt_language="cantonese") == "zh-TW"
 
 
 async def _start_locale(tmp_path, locale):
@@ -155,6 +160,31 @@ async def test_stt_language_hint_wins_and_undecidable_turns_keep_the_call_locale
         )
         assert fallback["text"] == "嗯，我想想……"
         assert fallback["filler_locale"] == "zh-CN"
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_whisper_full_language_name_selects_the_matching_locale(
+    tmp_path,
+):
+    # Regression (PIT-12): Whisper answers with full language names, so a
+    # "japanese" hint must reach the "ja" filler locale, not fall through to
+    # the CJK script evidence of the zh-CN default.
+    service, _ports, adapters, binding = await _start_locale(tmp_path, "zh-CN")
+    try:
+        await _submit_turn(
+            service, adapters, binding, "東京", "turn-1", 1, language="japanese"
+        )
+        snapshot = await service.invoke(
+            "owner", {**binding, "operation": "snapshot"}
+        )
+        assert snapshot["turn"]["filler_locale"] == "ja"
+        japanese = await service.invoke(
+            "owner", {**binding, "operation": "filler", "slot": 7}
+        )
+        assert japanese["text"] == "そうですねぇ……"
+        assert japanese["filler_locale"] == "ja"
     finally:
         await service.close()
 
