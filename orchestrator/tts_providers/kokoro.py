@@ -58,11 +58,22 @@ class KokoroProvider(BaseTTSProvider):
             "sf.write(wav_path, audio, 24000)\n"
         )
         env = os.environ.copy()
-        python_exe = provider_options.get("python_exe") or "python"
+        python_exe = provider_options.get("python_exe")
+        model_cache = provider_options.get("model_cache")
+        if not python_exe:
+            try:
+                from orchestrator.voice_synthesis_runtime import resolve_tts_python
+                resolved = resolve_tts_python()
+            except Exception:
+                resolved = None
+            if resolved is not None:
+                python_exe = str(resolved)
+                if not model_cache:
+                    model_cache = str(resolved.parent.parent / "model-cache")
+        python_exe = python_exe or "python"
         for inherited in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
             env.pop(inherited, None)
         env["PYTHONNOUSERSITE"] = "1"
-        model_cache = provider_options.get("model_cache")
         if model_cache:
             cache_root = Path(model_cache).expanduser().resolve()
             cache_root.mkdir(parents=True, exist_ok=True)
