@@ -14,6 +14,50 @@ from orchestrator.lifecycle_timing import emit, timed
 main_logger = logging.getLogger("BridgeU.Orchestrator")
 bridge_logger = logging.getLogger("BridgeU.Bridge")
 
+def _hub_managed_startup_enabled() -> bool:
+    """True when this HASHI serves a Hub-managed deployment.
+
+    Hub sets `HASHI_HUB_MANAGED=1` for its guests. Every other deployment --
+    local desktop, private install -- keeps the original blocking startup.
+    """
+    return (os.environ.get("HASHI_HUB_MANAGED") or "").strip() == "1"
+
+
+def _primary_agent_name(agent_names) -> "str | None":
+    """The Agent whose readiness lets the Workbench open."""
+    names = [str(name) for name in agent_names]
+    if not names:
+        return None
+    if "assistant" in names:
+        return "assistant"
+    return names[0]
+
+
+def _deferred_agent_names(agent_names) -> frozenset:
+    """Agents that become ready in the background (empty outside Hub management)."""
+    if not _hub_managed_startup_enabled():
+        return frozenset()
+    primary = _primary_agent_name(agent_names)
+    if primary is None:
+        return frozenset()
+    return frozenset(str(name) for name in agent_names if str(name) != primary)
+
+
+def _note_deferred_agent(task: "asyncio.Task") -> None:
+    """Keep a background Agent failure visible instead of losing it with the task."""
+    try:
+        error = task.exception()
+    except asyncio.CancelledError:
+        return
+    except Exception as exc:  # pragma: no cover - defensive
+        bridge_logger.warning("Deferred Agent startup unavailable: %s", type(exc).__name__)
+        return
+    if error is not None:
+        bridge_logger.warning(
+            "Deferred Agent startup failed: %s: %s", type(error).__name__, error
+        )
+
+
 # Worker startup is dominated by isolated imports and backend I/O.  A limit of
 # two serialized six configured Agents into three avoidable waves.  Eight is a
 # bounded default for larger installations while allowing common 4-8 Agent
@@ -735,6 +779,21 @@ class StartupManager:
                     return
                 _publish_progress(report_stall=True)
 
+        _deferred_agents = _deferred_agent_names(initial_agent_names)
+        _background_agent_starts: list[asyncio.Task] = []
+
+        async def _start_or_defer(agent_name: str):
+            """Start the gating Agent now; the remaining Agents start in the background."""
+            if agent_name in _deferred_agents:
+                deferred = asyncio.create_task(
+                    _start_initial_agent(agent_name),
+                    name=f"boot-deferred-{agent_name}",
+                )
+                _background_agent_starts.append(deferred)
+                deferred.add_done_callback(_note_deferred_agent)
+                return
+            await _start_initial_agent(agent_name)
+
         startup_tasks = []
         if initial_agent_names:
             prepared_generation_task = asyncio.create_task(
@@ -742,7 +801,7 @@ class StartupManager:
                 name="boot-function-generation",
             )
             startup_tasks = [
-                asyncio.create_task(_start_initial_agent(name), name=f"boot-{name}")
+                asyncio.create_task(_start_or_defer(name), name=f"boot-{name}")
                 for name in initial_agent_names
             ]
         progress_heartbeat = asyncio.create_task(
