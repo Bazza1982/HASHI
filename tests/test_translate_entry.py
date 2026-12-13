@@ -22,6 +22,8 @@ def test_translate_selection_is_independent_and_contains_no_agent_context(tmp_pa
     phone.set_language("ja")
     original = phone.state_path.read_bytes()
     translation = TranslateManager(tmp_path)
+    assert translation.get_state()["model"] == "hy-simulmt-auto"
+    assert translation.resolve_live_session()["public"]["direction"] == "auto"
     translation.set_direction("zh-en")
     result = translation.resolve_live_session(
         display_name="PRIVATE_PERSONA",
@@ -39,6 +41,8 @@ def test_translate_selection_is_independent_and_contains_no_agent_context(tmp_pa
     assert phone.get_state()["language"] == "ja"
     translation.set_direction("en-zh")
     assert translation.get_state()["model"] == "hy-simulmt-en-zh"
+    translation.set_direction("auto")
+    assert translation.get_state()["model"] == "hy-simulmt-auto"
     assert phone.state_path != translation.state_path
     frozen = result["selection"]
     restored = translation.resolve_live_session(frozen_selection=frozen)
@@ -46,7 +50,7 @@ def test_translate_selection_is_independent_and_contains_no_agent_context(tmp_pa
     assert restored["public"]["direction"] == "zh-en"
     assert "hy-simulmt" not in dict(phone.provider_options())
     with pytest.raises(ValueError, match="direction"):
-        translation.set_direction("auto")
+        translation.set_direction("fr-en")
 
 
 def test_translate_routes_derive_the_entrypoint_and_reject_client_override():

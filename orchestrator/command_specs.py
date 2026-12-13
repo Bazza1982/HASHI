@@ -168,9 +168,9 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Configure simultaneous interpretation",
         "session",
         guide=CommandGuide(
-            "/translate [status|direction en-zh|zh-en|reset]",
+            "/translate [status|direction auto|en-zh|zh-en|reset]",
             ("status", "menu", "direction", "reset"),
-            example="/translate direction en-zh",
+            example="/translate direction auto",
         ),
     ),
     CommandSpec(
