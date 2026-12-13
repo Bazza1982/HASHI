@@ -101,7 +101,7 @@ class CatalogCallTTS:
         )
 
     @classmethod
-    def voice_route(cls, call, text):
+    def voice_route(cls, call, text, *, source_language=None):
         catalog = call.tts_catalog
         if catalog is None:
             raise CallError("call_tts_catalog_invalid", 503)
@@ -112,7 +112,7 @@ class CatalogCallTTS:
             provider_options=options,
             requested_style=None,
             text=text,
-            source_language=call.locale,
+            source_language=source_language or call.locale,
             presets=catalog.presets,
             profiles=VoiceManager.VOICE_PROFILES,
             provider_profiles=catalog.routing_profiles(),
@@ -128,6 +128,7 @@ class CatalogCallTTS:
         *,
         privacy_level: int,
         request_id: str,
+        source_language: str | None = None,
     ) -> dict:
         catalog = call.tts_catalog
         if catalog is None:
@@ -181,7 +182,9 @@ class CatalogCallTTS:
                     performance_context=context,
                     max_chars=1200,
                     max_retries=0,
-                    source_language=call.locale,
+                    # Fillers may follow the caller's spoken language, which
+                    # can differ from the call (Workbench UI) locale.
+                    source_language=source_language or call.locale,
                     source_surface="call",
                     catalog=catalog,
                     provider_allowed=lambda _service_id, service: (

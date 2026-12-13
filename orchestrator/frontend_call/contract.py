@@ -177,7 +177,14 @@ _FILLERS = {
         "うーん……どうお伝えするのが自然かな。ちょっと考えますね。",
     ),
 }
-_LOCALE_ALIASES = {"zh": "zh-CN", "zh-Hans": "zh-CN", "zh-Hant": "zh-TW"}
+_LOCALE_ALIASES = {
+    "zh": "zh-CN",
+    "zh-Hans": "zh-CN",
+    "zh-Hant": "zh-TW",
+    "zh-HK": "zh-TW",
+    "zh-MO": "zh-TW",
+    "zh-Hant-HK": "zh-TW",
+}
 LEASE_SECONDS = 45
 MAX_CALL_SECONDS = 8 * 3600
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
@@ -253,6 +260,64 @@ def call_locale(value):
 
 def filler_phrases(value):
     return _FILLERS[call_locale(value)]
+
+
+_HIRAGANA_KATAKANA = re.compile(r"[\u3040-\u30ff]")
+_CJK_IDEOGRAPH = re.compile(r"[\u3400-\u9fff\uF900-\uFAFF]")
+_LATIN_WORDS = re.compile(r"[A-Za-z]+")
+# Scripts outside the four filler locales (accented Latin, Greek, Cyrillic,
+# Hebrew, Arabic, Devanagari, Thai, Hangul). Transcription punctuation such
+# as "…" or "。" is deliberately not script evidence.
+_OTHER_SCRIPT = re.compile(
+    r"[\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF\u0590-\u05FF"
+    r"\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F"
+    r"\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]"
+)
+_STT_LANGUAGE_ALIASES = {
+    "en": "en",
+    "zh": "zh-CN",
+    "zh-cn": "zh-CN",
+    "zh-hans": "zh-CN",
+    "zh-tw": "zh-TW",
+    "zh-hant": "zh-TW",
+    "zh-hk": "zh-TW",
+    "ja": "ja",
+    "jp": "ja",
+    "jpn": "ja",
+    "zh-cmn": "zh-CN",
+    # Whisper reports full language names instead of codes.
+    "english": "en",
+    "chinese": "zh-CN",
+    "mandarin": "zh-CN",
+    "cantonese": "zh-TW",
+    "japanese": "ja",
+}
+
+
+def detect_filler_locale(text, fallback_locale, stt_language=None):
+    """Pick the filler locale for one turn: STT language hint first, then the
+    transcript's own script evidence; anything else keeps the call locale."""
+    if isinstance(stt_language, str):
+        tag = stt_language.strip().casefold()
+        hint = _STT_LANGUAGE_ALIASES.get(tag) or _STT_LANGUAGE_ALIASES.get(
+            tag.split("-", 1)[0]
+        )
+        if hint:
+            return hint
+    value = str(text or "")
+    if _HIRAGANA_KATAKANA.search(value):
+        return "ja"
+    if _CJK_IDEOGRAPH.search(value):
+        return (
+            "zh-TW"
+            if call_locale(fallback_locale) == "zh-TW"
+            else "zh-CN"
+        )
+    if _LATIN_WORDS.search(value) and not _OTHER_SCRIPT.search(value):
+        return "en"
+    # Pure digits/punctuation, other scripts, or nothing decisive: keep the
+    # Workbench interface language so mixed-language calls stay predictable.
+    return call_locale(fallback_locale)
 
 
 def validate_body(body):
