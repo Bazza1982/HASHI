@@ -92,6 +92,16 @@ extension is loaded and its authenticated health handshake succeeds. During
 that interval the shared Tool Registry omits browser tools rather than exposing
 calls that cannot execute.
 
+The task is registered for the user who owns the interactive desktop, resolved
+from the console session or the `explorer.exe` owner. Running the installer from
+an elevated or SYSTEM context therefore no longer binds the Worker to SYSTEM,
+which would put it in session 0, isolated from the Chrome session it drives. The
+task starts at logon and a five-minute repetition relaunches it if it exited
+without a failure code, while `-MultipleInstances IgnoreNew` keeps exactly one
+instance. Re-running the installer repairs a task that an earlier install bound
+to the wrong identity: it stops the task, re-registers it for the resolved user,
+and starts it again.
+
 From WSL for Windows Chrome (legacy WSL-backed transport):
 
 ```bash

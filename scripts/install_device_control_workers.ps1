@@ -71,11 +71,56 @@ if (-not $AdvertiseHost) {
 }
 
 $CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$ConsoleUser = $null
+try {
+    $ConsoleUser = [string](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).UserName
+}
+catch { $ConsoleUser = $null }
+$DesktopOwners = @()
+try {
+    $DesktopOwners = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | ForEach-Object {
+        $Owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop
+        if ($Owner -and $Owner.User) {
+            if ($Owner.Domain) { "$($Owner.Domain)\$($Owner.User)" } else { [string]$Owner.User }
+        }
+    } | Where-Object { $_ })
+}
+catch { $DesktopOwners = @() }
+$TaskUser = Resolve-InteractiveTaskUser -CurrentUser $CurrentUser -ConsoleUser $ConsoleUser -DesktopOwners $DesktopOwners
+if ($TaskUser -ne $CurrentUser) {
+    Write-Host "Installing $Kind worker for interactive user $TaskUser (this shell is $CurrentUser)."
+}
 $TaskPrefix = "HASHI-$InstanceId-DeviceControl"
 
 function Quote-TaskArgument {
     param([string]$Value)
     return '"' + $Value.Replace('"', '\"') + '"'
+}
+
+function Test-InteractiveTaskUser {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $Candidate = $Name.Trim()
+    # SYSTEM, the service accounts and machine accounts never own a desktop session.
+    if ($Candidate -match '^(nt authority|nt service|builtin|window manager)\\+') { return $false }
+    if ($Candidate -match '\\+$') { return $false }
+    if ($Candidate -match '\$$') { return $false }
+    return $true
+}
+
+function Resolve-InteractiveTaskUser {
+    param(
+        [string]$CurrentUser,
+        [string]$ConsoleUser,
+        [string[]]$DesktopOwners = @()
+    )
+    # An elevated or SYSTEM install reports the wrong identity, so prefer the user who
+    # actually owns the interactive desktop over whatever launched this script.
+    foreach ($Candidate in @($CurrentUser, $ConsoleUser) + @($DesktopOwners)) {
+        if (Test-InteractiveTaskUser $Candidate) { return $Candidate.Trim() }
+    }
+    throw (("No interactive desktop user could be resolved (current='{0}', console='{1}'). " -f $CurrentUser, $ConsoleUser) +
+        "Run this installer from the signed-in user's session instead of SYSTEM or a service context.")
 }
 
 function Install-CapabilityTask {
@@ -114,9 +159,17 @@ function Install-CapabilityTask {
         -Execute $PythonwExe `
         -Argument $ArgumentLine `
         -WorkingDirectory $CodeRoot
-    $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
+    # Logon start plus a periodic top-up: a worker that exited without a failure code is
+    # relaunched within the repetition interval, while -MultipleInstances IgnoreNew keeps
+    # exactly one instance running.
+    $Trigger = @(
+        (New-ScheduledTaskTrigger -AtLogOn -User $TaskUser)
+        (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+            -RepetitionInterval (New-TimeSpan -Minutes 5) `
+            -RepetitionDuration (New-TimeSpan -Days 3650))
+    )
     $Principal = New-ScheduledTaskPrincipal `
-        -UserId $CurrentUser `
+        -UserId $TaskUser `
         -LogonType Interactive `
         -RunLevel Limited
     $Settings = New-ScheduledTaskSettingsSet `
@@ -129,6 +182,12 @@ function Install-CapabilityTask {
     $TaskName = "$TaskPrefix-$TaskSuffix"
     $ExistingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($null -ne $ExistingTask) {
+        # Re-running the installer must also repair a worker an earlier elevated install
+        # bound to SYSTEM instead of leaving that identity in place.
+        $ExistingUser = [string]$ExistingTask.Principal.UserId
+        if ($ExistingUser -and ($ExistingUser -ne $TaskUser)) {
+            Write-Host ("Repairing {0}: registered user '{1}' -> '{2}'." -f $TaskName, $ExistingUser, $TaskUser)
+        }
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     }
     Register-ScheduledTask `
