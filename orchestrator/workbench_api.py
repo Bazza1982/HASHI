@@ -69,6 +69,7 @@ from orchestrator.agent_overview import build_agent_overview
 from orchestrator.chat_transcript_projection import (
     build_agent_history_projection,
     build_chat_projection,
+    iter_agent_history_projection,
 )
 from orchestrator.capability_broker import CapabilityBrokerError
 from orchestrator.config_json import (
@@ -9762,19 +9763,22 @@ class WorkbenchApiServer:
                 size = 0
                 next_after = page["next_after"]
                 complete = page["complete"]
-                for message in page["messages"]:
-                    result = build_agent_history_projection(self.session_store, messages=[message], owner_id=owner)
-                    for row in result:
-                        row.update(attachment_catalogue.source_identity(
-                            agent_id=message["agent_id"], session_id=message["session_id"],
-                            agent_name=names.get(message["agent_id"])))
-                        encoded_size = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
-                        if size + encoded_size > 2 * 1024 * 1024:
-                            if not projected:
-                                raise ValueError("attachment catalogue item exceeds its limit")
-                            return projected, int(message["catalogue_sequence"]) - 1, False
-                        size += encoded_size
-                        projected.append(row)
+                messages = page["messages"]
+                rows = iter_agent_history_projection(
+                    self.session_store, messages=messages, owner_id=owner,
+                    catalogue_snapshot=True,
+                )
+                for message, row in zip(messages, rows, strict=True):
+                    row.update(attachment_catalogue.source_identity(
+                        agent_id=message["agent_id"], session_id=message["session_id"],
+                        agent_name=names.get(message["agent_id"])))
+                    encoded_size = len(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+                    if size + encoded_size > 2 * 1024 * 1024:
+                        if not projected:
+                            raise ValueError("attachment catalogue item exceeds its limit")
+                        return projected, int(message["catalogue_sequence"]) - 1, False
+                    size += encoded_size
+                    projected.append(row)
                 return projected, next_after, complete
             messages, next_after, complete = await asyncio.to_thread(project)
             return web.json_response({"ok": True, "catalogue_version": 1, "instance_id": instance,
