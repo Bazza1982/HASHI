@@ -130,21 +130,85 @@ def _installation_id(runtime: Any) -> str:
     return str(runtime)[:200] if runtime is not None else ""
 
 
-def _scheduled_task_xml(task_name: str) -> str:
-    """Read one scheduled task definition; an unreadable task is simply unknown."""
-    completed = subprocess.run(
-        ["schtasks", "/query", "/tn", task_name, "/xml"],
-        capture_output=True,
-    )
-    if completed.returncode != 0:
-        return ""
+_TASK_MISSING_MARKERS = (
+    "cannot find the file",
+    "cannot find the task",
+    "the system cannot find",
+    "does not exist",
+    "找不到指定的文件",
+    "系统找不到",
+    "找不到该任务",
+    "不存在",
+)
+
+_TASK_DENIED_MARKERS = (
+    "access is denied",
+    "access denied",
+    "拒绝访问",
+)
+
+
+def _task_failure_message(completed: Any) -> str:
+    """Every readable form of what ``schtasks`` wrote about a failed query."""
+    parts: list[str] = []
+    for stream in (
+        getattr(completed, "stderr", b""),
+        getattr(completed, "stdout", b""),
+    ):
+        raw = stream or b""
+        if not raw:
+            continue
+        for encoding in ("mbcs", "utf-8", "utf-16"):
+            try:
+                decoded = raw.decode(encoding)
+            except (UnicodeDecodeError, LookupError):
+                continue
+            if decoded.strip():
+                parts.append(decoded)
+    return " ".join(parts)
+
+
+def _classify_task_query(completed: Any) -> str:
+    """``ok``, ``missing``, ``denied`` or ``unknown`` for one task query.
+
+    "The installer never registered this name here" is not the same fact as
+    "the task exists and this process may not read it": the first has no task
+    directory to prove, while the second must stay fail-closed.
+    """
+    if getattr(completed, "returncode", 1) == 0:
+        return "ok"
+    message = _task_failure_message(completed).casefold()
+    if any(marker.casefold() in message for marker in _TASK_DENIED_MARKERS):
+        return "denied"
+    if any(marker.casefold() in message for marker in _TASK_MISSING_MARKERS):
+        return "missing"
+    return "unknown"
+
+
+def _scheduled_task_probe(task_name: str) -> tuple[str, str]:
+    """Query one scheduled task, telling 'no such task' from 'not readable'."""
+    try:
+        completed = subprocess.run(
+            ["schtasks", "/query", "/tn", task_name, "/xml"],
+            capture_output=True,
+        )
+    except OSError:
+        return "", "unknown"
+    status = _classify_task_query(completed)
+    if status != "ok":
+        return "", status
     raw = completed.stdout or b""
     for encoding in ("utf-16", "utf-8", "mbcs"):
         try:
-            return raw.decode(encoding)
+            return raw.decode(encoding), "ok"
         except (UnicodeDecodeError, LookupError):
             continue
-    return ""
+    return "", "unknown"
+
+
+def _scheduled_task_xml(task_name: str) -> str:
+    """Read one scheduled task definition; an unreadable task is simply unknown."""
+    return _scheduled_task_probe(task_name)[0]
 
 
 def installer_task_name(instance_id: str | None = None) -> str:
@@ -168,15 +232,26 @@ def login_task_definition(
     instance_id: str | None = None,
     *,
     query: Callable[[str], str] | None = None,
+    probe: Callable[[str], tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Read the boot task the installer registered; an unreadable task is empty."""
+    """Read the boot task the installer registered; an absent one is empty."""
     name = installer_task_name(instance_id)
     if not name:
         return {}
     try:
-        xml = (query or _scheduled_task_xml)(name)
+        if probe is not None:
+            xml, status = probe(name)
+        elif query is not None:
+            xml, status = str(query(name) or ""), "ok"
+        else:
+            xml, status = _scheduled_task_probe(name)
     except Exception:
-        xml = ""
+        xml, status = "", "unknown"
+    if not xml and status == "missing":
+        # The installer never registered this name on this machine, so there is
+        # no task directory that could be proven.  Falling back to the caller's
+        # documented roots is honest; blocking the deployment is not.
+        return {}
     if not xml:
         # The task exists -- the installer registered this name -- but its
         # definition could not be read: access denied, a failed query, empty
@@ -216,6 +291,7 @@ def login_task_runtime_data_root(
     instance_id: str | None = None,
     *,
     query: Callable[[str], str] | None = None,
+    probe: Callable[[str], tuple[str, str]] | None = None,
     definition: dict[str, Any] | None = None,
 ) -> Path | None:
     """Return the ``-RuntimeDataRoot`` the boot task passes to its launcher.
@@ -226,7 +302,7 @@ def login_task_runtime_data_root(
     directory passes or blocks the wrong deployment.
     """
     task = definition if definition is not None else login_task_definition(
-        instance_id, query=query,
+        instance_id, query=query, probe=probe,
     )
     value = _task_argument(str(task.get("task_xml") or ""), "-RuntimeDataRoot")
     return Path(value) if value else None
@@ -287,6 +363,7 @@ def resolve_runtime_data_root(
     instance_id: str | None = None,
     *,
     query: Callable[[str], str] | None = None,
+    probe: Callable[[str], tuple[str, str]] | None = None,
     user_environment: Callable[[], str | None] | None = None,
 ) -> tuple[Path, str, bool]:
     """Pick the directory the boot task resolves runtimes in.
@@ -303,8 +380,9 @@ def resolve_runtime_data_root(
     # A caller that injects a lookup is asking for the task path on any
     # platform; otherwise only Windows has a logon task to read.
     task = (
-        login_task_definition(instance_id, query=query)
-        if (query is not None or sys.platform == "win32") else {}
+        login_task_definition(instance_id, query=query, probe=probe)
+        if (query is not None or probe is not None or sys.platform == "win32")
+        else {}
     )
     if task and task.get("unreadable"):
         raise ColdStartBlocked(

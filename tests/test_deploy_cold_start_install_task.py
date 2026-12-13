@@ -542,3 +542,83 @@ raise SystemExit(release_update.main(sys.argv[3:]))
         assert not child_started.exists()
         assert _git(repo, "rev-parse", "HEAD") == deployed
     assert gate_observations == [(deployed, candidate)]
+
+
+def test_a_never_registered_task_is_not_treated_as_unreadable():
+    """A name the installer never used here is absent, not denied."""
+    from orchestrator import deploy_cold_start as dcs
+
+    definition = dcs.login_task_definition("ghost", probe=lambda name: ("", "missing"))
+
+    assert definition == {}
+
+
+def test_a_never_registered_task_lets_the_gate_fall_back_instead_of_blocking(
+    tmp_path, monkeypatch,
+):
+    """P1: the operator's own root wins when there is no task to prove."""
+    from orchestrator import deploy_cold_start as dcs
+
+    caller = tmp_path / "caller-root"
+    caller.mkdir()
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(caller))
+
+    root, source, conflict = dcs.resolve_runtime_data_root(
+        None, "ghost", probe=lambda name: ("", "missing"),
+    )
+
+    assert root == caller
+    assert source != "login_task"
+    assert conflict is False
+
+
+def test_a_denied_task_stays_fail_closed(tmp_path, monkeypatch):
+    """The same probe must still refuse a task that exists but cannot be read."""
+    from orchestrator import deploy_cold_start as dcs
+
+    caller = tmp_path / "caller-root"
+    caller.mkdir()
+    monkeypatch.setenv("HASHI_DATA_ROOT", str(caller))
+
+    definition = dcs.login_task_definition(
+        "secret", probe=lambda name: ("", "denied"),
+    )
+    assert definition.get("unreadable") is True
+
+    with pytest.raises(dcs.ColdStartBlocked) as caught:
+        dcs.resolve_runtime_data_root(None, "secret", probe=lambda name: ("", "denied"))
+    assert caught.value.code == "cold_start_runtime_root_unknown"
+
+
+@pytest.mark.parametrize(
+    "returncode,stderr,expected",
+    [
+        (1, b"ERROR: The system cannot find the file specified.", "missing"),
+        (1, "错误: 系统找不到指定的文件。".encode("utf-8"), "missing"),
+        (1, b"ERROR: Access is denied.", "denied"),
+        (1, "错误: 拒绝访问。".encode("utf-8"), "denied"),
+        (1, b"ERROR: something else entirely", "unknown"),
+        (0, b"", "ok"),
+    ],
+    ids=["missing-en", "missing-zh", "denied-en", "denied-zh", "unknown", "ok"],
+)
+def test_the_task_query_tells_missing_from_denied(returncode, stderr, expected):
+    """Localised ``schtasks`` wording must land on the same two answers."""
+    from types import SimpleNamespace
+
+    from orchestrator import deploy_cold_start as dcs
+
+    completed = SimpleNamespace(returncode=returncode, stdout=b"", stderr=stderr)
+
+    assert dcs._classify_task_query(completed) == expected
+
+
+def test_an_unknown_query_failure_stays_unreadable():
+    """Anything we cannot classify keeps the old fail-closed answer."""
+    from orchestrator import deploy_cold_start as dcs
+
+    definition = dcs.login_task_definition(
+        "weird", probe=lambda name: ("", "unknown"),
+    )
+
+    assert definition.get("unreadable") is True
