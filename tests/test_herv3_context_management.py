@@ -1420,3 +1420,64 @@ async def test_local_tool_loop_limit_refuses_tool_dispatch_on_wrapup_round(tmp_p
     assert "tools" not in seen_payloads[2]
     # Round 3 returned tool_calls despite tools being removed, and execution refused dispatch.
     assert len(dispatched_batches) == 2
+
+
+@pytest.mark.asyncio
+async def test_hli_prepare_payload_capacity_rebuilds_from_compacted_history_on_retry(tmp_path, monkeypatch):
+    """PIT-10: After LLM Compact succeeds, retrying the same payload rebuilds from compacted history without re-running Compact."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    calls: list[dict] = []
+
+    class FakeCoordinator:
+        async def compact(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(changed=True)
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    hli.config._hashi_runtime = SimpleNamespace(
+        _context_compaction_coordinator=FakeCoordinator(),
+        managed_history_text=lambda: "compact capsule.",
+    )
+    cap = SimpleNamespace(usable_input_tokens=1_000, provider="hli-api", model="qwen4-35b-a3b-q8-0")
+    monkeypatch.setattr(hli, "capacity_profile_for", lambda _model: cap)
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract.\n\n## Managed History\n" + ("raw " * 5_000)},
+            {"role": "user", "content": "Current single-turn question."},
+        ],
+    }
+    compacted_payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract.\n\n## Managed History\ncompact capsule."},
+            {"role": "user", "content": "Current single-turn question."},
+        ],
+    }
+    monkeypatch.setattr(hli, "_rebuild_payload_after_compact", lambda _p, _rt: dict(compacted_payload))
+
+    with patch("orchestrator.context_compaction.coordinator_for", return_value=FakeCoordinator()):
+        first = await hli._prepare_payload_capacity(
+            payload, request_id="req-compact-retry", provider_calls=[],
+        )
+        second = await hli._prepare_payload_capacity(
+            payload, request_id="req-compact-retry", provider_calls=[],
+        )
+
+    assert len(calls) == 1
+    assert first is not None and "compact capsule." in first["messages"][0]["content"]
+    assert second is not None and "compact capsule." in second["messages"][0]["content"]

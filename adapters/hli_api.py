@@ -602,6 +602,13 @@ class HLIAdapter(OpenAICompatibleAdapter):
         )
         runtime = getattr(self.config, "_hashi_runtime", None)
         rebuilt: Mapping[str, Any] | None = None
+        if runtime is not None and already_compacted:
+            rebuilt = self._rebuild_payload_after_compact(payload, runtime)
+            if rebuilt is not None:
+                rebuilt_est = _hli_native_estimate(self._payload_serialization(rebuilt))
+                if rebuilt_est <= capacity.usable_input_tokens:
+                    return rebuilt
+                rebuilt = None
         if runtime is not None and not already_compacted:
             try:
                 from orchestrator.context_compaction import (
