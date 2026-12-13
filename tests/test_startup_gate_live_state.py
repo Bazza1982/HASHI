@@ -60,3 +60,12 @@ def test_a_deferred_agent_never_gates_the_wait():
 def test_the_gate_asks_for_states_by_name():
     source = Path(bn.__file__).read_text(encoding="utf-8")
     assert "for name in gate_agents if name in boot_state" in source
+
+
+def test_a_failed_gating_agent_counts_as_completed():
+    """The non-managed repro: assistant fails, support comes online."""
+    boot = {"assistant": "failed", "support": "online"}
+    names = ("assistant", "support")
+    ready, failed = sm._gating_counts(boot, names)
+    assert (ready, failed) == (1, 1)
+    assert ready + failed == len(names)
