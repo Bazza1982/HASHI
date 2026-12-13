@@ -4,10 +4,11 @@ import asyncio
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.modules.setdefault("edge_tts", SimpleNamespace())
 
@@ -19,6 +20,7 @@ from orchestrator.browser_mode import (
     get_browser_menu_text,
     get_browser_status_text,
 )
+from orchestrator.browser_readiness import BrowserReadiness
 from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
 
 
@@ -43,8 +45,13 @@ class _FakeUpdate:
 class _BrowserRuntime:
     def __init__(self):
         self.config = SimpleNamespace(active_backend="codex-cli")
-        self.global_config = SimpleNamespace(secrets_path=None)
-        self.backend_manager = SimpleNamespace(secrets={"brave_api_key": "test-key"})
+        self.global_config = SimpleNamespace(secrets_path=None, instance_id="MSI")
+        self.backend_manager = SimpleNamespace(
+            secrets={"brave_api_key": "test-key"}, current_backend=SimpleNamespace(cmd_base="codex")
+        )
+        self.orchestrator = SimpleNamespace(
+            refresh_capability_status=AsyncMock(return_value={"instance_id": "MSI", "capabilities": []})
+        )
         self.secrets = self.backend_manager.secrets
         self.logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
         self.enqueued: list[dict] = []
@@ -71,11 +78,27 @@ class _BrowserRuntime:
 
 
 class BrowserModeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        for target, value in {
+            "tools.browser.probe_standalone_headless": None,
+            "orchestrator.browser_readiness._probe_command": (0, "--search   Enable live web search"),
+            "tools.builtins.execute_web_search": "Search results for: Brave Search",
+        }.items():
+            fake = patch(target, new_callable=AsyncMock, return_value=value)
+            self.addCleanup(fake.stop)
+            mocked = fake.start()
+            if target.endswith("execute_web_search"):
+                self.brave = mocked
+            elif target.endswith("probe_standalone_headless"):
+                self.headless = mocked
+            else:
+                self.native = mocked
+
     def test_menu_and_examples_text(self):
         menu = get_browser_menu_text()
         self.assertIn("/browser &lt;1-4&gt; &lt;task&gt;", menu)
         self.assertIn("<b>BROWSER ROUTES</b>", menu)
-        self.assertIn("🟢 <b>1 · HEADLESS</b> · available", menu)
+        self.assertIn("🟡 <b>1 · HEADLESS</b> · not checked", menu)
         self.assertIn("🟡 <b>3 · SEARCH</b>", menu)
         self.assertIn("🟡 <b>4 · LOGGED-IN</b>", menu)
         self.assertIn("confirmed online", menu)
@@ -90,19 +113,21 @@ class BrowserModeTests(unittest.IsolatedAsyncioTestCase):
     def test_status_text_labels_backend_and_keys(self):
         text = get_browser_status_text(
             active_backend="codex-cli",
-            brave_configured=True,
-            extension_bridge_configured=False,
+            readiness={
+                "2": BrowserReadiness(True),
+                "3": BrowserReadiness(True),
+                "4": BrowserReadiness(False, "registration_missing"),
+            },
         )
         self.assertIn("available", text)
         self.assertIn("🟢 <b>2 · NATIVE</b>", text)
         self.assertIn("🟢 <b>3 · SEARCH</b>", text)
         self.assertIn("🔴 <b>4 · LOGGED-IN</b>", text)
-        self.assertIn("configured", text)
-        self.assertIn("extension bridge unavailable", text)
+        self.assertIn("HASHI extension", text)
 
     def test_status_text_uses_yellow_for_unknowns(self):
         text = get_browser_status_text()
-        self.assertIn("🟢 <b>1 · HEADLESS</b> · available", text)
+        self.assertIn("🟡 <b>1 · HEADLESS</b> · not checked", text)
         self.assertIn("🟡 <b>2 · NATIVE</b>", text)
         self.assertIn("🟡 <b>3 · SEARCH</b> · not checked", text)
         self.assertIn("🟡 <b>4 · LOGGED-IN</b> · not checked", text)
@@ -126,7 +151,7 @@ class BrowserModeTests(unittest.IsolatedAsyncioTestCase):
 
         await runtime.cmd_browser(update, SimpleNamespace(args=["status"]))
         self.assertIn("<b>BROWSER ROUTES</b>", update.message.replies[-1])
-        self.assertIn("🟢 <b>3 · SEARCH</b> · configured", update.message.replies[-1])
+        self.assertIn("🟢 <b>3 · SEARCH</b> · available", update.message.replies[-1])
         self.assertEqual(update.message.reply_kwargs[-1].get("parse_mode"), "HTML")
 
         await runtime.cmd_browser(
@@ -139,18 +164,73 @@ class BrowserModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Find recent CSR sources", runtime.enqueued[0]["prompt"])
         self.assertTrue(runtime.enqueued[0]["habit_learning_eligible"])
 
-    async def test_command_status_uses_cross_platform_bridge_healthcheck(self):
+    async def test_configured_but_unavailable_routes_are_red_and_do_not_enqueue(self):
         runtime = _BrowserRuntime()
         update = _FakeUpdate()
+        self.headless.side_effect = OSError("missing Chromium")
+        self.native.return_value = (0, "CLI help without native search")
+        self.brave.return_value = "Brave Search error: 401"
 
-        with patch(
-            "tools.browser_extension_bridge.healthcheck",
-            return_value={"connected": True, "endpoint": r"\\.\pipe\hashi-browser-bridge"},
-        ) as bridge_healthcheck:
+        await runtime.cmd_browser(update, SimpleNamespace(args=["status"]))
+        for route in ("1", "2", "3"):
+            self.assertIn(f"🔴 <b>{route} ·", update.message.replies[-1])
+            await runtime.cmd_browser(update, SimpleNamespace(args=[route, "do the task"]))
+            self.assertTrue(update.message.replies[-1].startswith("⚠️"))
             await runtime.cmd_browser(update, SimpleNamespace(args=["status"]))
+        self.assertEqual(runtime.enqueued, [])
 
-        bridge_healthcheck.assert_called_once_with(timeout_s=2.0)
-        self.assertIn("extension bridge connected", update.message.replies[-1])
+    async def test_native_search_flag_does_not_hide_missing_login(self):
+        runtime = _BrowserRuntime()
+        update = _FakeUpdate()
+        self.native.side_effect = [(0, "--search"), (1, "Not logged in")]
+        await runtime.cmd_browser(update, SimpleNamespace(args=["2", "Find", "news"]))
+        self.assertIn("CLI", update.message.replies[-1])
+        self.assertEqual(runtime.enqueued, [])
+        self.native.assert_any_await("codex", "login", "status")
+
+    async def test_extension_requires_a_live_same_instance_extension_registration(self):
+        runtime = _BrowserRuntime()
+        update = _FakeUpdate()
+        chrome = {
+            "capability_kind": "browser_control", "provider_id": "extension",
+            "browser_id": "chrome", "browser_name": "Chrome",
+            "expires_at": time.time() + 60, "supported_actions": ["get_text"],
+        }
+        live = runtime.orchestrator.refresh_capability_status
+        bad = [
+            {"instance_id": "other", "capabilities": [chrome]},
+            {"instance_id": "MSI", "capabilities": [
+                {**chrome, "expires_at": time.time() - 1},
+                {**chrome, "provider_id": "embedded"},
+                {**chrome, "instance_id": "other"},
+                {**chrome, "supported_actions": ["screenshot"]},
+                {key: value for key, value in chrome.items() if key != "expires_at"},
+            ]},
+        ]
+        with patch("orchestrator.browser_readiness._warm_extension_worker",
+                   new_callable=AsyncMock) as warm:
+            for status in bad:
+                live.return_value = status
+                await runtime.cmd_browser(update, SimpleNamespace(args=["status"]))
+                self.assertIn("🔴 <b>4 · LOGGED-IN</b>", update.message.replies[-1])
+            warm.assert_not_awaited()
+            live.side_effect = [bad[1], {"instance_id": "MSI", "capabilities": [chrome]}]
+            warm.return_value = "worker_started"
+            await runtime.cmd_browser(update, SimpleNamespace(args=["4", "Open", "my", "library"]))
+            warm.assert_awaited_once_with("MSI")
+            self.assertEqual([item["source"] for item in runtime.enqueued], ["browser:extension"])
+            self.assertIn("Open my library", runtime.enqueued[0]["prompt"])
+
+    async def test_extension_failed_recovery_reports_next_step_without_dispatch(self):
+        runtime = _BrowserRuntime()
+        update = _FakeUpdate()
+        with patch("orchestrator.browser_readiness._warm_extension_worker",
+                   new_callable=AsyncMock, return_value="recovery_unavailable") as warm:
+            await runtime.cmd_browser(update, SimpleNamespace(args=["4", "Open", "my", "library"]))
+        warm.assert_awaited_once_with("MSI")
+        self.assertIn("Could not start a single matching Browser Worker", update.message.replies[-1])
+        self.assertIn("try again", update.message.replies[-1])
+        self.assertEqual(runtime.enqueued, [])
 
     async def test_runtime_enqueue_preserves_browser_habit_eligibility(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -202,7 +282,7 @@ class BrowserModeTests(unittest.IsolatedAsyncioTestCase):
         update = _FakeUpdate()
         await runtime.cmd_browser(update, SimpleNamespace(args=[]))
         self.assertIn("<b>BROWSER ROUTES</b>", update.message.replies[-1])
-        self.assertIn("🟢 <b>3 · SEARCH</b> · configured", update.message.replies[-1])
+        self.assertIn("🟢 <b>3 · SEARCH</b> · available", update.message.replies[-1])
         self.assertEqual(update.message.reply_kwargs[-1].get("parse_mode"), "HTML")
 
     async def test_command_status_refreshes_secrets_from_disk(self):
@@ -217,7 +297,7 @@ class BrowserModeTests(unittest.IsolatedAsyncioTestCase):
 
             await runtime.cmd_browser(update, SimpleNamespace(args=["status"]))
 
-        self.assertIn("🟢 <b>3 · SEARCH</b> · configured", update.message.replies[-1])
+        self.assertIn("🟢 <b>3 · SEARCH</b> · available", update.message.replies[-1])
         self.assertEqual(runtime.backend_manager.secrets.get("brave_api_key"), "new-key")
 
     def test_supported_commands_include_browser(self):

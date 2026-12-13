@@ -56,6 +56,8 @@ from orchestrator import (
 from orchestrator import ui_language
 from orchestrator import runtime_background_status
 from orchestrator.browser_mode import (
+    BROWSER_ROUTES,
+    browser_readiness_text,
     build_browser_task_prompt,
     get_browser_examples_text,
     get_browser_status_text,
@@ -7180,62 +7182,26 @@ class FlexibleAgentRuntime:
     async def cmd_browser(self, update, context):
         if not self._is_authorized_user(update.effective_user.id):
             return
-        async def reply_browser_status():
-            connected_browsers = []
-            secrets = getattr(self.backend_manager, "secrets", {}) or {}
-            secrets_path = getattr(getattr(self, "global_config", None), "secrets_path", None)
-            if secrets_path:
-                try:
-                    with open(secrets_path, "r", encoding="utf-8-sig") as f:
-                        latest_secrets = json.load(f)
-                    if isinstance(latest_secrets, dict):
-                        secrets = latest_secrets
-                        self.secrets = latest_secrets
-                        if hasattr(self.backend_manager, "secrets"):
-                            self.backend_manager.secrets = latest_secrets
-                except Exception as e:
-                    self.logger.warning("Failed to refresh secrets for /browser status: %s", e)
-            active_backend = getattr(self.config, "active_backend", None)
-            capability_reader = getattr(
-                getattr(self, "orchestrator", None),
-                "refresh_capability_status",
-                None,
-            )
-            if callable(capability_reader):
-                try:
-                    capability_status = await capability_reader()
-                    extension_bridge_configured = any(
-                        isinstance(item, dict)
-                        and item.get("capability_kind") == "browser_control"
-                        for item in capability_status.get("capabilities") or []
-                    )
-                    connected_browsers = [
-                        item for item in capability_status.get("capabilities") or []
-                        if isinstance(item, dict)
-                        and item.get("capability_kind") == "browser_control"
-                    ]
-                except Exception as e:
-                    self.logger.warning(
-                        "Failed to refresh Browser Control capability status: %s",
-                        e,
-                    )
-                    extension_bridge_configured = False
-            else:
-                try:
-                    from tools.browser_extension_bridge import healthcheck as browser_bridge_healthcheck
+        from orchestrator.browser_readiness import check_browser_route
 
-                    bridge_health = await asyncio.to_thread(browser_bridge_healthcheck, timeout_s=2.0)
-                    extension_bridge_configured = bool(bridge_health.get("connected"))
-                except Exception as e:
-                    self.logger.warning("Failed to probe browser extension bridge for /browser status: %s", e)
-                    extension_bridge_configured = False
+        secrets_path = getattr(getattr(self, "global_config", None), "secrets_path", None)
+        if secrets_path:
+            try:
+                with open(secrets_path, "r", encoding="utf-8-sig") as f:
+                    latest_secrets = json.load(f)
+                if isinstance(latest_secrets, dict):
+                    self.secrets = latest_secrets
+                    self.backend_manager.secrets = latest_secrets
+            except (OSError, ValueError) as exc:
+                self.logger.warning("Could not refresh /browser settings (%s)", type(exc).__name__)
+
+        async def reply_browser_status():
+            results = await asyncio.gather(*(check_browser_route(self, route) for route in BROWSER_ROUTES))
             await self._reply_text(
                 update,
                 get_browser_status_text(
-                    active_backend=active_backend,
-                    brave_configured=bool(secrets.get("brave_api_key")),
-                    extension_bridge_configured=extension_bridge_configured,
-                    connected_browsers=connected_browsers,
+                    active_backend=getattr(self.config, "active_backend", None),
+                    readiness=dict(zip(BROWSER_ROUTES, results, strict=True)),
                 ),
                 parse_mode="HTML",
             )
@@ -7254,6 +7220,13 @@ class FlexibleAgentRuntime:
             prompt, source, summary = build_browser_task_prompt(sub, task)
         except ValueError:
             await reply_browser_status()
+            return
+
+        readiness = await check_browser_route(self, sub, recover=sub == "4")
+        if not readiness.ready:
+            await self._reply_text(
+                update, f"⚠️ {browser_readiness_text(readiness)}", parse_mode="HTML",
+            )
             return
 
         await self._reply_text(

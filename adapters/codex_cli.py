@@ -821,6 +821,9 @@ class CodexCLIAdapter(BaseBackend):
                 add_dir_flags.extend(["--add-dir", str(directory)])
             cmd = [self.cmd_base, "exec", *add_dir_flags] + base_flags
 
+        audit = getattr(getattr(self, "tool_registry", None), "audit_context", None) or {}
+        if audit.get("request_source") == "browser:native-cli" and not descriptor:
+            cmd.insert(1, "--search")
         cmd += ["--", prompt_arg]
         return cmd
 

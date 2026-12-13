@@ -141,6 +141,84 @@ async def test_codex_catalogue_keeps_browser_from_worker_topology(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_existing_extension_mcp_run_refreshes_only_its_live_tools(tmp_path):
+    from queue import Queue
+
+    from tools.gateway.mcp_stdio import ToolGateway, serve
+    from tools.gateway.owner_proxy import read_owner_tool_catalogue
+
+    class ReconnectingWorker(_Facade):
+        live = False
+
+        def capability_status(self):
+            return {"instance_id": "HASHI4", "capabilities": []}
+
+        async def refresh_capability_status(self):
+            status = super().capability_status() if self.live else self.capability_status()
+            return {**status, "leases": []}
+
+    facade = ReconnectingWorker()
+    config = SimpleNamespace(instance_id="HASHI4", project_root=Path(__file__).resolve().parents[1],
+                             bridge_home=tmp_path, secrets_path=tmp_path / "secret.json")
+    audit = {**_pao_audit(tmp_path, facade), "global_config": config,
+             "request_source": "browser:extension"}
+    registry = _registry(tmp_path, audit)
+    adapter = SimpleNamespace(tool_registry=registry,
+                              config=SimpleNamespace(workspace_dir=tmp_path), global_config=config)
+    invocation = prepare_hashi_mcp(adapter, backend="codex-cli")
+    try:
+        context = load_gateway_context(Path(invocation["context_path"]))
+        gateway = ToolGateway(context)
+        assert gateway.live_browser_catalogue
+        incoming, outgoing = Queue(), Queue()
+
+        class Stdin:
+            def readline(self):
+                return incoming.get(timeout=8)
+
+        class Stdout:
+            def write(self, line):
+                outgoing.put(json.loads(line))
+
+            def flush(self):
+                pass
+
+        async def receive():
+            return await asyncio.to_thread(outgoing.get, True, 7)
+
+        def send(request_id, method):
+            incoming.put(json.dumps({"id": request_id, "method": method}).encode() + b"\n")
+
+        service = asyncio.create_task(serve(Path(invocation["context_path"]), Stdin(), Stdout()))
+        try:
+            send(1, "initialize")
+            assert (await receive())["result"]["capabilities"]["tools"]["listChanged"]
+            send(2, "tools/list")
+            assert (await receive())["result"]["tools"] == []
+            facade.live = True
+            assert (await receive())["method"] == "notifications/tools/list_changed"
+            send(3, "tools/list")
+            tools = (await receive())["result"]["tools"]
+            assert [tool["name"] for tool in tools] == ["browser_get_text"]
+        finally:
+            incoming.put(b"")
+            await service
+
+        assert await gateway.refresh_browser_catalogue()
+        assert not await gateway.refresh_browser_catalogue()
+        assert facade.calls == []
+        descriptor = context.audit["tool_gateway_proxy"]
+        assert await read_owner_tool_catalogue({**descriptor, "token": "wrong-token"}) is None
+        invocation.close()
+        assert await gateway.refresh_browser_catalogue()
+        assert gateway.tool_definitions() == []
+        assert facade.calls == []
+    finally:
+        invocation.close()
+        await asyncio.to_thread(adapter._browser_gateway_proxy.close)
+
+
+@pytest.mark.asyncio
 async def test_live_status_read_keeps_worker_catalogue_on_topology():
     from unittest.mock import AsyncMock
 
