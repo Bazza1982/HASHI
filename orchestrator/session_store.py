@@ -5803,7 +5803,7 @@ class SessionStore:
             ).fetchone()
             existing = connection.execute(
                 """SELECT * FROM messages WHERE message_id=? AND session_id=?
-                   AND role='assistant' AND source='live-phone' AND run_id IS NULL
+                   AND role='assistant' AND source IN ('live-phone', 'live-translate') AND run_id IS NULL
                    AND history_eligible=0 AND visibility='visible' AND author_id=?""",
                 (message_id, str(session_id), str(agent_id).lower()),
             ).fetchone()
