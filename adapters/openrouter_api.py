@@ -2146,6 +2146,13 @@ def _tool_call_meta_by_id(messages: list[dict[str, Any]]) -> dict[str, tuple[str
 # This is an adjustable performance/cost/quality target, NOT a hard capability
 # limit; raise or lower based on observed latency, cache hit rate, and quality.
 DEFAULT_WORKING_CONTEXT_TARGET_TOKENS = 300_000
+# Local models (e.g. 262k llama.cpp / HLI) suffer sharply increasing prefill
+# latency well before their hard window limit. Keep their intra-turn working
+# context in a responsive band while leaving cloud models untouched.
+DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS = 96_000
+LOCAL_MAX_TOOL_LOOPS = 120
+LOCAL_SHELL_STREAK_NUDGE_THRESHOLD = 6
+_LOCAL_EDIT_TOOL_NAMES = frozenset({"text_replace", "file_write", "file_manage"})
 _DEFAULT_CLOUD_CONTEXT_WINDOW_TOKENS = 128_000
 _DEFAULT_LOCAL_CONTEXT_WINDOW_TOKENS = 32_768
 _HIGH_WATERMARK_RATIO = 0.85
@@ -2681,8 +2688,24 @@ class OpenRouterAdapter(BaseBackend):
         caps = getattr(module, "HASHI_COMPACTION_CAPABILITIES", None)
         return isinstance(caps, Mapping) and bool(caps.get("local_or_slow"))
 
+    def _working_context_target_cap_tokens(self) -> int:
+        configured = int(
+            getattr(
+                self,
+                "WORKING_CONTEXT_TARGET_TOKENS",
+                DEFAULT_WORKING_CONTEXT_TARGET_TOKENS,
+            )
+        )
+        if (
+            self._is_local_context_adapter()
+            and configured == DEFAULT_WORKING_CONTEXT_TARGET_TOKENS
+        ):
+            return DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS
+        return configured
+
     def _resolve_intra_turn_context_budget(self) -> IntraTurnContextBudget:
         """Resolve serving context window and watermarks from existing adapter profiles."""
+        working_cap = self._working_context_target_cap_tokens()
         # 1. Native Ollama capacity resolver (handles ollama_num_ctx / live slot).
         native_enabled = getattr(self, "_native_context_enabled", None)
         native_cap = getattr(self, "_native_capacity", None)
@@ -2693,13 +2716,7 @@ class OpenRouterAdapter(BaseBackend):
                     return build_intra_turn_context_budget(
                         context_window_tokens=int(cap.context_window_tokens),
                         usable_input_tokens=int(cap.usable_input_tokens),
-                        working_target_cap_tokens=int(
-                            getattr(
-                                self,
-                                "WORKING_CONTEXT_TARGET_TOKENS",
-                                DEFAULT_WORKING_CONTEXT_TARGET_TOKENS,
-                            )
-                        ),
+                        working_target_cap_tokens=working_cap,
                         provenance=str(getattr(cap, "provenance", "ollama_native")),
                     )
             except Exception:
@@ -2734,13 +2751,6 @@ class OpenRouterAdapter(BaseBackend):
         except Exception:
             profile = None
 
-        working_cap = int(
-            getattr(
-                self,
-                "WORKING_CONTEXT_TARGET_TOKENS",
-                DEFAULT_WORKING_CONTEXT_TARGET_TOKENS,
-            )
-        )
         if profile is not None:
             return build_intra_turn_context_budget(
                 context_window_tokens=int(profile.context_window_tokens),
@@ -5867,6 +5877,9 @@ class OpenRouterAdapter(BaseBackend):
                 if continuation_messages is not None
                 else "none"
             )
+            is_local_context_adapter = self._is_local_context_adapter()
+            local_shell_streak = 0
+            local_loop_limit_reached = False
             for loop_idx in count():
                 provider_call_retry_count = 0
                 next_provider_recovery_kind = initial_provider_recovery_kind
@@ -5882,7 +5895,8 @@ class OpenRouterAdapter(BaseBackend):
                         ),
                         audio_output=audio_output,
                         allow_tools=bool(
-                            audio_output is None or audio_output.get("tools")
+                            (audio_output is None or audio_output.get("tools"))
+                            and not local_loop_limit_reached
                         ),
                     )
                     payload = await self._protect_outbound_payload(
@@ -6807,6 +6821,50 @@ class OpenRouterAdapter(BaseBackend):
                     request_id=request_id,
                     loop_idx=loop_idx,
                 )
+                if is_local_context_adapter:
+                    round_tool_names = {
+                        str((call.get("function") or {}).get("name") or "")
+                        for call in result.tool_calls
+                        if isinstance(call, Mapping)
+                    }
+                    if round_tool_names & _LOCAL_EDIT_TOOL_NAMES:
+                        local_shell_streak = 0
+                    elif round_tool_names == {"shell"}:
+                        local_shell_streak += 1
+                    else:
+                        local_shell_streak = 0
+                    if loop_idx + 1 >= LOCAL_MAX_TOOL_LOOPS:
+                        local_loop_limit_reached = True
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "[Runtime guard] Local model tool-loop budget "
+                                    f"({LOCAL_MAX_TOOL_LOOPS} rounds) reached. Stop calling "
+                                    "tools and report your exact completed work, current "
+                                    "commits/files, and any remaining blocker concisely."
+                                ),
+                            }
+                        )
+                        self.logger.warning(
+                            "Local model tool-loop limit reached (%d rounds) for request_id=%s; closing tools for wrap-up.",
+                            loop_idx + 1,
+                            request_id,
+                        )
+                    elif local_shell_streak >= LOCAL_SHELL_STREAK_NUDGE_THRESHOLD:
+                        local_shell_streak = 0
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "[Runtime guard] You have run "
+                                    f"{LOCAL_SHELL_STREAK_NUDGE_THRESHOLD} consecutive shell "
+                                    "commands without editing any file. Pause, re-read the "
+                                    "exact failing code lines, identify the root cause, and "
+                                    "make a targeted edit—or stop and report the exact blocker."
+                                ),
+                            }
+                        )
                 self._observe_provider_context(
                     boundary="completed_tool_batch",
                     messages=messages,

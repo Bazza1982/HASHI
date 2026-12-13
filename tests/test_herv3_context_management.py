@@ -1107,3 +1107,145 @@ def test_deepseek_adapter_preserves_reasoning_content_during_intra_turn_compacti
     for msg in messages:
         if msg.get("role") == "assistant":
             assert msg.get("reasoning_content"), "DeepSeek reasoning_content must be preserved"
+
+
+def test_local_hli_262k_uses_responsive_working_context_target(tmp_path):
+    """262k local HLI models compact at ~81.6k instead of letting prefill crawl to 208k."""
+    from adapters.openrouter_api import DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    key = _hli_endpoint_key(hli._endpoint, "qwen4-35b-a3b-q8-0")
+    HLI_CAPACITY_PROFILES[key] = {
+        "context_window_tokens": 262_144,
+        "response_headroom_tokens": 16_384,
+        "capacity_provenance": "test_262k_hli",
+    }
+    try:
+        budget = hli._resolve_intra_turn_context_budget()
+    finally:
+        HLI_CAPACITY_PROFILES.pop(key, None)
+
+    assert budget.context_window_tokens == 262_144
+    assert budget.working_input_target_tokens == DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS
+    assert budget.high_watermark_tokens == int(DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS * 0.85)
+    assert budget.low_watermark_tokens == int(DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS * 0.55)
+
+
+def test_hli_deterministic_preflight_trim_drops_oldest_turns_when_over_budget():
+    """Oversized multi-turn history is deterministically trimmed while keeping system + current turn."""
+    from adapters.hli_api import (
+        _HLI_OMITTED_HISTORY_MARKER,
+        _trim_local_payload_to_budget,
+    )
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract."},
+            {"role": "user", "content": "Old turn 1 " + ("a" * 4_000)},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "old_call_1",
+                        "type": "function",
+                        "function": {"name": "file_read", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "old_call_1", "content": "r" * 4_000},
+            {"role": "assistant", "content": "Old answer 1 " + ("b" * 2_000)},
+            {"role": "user", "content": "Old turn 2 " + ("c" * 4_000)},
+            {"role": "assistant", "content": "Old answer 2 " + ("d" * 2_000)},
+            {"role": "user", "content": "Current active task: fix filler locale."},
+        ],
+    }
+
+    def estimate_fn(p):
+        return len(json.dumps(p, ensure_ascii=False)) // 4
+
+    trimmed = _trim_local_payload_to_budget(
+        payload,
+        usable_input_tokens=1_200,
+        estimate_fn=estimate_fn,
+    )
+    assert trimmed is not None
+    msgs = trimmed["messages"]
+    assert msgs[0] == {"role": "system", "content": "System contract."}
+    assert any(
+        m.get("role") == "system" and _HLI_OMITTED_HISTORY_MARKER in str(m.get("content", ""))
+        for m in msgs
+    )
+    assert msgs[-1] == {"role": "user", "content": "Current active task: fix filler locale."}
+    # Never leaves an orphaned tool message without its assistant tool_call.
+    tool_ids = {m.get("tool_call_id") for m in msgs if m.get("role") == "tool"}
+    declared_ids = {
+        tc.get("id")
+        for m in msgs
+        if m.get("role") == "assistant"
+        for tc in (m.get("tool_calls") or [])
+    }
+    assert tool_ids.issubset(declared_ids)
+    assert estimate_fn(trimmed) <= 1_200
+
+
+@pytest.mark.asyncio
+async def test_hli_prepare_payload_capacity_falls_back_to_deterministic_trim(tmp_path, monkeypatch):
+    """When HLI runtime/compact is absent or fails on oversized multi-turn history, trim still protects llama.cpp."""
+    from types import SimpleNamespace
+    from adapters.hli_api import _HLI_OMITTED_HISTORY_MARKER
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract."},
+            {"role": "user", "content": "Old task " + ("x" * 10_000)},
+            {"role": "assistant", "content": "Old reply " + ("y" * 10_000)},
+            {"role": "user", "content": "Fresh task."},
+        ],
+    }
+    hli.config._hashi_runtime = SimpleNamespace()
+    cap = SimpleNamespace(usable_input_tokens=1_000, provider="hli-api", model="qwen4-35b-a3b-q8-0")
+    monkeypatch.setattr(hli, "capacity_profile_for", lambda _model: cap)
+
+    rebuilt = await hli._prepare_payload_capacity(
+        payload, request_id="req-oversized", provider_calls=[],
+    )
+    assert rebuilt is not None
+    assert rebuilt["messages"][-1]["content"] == "Fresh task."
+    assert any(
+        _HLI_OMITTED_HISTORY_MARKER in str(m.get("content", ""))
+        for m in rebuilt["messages"]
+    )
+
+
+def test_local_contract_includes_batch_read_and_test_guidance():
+    from orchestrator.her_v2.v3_prompt import MAIN_CONTRACT_LOCAL
+
+    assert "80-200 lines" in MAIN_CONTRACT_LOCAL
+    assert "fails twice in a row" in MAIN_CONTRACT_LOCAL
+    assert len(MAIN_CONTRACT_LOCAL) < 2000
