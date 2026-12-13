@@ -25,7 +25,7 @@ def test_interpreter_projection_uses_direction_without_agent_context(tmp_path):
     assert "PRIVATE_" not in json.dumps(result)
     assert "Chinese speech into English" in result["instructions"]
     assert manager.get_state()["language"] == "en"
-    assert {key for key, _ in manager.language_options()} == {"en", "zh-CN"}
+    assert {key for key, _ in manager.language_options()} == {"auto", "en", "zh-CN"}
     manager.set_language("zh-CN")
     assert manager.get_state()["model"] == "hy-simulmt-en-zh"
     assert manager.resolve_live_session(display_name="Interpreter")["public"]["language"] == "zh-CN"
@@ -59,6 +59,7 @@ def test_translation_sideband_accepts_subtitles_and_rejects_delegation():
 
 
 @pytest.mark.parametrize("model,saved_language,target", [
+    ("hy-simulmt-auto", "en", "auto"),
     ("hy-simulmt-en-zh", "en", "zh-CN"),
     ("hy-simulmt-zh-en", "zh-CN", "en"),
     ("hy-simulmt-en-zh", "auto", "zh-CN"),

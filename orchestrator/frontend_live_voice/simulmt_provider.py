@@ -14,7 +14,7 @@ from .openai_live import OpenAILiveProvider, provider_http_session, _response_by
 from .protocol import LiveVoiceError, identifier
 from .provider import ProviderCapabilities
 
-MODELS = frozenset({"hy-simulmt-en-zh", "hy-simulmt-zh-en"})
+MODELS = frozenset({"hy-simulmt-auto", "hy-simulmt-en-zh", "hy-simulmt-zh-en"})
 CREATE_PROTOCOL = "hashi.phone.webrtc"
 ATTACH_PROTOCOL = "hashi.phone.sideband"
 
@@ -112,7 +112,9 @@ class SimulMTProvider(OpenAILiveProvider):
                 headers=headers, allow_redirects=False) as response:
                 payload = json.loads(await _response_bytes(response, limit=1048576))
                 if response.status not in {200, 201}:
-                    raise LiveVoiceError("live_provider_create_rejected", response.status if response.status in {429,503} else 502)
+                    if response.status in {429, 503}:
+                        raise LiveVoiceError("live_provider_unavailable", response.status)
+                    raise LiveVoiceError("live_provider_create_rejected", 502)
         except LiveVoiceError:
             raise
         except Exception as exc:

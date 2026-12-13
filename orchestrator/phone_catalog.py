@@ -47,6 +47,7 @@ PHONE_PROVIDERS = {
         "label": "HY-SimulMT · Simultaneous interpretation",
         "mode": "interpretation",
         "models": {
+            "hy-simulmt-auto": {"label": "Auto (English ⇄ 中文)", "voices": ("default",), "target_language": "auto", "direction": "auto"},
             "hy-simulmt-en-zh": {"label": "English → 中文", "voices": ("default",), "target_language": "zh-CN", "direction": "en-zh"},
             "hy-simulmt-zh-en": {"label": "中文 → English", "voices": ("default",), "target_language": "en", "direction": "zh-en"},
         },

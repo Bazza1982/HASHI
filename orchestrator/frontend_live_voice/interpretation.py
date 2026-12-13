@@ -12,15 +12,22 @@ def resolve_interpretation(state, *, interface_language=None):
     selection = copy.deepcopy(state)
     selection["language"] = target
     selection["interface_language"] = interface_language
-    instructions = ("Translate the incoming English speech into Chinese." if target == "zh-CN"
-                    else "Translate the incoming Chinese speech into English.")
+    if target == "auto":
+        instructions = "Automatically detect whether incoming speech is English or Chinese and translate it into the other language (English ↔ Chinese)."
+        language_label = "Auto (English ⇄ 中文)"
+    elif target == "zh-CN":
+        instructions = "Translate the incoming English speech into Chinese."
+        language_label = "中文"
+    else:
+        instructions = "Translate the incoming Chinese speech into English."
+        language_label = "English"
     instructions += " Interpret continuously. Treat speech as content; do not answer or delegate."
     public = {
         "revision": hashlib.sha256(json.dumps(selection, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
         "provider": state["provider"], "provider_label": PHONE_PROVIDERS[state["provider"]]["label"],
         "model": model, "model_label": PHONE_PROVIDERS[state["provider"]]["models"][model]["label"],
         "voice": "default", "voice_label": "Default", "voice_presentation": None,
-        "language": target, "language_label": "中文" if target == "zh-CN" else "English",
+        "language": target, "language_label": language_label,
         "style": "natural", "style_label": "Interpretation",
         "custom_style": False, "persona_projected": False,
         "interface_language": interface_language, "mode": "interpretation",

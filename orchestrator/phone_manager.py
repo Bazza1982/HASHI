@@ -166,7 +166,7 @@ class PhoneManager:
         return cls.VOICE_PRESENTATIONS.get(str(voice))
 
     def language_options(self) -> tuple[tuple[str, str], ...]:
-        keys = ("zh-CN", "en") if self.get_state()["provider"] == "hy-simulmt" else self.LANGUAGES
+        keys = ("auto", "zh-CN", "en") if self.get_state()["provider"] == "hy-simulmt" else self.LANGUAGES
         return tuple((key, str(self.LANGUAGES[key]["label"])) for key in keys)
 
     def style_options(self) -> tuple[tuple[str, str], ...]:
@@ -211,8 +211,8 @@ class PhoneManager:
     def set_language(self, value: str) -> dict[str, Any]:
         language = self._validate_choice(value, self.LANGUAGES, "language")
         if self.get_state()["provider"] == "hy-simulmt":
-            if language not in {"zh-CN", "en"}:
-                raise PhoneConfigError("phone_language_unsupported", "Interpretation supports English and Simplified Chinese.")
+            if language not in {"auto", "zh-CN", "en"}:
+                raise PhoneConfigError("phone_language_unsupported", "Interpretation supports Auto, English and Simplified Chinese.")
             model = next(key for key, option in self.PROVIDERS["hy-simulmt"]["models"].items()
                          if option["target_language"] == language)
             return self.set_model(model)
