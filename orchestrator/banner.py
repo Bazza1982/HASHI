@@ -586,6 +586,39 @@ def _timed_refresh(
 
 # ── main entry point ──────────────────────────────────────────────────────────
 
+GATE_SETTLED_STATES = frozenset({"online", "local", "failed"})
+
+
+def wait_for_gate_states(boot_state: dict, gate_agents=None, *, sleep=None) -> None:
+    """Block until every gating Agent reaches a settled state.
+
+    ``boot_state`` is re-read on every tick.  Capturing it once kept the gate
+    closed for an Agent that was still ``pending`` when the wait began and
+    came online a moment later, which stalled the whole release path.
+
+    Args:
+        boot_state:  shared dict the Agent tasks keep updating
+        gate_agents: names that decide the release; ``None`` gates on all
+        sleep:       nap function (defaults to :func:`time.sleep`)
+    """
+    nap = sleep or time.sleep
+
+    def _gated_states() -> dict:
+        scoped = (
+            {
+                name: state
+                for name, state in boot_state.items()
+                if name in gate_agents
+            }
+            if gate_agents
+            else boot_state
+        )
+        # An empty selection must not pass vacuously before any Agent reports.
+        return scoped or boot_state
+
+    while not all(value in GATE_SETTLED_STATES for value in _gated_states().values()):
+        nap(0.12)
+
 def _show_animated_startup_banner(
     agent_names: list,
     boot_state: dict | None = None,
@@ -825,20 +858,7 @@ def _show_animated_startup_banner(
 
         if logo_only:
             if live:
-                gate = (
-                    {
-                        name: state
-                        for name, state in boot_state.items()
-                        if name in gate_agents
-                    }
-                    if gate_agents
-                    else boot_state
-                ) or boot_state
-                while not all(
-                    value in ("online", "local", "failed")
-                    for value in gate.values()
-                ):
-                    _sleep(0.12)
+                wait_for_gate_states(boot_state, gate_agents, sleep=_sleep)
                 _clear_bar()
             _line()
             time.sleep(0.3)
