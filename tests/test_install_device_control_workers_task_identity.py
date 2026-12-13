@@ -77,11 +77,15 @@ def test_the_interactive_desktop_user_outranks_the_launching_identity(tmp_path):
             {"name": "elevated", "current": "NT AUTHORITY\\SYSTEM", "console": "CORP\\barry", "owners": []},
             {"name": "elevated-owner-only", "current": "NT AUTHORITY\\SYSTEM", "console": "", "owners": ["CORP\\barry"]},
             {"name": "machine-account", "current": "CORP\\PC01$", "console": "CORP\\barry", "owners": []},
+            # Run as administrator under a different account: the admin shell is a real
+            # user, so filtering service identities does not help here.
+            {"name": "run-as-another-admin", "current": "LAB\\InstallerAdmin", "console": "LAB\\DeskUser", "owners": ["LAB\\DeskUser"]},
         ],
     )
 
     assert rows["plain"]["user"] == "CORP\\kqs"
     assert rows["elevated"]["user"] == "CORP\\barry", rows["elevated"]
+    assert rows["run-as-another-admin"]["user"] == "LAB\\DeskUser", rows["run-as-another-admin"]
     assert rows["elevated-owner-only"]["user"] == "CORP\\barry", rows["elevated-owner-only"]
     assert rows["machine-account"]["user"] == "CORP\\barry", rows["machine-account"]
 

@@ -70,28 +70,6 @@ if (-not $AdvertiseHost) {
     $AdvertiseHost = $BindHost
 }
 
-$CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$ConsoleUser = $null
-try {
-    $ConsoleUser = [string](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).UserName
-}
-catch { $ConsoleUser = $null }
-$DesktopOwners = @()
-try {
-    $DesktopOwners = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | ForEach-Object {
-        $Owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop
-        if ($Owner -and $Owner.User) {
-            if ($Owner.Domain) { "$($Owner.Domain)\$($Owner.User)" } else { [string]$Owner.User }
-        }
-    } | Where-Object { $_ })
-}
-catch { $DesktopOwners = @() }
-$TaskUser = Resolve-InteractiveTaskUser -CurrentUser $CurrentUser -ConsoleUser $ConsoleUser -DesktopOwners $DesktopOwners
-if ($TaskUser -ne $CurrentUser) {
-    Write-Host "Installing $Kind worker for interactive user $TaskUser (this shell is $CurrentUser)."
-}
-$TaskPrefix = "HASHI-$InstanceId-DeviceControl"
-
 function Quote-TaskArgument {
     param([string]$Value)
     return '"' + $Value.Replace('"', '\"') + '"'
@@ -116,12 +94,38 @@ function Resolve-InteractiveTaskUser {
     )
     # An elevated or SYSTEM install reports the wrong identity, so prefer the user who
     # actually owns the interactive desktop over whatever launched this script.
-    foreach ($Candidate in @($CurrentUser, $ConsoleUser) + @($DesktopOwners)) {
+    foreach ($Candidate in @($ConsoleUser) + @($DesktopOwners) + @($CurrentUser)) {
         if (Test-InteractiveTaskUser $Candidate) { return $Candidate.Trim() }
     }
     throw (("No interactive desktop user could be resolved (current='{0}', console='{1}'). " -f $CurrentUser, $ConsoleUser) +
         "Run this installer from the signed-in user's session instead of SYSTEM or a service context.")
 }
+
+$CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$ConsoleUser = $null
+try {
+    $ConsoleUser = [string](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).UserName
+}
+catch { $ConsoleUser = $null }
+$DesktopOwners = @()
+try {
+    $DesktopOwners = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop | ForEach-Object {
+        $Owner = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop
+        if ($Owner -and $Owner.User) {
+            if ($Owner.Domain) { "$($Owner.Domain)\$($Owner.User)" } else { [string]$Owner.User }
+        }
+    } | Where-Object { $_ })
+}
+catch { $DesktopOwners = @() }
+$TaskUser = Resolve-InteractiveTaskUser -CurrentUser $CurrentUser -ConsoleUser $ConsoleUser -DesktopOwners $DesktopOwners
+if ($TaskUser -ne $CurrentUser) {
+    Write-Host "Installing $Kind worker for interactive user $TaskUser (this shell is $CurrentUser)."
+}
+# The log directory above belongs to the launching account, so a task bound to another
+# desktop user keeps the Worker default inside its own profile. An explicit -LogDir wins.
+$LogDirExplicit = $PSBoundParameters.ContainsKey("LogDir") -and -not [string]::IsNullOrWhiteSpace($LogDir)
+$TaskUserUsesLogDir = $LogDirExplicit -or ($TaskUser -eq $CurrentUser)
+$TaskPrefix = "HASHI-$InstanceId-DeviceControl"
 
 function Install-CapabilityTask {
     param(
@@ -137,9 +141,9 @@ function Install-CapabilityTask {
         "--bridge-home", $BridgeHome,
         "--instance-id", $InstanceId,
         "--host", $BindHost,
-        "--advertise-host", $AdvertiseHost,
-        "--log-dir", $LogDir
+        "--advertise-host", $AdvertiseHost
     )
+    if ($TaskUserUsesLogDir) { $Arguments += @("--log-dir", $LogDir) }
     if ($Kind -eq "browser_control") {
         if ($BrowserEndpoint) {
             $Arguments += @("--browser-endpoint", $BrowserEndpoint)
