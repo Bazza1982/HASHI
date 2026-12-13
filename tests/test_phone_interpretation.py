@@ -74,6 +74,7 @@ def test_interpreter_model_owns_direction_in_saved_and_frozen_selection(tmp_path
     assert manager.get_state()["language"] == target
     result = manager.resolve_live_session(display_name="Interpreter", frozen_selection=state)
     assert result["model"] == model
+    assert result["selection"]["language"] == result["public"]["language"] == target
 
 
 def test_simulmt_provider_falls_back_from_auto_on_legacy_node_and_handles_plaintext_503():
@@ -119,5 +120,4 @@ def test_simulmt_provider_falls_back_from_auto_on_legacy_node_and_handles_plaint
     with pytest.raises(LiveVoiceError, match="live_provider_unavailable"):
         asyncio.run(adapter.create(FakeHttp(), key="", sdp="v=0\r\n", model="hy-simulmt-auto", voice="default"))
     assert seen_models == ["hy-simulmt-en-zh"]
-    assert result["selection"]["language"] == result["public"]["language"] == target
     assert manager.state_path.read_text(encoding="utf-8") == original
