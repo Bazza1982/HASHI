@@ -229,3 +229,68 @@ async def test_source_jump_rechecks_owner_agent_and_exact_attachment_without_sel
         )
     )
     assert rejected.status == 404
+
+
+@pytest.mark.asyncio
+async def test_catalogue_projects_a_full_page_once_and_resumes_after_truncation(
+    tmp_path, monkeypatch,
+):
+    from orchestrator import attachment_catalogue, workbench_api
+    from tests.test_session_api import _server, _Request
+
+    server, _ = _server(tmp_path)
+    store = server.session_store
+    ids = []
+    for index in range(50):
+        if index == 2:
+            publish(store, owner="user:other", agent="lily", key="excluded")
+        _, message, _ = publish(store, agent="lily", key=str(index))
+        ids.append(message["message_id"])
+    with sqlite3.connect(store.db_path) as connection:
+        connection.executemany(
+            "UPDATE messages SET text=? WHERE message_id=?",
+            [(chr(0x6D4B) * 300_000, message_id) for message_id in ids[:3]],
+        )
+        sequence = connection.execute(
+            "SELECT sequence FROM attachment_catalogue_entries WHERE message_id=?",
+            (ids[2],),
+        ).fetchone()[0]
+
+    batches = []
+    project = workbench_api.build_agent_history_projection
+
+    def observe_projection(store, *, messages, **kwargs):
+        batches.append(len(messages))
+        return project(store, messages=messages, **kwargs)
+
+    statements = []
+    connect = store._connect
+
+    def trace_connection():
+        connection = connect()
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(workbench_api, "build_agent_history_projection", observe_projection)
+    monkeypatch.setattr(store, "_connect", trace_connection)
+    response = await server.handle_v1_attachment_catalogue(_Request(query={"limit": "50"}))
+
+    assert response.status == 200
+    first = json.loads(response.text)
+    assert [row["message_id"] for row in first["messages"]] == ids[:2]
+    assert first["messages"][0]["attachments"][0]["filename"] == "paper.txt"
+    assert first["history_complete"] is False
+    assert attachment_catalogue.decode_cursor(
+        first["next_cursor"], instance=store.instance_id, owner="user:7",
+        agents=["lily"], key=server._agent_history_cursor_key(),
+    ) == sequence - 1
+    assert batches == [50]
+    read_queries = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(read_queries) == 2
+
+    resumed = await server.handle_v1_attachment_catalogue(
+        _Request(query={"cursor": first["next_cursor"]})
+    )
+    second = json.loads(resumed.text)
+    assert [row["message_id"] for row in second["messages"]] == ids[2:]
+    assert second["history_complete"] is True

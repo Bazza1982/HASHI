@@ -16,8 +16,11 @@ draft staging, internal/tool traffic and hidden results are excluded.
 SessionStore schema 32 owns the durable attachment-only sequence and its INSERT/UPDATE
 triggers. An older store receives one metadata backfill; reopening never requeues it.
 Sequence ordering discovers a later import even when its original timestamp is old.
-A SQLite read snapshot bounds each page and its high-water cursor. Cursors bind the
-instance, owner and exact authorized Agent set; a changed scope requires a rescan.
+A SQLite read snapshot bounds each page and its high-water cursor. Workbench's
+catalogue projects the page together and reuses the canonical media metadata
+from that snapshot. The 2 MiB projection budget resumes before the first
+omitted row. Cursors bind the instance, owner and exact authorized Agent set;
+a changed scope requires a rescan.
 A rejected or unsupported source cannot be reported as an empty completed archive.
 
 Historical rows without a trustworthy Agent-incarnation snapshot retain explicit

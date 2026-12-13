@@ -80,13 +80,15 @@ def read_page(connection, *, instance_id, owner_id, agent_ids, after=0, limit=50
     if not agents:
         return {"messages": [], "next_after": upper, "complete": True}
     placeholders = ",".join("?" for _ in agents)
+    # Let the sequence range drive the ordered page instead of sorting all
+    # matching messages in the owner's Sessions before applying LIMIT.
     rows = connection.execute(
         f"""
         SELECT m.*, s.agent_id, e.sequence AS catalogue_sequence,
                r.request_id, r.state AS run_state, r.final_message_id AS run_final_message_id
         FROM attachment_catalogue_entries AS e
-        JOIN messages AS m ON m.message_id=e.message_id
-        JOIN sessions AS s ON s.session_id=m.session_id
+        CROSS JOIN messages AS m ON m.message_id=e.message_id
+        CROSS JOIN sessions AS s ON s.session_id=m.session_id
         LEFT JOIN runs AS r ON r.run_id=m.run_id
         WHERE e.sequence>? AND e.sequence<=?
           AND s.instance_id=? AND s.owner_id=?

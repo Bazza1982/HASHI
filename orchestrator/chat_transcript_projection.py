@@ -140,8 +140,13 @@ def build_agent_history_projection(
     *,
     messages: list[dict],
     owner_id: str,
+    catalogue_snapshot: bool = False,
 ) -> list[dict]:
-    """Project durable cross-Session history without reviving live controls."""
+    """Project durable cross-Session history without reviving live controls.
+
+    The attachment catalogue has already selected visible, owner-scoped
+    messages in one read snapshot. Their canonical media parts need no reread.
+    """
 
     return [
         _canonical_projection_row(
@@ -149,6 +154,7 @@ def build_agent_history_projection(
             message,
             owner_id=owner_id,
             include_command_ui=False,
+            catalogue_snapshot=catalogue_snapshot,
         )
         for message in messages
     ]
@@ -160,6 +166,7 @@ def _canonical_projection_row(
     *,
     owner_id: str,
     include_command_ui: bool = False,
+    catalogue_snapshot: bool = False,
 ) -> dict:
     run_id = str(message.get("run_id") or "")
     role = str(message.get("role") or "")
@@ -172,7 +179,9 @@ def _canonical_projection_row(
         if include_command_ui
         else None
     )
-    attachments = _project_message_attachments(store, message, owner_id=owner_id)
+    attachments = _project_message_attachments(
+        store, message, owner_id=owner_id, catalogue_snapshot=catalogue_snapshot
+    )
     has_display_text = message.get("display_text") is not None
     text = (
         str(message["display_text"])
@@ -346,12 +355,23 @@ def _project_command_ui(value: object) -> dict | None:
 
 
 def _project_message_attachments(
-    store: SessionStore, message: dict, *, owner_id: str
+    store: SessionStore, message: dict, *, owner_id: str, catalogue_snapshot: bool = False
 ) -> list[dict]:
     """Expose display metadata, never instance-local paths or asset secrets."""
 
+    parts = message.get("content") or ()
+    snapshot_parts = {}
+    if catalogue_snapshot:
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            kind = str(part.get("type") or "").casefold()
+            if kind in {"attachment", "media", "audio"}:
+                part_id = part.get("attachment_id") or (part.get("asset_id") if kind == "audio" else "")
+                snapshot_parts.setdefault(str(part_id or ""), part)
+
     result: list[dict] = []
-    for part in message.get("content") or ():
+    for part in parts:
         if (
             not isinstance(part, dict)
             or str(part.get("type") or "").casefold()
@@ -361,13 +381,15 @@ def _project_message_attachments(
         attachment_id = str(part.get("attachment_id") or "").strip()
         if not attachment_id:
             continue
-        canonical = store.visible_message_attachment(
-            str(message.get("session_id") or ""),
-            owner_id=owner_id,
-            message_id=str(message.get("message_id") or ""),
-            attachment_id=attachment_id,
-            context_generation=int(message.get("context_generation") or 1),
-        )
+        canonical = snapshot_parts.get(attachment_id)
+        if canonical is None or str(canonical.get("type") or "").casefold() != "media":
+            canonical = store.visible_message_attachment(
+                str(message.get("session_id") or ""),
+                owner_id=owner_id,
+                message_id=str(message.get("message_id") or ""),
+                attachment_id=attachment_id,
+                context_generation=int(message.get("context_generation") or 1),
+            )
         projected = {
             key: canonical[key]
             for key in (
