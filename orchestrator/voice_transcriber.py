@@ -139,9 +139,8 @@ async def transcribe_parts(path: Path, submit, *, seconds: int = 29) -> str:
                     out.setparams((1, 2, _SAMPLE_RATE, 0, "NONE", ""))
                     out.writeframes(block)
                 text = (await submit(buf.getvalue())).strip()
-                if not text:
-                    raise TranscriptionProtocolError()
-                parts.append(text)
+                if text:
+                    parts.append(text)
             if final:
                 return "\n".join(parts)
     finally:

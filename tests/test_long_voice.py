@@ -58,3 +58,18 @@ async def test_cancel_stops_decoder_without_submitting_more_parts(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 5)
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_no_speech_between_spoken_parts_keeps_both_in_order(tmp_path):
+    source = tmp_path / "meeting.wav"
+    with wave.open(str(source), "wb") as stream:
+        stream.setparams((1, 2, 16000, 0, "NONE", ""))
+        # Nonzero input reaches Compute even during a pause with room noise.
+        stream.writeframes(b"\x01\x04" * 16000 * 61)
+    responses = iter(("first", "", "last"))
+
+    async def submit(data):
+        return next(responses)
+
+    assert await transcribe_parts(source, submit) == "first\nlast"
