@@ -1481,3 +1481,77 @@ async def test_hli_prepare_payload_capacity_rebuilds_from_compacted_history_on_r
     assert len(calls) == 1
     assert first is not None and "compact capsule." in first["messages"][0]["content"]
     assert second is not None and "compact capsule." in second["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_hli_prepare_payload_capacity_rebuilds_then_trims_on_retry(tmp_path, monkeypatch):
+    """PIT-10: When rebuilt compacted payload still exceeds budget, retry keeps rebuilt and trims it too."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from adapters.hli_api import _HLI_OMITTED_HISTORY_MARKER, _hli_native_estimate
+
+    calls: list[dict] = []
+
+    class FakeCoordinator:
+        async def compact(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(changed=True)
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+    hli.config._hashi_runtime = SimpleNamespace(
+        _context_compaction_coordinator=FakeCoordinator(),
+        managed_history_text=lambda: "compact capsule.",
+    )
+    cap = SimpleNamespace(usable_input_tokens=1_200, provider="hli-api", model="qwen4-35b-a3b-q8-0")
+    monkeypatch.setattr(hli, "capacity_profile_for", lambda _model: cap)
+
+    payload = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract.\n\n## Managed History\n" + ("raw " * 20_000)},
+            {"role": "user", "content": "Old turn " + ("a" * 8_000)},
+            {"role": "assistant", "content": "Old answer " + ("b" * 8_000)},
+            {"role": "user", "content": "Current active task."},
+        ],
+    }
+    rebuilt_still_over = {
+        "model": "qwen4-35b-a3b-q8-0",
+        "messages": [
+            {"role": "system", "content": "System contract.\n\n## Managed History\ncompact capsule."},
+            {"role": "user", "content": "Old turn " + ("a" * 8_000)},
+            {"role": "assistant", "content": "Old answer " + ("b" * 8_000)},
+            {"role": "user", "content": "Current active task."},
+        ],
+    }
+    monkeypatch.setattr(
+        hli,
+        "_rebuild_payload_after_compact",
+        lambda _p, _rt: {"model": rebuilt_still_over["model"], "messages": [dict(m) for m in rebuilt_still_over["messages"]]},
+    )
+
+    with patch("orchestrator.context_compaction.coordinator_for", return_value=FakeCoordinator()):
+        first = await hli._prepare_payload_capacity(
+            payload, request_id="req-rebuild-trim-retry", provider_calls=[],
+        )
+        second = await hli._prepare_payload_capacity(
+            payload, request_id="req-rebuild-trim-retry", provider_calls=[],
+        )
+
+    assert len(calls) == 1
+    for res in (first, second):
+        assert res is not None
+        assert "compact capsule." in res["messages"][0]["content"]
+        assert any(_HLI_OMITTED_HISTORY_MARKER in str(m.get("content") or "") for m in res["messages"])
+        assert res["messages"][-1]["content"] == "Current active task."
+        assert _hli_native_estimate(hli._payload_serialization(res)) <= 1_200

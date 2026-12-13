@@ -608,7 +608,9 @@ class HLIAdapter(OpenAICompatibleAdapter):
                 rebuilt_est = _hli_native_estimate(self._payload_serialization(rebuilt))
                 if rebuilt_est <= capacity.usable_input_tokens:
                     return rebuilt
-                rebuilt = None
+                return self._fallback_trim_payload(
+                    rebuilt, capacity=capacity, request_id=request_id,
+                )
         if runtime is not None and not already_compacted:
             try:
                 from orchestrator.context_compaction import (
