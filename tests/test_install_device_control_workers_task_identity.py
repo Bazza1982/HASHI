@@ -34,14 +34,14 @@ $errors = $null
 $tokens = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errors)
 if ($errors.Count -gt 0) { throw "parse errors: $($errors[0].Message)" }
-$wanted = @('Test-InteractiveTaskUser', 'Resolve-InteractiveTaskUser')
+$wanted = @('Test-InteractiveTaskUser', 'Test-InteractiveLauncherSession', 'Resolve-InteractiveTaskUser')
 foreach ($fn in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
     if ($wanted -contains $fn.Name) { Invoke-Expression $fn.Extent.Text }
 }
 $results = @()
 foreach ($case in ($Cases | ConvertFrom-Json)) {
     try {
-        $resolved = Resolve-InteractiveTaskUser -CurrentUser $case.current -ConsoleUser $case.console -DesktopOwners @($case.owners)
+        $resolved = Resolve-InteractiveTaskUser -CurrentUser $case.current -ConsoleUser $case.console -DesktopOwners @($case.owners) -LauncherSessionId ([int]$case.session)
         $results += [pscustomobject]@{ name = $case.name; user = $resolved; error = $null }
     }
     catch {
@@ -73,7 +73,7 @@ def test_the_interactive_desktop_user_outranks_the_launching_identity(tmp_path):
     rows = _resolve(
         tmp_path,
         [
-            {"name": "plain", "current": "CORP\\kqs", "console": "", "owners": []},
+            {"name": "plain", "current": "CORP\\kqs", "console": "", "owners": [], "session": 1},
             {"name": "elevated", "current": "NT AUTHORITY\\SYSTEM", "console": "CORP\\barry", "owners": []},
             {"name": "elevated-owner-only", "current": "NT AUTHORITY\\SYSTEM", "console": "", "owners": ["CORP\\barry"]},
             {"name": "machine-account", "current": "CORP\\PC01$", "console": "CORP\\barry", "owners": []},
@@ -125,3 +125,33 @@ def test_a_task_bound_to_system_is_repaired_on_reinstall():
     assert "$ExistingTask.Principal.UserId" in text
     assert "Repairing {0}: registered user" in text
     assert "-UserId $TaskUser" in text
+
+
+def test_a_launching_identity_never_proves_a_desktop_from_session_zero(tmp_path):
+    rows = _resolve(
+        tmp_path,
+        [
+            {"name": "session-zero", "current": "LAB\\ServiceRunner", "console": "", "owners": [], "session": 0},
+            {"name": "no-session", "current": "LAB\\ServiceRunner", "console": "", "owners": [], "session": -1},
+            {"name": "interactive-same-user", "current": "LAB\\kqs", "console": "", "owners": [], "session": 1},
+            {"name": "console-wins", "current": "LAB\\ServiceRunner", "console": "LAB\\barry", "owners": [], "session": 0},
+            {"name": "owner-wins", "current": "LAB\\ServiceRunner", "console": "", "owners": ["LAB\\desk"], "session": 0},
+        ],
+    )
+    # A plain domain user name does not prove the account holds a desktop in Session 0.
+    for name in ("session-zero", "no-session"):
+        assert rows[name]["user"] is None, rows[name]
+        assert "interactive desktop user" in rows[name]["error"]
+        assert "instead of SYSTEM" in rows[name]["error"]
+    # A confirmed interactive launch keeps working, and the desktop user still outranks it.
+    assert rows["interactive-same-user"]["user"] == "LAB\\kqs"
+    assert rows["console-wins"]["user"] == "LAB\\barry"
+    assert rows["owner-wins"]["user"] == "LAB\\desk"
+
+
+def test_the_launcher_session_gate_is_wired_into_the_installer():
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "function Test-InteractiveLauncherSession" in text
+    assert "$Candidates = @(@($ConsoleUser) + @($DesktopOwners))" in text
+    assert "if (Test-InteractiveLauncherSession -SessionId $LauncherSessionId) {" in text
+    assert "-LauncherSessionId (Get-LauncherSessionId)" in text

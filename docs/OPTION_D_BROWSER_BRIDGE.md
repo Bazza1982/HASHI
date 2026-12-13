@@ -95,7 +95,7 @@ calls that cannot execute.
 The task is registered for the user who owns the interactive desktop, resolved
 from the console session or the `explorer.exe` owner. Running the installer from
 an elevated or SYSTEM context therefore no longer binds the Worker to SYSTEM,
-which would put it in session 0, isolated from the Chrome session it drives. The
+which would put it in session 0, isolated from the Chrome session it drives. Because a service account can carry an ordinary domain user name while its process sits in session 0, the launching identity only counts as a fallback when the installer itself runs inside an interactive session; otherwise the installer refuses to guess. The
 task starts at logon and a five-minute repetition relaunches it if it exited
 without a failure code, while `-MultipleInstances IgnoreNew` keeps exactly one
 instance. Re-running the installer repairs a task that an earlier install bound

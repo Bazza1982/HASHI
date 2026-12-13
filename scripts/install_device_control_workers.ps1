@@ -86,19 +86,37 @@ function Test-InteractiveTaskUser {
     return $true
 }
 
+function Test-InteractiveLauncherSession {
+    param([int]$SessionId = -1)
+    # Session 0 hosts services and never owns a desktop, so only a higher session counts.
+    return ($SessionId -gt 0)
+}
+
+function Get-LauncherSessionId {
+    try { return [int]([System.Diagnostics.Process]::GetCurrentProcess().SessionId) }
+    catch { return 0 }
+}
+
 function Resolve-InteractiveTaskUser {
     param(
         [string]$CurrentUser,
         [string]$ConsoleUser,
-        [string[]]$DesktopOwners = @()
+        [string[]]$DesktopOwners = @(),
+        [int]$LauncherSessionId = -1
     )
     # An elevated or SYSTEM install reports the wrong identity, so prefer the user who
-    # actually owns the interactive desktop over whatever launched this script.
-    foreach ($Candidate in @($ConsoleUser) + @($DesktopOwners) + @($CurrentUser)) {
+    # actually owns the interactive desktop over whatever launched this script. A service
+    # account can carry an ordinary domain user name while running in Session 0, so the
+    # launching identity only counts inside an interactive session.
+    $Candidates = @(@($ConsoleUser) + @($DesktopOwners))
+    if (Test-InteractiveLauncherSession -SessionId $LauncherSessionId) {
+        $Candidates += @($CurrentUser)
+    }
+    foreach ($Candidate in $Candidates) {
         if (Test-InteractiveTaskUser $Candidate) { return $Candidate.Trim() }
     }
-    throw (("No interactive desktop user could be resolved (current='{0}', console='{1}'). " -f $CurrentUser, $ConsoleUser) +
-        "Run this installer from the signed-in user's session instead of SYSTEM or a service context.")
+    throw (("No interactive desktop user could be resolved (current='{0}', console='{1}', session={2}). " -f $CurrentUser, $ConsoleUser, $LauncherSessionId) +
+        "Run this installer from the signed-in user's session instead of SYSTEM, Session 0 or a service context.")
 }
 
 $CurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -117,7 +135,7 @@ try {
     } | Where-Object { $_ })
 }
 catch { $DesktopOwners = @() }
-$TaskUser = Resolve-InteractiveTaskUser -CurrentUser $CurrentUser -ConsoleUser $ConsoleUser -DesktopOwners $DesktopOwners
+$TaskUser = Resolve-InteractiveTaskUser -CurrentUser $CurrentUser -ConsoleUser $ConsoleUser -DesktopOwners $DesktopOwners -LauncherSessionId (Get-LauncherSessionId)
 if ($TaskUser -ne $CurrentUser) {
     Write-Host "Installing $Kind worker for interactive user $TaskUser (this shell is $CurrentUser)."
 }
