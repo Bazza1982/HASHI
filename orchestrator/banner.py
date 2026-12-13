@@ -604,15 +604,14 @@ def wait_for_gate_states(boot_state: dict, gate_agents=None, *, sleep=None) -> N
     nap = sleep or time.sleep
 
     def _gated_states() -> dict:
-        scoped = (
-            {
-                name: state
-                for name, state in boot_state.items()
-                if name in gate_agents
-            }
-            if gate_agents
-            else boot_state
-        )
+        # Look the gating Agents up by name in the shared ``boot_state`` on
+        # every tick.  Holding a copy kept the gate shut for an Agent that was
+        # still ``pending`` when the wait began and settled a moment later.
+        if not gate_agents:
+            return boot_state
+        scoped = {
+            name: boot_state[name] for name in gate_agents if name in boot_state
+        }
         # An empty selection must not pass vacuously before any Agent reports.
         return scoped or boot_state
 

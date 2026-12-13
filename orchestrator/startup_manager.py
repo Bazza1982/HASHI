@@ -58,6 +58,20 @@ def _note_deferred_agent(task: "asyncio.Task") -> None:
         )
 
 
+def _gating_counts(boot_state: dict, gating_names) -> "tuple[int, int]":
+    """Count ready and failed gating Agents from the live ``boot_state``.
+
+    ``boot_state`` is mutated in place while Agents settle.  Counting a copy
+    taken before startup began reported 0/N ready with the Agent already
+    online, so the progress bar never advanced past its first frame.
+    """
+    ready = sum(
+        boot_state.get(name) in {"online", "local"} for name in gating_names
+    )
+    failed = sum(boot_state.get(name) == "failed" for name in gating_names)
+    return ready, failed
+
+
 def _gating_boot_states(boot_state: dict) -> dict:
     """The states that decide the boot gate.
 
@@ -638,8 +652,8 @@ class StartupManager:
             "skipped_agents": list(skipped),
         }
         started = getattr(self.kernel, "_startup_started_monotonic", time.monotonic())
-        _gating_states = _gating_boot_states(boot_state) or dict(boot_state)
-        total = len(_gating_states)
+        _gating_names = tuple(_gating_boot_states(boot_state) or dict(boot_state))
+        total = len(_gating_names)
         last_progress_signature: tuple[Any, ...] | None = None
         last_progress_at = started
         reported_stall_signature: tuple[Any, ...] | None = None
@@ -647,12 +661,7 @@ class StartupManager:
         def _publish_progress(*, report_stall: bool = False) -> None:
             nonlocal last_progress_signature, last_progress_at, reported_stall_signature
             now = time.monotonic()
-            ready_agents = sum(
-                state in {"online", "local"} for state in _gating_states.values()
-            )
-            failed_agents = sum(
-                state == "failed" for state in _gating_states.values()
-            )
+            ready_agents, failed_agents = _gating_counts(boot_state, _gating_names)
             completed = ready_agents + failed_agents
             agent_percent = round((completed / total) * 100) if total else 100
             generation_ready = bool(startup_progress.get("generation_id"))
@@ -866,7 +875,7 @@ class StartupManager:
                 inactive_agents=inactive_agent_names,
                 boot_reason=boot_reason,
                 startup_progress=startup_progress,
-                gate_agents=frozenset(_gating_states),
+                gate_agents=frozenset(_gating_names),
                 audit_root=instance_path if instance_path != "-" else None,
                 fallback_to_static=False,
             )
