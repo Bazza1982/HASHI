@@ -1481,6 +1481,90 @@ def test_qualified_byte_verification_rejects_parent_traversal(tmp_path):
         verify_qualified_manifest_bytes(manifest, code_root=root)
 
 
+@pytest.mark.parametrize("change", ["none", "checkout", "artifact", "receipt", "commit", "runtime"])
+def test_source_stage_reuses_only_verified_candidate(tmp_path, monkeypatch, change):
+    from tools import release_update
+    from orchestrator import runtime_contract, function_generation, config_json
+
+    root, home = tmp_path / "source", tmp_path / "home"
+    generation = _verified_generation(root)
+    runtime = generation.receipt.runtime
+    target = generation.receipt.source_commit
+    pair = SimpleNamespace(core=runtime, functions=runtime)
+    monkeypatch.setattr(runtime_contract, "load_core_runtime_selection", lambda root: pair)
+    monkeypatch.setattr(runtime_contract, "bind_process_runtime", lambda *a, **kw: None)
+    monkeypatch.setattr(runtime_contract, "enforce_runtime_contract", lambda root: runtime)
+    monkeypatch.setattr(function_generation, "probe_function_generation", lambda kernel: generation)
+    monkeypatch.setattr(function_generation, "load_runtime_policy", lambda root: None)
+    monkeypatch.setattr(function_generation, "cached_current_runtime_fingerprint", lambda *a, **kw: runtime)
+    monkeypatch.setattr(function_generation, "compare_function_candidate_runtime", lambda *a, **kw: None)
+
+    def stage():
+        return release_update.prepare_staged_release(
+            code_root=root, bridge_home=home, instance_id="TEST", expected_commit=target,
+        )
+
+    if change == "receipt":
+        def refuse(*args, **kwargs):
+            raise OSError("disk full")
+        monkeypatch.setattr(config_json, "write_config_json", refuse)
+        with pytest.raises(release_update.ReleaseUpdateError, match="durably record"):
+            stage()
+        assert load_qualified_generation_cache(home, root, runtime) is None
+        return
+
+    result = stage()
+    artifact = Path(result["qualification"]["artifact_root"])
+    recovery = home / "state" / "function_generations" / "qualified-generation.json"
+    assert not recovery.exists()
+    assert load_bootable_generation_cache(home, root, runtime) is None
+    if change == "commit":
+        subprocess.run([
+            "git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "--allow-empty", "-qm", "checkout moved",
+        ], check=True)
+        assert load_qualified_generation_cache(home, root, runtime) is None
+        return
+    if change == "runtime":
+        def incompatible(*a, **kw):
+            raise ValueError("runtime changed")
+        monkeypatch.setattr(function_generation, "compare_function_candidate_runtime", incompatible)
+        assert load_qualified_generation_cache(home, root, runtime) is None
+        return
+    if change != "none":
+        changed = (root if change == "checkout" else artifact) / "orchestrator" / "worker_demo.py"
+        changed.chmod(0o644)
+        changed.write_text("VALUE = 42\n", encoding="utf-8")
+        assert load_qualified_generation_cache(home, root, runtime) is None
+        return
+
+    supervisor = FunctionWorkerSupervisor(SimpleNamespace(
+        paths=SimpleNamespace(code_root=root, bridge_home=home), runtime_fingerprint=runtime,
+    ))
+    monkeypatch.setattr(supervisor, "qualify_generation", lambda: pytest.fail("probe repeated"))
+    loaded, reused = asyncio.run(supervisor.prepare_generation())
+    assert loaded.receipt == generation.receipt
+    assert reused == artifact
+    assert supervisor.last_materialization_stats["reused"]
+    assert recovery.exists()
+
+
+def test_concurrent_artifact_publication_verifies_the_winner(tmp_path, monkeypatch):
+    generation = _verified_generation(tmp_path / "source")
+    home = tmp_path / "home"
+    original = Path.replace
+
+    def race(source, destination):
+        monkeypatch.setattr(Path, "replace", original)
+        assert materialize_generation_artifact(home, generation) == destination
+        raise FileExistsError("another materializer won")
+
+    monkeypatch.setattr(Path, "replace", race)
+    artifact = materialize_generation_artifact(home, generation)
+    verify_generation_artifact(artifact, generation)
+    assert not list(artifact.parent.glob(".*.staging-*"))
+
+
 def test_qualified_generation_cache_round_trip_and_tamper_rejection(
     tmp_path,
     monkeypatch,

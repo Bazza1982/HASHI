@@ -237,7 +237,15 @@ def materialize_generation_artifact(
             json.dumps(metadata, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        temporary.replace(destination)
+        try:
+            temporary.replace(destination)
+        except OSError:
+            # A concurrent source stage or Agent startup may have won publication.
+            if not destination.is_dir():
+                raise
+            verify_generation_artifact(destination, generation)
+            shutil.rmtree(temporary, ignore_errors=True)
+            return destination
         if os.name != "nt":
             for path in destination.rglob("*"):
                 if path.is_file():
@@ -256,12 +264,12 @@ def materialize_generation_artifact(
         raise
 
 
-def _qualified_generation_cache_path(bridge_home: Path) -> Path:
+def _qualified_generation_cache_path(bridge_home: Path, *, staged: bool = False) -> Path:
     return (
         Path(bridge_home).resolve()
         / "state"
         / "function_generations"
-        / "qualified-generation.json"
+        / ("staged-generation.json" if staged else "qualified-generation.json")
     )
 
 
@@ -270,8 +278,9 @@ def _read_qualified_generation_cache(
     code_root: Path,
     *,
     verify_artifact_bytes: bool = True,
+    staged: bool = False,
 ) -> tuple[VerifiedFunctionGeneration, Path] | None:
-    cache_path = _qualified_generation_cache_path(bridge_home)
+    cache_path = _qualified_generation_cache_path(bridge_home, staged=staged)
     if not cache_path.is_file():
         return None
     payload = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -305,10 +314,12 @@ def persist_qualified_generation_cache(
     bridge_home: Path,
     generation: VerifiedFunctionGeneration,
     artifact: Path,
+    *,
+    staged: bool = False,
 ) -> None:
-    """Persist the isolated-probe receipt for unchanged cold restarts."""
+    """Keep unadopted release candidates separate from the recovery receipt."""
 
-    cache_path = _qualified_generation_cache_path(bridge_home)
+    cache_path = _qualified_generation_cache_path(bridge_home, staged=staged)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": QUALIFIED_GENERATION_CACHE_SCHEMA_VERSION,
@@ -338,6 +349,20 @@ def load_qualified_generation_cache(
     expected_runtime: Any,
 ) -> tuple[VerifiedFunctionGeneration, Path] | None:
     """Load a prior probe receipt only when runtime and every byte still match."""
+
+    # Staging has already run the isolated probe. Require an exact checkout
+    # and runtime match before accepting it. Recovery never reads this slot.
+    try:
+        staged = _read_qualified_generation_cache(
+            bridge_home, code_root, staged=True, verify_artifact_bytes=False,
+        )
+        if staged is not None:
+            generation, artifact = staged
+            generation.verify_qualification_seal(expected_runtime)
+            verify_generation_artifact(artifact, generation)
+            return generation, artifact
+    except Exception as exc:
+        bridge_logger.info("Staged generation rejected: %s: %s", type(exc).__name__, exc)
 
     try:
         cached = _read_qualified_generation_cache(bridge_home, code_root, verify_artifact_bytes=False)

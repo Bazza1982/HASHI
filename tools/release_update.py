@@ -1650,7 +1650,7 @@ def _verify_release_source(root: Path, home: Path, instance_id: str, runtime_com
     )
 
 
-def _qualify_staged_functions(root: Path, home: Path, staging: Path) -> dict[str, Any]:
+def _qualify_staged_functions(root: Path, home: Path, target: str) -> dict[str, Any]:
     # Reuse the owning qualification contract, without preparing/activating a
     # live application or publishing the active generation/recovery pointer.
     from types import SimpleNamespace
@@ -1679,7 +1679,9 @@ def _qualify_staged_functions(root: Path, home: Path, staging: Path) -> dict[str
             runtime_fingerprint=runtime,
         )
         generation = probe_function_generation(kernel)
-        artifact = materialize_generation_artifact(staging, generation)
+        if generation.receipt.source_commit != target:
+            raise ValueError("source changed before candidate materialization")
+        artifact = materialize_generation_artifact(home, generation)
     except Exception as exc:
         raise ReleaseUpdateError(
             "stage_qualification",
@@ -1691,6 +1693,7 @@ def _qualify_staged_functions(root: Path, home: Path, staging: Path) -> dict[str
         "source_commit": generation.receipt.source_commit,
         "generation_id": generation.manifest.generation_id,
         "artifact_root": str(artifact),
+        "_generation": generation,
         "functions_runtime_id": selection.functions.runtime_id,
         "core_runtime_id": selection.core.runtime_id,
     }
@@ -1759,7 +1762,10 @@ def prepare_staged_release(
             )},
         )
     staging = home / "state" / "source_deployments" / uuid4().hex
-    qualification = _qualify_staged_functions(root, home, staging)
+    qualification = _qualify_staged_functions(root, home, target)
+    # The in-process receipt contains the full manifest. Keep it out of
+    # operator-facing JSON and the transport's bounded stage response.
+    candidate = qualification.pop("_generation", None)
     if qualification.get("source_commit") != target:
         raise ReleaseUpdateError(
             "stage_verify", "qualified source commit differs from target",
@@ -1808,6 +1814,17 @@ def prepare_staged_release(
                 ),
             },
         ) from exc
+    # Publish the optimization only after the exact target and durable ready
+    # receipt are confirmed. A cache miss still uses normal qualification.
+    if candidate is not None:
+        from orchestrator.function_worker_supervisor import persist_qualified_generation_cache
+
+        try:
+            persist_qualified_generation_cache(
+                home, candidate, Path(qualification["artifact_root"]), staged=True,
+            )
+        except OSError as exc:
+            _progress(f"Could not cache prepared Functions for Agent startup: {exc}")
     return result
 
 

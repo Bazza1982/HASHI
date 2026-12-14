@@ -24,6 +24,14 @@ Git source preparation is a supported successful outcome. It explicitly does
 requires source, Core, shared Functions, every configured Worker and the
 independently supervised Remote to report the target commit.
 
+## Preparing a checkout for fast Agent creation
+
+For an instance checkout, use the stage-only deploy command above in place
+of a bare Git pull. It works even when the checkout has already advanced to
+the target. Each instance owns its own receipt. Direct Git operations in a
+development checkout never invoke HASHI or start a process. A missing cache
+still costs a full probe on the first Agent start after source changes.
+
 ## Preparation without restart
 
 1. Resolve the exact instance and source; CLI requires the exact registered
@@ -59,10 +67,14 @@ independently supervised Remote to report the target commit.
    in an existing interpreter. Per-Agent observer declarations do not seed the
    release manifest. A retired or unavailable observer produces a local warning;
    its legacy config is kept for inspection and rollback.
-5. Materialize an immutable candidate under a new
-   `state/source_deployments/<invocation>` directory. Recheck the exact clean
-   target after qualification and publish a private atomic `ready.json`
-   receipt. Do not publish an active generation or recovery-cache pointer.
+5. Materialize the candidate once in the instance's immutable, content-addressed
+   Function store. Recheck the exact clean target and atomically publish the
+   per-invocation readiness receipt under source_deployments. Only then cache
+   the probe receipt separately as staged-generation.json. A subsequent Agent
+   start may reuse it after checking the exact source commit, runtime seal and
+   artifact bytes. Missing or rejected candidates fall through to normal
+   qualification. Staging never changes the active generation or recovery
+   receipt. A raw Git pull does not create a staged receipt.
 6. Return `state=ready_to_reboot`, `message=Ready to reboot`,
    `restarts_performed=false` and `running_verified=false`, with the exact
    commit, instance, qualification and receipt location.
