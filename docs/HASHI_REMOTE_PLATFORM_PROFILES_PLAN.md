@@ -322,8 +322,8 @@ Display classes:
 
 | Class | Examples | Default display |
 |---|---|---|
-| production | HASHI1, HASHI2, HASHI9, INTEL, MSI | show |
-| rescue | WATCHTOWER, MSI-WT | show in rescue section |
+| production | HASHI1, HASHI2, HASHI9, INTEL, EXAMPLE-LAN-PEER | show |
+| rescue | WATCHTOWER, EXAMPLE-LAN-PEER-WT | show in rescue section |
 | validation | WATCHTOWER_VALIDATE, WATCHTOWER_VALIDATE2 | hide unless `--all` or diagnostics |
 | retired | old aliases | hide unless `--all` |
 
@@ -407,7 +407,7 @@ integration must cover this matrix before release:
 | HASHI1 WSL -> HASHI2 WSL same host | unique loopback ports preserved |
 | HASHI1 WSL -> HASHI9 Windows same host | correct WSL/Windows route selected |
 | HASHI9 Windows -> HASHI1 WSL | Windows-to-WSL route works or fails with clear reason |
-| HASHI1 WSL -> INTEL/MSI LAN peer | LAN route and stale default-port repair behave correctly |
+| HASHI1 WSL -> INTEL/EXAMPLE-LAN-PEER LAN peer | LAN route and stale default-port repair behave correctly |
 | WatchTower HTTP app hung | shown as HTTP timeout, not generic offline |
 | Remote sidecar absent | shown as port closed/listener absent |
 | hchat succeeds while `/remote list` red | detected as registry/display inconsistency |

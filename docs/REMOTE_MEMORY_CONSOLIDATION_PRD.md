@@ -7,7 +7,7 @@ Created: 2026-05-16
 ## 1. Summary
 
 HASHI needs a reliable way to consolidate memory from remote instances such as
-INTEL and MSI into the central Lily wiki, even when those machines are offline
+INTEL and EXAMPLE-LAN-PEER into the central Lily wiki, even when those machines are offline
 for long periods.
 
 The recommended product direction is:
@@ -65,7 +65,7 @@ Current HASHI memory consolidation is local-machine oriented. This creates gaps:
 
 ### Primary Operator
 
-The operator wants all HASHI agents across Lily PC, INTEL, MSI, and future
+The operator wants all HASHI agents across Lily PC, INTEL, EXAMPLE-LAN-PEER, and future
 instances to share durable knowledge through one wiki.
 
 ### Remote Instance
@@ -134,7 +134,7 @@ private/remote_memory_inbox/
         manifest.json
         records.jsonl.zst
         import.log
-  MSI/
+  EXAMPLE-LAN-PEER/
     ying/
       batch_20260516_091500/
 ```

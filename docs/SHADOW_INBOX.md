@@ -269,7 +269,7 @@ X-Workbench-Token: <workbench_admin_token>
 
 {
   "agent": "chloe",
-  "text": "**Checked MSI port 40729**\n- HashiCompute-SimulMT is Running\n- `/v1/translation/manifest` returned HTTP 200",
+  "text": "**Checked EXAMPLE-LAN-PEER port 40729**\n- HashiCompute-SimulMT is Running\n- `/v1/translation/manifest` returned HTTP 200",
   "workbench_only": true,
   "publication_id": "shadow-reply-req-20261202-001"
 }
@@ -286,7 +286,7 @@ X-Workbench-Token: <workbench_admin_token>
 
 {
   "agent": "chloe",
-  "text": "Daily briefing summary:\n1. All MSI services healthy.",
+  "text": "Daily briefing summary:\n1. All EXAMPLE-LAN-PEER services healthy.",
   "workbench_only": true,
   "publication_id": "shadow-voice-20261202-1800",
   "audio": {

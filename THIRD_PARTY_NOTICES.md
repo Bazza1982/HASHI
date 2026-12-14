@@ -1,5 +1,7 @@
 # Third-Party Notices
 
+These notices cover the bundled or specifically attributed components below. Optional dependencies and separately installed packages retain their upstream licences.
+
 ## Kokoro 0.9.4 and Kokoro-82M
 
 HASHI installs Kokoro only in its isolated optional TTS Function runtime. The

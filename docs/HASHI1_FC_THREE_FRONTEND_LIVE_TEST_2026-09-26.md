@@ -33,7 +33,7 @@
 
 ### FC-LIVE-002：Telegram Bot 显示名与 HASHI1 目标不一致
 
-- Telegram 聊天显示名曾显示 `大白 (MSI)` / `大白 (HASHI2)`。
+- Telegram 聊天显示名曾显示 `大白 (EXAMPLE-LAN-PEER)` / `大白 (HASHI2)`。
 - 同一聊天 `/status full` 显示的是 HASHI1 `testing` workspace，因此暂未发现错误路由证据。
 - 先保留为外部 Bot 显示名待核对项；测试期间不修改 Telegram Bot 配置。
 

@@ -116,7 +116,7 @@ cmd /c ""<resolved command> >> "<log>" 2>&1""
 - [ ] `GET http://<LAN_IP>:8766/health` → 明文 **HTTP 200**（不是 `TcpClient` 连上就算）
 - [ ] `GET http://<LAN_IP>:18800/api/hashi/connections` → `mode: "connected"`、
       `remote_authenticated: true`、`gateway_authenticated: true`、`workbench_online: true`
-- [ ] 至少实测 1 台局域网对端 HASHI（如 MSI / 主控机）双向 Probe `authenticated: true`
+- [ ] 至少实测 1 台局域网对端 HASHI（如 EXAMPLE-LAN-PEER / 主控机）双向 Probe `authenticated: true`
 - [ ] `workbench-server.jsonl` 中无 `remote_connection_fail`
 - [ ] 防火墙无冲突的 `Private` 入站 `Block` 规则（第 1 节）
 - [ ] 五个自启动任务的 `run_level` / `wrapper` 符合第 2 节

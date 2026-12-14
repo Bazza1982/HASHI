@@ -67,7 +67,7 @@ Provider 恢复参数及审计接口问题的失败也全部保留；不是删�
 `pass=false` 不修改。独立 Intel 的正常 OS 维护及延迟 recovery 另取回执；没有
 强卸载 hive、关闭未知系统句柄、重启 Profile Service 或把服务改成 SYSTEM。
 SYSTEM 只执行固定的一次性操作者清理任务。原 Intel 源码和原未跟踪成果保留，
-原自动服务的恢复情况另核实；A9_MAX 上历史 profile 阻碍不因此自动消失。
+原自动服务的恢复情况另核实；EXAMPLE-WINDOWS-HOST 上历史 profile 阻碍不因此自动消失。
 
 该维护结果不能改写为“服务停机后即时卸载通过”。常规任务的 Job、桌面、
 AppContainer 和 scratch 回收在 OS 维护前已独立验证，二者须分别报告。

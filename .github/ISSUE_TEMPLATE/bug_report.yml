@@ -1,0 +1,32 @@
+name: Bug report
+description: Report a reproducible HASHI runtime problem.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For vulnerabilities, follow the [security policy](https://github.com/Bazza1982/HASHI/blob/main/SECURITY.md).
+        Use synthetic or redacted material in this public issue.
+  - type: input
+    id: environment
+    attributes:
+      label: HASHI version and environment
+      description: Include the release or commit, OS, and engine or connector if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and actual behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted output or sample configuration
