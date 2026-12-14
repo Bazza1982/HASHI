@@ -19,6 +19,7 @@ from .diagnostics import (
     receipt_facts,
 )
 from .transcription import spoken_transcription
+from .echo_guard import is_self_echo_transcript
 from .output import OUTPUT_PROTOCOL, VideoTTSDeferred, negotiate_output
 from .billing import MediaBilling, wav_seconds
 from .transient_live_media import (
@@ -1559,6 +1560,23 @@ class CallService:
                             call.speech_index,
                         ),
                     )
+            # Capture delivered-segment indices BEFORE clearing speech_delivered
+            # so prefetched/unplayed segments never participate in self-echo
+            # matching when the frontend omits echo_reference_text.
+            previous_turn = call.turn or {}
+            previous_segments = list(previous_turn.get("speech_segments") or [])
+            delivered_indices = sorted(
+                idx
+                for idx in call.speech_delivered
+                if isinstance(idx, int) and 0 <= idx < len(previous_segments)
+            )
+            played_segments = [previous_segments[idx] for idx in delivered_indices]
+            previous_reference = "".join(
+                segment
+                if isinstance(segment, str)
+                else (segment.get("text", "") if isinstance(segment, dict) else "")
+                for segment in played_segments
+            )
             call.speech_tasks.clear()
             call.speech_task = None
             call.speech_cache.clear()
@@ -1569,6 +1587,20 @@ class CallService:
             call.speech_deadlines.clear()
             call.speech_index = -1
             call.speech_requested_index = -1
+            echo_guard = {
+                "input_source": (
+                    body.get("input_source")
+                    if isinstance(body.get("input_source"), str)
+                    else ""
+                ).strip()[:32],
+                "echo_reference_text": (
+                    body.get("echo_reference_text")
+                    if isinstance(body.get("echo_reference_text"), str)
+                    else ""
+                ).strip()[:1000],
+                "previous_text": previous_reference[:1000],
+                "cancelled_speech": bool(cancelled_speech),
+            }
             call.sequence = sequence
             turn = {
                 "turn_id": turn_id,
@@ -1599,7 +1631,9 @@ class CallService:
                 live_frame_count=len(turn_frames),
                 reason="user_input_priority" if active_before else "sequential_input",
             )
-            task = asyncio.create_task(self._run(call, turn, audio, image, turn_frames))
+            task = asyncio.create_task(
+                self._run(call, turn, audio, image, turn_frames, echo_guard=echo_guard)
+            )
             call.task = task
             call.turn_tasks[turn_id] = task
             call.active_turns[turn_id] = turn
@@ -2443,7 +2477,7 @@ class CallService:
                 **error_facts(exc, "call_opening_failed"),
             )
 
-    async def _run(self, call, turn, audio, image, turn_frames=()):
+    async def _run(self, call, turn, audio, image, turn_frames=(), *, echo_guard=None):
         start = self.clock()
         stage, stage_started = "stt", start
         try:
@@ -2485,6 +2519,29 @@ class CallService:
                     "provider_receipt"
                 ]
             audio = b""
+            # Layer 3 self-echo fallback: only evaluate when the caller
+            # explicitly reports barge_in, or when an older client omits
+            # input_source while active Agent speech was actually cancelled.
+            evidence = echo_guard or {}
+            input_source = str(evidence.get("input_source") or "").strip().lower()
+            should_check_echo = input_source == "barge_in" or (
+                not input_source and bool(evidence.get("cancelled_speech"))
+            )
+            if not ignore_reason and should_check_echo:
+                frontend_ref = str(evidence.get("echo_reference_text") or "").strip()
+                references = (
+                    (frontend_ref,)
+                    if frontend_ref
+                    else (evidence.get("previous_text"),)
+                )
+                if is_self_echo_transcript(text, references):
+                    emit(
+                        "stt_self_echo_detected",
+                        **self._facts(call, turn),
+                        stage=stage,
+                        reason="self_echo",
+                    )
+                    ignore_reason = "self_echo"
             if ignore_reason:
                 self.expire()
                 if call.phase != "active":
