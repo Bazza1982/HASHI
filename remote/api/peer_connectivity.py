@@ -1,6 +1,8 @@
 """Explicit, signed Remote connectivity probes over known LAN routes."""
 from __future__ import annotations
 
+from typing import Any
+
 import asyncio
 import ipaddress
 import json
@@ -8,11 +10,14 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, Request
+
+from .. import relay_session
 from fastapi.responses import JSONResponse
 
 from remote.security import auth
 
 from remote.local_http import is_local_http_host
+from remote import relay_session
 from remote.peer.base import normalize_instance_id
 from remote.security.shared_token import (
     HEADER_NONCE,
@@ -103,12 +108,68 @@ def attribute_destination_fault(result: dict, readiness: dict | None) -> dict:
     return result
 
 
-def summarize(forward: dict, reverse: dict) -> dict:
+_ROUTE_PROVIDERS: dict[str, object] = {}
+
+
+def register_route_provider(peer: str, provider) -> None:
+    """Let the session that owns a peer publish its route in the status payload.
+
+    The projection is keyed by peer: two peers of this instance route
+    independently, and a payload for one never borrows the other's route.
+    """
+    _ROUTE_PROVIDERS[str(peer or "")] = provider
+
+
+def _route_projection(peer: str) -> dict | None:
+    key = str(peer or "")
+    try:
+        projection = relay_session.peer_route(key)
+        if projection is None:
+            provider = _ROUTE_PROVIDERS.get(key)
+            projection = provider() if callable(provider) else None
+    except Exception:
+        return None
+    return dict(projection) if isinstance(projection, dict) else None
+
+
+def note_route_sample(
+    peer: str, forward: dict, reverse: dict, *, relay_state: Any = None
+) -> dict | None:
+    """Fold this request's own LAN sample into the peer's route decision.
+
+    The route is derived from the sample just taken, so the payload never
+    reports a route the connector did not observe for this peer. Relay
+    admission (encrypted_relay_v1 capability plus an independent relay
+    credential) is decided inside the same entry, never assumed.
+
+    ``relay_state`` is the peer's *channel* health, which only a live relay
+    transport can report. Absent it the relay stays unknown, so capability
+    plus a credential never stand in for a working relay.
+    """
+    lan_state = (
+        "ok"
+        if forward.get("state") == "ok" and reverse.get("state") == "ok"
+        else "unavailable"
+    )
+    provisioned = relay_session.configured_relay_token()
+    extra = {"relay_token": provisioned} if provisioned else {}
+    return relay_session.observe_peer(
+        peer,
+        lan_state=lan_state,
+        relay_state=relay_state,
+        hchat_token=auth.get_shared_token(),
+        **extra,
+    )
+
+def summarize(forward: dict, reverse: dict, route: dict | None = None) -> dict:
     good = sum(direction["state"] == "ok" for direction in (forward, reverse))
     failed = any(direction["state"] == "failed" for direction in (forward, reverse))
     status = "connected" if good == 2 else "one_way" if good and failed else "unverified"
-    return {"status": status, "forward": forward, "reverse": reverse,
-            "peer_verified": reverse["state"] == "ok"}
+    payload = {"status": status, "forward": forward, "reverse": reverse,
+               "peer_verified": reverse["state"] == "ok"}
+    if route is not None:
+        payload["route"] = dict(route)
+    return payload
 
 
 def _transport_reason(exc: httpx.RequestError) -> str:
@@ -279,6 +340,11 @@ def create_router(*, instance_id, protocol_manager, readiness_cache, read_body, 
                 reverse = attribute_destination_fault(
                     reverse, readiness_cache.projection(),
                 )
-            return summarize(forward, reverse)
+            # The sample this request just took is also the route sample: the
+            # same observations that answer "is the LAN usable" move the peer's
+            # route, so the payload never reports a route the connector did not
+            # derive from real evidence for this peer.
+            route = note_route_sample(peer_id, forward, reverse)
+            return summarize(forward, reverse, route=route)
 
     return router
