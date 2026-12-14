@@ -20,7 +20,7 @@ class RelayStreamTests(unittest.IsolatedAsyncioTestCase):
     async def _open(self) -> None:
         await self.stream.open("req-1")
         await self.stream.handle_frame(
-            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32}
+            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32, "request_id": "req-1"}
         )
         self.sent.clear()
 
@@ -46,7 +46,7 @@ class RelayStreamTests(unittest.IsolatedAsyncioTestCase):
         # Still only asked, not opened.
         self.assertEqual(self.stream.health_state(), relay_stream.HEALTH_UNAVAILABLE)
         await self.stream.handle_frame(
-            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32}
+            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32, "request_id": "req-1"}
         )
         self.assertEqual(self.stream.health_state(), relay_stream.HEALTH_OK)
         self.assertEqual(self.stream.route_sample(), "ok")
@@ -172,7 +172,7 @@ class RelayStreamTests(unittest.IsolatedAsyncioTestCase):
                 stream = relay_stream.RelayStream(peer="peer-b", send_frame=record)
                 await stream.open("req-1")
                 await stream.handle_frame(
-                    {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32}
+            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32, "request_id": "req-1"}
                 )
                 self.assertEqual(await stream.send(b"payload"), 1)
                 sent.clear()
@@ -214,7 +214,7 @@ class RelayStreamTests(unittest.IsolatedAsyncioTestCase):
         stream = relay_stream.RelayStream(peer="peer-b", send_frame=record)
         await stream.open("req-1")
         await stream.handle_frame(
-            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32}
+            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32, "request_id": "req-1"}
         )
         self.assertEqual(await stream.send(b"first"), 1)
         await stream.handle_frame(
@@ -235,7 +235,7 @@ class RelayStreamTests(unittest.IsolatedAsyncioTestCase):
 
         await stream.open("req-2")
         await stream.handle_frame(
-            {"v": 1, "type": "relay_open", "stream_id": "s-2", "window": 32}
+            {"v": 1, "type": "relay_open", "stream_id": "s-2", "window": 32, "request_id": "req-2"}
         )
 
         # The peer expects frame 1 on the new stream.

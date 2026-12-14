@@ -39,7 +39,7 @@ class RelayFailoverLoopTests(unittest.IsolatedAsyncioTestCase):
     async def _open_relay(self) -> None:
         await self.stream.open("req-open")
         await self.stream.handle_frame(
-            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32}
+            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32, "request_id": "req-open"}
         )
 
     # -- the loop -------------------------------------------------------

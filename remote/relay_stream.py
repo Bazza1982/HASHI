@@ -212,23 +212,36 @@ class RelayStream:
         The peer refused the frame without consuming its number, so the same
         bytes must go out under the same sequence instead of a fresh one.
         """
+        if self.state != STATE_OPEN or not self.stream_id:
+            # Nothing may go out once the stream is gone: a data frame under
+            # a dead stream id is exactly what the peer has to refuse.
+            self._refused_sequence = None
+            raise RelayStreamError(
+                "relay_stream_closed"
+                if self.state == STATE_CLOSED
+                else "relay_stream_not_open"
+            )
         sequence = self._refused_sequence
-        payload = self._pending.get(sequence) if sequence is not None else None
-        if sequence is None or payload is None:
+        if sequence is None or sequence not in self._pending:
             self._refused_sequence = None
             raise RelayStreamError("relay_stream_nothing_refused", retryable=True)
         self._refused_sequence = None
-        await self._send(
-            {
-                "v": 1,
-                "type": "relay_data",
-                "stream_id": self.stream_id,
-                "sequence": sequence,
-                "data": base64.b64encode(payload).decode("ascii"),
-            }
-        )
-        self.stats["sent"] += 1
-        self.stats["bytes_sent"] += len(payload)
+        # Hand the refused frame over first, then everything already in flight
+        # behind it: the peer refuses out-of-order data, so a later frame only
+        # lands after the one it is still waiting for has gone out.
+        for pending_sequence in [n for n in sorted(self._pending) if n >= sequence]:
+            payload = self._pending[pending_sequence]
+            await self._send(
+                {
+                    "v": 1,
+                    "type": "relay_data",
+                    "stream_id": self.stream_id,
+                    "sequence": pending_sequence,
+                    "data": base64.b64encode(payload).decode("ascii"),
+                }
+            )
+            self.stats["sent"] += 1
+            self.stats["bytes_sent"] += len(payload)
         return sequence
 
     async def close(self, reason: str = "closed") -> None:
@@ -236,6 +249,7 @@ class RelayStream:
         was_open = self.state == STATE_OPEN and bool(self.stream_id)
         self.state = STATE_CLOSED
         self._open_request_id = None
+        self._refused_sequence = None
         if was_open:
             try:
                 await self._send(
@@ -253,6 +267,15 @@ class RelayStream:
 
     # -- inbound --------------------------------------------------------
 
+    def _adopt_open(self, frame: Mapping[str, Any]) -> dict[str, Any]:
+        """Start carrying the stream a relay_open frame describes."""
+        self.stream_id = str(frame.get("stream_id") or "") or None
+        self.window = frame.get("window")
+        self._open_request_id = None
+        self.state = STATE_OPEN if self.stream_id else STATE_CLOSED
+        self._notify()
+        return {"action": "opened", "stream_id": self.stream_id}
+
     async def handle_frame(self, frame: Mapping[str, Any]) -> dict[str, Any]:
         """Apply one inbound relay frame and answer what it did.
 
@@ -262,21 +285,31 @@ class RelayStream:
         kind = str(frame.get("type") or "")
         if kind == "relay_open":
             request_id = str(frame.get("request_id") or "")
-            # Only the confirmation of the open we are still waiting for may
-            # start the stream. A reply that lands after close(), after a
-            # refusal or after a newer open belongs to a request we already
-            # gave up on: honouring it would revive a dead stream and put
+            if bool(frame.get("incoming")):
+                # A passive notification: the peer hands over a stream this
+                # side never asked for. It carries no request id, so it may
+                # only be taken while this side is idle: a client still
+                # waiting for its own receipt must not mistake it for that
+                # receipt, and a live stream is never replaced under it.
+                if self.state in (STATE_OPEN, STATE_OPENING):
+                    return {"action": "ignored", "stream_id": self.stream_id}
+                self._sequence = 0
+                self._pending.clear()
+                self._inbound.clear()
+                self._refused_sequence = None
+                return self._adopt_open(frame)
+            # An active receipt: only the confirmation of the open this side
+            # is still waiting for may start the stream, and it has to name
+            # that request. A reply that lands after close(), after a
+            # refusal or after a newer open belongs to a request already
+            # given up on: honouring it would revive a dead stream and put
             # health back to ok.
-            if self.state != STATE_OPENING or (
-                request_id and request_id != (self._open_request_id or "")
+            if (
+                self.state != STATE_OPENING
+                or request_id != (self._open_request_id or "")
             ):
                 return {"action": "ignored", "stream_id": self.stream_id}
-            self.stream_id = str(frame.get("stream_id") or "") or None
-            self.window = frame.get("window")
-            self.state = STATE_OPEN if self.stream_id else STATE_CLOSED
-            self._open_request_id = None
-            self._notify()
-            return {"action": "opened", "stream_id": self.stream_id}
+            return self._adopt_open(frame)
         if kind == "relay_data":
             sid = str(frame.get("stream_id") or "")
             if sid and self.stream_id and sid != self.stream_id:
@@ -319,8 +352,14 @@ class RelayStream:
                 # refused for now, so the stream stays open and the frame is
                 # retried under the same sequence once the window drains.
                 sequence = frame.get("sequence")
-                if isinstance(sequence, int) and sequence in self._pending:
-                    self._refused_sequence = sequence
+                if isinstance(sequence, int) and self._pending:
+                    # A refusal that names a later frame (the peer still waits
+                    # for one refused before it) must not move the retry point
+                    # forward: the earliest unacknowledged frame goes first.
+                    earliest = min(self._pending)
+                    self._refused_sequence = (
+                        earliest if sequence > earliest else sequence
+                    )
                 raise RelayStreamError(
                     relay_route.REASON_RELAY_BACKLOG, retryable=True
                 )

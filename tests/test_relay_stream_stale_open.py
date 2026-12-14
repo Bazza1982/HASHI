@@ -22,13 +22,13 @@ class StaleOpenTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_confirmation_that_lands_after_close_keeps_the_stream_dead(self):
         await self.stream.open("req-1")
         await self.stream.handle_frame(
-            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32}
+            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32, "request_id": "req-1"}
         )
         await self.stream.close()
         self.assertEqual(self.stream.health_state(), relay_stream.HEALTH_UNAVAILABLE)
 
         result = await self.stream.handle_frame(
-            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32}
+            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32, "request_id": "req-1"}
         )
 
         self.assertEqual(result["action"], "ignored")
