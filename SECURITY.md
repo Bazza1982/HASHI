@@ -6,9 +6,11 @@ current development line and include the exact version or commit. See the
 
 ## Report a vulnerability privately
 
-Use [GitHub private vulnerability reporting](https://github.com/Bazza1982/HASHI/security/advisories/new)
-when it is available. If the form is unavailable, contact a maintainer through
-an established private channel and arrange a secure way to share details.
+GitHub private vulnerability reporting is not currently enabled for this
+repository, so the "Report a vulnerability" button is not available.
+If you do not already have a private channel to a maintainer, open a minimal
+issue that only asks for a security contact — include no technical details —
+and a maintainer will arrange a private channel to receive the report.
 
 Include the affected version, platform, feature and configuration, the access
 needed to reproduce the issue, and the impact you observed. Use synthetic data
