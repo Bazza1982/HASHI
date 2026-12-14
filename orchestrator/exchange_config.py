@@ -32,6 +32,13 @@ class ExchangeConfigError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class ConnectivityPeer:
+    registered_instance_id: str
+    actor_id: str
+    remote_instance_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class ExchangeConfig:
     enabled: bool = False
     authority_id: str | None = None
@@ -40,10 +47,15 @@ class ExchangeConfig:
     instance_alias: str | None = None
     credential_ref: str | None = None
     published_agents: tuple[str, ...] = ()
+    connectivity_peers: tuple[ConnectivityPeer, ...] = ()
 
     def public_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["published_agents"] = list(self.published_agents)
+        if self.connectivity_peers:
+            value["connectivity_peers"] = [asdict(peer) for peer in self.connectivity_peers]
+        else:
+            value.pop("connectivity_peers")
         return value
 
     def connection_fingerprint(self) -> str:
@@ -54,6 +66,7 @@ class ExchangeConfig:
             "registered_instance_id": self.registered_instance_id,
             "instance_alias": self.instance_alias,
             "credential_ref": self.credential_ref,
+            "connectivity_peers": [asdict(peer) for peer in self.connectivity_peers],
         }
         return hashlib.sha256(
             json.dumps(safe, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -109,6 +122,7 @@ def parse_exchange_config(value: Any) -> ExchangeConfig:
         "instance_alias",
         "credential_ref",
         "published_agents",
+        "connectivity_peers",
     }
     unknown = set(value) - allowed
     if unknown:
@@ -135,8 +149,27 @@ def parse_exchange_config(value: Any) -> ExchangeConfig:
         raise ExchangeConfigError(str(exc)) from exc
     if len(published_agents) > 100:
         raise ExchangeConfigError("exchange.published_agents exceeds 100")
+    candidates = value.get("connectivity_peers", [])
+    if not isinstance(candidates, list) or len(candidates) > 16:
+        raise ExchangeConfigError("exchange.connectivity_peers must contain at most 16 peers")
+    peers = []
+    for peer in candidates:
+        fields = {"registered_instance_id", "actor_id", "remote_instance_id"}
+        if not isinstance(peer, Mapping) or set(peer) != fields:
+            raise ExchangeConfigError("connectivity peer identity requires all three fields")
+        try:
+            peers.append(ConnectivityPeer(
+                exchange_identifier(peer["registered_instance_id"], field="registered_instance_id"),
+                exchange_identifier(peer["actor_id"], field="actor_id"),
+                exchange_identifier(peer["remote_instance_id"], field="remote_instance_id").upper(),
+            ))
+        except AddressError as exc:
+            raise ExchangeConfigError(str(exc)) from exc
+    if (len({peer.registered_instance_id for peer in peers}) != len(peers)
+            or len({peer.remote_instance_id for peer in peers}) != len(peers)):
+        raise ExchangeConfigError("connectivity peer identities must be unique")
     if not enabled:
-        return ExchangeConfig(enabled=False, published_agents=published_agents)
+        return ExchangeConfig(enabled=False, published_agents=published_agents, connectivity_peers=tuple(peers))
     try:
         authority_id = exchange_identifier(
             value.get("authority_id"), field="authority_id"
@@ -150,6 +183,8 @@ def parse_exchange_config(value: Any) -> ExchangeConfig:
         )
     except AddressError as exc:
         raise ExchangeConfigError(str(exc)) from exc
+    if any(peer.registered_instance_id == registered_instance_id for peer in peers):
+        raise ExchangeConfigError("a connectivity peer must be a different registered instance")
     instance_alias = str(value.get("instance_alias") or "").strip().lower()
     if (
         not instance_alias.isascii()
@@ -164,6 +199,7 @@ def parse_exchange_config(value: Any) -> ExchangeConfig:
         instance_alias=instance_alias,
         credential_ref=credential_ref,
         published_agents=published_agents,
+        connectivity_peers=tuple(peers),
     )
 
 

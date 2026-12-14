@@ -183,3 +183,7 @@ operation remain owned outside HASHI. A HASHI source change, a qualified
 Functions artifact, adoption by one running instance and live public-WSS
 verification are separate evidence and must be recorded separately. Formal Hub
 identity remains a future D-stage boundary.
+
+## Optional peer coordination
+
+See [HASHI Exchange peer coordination](HASHI_EXCHANGE_PEER_COORDINATION.md) for the independent LAN coordination and local Workbench status contract.

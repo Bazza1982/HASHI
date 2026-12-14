@@ -4062,6 +4062,7 @@ def plan_firewall_maintenance(
     paired_addresses=(),
     now: Optional[float] = None,
     policy: Optional[str] = None,
+    reconcile: bool = False,
 ) -> dict:
     """Read policy and state, then say whether this tick should rewrite rules.
 
@@ -4099,6 +4100,7 @@ def plan_firewall_maintenance(
         fingerprint=digest,
         state=firewall_policy.load_state(root),
         now=now,
+        reconcile=reconcile,
     )
     decision["scope"] = scope
     return decision
@@ -4191,6 +4193,7 @@ async def maintain_firewall_once(
     hashi_root,
     runner=None,
     now: Optional[float] = None,
+    reconcile: bool = False,
 ) -> dict:
     """One tick: plan, and when the plan says so, apply and record the outcome."""
 
@@ -4220,6 +4223,7 @@ async def maintain_firewall_once(
         paired_addresses=firewall_paired_addresses(),
         now=now,
         policy=policy,
+        reconcile=reconcile,
     )
     if plan.get("action") != "apply":
         return plan
@@ -4258,6 +4262,24 @@ async def _firewall_maintenance_guarded(**kwargs) -> dict:
 
     async with _FIREWALL_MAINTENANCE_LOCK:
         return await maintain_firewall_once(**kwargs)
+
+
+async def maintain_exchange_peer_firewall() -> dict:
+    """Reconcile local policy through the same guarded entry as a periodic tick."""
+    port = _firewall_remote_port()
+    if os.name != "nt" or not port or not _hashi_root or not _control_code_root:
+        return {"action": "skip", "reason": "local_maintenance_unavailable"}
+    repair = asyncio.create_task(_firewall_maintenance_guarded(
+        root=Path(_hashi_root), port=port, code_root=_control_code_root, hashi_root=_hashi_root,
+        reconcile=True,
+    ))
+    try:
+        return await asyncio.shield(repair)
+    except asyncio.CancelledError:
+        # A Windows runner already started cannot be cancelled by task
+        # cancellation. Keep its existing maintenance lock until it settles.
+        await asyncio.gather(repair, return_exceptions=True)
+        raise
 
 
 async def firewall_maintenance_loop(
@@ -5273,6 +5295,18 @@ def create_app(
                 detail="Exchange sender instance must be local",
             )
         return str(authenticated_instance or "")
+
+    @app.get("/exchange/connectivity/status")
+    async def exchange_connectivity_status(request: Request):
+        if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(status_code=403, detail="Local caller required")
+        caller = _require_local_exchange_caller(request, body_bytes=b"")
+        if caller.upper() != str(instance_info.get("instance_id") or "").upper():
+            raise HTTPException(status_code=403, detail="Local instance proof required")
+        coordinator = getattr(_exchange_transport, "connectivity", None)
+        return _shared_token_response(request, coordinator.status() if coordinator else {
+            "schema_version": 1, "available": False, "peers": [],
+        })
 
     @app.get("/exchange/status")
     async def exchange_status(request: Request):

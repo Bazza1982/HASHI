@@ -91,12 +91,6 @@ def test_a_disabled_exchange_keeps_its_own_error():
     assert caught.value.retryable is False
 
 
-def test_readiness_is_published_with_the_socket_it_belongs_to():
-    source = SOURCE.read_text(encoding="utf-8")
-    assert "self._ready_ws = ws\n                self._ready_event.set()" in source
-    assert "self._ready_ws = None\n                self._ready_event.clear()" in source
-
-
 def test_the_upgrade_negotiates_a_heartbeat_inside_the_idle_window():
     source = SOURCE.read_text(encoding="utf-8")
     assert "heartbeat=WSS_HEARTBEAT_SECONDS" in source

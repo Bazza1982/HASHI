@@ -153,6 +153,7 @@ class ProtocolManager:
     ):
         self._hashi_root = hashi_root
         self._instance_info = instance_info
+        self.exchange_connectivity_routes = None
         self._peer_registry = peer_registry
         self._workbench_port = workbench_port
         self._capabilities = list(local_capabilities or DEFAULT_CAPABILITIES)
@@ -4414,6 +4415,13 @@ class ProtocolManager:
         from remote.api.peer_connectivity import lan_host
 
         target = str(instance_id or "").strip().upper()
+        routes = getattr(self, "exchange_connectivity_routes", None)
+        advertised = routes(target) if routes else ()
+        if advertised:
+            return [
+                f"{'https' if tls else 'http'}://{host}:{port}{path}"
+                for host, port, tls in advertised if not sender_host or sender_host == host
+            ]
         peer = self._peer_registry.get_peer(target) if self._peer_registry else None
         if peer is not None:
             candidates = self._route_candidates_for_peer(peer)
@@ -4460,10 +4468,18 @@ class ProtocolManager:
         route = self._resolve_peer_route(instance_id)
         if route is None:
             return []
+        if "tls" in route:
+            scheme = "https" if route["tls"] else "http"
+            return [f"{scheme}://{route['host']}:{route['port']}{path}"]
         return self._candidate_urls(route["host"], route["port"], path)
 
     def _resolve_peer_route(self, instance_id: str):
         normalized = str(instance_id or "").strip().upper()
+        routes = getattr(self, "exchange_connectivity_routes", None)
+        verified = routes(normalized, verified=True) if routes else ()
+        if verified:
+            host, port, tls = verified[0]
+            return {"host": host, "port": port, "instance_id": normalized, "tls": tls}
         peer = self._peer_registry.get_peer(normalized) if self._peer_registry else None
         entry = self._load_instances().get(normalized.lower())
         if peer is not None:

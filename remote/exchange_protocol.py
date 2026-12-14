@@ -22,6 +22,7 @@ SUBPROTOCOL = "hashi-exchange.v1"
 WIRE_VERSION = 1
 REMOTE_PROTOCOL_VERSION = "2.0"
 AUTHORIZED_ROUTES_CAPABILITY = "authorized_routes_v1"
+CONNECTIVITY_CAPABILITY = "connectivity_coordination_v1"
 REQUIRED_CAPABILITIES = (
     "hchat_v1",
     "receipt_v1",
@@ -190,7 +191,7 @@ def _content(value: Any) -> dict[str, Any]:
     }
 
 
-def decode_server_frame(raw: Any) -> dict[str, Any]:
+def decode_server_frame(raw: Any, *, allow_coordination_only: bool = False) -> dict[str, Any]:
     frame = strict_json(raw)
     _require(isinstance(frame, dict))
     _require(type(frame.get("v")) is int and frame["v"] == WIRE_VERSION)
@@ -204,6 +205,8 @@ def decode_server_frame(raw: Any) -> dict[str, Any]:
             "receipt",
             "delivery",
             "authorized_routes",
+            "connectivity_delivery",
+            "connectivity_receipt",
             "error",
         },
         "UNSUPPORTED_CAPABILITY",
@@ -251,7 +254,8 @@ def decode_server_frame(raw: Any) -> dict[str, Any]:
         # New relay features are optional.  The original v1 messaging baseline
         # remains sufficient for compatibility with an older Exchange.
         _require(
-            set(REQUIRED_CAPABILITIES) <= set(capabilities),
+            set(REQUIRED_CAPABILITIES) <= set(capabilities)
+            or (allow_coordination_only and CONNECTIVITY_CAPABILITY in capabilities),
             "UNSUPPORTED_CAPABILITY",
         )
         limits = _keys(
@@ -339,7 +343,7 @@ def decode_server_frame(raw: Any) -> dict[str, Any]:
                 "available": route["available"],
             })
         frame["routes"] = normalized_routes
-    elif kind == "receipt":
+    elif kind in {"receipt", "connectivity_receipt"}:
         _keys(
             frame,
             required={"v", "type", "message_id", "status"},
@@ -360,6 +364,9 @@ def decode_server_frame(raw: Any) -> dict[str, Any]:
             frame["code"] = _identifier(frame["code"], field="code")
     elif kind == "delivery":
         frame = validate_delivery_frame(frame)
+    elif kind == "connectivity_delivery":
+        from remote.exchange_connectivity import validate_delivery
+        validate_delivery(frame)
     else:
         _keys(
             frame,
@@ -451,11 +458,11 @@ def validate_delivery_deadline(
     _require(now < authorization_expires, "MESSAGE_EXPIRED")
 
 
-def hello_frame() -> dict[str, Any]:
+def hello_frame(*, connectivity: bool = False) -> dict[str, Any]:
     return {
         "v": WIRE_VERSION,
         "type": "hello",
-        "capabilities": list(CAPABILITIES),
+        "capabilities": [*CAPABILITIES, CONNECTIVITY_CAPABILITY] if connectivity else list(CAPABILITIES),
         "remote_protocol_version": REMOTE_PROTOCOL_VERSION,
     }
 
