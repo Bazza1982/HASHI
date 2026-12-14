@@ -400,7 +400,7 @@ async def provider_http_session():
     async def reject_redirect(_session, _context, _params):
         raise LiveVoiceError("live_provider_redirect", 502)
     trace.on_request_redirect.append(reject_redirect)
-    timeout = aiohttp.ClientTimeout(total=25, connect=10, sock_read=15)
+    timeout = aiohttp.ClientTimeout(total=40, connect=10, sock_read=30)
     async with aiohttp.ClientSession(timeout=timeout, trace_configs=[trace], trust_env=False) as session:
         yield session
 
