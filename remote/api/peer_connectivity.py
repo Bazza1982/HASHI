@@ -103,12 +103,39 @@ def attribute_destination_fault(result: dict, readiness: dict | None) -> dict:
     return result
 
 
-def summarize(forward: dict, reverse: dict) -> dict:
+_ROUTE_PROVIDER = None
+
+
+def register_route_provider(provider) -> None:
+    """Let the session that owns a route publish it through this status payload.
+
+    Nothing registers today when no Remote session is routing, and the payload
+    then keeps exactly the keys it had before.
+    """
+    global _ROUTE_PROVIDER
+    _ROUTE_PROVIDER = provider
+
+
+def _route_projection() -> dict | None:
+    provider = _ROUTE_PROVIDER
+    if provider is None:
+        return None
+    try:
+        projection = provider()
+    except Exception:
+        return None
+    return dict(projection) if isinstance(projection, dict) else None
+
+
+def summarize(forward: dict, reverse: dict, route: dict | None = None) -> dict:
     good = sum(direction["state"] == "ok" for direction in (forward, reverse))
     failed = any(direction["state"] == "failed" for direction in (forward, reverse))
     status = "connected" if good == 2 else "one_way" if good and failed else "unverified"
-    return {"status": status, "forward": forward, "reverse": reverse,
-            "peer_verified": reverse["state"] == "ok"}
+    payload = {"status": status, "forward": forward, "reverse": reverse,
+               "peer_verified": reverse["state"] == "ok"}
+    if route is not None:
+        payload["route"] = dict(route)
+    return payload
 
 
 def _transport_reason(exc: httpx.RequestError) -> str:
@@ -279,6 +306,6 @@ def create_router(*, instance_id, protocol_manager, readiness_cache, read_body, 
                 reverse = attribute_destination_fault(
                     reverse, readiness_cache.projection(),
                 )
-            return summarize(forward, reverse)
+            return summarize(forward, reverse, route=_route_projection())
 
     return router
