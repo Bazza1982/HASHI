@@ -475,7 +475,7 @@ INTEL  Remote 8766, Backend API 18802
 EXAMPLE-LAN-PEER    Remote 8767, Backend API 8779
 ```
 
-The repeated INTEL/EXAMPLE-LAN-PEER ports are safe only because they are on different hosts.
+The repeated EXAMPLE-WINDOWS-PC/EXAMPLE-LAN-PEER ports are safe only because they are on different hosts.
 Across a LAN, `host:port` is not a peer identity; `instance_id` is the canonical
 key. Route code and registry merge code must never collapse peers solely because
 they share the same port. Same-host validation should catch collisions only
@@ -846,7 +846,7 @@ For each pair:
    Phase 3 is acceptable only as a short transition because agent directories
    are marked `snapshot_may_be_stale`.
 6. Turn off legacy LAN auto-auth.
-7. Validate INTEL and EXAMPLE-LAN-PEER cross-host discovery.
+7. Validate EXAMPLE-WINDOWS-PC and EXAMPLE-LAN-PEER cross-host discovery.
 8. Update docs and make default-on the normal path.
 
 ## Rollback Strategy

@@ -21,7 +21,7 @@ It does not require HASHI runtime command wiring or reboot.
 
 ## Remote Startup Flow
 
-On INTEL/EXAMPLE-LAN-PEER:
+On EXAMPLE-WINDOWS-PC/EXAMPLE-LAN-PEER:
 
 ```bash
 cd /path/to/hashi
