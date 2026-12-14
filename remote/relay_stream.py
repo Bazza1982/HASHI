@@ -30,6 +30,11 @@ ENVELOPE_OVERHEAD_BYTES = 256
 #: ``relay_backlog_budget`` when the per-stream backlog bound is hit.
 BACKPRESSURE_CODES = frozenset({"RELAY_BACKPRESSURE", relay_route.REASON_RELAY_BACKLOG})
 
+#: The peer answers this when a data frame arrives out of order. While a
+#: backpressure refusal is waiting to be replayed it means "I still wait for
+#: the frame you refused", not a protocol fault.
+CODE_INVALID_SEQUENCE = "INVALID_RELAY_SEQUENCE"
+
 STATE_IDLE = "idle"
 STATE_OPENING = "opening"
 STATE_OPEN = "open"
@@ -118,6 +123,11 @@ class RelayStream:
         self._inbound: list[bytes] = []
         #: The sequence a backpressure refusal kept usable for a retry.
         self._refused_sequence: int | None = None
+        #: Sequences the peer refused for backpressure. A frame is refused only
+        #: when the peer says so: one it already received and has not yet
+        #: acknowledged must never be replayed, or the peer reports an
+        #: out-of-order sequence and drops the stream.
+        self._refused: set[int] = set()
         self._open_request_id: str | None = None
 
     # -- health ---------------------------------------------------------
@@ -129,6 +139,11 @@ class RelayStream:
 
     def healthy(self) -> bool:
         return self.health_state() == HEALTH_OK
+
+    def _forget_refusal(self, sequence: int) -> None:
+        """Drop a refused sequence once the peer has it, or never will."""
+        self._refused.discard(sequence)
+        self._refused_sequence = min(self._refused) if self._refused else None
 
     def route_sample(self) -> str:
         """The value to hand to ``note_route_sample(relay_state=...)``."""
@@ -150,6 +165,7 @@ class RelayStream:
         self._pending.clear()
         self._inbound.clear()
         self._refused_sequence = None
+        self._refused.clear()
         self.stream_id = None
         self._open_request_id = str(request_id)
         self.state = STATE_OPENING
@@ -226,6 +242,7 @@ class RelayStream:
             self._refused_sequence = None
             raise RelayStreamError("relay_stream_nothing_refused", retryable=True)
         self._refused_sequence = None
+        self._refused.clear()
         # Hand the refused frame over first, then everything already in flight
         # behind it: the peer refuses out-of-order data, so a later frame only
         # lands after the one it is still waiting for has gone out.
@@ -250,6 +267,7 @@ class RelayStream:
         self.state = STATE_CLOSED
         self._open_request_id = None
         self._refused_sequence = None
+        self._refused.clear()
         if was_open:
             try:
                 await self._send(
@@ -334,6 +352,7 @@ class RelayStream:
             if isinstance(sequence, int):
                 if self._pending.pop(sequence, None) is not None:
                     self.stats["acked"] += 1
+                self._forget_refusal(sequence)
             return {"action": "acked", "sequence": sequence}
         if kind == "relay_close":
             self.state = STATE_CLOSED
@@ -352,14 +371,34 @@ class RelayStream:
                 # refused for now, so the stream stays open and the frame is
                 # retried under the same sequence once the window drains.
                 sequence = frame.get("sequence")
-                if isinstance(sequence, int) and self._pending:
-                    # A refusal that names a later frame (the peer still waits
-                    # for one refused before it) must not move the retry point
-                    # forward: the earliest unacknowledged frame goes first.
-                    earliest = min(self._pending)
-                    self._refused_sequence = (
-                        earliest if sequence > earliest else sequence
-                    )
+                if isinstance(sequence, int):
+                    # Only the frame the peer names is refused. An earlier
+                    # frame it has already received is merely waiting for its
+                    # ack: replaying it would break the peer's ordering.
+                    if sequence in self._pending:
+                        self._refused.add(sequence)
+                    elif self._pending:
+                        self._refused.add(min(self._pending))
+                    # A refusal that names no frame we still hold leaves the
+                    # retry point where it was: there is nothing to replay.
+                    if self._refused:
+                        self._refused_sequence = min(self._refused)
+                raise RelayStreamError(
+                    relay_route.REASON_RELAY_BACKLOG, retryable=True
+                )
+            sequence = frame.get("sequence")
+            if (
+                code == CODE_INVALID_SEQUENCE
+                and self._refused_sequence is not None
+                and isinstance(sequence, int)
+                and sequence > self._refused_sequence
+            ):
+                # The peer still waits for the frame we are about to replay, so
+                # the frames sent behind it come back as out of order. That is
+                # the same backpressure window, not a fault: keep the stream and
+                # replay the refused frame first, then these in order.
+                if sequence in self._pending:
+                    self._refused.add(sequence)
                 raise RelayStreamError(
                     relay_route.REASON_RELAY_BACKLOG, retryable=True
                 )
