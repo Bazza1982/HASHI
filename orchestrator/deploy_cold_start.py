@@ -7,8 +7,8 @@ registered for that version, so the login task's launcher exited 78 at boot.
 This module answers one question *before* the checkout moves: would the login
 task's own resolution find a registered, qualified interpreter pair for the
 candidate commit?  It runs the launcher's resolver
-(``scripts.hashi_instance_cli._select_core_runtime``, the same call
-``scripts/resolve_launch_runtime.py`` makes for the login task) against a
+(``tools.core_runtime_selection._select_core_runtime``, the very call the CLI
+and ``scripts/resolve_launch_runtime.py`` make for the login task) against a
 throwaway worktree of the candidate commit, with the same registry
 (``HASHI_DATA_ROOT`` / ``default_data_root()``) that task reads.  No second
 parser, no reimplementation of the version or lock rules.
@@ -445,7 +445,7 @@ def _resolve(tree: Path, *, data_root: Path | None, resolver: Callable[..., Any]
     try:
         chooser = resolver
         if chooser is None:
-            from scripts.hashi_instance_cli import _select_core_runtime
+            from tools.core_runtime_selection import _select_core_runtime
 
             chooser = _select_core_runtime
         try:

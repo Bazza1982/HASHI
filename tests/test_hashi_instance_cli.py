@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from scripts import hashi_instance_cli
-from tools import instance_registry
+from tools import core_runtime_selection, instance_registry
 
 
 def _record(tmp_path):
@@ -601,8 +601,10 @@ def test_start_accepts_telegram_only_degraded_local_services(
         hashi_instance_cli, "inspect_instance", lambda *_args: next(snapshots)
     )
     monkeypatch.setattr(hashi_instance_cli, "_is_provisioned", lambda *_args: True)
+    # The qualified-Core chooser lives in tools.core_runtime_selection now, so
+    # the legacy fallback it consults has to be stubbed there to take effect.
     monkeypatch.setattr(
-        hashi_instance_cli, "_select_runtime", lambda *_args, **_kwargs: ["python"]
+        core_runtime_selection, "_select_runtime", lambda *_args, **_kwargs: ["python"]
     )
 
     class Process:
@@ -739,7 +741,7 @@ def test_start_timeout_preserves_actual_child_and_reports_unknown_readiness(tmp_
     registry = instance_registry.InstanceRegistry(program_root=root,program_version='test',
         registry_root=tmp_path/'registry',data_root=tmp_path/'data',environment_id='test-os')
     monkeypatch.setattr(hashi_instance_cli,'_is_provisioned',lambda *_:True)
-    monkeypatch.setattr(hashi_instance_cli,'_select_runtime',lambda *a,**k:[sys.executable])
+    monkeypatch.setattr(core_runtime_selection,'_select_runtime',lambda *a,**k:[sys.executable])
     monkeypatch.setattr(hashi_instance_cli,'inspect_instance',lambda *_:{
         "instance_id": "ALPHA", 'running':False,'lock_held':False,'healthy':False,'foreign_endpoint':False})
     children=[]
