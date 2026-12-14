@@ -1082,7 +1082,7 @@ def apply_plan(
     encoded = merged.encode("utf-8")
     if len(encoded) > MAX_AGENT_PCM_BYTES:
         raise _fail(
-            "exchange_pcm_too_large",
+            "pcm_too_large",
             f"agent.md would be {len(encoded)} bytes, over the "
             f"{MAX_AGENT_PCM_BYTES}-byte canonical limit; import fewer "
             "blocks or leave the wiki pages in Memory+",

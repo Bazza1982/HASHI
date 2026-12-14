@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator import pcm_exchange as ex
+from orchestrator import pcm_exchange_api as ex_api
 from orchestrator.pcm import (
     atomic_write_pcm,
     canonical_agent_md,
@@ -73,8 +74,20 @@ def test_an_export_over_the_agent_md_limit_is_refused_before_it_writes(tmp_path)
             expected_revision=revision,
             plan_token=token,
         )
-    assert info.value.code == "exchange_pcm_too_large"
+    # Reuse the canonical PCM capacity code the editor already raises, so a
+    # caller handles one too-large error instead of two spellings of it.
+    assert info.value.code == "pcm_too_large"
+    assert info.value.status == 413
     assert canonical_agent_md(workspace).read_bytes() == before
+
+    # The three routes all answer through _error(), so this is the shape a
+    # caller actually sees: no bare 500, the code and the readable reason.
+    response = ex_api._error(info.value)
+    assert response.status == 413
+    body = json.loads(response.text)
+    assert body["ok"] is False
+    assert body["error_code"] == "pcm_too_large"
+    assert "canonical limit" in body["error"]
 
 
 def test_deduplication_only_counts_what_is_already_in_memory(tmp_path):
