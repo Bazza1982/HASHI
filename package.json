@@ -28,8 +28,7 @@
   },
   "license": "MIT",
   "author": {
-    "name": "HASHI Team",
-    "email": "barrytianli@gmail.com"
+    "name": "HASHI Team"
   },
   "main": "cli.js",
   "bin": {

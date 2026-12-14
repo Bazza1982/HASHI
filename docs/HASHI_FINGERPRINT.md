@@ -178,7 +178,7 @@ replacement boundary, unavailable Shell start-audit storage, and mixed
 valid/out-of-scope native absolute paths. Each regression was recorded red on
 the reviewed implementation before its correction.
 
-On A9_MAX's isolated Python 3.12 test environment, 20 warm small JSON writes
+On EXAMPLE-WINDOWS-HOST's isolated Python 3.12 test environment, 20 warm small JSON writes
 measured median tool latency about 25 ms OFF and 75 ms ON; median measured
 Fingerprint time was 62 ms. Process I/O deltas were about 0.34/5.50 MB read and
 0.05/0.51 MB written for OFF/ON. These OS counters include audit/locks and are

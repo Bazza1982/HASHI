@@ -99,7 +99,7 @@ deployment expansion is governed by
 
 ## 2026-11-02 advanced voice repair
 
-The MSI user requested repair after exact diagnosis: selecting an advanced
+The EXAMPLE-LAN-PEER user requested repair after exact diagnosis: selecting an advanced
 voice saved the choice but its prerecorded entry was absent, and the service's
 Chinese language default replaced other explicitly selected Chinese voices.
 
@@ -118,7 +118,7 @@ script and verified OGG/MP3 provenance; a still-valid file with stale identity i
 regenerated. Credentials and instance paths are not copied into the bundle.
 
 The repair adds both renderer formats for the 23 advanced MiniCPM voices in the
-MSI catalogue, preserving the original 62 shipped files. Canonical product
+EXAMPLE-LAN-PEER catalogue, preserving the original 62 shipped files. Canonical product
 sample text is the only synthesis input. Generated samples are product preview
 assets, not archives of conversation speech.
 
@@ -126,7 +126,7 @@ Focused red evidence records the manual voice being replaced and the dynamic
 alias being rejected by the generator. Source tests, real model generation,
 manifest/audio verification, adoption and actual frontend publication are
 reported separately. The source candidate does not imply the active Functions
-generation has changed; MSI's user owns any necessary hot reboot.
+generation has changed; EXAMPLE-LAN-PEER's user owns any necessary hot reboot.
 
 ## 2026-11-02 — Optional automatic performance
 

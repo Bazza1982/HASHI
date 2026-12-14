@@ -2,6 +2,8 @@
 
 **Status:** Implemented on `hashi_remote_fix`  
 **Date:** 2026-05-26  
+The public runtime includes the shared routing, status changes, and the HASHI2 watchdog script (`scripts/hashi_remote_watchdog.py`); deployment-specific watchdog settings stay with each operator's own deployment.
+
 **Scope:** Remote routing, peer visibility, split-home runtime state, operator callback safety, and HASHI2 watchdog validation
 
 ## 1. Summary
