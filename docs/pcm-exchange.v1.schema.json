@@ -59,6 +59,11 @@
           "role": {"type": "string"},
           "message_id": {"type": "string"},
           "title": {"type": "string"},
+          "message_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string"}
+          },
           "part": {"type": "integer", "minimum": 1},
           "parts": {"type": "integer", "minimum": 1}
         }
