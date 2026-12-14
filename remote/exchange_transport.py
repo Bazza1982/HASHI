@@ -33,6 +33,8 @@ from remote.exchange_outbox import (
 from remote.exchange_protocol import (
     AUTHORIZED_ROUTES_CAPABILITY,
     CAPABILITIES,
+    CONNECTIVITY_CAPABILITY,
+    REQUIRED_CAPABILITIES,
     MAX_FRAME_BYTES,
     SUBPROTOCOL,
     ack_frame,
@@ -104,12 +106,16 @@ class ExchangeTransport:
         workbench_port: int,
         clock=time.time,
         random_source: random.Random | None = None,
+        connectivity=None,
     ):
         self.hashi_root = Path(hashi_root)
         self.instance_info = dict(instance_info)
         self.workbench_port = int(workbench_port)
         self.clock = clock
         self._random = random_source or random.Random()
+        self.connectivity = connectivity
+        self._coordination_waiters: dict[str, asyncio.Future] = {}
+        self._hchat_available = True
         self.outbox = ExchangeOutbox(
             self.hashi_root / "state" / "exchange_outbox.sqlite3"
         )
@@ -205,7 +211,7 @@ class ExchangeTransport:
             "connected": connected,
             "state": (
                 "ready"
-                if self._ready_event.is_set()
+                if connected
                 else ("disconnected" if config and config.enabled else "disabled")
             ),
             "authority_id": config.authority_id if config else None,
@@ -270,6 +276,12 @@ class ExchangeTransport:
                 self._connected_at = None
                 self._published_agents.clear()
                 self._negotiated_capabilities.clear()
+                if self.connectivity is not None:
+                    self.connectivity.disconnect()
+                for waiter in self._coordination_waiters.values():
+                    if not waiter.done():
+                        waiter.set_result(None)
+                self._coordination_waiters.clear()
                 if self._routes_supported:
                     self._routes_stale = True
                 self._fail_waiters("EXCHANGE_RECONNECTING")
@@ -318,7 +330,12 @@ class ExchangeTransport:
             != self._config.connection_fingerprint()
         ):
             self._clear_authorized_routes()
+            if self.connectivity is not None:
+                self.connectivity.configure(())
         self._config = config
+        if self.connectivity is not None:
+            self.connectivity.configure(config.connectivity_peers)
+        wants_coordination = bool(self.connectivity is not None and self.connectivity.peers)
         credential_digest = hashlib.sha256(credential.encode("utf-8")).hexdigest()
         timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_connect=10)
         headers = {"Authorization": f"Bearer {credential}"}
@@ -342,7 +359,7 @@ class ExchangeTransport:
                 if ws.protocol != SUBPROTOCOL:
                     raise ExchangeTransportError("SUBPROTOCOL_REJECTED")
                 self._ws = ws
-                await self._send_frame(ws, hello_frame())
+                await self._send_frame(ws, hello_frame(connectivity=wants_coordination))
                 welcome = await asyncio.wait_for(self._receive_frame(ws), timeout=5)
                 if welcome.get("type") != "welcome":
                     raise ExchangeTransportError("WELCOME_REQUIRED")
@@ -357,34 +374,50 @@ class ExchangeTransport:
                 else:
                     self._clear_authorized_routes(supported=False)
                 records = published_agent_records(self.hashi_root, config)
-                max_agents = int(
-                    (welcome.get("limits") or {}).get(
-                        "max_published_agents",
-                        0,
+                coordinating = wants_coordination and CONNECTIVITY_CAPABILITY in negotiated
+                self._hchat_available = set(REQUIRED_CAPABILITIES) <= negotiated and (
+                    bool(records) or not coordinating
+                )
+                if not self._hchat_available and not coordinating:
+                    raise ExchangeTransportError("UNSUPPORTED_CAPABILITY")
+                early_connectivity = []
+                if self._hchat_available:
+                    max_agents = int(
+                        (welcome.get("limits") or {}).get(
+                            "max_published_agents",
+                            0,
+                        )
                     )
-                )
-                if len(records) > max_agents:
-                    raise ExchangeTransportError("PUBLISH_LIMIT_EXCEEDED")
-                self._connection_phase = "publish"
-                self._publication_revision = 1
-                request_id = self._new_id("pub")
-                await self._send_frame(
-                    ws,
-                    publish_frame(
-                        request_id=request_id,
-                        revision=self._publication_revision,
-                        agents=records,
-                    ),
-                )
-                published = await asyncio.wait_for(
-                    self._receive_frame(ws), timeout=5
-                )
-                if (
-                    published.get("type") != "published"
-                    or published.get("request_id") != request_id
-                    or published.get("revision") != self._publication_revision
-                ):
-                    raise ExchangeTransportError("PUBLISH_REJECTED")
+                    if len(records) > max_agents:
+                        raise ExchangeTransportError("PUBLISH_LIMIT_EXCEEDED")
+                    self._connection_phase = "publish"
+                    self._publication_revision = 1
+                    request_id = self._new_id("pub")
+                    await self._send_frame(
+                        ws,
+                        publish_frame(
+                            request_id=request_id,
+                            revision=self._publication_revision,
+                            agents=records,
+                        ),
+                    )
+                    async with asyncio.timeout(5):
+                        while True:
+                            published = await self._receive_frame(ws)
+                            if not coordinating or published.get("type") != "connectivity_delivery":
+                                break
+                            if len(early_connectivity) >= 8:
+                                raise ExchangeTransportError("LOCAL_BACKPRESSURE")
+                            early_connectivity.append(published)
+                    if (
+                        published.get("type") != "published"
+                        or published.get("request_id") != request_id
+                        or published.get("revision") != self._publication_revision
+                    ):
+                        raise ExchangeTransportError("PUBLISH_REJECTED")
+                else:
+                    records = []
+                    self._clear_authorized_routes(supported=False)
                 self._connection_phase = "stream"
                 self._welcome = welcome
                 self._config = config
@@ -395,12 +428,18 @@ class ExchangeTransport:
                 }
                 self._connected_at = self.clock()
                 self._last_error_code = None
-                self._ready_ws = ws
-                self._ready_event.set()
+                if self._hchat_available:
+                    self._ready_ws = ws
+                    self._ready_event.set()
 
                 delivery_queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+                connectivity_queue = asyncio.Queue(maxsize=32) if coordinating else None
+                if connectivity_queue is not None:
+                    self.connectivity.connected = True
+                    for frame in early_connectivity:
+                        connectivity_queue.put_nowait(frame)
                 reader = asyncio.create_task(
-                    self._reader_loop(ws, delivery_queue),
+                    self._reader_loop(ws, delivery_queue, connectivity_queue),
                     name="hashi-exchange-reader",
                 )
                 worker = asyncio.create_task(
@@ -411,12 +450,18 @@ class ExchangeTransport:
                     self._publication_loop(ws),
                     name="hashi-exchange-publication",
                 )
-                recovery = asyncio.create_task(
-                    self._recover_outbox(ws),
-                    name="hashi-exchange-outbox-recovery",
-                )
-                tasks = {reader, worker, watcher, recovery}
-                if AUTHORIZED_ROUTES_CAPABILITY in negotiated:
+                recovery = None
+                tasks = {reader, worker, watcher}
+                if self._hchat_available:
+                    recovery = asyncio.create_task(self._recover_outbox(ws), name="hashi-exchange-outbox-recovery")
+                    tasks.add(recovery)
+                if connectivity_queue is not None:
+                    async def transmit(peer, event, content, *, in_reply_to=None):
+                        return await self._send_connectivity(ws, peer, event, content, in_reply_to=in_reply_to)
+
+                    tasks.add(asyncio.create_task(self._connectivity_loop(ws, connectivity_queue, transmit)))
+                    tasks.add(asyncio.create_task(self.connectivity.announce(transmit)))
+                if self._hchat_available and AUTHORIZED_ROUTES_CAPABILITY in negotiated:
                     tasks.add(asyncio.create_task(
                         self._authorized_routes_loop(ws),
                         name="hashi-exchange-authorized-routes",
@@ -441,6 +486,8 @@ class ExchangeTransport:
                             retryable=True,
                         )
                 finally:
+                    if coordinating:
+                        self.connectivity.disconnect()
                     for task in tasks:
                         task.cancel()
                     await asyncio.gather(
@@ -477,7 +524,11 @@ class ExchangeTransport:
     ) -> dict[str, Any]:
         message = await ws.receive()
         if message.type == aiohttp.WSMsgType.TEXT:
-            return decode_server_frame(message.data)
+            return decode_server_frame(
+                message.data, allow_coordination_only=bool(
+                    self.connectivity is not None and self.connectivity.peers
+                ),
+            )
         if message.type in {
             aiohttp.WSMsgType.CLOSE,
             aiohttp.WSMsgType.CLOSED,
@@ -503,11 +554,27 @@ class ExchangeTransport:
         self,
         ws: aiohttp.ClientWebSocketResponse,
         delivery_queue: asyncio.Queue,
+        connectivity_queue: asyncio.Queue | None = None,
     ) -> None:
         while not ws.closed:
             frame = await self._receive_frame(ws)
             kind = frame["type"]
+            if kind == "connectivity_delivery":
+                if connectivity_queue is None:
+                    raise ExchangeTransportError("UNEXPECTED_SERVER_FRAME")
+                try:
+                    connectivity_queue.put_nowait(frame)
+                except asyncio.QueueFull as exc:
+                    raise ExchangeTransportError("LOCAL_BACKPRESSURE") from exc
+                continue
+            if kind == "connectivity_receipt":
+                waiter = self._coordination_waiters.get(frame["message_id"])
+                if waiter is not None and not waiter.done():
+                    waiter.set_result(frame)
+                continue
             if kind == "delivery":
+                if not self._hchat_available:
+                    raise ExchangeTransportError("UNEXPECTED_SERVER_FRAME")
                 self._validate_delivery_binding(frame)
                 try:
                     delivery_queue.put_nowait(frame)
@@ -543,7 +610,11 @@ class ExchangeTransport:
                 )
                 request_id = str(frame.get("request_id") or "")
                 message_id = str(frame.get("message_id") or "")
-                waiter = None
+                waiter = self._coordination_waiters.get(message_id)
+                if waiter is not None:
+                    if not waiter.done():
+                        waiter.set_result(None)
+                    continue
                 if request_id:
                     waiter = self._request_waiters.pop(request_id, None)
                 if waiter is None and message_id:
@@ -561,6 +632,52 @@ class ExchangeTransport:
                 logger.warning("Exchange rejected an uncorrelated frame (%s)", error.code)
                 continue
             raise ExchangeTransportError("UNEXPECTED_SERVER_FRAME")
+
+    def coordination_configuration_matches(self, config):
+        return bool(self.connectivity and self.connectivity.connected and self._config
+                    and config.connection_fingerprint() == self._config.connection_fingerprint())
+
+    async def _send_connectivity(self, ws, peer, event, content, *, in_reply_to=None):
+        if not self.connectivity.connected or ws is not self._ws:
+            return None
+        message_id = self._new_id("conn")
+        now = self.clock()
+        waiter = asyncio.get_running_loop().create_future()
+        self._coordination_waiters[message_id] = waiter
+        try:
+            await self._send_frame(ws, {
+                "v": 1, "type": "connectivity_send", "message_id": message_id,
+                "to_instance": peer.registered_instance_id,
+                "created_at": utc_timestamp(now), "expires_at": utc_timestamp(now + 120),
+                "event": event, "in_reply_to": in_reply_to, "content": content,
+            })
+            receipt = await asyncio.wait_for(waiter, timeout=5)
+            if receipt and receipt.get("status") in {"accepted", "delivered"}:
+                return message_id
+            return None
+        except (TimeoutError, ExchangeTransportError):
+            return None
+        finally:
+            self._coordination_waiters.pop(message_id, None)
+
+    async def _connectivity_loop(self, ws, queue, transmit):
+        while not ws.closed:
+            frame = await queue.get()
+            welcome = self._welcome
+            admitted = self.connectivity.admit(frame, welcome) if welcome else None
+            ack = {"v": 1, "type": "connectivity_ack", "message_id": frame["message_id"],
+                   "delivery_id": frame["delivery_id"]}
+            if admitted is None:
+                await self._send_frame(ws, {**ack, "status": "rejected", "code": "PERMISSION_DENIED"})
+                continue
+            state, fresh = admitted
+            await self._send_frame(ws, {**ack, "status": "delivered"})
+            if fresh:
+                try:
+                    await self.connectivity.handle(state, frame, transmit)
+                except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                    state.recovery = "unverified"
+                    logger.warning("Exchange coordination failed (%s)", type(exc).__name__)
 
     def _validate_delivery_binding(self, delivery: Mapping[str, Any]) -> None:
         config = self._config
@@ -783,6 +900,11 @@ class ExchangeTransport:
                 await ws.close(code=1000)
                 return
             records = published_agent_records(self.hashi_root, config)
+            if not self._hchat_available:
+                if records and set(REQUIRED_CAPABILITIES) <= self._negotiated_capabilities:
+                    await ws.close(code=1000)
+                    return
+                continue
             if records == self._published_records:
                 continue
             self._publication_revision += 1
@@ -943,6 +1065,8 @@ class ExchangeTransport:
         authorization_resources: list[str] | None = None,
         private_authorization_proofs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        if not self._hchat_available:
+            raise ExchangeTransportError("UNSUPPORTED_CAPABILITY")
         if authorization_resources or private_authorization_proofs:
             raise ExchangeTransportError("UNSUPPORTED_CAPABILITY")
         destination = PublicAddress.parse(to_address)

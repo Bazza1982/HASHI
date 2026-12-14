@@ -312,6 +312,7 @@ def maintenance_decision(
     now: float | None = None,
     min_interval: float = DEFAULT_MIN_INTERVAL_SECONDS,
     stale_after: float = DEFAULT_STALE_AFTER_SECONDS,
+    reconcile: bool = False,
 ) -> dict[str, Any]:
     """Decide whether this tick should rewrite the rules, and why."""
 
@@ -336,6 +337,10 @@ def maintenance_decision(
         if cooling:
             return {**base, "action": "skip", "reason": "cooldown"}
         return {**base, "action": "apply", "reason": "retry_after_failure"}
+    if reconcile:
+        if cooling:
+            return {**base, "action": "skip", "reason": "cooldown"}
+        return {**base, "action": "apply", "reason": "diagnostic_recheck"}
     if applied_at and current - applied_at >= float(stale_after):
         return {**base, "action": "apply", "reason": "periodic_recheck"}
     return {**base, "action": "skip", "reason": "unchanged"}

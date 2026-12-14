@@ -910,13 +910,39 @@ class HashiRemoteApplication:
 
             exchange_config = load_exchange_config(self._hashi_root)
             if exchange_config.enabled:
+                import remote.api.server as _remote_api_server
+                from remote.exchange_connectivity import ExchangeConnectivity, is_lan_ipv4
+                from remote.peer_check import verify_peer
+
+                def local_endpoint():
+                    profile = self._protocol_manager._local_network_profile()
+                    hosts = list(dict.fromkeys(
+                        item["host"] for item in profile.get("address_candidates", [])
+                        if is_lan_ipv4(item.get("host"))
+                    ))[:4]
+                    return {"hosts": hosts, "remote_port": self._port, "tls": self._use_tls}
+
+                async def diagnose(peer):
+                    return await verify_peer(peer, self._port, tls=self._use_tls)
+
+                async def maintain(peer):
+                    current = load_exchange_config(self._hashi_root)
+                    if (not current.enabled or peer not in current.connectivity_peers
+                            or not self._exchange_transport.coordination_configuration_matches(current)):
+                        return {"action": "skip", "reason": "local_coordination_not_authorized"}
+                    return await _remote_api_server.maintain_exchange_peer_firewall()
+
+                coordination = ExchangeConnectivity(
+                    local_id=instance_id, endpoint=local_endpoint, diagnose=diagnose, maintain=maintain,
+                )
+                self._protocol_manager.exchange_connectivity_routes = coordination.routes_for
                 self._exchange_transport = ExchangeTransport(
                     hashi_root=self._hashi_root,
                     instance_info=instance_info,
                     workbench_port=workbench_port,
+                    connectivity=coordination,
                 )
                 await self._exchange_transport.start()
-                import remote.api.server as _remote_api_server
                 _remote_api_server._exchange_transport = self._exchange_transport
                 logger.info("Exchange transport: enabled (outbound WSS)")
             else:
