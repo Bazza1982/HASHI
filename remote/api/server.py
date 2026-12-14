@@ -411,6 +411,8 @@ TUI_PROXY_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 # One deadline covers task preflight, runtime qualification, launch acceptance,
 # and product readiness. A rejected launcher must never consume this window.
 COLD_RESTART_TRANSACTION_TIMEOUT_SECONDS = 300.0
+# The fixed Windows task must retire the old process before accepting the new Core.
+WINDOWS_RESTART_LAUNCH_TIMEOUT_SECONDS = 90
 RESTART_VERIFICATION_TIMEOUT_SECONDS = 300.0
 _restart_launch_request: dict[str, Any] | None = None
 
@@ -2248,7 +2250,15 @@ def _restart_hashi_process() -> dict[str, Any]:
         root = Path(_control_hashi_root)
         code_root = Path(_control_code_root or root)
         operation_id = str(request["operation_id"])
-        timeout_seconds = max(1, min(30, int(request["timeout_seconds"])))
+        # Never stop a live instance with a shortened stop/start window.
+        timeout_seconds = WINDOWS_RESTART_LAUNCH_TIMEOUT_SECONDS
+        controller_timeout = timeout_seconds + 2  # Include the controller's receipt handoff.
+        if time.monotonic() + controller_timeout > request["transaction_deadline"]:
+            raise RestartLaunchError(
+                "launcher_rejected",
+                "restart_deadline_expired",
+                "Insufficient time to launch the Windows restart controller",
+            )
         receipt_path = (
             root / "state" / "instance" / "cold-restart" /
             f"receipt-{operation_id.lower()}.json"
@@ -2279,7 +2289,7 @@ def _restart_hashi_process() -> dict[str, Any]:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             try:
-                return_code = process.wait(timeout=timeout_seconds + 2)
+                return_code = process.wait(timeout=controller_timeout)
             except subprocess.TimeoutExpired as exc:
                 process.kill()
                 process.wait(timeout=5)
@@ -6464,7 +6474,7 @@ def create_app(
                 _restart_launch_request = {
                     "old_pid": old_pid,
                     "operation_id": launch_operation_id,
-                    "timeout_seconds": max(1, min(30, int(remaining))),
+                    "transaction_deadline": transaction_deadline,
                     "python_executable": restart_python or sys.executable,
                     "runtime_data_root": (
                         restart_target.get("runtime_data_root")

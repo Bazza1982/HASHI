@@ -870,6 +870,37 @@ $Value = Get-StartupRequest
     assert observed["operation_id"] == (None if expired else "a" * 32)
 
 
+def test_graceful_stop_counts_process_scan_time_in_wait_budget():
+    result = _powershell(f"""
+$ErrorActionPreference = 'Stop'
+$Tokens = $null
+$Errors = $null
+$Ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    {_ps_string(ROOT / 'bin/bridge_ctl.ps1')}, [ref]$Tokens, [ref]$Errors)
+if ($Errors.Count) {{ throw ($Errors | Out-String) }}
+$Function = $Ast.Find({{
+    param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $Node.Name -eq 'Invoke-GracefulShutdown'
+}}, $false)
+. ([scriptblock]::Create($Function.Extent.Text))
+function Invoke-RestMethod {{ }}
+function Write-Log {{ }}
+$script:Scans = 0
+function Get-BridgeProcesses {{
+    $script:Scans++
+    if ($script:Scans -eq 1) {{
+        Start-Sleep -Milliseconds 1100
+        return @{{123='still running'}}
+    }}
+    return @{{}}
+}}
+$stopped = Invoke-GracefulShutdown -TimeoutSeconds 2
+@{{stopped=$stopped; scans=$script:Scans}} | ConvertTo-Json -Compress
+""")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"stopped": False, "scans": 1}
+
+
 @pytest.mark.parametrize("explicit_gateway,old_gateway", [(False, False), (True, False), (False, True)])
 def test_bridge_controller_launches_qualified_core_with_gateway_and_scoped_logs(tmp_path, explicit_gateway, old_gateway):
     root = tmp_path / "hashi start with spaces"

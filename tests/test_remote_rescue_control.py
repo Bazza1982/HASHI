@@ -767,6 +767,79 @@ def test_session_restart_origin_is_authenticated_once_and_saved_before_launch(tm
         assert persisted["notify_locale"] == "zh-CN"
 
 
+@pytest.mark.parametrize("stop_seconds", [0.1, 30.441, 37.478, 91.0])
+def test_windows_restart_budget_covers_stop_and_launch(tmp_path, monkeypatch, stop_seconds):
+    """Exercise the route through the actual fixed-task command and receipt reader."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    client = _client(tmp_path, max_level=AuthLevel.L3_RESTART)
+    (tmp_path / "bin").mkdir(exist_ok=True)
+    (tmp_path / "bin" / "hashi_restart_ctl.ps1").touch()
+    monkeypatch.delenv("HASHI_SERVICE_SOCKET", raising=False)
+    monkeypatch.setattr(remote_server.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(remote_server, "_precheck_hashi_restart", lambda: {
+        "python_executable": "python.exe", "runtime_data_root": str(tmp_path),
+    })
+    runtime = {"core_api": "4", "function_api": "4"}
+    monkeypatch.setattr(remote_server, "_qualified_restart_runtime", lambda **kw: None)
+    monkeypatch.setattr(remote_server, "_process_exists", lambda pid: pid == 6161)
+    current_pid = 4141
+
+    def status():
+        return {
+            "hashi_running": True, "pid": current_pid, "pid_alive": True,
+            "workbench_health": {
+                "ok": True, "ready": True, "instance_id": "HASHI_TEST",
+                "runtime": runtime, "shared_functions": {"generation_id": "sha256:abc"},
+            },
+        }
+
+    def controller(command, **kwargs):
+        def wait(timeout):
+            nonlocal current_pid
+            budget = int(command[command.index("-TimeoutSeconds") + 1])
+            accepted = stop_seconds + 5 <= min(budget, timeout)
+            if accepted:
+                current_pid = 6161
+            Path(command[command.index("-ReceiptPath") + 1]).write_text(json.dumps({
+                "operation_id": command[command.index("-OperationId") + 1],
+                "state": "launch_accepted" if accepted else "failed",
+                "evidence": {"core_pid": current_pid} if accepted else {},
+            }), encoding="utf-8")
+            return 0 if accepted else 1
+        return SimpleNamespace(pid=5252, wait=wait)
+
+    monkeypatch.setattr(remote_server, "_hashi_control_status", status)
+    monkeypatch.setattr(remote_server.subprocess, "Popen", controller)
+    response = client.post("/control/hashi/restart", json={"target_instance": "HASHI_TEST"})
+    body = response.json()
+    if stop_seconds > 90:
+        assert response.status_code == 500
+        assert body["reason_code"] == "launch_rejected"
+    else:
+        assert response.status_code == 200, body
+        assert body["state"] == "completed"
+        assert body["evidence"]["new_pid"] == 6161
+
+
+def test_windows_restart_refuses_short_budget_before_stopping(tmp_path, monkeypatch):
+    monkeypatch.delenv("HASHI_SERVICE_SOCKET", raising=False)
+    monkeypatch.setattr(remote_server.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(remote_server, "_control_hashi_root", str(tmp_path))
+    monkeypatch.setattr(remote_server, "_restart_launch_request", {
+        "operation_id": "a" * 32,
+        "transaction_deadline": remote_server.time.monotonic() + 30,
+    })
+    monkeypatch.setattr(
+        remote_server, "_hashi_restart_command",
+        lambda **kw: pytest.fail("must not attempt a short restart"),
+    )
+    with pytest.raises(remote_server.RestartLaunchError) as error:
+        remote_server._restart_hashi_process()
+    assert error.value.reason_code == "restart_deadline_expired"
+
+
 @pytest.mark.parametrize("outcome", ["ready", "wrong-runtime", "never-ready"])
 def test_cold_restart_allows_slow_qualified_start_but_keeps_terminal_checks(
     tmp_path, monkeypatch, outcome,
