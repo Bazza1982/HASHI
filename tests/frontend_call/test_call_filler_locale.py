@@ -198,7 +198,6 @@ async def test_same_slot_never_shares_audio_across_languages(tmp_path):
             "owner", {**binding, "operation": "filler", "slot": 3}
         )
         assert first["filler_locale"] == "en"
-        first_asset = first["content_b64"]
 
         await _submit_turn(service, adapters, binding, "请讲。", "turn-2", 2)
         second = await service.invoke(

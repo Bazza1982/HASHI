@@ -20,7 +20,7 @@ from orchestrator.runtime_contract import (
     CORE_HOST_ROLE, FUNCTIONS_ROLE, load_runtime_policy, validate_standard_dependencies,
     load_qualified_runtime, verify_runtime_files, RuntimeContractError,
     qualified_runtime_from_reference, runtime_installation_reference,
-    compare_runtime_boundary, compare_runtime_fingerprints,
+    compare_runtime_boundary, compare_runtime_fingerprints, _is_incidental_python_cache,
 )
 
 
@@ -71,8 +71,13 @@ def snapshot_reference(code_root, *, base_root, functions_site, destination,
            for path in base_root.rglob("*")):
         destination.parent.mkdir(parents=True, exist_ok=True)
         base_root = _copy_runtime_tree(base_root, destination.with_suffix(".base"), base=True)
+    # Imports can regenerate caches in the reference interpreter after capture.
+    # The runtime verifier already recognizes caches backed by sealed sources.
+    base_files = file_table(base_root)
+    base_files = {relative: digest for relative, digest in base_files.items()
+                  if not _is_incidental_python_cache(relative, base_files)}
     value = {"schema_version": 1, "base_root": str(base_root),
-             "base_files": file_table(base_root), "functions_site": str(functions_site),
+             "base_files": base_files, "functions_site": str(functions_site),
              "functions_files": file_table(functions_site),
              "dependency_digest": digest, "distributions": packages}
     destination.parent.mkdir(parents=True, exist_ok=True)
