@@ -392,3 +392,43 @@ async def test_a_picture_that_cannot_be_typed_degrades_to_status_text(tmp_path: 
     assert payload["screenshot"] is None
     assert payload["screenshot_reason"] == "screenshot_unavailable"
     assert "data:image" not in answer
+
+
+def test_a_lan_front_end_address_never_receives_the_admin_token(tmp_path: Path):
+    from unittest import mock
+
+    from orchestrator.blackboard import _is_loopback_frontend_url
+
+    assert _is_loopback_frontend_url("http://127.0.0.1:3001")
+    assert _is_loopback_frontend_url("http://localhost:3001")
+    assert _is_loopback_frontend_url("http://[::1]:3001")
+    assert not _is_loopback_frontend_url("http://192.168.50.20:3001")
+
+    board = _board(tmp_path)
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "service_endpoints.json").write_text(
+        json.dumps(
+            {
+                "services": {
+                    "workbench_frontend": {"base_url": "http://192.168.50.20:3001"}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "secrets.json").write_text(
+        json.dumps({"workbench_admin_token": TOKEN}), encoding="utf-8"
+    )
+    seen: list = []
+
+    def _refuse(request, *args, **kwargs):
+        seen.append(getattr(request, "full_url", request))
+        raise AssertionError("a LAN address must never be asked for a picture")
+
+    with mock.patch("urllib.request.urlopen", _refuse):
+        observed = _observe(tmp_path, board, include_screenshot=True)
+
+    assert seen == []
+    assert observed["ok"] is True
+    assert observed["screenshot"] is None
+    assert observed["screenshot_reason"] == "workbench_unavailable"

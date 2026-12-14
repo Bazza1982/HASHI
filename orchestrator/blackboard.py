@@ -1361,6 +1361,25 @@ def _include_screenshot(arguments: Mapping[str, Any]) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes"}
 
 
+_LOOPBACK_FRONTEND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_frontend_url(base_url: str) -> bool:
+    """True when ``base_url`` addresses this machine's loopback interface.
+
+    The capture route is served by the local Workbench front-end: its origin
+    guard rejects LAN-addressed requests, and the admin token must never be
+    sent anywhere else.
+    """
+    import urllib.parse
+
+    try:
+        host = (urllib.parse.urlsplit(base_url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in _LOOPBACK_FRONTEND_HOSTS
+
+
 def _workbench_endpoint(home: Path) -> tuple[str, str]:
     """(base_url, admin_token) of the Workbench front-end serving this instance.
 
@@ -1404,7 +1423,12 @@ def _workbench_endpoint(home: Path) -> tuple[str, str]:
         token = ""
     from orchestrator.config import normalize_workbench_frontend_url
 
-    return normalize_workbench_frontend_url(base_url), token
+    url = normalize_workbench_frontend_url(base_url)
+    if not url or not _is_loopback_frontend_url(url):
+        # The Workbench origin guard refuses LAN-addressed requests, and
+        # the admin token must not travel to an address we did not expect.
+        return "", ""
+    return url, token
 
 
 def _capture_picture(

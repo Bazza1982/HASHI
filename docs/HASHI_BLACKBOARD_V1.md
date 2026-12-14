@@ -168,6 +168,9 @@ involved, and an ordinary observe never waits on rendering.
 * A missing, malformed or unreachable front-end address only disables capture:
   the Backend API still starts and observe still returns the board state and
   events.
+* Only a loopback front-end address (`127.0.0.1`, `localhost`, `::1`) is
+  ever asked: the Workbench origin guard refuses LAN-addressed requests,
+  and the admin token is attached only to that expected loopback endpoint.
 
 
 * Every route uses the existing Backend API **strict** authentication entry;
