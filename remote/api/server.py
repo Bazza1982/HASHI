@@ -3573,6 +3573,19 @@ def _restart_notice_fallback_text(
     return f"❌ {instance} restart failed during {stage}: {reason}"
 
 
+def _derived_receipt_publication_id(notice_id: str) -> str:
+    """Publication id for a receipt whose original id is held by an older message.
+
+    A receipt written before the category release shares its publication id with
+    a message that carries no ``kind``. Session storage now refuses to change the
+    category of that message, so replaying the original id conflicts forever.
+    The derived id is stable, so later retries keep deduplicating on it.
+    """
+
+    base = notice_id if len(notice_id) <= 180 else notice_id[:180]
+    return f"{base}-r2"
+
+
 def _notify_restart_result(
     *,
     agent: str,
@@ -3609,8 +3622,9 @@ def _notify_restart_result(
     }
     origin = record.get("notify_origin")
     if origin:
+        remembered = str((record.get("notification") or {}).get("publication_id") or "")
         notification.update(origin=origin, ui_locale=record.get("notify_locale"),
-                            publication_id=origin["notice_id"])
+                            publication_id=remembered or origin["notice_id"])
         source = str(origin["instance_id"]).upper()
         if source != str(_instance_info.get("instance_id") or "").upper():
             trusted, reason, _peer = _peer_has_completed_handshake(source)
@@ -3625,9 +3639,33 @@ def _notify_restart_result(
                 response = _post_json_with_optional_hmac(urls[0], notification, timeout=5)
             except Exception as exc:
                 return {"state": "failed", "error": str(exc)}
-            return ({"state": "delivered", "agent": normalized_agent}
-                    if isinstance(response, dict) and response.get("ok") is True
-                    else {"state": "failed", "error": "origin_publication_not_confirmed"})
+            if isinstance(response, dict) and response.get("ok") is True:
+                return {"state": "delivered", "agent": normalized_agent}
+            if (
+                isinstance(response, dict)
+                and response.get("__http_status") == 409
+                and notification["publication_id"] == origin["notice_id"]
+            ):
+                # A receipt written before categories existed shares its id with a
+                # message that has no kind; replaying that id is refused as a
+                # category conflict. Republish once under a derived id and keep it
+                # on the record so every later retry deduplicates on that id.
+                derived = _derived_receipt_publication_id(origin["notice_id"])
+                notification["publication_id"] = derived
+                try:
+                    response = _post_json_with_optional_hmac(
+                        urls[0], notification, timeout=5
+                    )
+                except Exception as exc:
+                    return {"state": "failed", "error": str(exc),
+                            "publication_id": derived}
+                if isinstance(response, dict) and response.get("ok") is True:
+                    return {"state": "delivered", "agent": normalized_agent,
+                            "publication_id": derived}
+                return {"state": "failed", "error": "origin_publication_not_confirmed",
+                        "publication_id": derived,
+                        "error_code": "receipt_publication_conflict"}
+            return {"state": "failed", "error": "origin_publication_not_confirmed"}
     body = json.dumps(
         notification,
         separators=(",", ":"),
@@ -3692,6 +3730,8 @@ def _retry_restart_notification(record):
         return record
     record["notification"] = {"state": "pending", "attempts": attempts + 1,
                               "next_attempt_at": time.time() + min(300, 5 * 3 ** attempts)}
+    if delivery.get("publication_id"):
+        record["notification"]["publication_id"] = delivery["publication_id"]
     record = _write_restart_record(record)
     result = _notify_restart_result(agent=record.get("notify_agent") or record.get("requester_agent"), record=record)
     record["notification"].update(result)
