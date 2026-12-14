@@ -1668,7 +1668,50 @@ function Set-RemoteDeclaredFirewallPolicy {
     # unreadable, which must never be mistaken for the default policy.
     $TempPath = "$Path.tmp-$PID"
     [IO.File]::WriteAllText($TempPath, $Json, (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $TempPath -Destination $Path -Force
+    # Windows PowerShell's Move-Item -Force removes the destination before the
+    # move, and .NET's File.Replace falls back to that same delete-then-move
+    # when ReplaceFile is refused, so neither is safe for a concurrent reader.
+    # MoveFileEx replaces the directory entry in one step; the first write is a
+    # same-volume move. A reader holding the old file without delete sharing
+    # refuses the swap for a moment, so retry briefly instead of widening it.
+    if (-not ('Hashi.AtomicPolicyFile' -as [type])) {
+        Add-Type -Namespace Hashi -Name AtomicPolicyFile -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+private static extern bool MoveFileEx(string existingFile, string newFile, int flags);
+public static void Replace(string source, string target) {
+    const int ReplaceExisting = 1;
+    const int WriteThrough = 8;
+    if (!MoveFileEx(source, target, ReplaceExisting | WriteThrough)) {
+        throw new System.IO.IOException("MoveFileEx failed: " + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+    }
+}
+'@
+    }
+    $Attempt = 0
+    while ($true) {
+        try {
+            if ([IO.File]::Exists($Path)) {
+                [Hashi.AtomicPolicyFile]::Replace($TempPath, $Path)
+            } else {
+                [IO.File]::Move($TempPath, $Path)
+            }
+            break
+        } catch [System.IO.IOException] {
+            $Attempt++
+            if ($Attempt -ge 40) {
+                Remove-Item -LiteralPath $TempPath -Force -ErrorAction SilentlyContinue
+                throw
+            }
+            Start-Sleep -Milliseconds 25
+        } catch [System.UnauthorizedAccessException] {
+            $Attempt++
+            if ($Attempt -ge 40) {
+                Remove-Item -LiteralPath $TempPath -Force -ErrorAction SilentlyContinue
+                throw
+            }
+            Start-Sleep -Milliseconds 25
+        }
+    }
     return $Clean
 }
 
