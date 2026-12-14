@@ -135,7 +135,7 @@ class PcmExchangeApi:
             current, revision = self._snapshot(workspace)
             plan = exchange.build_plan(
                 parsed.document,
-                existing_memory=current,
+                existing_memory=self._memory_from_snapshot(current),
                 accept_instructions=bool(body.get("accept_instructions")),
                 origin=parsed.origin,
                 target=agent,
@@ -165,7 +165,7 @@ class PcmExchangeApi:
             current, revision = self._snapshot(workspace)
             plan = exchange.build_plan(
                 parsed.document,
-                existing_memory=current,
+                existing_memory=self._memory_from_snapshot(current),
                 accept_instructions=bool(body.get("accept_instructions")),
                 origin=parsed.origin,
                 target=agent,
@@ -244,6 +244,22 @@ class PcmExchangeApi:
         except Exception:
             return ""
         return document.memory
+
+
+    @staticmethod
+    def _memory_from_snapshot(content: str) -> str:
+        """Scope deduplication to the memory block of the reviewed snapshot.
+
+        Reading agent.md again would describe a document that may have moved
+        on between the preview and the import; the text handed in here is the
+        snapshot already paired with its revision.
+        """
+        from orchestrator.pcm import parse_pcm_text
+
+        try:
+            return parse_pcm_text(content).memory
+        except Exception:
+            return ""
 
 
 def register_pcm_exchange(api) -> None:

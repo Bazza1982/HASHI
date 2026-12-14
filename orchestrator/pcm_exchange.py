@@ -334,12 +334,18 @@ def normalise_include(include: Iterable[str] | None) -> tuple[str, ...]:
 
 
 def _inside(root: Path, path: Path) -> bool:
-    """True only when the resolved page still lives inside its tree."""
+    """True only when the resolved page stays inside the tree as declared.
+
+    The anchor is the declared parent, not the resolved root: a Memory+ root
+    that is itself redirected would otherwise carry unrelated files back
+    inside the comparison.
+    """
     try:
-        path.resolve().relative_to(root.resolve())
-        return True
+        declared = root.parent.resolve() / root.name
+        path.resolve().relative_to(declared)
     except (OSError, ValueError):
         return False
+    return True
 
 
 def _memory_plus_bodies(workspace_dir: str) -> tuple[dict[str, str], list[str]]:
@@ -390,6 +396,20 @@ def _memory_plus_bodies(workspace_dir: str) -> tuple[dict[str, str], list[str]]:
         omissions.append(f"wiki: unreadable ({type(exc).__name__})")
     if pages:
         out["wiki"] = "\n\n".join(pages)
+    notebook_path = root / MEMORY_PLUS_NOTEBOOK
+    if (
+        notebook_path.exists()
+        and not notebook_path.is_file()
+        and not any(item.startswith("notebook/") for item in omissions)
+    ):
+        omissions.append(f"notebook/{notebook_path.name}: not a regular file")
+    wiki_path = root / MEMORY_PLUS_WIKI
+    if (
+        wiki_path.exists()
+        and not wiki_path.is_dir()
+        and not any(item.startswith("wiki") for item in omissions)
+    ):
+        omissions.append(f"wiki/{wiki_path.name}: not a directory")
     return out, omissions
 
 
@@ -1057,6 +1077,17 @@ def apply_plan(
         existing_body = text[start:end].rstrip()
         merged_body = (existing_body + "\n\n" + body).strip() + "\n"
         merged = text[:start] + merged_body + text[end:]
+    from orchestrator.agent_pcm_edit import MAX_AGENT_PCM_BYTES
+
+    encoded = merged.encode("utf-8")
+    if len(encoded) > MAX_AGENT_PCM_BYTES:
+        raise _fail(
+            "exchange_pcm_too_large",
+            f"agent.md would be {len(encoded)} bytes, over the "
+            f"{MAX_AGENT_PCM_BYTES}-byte canonical limit; import fewer "
+            "blocks or leave the wiki pages in Memory+",
+            status=413,
+        )
     result = replace_agent_pcm(workspace_dir, str(current.get("revision")), merged)
     return {
         "ok": True,

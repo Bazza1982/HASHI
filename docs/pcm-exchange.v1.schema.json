@@ -58,7 +58,9 @@
           "block": {"type": "string"},
           "role": {"type": "string"},
           "message_id": {"type": "string"},
-          "title": {"type": "string"}
+          "title": {"type": "string"},
+          "part": {"type": "integer", "minimum": 1},
+          "parts": {"type": "integer", "minimum": 1}
         }
       }
     }
