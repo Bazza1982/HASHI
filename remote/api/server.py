@@ -105,6 +105,7 @@ from ..audit.logger import get_audit_logger
 from ..local_http import local_http_hosts, local_http_url
 from .diag_logs import DiagLogsGate, build_diag_log_roots, install_diag_logs_routes
 from .lan_readiness import LanReadinessCache, MAX_REPORT_BYTES
+from . import peer_connectivity
 from ..protocol_ack import ack_state_path, load_ack_state, record_protocol_ack
 from ..protocol_outbound import (
     load_outbound_state,
@@ -4170,6 +4171,14 @@ def create_app(
                 },
             )
         return {"ok": True, "lan_readiness": projection}
+
+    app.include_router(peer_connectivity.create_router(
+        instance_id=str(instance_info.get("instance_id") or "").strip().upper(),
+        protocol_manager=protocol_manager,
+        readiness_cache=lan_readiness_cache,
+        read_body=_bounded_request_body,
+        signed_response=_shared_token_response,
+    ))
 
     @app.get("/version/v1")
     async def version_query(request: Request):

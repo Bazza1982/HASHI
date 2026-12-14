@@ -4409,6 +4409,30 @@ class ProtocolManager:
             peer_host=str(peer.host or ""),
         )
 
+    def lan_connectivity_urls(self, instance_id: str, path: str, *, sender_host: str = "") -> list[str]:
+        """Use discovery's known routes without a health pre-probe or a caller-supplied port."""
+        from remote.api.peer_connectivity import lan_host
+
+        target = str(instance_id or "").strip().upper()
+        peer = self._peer_registry.get_peer(target) if self._peer_registry else None
+        if peer is not None:
+            candidates = self._route_candidates_for_peer(peer)
+        else:
+            candidates = self._route_candidates_for_entry(self._load_instances().get(target.lower()))
+        eligible = {
+            lan_host(candidate.host): candidate.port for candidate in candidates
+            if not candidate.same_host and 0 < candidate.port < 65536
+        }
+        eligible.pop("", None)
+        if sender_host:
+            eligible = {sender_host: eligible[sender_host]} if sender_host in eligible else {}
+        if not eligible:
+            return []
+        port = next(iter(eligible.values()))
+        hosts = self._ordered_candidate_hosts(target, port, list(eligible))[:2]
+        first = [self._candidate_urls(host, eligible[host], path) for host in hosts]
+        return [urls[scheme] for scheme in range(2) for urls in first]
+
     def get_route_diagnostics(self) -> dict[str, Any]:
         instances = self._load_instances()
         return {
