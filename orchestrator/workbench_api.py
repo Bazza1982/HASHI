@@ -736,6 +736,9 @@ class WorkbenchApiServer:
         register_desktop_api(self)
         from orchestrator.agent_presence_control_api import register_agentpresence_controls
         register_agentpresence_controls(self)
+        from orchestrator.pcm_exchange_api import register_pcm_exchange
+
+        register_pcm_exchange(self)
         self.demo_connector = DemoConnector(self)
         self.demo_connector.register(self.app)
         from orchestrator.frontend_media_setup import CurrentVoiceSecrets, VoiceSetupSecretResolver
