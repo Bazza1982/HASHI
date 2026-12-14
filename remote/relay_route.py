@@ -81,7 +81,7 @@ def select_route(
     relay_ok = _healthy(relay_state)
 
     if direct_ok and current == RELAY:
-        if streak < required:
+        if relay_ok and streak < required:
             return {
                 "schema_version": SCHEMA_VERSION,
                 "route": RELAY,

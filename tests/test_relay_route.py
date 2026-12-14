@@ -40,6 +40,28 @@ class TestSelectRoute:
         assert choice["switch_back_pending"] is True
         assert choice["samples_remaining"] == rr.LAN_SWITCH_BACK_SAMPLES - 1
 
+    def test_a_dead_relay_hands_the_session_to_the_lan_before_the_streak(self):
+        """Holding a broken relay for stability drops the only healthy path."""
+
+        choice = rr.select_route(
+            direct_state="ok",
+            relay_state="unavailable",
+            current=rr.RELAY,
+            lan_ok_streak=1,
+        )
+
+        assert choice["route"] == rr.DIRECT
+        assert choice["reason"] == rr.REASON_SWITCH_BACK
+        assert choice["switch_back_pending"] is False
+        assert choice["samples_remaining"] == 0
+
+    def test_a_disabled_relay_never_keeps_a_session_off_the_lan(self):
+        choice = rr.select_route(
+            direct_state="ok", relay_state="disabled", current=rr.RELAY, lan_ok_streak=0
+        )
+
+        assert choice["route"] == rr.DIRECT
+
     def test_a_relay_session_returns_to_the_lan_once_the_streak_is_reached(self):
         choice = rr.select_route(
             direct_state="ok",
