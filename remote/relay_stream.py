@@ -417,7 +417,7 @@ class RelayStream:
         # acknowledgement would clear the pending frame of the new stream and a
         # late close would mark it unavailable.
         named = str(frame.get("stream_id") or "")
-        if named and self.stream_id and named != self.stream_id:
+        if named and named != self.stream_id:
             return {"action": "ignored", "stream_id": self.stream_id}
         if kind == "relay_data":
             payload = _decode_data(frame.get("data"))
