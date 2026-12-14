@@ -401,13 +401,14 @@ def test_functions_only_builder_never_writes_inside_existing_core_base(native_ro
 
 def test_management_launcher_uses_only_the_qualified_core(native_roles, monkeypatch, tmp_path):
     from scripts import hashi_instance_cli
+    from tools import core_runtime_selection
     from tools.instance_registry import InstanceRegistryError
 
     code_root = Path(native_roles["code_root"])
     checker = code_root / "scripts/check_runtime_selection.py"
     checker.parent.mkdir(exist_ok=True)
     shutil.copyfile(ROOT / "scripts/check_runtime_selection.py", checker)
-    monkeypatch.setattr(hashi_instance_cli, "_prepared_role_candidates",
+    monkeypatch.setattr(core_runtime_selection, "_prepared_role_candidates",
                         lambda _root: [[native_roles["functions"]["executable"]]])
     command = hashi_instance_cli._select_core_runtime(code_root)
     assert command == [native_roles["core"]["executable"], "-I", "-B"]
@@ -432,7 +433,7 @@ def test_management_launcher_uses_only_the_qualified_core(native_roles, monkeypa
     assert not (unrelated / "__pycache__").exists()
     # The current test driver is not an installer-selected FR. Exact approved
     # Python/dependencies alone must not authorize it to choose a Core.
-    monkeypatch.setattr(hashi_instance_cli, "_prepared_role_candidates",
+    monkeypatch.setattr(core_runtime_selection, "_prepared_role_candidates",
                         lambda _root: [[sys.executable]])
     with pytest.raises(InstanceRegistryError, match="installer-qualified"):
         hashi_instance_cli._select_core_runtime(code_root)
@@ -810,6 +811,7 @@ def test_real_cli_tool_and_hook_entrypoints_preserve_installer_seals(native_role
     from tools.registry import ToolRegistry
     import orchestrator.runtime_contract as contract
     from scripts import hashi_instance_cli
+    from tools import core_runtime_selection
 
     reference = json.loads(Path(native_roles["selection"]).read_bytes())["functions"]
     admitted = contract.qualified_runtime_from_reference(reference, code_root=ROOT)
@@ -847,7 +849,7 @@ def test_real_cli_tool_and_hook_entrypoints_preserve_installer_seals(native_role
         assert "--context" in result.stdout
     finally:
         invocation.close()
-    monkeypatch.setattr(hashi_instance_cli, "_runtime_candidates", lambda _: [[python]])
+    monkeypatch.setattr(core_runtime_selection, "_runtime_candidates", lambda _: [[python]])
     for full in (False, True):
         assert hashi_instance_cli._select_runtime(ROOT, full=full) == [python, "-B"]
     setting = next(value for value in flags if value.startswith("hooks.SessionStart="))
