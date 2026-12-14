@@ -338,8 +338,11 @@ class RelayStream:
         return sequence
 
     async def close(self, reason: str = "closed") -> None:
-        self._advance_generation()
         """Close the stream. Health drops to ``unavailable`` immediately."""
+        # Exactly one generation change, and it happens before the close frame is
+        # written: a passive stream adopted while that write is still out keeps
+        # its own identity, and nothing after the await touches this state again.
+        self._advance_generation()
         was_open = self.state == STATE_OPEN and bool(self.stream_id)
         self.state = STATE_CLOSED
         self._open_request_id = None
@@ -363,9 +366,11 @@ class RelayStream:
 
     # -- inbound --------------------------------------------------------
 
-        self._advance_generation()
     def _adopt_open(self, frame: Mapping[str, Any]) -> dict[str, Any]:
         """Start carrying the stream a relay_open frame describes."""
+        # Every adopted stream gets its own generation; the stream it replaces
+        # may still have a write in flight that must not close this one.
+        self._advance_generation()
         self.stream_id = str(frame.get("stream_id") or "") or None
         self.window = frame.get("window")
         self._open_request_id = None
@@ -434,6 +439,9 @@ class RelayStream:
                 self._forget_refusal(sequence)
             return {"action": "acked", "sequence": sequence}
         if kind == "relay_close":
+            # The peer closed this stream; the next one needs its own identity so
+            # that a late write of this stream cannot mark it unavailable.
+            self._advance_generation()
             self.state = STATE_CLOSED
             self._notify()
             return {
