@@ -147,7 +147,28 @@ optional arguments extend that call for this consumer only:
 
 An in-process VoiceManager is still accepted for embedded runtimes, which keeps
 one implementation for both wirings.
-## Security boundaries
+
+## Screenshots on demand
+
+`blackboard_observe` takes an optional `include_screenshot: true`. Only that
+call asks the Workbench front-end that is showing the board for one picture
+(`POST /api/v1/blackboards/{bb_id}/capture`, the single-shot route); the
+address comes from the published `workbench_frontend` endpoint, falling back to
+`global.workbench_frontend_url`. No new service and no background capture are
+involved, and an ordinary observe never waits on rendering.
+
+* With a page showing the board, the Agent tool answer carries a native
+  **image content block** plus the JSON status text (`ok`, board `state`,
+  `screenshot: null`, `screenshot_attached: true`). The model sees the picture;
+  the data URL is never pasted into the transcript.
+* When there is no picture the answer stays text only, with `screenshot: null`
+  and `screenshot_reason` naming why (`board_not_open`, `not_capturable`,
+  `too_large`, `capture_failed`, `workbench_unavailable`,
+  `workbench_unreachable`, `screenshot_unavailable`).
+* A missing, malformed or unreachable front-end address only disables capture:
+  the Backend API still starts and observe still returns the board state and
+  events.
+
 
 * Every route uses the existing Backend API **strict** authentication entry;
   there is no second token and no anonymous path. Audio playback additionally

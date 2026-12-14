@@ -101,20 +101,30 @@ class ServiceManager:
         Backend API, so the capture route is only reachable through an endpoint
         of its own; the Backend API entry would report ``workbench_unreachable``
         for a route it does not serve.
+
+        Page capture is optional: a malformed address is dropped here instead
+        of raising. This runs inside Backend API startup, so a bad URL must
+        never take the API - or an ordinary observe - down with it.
         """
 
-        registry = getattr(self.kernel, "endpoint_registry", None)
-        raw = str(getattr(global_cfg, "workbench_frontend_url", "") or "").strip()
-        if registry is None or not raw:
-            return
-        parsed = urllib.parse.urlsplit(raw)
-        if not parsed.hostname:
-            main_logger.warning(
-                "Workbench front-end URL is malformed; page capture stays unavailable: %s",
-                raw,
-            )
-            return
         try:
+            from orchestrator.config import normalize_workbench_frontend_url
+
+            registry = getattr(self.kernel, "endpoint_registry", None)
+            configured = str(
+                getattr(global_cfg, "workbench_frontend_url", "") or ""
+            ).strip()
+            raw = normalize_workbench_frontend_url(configured)
+            if registry is None:
+                return
+            if not raw:
+                if configured:
+                    main_logger.warning(
+                        "Workbench front-end URL is malformed; page capture stays unavailable: %s",
+                        configured,
+                    )
+                return
+            parsed = urllib.parse.urlsplit(raw)
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
             registry.publish(
                 "workbench_frontend",

@@ -1402,7 +1402,9 @@ def _workbench_endpoint(home: Path) -> tuple[str, str]:
         token = str(secrets.get("workbench_admin_token") or "").strip()
     except Exception:
         token = ""
-    return base_url.rstrip("/"), token
+    from orchestrator.config import normalize_workbench_frontend_url
+
+    return normalize_workbench_frontend_url(base_url), token
 
 
 def _capture_picture(
@@ -1416,24 +1418,31 @@ def _capture_picture(
     """
     import urllib.request
 
-    base_url, token = _workbench_endpoint(home)
-    if not base_url:
+    try:
+        base_url, token = _workbench_endpoint(home)
+        if not base_url:
+            return None, "workbench_unavailable"
+        body = json.dumps({"instance": str(record.get("instance") or "")}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-Workbench-Token"] = token
+        request = urllib.request.Request(
+            f"{base_url}/api/v1/blackboards/{record['blackboard_id']}/capture",
+            data=body,
+            method="POST",
+            headers=headers,
+        )
+    except Exception:
+        # A front-end address the request cannot even be built from is the same
+        # answer as no address at all: capture is optional, the board is not.
         return None, "workbench_unavailable"
-    body = json.dumps({"instance": str(record.get("instance") or "")}).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["X-Workbench-Token"] = token
-    request = urllib.request.Request(
-        f"{base_url}/api/v1/blackboards/{record['blackboard_id']}/capture",
-        data=body,
-        method="POST",
-        headers=headers,
-    )
     try:
         with urllib.request.urlopen(request, timeout=SCREENSHOT_TIMEOUT_S) as answer:
             payload = json.loads(answer.read().decode("utf-8") or "{}")
     except Exception:
         return None, "workbench_unreachable"
+    if not isinstance(payload, dict):
+        return None, "workbench_response_invalid"
     image = payload.get("screenshot")
     if isinstance(image, str) and image.startswith("data:image/"):
         return image, ""
@@ -1459,9 +1468,13 @@ def observe(
     # observe must not make a Turn wait on rendering, and a board nobody is
     # showing answers "not open" rather than a stale picture.
     if _include_screenshot(arguments):
-        payload["screenshot"], payload["screenshot_reason"] = _capture_picture(
-            store.root.parent.parent, record
-        )
+        try:
+            payload["screenshot"], payload["screenshot_reason"] = _capture_picture(
+                store.root.parent.parent, record
+            )
+        except Exception:  # noqa: BLE001 - a picture is optional, the board is not
+            payload["screenshot"] = None
+            payload["screenshot_reason"] = "screenshot_unavailable"
     else:
         payload["screenshot"] = None
     return payload

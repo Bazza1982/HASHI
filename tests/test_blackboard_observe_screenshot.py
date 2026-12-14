@@ -272,3 +272,123 @@ def test_the_front_end_endpoint_is_published_from_configuration(tmp_path: Path):
     published = registry.snapshot()["services"]
     assert published["workbench_frontend"]["base_url"] == "http://192.168.0.211:3001"
     assert "workbench" not in published
+
+
+TINY_PNG = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+def _write_endpoint(tmp_path: Path, base_url: str) -> None:
+    (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "state" / "service_endpoints.json").write_text(
+        json.dumps({"services": {"workbench_frontend": {"base_url": base_url}}}),
+        encoding="utf-8",
+    )
+
+
+def test_a_malformed_front_end_address_only_disables_capture(tmp_path: Path):
+    """A bad address answers "unavailable"; the board itself still comes back."""
+
+    board = _board(tmp_path)
+    _write_endpoint(tmp_path, "http://127.0.0.1:notaport")
+
+    observed = _observe(tmp_path, board, include_screenshot=True)
+
+    assert observed["ok"] is True
+    assert observed["screenshot"] is None
+    assert observed["screenshot_reason"] == "workbench_unavailable"
+    assert observed["blackboard_id"] == board["blackboard_id"]
+    assert "error" not in observed
+
+
+def test_a_malformed_configuration_address_never_becomes_a_capture_host(
+    tmp_path: Path,
+):
+    board = _board(tmp_path)
+    (tmp_path / "agents.json").write_text(
+        json.dumps({"global": {"workbench_frontend_url": "http://[bad"}}),
+        encoding="utf-8",
+    )
+
+    observed = _observe(tmp_path, board, include_screenshot=True)
+
+    assert observed["ok"] is True
+    assert observed["screenshot"] is None
+    assert observed["screenshot_reason"] == "workbench_unavailable"
+
+
+def test_a_malformed_front_end_url_never_stops_startup_publication(tmp_path: Path):
+    from orchestrator.service_endpoints import ServiceEndpointRegistry
+    from orchestrator.service_manager import ServiceManager
+
+    class _Paths:
+        instance_id = "MSI"
+        bridge_home = tmp_path
+
+    class _Kernel:
+        paths = _Paths()
+
+    kernel = _Kernel()
+    registry = ServiceEndpointRegistry(kernel)
+    kernel.endpoint_registry = registry
+    manager = ServiceManager(kernel)
+
+    class _Cfg:
+        instance_id = "MSI"
+        workbench_frontend_url = "http://[bad"
+
+    manager._publish_workbench_frontend(_Cfg())  # must not raise
+
+    services = registry.snapshot()["services"]
+    assert "workbench_frontend" not in services
+
+
+async def test_the_tool_boundary_hands_the_picture_over_as_an_image_block(
+    tmp_path: Path,
+):
+    from tools.registry import ToolRegistry
+
+    board = _board(tmp_path)
+    with _workbench(tmp_path, {"ok": True, "status": "ready", "screenshot": TINY_PNG}):
+        registry = ToolRegistry(
+            allowed_tools=["*"],
+            access_root=tmp_path,
+            workspace_dir=tmp_path,
+            secrets={},
+            audit_context=_context(tmp_path),
+        )
+        result = await registry.execute(
+            "blackboard_observe",
+            {"blackboard_id": board["blackboard_id"], "include_screenshot": True},
+        )
+
+    content = result.content or []
+    kinds = [part.get("type") for part in content]
+    assert "image" in kinds and "text" in kinds, content
+    image = next(part for part in content if part.get("type") == "image")
+    assert image["mimeType"] == "image/png"
+    assert image["data"]
+    status_text = next(part for part in content if part.get("type") == "text")["text"]
+    assert '"screenshot_attached": true' in status_text
+    assert "data:image" not in status_text
+    assert board["blackboard_id"] in status_text
+
+
+async def test_a_picture_that_cannot_be_typed_degrades_to_status_text(tmp_path: Path):
+    from tools.blackboard_tools import execute_blackboard_tool
+
+    board = _board(tmp_path)
+    with _workbench(tmp_path, {"ok": True, "status": "ready", "screenshot": PICTURE}):
+        answer = await execute_blackboard_tool(
+            "blackboard_observe",
+            {"blackboard_id": board["blackboard_id"], "include_screenshot": True},
+            audit_context=_context(tmp_path),
+        )
+
+    assert isinstance(answer, str)
+    payload = json.loads(answer)
+    assert payload["screenshot"] is None
+    assert payload["screenshot_reason"] == "screenshot_unavailable"
+    assert "data:image" not in answer

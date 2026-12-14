@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import urllib.parse
 from dataclasses import dataclass, field
 from orchestrator.fingerprint.models import FingerprintPolicy
 from pathlib import Path
@@ -128,6 +129,29 @@ def resolve_access_root(scope: str, workspace_dir: Path, project_root: Path) -> 
         return Path(workspace_dir.anchor)
     # Safe fallback
     return workspace_dir
+
+
+def normalize_workbench_frontend_url(raw: Any) -> str:
+    """Return a usable http(s) base URL, or ``""`` when the value cannot be used.
+
+    Page capture is optional. A malformed value must never stop the Backend API
+    from starting (or break an ordinary observe), so the bad address is dropped
+    here and callers simply report capture as unavailable.
+    """
+
+    text = str(raw or "").strip().rstrip("/")
+    if not text:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return ""
+    if port is not None and not (0 < port <= 65535):
+        return ""
+    return text
 
 
 @dataclass
@@ -742,7 +766,9 @@ class ConfigManager:
         if type(startup_agent_concurrency) is not int or not 1 <= startup_agent_concurrency <= 16:
             raise ValueError("global.startup_agent_concurrency must be an integer from 1 to 16")
         workbench_port = int(g_raw.get("workbench_port", DEFAULT_WORKBENCH_PORT))
-        workbench_frontend_url = str(g_raw.get("workbench_frontend_url") or "").strip().rstrip("/")
+        workbench_frontend_url = normalize_workbench_frontend_url(
+            g_raw.get("workbench_frontend_url")
+        )
         api_gateway_port = int(g_raw.get("api_gateway_port", workbench_port + 1))
         enterprise_database_url = (
             os.environ.get("HASHI_ENTERPRISE_DATABASE_URL")
