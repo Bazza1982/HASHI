@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import urllib.parse
 from dataclasses import dataclass, field
 from orchestrator.fingerprint.models import FingerprintPolicy
 from pathlib import Path
@@ -130,6 +131,29 @@ def resolve_access_root(scope: str, workspace_dir: Path, project_root: Path) -> 
     return workspace_dir
 
 
+def normalize_workbench_frontend_url(raw: Any) -> str:
+    """Return a usable http(s) base URL, or ``""`` when the value cannot be used.
+
+    Page capture is optional. A malformed value must never stop the Backend API
+    from starting (or break an ordinary observe), so the bad address is dropped
+    here and callers simply report capture as unavailable.
+    """
+
+    text = str(raw or "").strip().rstrip("/")
+    if not text:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return ""
+    if port is not None and not (0 < port <= 65535):
+        return ""
+    return text
+
+
 @dataclass
 class GlobalConfig:
     authorized_id: int
@@ -150,6 +174,10 @@ class GlobalConfig:
     # Functions-only scheduling; every Worker still performs full Core admission.
     startup_agent_concurrency: int = 8
     workbench_port: int = DEFAULT_WORKBENCH_PORT
+    # Base URL of the Workbench front-end Node service. It, not this
+    # Backend API, serves the page-capture route Blackboard screenshots go
+    # through, so the endpoint registry publishes it under its own name.
+    workbench_frontend_url: str = ""
     api_gateway_port: int = DEFAULT_API_GATEWAY_PORT
     claude_cmd: str = "claude"
     codex_cmd: str = "codex"
@@ -738,6 +766,9 @@ class ConfigManager:
         if type(startup_agent_concurrency) is not int or not 1 <= startup_agent_concurrency <= 16:
             raise ValueError("global.startup_agent_concurrency must be an integer from 1 to 16")
         workbench_port = int(g_raw.get("workbench_port", DEFAULT_WORKBENCH_PORT))
+        workbench_frontend_url = normalize_workbench_frontend_url(
+            g_raw.get("workbench_frontend_url")
+        )
         api_gateway_port = int(g_raw.get("api_gateway_port", workbench_port + 1))
         enterprise_database_url = (
             os.environ.get("HASHI_ENTERPRISE_DATABASE_URL")
@@ -871,6 +902,7 @@ class ConfigManager:
             startup_agent_concurrency=startup_agent_concurrency,
             workbench_port=workbench_port,
             api_gateway_port=api_gateway_port,
+            workbench_frontend_url=workbench_frontend_url,
             claude_cmd=resolve_command_value(
                 g_raw.get("claude_cmd", "claude"),
                 config_dir=config_dir,
