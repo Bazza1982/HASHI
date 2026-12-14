@@ -94,3 +94,34 @@ def register_live_voice_routes(app: Any, service: LiveApplicationPort,
 
     for method, path, operation in ROUTES:
         app.router.add_route(method, root + path, make_handler(operation))
+
+    if entrypoint == "translate":
+        async def media_handler(request):
+            try:
+                availability = getattr(service, "available_for", None)
+                available = availability(entrypoint) if callable(availability) else service.available
+                if not qualified or not available:
+                    raise LiveVoiceError("live_not_enabled", 503)
+                proxy = getattr(service, "proxy_translate_media", None)
+                if not callable(proxy):
+                    raise LiveVoiceError("live_operation_unsupported", 404)
+                payload = dict(request.query)
+                for key, value in request.match_info.items():
+                    if key in payload and payload[key] != value:
+                        raise LiveVoiceError("live_route_conflict")
+                    payload[key] = value
+                if "owner_id" in payload or "provider_session_id" in payload:
+                    raise LiveVoiceError("live_authority_field_forbidden")
+                if "entrypoint" in payload and payload["entrypoint"] != entrypoint:
+                    raise LiveVoiceError("live_entrypoint_conflict")
+                payload["entrypoint"] = entrypoint
+                authority = await authorize(request, "media", payload)
+                return await proxy(request, authority, payload)
+            except LiveVoiceError as exc:
+                return web.json_response(
+                    {"ok": False, "error_code": exc.code, "accepted": False},
+                    status=exc.status,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+        app.router.add_get(root + "/calls/{call_id}/media", media_handler, allow_head=False)

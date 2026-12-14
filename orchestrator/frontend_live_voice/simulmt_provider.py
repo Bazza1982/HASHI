@@ -164,6 +164,37 @@ class SimulMTProvider(OpenAILiveProvider):
         return await http.ws_connect(binding[0], headers=binding[1],
                                      heartbeat=20, max_msg_size=262144)
 
+    def media_endpoint(self, provider_session_id):
+        binding = self.bindings.get(provider_session_id)
+        if not binding:
+            raise LiveVoiceError("live_provider_binding_unavailable", 503)
+        parsed = urlsplit(binding[0])
+        path = parsed.path
+        if path.endswith("/attach"):
+            media_path = path[:-len("/attach")] + "/media"
+        elif path.endswith("/events"):
+            media_path = path[:-len("/events")] + "/media"
+        else:
+            media_path = path.rstrip("/") + "/media"
+        media_url = urlunsplit((parsed.scheme, parsed.netloc, media_path, "", ""))
+        return media_url, binding[1]
+
+    async def attach_media(self, http, *, key, provider_session_id):
+        import aiohttp
+        media_url, headers = self.media_endpoint(provider_session_id)
+        try:
+            return await http.ws_connect(
+                media_url, headers=headers,
+                heartbeat=20, max_msg_size=262144,
+            )
+        except aiohttp.WSServerHandshakeError as exc:
+            status = exc.status if exc.status in {404, 409, 429, 503} else 502
+            raise LiveVoiceError("live_media_upstream_rejected", status) from exc
+        except LiveVoiceError:
+            raise
+        except Exception as exc:
+            raise LiveVoiceError("live_media_upstream_unavailable", 502) from exc
+
     def normalize_event(self, raw):
         event = super().normalize_event(raw)
         if event and event["type"] == "action.proposed":

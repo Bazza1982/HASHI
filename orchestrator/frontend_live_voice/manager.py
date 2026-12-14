@@ -3062,6 +3062,103 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
             raise LiveVoiceError("live_operation_unsupported", 404)
         return await handler(owner_id, payload)
 
+    async def proxy_translate_media(
+        self, request: Any, authority: Any, payload: Mapping[str, Any],
+    ) -> Any:
+        from aiohttp import WSMsgType, web
+        from .openai_live import provider_http_session
+
+        owner_id = authority.get("owner_id") if isinstance(authority, Mapping) else str(authority or "")
+        if not owner_id:
+            raise LiveVoiceError("live_not_authenticated", 401)
+        entrypoint = str(payload.get("entrypoint") or "")
+        if entrypoint != "translate":
+            raise LiveVoiceError("live_entrypoint_conflict", 409)
+        if self._closing:
+            raise LiveVoiceError("live_not_enabled", 503)
+
+        binding, row = self._call_binding(owner_id, payload)
+        public = self._stored_phone_public(row) or {}
+        actual_entry = public.get("entrypoint") or (
+            "translate" if public.get("mode") == "interpretation" else "phone"
+        )
+        if actual_entry != "translate":
+            raise LiveVoiceError("live_entrypoint_conflict", 409)
+        if str(row["phase"]) in TERMINAL_PHASES or str(row["phase"]) == "ending":
+            raise LiveVoiceError("live_call_ended", 409)
+
+        provider = self._provider_for(binding)
+        attach_media = getattr(provider, "attach_media", None)
+        if getattr(provider, "provider_id", "") != "hy-simulmt" or not callable(attach_media):
+            raise LiveVoiceError("live_media_unsupported", 409)
+
+        client_ws = web.WebSocketResponse(heartbeat=20, max_msg_size=262144)
+        if not client_ws.can_prepare(request).ok:
+            raise LiveVoiceError("live_websocket_required", 400)
+
+        upstream = None
+        prepared = False
+        async with provider_http_session() as http:
+            try:
+                upstream = await attach_media(
+                    http,
+                    key=self._get_api_key(binding),
+                    provider_session_id=binding.provider_session_id,
+                )
+                await client_ws.prepare(request)
+                prepared = True
+
+                async def _pump_client_to_upstream() -> None:
+                    async for msg in client_ws:
+                        if msg.type == WSMsgType.BINARY:
+                            await upstream.send_bytes(msg.data)
+                        elif msg.type == WSMsgType.TEXT:
+                            await upstream.send_str(msg.data)
+                        elif msg.type in {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR}:
+                            break
+
+                async def _pump_upstream_to_client() -> None:
+                    async for msg in upstream:
+                        if msg.type == WSMsgType.BINARY:
+                            await client_ws.send_bytes(msg.data)
+                        elif msg.type == WSMsgType.TEXT:
+                            await client_ws.send_str(msg.data)
+                        elif msg.type in {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR}:
+                            break
+
+                t_c2u = asyncio.create_task(
+                    _pump_client_to_upstream(),
+                    name=f"hashi-translate-media-c2u-{binding.call_id}",
+                )
+                t_u2c = asyncio.create_task(
+                    _pump_upstream_to_client(),
+                    name=f"hashi-translate-media-u2c-{binding.call_id}",
+                )
+                try:
+                    done, pending = await asyncio.wait(
+                        {t_c2u, t_u2c}, return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, *done, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for task in (t_c2u, t_u2c):
+                        task.cancel()
+                    await asyncio.gather(t_c2u, t_u2c, return_exceptions=True)
+                    raise
+                return client_ws
+            finally:
+                if upstream is not None and not upstream.closed:
+                    try:
+                        await upstream.close()
+                    except Exception:
+                        pass
+                if prepared and not client_ws.closed:
+                    try:
+                        await client_ws.close()
+                    except Exception:
+                        pass
+
 
     @staticmethod
     def _provider_availability_key(phone: Mapping[str, Any], key: str) -> str:
