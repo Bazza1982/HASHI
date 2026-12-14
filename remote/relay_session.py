@@ -172,13 +172,10 @@ class RouteCoordinator:
         self._lan = lan_state
         self._relay = usable_relay
         self._sessions = max(0, int(sessions))
-        return {
-            "route": route,
-            "reason": reason,
-            "switch_back_pending": self._pending,
-            "samples_remaining": self._remaining,
-            "problems": list(problems),
-        }
+        # The decision and the Workbench-facing projection are one shape: a peer
+        # needs its route, its relay health, its quality and its budgets together,
+        # and two parallel dictionaries would drift.
+        return {**self.projection(), "problems": list(problems)}
 
     def note_disconnect(self, kind: str = "socket") -> None:
         """A lost socket degrades the session; the next sample decides again."""
