@@ -288,3 +288,177 @@ def test_agent_reboot_generation_contains_complete_menu_transport():
         "orchestrator.command_interaction_bridge",
         "orchestrator.command_interactions",
     } <= set(manifest.module_names)
+
+
+@pytest.mark.asyncio
+async def test_transport_decodes_ephemeral_and_rejects_non_boolean(monkeypatch):
+    observed = []
+
+    def current(runtime, **kwargs):
+        return {"session_id": "session-ephemeral", "context_generation": 1}
+
+    async def dispatch(runtime, payload, metadata):
+        observed.append(payload)
+        return {"ok": True, "command_ui_version": 2, "messages": []}
+
+    monkeypatch.setattr("orchestrator.runtime_session.current_session", current)
+    monkeypatch.setattr(
+        "orchestrator.command_interaction_bridge.dispatch_command_interaction",
+        dispatch,
+    )
+
+    ok_res = await try_execute_slash_command_text(
+        _runtime(),
+        _wire(op="open", command="/translate", ephemeral=True),
+        source_channel="workbench_api",
+    )
+    assert ok_res["ok"] is True
+    assert observed == [
+        {
+            "version": 1,
+            "op": "open",
+            "client_id": "clientabcdefghijk",
+            "request_id": "requestabcdefghijkl",
+            "ui_locale": "zh-CN",
+            "command": "/translate",
+            "ephemeral": True,
+        }
+    ]
+
+    bad_res = await try_execute_slash_command_text(
+        _runtime(),
+        _wire(op="open", command="/translate", ephemeral="true"),
+        source_channel="workbench_api",
+    )
+    assert bad_res["ok"] is False
+    assert bad_res["error_code"] == "command_menu_request_invalid"
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_translate_popup_skips_transcript_while_manual_keeps_it(tmp_path):
+    from orchestrator import runtime_session
+    from orchestrator.translate_manager import TranslateManager
+    from orchestrator.translate_settings import callback as translate_callback
+    from orchestrator.translate_settings import command as translate_command
+
+    owner_id = "owner-translate"
+
+    class _TranslateRuntime:
+        def __init__(self):
+            self.name = "lanlan"
+            self.workspace_dir = tmp_path / "workspace"
+            self.workspace_dir.mkdir(parents=True, exist_ok=True)
+            self.global_config = NS(
+                authorized_id=7,
+                instance_id="SPARK",
+                deployment_profile="personal",
+                project_root=tmp_path,
+            )
+            self.translate_manager = TranslateManager(self.workspace_dir)
+
+        def _is_authorized_user(self, actor):
+            return actor == 7
+
+        def _is_command_allowed(self, command):
+            return command == "translate"
+
+        async def _reply_text(self, update, text, **kwargs):
+            return await update.message.reply_text(text, **kwargs)
+
+        async def cmd_translate(self, update, context):
+            return await translate_command(self, update, context)
+
+        async def callback_translate(self, update, context):
+            return await translate_callback(self, update, context)
+
+    runtime = _TranslateRuntime()
+    store = runtime_session.ensure_store(runtime)
+    owner_id = runtime_session.owner_id(runtime)
+    session = runtime_session.current_session(
+        runtime,
+        surface="workbench",
+        channel_key="default",
+    )
+    session_id = session["session_id"]
+    meta = {"_hashi_owner_id": owner_id, "owner_id": owner_id}
+
+    # 1. Ephemeral open (/translate from TranslationSetup popup)
+    open_wire = _wire(
+        op="open",
+        command="/translate",
+        request_id="ephemopenreqabcdef1",
+        ephemeral=True,
+    )
+    open_res = await try_execute_slash_command_text(
+        runtime, open_wire, source_channel="workbench_api", session_metadata=meta
+    )
+    assert open_res["ok"] is True
+    menu = open_res["messages"][-1]["command_ui"]
+    assert menu["menu_id"]
+    assert store.messages(session_id, owner_id=owner_id) == []
+
+    # Idempotent replay of the exact same ephemeral open request returns replay & still writes no messages
+    replay_res = await try_execute_slash_command_text(
+        runtime, open_wire, source_channel="workbench_api", session_metadata=meta
+    )
+    assert replay_res["ok"] is True
+    assert replay_res["command_event_id"] == open_res["command_event_id"]
+    assert store.messages(session_id, owner_id=owner_id) == []
+
+    # 2. Ephemeral act (switch direction inside popup)
+    buttons = [btn for row in menu["rows"] for btn in row]
+    zh_en_btn = next(b for b in buttons if "中文 → 英语" in b["text"])
+    act_res = await try_execute_slash_command_text(
+        runtime,
+        _wire(
+            op="act",
+            menu_id=menu["menu_id"],
+            revision=menu["revision"],
+            button_id=zh_en_btn["button_id"],
+            request_id="ephemactreqabcdef2",
+            ephemeral=True,
+        ),
+        source_channel="workbench_api",
+        session_metadata=meta,
+    )
+    assert act_res["ok"] is True
+    act_buttons = [
+        btn["text"] for row in act_res["messages"][-1]["command_ui"]["rows"] for btn in row
+    ]
+    assert "✓ 中文 → 英语" in act_buttons
+    assert store.messages(session_id, owner_id=owner_id) == []
+
+    # 3. Ephemeral refresh
+    refresh_res = await try_execute_slash_command_text(
+        runtime,
+        _wire(
+            op="open",
+            command="/translate",
+            request_id="ephemrefreshabcdef3",
+            ephemeral=True,
+        ),
+        source_channel="workbench_api",
+        session_metadata=meta,
+    )
+    assert refresh_res["ok"] is True
+    assert store.messages(session_id, owner_id=owner_id) == []
+
+    # Audit events were still recorded in SessionStore
+    events = store.events(session_id, owner_id=owner_id)
+    assert any(ev["kind"] == "frontend.command_result" for ev in events)
+
+    # 4. Manual (non-ephemeral) /translate keeps original transcript persistence
+    manual_res = await try_execute_slash_command_text(
+        runtime,
+        _wire(
+            op="open",
+            command="/translate",
+            request_id="manualopenreqabcd4",
+        ),
+        source_channel="workbench_api",
+        session_metadata=meta,
+    )
+    assert manual_res["ok"] is True
+    msgs = store.messages(session_id, owner_id=owner_id)
+    roles = [m["role"] for m in msgs]
+    assert "user" in roles and "assistant" in roles

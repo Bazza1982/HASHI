@@ -41,6 +41,7 @@ _FIELDS = frozenset(
         "session_id",
         "context_generation",
         "reply_reference",
+        "ephemeral",
     }
 )
 

@@ -105,6 +105,8 @@ class _PublishingCapture:
         if str(chat_id) != str(self.update.effective_chat.id):
             raise ValueError("local command cannot redirect its presentation")
         sent = await self.store.capture_send(chat_id, text, **kwargs)
+        if getattr(self.update, "_hashi_ephemeral_command_ui", False):
+            return sent
         parse_mode = str(kwargs.get("parse_mode") or "").casefold()
         content_format = ("telegram-html" if parse_mode == "html" else
                           "markdown" if parse_mode.startswith("markdown") else "plain-text")
@@ -281,6 +283,7 @@ class _FakeUpdate:
         self._hashi_ui_locale = metadata.get("ui_locale")
         # Set only by the Backend API after strict owner/Agent authentication.
         self._hashi_forget_authenticated = metadata.get("_hashi_forget_authenticated") is True
+        self._hashi_ephemeral_command_ui = metadata.get("_hashi_ephemeral_command_ui") is True
         # Local command projections have no Telegram update number.  Preserve
         # the typed frontend invocation identity so each command response gets
         # its own stable Session presentation idempotency key.

@@ -284,9 +284,11 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
             typed_invocations.append(
                 command_invocation(command, command_args, decision="allowed")
             )
+        ephemeral = payload.get("ephemeral") is True
+
         def persist_menu(menu):
             """Refresh the canonical presentation row; command execution never depends on it."""
-            if not menu.presentation_message_id:
+            if ephemeral or not menu.presentation_message_id:
                 return
             try:
                 from orchestrator import runtime_session
@@ -346,6 +348,7 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
                             "frontend_invocation_id": typed_invocations[0][
                                 "invocation_id"
                             ],
+                            **({"_hashi_ephemeral_command_ui": True} if ephemeral else {}),
                         },
                         capture_store=capture,
                     )
@@ -552,7 +555,7 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
                     context_generation=generation,
                     payload=payload,
                     invocation=durable_invocation,
-                    record_input=op == "open",
+                    record_input=op == "open" and not ephemeral,
                 )
             except IdempotencyConflict as exc:
                 raise InteractionError("command_menu_request_conflict", 409) from exc

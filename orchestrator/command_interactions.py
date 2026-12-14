@@ -81,6 +81,8 @@ def validate_operation(payload: Any) -> None:
         not isinstance(payload["ui_locale"], str) or len(payload["ui_locale"]) > 24
     ):
         raise InteractionError("command_menu_request_invalid", 400)
+    if "ephemeral" in payload and type(payload["ephemeral"]) is not bool:
+        raise InteractionError("command_menu_request_invalid", 400)
     if op in {"act", "close"}:
         if not isinstance(payload.get("menu_id"), str) or not ID_PATTERN.fullmatch(payload["menu_id"]):
             raise InteractionError("command_menu_request_invalid", 400)
