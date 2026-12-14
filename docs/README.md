@@ -91,6 +91,7 @@ acceptance requirements.
 - [HASHI3_FUNCTION_WORKER_PAUSE_CHECKPOINT_2026-09-04.md](HASHI3_FUNCTION_WORKER_PAUSE_CHECKPOINT_2026-09-04.md) — superseded historical safe-pause snapshot retained for audit continuity
 - [HASHI_PYTHON_RUNTIME_COMPATIBILITY.md](HASHI_PYTHON_RUNTIME_COMPATIBILITY.md) — normative CPython 3.12.13 Core, per-Agent Function Worker, immutable generation, JSON IPC, rollback, recovery, test and migration contract
 - [HASHI_NATIVE_AUDIO_CHAT_DESIGN.md](HASHI_NATIVE_AUDIO_CHAT_DESIGN.md) — implemented and qualified provider- and terminal-neutral native audio input/output, HER routing, Safe Voice, fallback, retention, and generic frontend Events
+- [PCM Exchange v1.0](PCM_EXCHANGE_V1.md) — the implemented per-agent memory export, import preview, supported formats, and owner API
 - [HASHI_PCM_SYSTEM_DESIGN.md](HASHI_PCM_SYSTEM_DESIGN.md) — authoritative target design for backend-neutral HASHI Persona-Context-Memory ownership, assembly, retrieval and migration
 - [CODEX_FAILURE_CONTRACT.md](CODEX_FAILURE_CONTRACT.md) — terminal status, event evidence, typed failure, and side-effect-safe retry contract for Codex CLI execution
 - [PROVIDER_AGNOSTIC_MULTIMODAL_INPUT_UPGRADE_TEST_PLAN.md](PROVIDER_AGNOSTIC_MULTIMODAL_INPUT_UPGRADE_TEST_PLAN.md) — current HERV3 model-exact native/fallback media contract and remaining live multi-provider canary matrix
