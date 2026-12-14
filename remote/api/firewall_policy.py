@@ -99,12 +99,39 @@ def load_policy(root: Path | str) -> str:
     """Read the configured policy. A missing or unreadable file means the default."""
 
     try:
-        raw = json.loads(policy_path(root).read_text(encoding="utf-8"))
+        raw = json.loads(policy_path(root).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return DEFAULT_POLICY
     if isinstance(raw, dict):
         return normalize_policy(raw.get("policy"))
     return DEFAULT_POLICY
+
+
+def policy_problem(root: Path | str) -> str:
+    """Say why a configured policy cannot be trusted, or ``""`` when it can.
+
+    An unreadable file must never be read as the default: falling back to
+    ``trusted_lan`` would widen rules an operator had deliberately narrowed.
+    """
+
+    path = policy_path(root)
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return "policy_unreadable"
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return "policy_unreadable"
+    if isinstance(raw, dict):
+        declared = raw.get("policy")
+        if declared is None:
+            return ""
+        if normalize_policy(declared) == str(declared).strip().lower():
+            return ""
+    return "policy_invalid"
 
 
 def is_configured(root: Path | str) -> bool:
@@ -198,8 +225,8 @@ def rule_scope(
 ) -> dict[str, Any] | None:
     """Desired inbound scope for ``policy``, or ``None`` when nothing is allowed.
 
-    ``None`` means "leave the host alone": either the operator owns the rules
-    (``manual``) or ``strict_paired`` has no paired peer to permit.
+    ``None`` means the operator owns the rules (``manual``); every other policy
+    produces a scope, and ``strict_paired`` without a peer forbids the port.
     """
 
     normalized = normalize_policy(policy)
@@ -211,10 +238,10 @@ def rule_scope(
         "profiles": list(ALLOWED_PROFILES),
     }
     if normalized == "strict_paired":
-        addresses = usable_addresses(paired_addresses)
-        if not addresses:
-            return None
-        scope["remote_address"] = addresses
+        # No paired peer means no permitted remote address. Return a real scope
+        # with an empty list so the worker disables the rules instead of leaving
+        # a previously broad rule alive.
+        scope["remote_address"] = usable_addresses(paired_addresses)
     else:
         scope["remote_address"] = "LocalSubnet"
     return assert_no_public(scope)

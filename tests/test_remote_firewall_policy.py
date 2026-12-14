@@ -58,8 +58,12 @@ def test_trusted_lan_scopes_the_local_subnet_on_private_profiles_only():
 
 
 def test_strict_paired_without_a_paired_peer_allows_nothing():
-    assert fp.rule_scope("strict_paired", port=8766) is None
-    assert fp.rule_scope("strict_paired", port=8766, paired_addresses=[]) is None
+    # An empty address list is not "nothing to do": the worker disables the
+    # rules instead of leaving a previously wide scope alive.
+    scope = fp.rule_scope("strict_paired", port=8766)
+    assert scope is not None and scope["remote_address"] == []
+    empty = fp.rule_scope("strict_paired", port=8766, paired_addresses=[])
+    assert empty is not None and empty["remote_address"] == []
 
 
 def test_strict_paired_narrows_to_the_paired_addresses():
@@ -79,7 +83,8 @@ def test_loopback_and_link_local_addresses_never_widen_a_paired_scope():
         paired_addresses=["127.0.0.1", "169.254.3.4", "::1", "192.168.0.7"],
     )
     assert scope["remote_address"] == ["192.168.0.7"]
-    assert fp.rule_scope("strict_paired", port=8766, paired_addresses=["127.0.0.1"]) is None
+    unusable = fp.rule_scope("strict_paired", port=8766, paired_addresses=["127.0.0.1"])
+    assert unusable is not None and unusable["remote_address"] == []
 
 
 @pytest.mark.parametrize("port", [0, -1, 65536, "abc", None])

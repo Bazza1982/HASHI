@@ -3753,10 +3753,12 @@ async def _restart_notification_lifespan(_app):
                 delay = 300.0
             await asyncio.sleep(max(1.0, float(delay or 300.0)))
     task = asyncio.create_task(recover())
+    maintenance = await _start_firewall_maintenance()
     try:
         yield
     finally:
         task.cancel()
+        await _stop_firewall_maintenance()
         await asyncio.gather(task, return_exceptions=True)
 
 
@@ -3943,6 +3945,9 @@ def _hashi_control_status() -> dict[str, Any]:
 
 FIREWALL_MAINTENANCE_INTERVAL_SECONDS = 120.0
 _FIREWALL_MAINTENANCE_LOCK = asyncio.Lock()
+# Module level on purpose: the lifespan owns this task, and the lifespan is a
+# module level function. A dict keeps the existing "pop the task" style.
+_FIREWALL_TASK: dict = {}
 
 
 def _firewall_remote_port() -> Optional[int]:
@@ -3955,6 +3960,35 @@ def _firewall_remote_port() -> Optional[int]:
     return port if 0 < port < 65536 else None
 
 
+async def _start_firewall_maintenance() -> bool:
+    """Own the maintenance loop from the app lifespan.
+
+    Router startup handlers are never called once ``create_app`` supplies its
+    own lifespan, so the loop has to hang off the lifespan that actually runs.
+    """
+
+    if os.name != "nt":
+        return False
+    if _FIREWALL_TASK.get("task") is not None:
+        return True
+    _FIREWALL_TASK["task"] = asyncio.create_task(
+        firewall_maintenance_loop(
+            root=Path(_hashi_root) if _hashi_root else Path.cwd(),
+            port_getter=_firewall_remote_port,
+            code_root=_control_code_root,
+            hashi_root=_hashi_root or str(Path.cwd()),
+        )
+    )
+    return True
+
+
+async def _stop_firewall_maintenance() -> None:
+    task = _FIREWALL_TASK.pop("task", None)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def firewall_local_addresses() -> list:
     """Local unicast addresses; a failed enumeration must never break a tick."""
 
@@ -3962,6 +3996,36 @@ def firewall_local_addresses() -> list:
         return firewall_policy.usable_addresses(local_http_hosts())
     except Exception:  # noqa: BLE001 - enumeration is best effort
         return []
+
+
+def firewall_address_texts(values, depth: int = 0) -> list:
+    """Flatten production ``address_candidates`` payloads into host strings.
+
+    Peers publish dictionaries (``{"host": …, "port": …}``), sometimes nested in
+    ``addresses``/``candidates`` lists. ``usable_addresses`` only understands
+    plain IP strings, so anything else used to read as "no paired peer" and a
+    strict scope silently left the previous wide rule in place.
+    """
+
+    if depth > 3 or not values:
+        return []
+    if isinstance(values, dict):
+        for key in ("host", "address", "ip", "value"):
+            candidate = values.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return [candidate.strip()]
+        for key in ("addresses", "candidates", "address_candidates"):
+            nested = values.get(key)
+            if nested:
+                return firewall_address_texts(nested, depth + 1)
+        return []
+    if isinstance(values, (list, tuple, set)):
+        texts: list = []
+        for item in values:
+            texts.extend(firewall_address_texts(item, depth + 1))
+        return texts
+    text = str(values).strip()
+    return [text] if text else []
 
 
 def firewall_paired_addresses() -> list:
@@ -3984,7 +4048,7 @@ def firewall_paired_addresses() -> list:
             if identity not in paired:
                 continue
             properties = getattr(peer, "properties", None) or {}
-            found.extend(properties.get("address_candidates") or ())
+            found.extend(firewall_address_texts(properties.get("address_candidates")))
         return firewall_policy.usable_addresses(found)
     except Exception:  # noqa: BLE001 - pairing state is advisory for the rule scope
         return []
@@ -4008,6 +4072,15 @@ def plan_firewall_maintenance(
         return {
             "action": "skip",
             "reason": "policy_unset",
+            "policy": firewall_policy.load_policy(root),
+        }
+    problem = firewall_policy.policy_problem(root)
+    if problem:
+        # A configured policy that cannot be read must not be replaced by the
+        # default: that would widen rules the operator had narrowed.
+        return {
+            "action": "skip",
+            "reason": problem,
             "policy": firewall_policy.load_policy(root),
         }
     policy = firewall_policy.load_policy(root)
@@ -4058,8 +4131,12 @@ def run_firewall_repair(
     ]
     addresses = (scope or {}).get("remote_address")
     if isinstance(addresses, (list, tuple)):
-        for address in addresses:
-            command += ["-PairedAddress", str(address)]
+        flattened = [str(item).strip() for item in addresses if str(item or "").strip()]
+        if flattened:
+            # One argument for the whole list: repeating -PairedAddress for a
+            # [string[]] switch is a duplicate parameter, so a strict scope with
+            # several peers could never reach the rule writer.
+            command += ["-PairedAddress", ",".join(flattened)]
     try:
         result = subprocess.run(
             command,
@@ -4072,15 +4149,20 @@ def run_firewall_repair(
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": f"repair_failed:{type(exc).__name__}"}
     payload: dict = {"ok": False, "exit_code": int(result.returncode)}
+    raw = (result.stdout or "").strip()
     try:
-        parsed = json.loads((result.stdout or "").strip() or "{}")
+        parsed = json.loads(raw) if raw else None
     except ValueError:
         parsed = None
     if isinstance(parsed, dict):
         payload["result"] = parsed
-        payload["ok"] = bool(result.returncode == 0 and parsed.get("repaired", True))
-    elif result.returncode == 0:
-        payload["ok"] = True
+        # Only a receipt that says the rules were repaired may advance
+        # applied_at; a missing or silent receipt stays failed and retryable.
+        payload["ok"] = bool(int(result.returncode) == 0 and parsed.get("repaired") is True)
+        if not payload["ok"]:
+            payload["error"] = "repair_not_confirmed"
+    else:
+        payload["error"] = "repair_receipt_missing"
     return payload
 
 
@@ -4230,28 +4312,6 @@ def create_app(
         lifespan=_restart_notification_lifespan,
     )
 
-    _firewall_task: dict = {}
-
-    async def _start_firewall_maintenance() -> None:
-        if os.name != "nt":
-            return
-        _firewall_task["task"] = asyncio.create_task(
-            firewall_maintenance_loop(
-                root=Path(_hashi_root) if _hashi_root else Path.cwd(),
-                port_getter=_firewall_remote_port,
-                code_root=_control_code_root,
-                hashi_root=_hashi_root or str(Path.cwd()),
-            )
-        )
-
-    async def _stop_firewall_maintenance() -> None:
-        task = _firewall_task.pop("task", None)
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    app.router.add_event_handler("startup", _start_firewall_maintenance)
-    app.router.add_event_handler("shutdown", _stop_firewall_maintenance)
 
     app.add_middleware(
         CORSMiddleware,

@@ -158,8 +158,11 @@ def test_strict_paired_without_a_peer_never_falls_back_to_the_subnet(tmp_path, m
     calls: list = []
 
     outcome = _tick(tmp_path, runner=_ok_runner(calls))
-    assert (outcome["action"], outcome["reason"]) == ("skip", "no_permitted_scope")
-    assert calls == []
+    # A strict scope with no peer must reach the worker so it can disable the
+    # rules; skipping would leave whatever broad rule existed before.
+    assert outcome["action"] == "apply"
+    assert outcome.get("scope", {}).get("remote_address") == []
+    assert len(calls) == 1 and calls[0]["scope"]["remote_address"] == []
 
 
 def test_a_repair_that_raises_is_reported_not_propagated(tmp_path, monkeypatch):

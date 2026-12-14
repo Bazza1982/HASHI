@@ -1649,11 +1649,14 @@ function Set-RemoteDeclaredFirewallPolicy {
     $Dir = Join-Path $HashiRoot "remote"
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     $Path = Join-Path $Dir "firewall_policy.json"
-    [PSCustomObject]@{
+    $Json = [PSCustomObject]@{
         schema_version = 1
         policy = $Clean
         updated_at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000
-    } | ConvertTo-Json | Set-Content -LiteralPath $Path -Encoding UTF8
+    } | ConvertTo-Json
+    # UTF-8 without a BOM: the server reads this file, and a BOM made it look
+    # unreadable, which must never be mistaken for the default policy.
+    [IO.File]::WriteAllText($Path, $Json, (New-Object System.Text.UTF8Encoding($false)))
     return $Clean
 }
 
