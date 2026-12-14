@@ -171,6 +171,17 @@ class RelayStream:
         self._replaying = False
         return self._generation
 
+    def _refuse_open_attempt(self) -> None:
+        """Leave an open attempt that a refusal ended.
+
+        ``open()`` returns early while the stream is still ``opening``, so the
+        caller's retry would never reach the peer: the attempt has to end
+        before the retryable error leaves the handler.
+        """
+        self.state = STATE_CLOSED
+        self._open_request_id = None
+        self._advance_generation()
+
     async def _emit(self, frame: Mapping[str, Any]) -> None:
         # The generation is captured before the await: a write that lands after
         # this stream was closed or replaced must not touch the new stream.
@@ -457,6 +468,15 @@ class RelayStream:
             return {"action": "status", "stats": dict(frame.get("stats") or {})}
         if kind == "error":
             code = str(frame.get("code") or "relay_stream_error")
+            # An error without a stream id refuses the open request it names.
+            # While this side waits for a different request, a late refusal of
+            # an abandoned one must not end the attempt that is still running.
+            named_request = str(frame.get("request_id") or "")
+            if named_request and not str(frame.get("stream_id") or ""):
+                if self.state != STATE_OPENING or named_request != (
+                    self._open_request_id or ""
+                ):
+                    return {"action": "ignored", "request_id": named_request}
             if code in BACKPRESSURE_CODES:
                 # The server kept the sequence usable; nothing is lost, only
                 # refused for now, so the stream stays open and the frame is
@@ -474,6 +494,10 @@ class RelayStream:
                     # retry point where it was: there is nothing to replay.
                     if self._refused:
                         self._refused_sequence = min(self._refused)
+                if self.state == STATE_OPENING:
+                    # The open frame itself was refused: end the attempt so
+                    # the retry can actually send a new request.
+                    self._refuse_open_attempt()
                 raise RelayStreamError(
                     relay_route.REASON_RELAY_BACKLOG, retryable=True
                 )
@@ -507,9 +531,12 @@ class RelayStream:
                     "code": code,
                     "sequence": sequence,
                 }
+            opening = self.state == STATE_OPENING
+            if opening:
+                self._refuse_open_attempt()
             self.state = STATE_CLOSED
             self._notify()
-            raise RelayStreamError(code)
+            raise RelayStreamError(code, retryable=opening)
         raise RelayStreamError("relay_stream_frame_unknown")
 
     def drain_inbound(self) -> list[bytes]:
