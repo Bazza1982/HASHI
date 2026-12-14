@@ -24,9 +24,23 @@ def coordinator(**kwargs):
     return RouteCoordinator(clock=clock, **kwargs)
 
 
+RELAY_EVIDENCE = {
+    "capabilities": (RELAY_PROTOCOL,),
+    "relay_token": "relay-secret",
+    "hchat_token": "hchat-secret",
+}
+
+
+def observe(route, **kwargs):
+    """Sample a peer that advertised the relay and owns a separate credential."""
+    for key, value in RELAY_EVIDENCE.items():
+        kwargs.setdefault(key, value)
+    return route.observe(**kwargs)
+
+
 def test_a_healthy_lan_keeps_the_session_direct():
     route = coordinator()
-    decision = route.observe(lan_state="ok", relay_state="ok")
+    decision = observe(route, lan_state="ok", relay_state="ok")
     assert decision["route"] == relay_route.DIRECT
     assert decision["reason"] == relay_route.REASON_DIRECT_OK
     assert decision["problems"] == []
@@ -34,42 +48,42 @@ def test_a_healthy_lan_keeps_the_session_direct():
 
 def test_a_lan_outage_falls_back_to_the_relay_at_once():
     route = coordinator()
-    decision = route.observe(lan_state="unavailable", relay_state="ok")
+    decision = observe(route, lan_state="unavailable", relay_state="ok")
     assert decision["route"] == relay_route.RELAY
     assert decision["reason"] == relay_route.REASON_RELAY_FALLBACK
 
 
 def test_neither_path_answers_no_route():
     route = coordinator()
-    decision = route.observe(lan_state="unavailable", relay_state="unavailable")
+    decision = observe(route, lan_state="unavailable", relay_state="unavailable")
     assert decision["route"] == relay_route.NO_ROUTE
     assert decision["reason"] == relay_route.REASON_NO_PATH
 
 
 def test_the_switch_back_waits_for_the_second_health_sample():
     route = coordinator()
-    route.observe(lan_state="unavailable", relay_state="ok")
-    first = route.observe(lan_state="ok", relay_state="ok")
+    observe(route, lan_state="unavailable", relay_state="ok")
+    first = observe(route, lan_state="ok", relay_state="ok")
     assert first["route"] == relay_route.RELAY
     assert first["switch_back_pending"] is True
     assert first["samples_remaining"] == 1
-    second = route.observe(lan_state="ok", relay_state="ok")
+    second = observe(route, lan_state="ok", relay_state="ok")
     assert second["route"] == relay_route.DIRECT
     assert second["reason"] == relay_route.REASON_SWITCH_BACK
 
 
 def test_a_dead_relay_hands_the_session_back_at_once():
     route = coordinator()
-    route.observe(lan_state="unavailable", relay_state="ok")
-    route.observe(lan_state="ok", relay_state="ok")          # streak 1, still held
-    decision = route.observe(lan_state="ok", relay_state="unavailable")
+    observe(route, lan_state="unavailable", relay_state="ok")
+    observe(route, lan_state="ok", relay_state="ok")          # streak 1, still held
+    decision = observe(route, lan_state="ok", relay_state="unavailable")
     assert decision["route"] == relay_route.DIRECT
     assert decision["reason"] == relay_route.REASON_SWITCH_BACK
 
 
 def test_an_unsupported_relay_never_carries_a_session():
     route = coordinator()
-    decision = route.observe(lan_state="unavailable", relay_state="ok", relay_capable=False)
+    decision = observe(route, lan_state="unavailable", relay_state="ok", capabilities=())
     assert decision["route"] == relay_route.NO_ROUTE
     assert decision["reason"] == PROBLEM_RELAY_UNSUPPORTED
     assert decision["problems"] == [PROBLEM_RELAY_UNSUPPORTED]
@@ -95,7 +109,7 @@ def test_a_relay_token_that_is_the_chat_token_is_refused():
 
 def test_a_full_relay_reports_the_session_budget():
     route = coordinator()
-    decision = route.observe(
+    decision = observe(route,
         lan_state="unavailable", relay_state="ok", sessions=relay_route.MAX_RELAY_SESSIONS
     )
     assert decision["route"] == relay_route.NO_ROUTE
@@ -104,7 +118,7 @@ def test_a_full_relay_reports_the_session_budget():
 
 def test_an_oversized_frame_reports_the_frame_budget():
     route = coordinator()
-    decision = route.observe(
+    decision = observe(route,
         lan_state="unavailable", relay_state="ok",
         frame_bytes=relay_route.MAX_RELAY_FRAME_BYTES + 1,
     )
@@ -113,7 +127,7 @@ def test_an_oversized_frame_reports_the_frame_budget():
 
 def test_a_crowded_backlog_reports_the_backlog_budget():
     route = coordinator()
-    decision = route.observe(
+    decision = observe(route,
         lan_state="unavailable", relay_state="ok", queued=relay_route.MAX_RELAY_QUEUE + 1
     )
     assert decision["reason"] == relay_route.REASON_RELAY_BACKLOG
@@ -121,7 +135,7 @@ def test_a_crowded_backlog_reports_the_backlog_budget():
 
 def test_the_projection_carries_the_route_the_reason_and_the_budget():
     route = coordinator()
-    route.observe(lan_state="unavailable", relay_state="ok", sessions=3)
+    observe(route, lan_state="unavailable", relay_state="ok", sessions=3)
     view = route.projection()
     assert view["route"] == relay_route.RELAY
     assert view["protocol"] == RELAY_PROTOCOL
@@ -136,8 +150,8 @@ def test_the_projection_carries_the_route_the_reason_and_the_budget():
 
 def test_a_disconnect_degrades_the_session_and_reconnect_clears_it():
     route = coordinator()
-    route.observe(lan_state="ok", relay_state="ok")
-    route.observe(lan_state="ok", relay_state="ok")           # streak 2
+    observe(route, lan_state="ok", relay_state="ok")
+    observe(route, lan_state="ok", relay_state="ok")           # streak 2
     route.note_disconnect("socket")
     view = route.projection()
     assert view["quality"] == "degraded"
@@ -149,17 +163,17 @@ def test_a_disconnect_degrades_the_session_and_reconnect_clears_it():
 
 def test_a_disconnect_restarts_the_switch_back_streak():
     route = coordinator()
-    route.observe(lan_state="unavailable", relay_state="ok")
-    route.observe(lan_state="ok", relay_state="ok")           # streak 1
+    observe(route, lan_state="unavailable", relay_state="ok")
+    observe(route, lan_state="ok", relay_state="ok")           # streak 1
     route.note_disconnect("socket")
-    after = route.observe(lan_state="ok", relay_state="ok")   # streak restarts at 1
+    after = observe(route, lan_state="ok", relay_state="ok")   # streak restarts at 1
     assert after["route"] == relay_route.RELAY
     assert after["switch_back_pending"] is True
 
 
 def test_the_projection_merges_into_the_peer_summary():
     route = coordinator()
-    route.observe(lan_state="ok", relay_state="ok")
+    observe(route, lan_state="ok", relay_state="ok")
     merged = route.attach({"status": "verified", "forward": {"state": "ok"}})
     assert merged["status"] == "verified"
     assert merged["forward"] == {"state": "ok"}

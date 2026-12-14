@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from remote.security import auth
 
 from remote.local_http import is_local_http_host
+from remote import relay_session
 from remote.peer.base import normalize_instance_id
 from remote.security.shared_token import (
     HEADER_NONCE,
@@ -103,28 +104,40 @@ def attribute_destination_fault(result: dict, readiness: dict | None) -> dict:
     return result
 
 
-_ROUTE_PROVIDER = None
+_ROUTE_PROVIDERS: dict[str, object] = {}
 
 
-def register_route_provider(provider) -> None:
-    """Let the session that owns a route publish it through this status payload.
+def register_route_provider(peer: str, provider) -> None:
+    """Let the session that owns a peer publish its route in the status payload.
 
-    Nothing registers today when no Remote session is routing, and the payload
-    then keeps exactly the keys it had before.
+    The projection is keyed by peer: two peers of this instance route
+    independently, and a payload for one never borrows the other's route.
     """
-    global _ROUTE_PROVIDER
-    _ROUTE_PROVIDER = provider
+    _ROUTE_PROVIDERS[str(peer or "")] = provider
 
 
-def _route_projection() -> dict | None:
-    provider = _ROUTE_PROVIDER
-    if provider is None:
-        return None
+def _route_projection(peer: str) -> dict | None:
+    key = str(peer or "")
     try:
-        projection = provider()
+        projection = relay_session.peer_route(key)
+        if projection is None:
+            provider = _ROUTE_PROVIDERS.get(key)
+            projection = provider() if callable(provider) else None
     except Exception:
         return None
     return dict(projection) if isinstance(projection, dict) else None
+
+
+def note_route_sample(peer: str, forward: dict, reverse: dict) -> dict | None:
+    """Move one peer's route by the sample this request just took.
+
+    Called by the connectivity handler for the peer in the request, so two
+    peers of this instance keep independent routes. The route is returned for
+    the same payload that reports the sample.
+    """
+    lan_state = "ok" if summarize(forward, reverse).get("status") == "connected" else "unavailable"
+    relay_session.observe_peer(peer, lan_state=lan_state)
+    return _route_projection(peer)
 
 
 def summarize(forward: dict, reverse: dict, route: dict | None = None) -> dict:
@@ -306,6 +319,11 @@ def create_router(*, instance_id, protocol_manager, readiness_cache, read_body, 
                 reverse = attribute_destination_fault(
                     reverse, readiness_cache.projection(),
                 )
-            return summarize(forward, reverse, route=_route_projection())
+            # The sample this request just took is also the route sample: the
+            # same observations that answer "is the LAN usable" move the peer's
+            # route, so the payload never reports a route the connector did not
+            # derive from real evidence for this peer.
+            route = note_route_sample(peer_id, forward, reverse)
+            return summarize(forward, reverse, route=route)
 
     return router

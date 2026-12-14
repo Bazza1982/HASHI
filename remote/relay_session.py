@@ -99,17 +99,27 @@ class RouteCoordinator:
         *,
         lan_state: Any,
         relay_state: Any,
-        relay_capable: bool = True,
-        relay_problem: str | None = None,
+        capabilities: Any = (),
+        relay_token: str | None = None,
+        hchat_token: str | None = None,
         sessions: int = 0,
         frame_bytes: int = 0,
         queued: int = 0,
     ) -> dict[str, Any]:
-        """Fold one sample into the route and return the decision."""
+        """Fold one sample into the route and return the decision.
+
+        The relay is admitted only on positive evidence: the peer has to
+        advertise ``RELAY_PROTOCOL`` and the relay credential has to exist and
+        differ from the HChat token. A missing piece is a refusal here, never a
+        default, so a bare health sample cannot put the session on a relay the
+        peer is unable to serve or the operator did not authorise.
+        """
         problems: list[str] = []
-        problem = relay_problem
-        if problem is None and not relay_capable:
+        problem: str | None = None
+        if not capability_advertised(capabilities):
             problem = PROBLEM_RELAY_UNSUPPORTED
+        elif (blocked := relay_authorization(relay_token, hchat_token)) is not None:
+            problem = blocked
         if problem is None:
             budget = relay_admission(sessions=sessions, frame_bytes=frame_bytes, queued=queued)
             if not budget.get("admitted"):
@@ -193,3 +203,76 @@ class RouteCoordinator:
     def attach(self, summary: Mapping[str, Any]) -> dict[str, Any]:
         """Merge the route into the peer-connectivity summary without dropping it."""
         return {**dict(summary), "route": self.projection()}
+
+
+# -- per-peer wiring -------------------------------------------------------
+
+_COORDINATORS: dict[str, RouteCoordinator] = {}
+_PEER_EVIDENCE: dict[str, dict[str, Any]] = {}
+
+
+def coordinator_for(peer: str) -> RouteCoordinator:
+    """The coordinator that belongs to one peer; peers never share a route."""
+    key = str(peer or "")
+    coordinator = _COORDINATORS.get(key)
+    if coordinator is None:
+        coordinator = RouteCoordinator()
+        _COORDINATORS[key] = coordinator
+    return coordinator
+
+
+def register_peer_relay_evidence(
+    peer: str,
+    *,
+    capabilities: Any = (),
+    relay_token: str | None = None,
+    hchat_token: str | None = None,
+) -> None:
+    """Record what a peer advertised and which credential serves its relay.
+
+    The Exchange client calls this when a peer announces its protocols. Until
+    it does, every sample refuses the relay: an unannounced capability is not
+    an assumed one.
+    """
+    _PEER_EVIDENCE[str(peer or "")] = {
+        "capabilities": tuple(capabilities or ()),
+        "relay_token": relay_token,
+        "hchat_token": hchat_token,
+    }
+
+
+def observe_peer(
+    peer: str,
+    *,
+    lan_state: Any,
+    relay_state: Any = "ok",
+    sessions: int = 0,
+    frame_bytes: int = 0,
+    queued: int = 0,
+) -> dict[str, Any]:
+    """Feed one LAN sample for one peer and record its route decision."""
+    evidence = _PEER_EVIDENCE.get(str(peer or ""), {})
+    return coordinator_for(peer).observe(
+        lan_state=lan_state,
+        relay_state=relay_state,
+        capabilities=evidence.get("capabilities", ()),
+        relay_token=evidence.get("relay_token"),
+        hchat_token=evidence.get("hchat_token"),
+        sessions=sessions,
+        frame_bytes=frame_bytes,
+        queued=queued,
+    )
+
+
+def peer_route(peer: str) -> dict[str, Any] | None:
+    """The current projection for one peer, or ``None`` before its first sample."""
+    coordinator = _COORDINATORS.get(str(peer or ""))
+    return coordinator.projection() if coordinator is not None else None
+
+
+def note_peer_disconnect(peer: str, kind: str = "socket") -> None:
+    coordinator_for(peer).note_disconnect(kind)
+
+
+def note_peer_reconnect(peer: str) -> None:
+    coordinator_for(peer).note_reconnect()
