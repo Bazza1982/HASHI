@@ -18,6 +18,7 @@ from uuid import uuid4
 
 import aiohttp
 
+from orchestrator.runtime_settings import get_setting
 from .audit import LiveVoiceAuditLog, exception_evidence
 from .delegation import Proposal, build_proposal
 from .delegation_policy import (
@@ -87,7 +88,11 @@ _SENTENCE_END_RE = re.compile(r"""[.!?。！？]["'”’)\]]*\s*$""")
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
 _INTERP_PAUSE_NEW_PARAGRAPH_MS = 5_000
-_INTERP_MID_SENTENCE_MAX_GAP_MS = 15_000
+_INTERP_MID_SENTENCE_MAX_GAP_MS = 15_000  # Legacy default; runtime value is hot-reloaded.
+
+
+def _interp_mid_sentence_gap_ms() -> int:
+    return int(get_setting("translate.mid_sentence_gap_ms"))
 _INTERP_PARAGRAPH_SOFT_LIMIT = 280
 
 
@@ -133,7 +138,7 @@ def merge_interpretation_paragraphs(segments: list[Mapping[str, Any]]) -> list[d
             script_switched = bool(prev_script and script and prev_script != script)
             sentence_ended = bool(_SENTENCE_END_RE.search(prev["text"]))
             should_merge = not script_switched and (
-                (not sentence_ended and gap_ms < _INTERP_MID_SENTENCE_MAX_GAP_MS)
+                (not sentence_ended and gap_ms < _interp_mid_sentence_gap_ms())
                 or (
                     sentence_ended
                     and gap_ms < _INTERP_PAUSE_NEW_PARAGRAPH_MS
@@ -330,6 +335,9 @@ def _provider_close_reason(event: Mapping[str, Any]) -> str:
 
 
 class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
+    def _opening_output_timeout(self) -> float:
+        return float(get_setting("live_voice.opening_timeout_s"))
+
     def __init__(
         self,
         session_store: Any,
@@ -377,7 +385,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
         self._control_timeout_seconds = max(0.05, float(control_timeout_seconds))
         self._close_timeout_seconds = max(0.05, float(close_timeout_seconds))
         self._opening_grace_seconds = max(0.0, float(opening_grace_seconds))
-        self._opening_output_timeout_seconds = 8.0
+        self._opening_output_timeout_seconds = 8.0  # Legacy fallback; reads hot-reload from settings.
         self._opening_audio: dict[tuple[str, int, str], OpeningAudioObservation] = {}
         configured_logs = getattr(global_config, "base_logs_dir", None)
         default_logs = Path(self.session_store.db_path).parent.parent / "logs"
@@ -636,7 +644,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
 
     async def _request_opening(self, binding: CallBinding, opening_id: str) -> None:
         audio_key = (binding.call_id, binding.call_epoch, binding.provider_session_id)
-        observation = OpeningAudioObservation(maximum_arrival_gap=min(1.0, self._opening_output_timeout_seconds / 2))
+        observation = OpeningAudioObservation(maximum_arrival_gap=min(1.0, self._opening_output_timeout() / 2))
         self._opening_audio[audio_key] = observation
         try:
             for attempt in (1, 2):
@@ -650,7 +658,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                 state = self.opening.read(binding)
                 if row is None or row["phase"] != "active" or state.get("state") != "requested":
                     return
-                if attempt == 2 and observation.silence_proof(elapsed_seconds=self._opening_output_timeout_seconds) is None:
+                if attempt == 2 and observation.silence_proof(elapsed_seconds=self._opening_output_timeout()) is None:
                     self.opening.change(binding, "uncertain", reason="opening_silence_evidence_changed")
                     return
                 event_id = opening_id if attempt == 1 else opening_id + "-continuation"
@@ -684,13 +692,13 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                     self._update_waiters.pop(identity, None)
                 if attempt == 1:
                     observation.acknowledge()
-                await _wait_for_monotonic_deadline(monotonic() + self._opening_output_timeout_seconds)
+                await _wait_for_monotonic_deadline(monotonic() + self._opening_output_timeout())
                 if not self._is_current_provider_binding(binding):
                     return
                 state = self.opening.read(binding)
                 if state.get("state") != "accepted" or state.get("output_observed") or state.get("user_started"):
                     return
-                proof = observation.silence_proof(elapsed_seconds=self._opening_output_timeout_seconds)
+                proof = observation.silence_proof(elapsed_seconds=self._opening_output_timeout())
                 self.audit.record(binding, "opening.output_window", opening_id=opening_id,
                     attempt=attempt, outcome="continuous_silence" if proof else "unconfirmed",
                     reason="non_silent_audio" if observation.non_silent else "audio_observation_unknown"
@@ -3252,7 +3260,8 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
             "capability": {"protocol_version": "1.0", **self._phone_availability(resolved_phone, configuration_error),
                            "phone": phone, "configuration_error": configuration_error,
                            "media": resolved_phone["media"] if phone else None,
-                           "heartbeat_interval_seconds": 10, "lease_expiry_seconds": 45,
+                           "heartbeat_interval_seconds": 10,
+                           "lease_expiry_seconds": int(get_setting("live_voice.client_lease_s")),
                            "provider_session_max_duration_seconds": (resolved_phone["adapter"].capabilities.max_session_seconds if phone else None)},
         }
 
@@ -4187,7 +4196,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
             raise LiveVoiceError("live_call_terminal", 409)
         elif action == "heartbeat":
             now = _utc_now_dt()
-            expiry = (now + timedelta(seconds=45)).isoformat().replace("+00:00", "Z")
+            expiry = (now + timedelta(seconds=float(get_setting("live_voice.client_lease_s")))).isoformat().replace("+00:00", "Z")
             with self.session_store._lock, self.session_store._connection() as connection:
                 connection.execute("UPDATE live_calls SET lease_expiry = ? WHERE call_id = ?", (expiry, binding.call_id))
             self.audit.record(

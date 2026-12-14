@@ -202,6 +202,7 @@ from orchestrator.scheduler_self_scope import (
     self_scope_applies,
 )
 from orchestrator.agent_mutation import mutation_authority, invoke_mutation, invoke_async_mutation
+from orchestrator import runtime_settings as _runtime_settings
 from orchestrator.session_store import (
     MAX_SESSION_ATTACHMENT_BYTES,
     MAX_SESSION_ATTACHMENTS_PER_MESSAGE,
@@ -1029,6 +1030,10 @@ class WorkbenchApiServer:
             self.handle_admin_agent_deletion_status,
         )
         self.app.router.add_get("/api/v1/capabilities", self.handle_v1_capabilities)
+        # Runtime Settings Phase 1: owner-only hot settings surface.
+        self.app.router.add_get("/api/v1/settings", self.handle_v1_settings_get)
+        self.app.router.add_patch("/api/v1/settings", self.handle_v1_settings_patch)
+        self.app.router.add_post("/api/v1/settings/reset", self.handle_v1_settings_reset)
         # Blackboard is an optional, self-contained module: a failed import or
         # store setup must never take chat, Telegram, HChat or the Backend API
         # down. When it is unavailable its routes are simply absent.
@@ -8748,6 +8753,67 @@ class WorkbenchApiServer:
             },
             status=resolved_status,
         )
+
+    # ---- Runtime Settings Phase 1 (owner-authenticated) ---------------------
+
+    async def handle_v1_settings_get(self, request):
+        if self._v1_owner_id(request) is None:
+            return self._v1_error(ValueError("not authenticated"), status=401)
+        from orchestrator.runtime_settings import snapshot
+
+        return web.json_response({"ok": True, "settings": snapshot()})
+
+    async def handle_v1_settings_patch(self, request):
+        if self._v1_owner_id(request) is None:
+            return self._v1_error(ValueError("not authenticated"), status=401)
+        from orchestrator.runtime_settings import (
+            ERR_REVISION_CONFLICT,
+            SettingsError,
+            apply_updates,
+        )
+
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            return self._v1_error(ValueError("invalid JSON body"), status=400)
+        updates = payload.get("updates") if isinstance(payload, dict) else None
+        if not isinstance(updates, dict) or not updates:
+            return self._v1_error(
+                ValueError("body must carry a non-empty 'updates' object"), status=400
+            )
+        expected = payload.get("expected_revision")
+        try:
+            settings = apply_updates(
+                updates,
+                expected_revision=expected,
+            )
+        except SettingsError as exc:
+            status = 409 if exc.code == ERR_REVISION_CONFLICT else 422
+            return self._v1_error(ValueError(str(exc)), status=status)
+        return web.json_response({"ok": True, "settings": settings})
+
+    async def handle_v1_settings_reset(self, request):
+        if self._v1_owner_id(request) is None:
+            return self._v1_error(ValueError("not authenticated"), status=401)
+        from orchestrator.runtime_settings import (
+            ERR_REVISION_CONFLICT,
+            SettingsError,
+            reset_settings,
+        )
+
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            return self._v1_error(ValueError("invalid JSON body"), status=400)
+        scope = str((payload or {}).get("scope") or "all").lower()
+        target = (payload or {}).get("target")
+        expected = (payload or {}).get("expected_revision")
+        try:
+            settings = reset_settings(scope, target, expected_revision=expected)
+        except SettingsError as exc:
+            status = 409 if exc.code == ERR_REVISION_CONFLICT else 422
+            return self._v1_error(ValueError(str(exc)), status=status)
+        return web.json_response({"ok": True, "settings": settings})
 
     async def handle_v1_capabilities(self, request):
         owner = self._v1_owner_id(request)

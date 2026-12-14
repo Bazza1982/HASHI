@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from orchestrator.runtime_settings import get_setting
 from orchestrator.compute_services import (
     ComputeReference, ComputeRequirements, ComputeServiceDirectory,
     ComputeServicesConfig, ComputeServiceError,
@@ -162,7 +163,7 @@ class SimulMTProvider(OpenAILiveProvider):
         if not binding:
             raise LiveVoiceError("live_provider_binding_unavailable", 503)
         return await http.ws_connect(binding[0], headers=binding[1],
-                                     heartbeat=20, max_msg_size=262144)
+                                     heartbeat=get_setting("live_voice.ws_heartbeat_s"), max_msg_size=262144)
 
     def media_endpoint(self, provider_session_id):
         binding = self.bindings.get(provider_session_id)
@@ -185,7 +186,7 @@ class SimulMTProvider(OpenAILiveProvider):
         try:
             return await http.ws_connect(
                 media_url, headers=headers,
-                heartbeat=20, max_msg_size=262144,
+                heartbeat=get_setting("live_voice.ws_heartbeat_s"), max_msg_size=262144,
             )
         except aiohttp.WSServerHandshakeError as exc:
             status = exc.status if exc.status in {404, 409, 429, 503} else 502

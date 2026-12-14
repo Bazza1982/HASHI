@@ -19,6 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from orchestrator.build_provenance import capture_build_provenance
+from orchestrator.runtime_settings import get_setting
 from orchestrator.function_generation import (
     CandidateProbeReceipt,
     FUNCTION_GENERATION_SCHEMA_VERSION,
@@ -1193,7 +1194,11 @@ class AgentRuntimeHandle:
             await self._route(
                 "runtime.phone_action",
                 {"operation": operation, "payload": dict(payload)},
-                timeout=12,
+                timeout=(
+                    get_setting("call.speak_rpc_timeout_s")
+                    if operation == "call_speak"
+                    else 12
+                ),
             )
             or {}
         )

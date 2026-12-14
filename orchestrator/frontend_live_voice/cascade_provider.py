@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 from orchestrator.phone_catalog import CASCADE_VOICES
+from orchestrator.runtime_settings import get_setting
 from tools.token_tracker import estimate_tokens
 from .openai_limits import (
     MAX_LIVE_INPUT_MESSAGES,
@@ -270,7 +271,7 @@ class CascadeProvider:
         target = f"{worker_ws_url}/v1/sessions/{quote(identifier(provider_session_id), safe='')}/attach"
         return await http.ws_connect(
             target,
-            heartbeat=20,
+            heartbeat=get_setting("live_voice.ws_heartbeat_s"),
             max_msg_size=MAX_FRAME_BYTES,
         )
 
