@@ -79,7 +79,9 @@ async def _start_locale(tmp_path, locale):
     return service, ports, adapters, binding
 
 
-async def _submit_turn(service, adapters, binding, text, turn_id, sequence, *, language=None):
+async def _submit_turn(
+    service, adapters, binding, text, turn_id, sequence, *, language=None
+):
     adapters.text = text
     adapters.stt_language = language
     await service.invoke(
@@ -102,9 +104,7 @@ async def _submit_turn(service, adapters, binding, text, turn_id, sequence, *, l
 async def test_turn_switching_language_switches_filler_words_per_turn(tmp_path):
     service, _ports, adapters, binding = await _start_locale(tmp_path, "en")
     try:
-        first = await _submit_turn(
-            service, adapters, binding, "请讲。", "turn-1", 1
-        )
+        first = await _submit_turn(service, adapters, binding, "请讲。", "turn-1", 1)
         assert first["turn"]["filler_locale"] == "zh-CN"
         assert first["filler_locale"] == "zh-CN"
         chinese = await service.invoke(
@@ -176,9 +176,7 @@ async def test_whisper_full_language_name_selects_the_matching_locale(
         await _submit_turn(
             service, adapters, binding, "東京", "turn-1", 1, language="japanese"
         )
-        snapshot = await service.invoke(
-            "owner", {**binding, "operation": "snapshot"}
-        )
+        snapshot = await service.invoke("owner", {**binding, "operation": "snapshot"})
         assert snapshot["turn"]["filler_locale"] == "ja"
         japanese = await service.invoke(
             "owner", {**binding, "operation": "filler", "slot": 7}
@@ -250,11 +248,18 @@ async def test_filler_preparation_routes_tts_in_the_effective_locale(tmp_path):
     seen = {}
     original = service_module.CallService._synthesize_tts
 
-    async def recorder(self, call, text, *, request_id, segment=None,
-                       source_language=None):
+    async def recorder(
+        self, call, text, *, request_id, segment=None, source_language=None
+    ):
         seen["source_language"] = source_language
-        return await original(self, call, text, request_id=request_id,
-                              segment=segment, source_language=source_language)
+        return await original(
+            self,
+            call,
+            text,
+            request_id=request_id,
+            segment=segment,
+            source_language=source_language,
+        )
 
     service_module.CallService._synthesize_tts = recorder
     try:

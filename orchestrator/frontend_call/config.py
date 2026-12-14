@@ -39,6 +39,7 @@ def validate_renderer(value) -> str:
         raise CallError("call_profile_invalid")
     return text
 
+
 RESERVED = {
     "model",
     "input",

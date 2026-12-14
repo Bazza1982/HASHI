@@ -139,7 +139,9 @@ async def test_pure_codex_cli_without_herv3_succeeds_via_her_providers_fallback(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cli_engine", ["codex-cli", "claude-cli", "antigravity-cli", "dsh-cli"])
+@pytest.mark.parametrize(
+    "cli_engine", ["codex-cli", "claude-cli", "antigravity-cli", "dsh-cli"]
+)
 async def test_pure_cli_backends_succeed_via_secrets_fallback_without_her_providers(
     tmp_path, monkeypatch, cli_engine
 ):
@@ -176,7 +178,9 @@ async def test_pure_cli_supports_openai_compatible_provider_in_her_providers(
     from adapters.openai_compatible_api import OpenAICompatibleAdapter
 
     calls = _patch_adapter_transport(
-        monkeypatch, OpenAICompatibleAdapter, response_text="Hello from custom provider."
+        monkeypatch,
+        OpenAICompatibleAdapter,
+        response_text="Hello from custom provider.",
     )
     manager = _make_manager(
         tmp_path,
@@ -249,7 +253,10 @@ async def test_direct_api_and_herv3_keep_exact_existing_behavior(tmp_path, monke
                 "engine": "her-v2",
                 "her_v2": {
                     "main": {"provider": "deepseek-api", "model": "deepseek-v4-pro"},
-                    "auxiliary": {"provider": "deepseek-api", "model": "deepseek-flash"},
+                    "auxiliary": {
+                        "provider": "deepseek-api",
+                        "model": "deepseek-flash",
+                    },
                 },
             },
             {"engine": "deepseek-api", "model": "deepseek-flash"},
@@ -327,7 +334,10 @@ async def test_shadow_backend_rejected_at_call_start_and_ports(tmp_path):
 
     # CallService rejects operation="start" immediately before creating any call.
     config = SimpleNamespace(
-        context=lambda _o, _a: {"revision": 1, "video_policy": {"freshness_seconds": 30}},
+        context=lambda _o, _a: {
+            "revision": 1,
+            "video_policy": {"freshness_seconds": 30},
+        },
     )
     service = CallService(config, ports, SimpleNamespace())
     with pytest.raises(CallError) as svc_exc:

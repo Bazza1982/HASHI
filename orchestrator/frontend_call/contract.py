@@ -312,11 +312,7 @@ def detect_filler_locale(text, fallback_locale, stt_language=None):
     if _HIRAGANA_KATAKANA.search(value):
         return "ja"
     if _CJK_IDEOGRAPH.search(value):
-        return (
-            "zh-TW"
-            if call_locale(fallback_locale) == "zh-TW"
-            else "zh-CN"
-        )
+        return "zh-TW" if call_locale(fallback_locale) == "zh-TW" else "zh-CN"
     if _LATIN_WORDS.search(value) and not _OTHER_SCRIPT.search(value):
         return "en"
     # Pure digits/punctuation, other scripts, or nothing decisive: keep the
