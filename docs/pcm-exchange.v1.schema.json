@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["format", "version", "messages"],
   "properties": {
-    "format": {"const": "hashi-pcm-export"},
+    "format": {"const": "hashi.pcm.openai-compatible"},
     "version": {"type": "string", "pattern": "^1\\.[0-9]+$"},
     "exported_at": {"type": "string"},
     "source": {

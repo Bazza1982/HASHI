@@ -103,12 +103,12 @@ def test_export_is_human_readable_and_stable():
     "payload,code",
     [
         ({"format": "other", "version": "1.0", "messages": []}, "exchange_format_invalid"),
-        ({"format": "hashi-pcm-export", "version": "2.0", "messages": []}, "exchange_version_unsupported"),
-        ({"format": "hashi-pcm-export", "version": "1.0", "messages": [], "extra": 1}, "exchange_unknown_field"),
-        ({"format": "hashi-pcm-export", "version": "1.0", "messages": [{"role": "system", "content": "x"}], "message_metadata": []}, "exchange_format_invalid"),
-        ({"format": "hashi-pcm-export", "version": "1.0", "messages": [{"role": "bot", "content": "x"}]}, "exchange_message_invalid"),
-        ({"format": "hashi-pcm-export", "version": "1.0", "messages": [{"role": "user", "content": "  "}]}, "exchange_message_invalid"),
-        ({"format": "hashi-pcm-export", "version": "1.0", "messages": [{"role": "user", "content": "x"}] * 5001}, "exchange_too_large"),
+        ({"format": "hashi.pcm.openai-compatible", "version": "2.0", "messages": []}, "exchange_version_unsupported"),
+        ({"format": "hashi.pcm.openai-compatible", "version": "1.0", "messages": [], "extra": 1}, "exchange_unknown_field"),
+        ({"format": "hashi.pcm.openai-compatible", "version": "1.0", "messages": [{"role": "system", "content": "x"}], "message_metadata": []}, "exchange_format_invalid"),
+        ({"format": "hashi.pcm.openai-compatible", "version": "1.0", "messages": [{"role": "bot", "content": "x"}]}, "exchange_message_invalid"),
+        ({"format": "hashi.pcm.openai-compatible", "version": "1.0", "messages": [{"role": "user", "content": "  "}]}, "exchange_message_invalid"),
+        ({"format": "hashi.pcm.openai-compatible", "version": "1.0", "messages": [{"role": "user", "content": "x"}] * 5001}, "exchange_too_large"),
     ],
 )
 def test_validation_rejects_bad_documents(payload, code):

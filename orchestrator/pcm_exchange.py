@@ -3,7 +3,7 @@
 The exchange document is a plain UTF-8 JSON file that a human can read and edit:
 
     {
-      "format": "hashi-pcm-export",
+      "format": "hashi.pcm.openai-compatible",
       "version": "1.0",
       "source": {"kind": "...", "agent": "...", "instance": "..."},
       "exported_at": "2026-12-14T...Z",
@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
-FORMAT = "hashi-pcm-export"
+FORMAT = "hashi.pcm.openai-compatible"
 VERSION = "1.0"
 SUPPORTED_MAJOR = 1
 
@@ -329,7 +329,7 @@ def validate_document(payload: Any) -> dict[str, Any]:
     if unknown:
         raise _fail("exchange_unknown_field", f"unsupported top-level field: {unknown[0]}")
     if payload.get("format") != FORMAT:
-        raise _fail("exchange_format_invalid", "format must be hashi-pcm-export")
+        raise _fail("exchange_format_invalid", "format must be hashi.pcm.openai-compatible")
     _check_version(payload.get("version"))
 
     messages = payload.get("messages")

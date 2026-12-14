@@ -1,5 +1,5 @@
 {
-  "format": "hashi-pcm-export",
+  "format": "hashi.pcm.openai-compatible",
   "version": "1.0",
   "source": {
     "kind": "hashi-pcm-agent",

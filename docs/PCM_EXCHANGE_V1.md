@@ -13,7 +13,7 @@ compare-and-swap the manual editor uses.
 
 ```json
 {
-  "format": "hashi-pcm-export",
+  "format": "hashi.pcm.openai-compatible",
   "version": "1.0",
   "source": {
     "kind": "hashi-pcm-agent",
@@ -61,7 +61,7 @@ compare-and-swap the manual editor uses.
 
 | Source | Detection |
 |---|---|
-| HASHI exchange JSON | top-level `format: "hashi-pcm-export"` |
+| HASHI exchange JSON | top-level `format: "hashi.pcm.openai-compatible"` |
 | OpenAI messages payload | JSON object with a `messages` array |
 | ChatGPT export | `conversations.json` (array, or `{"conversations": [...]}`) |
 | Claude / Gemini / plain text | role labels such as `User:`, `Assistant:`, `用户：`, `助手：`; without labels the whole text is one user turn |
