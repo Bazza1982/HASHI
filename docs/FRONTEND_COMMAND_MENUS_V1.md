@@ -46,7 +46,15 @@ and never receive menu state. V2 returns allowlisted `command_ui` state using
 the same `command-ui:<menu_id>` identity as the direct response. Initial cards
 and later revisions are Session-backed presentation rows, so snapshots and
 polls are authoritative even when a client event or full refresh races the
-direct response.
+direct response for ordinary persisted menus.
+
+For a popup-only flow, an authenticated Workbench client can set the optional
+boolean `ephemeral: true` on its command UI requests. The live response still
+contains the menu state, and normal permission, idempotency and audit handling
+still apply. The open does not add the command input to chat, and menu state is
+not persisted as a transcript presentation row. A chat snapshot cannot restore
+that popup; a client should use the live response. Omitting the flag preserves
+the ordinary transcript behavior.
 
 The Workbench-to-instance hop uses the existing authenticated Remote connection;
 the token is not sent to the browser. The reserved transport is accepted only
