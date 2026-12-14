@@ -169,8 +169,9 @@ involved, and an ordinary observe never waits on rendering.
   the Backend API still starts and observe still returns the board state and
   events.
 * Only a loopback front-end address (`127.0.0.1`, `localhost`, `::1`) is
-  ever asked: the Workbench origin guard refuses LAN-addressed requests,
-  and the admin token is attached only to that expected loopback endpoint.
+  ever asked: the Workbench origin guard refuses LAN-addressed requests. The
+  capture request carries no admin token (`/api/v1/blackboards/.../capture`
+  is not token-gated), and a redirect answer is refused instead of followed.
 
 
 * Every route uses the existing Backend API **strict** authentication entry;
