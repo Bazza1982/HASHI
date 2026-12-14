@@ -412,10 +412,14 @@ class RelayStream:
             ):
                 return {"action": "ignored", "stream_id": self.stream_id}
             return self._adopt_open(frame)
+        # Every other frame belongs to the stream it names. One that names a
+        # stream this side has already left must not touch the live one: a late
+        # acknowledgement would clear the pending frame of the new stream and a
+        # late close would mark it unavailable.
+        named = str(frame.get("stream_id") or "")
+        if named and self.stream_id and named != self.stream_id:
+            return {"action": "ignored", "stream_id": self.stream_id}
         if kind == "relay_data":
-            sid = str(frame.get("stream_id") or "")
-            if sid and self.stream_id and sid != self.stream_id:
-                raise RelayStreamError("relay_stream_mismatch")
             payload = _decode_data(frame.get("data"))
             self._inbound.append(payload)
             self.stats["received"] += 1
