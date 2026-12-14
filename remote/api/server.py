@@ -105,6 +105,7 @@ from ..audit.logger import get_audit_logger
 from ..local_http import local_http_hosts, local_http_url
 from .diag_logs import DiagLogsGate, build_diag_log_roots, install_diag_logs_routes
 from .lan_readiness import LanReadinessCache, MAX_REPORT_BYTES
+from . import firewall_policy
 from . import peer_connectivity
 from ..protocol_ack import ack_state_path, load_ack_state, record_protocol_ack
 from ..protocol_outbound import (
@@ -3940,6 +3941,246 @@ def _hashi_control_status() -> dict[str, Any]:
         **pid_state,
     }
 
+FIREWALL_MAINTENANCE_INTERVAL_SECONDS = 120.0
+_FIREWALL_MAINTENANCE_LOCK = asyncio.Lock()
+
+
+def _firewall_remote_port() -> Optional[int]:
+    """The port this Remote instance is listening on, or ``None`` when unknown."""
+
+    try:
+        port = int((_instance_info or {}).get("remote_port") or 0)
+    except (TypeError, ValueError):
+        return None
+    return port if 0 < port < 65536 else None
+
+
+def firewall_local_addresses() -> list:
+    """Local unicast addresses; a failed enumeration must never break a tick."""
+
+    try:
+        return firewall_policy.usable_addresses(local_http_hosts())
+    except Exception:  # noqa: BLE001 - enumeration is best effort
+        return []
+
+
+def firewall_paired_addresses() -> list:
+    """Addresses of paired peers, used to narrow ``strict_paired`` rules."""
+
+    manager, registry = _pairing_manager, _peer_registry
+    if manager is None or registry is None:
+        return []
+    try:
+        paired = {
+            str(getattr(client, "instance_id", "") or "").strip().upper()
+            for client in manager.get_paired_clients()
+        }
+        paired.discard("")
+        if not paired:
+            return []
+        found: list = []
+        for peer in registry.get_peers():
+            identity = str(getattr(peer, "instance_id", "") or "").strip().upper()
+            if identity not in paired:
+                continue
+            properties = getattr(peer, "properties", None) or {}
+            found.extend(properties.get("address_candidates") or ())
+        return firewall_policy.usable_addresses(found)
+    except Exception:  # noqa: BLE001 - pairing state is advisory for the rule scope
+        return []
+
+
+def plan_firewall_maintenance(
+    *,
+    root: Path,
+    port,
+    local_addresses=(),
+    paired_addresses=(),
+    now: Optional[float] = None,
+) -> dict:
+    """Read policy and state, then say whether this tick should rewrite rules.
+
+    A missing policy file means "nobody asked Remote to own the rules", so the
+    plan is a no-op instead of a silent host mutation on upgrade.
+    """
+
+    if not firewall_policy.is_configured(root):
+        return {
+            "action": "skip",
+            "reason": "policy_unset",
+            "policy": firewall_policy.load_policy(root),
+        }
+    policy = firewall_policy.load_policy(root)
+    scope = firewall_policy.rule_scope(policy, port=port, paired_addresses=paired_addresses)
+    digest = firewall_policy.fingerprint(
+        policy=policy, scope=scope, local_addresses=local_addresses
+    )
+    decision = firewall_policy.maintenance_decision(
+        policy=policy,
+        scope=scope,
+        fingerprint=digest,
+        state=firewall_policy.load_state(root),
+        now=now,
+    )
+    decision["scope"] = scope
+    return decision
+
+
+def run_firewall_repair(
+    *,
+    control_code_root,
+    hashi_root,
+    policy,
+    scope=None,
+    timeout: float = 180.0,
+) -> dict:
+    """Apply one decided scope through the ctl script's existing elevation path."""
+
+    script = Path(control_code_root or hashi_root) / "bin" / "hashi_remote_ctl.ps1"
+    if os.name != "nt" or not script.is_file():
+        return {"ok": False, "error": "repair_unavailable"}
+    command = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        str(script),
+        "doctor",
+        "-Repair",
+        "-OutputFormat",
+        "Json",
+        "-HashiRoot",
+        str(hashi_root),
+        "-Policy",
+        str(policy),
+    ]
+    addresses = (scope or {}).get("remote_address")
+    if isinstance(addresses, (list, tuple)):
+        for address in addresses:
+            command += ["-PairedAddress", str(address)]
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": f"repair_failed:{type(exc).__name__}"}
+    payload: dict = {"ok": False, "exit_code": int(result.returncode)}
+    try:
+        parsed = json.loads((result.stdout or "").strip() or "{}")
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        payload["result"] = parsed
+        payload["ok"] = bool(result.returncode == 0 and parsed.get("repaired", True))
+    elif result.returncode == 0:
+        payload["ok"] = True
+    return payload
+
+
+async def maintain_firewall_once(
+    *,
+    root: Path,
+    port,
+    code_root,
+    hashi_root,
+    runner=None,
+    now: Optional[float] = None,
+) -> dict:
+    """One tick: plan, and when the plan says so, apply and record the outcome."""
+
+    if not firewall_policy.is_configured(root):
+        # Nobody has asked Remote to own the rules, so do not even enumerate
+        # interfaces: an unconfigured instance must look exactly as it did before.
+        return {
+            "action": "skip",
+            "reason": "policy_unset",
+            "policy": firewall_policy.load_policy(root),
+        }
+    plan = plan_firewall_maintenance(
+        root=root,
+        port=port,
+        local_addresses=firewall_local_addresses(),
+        paired_addresses=firewall_paired_addresses(),
+        now=now,
+    )
+    if plan.get("action") != "apply":
+        return plan
+    repair = runner or run_firewall_repair
+    try:
+        outcome = await asyncio.to_thread(
+            repair,
+            control_code_root=code_root,
+            hashi_root=hashi_root,
+            policy=plan["policy"],
+            scope=plan.get("scope"),
+        )
+    except Exception as exc:  # noqa: BLE001 - a repair must never kill the loop
+        outcome = {"ok": False, "error": f"repair_failed:{type(exc).__name__}"}
+    ok = bool(isinstance(outcome, dict) and outcome.get("ok"))
+    stamp = time.time() if now is None else float(now)
+    firewall_policy.save_state(
+        root,
+        {
+            "schema_version": firewall_policy.STATE_SCHEMA_VERSION,
+            "policy": plan["policy"],
+            "fingerprint": plan["fingerprint"],
+            "result": "ok" if ok else "failed",
+            "attempt_at": stamp,
+            "applied_at": stamp if ok else 0.0,
+            "reason": plan.get("reason"),
+            "error": "" if ok else str((outcome or {}).get("error") or ""),
+        },
+    )
+    return {**plan, "result": "ok" if ok else "failed", "outcome": outcome}
+
+
+async def _firewall_maintenance_guarded(**kwargs) -> dict:
+    """Serialise ticks so two triggers never rewrite the same rules at once."""
+
+    async with _FIREWALL_MAINTENANCE_LOCK:
+        return await maintain_firewall_once(**kwargs)
+
+
+async def firewall_maintenance_loop(
+    *,
+    root: Path,
+    port_getter,
+    code_root,
+    hashi_root,
+    interval: float = FIREWALL_MAINTENANCE_INTERVAL_SECONDS,
+) -> None:
+    """Keep the rules aligned across start, IP change, port change and roaming."""
+
+    while True:
+        try:
+            port = port_getter()
+            if port:
+                outcome = await _firewall_maintenance_guarded(
+                    root=root,
+                    port=port,
+                    code_root=code_root,
+                    hashi_root=hashi_root,
+                )
+                if outcome.get("action") == "apply":
+                    logger.info(
+                        "Remote firewall maintenance: %s -> %s",
+                        outcome.get("reason"),
+                        outcome.get("result"),
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - the loop outlives any single failure
+            logger.warning("Remote firewall maintenance tick failed", exc_info=True)
+        await asyncio.sleep(max(5.0, float(interval)))
+
+
 def create_app(
     instance_info: dict,
     pairing_manager: PairingManager,
@@ -3988,6 +4229,29 @@ def create_app(
         docs_url="/docs",
         lifespan=_restart_notification_lifespan,
     )
+
+    _firewall_task: dict = {}
+
+    async def _start_firewall_maintenance() -> None:
+        if os.name != "nt":
+            return
+        _firewall_task["task"] = asyncio.create_task(
+            firewall_maintenance_loop(
+                root=Path(_hashi_root) if _hashi_root else Path.cwd(),
+                port_getter=_firewall_remote_port,
+                code_root=_control_code_root,
+                hashi_root=_hashi_root or str(Path.cwd()),
+            )
+        )
+
+    async def _stop_firewall_maintenance() -> None:
+        task = _firewall_task.pop("task", None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    app.router.add_event_handler("startup", _start_firewall_maintenance)
+    app.router.add_event_handler("shutdown", _stop_firewall_maintenance)
 
     app.add_middleware(
         CORSMiddleware,
@@ -4102,6 +4366,53 @@ def create_app(
             "credential": dict(protocol_status_view.get("credential") or {}),
         }
 
+
+    @app.get("/firewall/policy")
+    async def firewall_policy_get(request: Request):
+        """Local-only view of the policy and the last maintenance outcome."""
+
+        if not is_loopback_request(request):
+            raise HTTPException(status_code=403, detail="firewall_policy_is_local_only")
+        root = Path(_hashi_root) if _hashi_root else Path.cwd()
+        state = firewall_policy.load_state(root)
+        return {
+            "ok": True,
+            "policy": firewall_policy.load_policy(root),
+            "configured": firewall_policy.is_configured(root),
+            "policies": list(firewall_policy.POLICIES),
+            "default_policy": firewall_policy.DEFAULT_POLICY,
+            "last": {
+                key: state.get(key)
+                for key in ("result", "reason", "attempt_at", "applied_at", "fingerprint", "error")
+            },
+        }
+
+    @app.post("/firewall/policy")
+    async def firewall_policy_set(request: Request):
+        """Store the policy and run one tick so the choice takes effect at once."""
+
+        if not is_loopback_request(request):
+            raise HTTPException(status_code=403, detail="firewall_policy_is_local_only")
+        try:
+            payload = await request.json()
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid_firewall_policy")
+        requested = payload.get("policy") if isinstance(payload, dict) else None
+        if firewall_policy.normalize_policy(requested) != str(requested or "").strip().lower():
+            raise HTTPException(status_code=400, detail="invalid_firewall_policy")
+        root = Path(_hashi_root) if _hashi_root else Path.cwd()
+        stored = firewall_policy.save_policy(root, requested)
+        port = _firewall_remote_port()
+        if port:
+            asyncio.create_task(
+                _firewall_maintenance_guarded(
+                    root=root,
+                    port=port,
+                    code_root=_control_code_root,
+                    hashi_root=_hashi_root or str(root),
+                )
+            )
+        return {"ok": True, "policy": stored}
 
     @app.post("/lan-readiness/report")
     async def lan_readiness_report(request: Request):

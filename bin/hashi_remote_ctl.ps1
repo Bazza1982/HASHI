@@ -1,6 +1,6 @@
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("register", "enable", "disable", "unregister", "install", "uninstall", "start", "stop", "restart", "status", "logs", "command", "doctor")]
+    [ValidateSet("register", "enable", "disable", "unregister", "install", "uninstall", "start", "stop", "restart", "status", "logs", "command", "doctor", "firewall-policy")]
     [string]$Action = "status",
 
     [string]$HashiRoot,
@@ -16,6 +16,8 @@ param(
     [switch]$Json,
     [ValidateSet("Text", "Json")] [string]$OutputFormat = "Text",
     [switch]$Repair,
+    [ValidateSet("manual", "trusted_lan", "strict_paired")] [string]$Policy = "",
+    [string[]]$PairedAddress = @(),
     # Test seam only: dot-source a stub file that shadows platform cmdlets so
     # deterministic doctor/repair contracts can be exercised without touching
     # the real firewall or triggering UAC. Empty in production.
@@ -1600,12 +1602,121 @@ function Get-RemoteFirewallRuleAnnotation {
     } | ConvertTo-Json -Compress)
 }
 
+function Assert-RemoteScopedProfiles {
+    # Mirrors the Python invariant in remote/api/firewall_policy.py: a HASHI
+    # Remote rule may only ever ride the Domain and Private profiles. Public,
+    # Any/All, an empty list (Windows reads that as every profile) and unknown
+    # names are refused so a network switch can never widen access.
+    param([string[]]$Profiles = @(), [string]$Policy = "")
+
+    if (-not $Profiles -or $Profiles.Count -eq 0) {
+        throw "firewall_scope_has_no_profile:$Policy"
+    }
+    foreach ($Profile in $Profiles) {
+        $Clean = ([string]$Profile).Trim()
+        if ($Clean -eq "" -or @("Public", "Any", "All") -contains $Clean) {
+            throw "firewall_scope_would_expose_public:${Clean}:$Policy"
+        }
+        if (@("Domain", "Private") -notcontains $Clean) {
+            throw "firewall_scope_unknown_profile:${Clean}:$Policy"
+        }
+    }
+}
+
+function Get-RemoteDeclaredFirewallPolicy {
+    # Policy lives beside the instance so the CLI and the API agree on one file.
+    param([string]$HashiRoot)
+
+    if (-not $HashiRoot) { return "trusted_lan" }
+    $Path = Join-Path (Join-Path $HashiRoot "remote") "firewall_policy.json"
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "trusted_lan" }
+    try {
+        $Parsed = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        $Declared = ([string]$Parsed.policy).Trim().ToLower()
+        if (@("manual", "trusted_lan", "strict_paired") -contains $Declared) { return $Declared }
+    } catch { }
+    return "trusted_lan"
+}
+
+function Set-RemoteDeclaredFirewallPolicy {
+    param([string]$HashiRoot, [string]$Policy)
+
+    if (-not $HashiRoot) { throw "HashiRoot is required to store the firewall policy" }
+    $Clean = ([string]$Policy).Trim().ToLower()
+    if (@("manual", "trusted_lan", "strict_paired") -notcontains $Clean) {
+        throw "Invalid firewall policy: $Policy"
+    }
+    $Dir = Join-Path $HashiRoot "remote"
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    $Path = Join-Path $Dir "firewall_policy.json"
+    [PSCustomObject]@{
+        schema_version = 1
+        policy = $Clean
+        updated_at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000
+    } | ConvertTo-Json | Set-Content -LiteralPath $Path -Encoding UTF8
+    return $Clean
+}
+
 function Repair-HashiRemoteFirewallRules {
-    param([int]$EffectivePort, [string]$InstanceId)
+    param(
+        [int]$EffectivePort,
+        [string]$InstanceId,
+        [string]$Policy = "",
+        [string[]]$PairedAddress = @()
+    )
+
+    $PolicyName = ([string]$Policy).Trim().ToLower()
+    if (-not $PolicyName) { $PolicyName = Get-RemoteDeclaredFirewallPolicy -HashiRoot $HashiRoot }
+    if ($PolicyName -eq "manual") {
+        # The operator owns the rules; nothing is read, created or narrowed.
+        return [PSCustomObject]@{
+            repaired = $false
+            elevated = $true
+            uac_declined = $false
+            changes = @()
+            error = ""
+            health_accepted = $false
+            policy = $PolicyName
+            skipped = "policy_manual"
+            remote_address = $null
+        }
+    }
+    Assert-RemoteScopedProfiles -Profiles @("Domain", "Private") -Policy $PolicyName
+    $TcpRemote = @()
+    if ($PolicyName -eq "strict_paired") {
+        # Paired peers only; an empty list must never fall back to the subnet.
+        $TcpRemote = @($PairedAddress | Where-Object { ([string]$_).Trim() -ne "" } | ForEach-Object { ([string]$_).Trim() })
+    } else {
+        $TcpRemote = @("LocalSubnet")
+    }
 
     $Names = Get-RemoteFirewallRuleNames -InstanceId $InstanceId -EffectivePort $EffectivePort
     $Changes = @()
     $ErrorList = @()
+    if ($PolicyName -eq "strict_paired" -and $TcpRemote.Count -eq 0) {
+        # Nothing is paired: fail closed. An existing rule is disabled rather
+        # than left open to the whole subnet.
+        $Existing = Get-NetFirewallRule -PolicyStore ActiveStore -Name $Names.Tcp -ErrorAction SilentlyContinue
+        if ($Existing) {
+            try {
+                Set-NetFirewallRule -PolicyStore ActiveStore -Name $Names.Tcp -Enabled False -ErrorAction Stop
+                $Changes += "tcp_rule_disabled_no_paired_peer"
+            } catch {
+                $ErrorList += "disable:$($_.Exception.Message)"
+            }
+        }
+        return [PSCustomObject]@{
+            repaired = ($ErrorList.Count -eq 0)
+            elevated = $true
+            uac_declined = $false
+            changes = @($Changes)
+            error = ($ErrorList -join "; ")
+            health_accepted = $false
+            policy = $PolicyName
+            skipped = "no_paired_peer"
+            remote_address = @()
+        }
+    }
     try {
         $Tcp = Get-NetFirewallRule -PolicyStore ActiveStore -Name $Names.Tcp -ErrorAction SilentlyContinue
         $TcpAnnotation = Get-RemoteFirewallRuleAnnotation -Purpose "tcp" -InstanceId $InstanceId -EffectivePort $EffectivePort
@@ -1614,12 +1725,13 @@ function Repair-HashiRemoteFirewallRules {
                 -Profile @("Domain", "Private") -Description $TcpAnnotation -ErrorAction Stop | Out-Null
             $TcpRule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $Names.Tcp -ErrorAction Stop
             Set-NetFirewallPortFilter -AssociatedNetFirewallRule $TcpRule -Protocol TCP -LocalPort $EffectivePort -ErrorAction Stop
-            Set-NetFirewallAddressFilter -AssociatedNetFirewallRule $TcpRule -RemoteAddress LocalSubnet -ErrorAction Stop
+            Set-NetFirewallRule -PolicyStore ActiveStore -Name $Names.Tcp -Profile @("Domain", "Private") -ErrorAction Stop
+            Set-NetFirewallAddressFilter -AssociatedNetFirewallRule $TcpRule -RemoteAddress $TcpRemote -ErrorAction Stop
             $Changes += "tcp_rule_updated"
         } else {
             New-NetFirewallRule -Name $Names.Tcp -DisplayName "HASHI Remote MSI TCP $EffectivePort" `
                 -Description $TcpAnnotation -Direction Inbound -Action Allow -Protocol TCP `
-                -LocalPort $EffectivePort -RemoteAddress LocalSubnet -Profile @("Domain", "Private") `
+                -LocalPort $EffectivePort -RemoteAddress $TcpRemote -Profile @("Domain", "Private") `
                 -Enabled $true -ErrorAction Stop | Out-Null
             $Changes += "tcp_rule_created"
         }
@@ -1662,11 +1774,19 @@ function Repair-HashiRemoteFirewallRules {
         changes = @($Changes)
         error = ($ErrorList -join "; ")
         health_accepted = $false
+        policy = $PolicyName
+        skipped = ""
+        remote_address = @($TcpRemote)
     }
 }
 
 function Invoke-RemoteFirewallRepair {
-    param([int]$EffectivePort, [string]$InstanceId)
+    param(
+        [int]$EffectivePort,
+        [string]$InstanceId,
+        [string]$Policy = "",
+        [string[]]$PairedAddress = @()
+    )
 
     $IsElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -1674,7 +1794,7 @@ function Invoke-RemoteFirewallRepair {
     # automation never triggers a real elevation prompt.
     if ($env:HASHI_REMOTE_REPAIR_TEST_NON_ELEVATED -eq "1") { $IsElevated = $false }
     if ($IsElevated) {
-        return Repair-HashiRemoteFirewallRules -EffectivePort $EffectivePort -InstanceId $InstanceId
+        return Repair-HashiRemoteFirewallRules -EffectivePort $EffectivePort -InstanceId $InstanceId -Policy $Policy -PairedAddress $PairedAddress
     }
 
     # One bounded UAC elevation. The elevated child performs the repair and
@@ -1682,11 +1802,20 @@ function Invoke-RemoteFirewallRepair {
     # diagnostic outcome, never a loop or a retry storm.
     $ResultPath = Join-Path $env:TEMP ("hashi-remote-repair-{0}-{1}.json" -f $InstanceId, $PID)
     Remove-Item -LiteralPath $ResultPath -Force -ErrorAction SilentlyContinue
+    $PairedArguments = @()
+    if ($PairedAddress) {
+        foreach ($Address in $PairedAddress) {
+            if (([string]$Address).Trim() -eq "") { continue }
+            $PairedArguments += @("-PairedAddress", ([string]$Address).Trim())
+        }
+    }
     $ChildArgs = @(
         "-NoProfile", "-ExecutionPolicy", "Bypass",
         "-File", "`"$PSCommandPath`"",
         "doctor", "-Repair", "-OutputFormat", "Json",
+        "-Policy", $Policy,
         "-HashiRoot", "`"$HashiRoot`"",
+        $PairedArguments
         "-CodeRoot", "`"$CodeRoot`"",
         "-Python", "`"$Python`"",
         "-Port", "$EffectivePort"
@@ -2106,12 +2235,22 @@ switch ($Action) {
             Command = $CommandPreview
         } | Format-List
     }
+    "firewall-policy" {
+        $Stored = Set-RemoteDeclaredFirewallPolicy -HashiRoot $HashiRoot -Policy $Policy
+        if ($OutputFormat -eq "Json" -or $Json) {
+            [PSCustomObject]@{ ok = $true; policy = $Stored } | ConvertTo-Json -Compress
+        } else {
+            "Firewall policy set to: $Stored"
+        }
+    }
     "doctor" {
         $RepairOutcome = $null
         if ($Repair) {
             $RepairOutcome = Invoke-RemoteFirewallRepair `
                 -EffectivePort (Get-RemotePort) `
-                -InstanceId ([string]$SupervisorIdentity.instance_id)
+                -InstanceId ([string]$SupervisorIdentity.instance_id) `
+                -Policy $Policy `
+                -PairedAddress $PairedAddress
         }
         $MachineJson = ($Json -or $OutputFormat -eq "Json")
         Show-RemoteDoctor -MachineJson $MachineJson -RepairOutcome $RepairOutcome

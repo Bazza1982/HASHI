@@ -1,0 +1,287 @@
+"""Firewall policy modes for the Hashi Remote listener.
+
+The operator picks one of three modes and Remote keeps the inbound rules for
+its own listening port aligned with that choice.
+
+* ``manual``         Remote never edits firewall rules; the operator owns them.
+* ``trusted_lan``    Rules cover the local subnet on the Domain and Private
+                     profiles. Recommended default when a policy is enabled.
+* ``strict_paired``  Same profiles, but the remote address is narrowed to the
+                     addresses of paired peers. No paired peer means no rule.
+
+Two invariants keep a network switch from widening access:
+
+* :func:`rule_scope` can only ever produce the Domain and Private profiles, and
+  :func:`assert_no_public` refuses a scope that names Public -- or that names no
+  profile at all, which Windows reads as every profile.
+* A scope is applied only when its :func:`fingerprint` changes, so joining an
+  untrusted network never adds a broader rule on its own: at most it re-applies
+  the same, already narrow, scope.
+
+The module is deliberately free of Windows calls: it derives *what* the rules
+should be, while ``bin/hashi_remote_ctl.ps1`` performs the change under its
+existing elevation path.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+POLICIES = ("manual", "trusted_lan", "strict_paired")
+DEFAULT_POLICY = "trusted_lan"
+POLICY_FILE = "firewall_policy.json"
+STATE_FILE = "firewall_maintenance.json"
+STATE_SCHEMA_VERSION = 1
+DEFAULT_MIN_INTERVAL_SECONDS = 60.0
+DEFAULT_STALE_AFTER_SECONDS = 6 * 3600.0
+ALLOWED_PROFILES = ("Domain", "Private")
+#: Profile names that would expose the listener to untrusted networks.
+FORBIDDEN_PROFILES = frozenset({"public", "any", "all", ""})
+
+
+class FirewallPolicyError(RuntimeError):
+    """Raised when a policy value or a derived rule scope is not safe."""
+
+
+def normalize_policy(value: Any) -> str:
+    """Return a known policy name; unknown input falls back to the default."""
+
+    raw = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    return raw if raw in POLICIES else DEFAULT_POLICY
+
+
+def _remote_dir(root: Path | str) -> Path:
+    return Path(root) / "remote"
+
+
+def policy_path(root: Path | str) -> Path:
+    return _remote_dir(root) / POLICY_FILE
+
+
+def state_path(root: Path | str) -> Path:
+    return _remote_dir(root) / STATE_FILE
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        dir=str(path.parent),
+        delete=False,
+        prefix=path.name + ".",
+        suffix=".tmp",
+    )
+    name = handle.name
+    try:
+        json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    except BaseException:
+        handle.close()
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
+    handle.close()
+    os.replace(name, path)
+
+
+def load_policy(root: Path | str) -> str:
+    """Read the configured policy. A missing or unreadable file means the default."""
+
+    try:
+        raw = json.loads(policy_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_POLICY
+    if isinstance(raw, dict):
+        return normalize_policy(raw.get("policy"))
+    return DEFAULT_POLICY
+
+
+def is_configured(root: Path | str) -> bool:
+    """True once an operator wrote a policy file for this instance.
+
+    Auto-maintenance is gated on this flag: a fresh instance must not start
+    editing host firewall rules without somebody asking for it.
+    """
+
+    return policy_path(root).is_file()
+
+
+def save_policy(root: Path | str, value: Any) -> str:
+    policy = normalize_policy(value)
+    _write_json(
+        policy_path(root),
+        {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "policy": policy,
+            "updated_at": round(time.time(), 3),
+        },
+    )
+    return policy
+
+
+def load_state(root: Path | str) -> dict[str, Any]:
+    try:
+        raw = json.loads(state_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_state(root: Path | str, payload: dict[str, Any]) -> None:
+    _write_json(state_path(root), payload)
+
+
+def _valid_port(port: Any) -> int:
+    try:
+        value = int(port)
+    except (TypeError, ValueError) as exc:
+        raise FirewallPolicyError("invalid_port") from exc
+    if not 1 <= value <= 65535:
+        raise FirewallPolicyError("invalid_port")
+    return value
+
+
+def usable_addresses(values: Iterable[Any] | None) -> list[str]:
+    """Return sorted, de-duplicated unicast addresses from ``values``.
+
+    Loopback, link-local and unspecified addresses never carry LAN traffic, so
+    they are dropped instead of widening or churning a rule.
+    """
+
+    found: set[str] = set()
+    for raw in values or ():
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            address = ipaddress.ip_address(text)
+        except ValueError:
+            continue
+        if address.is_loopback or address.is_link_local or address.is_unspecified:
+            continue
+        found.add(str(address))
+    return sorted(found)
+
+
+def assert_no_public(scope: dict[str, Any]) -> dict[str, Any]:
+    """Refuse a scope that could expose the listener beyond Domain/Private."""
+
+    profiles = [str(item).strip() for item in (scope.get("profiles") or ())]
+    if not profiles:
+        # An empty profile list is Windows' "all profiles", Public included.
+        raise FirewallPolicyError("empty_profile_scope")
+    for profile in profiles:
+        if profile.lower() in FORBIDDEN_PROFILES:
+            raise FirewallPolicyError(f"forbidden_profile:{profile}")
+    unexpected = [profile for profile in profiles if profile not in ALLOWED_PROFILES]
+    if unexpected:
+        raise FirewallPolicyError("unexpected_profile:" + ",".join(unexpected))
+    return scope
+
+
+def rule_scope(
+    policy: Any,
+    *,
+    port: Any,
+    paired_addresses: Sequence[Any] = (),
+) -> dict[str, Any] | None:
+    """Desired inbound scope for ``policy``, or ``None`` when nothing is allowed.
+
+    ``None`` means "leave the host alone": either the operator owns the rules
+    (``manual``) or ``strict_paired`` has no paired peer to permit.
+    """
+
+    normalized = normalize_policy(policy)
+    if normalized == "manual":
+        return None
+    scope: dict[str, Any] = {
+        "policy": normalized,
+        "port": _valid_port(port),
+        "profiles": list(ALLOWED_PROFILES),
+    }
+    if normalized == "strict_paired":
+        addresses = usable_addresses(paired_addresses)
+        if not addresses:
+            return None
+        scope["remote_address"] = addresses
+    else:
+        scope["remote_address"] = "LocalSubnet"
+    return assert_no_public(scope)
+
+
+def fingerprint(
+    *,
+    policy: Any,
+    scope: dict[str, Any] | None,
+    local_addresses: Iterable[Any] | None = None,
+) -> str:
+    """Stable digest of everything a rule set depends on.
+
+    A port change, an address change (new IP or a different network) or a policy
+    change each produce a different value; nothing else does, so an unchanged
+    host is never rewritten on a timer.
+    """
+
+    payload = {
+        "policy": normalize_policy(policy),
+        "scope": scope,
+        "local": usable_addresses(local_addresses),
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def _as_float(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def maintenance_decision(
+    *,
+    policy: Any,
+    scope: dict[str, Any] | None,
+    fingerprint: str,
+    state: dict[str, Any] | None,
+    now: float | None = None,
+    min_interval: float = DEFAULT_MIN_INTERVAL_SECONDS,
+    stale_after: float = DEFAULT_STALE_AFTER_SECONDS,
+) -> dict[str, Any]:
+    """Decide whether this tick should rewrite the rules, and why."""
+
+    current = time.time() if now is None else float(now)
+    normalized = normalize_policy(policy)
+    base = {"policy": normalized, "fingerprint": fingerprint, "at": round(current, 3)}
+    if normalized == "manual":
+        return {**base, "action": "skip", "reason": "policy_manual"}
+    if scope is None:
+        return {**base, "action": "skip", "reason": "no_permitted_scope"}
+    record = state if isinstance(state, dict) else {}
+    previous = str(record.get("fingerprint") or "")
+    result = str(record.get("result") or "")
+    attempt_at = _as_float(record.get("attempt_at"))
+    applied_at = _as_float(record.get("applied_at"))
+    cooling = bool(attempt_at) and current - attempt_at < float(min_interval)
+    if previous != fingerprint:
+        if cooling:
+            return {**base, "action": "skip", "reason": "cooldown"}
+        return {**base, "action": "apply", "reason": "scope_changed"}
+    if result and result != "ok":
+        if cooling:
+            return {**base, "action": "skip", "reason": "cooldown"}
+        return {**base, "action": "apply", "reason": "retry_after_failure"}
+    if applied_at and current - applied_at >= float(stale_after):
+        return {**base, "action": "apply", "reason": "periodic_recheck"}
+    return {**base, "action": "skip", "reason": "unchanged"}
