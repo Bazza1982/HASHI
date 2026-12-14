@@ -1442,6 +1442,14 @@ def _capture_picture(
     """
     import urllib.request
 
+    class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+        """A 3xx would replay the admin token at a host nobody verified."""
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_RefuseRedirect)
+
     try:
         base_url, token = _workbench_endpoint(home)
         if not base_url:
@@ -1461,7 +1469,7 @@ def _capture_picture(
         # answer as no address at all: capture is optional, the board is not.
         return None, "workbench_unavailable"
     try:
-        with urllib.request.urlopen(request, timeout=SCREENSHOT_TIMEOUT_S) as answer:
+        with opener.open(request, timeout=SCREENSHOT_TIMEOUT_S) as answer:
             payload = json.loads(answer.read().decode("utf-8") or "{}")
     except Exception:
         return None, "workbench_unreachable"

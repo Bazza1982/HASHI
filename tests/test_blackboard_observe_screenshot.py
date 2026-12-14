@@ -432,3 +432,89 @@ def test_a_lan_front_end_address_never_receives_the_admin_token(tmp_path: Path):
     assert observed["ok"] is True
     assert observed["screenshot"] is None
     assert observed["screenshot_reason"] == "workbench_unavailable"
+
+def test_a_redirect_never_carries_the_admin_token_off_the_loopback_endpoint(
+    tmp_path: Path,
+):
+    """urllib's default handler replays the headers at whatever a 3xx names.
+
+    The capture request carries the admin token, and the endpoint check only
+    vouches for the first hop. A loopback answer that redirects elsewhere must
+    therefore be refused outright, not followed with the credential.
+    """
+    board = _board(tmp_path)
+    sink_calls: list = []
+
+    class _Sink(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - a 302 turns the POST into a GET
+            sink_calls.append(
+                {"path": self.path, "token": self.headers.get("x-workbench-token")}
+            )
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def do_POST(self):  # noqa: N802 - the BaseHTTPRequestHandler contract
+            length = int(self.headers.get("content-length") or 0)
+            self.rfile.read(length)
+            sink_calls.append(
+                {"path": self.path, "token": self.headers.get("x-workbench-token")}
+            )
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    sink = HTTPServer(("127.0.0.1", 0), _Sink)
+    sink_thread = threading.Thread(target=sink.serve_forever, daemon=True)
+    sink_thread.start()
+    sink_base = "http://127.0.0.1:%d" % sink.server_address[1]
+
+    class _Redirect(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - the BaseHTTPRequestHandler contract
+            length = int(self.headers.get("content-length") or 0)
+            self.rfile.read(length)
+            self.send_response(302)
+            self.send_header("location", sink_base + "/leak")
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    redirector = HTTPServer(("127.0.0.1", 0), _Redirect)
+    redirect_thread = threading.Thread(target=redirector.serve_forever, daemon=True)
+    redirect_thread.start()
+    try:
+        (tmp_path / "state").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "state" / "service_endpoints.json").write_text(
+            json.dumps(
+                {
+                    "services": {
+                        "workbench_frontend": {
+                            "base_url": "http://127.0.0.1:%d"
+                            % redirector.server_address[1]
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (tmp_path / "secrets.json").write_text(
+            json.dumps({"workbench_admin_token": TOKEN}), encoding="utf-8"
+        )
+        observed = _observe(tmp_path, board, include_screenshot=True)
+    finally:
+        for server, thread in ((redirector, redirect_thread), (sink, sink_thread)):
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+    assert observed["screenshot"] is None
+    assert observed["screenshot_reason"] == "workbench_unreachable"
+    assert sink_calls == []

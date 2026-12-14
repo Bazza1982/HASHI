@@ -170,7 +170,9 @@ involved, and an ordinary observe never waits on rendering.
   events.
 * Only a loopback front-end address (`127.0.0.1`, `localhost`, `::1`) is
   ever asked: the Workbench origin guard refuses LAN-addressed requests,
-  and the admin token is attached only to that expected loopback endpoint.
+  and the admin token is attached only to that expected loopback endpoint. A
+  redirect answer is refused instead of followed, so the credential is never
+  replayed at another host.
 
 
 * Every route uses the existing Backend API **strict** authentication entry;
