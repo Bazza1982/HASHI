@@ -365,7 +365,7 @@ async def test_a_stop_after_the_runtime_claim_never_leaves_a_live_endpoint(
     monkeypatch.setattr(
         main_module,
         "remove_runtime_claim",
-        lambda *args, **kwargs: withdrawn.append("claim"),
+        lambda root, *, pid: withdrawn.append("claim"),
     )
     monkeypatch.setattr(main_module, "remove_live_endpoint", lambda _root, iid: withdrawn.append(iid))
     monkeypatch.setattr(main_module, "load_shared_token_snapshot", lambda *args, **kwargs: FakeTokenSnapshot())
@@ -540,6 +540,8 @@ def test_core_refresh_finishes_while_sse_client_stays_open(tmp_path):
             # The task runner cannot relaunch Remote until serve() returns.
             # Keep the client open through the entire shutdown.
             await asyncio.wait_for(asyncio.shield(serving), timeout=9)
+            # _run_async also withdraws the claim before run() can return 75.
+            await app._withdraw_stopped_start()
         finally:
             server.should_exit = True
             if writer is not None:
