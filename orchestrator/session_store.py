@@ -5533,7 +5533,11 @@ class SessionStore:
                 # The category is part of the stored identity: a message that
                 # never carried one is not promoted into a system receipt on
                 # retry, so "kind" has to match like every other key and a
-                # category change stays a conflict.
+                # category change stays a conflict. Receipts written before
+                # the category existed are byte-identical to the ordinary
+                # notices the same publisher stored, so no stored row can be
+                # exempted on its own: such a retry answers 409 and the caller
+                # publishes again under a new publication id.
                 if (
                     str(existing["session_id"]) != str(session_id)
                     or str(existing["role"]) != normalized_role
