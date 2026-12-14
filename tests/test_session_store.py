@@ -4077,3 +4077,63 @@ def test_hchat_idempotency_replays_across_transport_specific_envelopes(tmp_path)
             idempotency_key=logical_message["idempotency_key"],
             message_context={"hchat_message": conflicting},
         )
+
+
+
+def test_adding_the_receipt_kind_to_a_stored_message_is_a_conflict(tmp_path):
+    """A category is part of the identity: it cannot be attached afterwards.
+
+    An ordinary message stored without a category must not replay as a system
+    receipt, so a retry that only adds ``kind`` is a conflict instead of
+    silently handing back a receipt the sender never published.
+    """
+
+    store = _store(tmp_path)
+    owner = "user:7"
+    session = store.ensure_default_session(owner_id=owner, agent_id="lily")
+    ordinary = {
+        "session_id": session["session_id"],
+        "owner_id": owner,
+        "agent_id": "lily",
+        "role": "assistant",
+        "text": "MSI has restarted and is back online.",
+        "source": "frontend.runtime_notice",
+        "idempotency_key": "notify:legacy:1",
+        "content_format": "plain-text",
+        "presentation_channel": "notification",
+        "message_context": {"publication_id": "legacy-1"},
+    }
+    store.append_presentation_message(**ordinary)
+
+    receipt = dict(ordinary)
+    receipt["message_context"] = {
+        "publication_id": "legacy-1",
+        "kind": "system-receipt",
+    }
+    with pytest.raises(IdempotencyConflict):
+        store.append_presentation_message(**receipt)
+
+
+def test_a_receipt_that_already_carries_its_kind_replays_on_retry(tmp_path):
+    """A receipt retried with the same category keeps replaying."""
+
+    store = _store(tmp_path)
+    owner = "user:7"
+    session = store.ensure_default_session(owner_id=owner, agent_id="lily")
+    receipt = {
+        "session_id": session["session_id"],
+        "owner_id": owner,
+        "agent_id": "lily",
+        "role": "assistant",
+        "text": "MSI has restarted and is back online.",
+        "source": "frontend.runtime_notice",
+        "idempotency_key": "notify:receipt:1",
+        "content_format": "plain-text",
+        "presentation_channel": "notification",
+        "message_context": {"publication_id": "receipt-1", "kind": "system-receipt"},
+    }
+    first = store.append_presentation_message(**receipt)
+    replay = store.append_presentation_message(**receipt)
+
+    assert replay["message_id"] == first["message_id"]
+    assert replay["text"] == first["text"]

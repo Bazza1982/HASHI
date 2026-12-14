@@ -5529,12 +5529,17 @@ class SessionStore:
                 "SELECT * FROM messages WHERE message_id = ?", (message_id,)
             ).fetchone()
             if existing is not None:
+                persisted_context = _json_object(existing["message_context_json"])
+                # The category is part of the stored identity: a message that
+                # never carried one is not promoted into a system receipt on
+                # retry, so "kind" has to match like every other key and a
+                # category change stays a conflict.
                 if (
                     str(existing["session_id"]) != str(session_id)
                     or str(existing["role"]) != normalized_role
                     or str(existing["source"]) != normalized_source
                     or str(existing["content_hash"]) != content_hash
-                    or _json_object(existing["message_context_json"]) != context
+                    or persisted_context != context
                     or bool(existing["history_eligible"]) != bool(history_eligible)
                 ):
                     raise IdempotencyConflict(
