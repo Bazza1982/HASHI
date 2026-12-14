@@ -210,6 +210,10 @@ OPERATIONS = {
         "audio_b64",
         "image_b64",
         "captured_at",
+        # Optional self-echo guard evidence (Layer 3): frontend-reported input
+        # source and the recently spoken Agent text for this barge-in.
+        "input_source",
+        "echo_reference_text",
     },
     "snapshot": {"generation", "call_id"},
     "camera": {"generation", "call_id", "enabled"},
@@ -218,7 +222,7 @@ OPERATIONS = {
     "speech_commit": {"generation", "call_id", "turn_id", "segment", "output_protocol"},
     "speech_status": {"generation", "call_id", "turn_id", "segment"},
     "interrupt": {"generation", "call_id", "turn_id"},
-    "filler": {"generation", "call_id", "slot"},
+    "filler": {"generation", "call_id", "slot", "locale"},
     "end": {"generation", "call_id"},
 }
 
