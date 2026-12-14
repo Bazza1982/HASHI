@@ -278,7 +278,7 @@ async def invoke_phone_judgment(runtime: Any, state: Mapping[str, Any], *, verif
     try:
         if not capabilities.get("prompt_isolation") or not capabilities.get("tool_disablement"):
             raise LiveVoiceError("live_semantic_model_not_tool_free", 503)
-        async with asyncio.timeout(15.0 if speech else 7.5):
+        async with asyncio.timeout(45.0 if speech else 7.5):
             if hasattr(backend, "tool_registry"):
                 backend.tool_registry = None
             extra = dict(getattr(backend.config, "extra", None) or {})

@@ -121,7 +121,7 @@ class MediaAdapters:
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
             async with self.session_factory(
-                timeout=aiohttp.ClientTimeout(total=25), trust_env=False
+                timeout=aiohttp.ClientTimeout(total=60), trust_env=False
             ) as session:
                 async with session.post(
                     target["base_url"].rstrip("/") + path,

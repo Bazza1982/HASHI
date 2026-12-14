@@ -2409,7 +2409,7 @@ class CallService:
             emit("opening_started", **self._facts(call, turn), stage="opening")
             self.ports.validate(call.owner, call.binding)
             visual_context = await self._opening_visual_context(call)
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(45):
                 with diagnostic_context(**self._facts(call, turn), stage="opening"):
                     answer = await self.ports.opening(
                         call.owner,

@@ -1193,7 +1193,7 @@ class AgentRuntimeHandle:
             await self._route(
                 "runtime.phone_action",
                 {"operation": operation, "payload": dict(payload)},
-                timeout=12,
+                timeout=50 if operation == "call_speak" else 12,
             )
             or {}
         )
