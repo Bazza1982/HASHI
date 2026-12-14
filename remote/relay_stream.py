@@ -25,6 +25,11 @@ EXCHANGE_RELAY_PROTOCOL = "relay_stream_v1"
 #: One JSON envelope plus its Base64 body has to fit inside the wire limit.
 ENVELOPE_OVERHEAD_BYTES = 256
 
+#: Server refusals that keep the frame's sequence usable for a retry. The
+#: Exchange server answers ``RELAY_BACKPRESSURE`` for its own window, and
+#: ``relay_backlog_budget`` when the per-stream backlog bound is hit.
+BACKPRESSURE_CODES = frozenset({"RELAY_BACKPRESSURE", relay_route.REASON_RELAY_BACKLOG})
+
 STATE_IDLE = "idle"
 STATE_OPENING = "opening"
 STATE_OPEN = "open"
@@ -111,6 +116,8 @@ class RelayStream:
         self._sequence = 0
         self._pending: dict[int, bytes] = {}
         self._inbound: list[bytes] = []
+        #: The sequence a backpressure refusal kept usable for a retry.
+        self._refused_sequence: int | None = None
 
     # -- health ---------------------------------------------------------
 
@@ -135,6 +142,14 @@ class RelayStream:
     async def open(self, request_id: str) -> None:
         if self.state in (STATE_OPENING, STATE_OPEN):
             return
+        # A new stream has its own sequence space: the peer expects frame 1, and
+        # neither the unacknowledged frames nor the received queue of the stream
+        # we just left may be carried into it.
+        self._sequence = 0
+        self._pending.clear()
+        self._inbound.clear()
+        self._refused_sequence = None
+        self.stream_id = None
         self.state = STATE_OPENING
         await self._send(
             {
@@ -149,6 +164,13 @@ class RelayStream:
         """Send one Base64 data frame and return its sequence number."""
         if self.state != STATE_OPEN or not self.stream_id:
             raise RelayStreamError("relay_stream_not_open", retryable=True)
+        if self._refused_sequence is not None:
+            # The peer refused the last frame for backpressure and kept its
+            # sequence usable: retry that frame before claiming a new number,
+            # otherwise the retry would skip forward on the peer.
+            raise RelayStreamError(
+                relay_route.REASON_RELAY_BACKLOG, retryable=True
+            )
         payload = bytes(data)
         encoded = base64.b64encode(payload).decode("ascii")
         frame_bytes = len(encoded) + ENVELOPE_OVERHEAD_BYTES
@@ -176,6 +198,31 @@ class RelayStream:
                 "stream_id": self.stream_id,
                 "sequence": sequence,
                 "data": encoded,
+            }
+        )
+        self.stats["sent"] += 1
+        self.stats["bytes_sent"] += len(payload)
+        return sequence
+
+    async def retry_refused(self) -> int:
+        """Re-send the frame a backpressure refusal kept, original sequence.
+
+        The peer refused the frame without consuming its number, so the same
+        bytes must go out under the same sequence instead of a fresh one.
+        """
+        sequence = self._refused_sequence
+        payload = self._pending.get(sequence) if sequence is not None else None
+        if sequence is None or payload is None:
+            self._refused_sequence = None
+            raise RelayStreamError("relay_stream_nothing_refused", retryable=True)
+        self._refused_sequence = None
+        await self._send(
+            {
+                "v": 1,
+                "type": "relay_data",
+                "stream_id": self.stream_id,
+                "sequence": sequence,
+                "data": base64.b64encode(payload).decode("ascii"),
             }
         )
         self.stats["sent"] += 1
@@ -253,9 +300,13 @@ class RelayStream:
             return {"action": "status", "stats": dict(frame.get("stats") or {})}
         if kind == "error":
             code = str(frame.get("code") or "relay_stream_error")
-            if code == "RELAY_BACKPRESSURE":
+            if code in BACKPRESSURE_CODES:
                 # The server kept the sequence usable; nothing is lost, only
-                # refused for now.
+                # refused for now, so the stream stays open and the frame is
+                # retried under the same sequence once the window drains.
+                sequence = frame.get("sequence")
+                if isinstance(sequence, int) and sequence in self._pending:
+                    self._refused_sequence = sequence
                 raise RelayStreamError(
                     relay_route.REASON_RELAY_BACKLOG, retryable=True
                 )
@@ -272,6 +323,7 @@ class RelayStream:
 __all__ = [
     "EXCHANGE_RELAY_PROTOCOL",
     "ENVELOPE_OVERHEAD_BYTES",
+    "BACKPRESSURE_CODES",
     "HEALTH_OK",
     "HEALTH_UNAVAILABLE",
     "RelayStream",

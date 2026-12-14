@@ -159,6 +159,93 @@ class RelayStreamTests(unittest.IsolatedAsyncioTestCase):
             await self.stream.handle_frame({"v": 1, "type": "relay_magic"})
         self.assertEqual(caught.exception.code, "relay_stream_frame_unknown")
 
+    # -- backpressure and reopening -------------------------------------
+
+    async def test_backpressure_keeps_the_stream_and_the_sequence_for_a_retry(self) -> None:
+        for code in ("RELAY_BACKPRESSURE", relay_route.REASON_RELAY_BACKLOG):
+            with self.subTest(code=code):
+                sent: list[dict] = []
+
+                async def record(frame):
+                    sent.append(frame)
+
+                stream = relay_stream.RelayStream(peer="peer-b", send_frame=record)
+                await stream.open("req-1")
+                await stream.handle_frame(
+                    {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32}
+                )
+                self.assertEqual(await stream.send(b"payload"), 1)
+                sent.clear()
+
+                with self.assertRaises(relay_stream.RelayStreamError) as caught:
+                    await stream.handle_frame(
+                        {"v": 1, "type": "error", "code": code, "sequence": 1}
+                    )
+                self.assertEqual(
+                    caught.exception.code, relay_route.REASON_RELAY_BACKLOG
+                )
+                self.assertTrue(caught.exception.retryable)
+                self.assertEqual(stream.state, relay_stream.STATE_OPEN)
+                self.assertEqual(stream.health_state(), relay_stream.HEALTH_OK)
+
+                # A fresh send must not skip past the number the peer kept.
+                with self.assertRaises(relay_stream.RelayStreamError) as blocked:
+                    await stream.send(b"next")
+                self.assertEqual(
+                    blocked.exception.code, relay_route.REASON_RELAY_BACKLOG
+                )
+
+                # The retry goes out as frame 1 again, with the original bytes.
+                self.assertEqual(await stream.retry_refused(), 1)
+                (frame,) = sent[-1:]
+                self.assertEqual(frame["type"], "relay_data")
+                self.assertEqual(frame["sequence"], 1)
+                self.assertEqual(base64.b64decode(frame["data"]), b"payload")
+
+                # Once retried, the next fresh frame takes the next number.
+                self.assertEqual(await stream.send(b"next"), 2)
+
+    async def test_reopening_the_stream_starts_the_sequence_over(self) -> None:
+        sent: list[dict] = []
+
+        async def record(frame):
+            sent.append(frame)
+
+        stream = relay_stream.RelayStream(peer="peer-b", send_frame=record)
+        await stream.open("req-1")
+        await stream.handle_frame(
+            {"v": 1, "type": "relay_open", "stream_id": "s-1", "window": 32}
+        )
+        self.assertEqual(await stream.send(b"first"), 1)
+        await stream.handle_frame(
+            {"v": 1, "type": "relay_ack", "stream_id": "s-1", "sequence": 1}
+        )
+        self.assertEqual(await stream.send(b"left-unacked"), 2)
+        await stream.handle_frame(
+            {
+                "v": 1,
+                "type": "relay_data",
+                "stream_id": "s-1",
+                "sequence": 9,
+                "data": base64.b64encode(b"stale").decode("ascii"),
+            }
+        )
+        await stream.close("done")
+        self.assertEqual(stream.state, relay_stream.STATE_CLOSED)
+
+        await stream.open("req-2")
+        await stream.handle_frame(
+            {"v": 1, "type": "relay_open", "stream_id": "s-2", "window": 32}
+        )
+
+        # The peer expects frame 1 on the new stream.
+        self.assertEqual(await stream.send(b"again"), 1)
+        self.assertEqual(sent[-1]["stream_id"], "s-2")
+        self.assertEqual(sent[-1]["sequence"], 1)
+        # Neither the unacknowledged frame nor the received queue survived.
+        self.assertEqual(list(stream._pending), [1])
+        self.assertEqual(stream.drain_inbound(), [])
+
 
 class ProtocolNameTests(unittest.TestCase):
     def test_both_spellings_are_accepted(self) -> None:
