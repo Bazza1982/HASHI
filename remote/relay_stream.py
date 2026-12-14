@@ -14,6 +14,8 @@ for the health the route coordinator reads.
 
 from __future__ import annotations
 
+import asyncio
+
 import base64
 from typing import Any, Awaitable, Callable, Mapping
 
@@ -134,6 +136,7 @@ class RelayStream:
         self._stale_refusals: set[int] = set()
         self._replaying = False
         self._open_request_id: str | None = None
+        self._generation = 0
 
     # -- health ---------------------------------------------------------
 
@@ -161,9 +164,36 @@ class RelayStream:
 
     # -- outbound -------------------------------------------------------
 
+    def _advance_generation(self) -> int:
+        # Every stream generation gets its own identity, so a write that belongs
+        # to a stream we already left can never close the stream that replaced it.
+        self._generation += 1
+        self._replaying = False
+        return self._generation
+
+    async def _emit(self, frame: Mapping[str, Any]) -> None:
+        # The generation is captured before the await: a write that lands after
+        # this stream was closed or replaced must not touch the new stream.
+        expected = self._generation
+        try:
+            await self._send(frame)
+        except BaseException as error:
+            if self._generation == expected:
+                self.state = STATE_CLOSED
+                self._open_request_id = None
+                self._refused.clear()
+                self._refused_sequence = None
+                self._stale_refusals.clear()
+                self._replaying = False
+                self._notify()
+            if isinstance(error, (asyncio.CancelledError, RelayStreamError)):
+                raise
+            raise RelayStreamError("relay_stream_unavailable", retryable=True) from error
+
     async def open(self, request_id: str) -> None:
         if self.state in (STATE_OPENING, STATE_OPEN):
             return
+        self._advance_generation()
         # A new stream has its own sequence space: the peer expects frame 1, and
         # neither the unacknowledged frames nor the received queue of the stream
         # we just left may be carried into it.
@@ -176,7 +206,7 @@ class RelayStream:
         self.stream_id = None
         self._open_request_id = str(request_id)
         self.state = STATE_OPENING
-        await self._send(
+        await self._emit(
             {
                 "v": 1,
                 "type": "relay_open",
@@ -220,7 +250,7 @@ class RelayStream:
         self._sequence += 1
         sequence = self._sequence
         self._pending[sequence] = payload
-        await self._send(
+        await self._emit(
             {
                 "v": 1,
                 "type": "relay_data",
@@ -243,6 +273,7 @@ class RelayStream:
         if self._replaying:
             raise RelayStreamError("relay_replay_in_progress", retryable=True)
         self._replaying = True
+        generation = self._generation
         try:
             return await self._retry_refused_impl()
         except RelayStreamError:
@@ -255,7 +286,8 @@ class RelayStream:
             self._notify()
             raise RelayStreamError("relay_stream_unavailable", retryable=True) from error
         finally:
-            self._replaying = False
+            if self._generation == generation:
+                self._replaying = False
 
     async def _retry_refused_impl(self) -> int:
         """Re-send the frame a backpressure refusal kept, original sequence.
@@ -292,7 +324,7 @@ class RelayStream:
                 # still queued must not go out after the close.
                 break
             payload = self._pending[pending_sequence]
-            await self._send(
+            await self._emit(
                 {
                     "v": 1,
                     "type": "relay_data",
@@ -306,6 +338,7 @@ class RelayStream:
         return sequence
 
     async def close(self, reason: str = "closed") -> None:
+        self._advance_generation()
         """Close the stream. Health drops to ``unavailable`` immediately."""
         was_open = self.state == STATE_OPEN and bool(self.stream_id)
         self.state = STATE_CLOSED
@@ -315,7 +348,7 @@ class RelayStream:
         self._stale_refusals.clear()
         if was_open:
             try:
-                await self._send(
+                await self._emit(
                     {
                         "v": 1,
                         "type": "relay_close",
@@ -330,6 +363,7 @@ class RelayStream:
 
     # -- inbound --------------------------------------------------------
 
+        self._advance_generation()
     def _adopt_open(self, frame: Mapping[str, Any]) -> dict[str, Any]:
         """Start carrying the stream a relay_open frame describes."""
         self.stream_id = str(frame.get("stream_id") or "") or None
@@ -383,7 +417,7 @@ class RelayStream:
             self.stats["bytes_received"] += len(payload)
             sequence = frame.get("sequence")
             if isinstance(sequence, int) and self.stream_id:
-                await self._send(
+                await self._emit(
                     {
                         "v": 1,
                         "type": "relay_ack",
