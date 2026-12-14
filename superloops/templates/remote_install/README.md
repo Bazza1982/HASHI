@@ -4,7 +4,7 @@
 
 Install a prepared HASHI package onto a remote machine, verify it in place, configure any required triggers, and close only after the remote package is operational.
 
-This template is for cross-machine deployments such as INTEL/MSI package rollout. It must keep HASHI core slim: prefer package files, `private/` config, remote sidecar scripts, Hashi Remote transfer, and existing scheduler/task systems.
+This template is for cross-machine deployments such as INTEL/EXAMPLE-LAN-PEER package rollout. It must keep HASHI core slim: prefer package files, `private/` config, remote sidecar scripts, Hashi Remote transfer, and existing scheduler/task systems.
 
 ## Required Roles
 
@@ -17,7 +17,7 @@ If a same-machine reviewer exists, do not skip it. The reviewer should verify pa
 
 ## Inputs
 
-- Target instance id: `INTEL`, `MSI`, etc.
+- Target instance id: `INTEL`, `EXAMPLE-LAN-PEER`, etc.
 - Remote worker and reviewer agents.
 - Package artifact list and expected SHA256.
 - Remote staging path.

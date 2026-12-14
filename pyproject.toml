@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
-    {name = "HASHI Team", email = "barrytianli@gmail.com"}
+    {name = "HASHI Team"}
 ]
 keywords = [
     "ai", "agent", "orchestration", "claude", "gemini", "codex",

@@ -1,3 +1,7 @@
+## Summary
+
+What changes for users, and why? Link the relevant issue if there is one.
+
 ## Scope
 
 - Functional owner:
@@ -22,3 +26,8 @@ the evidence below. A broad feature/fix approval is not Core authorization.
 - Source implementation:
 - Offline verification:
 - Live adoption (separate evidence, if authorized):
+
+## Public review
+
+- [ ] Logs, screenshots, configuration examples, and fixtures use public or synthetic data.
+- [ ] New dependencies and bundled assets include their applicable notices.

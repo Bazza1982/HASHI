@@ -236,7 +236,7 @@ REAL_LAN_EVENT = {
     "implementer": "",
     "reviewer": "zhao_ling@HASHI4",
     "tester": "",
-    "pr_url": "https://github.com/Bazza1982/hashi-workbench-v2/pull/161",
+    "pr_url": "https://github.com/Bazza1982/hashi-workbench/pull/161",
     "head_sha": "78490d85cf17d064aa058c94bdf9c1b10fc9ae2f",
     "last_verdict": "",
     "test_env": "",
