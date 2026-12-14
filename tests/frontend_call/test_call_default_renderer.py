@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import pathlib
-import re
 from types import SimpleNamespace
 
 import pytest
@@ -29,8 +28,14 @@ def _text(exc):
 def test_explicit_renderer_is_read_from_every_supported_shape():
     assert _explicit_call_renderer(_state()) == ""
     assert _explicit_call_renderer(_state(renderer="compute-b")) == "compute-b"
-    assert _explicit_call_renderer(_state(renderer={"provider_id": "compute-b"})) == "compute-b"
-    assert _explicit_call_renderer({"phone_config_json": '{"renderer": "compute-b"}'}) == "compute-b"
+    assert (
+        _explicit_call_renderer(_state(renderer={"provider_id": "compute-b"}))
+        == "compute-b"
+    )
+    assert (
+        _explicit_call_renderer({"phone_config_json": '{"renderer": "compute-b"}'})
+        == "compute-b"
+    )
     assert _explicit_call_renderer({"phone_config_json": "not json"}) == ""
     assert _explicit_call_renderer({"phone_config": {"renderer": 7}}) == ""
 
@@ -102,7 +107,8 @@ def test_manager_exposes_the_named_renderer_and_keeps_the_old_alias():
 
 def test_the_worker_passes_the_pin_before_the_instance_default():
     source = io.open(
-        REPO_ROOT / "orchestrator/frontend_live_voice/worker_actions.py", encoding="utf-8"
+        REPO_ROOT / "orchestrator/frontend_live_voice/worker_actions.py",
+        encoding="utf-8",
     ).read()
     pinned = source.index("resolved = fallback_factory(explicit_renderer)")
     default = source.index("resolved = fallback_factory()")

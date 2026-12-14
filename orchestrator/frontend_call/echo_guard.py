@@ -42,13 +42,7 @@ _EXPLICIT_INTERRUPT = frozenset(
 )
 
 _NORMALIZE = re.compile(
-    "[^"
-    "\u4e00-\u9fff"
-    "\uf900-\ufaff"
-    "\u3400-\u4dbf"
-    "\u3040-\u30ff"
-    "0-9a-z"
-    "]",
+    "[^\u4e00-\u9fff\uf900-\ufaff\u3400-\u4dbf\u3040-\u30ff0-9a-z]",
     re.UNICODE,
 )
 _CJK_RE = re.compile("[\u4e00-\u9fff\uf900-\ufaff\u3400-\u4dbf\u3040-\u30ff]")

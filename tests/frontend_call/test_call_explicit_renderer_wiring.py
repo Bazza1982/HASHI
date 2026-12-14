@@ -51,7 +51,9 @@ def test_an_unusable_pin_is_refused(tmp_path, value):
 @pytest.mark.parametrize("value", ["", "  "])
 def test_a_blank_pin_means_no_pin(tmp_path, value):
     config = CallConfig(tmp_path / "call_config.json")
-    assert config.validate_profile({"renderer": value, **SLOTS}, TARGETS)["renderer"] == ""
+    assert (
+        config.validate_profile({"renderer": value, **SLOTS}, TARGETS)["renderer"] == ""
+    )
 
 
 @pytest.mark.anyio

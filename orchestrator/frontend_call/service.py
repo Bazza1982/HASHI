@@ -1713,9 +1713,10 @@ class CallService:
                 try:
                     cached = await asyncio.shield(task)
                 finally:
-                    if task.done() and call.filler_tasks.get(
-                        (effective_locale, slot)
-                    ) is task:
+                    if (
+                        task.done()
+                        and call.filler_tasks.get((effective_locale, slot)) is task
+                    ):
                         call.filler_tasks.pop((effective_locale, slot), None)
             route = call.filler_routes.get((effective_locale, slot), route)
             self._privacy(call, "tts", route)
@@ -1855,7 +1856,9 @@ class CallService:
             "source_language": source_language or call.locale,
         }
 
-    async def _synthesize_audio_tts(self, call, text, *, request_id, source_language=None):
+    async def _synthesize_audio_tts(
+        self, call, text, *, request_id, source_language=None
+    ):
         if self.tts_synthesizer is not None:
             kwargs = {
                 "privacy_level": self.ports.privacy_level(call.binding["agent_id"]),
@@ -1864,9 +1867,7 @@ class CallService:
             # Fillers may be spoken in a language other than the call locale.
             if source_language:
                 kwargs["source_language"] = source_language
-            result = await self.tts_synthesizer.synthesize(
-                call, text, **kwargs
-            )
+            result = await self.tts_synthesizer.synthesize(call, text, **kwargs)
         else:
             result = await self.adapters.synthesize(
                 call.targets["tts"], call.profile["tts"], text
@@ -1944,7 +1945,14 @@ class CallService:
         return result
 
     async def _race_deferred_video_with_audio(
-        self, call, output, deferred, text, *, request_id, segment,
+        self,
+        call,
+        output,
+        deferred,
+        text,
+        *,
+        request_id,
+        segment,
         source_language=None,
     ):
         audio_task = asyncio.create_task(
@@ -2114,7 +2122,9 @@ class CallService:
                 else:
                     output.note_transient_fallback(reason_code)
                     result = await self._audio_for_segment(
-                        call, text, request_id=request_id,
+                        call,
+                        text,
+                        request_id=request_id,
                         source_language=source_language,
                     )
                     return self._publish_segment_audio(
