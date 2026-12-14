@@ -104,12 +104,27 @@ def read_policy(root: Path | str) -> tuple[bool, str, str]:
     """
 
     path = policy_path(root)
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return False, DEFAULT_POLICY, ""
-    except OSError:
-        return True, DEFAULT_POLICY, "policy_unreadable"
+    text = ""
+    # A writer swaps the file in by renaming over it; a reader that opens at
+    # that instant sees the name unresolvable for a moment although the file
+    # is there before and after. Retry briefly so a swap is never mistaken
+    # for "no policy configured", which would fall back to the default.
+    for attempt in range(3):
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            break
+        except FileNotFoundError:
+            if attempt == 2:
+                return False, DEFAULT_POLICY, ""
+            time.sleep(0.02)
+        except PermissionError:
+            # A sharing violation: the writer is mid-swap and still holds
+            # the old file. Same window as above, same answer after retries.
+            if attempt == 2:
+                return True, DEFAULT_POLICY, "policy_unreadable"
+            time.sleep(0.02)
+        except OSError:
+            return True, DEFAULT_POLICY, "policy_unreadable"
     try:
         raw = json.loads(text)
     except ValueError:

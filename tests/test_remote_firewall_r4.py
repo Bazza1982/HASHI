@@ -33,16 +33,14 @@ def test_a_rejected_stale_removal_is_not_reported_as_repaired():
 def test_the_policy_file_is_replaced_rather_than_rewritten_in_place():
     text = SCRIPT.read_text(encoding="utf-8-sig")
     assert ".tmp-$PID" in text
-    # A replaced file must keep its directory entry throughout: Windows
-    # PowerShell's Move-Item -Force (and File.Replace, which falls back to the
-    # same delete-then-move) let a concurrent reader see no file at all.
-    assert "Move-Item -LiteralPath $TempPath -Destination $Path -Force" not in text
-    assert "MoveFileEx" in text
-    assert "[Hashi.AtomicPolicyFile]::Replace($TempPath, $Path)" in text
-    # The first write has no destination yet, so it is a same-volume move.
+    # A replaced file must keep its directory entry throughout. .NET's
+    # File.Replace swaps the entry in one step, so a concurrent reader sees
+    # the old document or the new one; the first write stays a move.
+    assert "[IO.File]::Replace($TempPath, $Path, [NullString]::Value, $true)" in text
     assert "[IO.File]::Move($TempPath, $Path)" in text
-    # Nothing may keep writing the policy path directly.
-    assert "[IO.File]::WriteAllText($Path, $Json," not in text
+    assert "MoveFileEx" not in text
+    assert "Move-Item -LiteralPath $TempPath -Destination $Path -Force" not in text
+    assert "WriteAllText($Path, $Json," not in text
 
 
 class _Result:
