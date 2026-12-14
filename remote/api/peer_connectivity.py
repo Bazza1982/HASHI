@@ -8,6 +8,8 @@ from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, Request
+
+from .. import relay_session
 from fastapi.responses import JSONResponse
 
 from remote.security import auth
@@ -129,16 +131,26 @@ def _route_projection(peer: str) -> dict | None:
 
 
 def note_route_sample(peer: str, forward: dict, reverse: dict) -> dict | None:
-    """Move one peer's route by the sample this request just took.
+    """Fold this request's own LAN sample into the peer's route decision.
 
-    Called by the connectivity handler for the peer in the request, so two
-    peers of this instance keep independent routes. The route is returned for
-    the same payload that reports the sample.
+    The route is derived from the sample just taken, so the payload never
+    reports a route the connector did not observe for this peer. Relay
+    admission (encrypted_relay_v1 capability plus an independent relay
+    credential) is decided inside the same entry, never assumed.
     """
-    lan_state = "ok" if summarize(forward, reverse).get("status") == "connected" else "unavailable"
-    relay_session.observe_peer(peer, lan_state=lan_state)
-    return _route_projection(peer)
-
+    lan_state = (
+        "ok"
+        if forward.get("state") == "ok" and reverse.get("state") == "ok"
+        else "unavailable"
+    )
+    provisioned = relay_session.configured_relay_token()
+    extra = {"relay_token": provisioned} if provisioned else {}
+    return relay_session.observe_peer(
+        peer,
+        lan_state=lan_state,
+        hchat_token=auth.get_shared_token(),
+        **extra,
+    )
 
 def summarize(forward: dict, reverse: dict, route: dict | None = None) -> dict:
     good = sum(direction["state"] == "ok" for direction in (forward, reverse))

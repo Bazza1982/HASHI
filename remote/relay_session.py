@@ -11,6 +11,8 @@ instead of inventing a wire format the other end may not speak.
 
 from __future__ import annotations
 
+import os
+
 import time
 from typing import Any, Callable, Iterable, Mapping
 
@@ -66,6 +68,20 @@ def capability_advertised(capabilities: Any) -> bool:
 def relay_admission(*, sessions: int, frame_bytes: int = 0, queued: int = 0) -> dict[str, Any]:
     """The shared relay budget (64 KiB / 32 queued / 8 sessions), one call site."""
     return relay_route.relay_admission(sessions=sessions, frame_bytes=frame_bytes, queued=queued)
+
+
+RELAY_TOKEN_ENV = "HASHI_RELAY_TOKEN"
+
+
+def configured_relay_token() -> str | None:
+    """The relay credential from the instance environment, or None.
+
+    Remote relay authorisation is independent of the HChat credential: an
+    installation that has not provisioned one cannot select the relay, which
+    is the fail-closed direction.
+    """
+    value = str(os.environ.get(RELAY_TOKEN_ENV, "") or "").strip()
+    return value or None
 
 
 class RouteCoordinator:
@@ -241,6 +257,9 @@ def register_peer_relay_evidence(
     }
 
 
+_UNSET = object()
+
+
 def observe_peer(
     peer: str,
     *,
@@ -249,20 +268,31 @@ def observe_peer(
     sessions: int = 0,
     frame_bytes: int = 0,
     queued: int = 0,
+    capabilities: Any = _UNSET,
+    relay_token: Any = _UNSET,
+    hchat_token: Any = _UNSET,
 ) -> dict[str, Any]:
-    """Feed one LAN sample for one peer and record its route decision."""
+    """Feed one LAN sample for one peer and record its route decision.
+
+    Relay evidence comes from the peer itself (``register_peer_relay_evidence``)
+    or from the caller. When neither exists the relay is refused inside the one
+    decision entry, so a missing capability or credential never degrades into
+    "relay is assumed available".
+    """
     evidence = _PEER_EVIDENCE.get(str(peer or ""), {})
+    caps = evidence.get("capabilities", ()) if capabilities is _UNSET else capabilities
+    relay = evidence.get("relay_token") if relay_token is _UNSET else relay_token
+    hchat = evidence.get("hchat_token") if hchat_token is _UNSET else hchat_token
     return coordinator_for(peer).observe(
         lan_state=lan_state,
         relay_state=relay_state,
-        capabilities=evidence.get("capabilities", ()),
-        relay_token=evidence.get("relay_token"),
-        hchat_token=evidence.get("hchat_token"),
+        capabilities=tuple(caps or ()),
+        relay_token=relay,
+        hchat_token=hchat,
         sessions=sessions,
         frame_bytes=frame_bytes,
         queued=queued,
     )
-
 
 def peer_route(peer: str) -> dict[str, Any] | None:
     """The current projection for one peer, or ``None`` before its first sample."""
