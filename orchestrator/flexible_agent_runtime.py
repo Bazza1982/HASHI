@@ -11712,6 +11712,11 @@ class FlexibleAgentRuntime:
 
         await runtime_wol.cmd_wol(self, update, context)
 
+    async def cmd_settings(self, update: Update, context: Any):
+        from orchestrator import settings_command
+
+        await settings_command.settings_command(self, update, context)
+
     # ------------------------------------------------------------------
     # /long ... /end multimodal batching
     # ------------------------------------------------------------------

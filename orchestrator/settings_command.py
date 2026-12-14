@@ -100,8 +100,24 @@ def _reset(root: Path | None, target: str) -> str:
 
 
 def _root_for(runtime: Any) -> Path | None:
-    bridge_home = getattr(runtime, "bridge_home", None)
-    return Path(bridge_home) if bridge_home else None
+    """Resolve the settings directory from the live runtime.
+
+    Order: ``runtime.global_config.bridge_home`` (what the Supervisor
+    actually uses), then a direct ``runtime.bridge_home``, then
+    ``runtime.global_config.project_root``.  ``None`` means "let
+    :mod:`orchestrator.runtime_settings` apply its environment/fallback
+    resolution" so the command can never diverge from REST/Worker.
+    """
+
+    global_config = getattr(runtime, "global_config", None)
+    for candidate in (
+        getattr(global_config, "bridge_home", None),
+        getattr(runtime, "bridge_home", None),
+        getattr(global_config, "project_root", None),
+    ):
+        if candidate:
+            return Path(candidate)
+    return None
 
 
 def parse_settings_args(args: list[str], *, root: Path | None = None) -> str:

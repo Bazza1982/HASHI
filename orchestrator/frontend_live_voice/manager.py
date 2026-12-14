@@ -338,6 +338,13 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
     def _opening_output_timeout(self) -> float:
         return float(get_setting("live_voice.opening_timeout_s"))
 
+    def _client_lease_seconds(self) -> float:
+        """Single source of truth for lease expiry math (create/resume/heartbeat/public config)."""
+        return float(get_setting("live_voice.client_lease_s"))
+
+    def _ws_heartbeat_seconds(self) -> float:
+        return float(get_setting("live_voice.ws_heartbeat_s"))
+
     def __init__(
         self,
         session_store: Any,
@@ -3100,7 +3107,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
         if getattr(provider, "provider_id", "") != "hy-simulmt" or not callable(attach_media):
             raise LiveVoiceError("live_media_unsupported", 409)
 
-        client_ws = web.WebSocketResponse(heartbeat=20, max_msg_size=262144)
+        client_ws = web.WebSocketResponse(heartbeat=self._ws_heartbeat_seconds(), max_msg_size=262144)
         if not client_ws.can_prepare(request).ok:
             raise LiveVoiceError("live_websocket_required", 400)
 
@@ -3156,16 +3163,12 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                     raise
                 return client_ws
             finally:
-                if upstream is not None and not upstream.closed:
-                    try:
-                        await upstream.close()
-                    except Exception:
-                        pass
+                if upstream is not None:
+                    with suppress(Exception):
+                        await upstream.aclose()
                 if prepared and not client_ws.closed:
-                    try:
+                    with suppress(Exception):
                         await client_ws.close()
-                    except Exception:
-                        pass
 
 
     @staticmethod
@@ -3261,7 +3264,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                            "phone": phone, "configuration_error": configuration_error,
                            "media": resolved_phone["media"] if phone else None,
                            "heartbeat_interval_seconds": 10,
-                           "lease_expiry_seconds": int(get_setting("live_voice.client_lease_s")),
+                           "lease_expiry_seconds": int(self._client_lease_seconds()),
                            "provider_session_max_duration_seconds": (resolved_phone["adapter"].capabilities.max_session_seconds if phone else None)},
         }
 
@@ -3528,7 +3531,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'connecting', ?, ?, ?, ?, 'pending', ?)""",
                         (binding.call_id, owner_id, binding.session_id, binding.agent_id, self.instance_id,
                          self.instance_generation, binding.context_generation, provider_id, attempt_id,
-                         (now_dt + timedelta(seconds=45)).isoformat().replace("+00:00", "Z"),
+                         (now_dt + timedelta(seconds=self._client_lease_seconds())).isoformat().replace("+00:00", "Z"),
                          now_dt.isoformat().replace("+00:00", "Z"),
                          (now_dt + timedelta(seconds=adapter.capabilities.max_session_seconds)).isoformat().replace("+00:00", "Z"),
                          phone_record_json),
@@ -3767,7 +3770,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                            controller_lease = ?, lease_expiry = ?, provider_close_state = 'pending'
                        WHERE call_id = ? AND phase = 'recovering'
                          AND call_epoch = ? AND provider_session_id = ?""",
-                    (attempt_id, (_utc_now_dt() + timedelta(seconds=45)).isoformat().replace("+00:00", "Z"),
+                    (attempt_id, (_utc_now_dt() + timedelta(seconds=self._client_lease_seconds())).isoformat().replace("+00:00", "Z"),
                      binding.call_id, binding.call_epoch, binding.provider_session_id),
                 )
                 if updated.rowcount != 1:
@@ -4196,7 +4199,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
             raise LiveVoiceError("live_call_terminal", 409)
         elif action == "heartbeat":
             now = _utc_now_dt()
-            expiry = (now + timedelta(seconds=float(get_setting("live_voice.client_lease_s")))).isoformat().replace("+00:00", "Z")
+            expiry = (now + timedelta(seconds=self._client_lease_seconds())).isoformat().replace("+00:00", "Z")
             with self.session_store._lock, self.session_store._connection() as connection:
                 connection.execute("UPDATE live_calls SET lease_expiry = ? WHERE call_id = ?", (expiry, binding.call_id))
             self.audit.record(

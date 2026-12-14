@@ -74,7 +74,8 @@ def test_scope_split_matches_the_authoritative_command_list() -> None:
     # ``/batch`` is the ninth per-Agent runtime command.
     # ``/hashibackup`` is the twelfth: one package covers every Agent.
     # ``/localmodelwarmup`` is the thirteenth: warm-up is instance-wide.
-    assert runtime == {SCOPE_AGENT: 9, SCOPE_GLOBAL: 13, SCOPE_BOTH: 2}
+    # ``/settings`` is the fourteenth (Runtime Settings Phase 1): instance-wide.
+    assert runtime == {SCOPE_AGENT: 9, SCOPE_GLOBAL: 14, SCOPE_BOTH: 2}
 
     catalog = build_command_catalog(runtime_commands=load_runtime_commands())
     assert catalog["counts"] == {

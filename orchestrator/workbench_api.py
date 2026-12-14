@@ -8754,16 +8754,29 @@ class WorkbenchApiServer:
             status=resolved_status,
         )
 
-    # ---- Runtime Settings Phase 1 (owner-authenticated) ---------------------
+    # ---- Runtime Settings Phase 1 (admin-authenticated, owner-scoped) -------
+
+    def _settings_root(self):
+        """The one settings directory REST and the Supervisor must agree on."""
+
+        bridge_home = getattr(getattr(self, "global_config", None), "bridge_home", None)
+        if bridge_home:
+            return Path(bridge_home)
+        config_path = getattr(self, "config_path", None)
+        return Path(config_path).parent if config_path else None
 
     async def handle_v1_settings_get(self, request):
+        if not self._check_admin_auth(request):
+            return web.json_response({"ok": False, "error": "admin auth failed"}, status=403)
         if self._v1_owner_id(request) is None:
             return self._v1_error(ValueError("not authenticated"), status=401)
         from orchestrator.runtime_settings import snapshot
 
-        return web.json_response({"ok": True, "settings": snapshot()})
+        return web.json_response({"ok": True, "settings": snapshot(root=self._settings_root())})
 
     async def handle_v1_settings_patch(self, request):
+        if not self._check_admin_auth(request):
+            return web.json_response({"ok": False, "error": "admin auth failed"}, status=403)
         if self._v1_owner_id(request) is None:
             return self._v1_error(ValueError("not authenticated"), status=401)
         from orchestrator.runtime_settings import (
@@ -8782,10 +8795,15 @@ class WorkbenchApiServer:
                 ValueError("body must carry a non-empty 'updates' object"), status=400
             )
         expected = payload.get("expected_revision")
+        if expected is not None and not isinstance(expected, str):
+            return self._v1_error(
+                ValueError("'expected_revision' must be a string when provided"), status=400
+            )
         try:
             settings = apply_updates(
                 updates,
                 expected_revision=expected,
+                root=self._settings_root(),
             )
         except SettingsError as exc:
             status = 409 if exc.code == ERR_REVISION_CONFLICT else 422
@@ -8793,6 +8811,8 @@ class WorkbenchApiServer:
         return web.json_response({"ok": True, "settings": settings})
 
     async def handle_v1_settings_reset(self, request):
+        if not self._check_admin_auth(request):
+            return web.json_response({"ok": False, "error": "admin auth failed"}, status=403)
         if self._v1_owner_id(request) is None:
             return self._v1_error(ValueError("not authenticated"), status=401)
         from orchestrator.runtime_settings import (
@@ -8805,11 +8825,26 @@ class WorkbenchApiServer:
             payload = await request.json()
         except Exception as exc:
             return self._v1_error(ValueError("invalid JSON body"), status=400)
-        scope = str((payload or {}).get("scope") or "all").lower()
-        target = (payload or {}).get("target")
-        expected = (payload or {}).get("expected_revision")
+        if not isinstance(payload, dict):
+            return self._v1_error(ValueError("body must be a JSON object"), status=400)
+        scope = payload.get("scope")
+        if scope not in ("key", "group", "all"):
+            return self._v1_error(
+                ValueError("'scope' must be one of 'key', 'group', 'all'"), status=400
+            )
+        target = payload.get("target")
+        if scope in ("key", "group") and (not isinstance(target, str) or not target.strip()):
+            return self._v1_error(
+                ValueError("'target' must be a non-empty string for scope key/group"), status=400
+            )
+        expected = payload.get("expected_revision")
+        if expected is not None and not isinstance(expected, str):
+            return self._v1_error(
+                ValueError("'expected_revision' must be a string when provided"), status=400
+            )
         try:
-            settings = reset_settings(scope, target, expected_revision=expected)
+            settings = reset_settings(scope, target, expected_revision=expected,
+                                      root=self._settings_root())
         except SettingsError as exc:
             status = 409 if exc.code == ERR_REVISION_CONFLICT else 422
             return self._v1_error(ValueError(str(exc)), status=status)

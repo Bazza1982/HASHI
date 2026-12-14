@@ -15,6 +15,7 @@ before anything touches disk.
 """
 from __future__ import annotations
 
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,9 +59,10 @@ class SettingsError(Exception):
         self.key = key
 
 
-# Phase 1: twelve operational parameters.  Defaults match the previously
-# hardcoded values so upgrading without a runtime_settings.json changes
-# nothing.
+# Phase 1: twelve operational parameters.  Defaults are the intentional
+# Phase 1 values (e.g. provider HTTP 60s vs the legacy hardcoded 25s;
+# opening 45s; speak worker 45s; speak RPC 50s), not byte-for-byte matches
+# of every legacy literal.
 SETTING_SPECS: dict[str, SettingSpec] = {spec.key: spec for spec in (
     SettingSpec(
         "call.provider_http_timeout_s", float, 60.0, 10.0, 180.0, "s", "call",
@@ -162,28 +164,22 @@ _DEFAULT_REVISION = ""  # Empty document == defaults; revision stays "".
 def settings_path(root: Path | None = None) -> Path:
     """Resolve ``<bridge_home>/runtime_settings.json``.
 
-    ``bridge_home`` comes from the process-level global config when loaded;
-    otherwise the project root is used.
+    Resolution order: explicit ``root`` argument first, then the
+    ``HASHI_BRIDGE_HOME`` / ``BRIDGE_HOME`` environment override, then the
+    project root (this repository).  This matches the process-wide instance
+    home convention so Supervisor, Worker, REST and ``/settings`` all read
+    and write the exact same file.
     """
 
     if root is not None:
         return Path(root) / SETTINGS_FILE_NAME
-    try:
-        config = _global_config()
-        bridge_home = getattr(config, "bridge_home", None)
-        if bridge_home:
-            return Path(bridge_home) / SETTINGS_FILE_NAME
-        project_root = getattr(config, "project_root", None)
-        base = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
-        return base / SETTINGS_FILE_NAME
-    except Exception:
-        return Path(__file__).resolve().parent.parent / SETTINGS_FILE_NAME
-
-
-def _global_config():
-    from orchestrator.config import ConfigManager
-
-    return ConfigManager().load()[0]
+    env_home = (
+        os.environ.get("HASHI_BRIDGE_HOME", "").strip()
+        or os.environ.get("BRIDGE_HOME", "").strip()
+    )
+    if env_home:
+        return Path(os.path.expandvars(env_home)) / SETTINGS_FILE_NAME
+    return Path(__file__).resolve().parent.parent / SETTINGS_FILE_NAME
 
 
 def _coerce(key: str, value: Any) -> Any:
@@ -231,10 +227,12 @@ def _check_constraints(overrides: dict[str, Any]) -> None:
             )
 
 
-# Hot-read cache: (path, mtime_ns, size) -> overrides dict.  Any change of
-# mtime or size invalidates the cache and the next read re-parses.
+# Hot-read cache: (path, mtime_ns, size) -> (validated overrides, revision).
+# Values and revision are cached together from ONE document read so every
+# consumer sees them atomically consistent.  Any change of mtime or size
+# invalidates the cache and the next read re-parses.
 _CACHE_LOCK = threading.Lock()
-_CACHE: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+_CACHE: dict[Path, tuple[tuple[int, int], dict[str, Any], str]] = {}
 
 
 def _stat_key(path: Path) -> tuple[int, int] | None:
@@ -245,28 +243,57 @@ def _stat_key(path: Path) -> tuple[int, int] | None:
     return (stat.st_mtime_ns, stat.st_size)
 
 
-def _read_overrides(path: Path) -> dict[str, Any]:
+def _validated_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
+    """Full validation for external (file-sourced) values.
+
+    Unknown keys are ignored; bad types, out-of-range values and
+    cross-field constraint violations fall back to the spec default so a
+    hand-edited file can NEVER push an invalid value (e.g. -4.0) into a
+    consumer.
+    """
+
+    validated: dict[str, Any] = {}
+    for raw_key, value in overrides.items():
+        if raw_key not in SETTING_KEYS:
+            continue
+        try:
+            validated[raw_key] = _check_bounds(raw_key, _coerce(raw_key, value))
+        except SettingsError:
+            continue
+    try:
+        _check_constraints(validated)
+    except SettingsError:
+        validated = {
+            key: value
+            for key, value in validated.items()
+            if key not in {"call.speak_rpc_timeout_s", "call.speak_worker_timeout_s",
+                           "live_voice.provider_http_total_timeout_s",
+                           "live_voice.provider_sock_read_timeout_s"}
+        }
+    return validated
+
+
+def _read_document(path: Path) -> tuple[dict[str, Any], str]:
     key = _stat_key(path)
     with _CACHE_LOCK:
         cached = _CACHE.get(path)
         if key is not None and cached is not None and cached[0] == key:
-            return cached[1]
-    overrides: dict[str, Any] = {}
+            return cached[1], cached[2]
     try:
         document = read_config_json(path)
+        revision = document.revision
+        raw = dict(document)
     except (FileNotFoundError, OSError, ValueError):
-        overrides = {}
-    else:
-        for raw_key, value in dict(document).items():
-            if raw_key not in SETTING_KEYS:
-                continue
-            try:
-                overrides[raw_key] = _coerce(raw_key, value)
-            except SettingsError:
-                continue
+        revision = _DEFAULT_REVISION
+        raw = {}
+    overrides = _validated_overrides(raw)
     with _CACHE_LOCK:
-        _CACHE[path] = (key if key is not None else (0, 0), overrides)
-    return overrides
+        _CACHE[path] = (key if key is not None else (0, 0), overrides, revision)
+    return overrides, revision
+
+
+def _read_overrides(path: Path) -> dict[str, Any]:
+    return _read_document(path)[0]
 
 
 def _spec_public(spec: SettingSpec) -> dict[str, Any]:
@@ -293,11 +320,7 @@ def snapshot(*, root: Path | None = None) -> dict[str, Any]:
     """
 
     path = settings_path(root)
-    overrides = _read_overrides(path)
-    try:
-        revision = read_config_json(path).revision
-    except (FileNotFoundError, OSError, ValueError):
-        revision = _DEFAULT_REVISION
+    overrides, revision = _read_document(path)
     return {
         "revision": revision,
         "path": str(path),
@@ -398,6 +421,14 @@ def reset_settings(
     """Reset one key, one group, or all overrides back to defaults."""
 
     path = settings_path(root)
+    if not path.exists():
+        # Idempotent reset with no document: defaults are already in force.
+        if expected_revision:
+            raise SettingsError(
+                ERR_REVISION_CONFLICT,
+                f"settings document does not exist at {path}",
+            )
+        return snapshot(root=root)
     payload, revision = _read_payload(path)
     if expected_revision is None:
         expected_revision = revision or None

@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 
+from orchestrator import runtime_settings as rs
 from orchestrator.runtime_settings import (
     ERR_CONSTRAINT_VIOLATION,
     ERR_REVISION_CONFLICT,
@@ -31,6 +32,7 @@ from orchestrator.runtime_settings import (
     settings_path,
     snapshot,
 )
+from orchestrator import runtime_settings as rs
 from orchestrator.settings_command import parse_settings_args
 
 
@@ -150,6 +152,8 @@ def test_reset_key_group_all(tmp_path: Path) -> None:
     snap = reset_settings("all", None, root=tmp_path)
     assert snap["overridden"] == []
     assert snap["revision"] == ""
+    # Unknown targets fail closed while a document exists.
+    apply_updates({"live_voice.ws_heartbeat_s": 25}, root=tmp_path)
     with pytest.raises(SettingsError):
         reset_settings("group", "nope", root=tmp_path)
 
@@ -232,6 +236,9 @@ def settings_app(tmp_path: Path, monkeypatch):
 
     server = object.__new__(workbench_api.WorkbenchApiServer)
     monkeypatch.setattr(server, "_v1_owner_id", lambda request: "owner-1")
+    monkeypatch.setattr(server, "_check_admin_auth", lambda request: True)
+    server.config_path = tmp_path / "config.json"
+    server.global_config = None
     # Route the store at a temporary directory without touching global config.
     import orchestrator.runtime_settings as rs
 
@@ -312,6 +319,7 @@ async def test_rest_unauthenticated_401(tmp_path: Path, monkeypatch) -> None:
 
     server = object.__new__(workbench_api.WorkbenchApiServer)
     monkeypatch.setattr(server, "_v1_owner_id", lambda request: None)
+    monkeypatch.setattr(server, "_check_admin_auth", lambda request: True)
     app = web.Application()
     app.router.add_get("/api/v1/settings", server.handle_v1_settings_get)
     client = await _client(app)
@@ -328,7 +336,7 @@ async def test_rest_patch_bad_body(settings_app) -> None:
         resp = await client.patch("/api/v1/settings", json={"updates": {}})
         assert resp.status == 400
         resp = await client.post("/api/v1/settings/reset", json={"scope": "ghost"})
-        assert resp.status == 422
+        assert resp.status == 400
     finally:
         await client.close()
 
@@ -411,3 +419,342 @@ def test_startup_timeout_uses_setting_only_at_default_policy(tmp_path: Path, mon
 
     service.startup_video_timeout = 3.5
     assert service._startup_timeout(call) == 3.5
+
+
+# ---------------------------------------------------------------------------
+# Round 4 regression tests: the seven P0/P1 fixes
+# ---------------------------------------------------------------------------
+
+
+def test_root_resolution_env_home(tmp_path: Path, monkeypatch) -> None:
+    # P1-3: explicit root wins, then HASHI_BRIDGE_HOME / BRIDGE_HOME, then
+    # the project fallback.  Never a zero-arg ConfigManager().
+    monkeypatch.setenv("HASHI_BRIDGE_HOME", str(tmp_path))
+    monkeypatch.delenv("BRIDGE_HOME", raising=False)
+    assert settings_path() == tmp_path / "runtime_settings.json"
+    assert settings_path(root=Path("elsewhere")) == Path("elsewhere") / "runtime_settings.json"
+    monkeypatch.delenv("HASHI_BRIDGE_HOME")
+    monkeypatch.setenv("BRIDGE_HOME", str(tmp_path / "alt"))
+    assert settings_path() == tmp_path / "alt" / "runtime_settings.json"
+    monkeypatch.delenv("BRIDGE_HOME")
+    assert settings_path().parent == Path(__file__).resolve().parent.parent
+
+
+def test_external_bad_values_fall_back_and_snapshot_is_atomic(tmp_path: Path, monkeypatch) -> None:
+    # P1-4/P1-6: a hand-edited file with an out-of-bounds value or a
+    # constraint violation falls back to defaults; values + revision come
+    # from one document read and stay consistent.
+    monkeypatch.setattr(rs, "settings_path", lambda root=None: tmp_path / rs.SETTINGS_FILE_NAME)
+    (tmp_path / rs.SETTINGS_FILE_NAME).write_text(
+        json.dumps({"call.provider_http_timeout_s": -4.0, "call.opening_timeout_s": 44.0}),
+        encoding="utf-8",
+    )
+    snap = snapshot()
+    assert snap["values"]["call.provider_http_timeout_s"] == 60.0
+    assert snap["values"]["call.opening_timeout_s"] == 44.0
+    assert snap["revision"] and isinstance(snap["revision"], str)
+    # Atomic: a second snapshot from the same document matches exactly.
+    again = snapshot()
+    assert again["values"] == snap["values"]
+    assert again["revision"] == snap["revision"]
+    # Constraint-violating external pair never reaches consumers.
+    (tmp_path / rs.SETTINGS_FILE_NAME).write_text(
+        json.dumps({"call.speak_rpc_timeout_s": 10.0, "call.speak_worker_timeout_s": 200.0}),
+        encoding="utf-8",
+    )
+    snap = snapshot()
+    assert snap["values"]["call.speak_rpc_timeout_s"] == 50.0
+    assert snap["values"]["call.speak_worker_timeout_s"] == 45.0
+
+
+def test_reset_missing_file_idempotent_and_stale_revision_409(tmp_path: Path) -> None:
+    # P1-4: resetting when runtime_settings.json does not exist is an
+    # idempotent default snapshot with no expected_revision; a stale
+    # expected_revision still fails closed with 409.
+    snap = reset_settings("all", root=tmp_path)
+    assert snap["overridden"] == []
+    assert snap["values"]["call.provider_http_timeout_s"] == 60.0
+    with pytest.raises(SettingsError) as excinfo:
+        reset_settings("all", expected_revision="deadbeef" * 8, root=tmp_path)
+    assert excinfo.value.code == ERR_REVISION_CONFLICT
+    assert not (tmp_path / rs.SETTINGS_FILE_NAME).exists()
+
+
+async def test_rest_auth_gates_403_401_200(tmp_path: Path, monkeypatch) -> None:
+    # P0-2/P1-3: all three handlers require admin auth (403) AND an owner
+    # identity (401) before touching the store.
+    from orchestrator import workbench_api
+
+    server = object.__new__(workbench_api.WorkbenchApiServer)
+    monkeypatch.setattr(server, "_v1_owner_id", lambda request: "owner-1")
+    monkeypatch.setattr(server, "_check_admin_auth", lambda request: False)
+    server.config_path = tmp_path / "config.json"
+    server.global_config = None
+    monkeypatch.setattr(rs, "settings_path", lambda root=None: tmp_path / rs.SETTINGS_FILE_NAME)
+    app = web.Application()
+    app.router.add_get("/api/v1/settings", server.handle_v1_settings_get)
+    app.router.add_patch("/api/v1/settings", server.handle_v1_settings_patch)
+    app.router.add_post("/api/v1/settings/reset", server.handle_v1_settings_reset)
+    client = await _client(app)
+    try:
+        for make in (
+            lambda: client.get("/api/v1/settings"),
+            lambda: client.patch("/api/v1/settings", json={"updates": {"call.opening_timeout_s": 40}}),
+            lambda: client.post("/api/v1/settings/reset", json={"scope": "all"}),
+        ):
+            resp = await make()
+            assert resp.status == 403
+            body = await resp.json()
+            assert body["ok"] is False
+        # Owner missing -> 401 even with admin auth.
+        monkeypatch.setattr(server, "_v1_owner_id", lambda request: None)
+        monkeypatch.setattr(server, "_check_admin_auth", lambda request: True)
+        resp = await client.get("/api/v1/settings")
+        assert resp.status == 401
+    finally:
+        await client.close()
+
+
+async def test_rest_reset_strict_payload(settings_app) -> None:
+    # P1-5: reset requires an explicit valid scope; malformed bodies are
+    # rejected, never silently defaulted to reset-all.
+    client = await _client(settings_app)
+    try:
+        apply_updates({"call.provider_http_timeout_s": 70}, root=None)
+        for bad in (
+            {"scope": "ghost"},
+            {"scope": "key"},
+            {"scope": "key", "target": ""},
+            {"scope": "group", "target": None},
+            {"scope": "all", "expected_revision": 7},
+            None,
+            ["all"],
+        ):
+            resp = await client.post("/api/v1/settings/reset", json=bad)
+            assert resp.status == 400, bad
+        # A valid scoped reset still works.
+        resp = await client.post(
+            "/api/v1/settings/reset", json={"scope": "key", "target": "call.provider_http_timeout_s"}
+        )
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["settings"]["values"]["call.provider_http_timeout_s"] == 60.0
+    finally:
+        await client.close()
+
+
+def _command_runtime_stub(tmp_path: Path):
+    class _GlobalConfig:
+        bridge_home = None
+        project_root = None
+        authorized_id = 424242
+
+    class _Stub:
+        is_function_worker_proxy = False
+        workspace_dir = tmp_path
+        name = "settings-test-agent"
+        global_config = _GlobalConfig()
+
+        async def reply_text(self, text, **kwargs):
+            self.replies.append(text)
+
+        replies = []
+
+    return _Stub()
+
+
+async def test_real_runtime_cmd_settings_and_local_command(tmp_path: Path, monkeypatch) -> None:
+    # P0-1: the real FlexibleAgentRuntime carries cmd_settings (auto-bound
+    # from COMMAND_SPECS) and /settings works through the real local
+    # command bridge.
+    import inspect
+
+    from orchestrator import settings_command
+    from orchestrator.admin_local_testing import execute_local_command
+    from orchestrator.command_specs import COMMAND_SPECS
+    from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
+
+    assert inspect.iscoroutinefunction(FlexibleAgentRuntime.cmd_settings)
+    signature = inspect.signature(FlexibleAgentRuntime.cmd_settings)
+    assert list(signature.parameters) == ["self", "update", "context"]
+
+    spec_names = {spec.name for spec in COMMAND_SPECS}
+    assert "settings" in spec_names
+
+    monkeypatch.setattr(settings_command, "_root_for", lambda runtime: tmp_path)
+    runtime = _command_runtime_stub(tmp_path)
+    # Exercise the REAL delegate + dispatcher chain.  runtime_command_binding
+    # registers CommandHandlers on runtime.app, so mirror that with a minimal
+    # app stub instead of hand-binding.
+    from orchestrator.runtime_command_binding import bind_runtime_commands
+
+    class _App:
+        def __init__(self):
+            self.handlers = []
+
+        def add_handler(self, handler):
+            self.handlers.append(handler)
+
+    class _Update:
+        def __init__(self, args):
+            class _Message:
+                async def reply_text(self, text, **kwargs):
+                    runtime.replies.append(text)
+
+            self.message = _Message()
+            self.args = args
+
+    runtime.app = _App()
+    bind_runtime_commands(runtime)
+    settings_handlers = [
+        handler
+        for handler in runtime.app.handlers
+        if "settings" in getattr(handler, "commands", ())
+    ]
+    assert len(settings_handlers) == 1, "settings must be auto-bound from COMMAND_SPECS"
+    # Drive the real bound handler: its closure takes (update, context)
+    # and routes into settings_command, which reads context.args.
+    await settings_handlers[0].callback(
+        _Update(["settings", "list"]), type("_Ctx", (), {"args": ["list"]})()
+    )
+    assert runtime.replies, "cmd_settings must reply through update.message"
+
+    # The local command bridge (workbench/admin path) dispatches through the
+    # registry callback; capture its output store and assert a real reply.
+    from orchestrator.admin_local_testing import _CaptureStore
+
+    store = _CaptureStore(messages=[])
+    # The local bridge may dispatch from a worker thread; read the setting
+    # back from the same tmp root the command was monkeypatched onto.
+    monkeypatch.setattr(rs, "settings_path", lambda root=None: tmp_path / rs.SETTINGS_FILE_NAME)
+    result = await execute_local_command(
+        runtime, "/settings set call.opening_timeout_s 43", chat_id=1,
+        capture_store=store,
+    )
+    assert result["ok"] is True, repr(result)
+    assert store.messages, "local command must produce a reply message"
+    assert get_setting("call.opening_timeout_s", root=tmp_path) == 43.0
+
+
+def test_settings_command_root_resolution_prefers_global_config(tmp_path: Path) -> None:
+    # P1-3: /settings resolves global_config.bridge_home first, then
+    # runtime.bridge_home, then global_config.project_root.
+    from orchestrator.settings_command import _root_for
+
+    class _GC:
+        def __init__(self, **kw):
+            for key, value in kw.items():
+                setattr(self, key, value)
+
+    runtime = _GC(global_config=_GC(bridge_home=tmp_path / "a"), bridge_home=tmp_path / "b")
+    assert _root_for(runtime) == tmp_path / "a"
+    runtime = _GC(global_config=_GC(bridge_home=None), bridge_home=tmp_path / "b")
+    assert _root_for(runtime) == tmp_path / "b"
+    runtime = _GC(global_config=_GC(project_root=tmp_path / "c"))
+    assert _root_for(runtime) == tmp_path / "c"
+    runtime = _GC(global_config=_GC(), bridge_home=None)
+    assert _root_for(runtime) is None
+
+
+def test_manager_lease_and_ws_heartbeat_read_settings(tmp_path: Path, monkeypatch) -> None:
+    # P1-7: create/resume lease expiry, public config and the translate
+    # media WebSocket heartbeat all derive from the setting, hot-reloaded.
+    from orchestrator.frontend_call import adapters  # noqa: F401  (import chain parity)
+    from orchestrator.frontend_live_voice import manager
+
+    monkeypatch.setattr(rs, "settings_path", lambda root=None: tmp_path / rs.SETTINGS_FILE_NAME)
+    inst = object.__new__(manager.LiveVoiceManager)
+    assert inst._client_lease_seconds() == 45.0
+    assert inst._ws_heartbeat_seconds() == 20.0
+    apply_updates({"live_voice.client_lease_s": 30}, root=tmp_path)
+    apply_updates({"live_voice.ws_heartbeat_s": 10}, root=tmp_path)
+    assert inst._client_lease_seconds() == 30.0
+    assert inst._ws_heartbeat_seconds() == 10.0
+
+    # proxy_translate_media wires the setting into WebSocketResponse.  The
+    # stub closes the moment the socket is prepared so the pumps exit and
+    # we only assert on the heartbeat kwarg the handler was built with.
+    seen: dict[str, object] = {}
+
+    class _WSResponse:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+            self.closed = True
+
+        def can_prepare(self, _request):
+            class _Ok:
+                ok = True
+
+            return _Ok()
+
+        async def prepare(self, request):
+            self.closed = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self.closed = True
+            raise StopAsyncIteration
+
+    async def _empty_upstream():
+        if False:  # pragma: no cover - async generator signature only
+            yield None
+
+    class _Provider:
+        provider_id = "hy-simulmt"
+
+        async def attach_media(self, _http, **_kwargs):
+            return _empty_upstream()
+
+    row = {
+        "owner_id": "owner-1",
+        "instance_id": "inst-1",
+        "instance_generation": "1",
+        "agent_id": "agent-1",
+        "session_id": "sess-1",
+        "context_generation": 1,
+        "call_id": "call-1",
+        "call_epoch": 1,
+        "provider_session_id": "ps-1",
+        "phase": "live",
+        "phone_config_json": json.dumps({"public": {"entrypoint": "translate"}}),
+    }
+    payload = dict(row)
+    payload.pop("owner_id")
+    payload["entrypoint"] = "translate"
+
+    authority = {"owner_id": "owner-1"}
+    # proxy_translate_media imports `web` lazily inside the function, so
+    # patch the aiohttp.web module attribute itself.
+    monkeypatch.setattr("aiohttp.web.WebSocketResponse", _WSResponse)
+
+    class _Ctx:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    # proxy_translate_media imports provider_http_session lazily from
+    # .openai_live, so patch the source module attribute.
+    from orchestrator.frontend_live_voice import openai_live
+
+    monkeypatch.setattr(openai_live, "provider_http_session", _Ctx)
+    inst._closing = False
+    inst._call_binding = lambda owner_id, body, **kwargs: (
+        manager.LiveVoiceManager._binding_from_row(row), row
+    )
+    inst._provider_for = lambda _binding: _Provider()
+    inst._get_api_key = lambda _binding: "test-key"
+    inst._active_sockets = {}
+
+    class _Request:
+        app = None
+
+    asyncio.run(manager.LiveVoiceManager.proxy_translate_media(inst, _Request(), authority, payload))
+    assert seen.get("heartbeat") == 10.0
+    assert seen.get("max_msg_size") == 262144
