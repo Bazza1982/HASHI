@@ -132,18 +132,20 @@ class PcmExchangeApi:
             _, workspace = self._workspace(agent)
             payload, filename = self._upload_bytes(body)
             parsed = exchange.parse_upload(payload, filename)
-            current = self._current_memory(workspace)
+            current, revision = self._snapshot(workspace)
             plan = exchange.build_plan(
                 parsed.document,
                 existing_memory=current,
                 accept_instructions=bool(body.get("accept_instructions")),
                 origin=parsed.origin,
+                target=agent,
+                revision=revision,
             )
             plan["origin_notes"] = list(parsed.notes)
             plan["filename"] = parsed.origin
             # The preview names the revision it was computed against, so the
             # confirmation cannot land on a different document.
-            plan["revision"] = self._current_revision(workspace)
+            plan["revision"] = revision
             return web.json_response(plan, headers=_HEADERS)
         except exchange.PcmExchangeError as exc:
             return _error(exc)
@@ -160,12 +162,14 @@ class PcmExchangeApi:
             _, workspace = self._workspace(agent)
             payload, filename = self._upload_bytes(body)
             parsed = exchange.parse_upload(payload, filename)
-            current = self._current_memory(workspace)
+            current, revision = self._snapshot(workspace)
             plan = exchange.build_plan(
                 parsed.document,
                 existing_memory=current,
                 accept_instructions=bool(body.get("accept_instructions")),
                 origin=parsed.origin,
+                target=agent,
+                revision=revision,
             )
             expected = str(body.get("expected_revision") or "").strip()
             plan_token = str(body.get("plan_token") or "").strip()
@@ -214,6 +218,22 @@ class PcmExchangeApi:
             return str(read_agent_pcm(workspace).get("revision") or "")
         except Exception:
             return ""
+
+    @staticmethod
+    def _snapshot(workspace: str) -> tuple[str, str]:
+        """Memory and revision from one read, so a preview cannot mix two.
+
+        Reading twice let an ordinary edit land between the memory and the
+        revision, and the preview then described a document that no longer
+        existed.
+        """
+        from orchestrator.agent_pcm_edit import read_agent_pcm
+
+        try:
+            current = read_agent_pcm(workspace)
+        except Exception:
+            return "", ""
+        return str(current.get("content") or ""), str(current.get("revision") or "")
 
     @staticmethod
     def _current_memory(workspace: str) -> str:

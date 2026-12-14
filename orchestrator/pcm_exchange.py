@@ -102,11 +102,25 @@ MAX_ARCHIVE_UNCOMPRESSED = 32 * 1024 * 1024
 MAX_MESSAGES = 5000
 MAX_MESSAGE_CHARS = 100_000
 MAX_TOTAL_CHARS = 4_000_000
+MESSAGE_CHUNK_CHARS = 90_000
+"""Export parts stay well inside MAX_MESSAGE_CHARS so each part re-imports."""
 
 _TOP_LEVEL_FIELDS = frozenset(
     {"format", "version", "source", "exported_at", "messages", "message_metadata"}
 )
-_METADATA_FIELDS = frozenset({"kind", "block", "role", "message_id", "title"})
+_METADATA_FIELDS = frozenset(
+    {
+        "kind",
+        "block",
+        "role",
+        "message_id",
+        "message_ids",
+        "title",
+        "titles",
+        "part",
+        "parts",
+    }
+)
 
 
 _PROVENANCE_RE = re.compile(r"^\s*<!--\s*hashi-pcm-exchange(?::\s*(?P<body>.*?))?\s*-->\s*$")
@@ -206,6 +220,39 @@ def normalise_text(text: str) -> str:
 # --------------------------------------------------------------------------- export
 
 
+def _split_body(body: str, budget: int = MESSAGE_CHUNK_CHARS) -> list[str]:
+    """Split one block body into parts a reader can import on its own.
+
+    A Wiki page can be far larger than the per-message limit, so an export
+    must never hand over a document the importer has to refuse.
+    """
+    if len(body) <= budget:
+        return [body]
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for line in body.splitlines():
+        while len(line) > budget:
+            if current:
+                chunks.append("\n".join(current))
+                current, size = [], 0
+            chunks.append(line[:budget])
+            line = line[budget:]
+        if current and size + len(line) + 1 > budget:
+            chunks.append("\n".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += len(line) + 1
+    if current:
+        chunks.append("\n".join(current))
+    return [chunk for chunk in chunks if chunk.strip()]
+
+
+def _message_id(block: str, part: int, body: str) -> str:
+    """A stable identity for an exported part, so a re-export can be diffed."""
+    return f"hashi-{block}-{part:03d}-{_digest(body)[:12]}"
+
+
 def build_export(
     blocks: Mapping[str, str],
     *,
@@ -215,6 +262,7 @@ def build_export(
     exported_at: str | None = None,
     generator: str = "HASHI PCM Exchange v1.0",
     redactions: int = 0,
+    omissions: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Build one exchange document from PCM block bodies (no file access)."""
     messages: list[dict[str, Any]] = []
@@ -224,12 +272,33 @@ def build_export(
         body = str(blocks.get(block) or "").strip()
         if not body:
             continue
-        if block == "memory":
-            body, found = split_provenance(body)
-            imported.extend(found)
-        messages.append({"role": _BLOCK_ROLE[block], "content": body})
-        metadata.append({"kind": _BLOCK_KIND[block], "block": block})
-    return {
+        parts = _split_body(body)
+        for index, chunk in enumerate(parts):
+            found: list[dict[str, Any]] = []
+            if block == "memory":
+                chunk, found = split_provenance(chunk)
+                imported.extend(found)
+                if not chunk.strip():
+                    continue
+            entry: dict[str, Any] = {
+                "kind": _BLOCK_KIND[block],
+                "block": block,
+                "part": index + 1,
+                "parts": len(parts),
+            }
+            known = [str(m["message_id"]) for m in found if m.get("message_id")]
+            titles = [str(m["title"]) for m in found if m.get("title")]
+            if known:
+                entry["message_id"] = known[0]
+                entry["message_ids"] = known
+            else:
+                entry["message_id"] = _message_id(block, index + 1, chunk)
+            if titles:
+                entry["title"] = titles[0]
+                entry["titles"] = titles
+            messages.append({"role": _BLOCK_ROLE[block], "content": chunk})
+            metadata.append(entry)
+    document = {
         "format": FORMAT,
         "version": VERSION,
         "source": {
@@ -239,11 +308,15 @@ def build_export(
             "generator": generator,
             "redactions": int(redactions),
             **({"imported": merge_provenance(imported)} if imported else {}),
+            **({"omissions": list(omissions)} if omissions else {}),
         },
         "exported_at": exported_at or _now(),
         "messages": messages,
         "message_metadata": metadata,
     }
+
+    # The export must be importable by the very reader that consumes it.
+    return validate_document(document)
 
 
 def normalise_include(include: Iterable[str] | None) -> tuple[str, ...]:
@@ -260,36 +333,64 @@ def normalise_include(include: Iterable[str] | None) -> tuple[str, ...]:
     return tuple(wanted)
 
 
-def _memory_plus_bodies(workspace_dir: str) -> dict[str, str]:
-    """Read the Memory+ notebook and wiki pages the PRD calls default knowledge."""
+def _inside(root: Path, path: Path) -> bool:
+    """True only when the resolved page still lives inside its tree."""
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _memory_plus_bodies(workspace_dir: str) -> tuple[dict[str, str], list[str]]:
+    """Read the Memory+ notebook and wiki pages the PRD calls default knowledge.
+
+    Pages obey the same workspace containment rule as ``agent.md``, and every
+    page that cannot be read or is skipped is reported so a partial export
+    never looks complete.
+    """
     root = Path(workspace_dir)
+    memory_root = root / "memory"
     out: dict[str, str] = {}
+    omissions: list[str] = []
+    notebook = root / MEMORY_PLUS_NOTEBOOK
     try:
-        if (root / MEMORY_PLUS_NOTEBOOK).is_file():
-            text = (root / MEMORY_PLUS_NOTEBOOK).read_text(encoding="utf-8", errors="replace").strip()
-            if text:
-                out["notebook"] = text
-    except OSError:
-        pass
+        if notebook.is_file():
+            if _inside(memory_root, notebook):
+                text = notebook.read_text(encoding="utf-8", errors="replace").strip()
+                if text:
+                    out["notebook"] = text
+            else:
+                omissions.append("notebook: outside the Memory+ tree")
+    except OSError as exc:
+        omissions.append(f"notebook: unreadable ({type(exc).__name__})")
     pages: list[str] = []
+    wiki = root / MEMORY_PLUS_WIKI
     try:
-        wiki = root / MEMORY_PLUS_WIKI
         if wiki.is_dir():
             for path in sorted(wiki.rglob("*.md")):
-                if not path.is_file():
-                    continue
                 relative = path.relative_to(wiki).as_posix()
                 if relative.startswith("_forget_restored/"):
                     # Forgotten pages are restored archives, never live memory.
                     continue
-                body = path.read_text(encoding="utf-8", errors="replace").strip()
+                if not _inside(memory_root, path):
+                    omissions.append(f"wiki/{relative}: outside the Memory+ tree")
+                    continue
+                try:
+                    if not path.is_file():
+                        omissions.append(f"wiki/{relative}: not a regular file")
+                        continue
+                    body = path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError as exc:
+                    omissions.append(f"wiki/{relative}: unreadable ({type(exc).__name__})")
+                    continue
                 if body:
                     pages.append(f"### {relative}\n{body}")
-    except OSError:
-        pass
+    except OSError as exc:
+        omissions.append(f"wiki: unreadable ({type(exc).__name__})")
     if pages:
         out["wiki"] = "\n\n".join(pages)
-    return out
+    return out, omissions
 
 
 def export_agent(
@@ -317,8 +418,10 @@ def export_agent(
         body, hits = redact_sensitive(document.memory)
         blocks["memory"] = body
         redactions += hits
+    omissions: list[str] = []
     if "memory_plus" in wanted:
-        for block, body in _memory_plus_bodies(workspace_dir).items():
+        bodies, omissions = _memory_plus_bodies(workspace_dir)
+        for block, body in bodies.items():
             cleaned, hits = redact_sensitive(body)
             blocks[block] = cleaned
             redactions += hits
@@ -331,7 +434,12 @@ def export_agent(
         blocks["system"] = body
         redactions += hits
     export = build_export(
-        blocks, agent=agent, instance=instance, exported_at=exported_at, redactions=redactions
+        blocks,
+        agent=agent,
+        instance=instance,
+        exported_at=exported_at,
+        redactions=redactions,
+        omissions=omissions,
     )
     export["source"]["pcm_sha256"] = document.content_sha256
     export["source"]["include"] = list(wanted)
@@ -440,6 +548,28 @@ def validate_document(payload: Any) -> dict[str, Any]:
             if not isinstance(value, str):
                 raise _fail("exchange_metadata_invalid", f"message_metadata[{index}].{key} must be a string")
             clean_meta[key] = value[:200]
+        for key in ("message_ids", "titles"):
+            values = meta.get(key)
+            if values is None:
+                continue
+            if not isinstance(values, (list, tuple)) or not all(
+                isinstance(item, str) for item in values
+            ):
+                raise _fail(
+                    "exchange_metadata_invalid",
+                    f"message_metadata[{index}].{key} must be a list of strings",
+                )
+            clean_meta[key] = [item[:200] for item in values][:50]
+        for key in ("part", "parts"):
+            value = meta.get(key)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise _fail(
+                    "exchange_metadata_invalid",
+                    f"message_metadata[{index}].{key} must be a positive integer",
+                )
+            clean_meta[key] = value
         clean_metadata.append(clean_meta)
 
     source = payload.get("source") or {}
@@ -742,16 +872,44 @@ def _existing_norms(existing_memory: str) -> set[str]:
     return seen
 
 
+def _existing_lines(existing_memory: str) -> list[str]:
+    """The ordered, normalised lines a landed entry can be matched against."""
+    return [
+        line
+        for line in (
+            normalise_text(raw.lstrip("-* \t")) for raw in existing_memory.splitlines()
+        )
+        if line
+    ]
+
+
+def _already_present(existing: list[str], lines: list[str]) -> bool:
+    """True only when the entry landed as one contiguous run of lines.
+
+    The same lines in another order are a different entry: a two-step note
+    written down in reverse is new content, not a duplicate.
+    """
+    if not lines or len(lines) > len(existing):
+        return False
+    for start in range(len(existing) - len(lines) + 1):
+        if existing[start : start + len(lines)] == lines:
+            return True
+    return False
+
+
 def build_plan(
     document: Mapping[str, Any],
     *,
     existing_memory: str = "",
     accept_instructions: bool = False,
     origin: str = "",
+    target: str = "",
+    revision: str = "",
 ) -> dict[str, Any]:
     """Decide, per message, whether it adds, duplicates, conflicts, or is blocked."""
     document = validate_document(document)
     seen = _existing_norms(existing_memory)
+    existing = _existing_lines(existing_memory)
     items: list[dict[str, Any]] = []
     additions: list[dict[str, Any]] = []
     counts = {"add": 0, "duplicate": 0, "conflict": 0, "blocked": 0}
@@ -776,15 +934,15 @@ def build_plan(
             item["action"] = "blocked"
             item["reason"] = "external_instructions_not_applied"
             counts["blocked"] += 1
-        elif norm in seen or (lines and all(line in seen for line in lines)):
-            # A note that already landed line by line is the same note: a second
-            # import of a multi-line paste must not append it again.
+        elif norm in seen or _already_present(existing, lines):
+            # A note that already landed as one contiguous run is the same note:
+            # a second import of a multi-line paste must not append it again.
             item["action"] = "duplicate"
             item["reason"] = "already_in_memory"
             counts["duplicate"] += 1
         else:
             seen.add(norm)
-            seen.update(lines)
+            existing.extend(lines)
             item["action"] = "add"
             counts["add"] += 1
             additions.append(
@@ -808,10 +966,23 @@ def build_plan(
                     item["action"] = "add"
                     counts["blocked"] -= 1
                     counts["add"] += 1
-    plan_token = _digest(json.dumps([i["sha256"] for i in items] + [counts["add"], origin], sort_keys=True))
+    plan_token = _digest(
+        json.dumps(
+            {
+                "target": str(target or ""),
+                "revision": str(revision or ""),
+                "origin": origin,
+                "actions": [[str(i["action"]), str(i["sha256"])] for i in items],
+                "add": int(counts["add"]),
+            },
+            sort_keys=True,
+        )
+    )
     return {
         "ok": True,
         "origin": origin,
+        "target": str(target or ""),
+        "revision": str(revision or ""),
         "source": dict(document.get("source") or {}),
         "plan_token": plan_token,
         "counts": counts,
