@@ -11,7 +11,11 @@ import httpx
 import pytest
 import uvicorn
 
+import json
+import uuid
+
 from remote import peer_check
+from remote import relay_session
 from remote.api import peer_connectivity as connectivity
 from remote.api.server import _bounded_request_body, _shared_token_response
 from remote.security import auth
@@ -214,3 +218,59 @@ def test_listener_report_for_another_port_does_not_blame_firewall():
     assert result["reason_code"] == "peer_route_port_mismatch"
     assert result["expected_port"] == 9876
     assert result["fault_instance"] is None
+
+
+@pytest.fixture
+def relay_evidence():
+    """Reset the peer relay evidence and the measured channel health."""
+    saved = dict(relay_session._PEER_EVIDENCE)
+    connectivity.set_peer_relay_health("B", None)
+    relay_session._COORDINATORS.pop("B", None)
+    try:
+        yield relay_session
+    finally:
+        relay_session._PEER_EVIDENCE.clear()
+        relay_session._PEER_EVIDENCE.update(saved)
+        relay_session._COORDINATORS.pop("B", None)
+        connectivity.set_peer_relay_health("B", None)
+
+
+async def _peer_route(app, peer: str = "B"):
+    """Ask the controller endpoint for one peer and return its payload."""
+    transport = httpx.ASGITransport(app, client=("127.0.0.1", 49000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://fixture") as client:
+        response = await client.post(connectivity.LOCAL_PATH + "/" + peer)
+    return response.status_code, response.json()
+
+
+@pytest.mark.asyncio
+async def test_a_declared_relay_without_a_measured_channel_never_gets_selected(
+    local_wire_lan, relay_evidence, monkeypatch,
+):
+    """Capability plus a credential is not a channel: LAN down still means none."""
+    relay_evidence.register_peer_relay_evidence(
+        "B", capabilities=("encrypted_relay_v1",),
+    )
+    monkeypatch.setenv("HASHI_RELAY_TOKEN", "independent-relay-token")
+    routes = Routes()  # no LAN route for B, so the direct path is unavailable
+    status, payload = await _peer_route(app_for("A", routes))
+    assert status == 200
+    assert payload["route"]["route"] == "none"
+    assert payload["route"]["relay_state"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_a_measured_healthy_relay_is_selected_when_the_lan_is_down(
+    local_wire_lan, relay_evidence, monkeypatch,
+):
+    """The same declaration with a real channel sample is what admits the relay."""
+    relay_evidence.register_peer_relay_evidence(
+        "B", capabilities=("encrypted_relay_v1",),
+    )
+    monkeypatch.setenv("HASHI_RELAY_TOKEN", "independent-relay-token")
+    connectivity.set_peer_relay_health("B", "ok")
+    routes = Routes()
+    status, payload = await _peer_route(app_for("A", routes))
+    assert status == 200
+    assert payload["route"]["route"] == "exchange_relay"
+    assert payload["route"]["relay_state"] == "ok"

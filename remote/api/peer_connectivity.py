@@ -132,6 +132,26 @@ def _route_projection(peer: str) -> dict | None:
     return dict(projection) if isinstance(projection, dict) else None
 
 
+_RELAY_HEALTH: dict[str, str] = {}
+
+
+def set_peer_relay_health(peer: str, state: str | None) -> None:
+    """Record the relay channel health the transport actually observed.
+
+    Only a live relay connection can report ``"ok"``. Clearing the entry puts
+    the peer back to unknown, so a stale sample never keeps the relay
+    selected after the channel stopped carrying the session.
+    """
+    key = str(peer or "")
+    if state is None:
+        _RELAY_HEALTH.pop(key, None)
+    else:
+        _RELAY_HEALTH[key] = str(state)
+
+
+def peer_relay_health(peer: str) -> str | None:
+    return _RELAY_HEALTH.get(str(peer or ""))
+
 def note_route_sample(
     peer: str, forward: dict, reverse: dict, *, relay_state: Any = None
 ) -> dict | None:
@@ -146,6 +166,10 @@ def note_route_sample(
     transport can report. Absent it the relay stays unknown, so capability
     plus a credential never stand in for a working relay.
     """
+    # The relay stays unknown until the transport measures this peer's
+    # channel; a registered capability plus a credential is not a channel.
+    if relay_state is None:
+        relay_state = peer_relay_health(peer)
     lan_state = (
         "ok"
         if forward.get("state") == "ok" and reverse.get("state") == "ok"
