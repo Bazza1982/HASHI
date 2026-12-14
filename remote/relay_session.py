@@ -62,7 +62,10 @@ def capability_advertised(capabilities: Any) -> bool:
         candidates = list(capabilities)
     else:
         return False
-    return any(isinstance(item, str) and item.strip() == RELAY_PROTOCOL for item in candidates)
+    return any(
+        isinstance(item, str) and item.strip() in relay_route.RELAY_PROTOCOL_ALIASES
+        for item in candidates
+    )
 
 
 def relay_admission(*, sessions: int, frame_bytes: int = 0, queued: int = 0) -> dict[str, Any]:
