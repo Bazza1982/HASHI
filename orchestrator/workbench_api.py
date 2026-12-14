@@ -18023,6 +18023,7 @@ class WorkbenchApiServer:
                 "api.restart.completed",
                 "api.restart.completed_degraded",
                 "api.restart.failed_detail",
+                "api.restart.qualification_failed",
                 "api.restart.failed_notice",
             }
             if message_key not in allowed_keys:

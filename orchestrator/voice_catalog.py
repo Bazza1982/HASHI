@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import re
 import sys
 from ipaddress import ip_address, ip_network
@@ -482,13 +483,25 @@ class VoiceCatalog:
                 Path(instance_path), optional=True
             )
 
+        origin = os.environ.get("HASHI_HUB_VOICE_ORIGIN", "").rstrip("/")
+        managed = bool(origin and instance_path is not None)
         services: dict[str, dict[str, object]] = {}
         voices: dict[str, dict[str, object]] = {}
-        for document in (default_document, instance_document):
+        documents = (instance_document,) if managed else (default_document, instance_document)
+        for document in documents:
             for service in _validated_rows(document, "services", _validate_service):
                 services[str(service["id"])] = service
             for voice in _validated_rows(document, "voices", _validate_voice):
                 voices[str(voice["id"])] = voice
+
+        if managed:
+            profile = services.get("compute-kokoro", {})
+            if (profile.get("base_url") != origin + "/v1" or
+                    profile.get("credential_ref") != "secrets://deepseek-api_key" or
+                    profile.get("adapter") != "openai_compatible"):
+                raise VoiceCatalogError("Hosted speech service does not match its gateway")
+            services = {"compute-kokoro": profile}
+            voices = {key: value for key, value in voices.items() if value["service"] == "compute-kokoro"}
 
         for service in services.values():
             unknown = set(service["fallbacks"]) - set(services)

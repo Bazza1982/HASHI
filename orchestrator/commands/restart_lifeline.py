@@ -174,7 +174,9 @@ async def restart_command(runtime: Any, update: Any, context: Any) -> None:
     origin = origin_from_update(runtime, update)
     origin.update(instance_id=local_instance, agent_id=runtime.name,
                   notice_id="restart:" + str(getattr(update, "update_id", None) or uuid4().hex))
-    locale = ui_language.preferred_locale(runtime, update)
+    # Use the same bound request locale for both Workbench receipts.
+    locale = (ui_language.current_locale() if origin.get("surface") in {"workbench", "backend_api"}
+              else ui_language.preferred_locale(runtime, update))
     chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
     await runtime._reply_text(
         update,

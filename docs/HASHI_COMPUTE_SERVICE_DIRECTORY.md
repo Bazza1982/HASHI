@@ -302,3 +302,12 @@ The following operational constraints were relocated intact from the prior boots
 - Compute：PAO[目录](HASHI_COMPUTE_SERVICE_DIRECTORY.md)精确选择local/LAN服务，转写设置逐请求重读，失败不静默跨网或回退本地。
   TTS `default_voice`仅补未保存选择，不启用语音、不改已存策略；服务输入上限约束实际请求。Call独立profile共享[TTS目录](HASHI_VOICE_TTS_CATALOG.md)。
   属Functions/实例配置；Core、源地址和运行采用独立验收。
+
+### Hosted Workbench speech
+
+A provisioned HASHI_HUB_VOICE_ORIGIN binds transcription to the guest's
+msi-compute node and its account gateway. Only this exact origin receives
+the current guest credential. Native WebM, MP4 and other supported recordings
+are decoded in the guest into bounded mono 16 kHz WAV parts. The hosted
+limit is ten minutes with a one-second encoder tolerance. A rejected part
+fails the whole request. Standalone Compute selection remains unchanged.
