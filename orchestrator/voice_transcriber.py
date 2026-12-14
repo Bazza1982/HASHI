@@ -97,7 +97,24 @@ def _quiet_cut(pcm: bytes, end: int) -> int:
                key=lambda i: sum(abs(v) for v in samples[(i - step)//2:i//2]))
 
 
-async def transcribe_parts(path: Path, submit, *, seconds: int = 29) -> str:
+def _hub_compute_client(root: Path, origin: str) -> ComputeServiceClient:
+    """Bind the scoped guest credential to the provisioned gateway only."""
+    class GuestClient(ComputeServiceClient):
+        def _headers(self, node):
+            if (node.id != "msi-compute" or node.base_url.rstrip("/") != origin
+                    or node.credential_ref != "secrets://deepseek-api_key"
+                    or node.manifest_path != "/api/overview"):
+                raise ComputeServiceError("compute_credential_missing")
+            token = read_config_json(root / "secrets.json").get("deepseek-api_key")
+            if not isinstance(token, str) or not token.strip():
+                raise ComputeServiceError("compute_credential_missing")
+            return {"Accept": "application/json", "Authorization": "Bearer " + token}
+
+    return GuestClient()
+
+
+async def transcribe_parts(path: Path, submit, *, seconds: int = 29,
+                           recording_limit: int = _MAX_RECORDING_SECONDS) -> str:
     """Decode once. Bound memory and let the service pace the decoder."""
     import io
     import wave
@@ -128,8 +145,8 @@ async def transcribe_parts(path: Path, submit, *, seconds: int = 29) -> str:
             else:
                 final = False
             # Allow the final MediaRecorder timeslice and encoder padding.
-            if total + len(pending) > (_MAX_RECORDING_SECONDS + 1) * _PCM_SECOND:
-                raise ValueError("Recording exceeds two hours")
+            if total + len(pending) > (recording_limit + 1) * _PCM_SECOND:
+                raise ValueError("Recording exceeds ten minutes" if recording_limit == 600 else "Recording exceeds two hours")
             cut = len(pending) if final else _quiet_cut(pending, limit)
             block, pending = pending[:cut], pending[cut:]
             total += cut
@@ -269,8 +286,9 @@ class VoiceTranscriber:
         size = audio_path.stat().st_size
         if not 1 <= size <= MAX_AUDIO_ASSET_BYTES:
             raise ValueError("Invalid recording size")
+        origin = os.environ.get("HASHI_HUB_VOICE_ORIGIN", "").rstrip("/")
         async with self._lock:
-            client = ComputeServiceClient()
+            client = _hub_compute_client(root, origin) if origin else ComputeServiceClient()
             directory = ComputeServiceDirectory(
                 ComputeServicesConfig(root / "compute_services.json"), client=client
             )
@@ -294,7 +312,7 @@ class VoiceTranscriber:
             return result["text"].strip()
 
         request_limit = 8 * 1024 * 1024
-        if size <= request_limit:
+        if not origin and size <= request_limit:
             with audio_path.open("rb") as handle:
                 audio = handle.read(request_limit + 1)
             if len(audio) != size:
@@ -308,6 +326,9 @@ class VoiceTranscriber:
         audio_caps = getattr(resolved.offering, "audio", None)
         duration = getattr(audio_caps, "max_duration_seconds", None)
         seconds = min(29, max(1, int(duration) - 1)) if duration else 29
+        if origin:
+            # Bound decoded duration even for small, highly compressed uploads.
+            return await transcribe_parts(audio_path, submit, seconds=seconds, recording_limit=600)
         return await transcribe_parts(audio_path, submit, seconds=seconds)
 
     def _detach_external_process(self):

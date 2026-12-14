@@ -351,3 +351,19 @@ async def test_invalid_remote_transcription_configuration_never_falls_back_local
     result = await transcriber.transcribe(audio)
     assert result.startswith("[Transcription error]")
 # HASHI-Fingerprint: hfp_ae5c7342a536463da1373f72c7d631ce
+
+
+def test_supervised_compute_scopes_and_refreshes_the_workspace_credential(tmp_path):
+    from types import SimpleNamespace
+    from orchestrator.voice_transcriber import _hub_compute_client, ComputeServiceError
+    origin = "http://10.0.0.1:19290"
+    node = SimpleNamespace(id="msi-compute", base_url=origin,
+                           manifest_path="/api/overview",
+                           credential_ref="secrets://deepseek-api_key")
+    client = _hub_compute_client(tmp_path, origin)
+    for value in ("first", "rotated"):
+        (tmp_path / "secrets.json").write_text(json.dumps({"deepseek-api_key": value}))
+        assert client._headers(node)["Authorization"] == "Bearer " + value
+    node.base_url = "http://10.0.0.2:19290"
+    with pytest.raises(ComputeServiceError):
+        client._headers(node)

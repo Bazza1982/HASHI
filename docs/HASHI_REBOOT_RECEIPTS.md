@@ -616,3 +616,14 @@ Measurements distinguish local Workbench usability, the persisted operation's
 terminal confirmation, browser presentation, and Telegram API connectivity.
 Qualification of a new source is recorded separately from steady state time.
 Offline time does not consume a confirmation send budget.
+
+### Linux service-owned cold restart
+
+A Linux service may supply its own private HASHI_SERVICE_SOCKET. After target
+and installer qualification, Remote requests replacement of the captured
+Core PID at the exact instance home over a same-UID Unix socket. Only the
+service owns the command. No other launcher is tried on rejection. Acceptance
+does not complete the operation. The original identity, runtime, generation
+and readiness checks remain mandatory. A pre-launch failure persists a
+terminal receipt and attempts notification immediately. Missing PID evidence
+before launch does not mean that a stop was attempted.

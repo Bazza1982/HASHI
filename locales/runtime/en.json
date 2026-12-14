@@ -2643,6 +2643,7 @@
     "api.restart.unknown": "Unknown restart control.",
     "api.restart.failed": "❌ Restart failed: {reason}",
     "api.restart.failed_notice": "❌ {instance} could not restart. Please try again later.",
+    "api.restart.qualification_failed": "❌ {instance} could not verify the installed runtime. Restart was cancelled.",
     "api.restart.failed_detail": "❌ {instance} restart failed during {stage}: {reason}",
     "api.restart.completed": "✅ {instance} has restarted and is back online.",
     "api.restart.completed_degraded": "✅ {instance} restarted (degraded: {ready}/{total} agents ready; failed: {failed}).",

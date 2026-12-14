@@ -2232,6 +2232,13 @@ def _qualified_restart_runtime(
 
 def _restart_hashi_process() -> dict[str, Any]:
     request = _restart_launch_request
+    if request is not None and sys.platform == "linux" and os.environ.get("HASHI_SERVICE_SOCKET"):
+        # The service owner remains alive while its Core is replaced. No shell,
+        # command, environment or new target is accepted from the caller.
+        from remote.service_control import request_replacement
+        return request_replacement(
+            os.environ["HASHI_SERVICE_SOCKET"], _control_hashi_root, request["old_pid"]
+        )
     if request is not None and platform.system().lower() == "windows":
         if not _control_hashi_root:
             raise RestartLaunchError(
@@ -3506,6 +3513,10 @@ def _observe_detached_workbench_gateway(
 def _restart_failure_notice(record: dict[str, Any]) -> tuple[str, str]:
     phase = str(record.get("phase") or "unknown").strip().replace("_", " ")
     evidence = record.get("evidence") or {}
+    if not evidence and phase == "runtime qualification":
+        return phase, "the installed runtime could not be verified; no restart was attempted"
+    if not evidence and phase in {"launch", "task definition precheck", "target validation", "launcher rejected"}:
+        return phase, "the restart request could not be admitted"
     checks = (
         ("old_pid_exited", "the previous process did not exit"),
         ("new_pid_alive", "the new process is not alive"),
@@ -3524,12 +3535,9 @@ def _restart_failure_notice(record: dict[str, Any]) -> tuple[str, str]:
             "the restarted instance did not publish a Function generation",
         ),
     )
-    failures = [message for key, message in checks if evidence.get(key) is not True]
+    failures = [message for key, message in checks if evidence.get(key) is False]
     if failures:
         return phase, "; ".join(failures[:3])
-    error = str(record.get("error") or "").strip()
-    if error and error != "restart_terminal_verification_failed":
-        return phase, error[:500]
     return phase, "restart verification did not confirm the new process"
 
 
@@ -3547,6 +3555,8 @@ def _restart_notice_fallback_text(
             f"✅ {instance} restarted (degraded: {ready}/{total} agents ready; "
             f"failed: {failed})."
         )
+    if message_key == "api.restart.qualification_failed":
+        return f"❌ {instance} could not verify the installed runtime. Restart was cancelled."
     stage = message_args.get("stage") or "unknown stage"
     reason = message_args.get("reason") or "restart verification failed"
     return f"❌ {instance} restart failed during {stage}: {reason}"
@@ -3578,6 +3588,8 @@ def _notify_restart_result(
     else:
         message_key = "api.restart.failed_detail"
         stage, reason = _restart_failure_notice(record)
+        if record.get("phase") == "runtime_qualification":
+            message_key = "api.restart.qualification_failed"
         message_args.update(stage=stage, reason=reason)
     notification = {
         "agent": normalized_agent,
@@ -6253,7 +6265,21 @@ def create_app(
                 old_pid=old_pid,
                 failure_stage="target_validation",
             )
+            if payload.notify_origin:
+                record = await asyncio.to_thread(_retry_restart_notification, record)
             return JSONResponse(status_code=409, content=record)
+        async def deliver_terminal_notice():
+            nonlocal record
+            if payload.notify_origin:
+                record = await asyncio.to_thread(_retry_restart_notification, record)
+            elif payload.notify_agent:
+                record["notification"] = await asyncio.to_thread(
+                    _notify_restart_result,
+                    agent=payload.notify_agent,
+                    record=record,
+                )
+                record = _write_restart_record(record)
+
         terminal_persisted = False
         async def execute():
             global _restart_launch_request
@@ -6302,6 +6328,7 @@ def create_app(
                         "Cold-restart deadline expired before process launch",
                     )
                 _restart_launch_request = {
+                    "old_pid": old_pid,
                     "operation_id": launch_operation_id,
                     "timeout_seconds": max(1, min(30, int(remaining))),
                     "python_executable": restart_python or sys.executable,
@@ -6349,6 +6376,7 @@ def create_app(
                     old_pid=old_pid,
                     failure_stage=failure_stage,
                 )
+                await deliver_terminal_notice()
                 return JSONResponse(
                     status_code=500,
                     content=record,
@@ -6442,15 +6470,7 @@ def create_app(
                 new_pid=evidence.get("new_pid"),
                 failure_stage=None if completed else "terminal_verification",
             )
-            if payload.notify_origin:
-                record = await asyncio.to_thread(_retry_restart_notification, record)
-            elif payload.notify_agent:
-                record["notification"] = await asyncio.to_thread(
-                    _notify_restart_result,
-                    agent=payload.notify_agent,
-                    record=record,
-                )
-                record = _write_restart_record(record)
+            await deliver_terminal_notice()
             if not completed:
                 return JSONResponse(status_code=503, content=record)
             return record

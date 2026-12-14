@@ -997,10 +997,7 @@ def test_restart_result_notification_sends_user_facing_message_key(
     if state == "failed":
         expected_args.update(
             stage="terminal verification",
-            reason=(
-                "the previous process did not exit; the new process is not alive; "
-                "no replacement process was observed"
-            ),
+            reason="restart verification did not confirm the new process",
         )
     assert captured == {
         "agent": "agent1",
@@ -1042,6 +1039,28 @@ def test_restart_success_notice_keeps_connector_warnings_in_diagnostics(
         "message_args": {"instance": "HASHI4"},
     }
     assert record == before, "connection diagnostics must remain available in the receipt"
+
+
+def test_restart_early_failure_notifies_immediately_without_inventing_process_checks(tmp_path, monkeypatch):
+    client = _client(tmp_path, max_level=AuthLevel.L3_RESTART)
+    monkeypatch.setattr(remote_server, "_hashi_control_status", lambda: {
+        "hashi_running": True, "pid": 4141, "pid_alive": True,
+        "workbench_health": {"ok": True, "instance_id": "HASHI_TEST"},
+    })
+    def fail():
+        raise ValueError("selector failed at /private/path")
+    monkeypatch.setattr(remote_server, "_qualified_restart_runtime", fail)
+    monkeypatch.setattr(remote_server, "_restart_hashi_process", lambda: pytest.fail("unexpected launch"))
+    notices = []
+    def notify(*, agent, record):
+        notices.append((agent, remote_server._restart_failure_notice(record)))
+        return {"state": "delivered"}
+    monkeypatch.setattr(remote_server, "_notify_restart_result", notify)
+    response = client.post("/control/hashi/restart", json={
+        "target_instance": "HASHI_TEST", "notify_agent": "agent1"})
+    assert response.status_code == 500
+    assert notices == [("agent1", ("runtime qualification", "the installed runtime could not be verified; no restart was attempted"))]
+    assert remote_server._read_restart_record(response.json()["restart_id"])["notification"]["state"] == "delivered"
 
 
 def test_restart_result_notification_preserves_frozen_session_and_locale(monkeypatch):
