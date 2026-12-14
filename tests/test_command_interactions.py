@@ -381,6 +381,38 @@ class MenuTests(unittest.IsolatedAsyncioTestCase):
                     'https://a:b@example.org', 'https://example.org\n/x', 'not a url'):
             self.assertIsNone(safe_url(url), url)
 
+    def test_ephemeral_flag_validation(self):
+        base = {
+            'version': 1,
+            'op': 'open',
+            'client_id': 'clientabcdefghijkl',
+            'request_id': 'ephemeralreqabcdef',
+            'command': '/translate',
+        }
+        validate_operation({**base, 'ephemeral': True})
+        validate_operation({**base, 'ephemeral': False})
+        for bad in ('true', 1, None, []):
+            with self.assertRaises(InteractionError) as ctx:
+                validate_operation({**base, 'ephemeral': bad})
+            self.assertEqual(ctx.exception.code, 'command_menu_request_invalid')
+
+    async def test_ephemeral_capture_skips_session_publication(self):
+        from unittest.mock import patch
+        from orchestrator.admin_local_testing import _CaptureStore, _FakeUpdate, _PublishingCapture
+
+        store = _CaptureStore(messages=[])
+        update = _FakeUpdate(
+            1, 1, store, '/translate',
+            session_metadata={'_hashi_ephemeral_command_ui': True},
+        )
+        self.assertTrue(update._hashi_ephemeral_command_ui)
+        pub = _PublishingCapture(object(), store, update)
+        with patch('orchestrator.runtime_session.publish_frontend_message_for_update') as publish_mock:
+            await pub.capture_send(1, 'Simultaneous Interpretation menu')
+            publish_mock.assert_not_called()
+        self.assertEqual(len(store.messages), 1)
+        self.assertEqual(store.messages[0]['text'], 'Simultaneous Interpretation menu')
+
 
 if __name__ == '__main__':
     unittest.main()
