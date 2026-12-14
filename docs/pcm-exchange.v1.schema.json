@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://hashi.local/schema/pcm-exchange.v1.json",
+  "title": "HASHI PCM OpenAI-Compatible Exchange v1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "version", "messages"],
+  "properties": {
+    "format": {"const": "hashi-pcm-export"},
+    "version": {"type": "string", "pattern": "^1\\.[0-9]+$"},
+    "exported_at": {"type": "string"},
+    "source": {
+      "type": "object",
+      "properties": {
+        "kind": {"type": "string"},
+        "agent": {"type": "string"},
+        "instance": {"type": "string"},
+        "generator": {"type": "string"},
+        "pcm_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "messages": {
+      "type": "array",
+      "maxItems": 5000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role", "content"],
+        "properties": {
+          "role": {"enum": ["system", "user", "assistant"]},
+          "name": {"type": "string", "maxLength": 120},
+          "content": {
+            "oneOf": [
+              {"type": "string", "minLength": 1, "maxLength": 100000},
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["type", "text"],
+                  "properties": {
+                    "type": {"enum": ["text", "input_text", "output_text"]},
+                    "text": {"type": "string"}
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "message_metadata": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {"type": "string"},
+          "block": {"type": "string"},
+          "role": {"type": "string"},
+          "message_id": {"type": "string"},
+          "title": {"type": "string"}
+        }
+      }
+    }
+  }
+}
