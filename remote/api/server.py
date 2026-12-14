@@ -4061,6 +4061,7 @@ def plan_firewall_maintenance(
     local_addresses=(),
     paired_addresses=(),
     now: Optional[float] = None,
+    policy: Optional[str] = None,
 ) -> dict:
     """Read policy and state, then say whether this tick should rewrite rules.
 
@@ -4068,7 +4069,12 @@ def plan_firewall_maintenance(
     plan is a no-op instead of a silent host mutation on upgrade.
     """
 
-    configured, policy, problem = firewall_policy.read_policy(root)
+    if policy is None:
+        configured, policy, problem = firewall_policy.read_policy(root)
+    else:
+        # The caller already read the document; reuse it so a tick reads the
+        # policy exactly once and a concurrent swap cannot look like "unset".
+        configured, problem = True, ""
     if not configured:
         return {
             "action": "skip",
@@ -4188,13 +4194,24 @@ async def maintain_firewall_once(
 ) -> dict:
     """One tick: plan, and when the plan says so, apply and record the outcome."""
 
-    if not firewall_policy.is_configured(root):
+    # One read decides both "is Remote asked to own the rules" and which mode
+    # applies. ``is_configured()`` used to be a bare stat here, so a writer
+    # swapping the document at that exact instant made the tick skip although
+    # the policy was readable again immediately afterwards.
+    configured, policy, problem = firewall_policy.read_policy(root)
+    if not configured:
         # Nobody has asked Remote to own the rules, so do not even enumerate
         # interfaces: an unconfigured instance must look exactly as it did before.
         return {
             "action": "skip",
             "reason": "policy_unset",
-            "policy": firewall_policy.load_policy(root),
+            "policy": policy,
+        }
+    if problem:
+        return {
+            "action": "skip",
+            "reason": problem,
+            "policy": policy,
         }
     plan = plan_firewall_maintenance(
         root=root,
@@ -4202,6 +4219,7 @@ async def maintain_firewall_once(
         local_addresses=firewall_local_addresses(),
         paired_addresses=firewall_paired_addresses(),
         now=now,
+        policy=policy,
     )
     if plan.get("action") != "apply":
         return plan

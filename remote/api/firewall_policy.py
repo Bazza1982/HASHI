@@ -164,7 +164,11 @@ def is_configured(root: Path | str) -> bool:
     editing host firewall rules without somebody asking for it.
     """
 
-    return policy_path(root).is_file()
+    # Go through ``read_policy`` so this answer inherits its brief retry: a
+    # writer that swaps the file in by renaming leaves the name unresolvable
+    # for an instant, and a bare ``is_file()`` would call that "unset" and let
+    # a tick skip maintenance although the policy is right back afterwards.
+    return read_policy(root)[0]
 
 
 def save_policy(root: Path | str, value: Any) -> str:
