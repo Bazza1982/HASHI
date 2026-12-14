@@ -238,6 +238,10 @@ class RelayStream:
         # whole batch so a concurrent send cannot slip a fresh frame
         # between them, and a failed write leaves the stream unusable
         # instead of reporting a healthy relay that can no longer send.
+        # Only the first task may hold the batch: a second one would clear the
+        # flag while the first is still on the wire and let a frame slip in.
+        if self._replaying:
+            raise RelayStreamError("relay_replay_in_progress", retryable=True)
         self._replaying = True
         try:
             return await self._retry_refused_impl()
@@ -281,13 +285,18 @@ class RelayStream:
         # Hand the refused frame over first, then everything already in flight
         # behind it: the peer refuses out-of-order data, so a later frame only
         # lands after the one it is still waiting for has gone out.
+        replay_stream_id = self.stream_id
         for pending_sequence in [n for n in sorted(self._pending) if n >= sequence]:
+            if self.state != STATE_OPEN or self.stream_id != replay_stream_id:
+                # close() (or a fresh stream) landed mid-batch: the frames
+                # still queued must not go out after the close.
+                break
             payload = self._pending[pending_sequence]
             await self._send(
                 {
                     "v": 1,
                     "type": "relay_data",
-                    "stream_id": self.stream_id,
+                    "stream_id": replay_stream_id,
                     "sequence": pending_sequence,
                     "data": base64.b64encode(payload).decode("ascii"),
                 }
