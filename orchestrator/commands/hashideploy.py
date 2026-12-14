@@ -334,6 +334,16 @@ async def hashideploy_command(runtime: Any, update: Any, context: Any) -> None:
         await runtime._reply_text(
             update, render_failure(exc), parse_mode="HTML",
         )
+    except Exception as exc:  # noqa: BLE001 - a silent deploy is the defect here
+        # Anything that escapes the release path still owes the requester one
+        # readable receipt: the run is over and nothing else will speak for it.
+        summary = f"{type(exc).__name__}: {exc}"
+        _LOG.warning("Source preparation failed unexpectedly: %s", redact_log_text(summary))
+        await runtime._reply_text(
+            update,
+            ui_language.tr("hashideploy.error.internal", detail=_clip(summary)),
+            parse_mode="HTML",
+        )
 
 
 COMMANDS = [
