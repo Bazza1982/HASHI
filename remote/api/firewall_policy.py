@@ -127,9 +127,12 @@ def policy_problem(root: Path | str) -> str:
         return "policy_unreadable"
     if isinstance(raw, dict):
         declared = raw.get("policy")
-        if declared is None:
-            return ""
-        if normalize_policy(declared) == str(declared).strip().lower():
+        # A file that exists but names no usable mode is not "unset": reading
+        # it as the default would widen rules the operator had narrowed.
+        if (
+            isinstance(declared, str)
+            and normalize_policy(declared) == declared.strip().lower()
+        ):
             return ""
     return "policy_invalid"
 

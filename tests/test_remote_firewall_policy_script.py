@@ -69,5 +69,10 @@ def test_the_address_filter_uses_the_resolved_scope_not_a_literal_subnet():
 def test_the_elevated_child_receives_the_policy_and_paired_addresses():
     body = _body()
     assert '"-Policy", $Policy,' in body
-    assert '"-PairedAddress", ([string]$Address).Trim()' in body
+    # Several peers travel as one comma list in a single parameter occurrence:
+    # PowerShell refuses a repeated [string[]] parameter, and -File binds the
+    # value per argument instead of splitting it.
+    assert '$PairedArguments = @("-PairedAddress", $JoinedAddresses)' in body
+    assert '-join ","' in body
+    assert "$TcpRemote = @($PairedAddress" in body
     assert "-Policy $Policy `" in body or "-Policy $Policy" in body

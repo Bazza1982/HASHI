@@ -4105,6 +4105,7 @@ def run_firewall_repair(
     hashi_root,
     policy,
     scope=None,
+    port=None,
     timeout: float = 180.0,
 ) -> dict:
     """Apply one decided scope through the ctl script's existing elevation path."""
@@ -4129,6 +4130,10 @@ def run_firewall_repair(
         "-Policy",
         str(policy),
     ]
+    if port:
+        # The planned port must reach the rule writer; otherwise doctor derives
+        # it from config and a moved listener keeps the old allowance behind.
+        command += ["-Port", str(int(port))]
     addresses = (scope or {}).get("remote_address")
     if isinstance(addresses, (list, tuple)):
         flattened = [str(item).strip() for item in addresses if str(item or "").strip()]
@@ -4158,7 +4163,14 @@ def run_firewall_repair(
         payload["result"] = parsed
         # Only a receipt that says the rules were repaired may advance
         # applied_at; a missing or silent receipt stays failed and retryable.
-        payload["ok"] = bool(int(result.returncode) == 0 and parsed.get("repaired") is True)
+        # The doctor nests its verdict under "repair"; older receipts put
+        # "repaired" at the top level, so accept either shape.
+        receipt = parsed.get("repair")
+        if not isinstance(receipt, dict):
+            receipt = parsed
+        payload["ok"] = bool(
+            int(result.returncode) == 0 and receipt.get("repaired") is True
+        )
         if not payload["ok"]:
             payload["error"] = "repair_not_confirmed"
     else:
@@ -4202,6 +4214,7 @@ async def maintain_firewall_once(
             hashi_root=hashi_root,
             policy=plan["policy"],
             scope=plan.get("scope"),
+            port=port,
         )
     except Exception as exc:  # noqa: BLE001 - a repair must never kill the loop
         outcome = {"ok": False, "error": f"repair_failed:{type(exc).__name__}"}

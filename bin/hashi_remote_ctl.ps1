@@ -1130,6 +1130,16 @@ function Get-RemoteFirewallRuleNames {
     }
 }
 
+function Get-StaleRemoteTcpRuleNames {
+    param([string]$InstanceId, [string]$CurrentName)
+    $Prefix = "HashiRemote_$(([string]$InstanceId).Trim())_TCP_"
+    return @(
+        Get-NetFirewallRule -PolicyStore ActiveStore -Name "$Prefix*" -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.Name } |
+            Where-Object { $_ -and $_ -ne $CurrentName }
+    )
+}
+
 function Test-RemotePortSpecCovers {
     param([string]$PortSpec, [int]$EffectivePort)
     if ([string]::IsNullOrWhiteSpace($PortSpec)) { return $false }
@@ -1708,6 +1718,16 @@ function Repair-HashiRemoteFirewallRules {
                 $ErrorList += "disable:$($_.Exception.Message)"
             }
         }
+        # A port move leaves the previous rule behind; fail closed on every
+        # rule this instance owns, not just the one for the current port.
+        foreach ($StaleRule in (Get-StaleRemoteTcpRuleNames -InstanceId $InstanceId -CurrentName $Names.Tcp)) {
+            try {
+                Set-NetFirewallRule -PolicyStore ActiveStore -Name $StaleRule -Enabled False -ErrorAction Stop
+                $Changes += "tcp_rule_stale_disabled:$StaleRule"
+            } catch {
+                $ErrorList += "stale-disable:$($_.Exception.Message)"
+            }
+        }
         return [PSCustomObject]@{
             repaired = ($ErrorList.Count -eq 0)
             elevated = $true
@@ -1764,6 +1784,17 @@ function Repair-HashiRemoteFirewallRules {
             Set-NetFirewallPortFilter -AssociatedNetFirewallRule $MdnsRule -Protocol UDP -LocalPort 5353 -ErrorAction Stop
             Set-NetFirewallAddressFilter -AssociatedNetFirewallRule $MdnsRule -RemoteAddress LocalSubnet -ErrorAction Stop
             $Changes += "mdns_rule_registered"
+        }
+        # The new-port rule is live; retire this instance's rules for the
+        # ports it no longer listens on so an old LocalSubnet allowance cannot
+        # linger after a move.
+        foreach ($StaleRule in (Get-StaleRemoteTcpRuleNames -InstanceId $InstanceId -CurrentName $Names.Tcp)) {
+            try {
+                Remove-NetFirewallRule -PolicyStore ActiveStore -Name $StaleRule -ErrorAction Stop
+                $Changes += "tcp_rule_stale_removed:$StaleRule"
+            } catch {
+                $ErrorList += "stale-remove:$($_.Exception.Message)"
+            }
         }
         $repaired = $true
     } catch {
