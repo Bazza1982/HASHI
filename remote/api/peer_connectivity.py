@@ -1,6 +1,8 @@
 """Explicit, signed Remote connectivity probes over known LAN routes."""
 from __future__ import annotations
 
+from typing import Any
+
 import asyncio
 import ipaddress
 import json
@@ -130,13 +132,19 @@ def _route_projection(peer: str) -> dict | None:
     return dict(projection) if isinstance(projection, dict) else None
 
 
-def note_route_sample(peer: str, forward: dict, reverse: dict) -> dict | None:
+def note_route_sample(
+    peer: str, forward: dict, reverse: dict, *, relay_state: Any = None
+) -> dict | None:
     """Fold this request's own LAN sample into the peer's route decision.
 
     The route is derived from the sample just taken, so the payload never
     reports a route the connector did not observe for this peer. Relay
     admission (encrypted_relay_v1 capability plus an independent relay
     credential) is decided inside the same entry, never assumed.
+
+    ``relay_state`` is the peer's *channel* health, which only a live relay
+    transport can report. Absent it the relay stays unknown, so capability
+    plus a credential never stand in for a working relay.
     """
     lan_state = (
         "ok"
@@ -148,6 +156,7 @@ def note_route_sample(peer: str, forward: dict, reverse: dict) -> dict | None:
     return relay_session.observe_peer(
         peer,
         lan_state=lan_state,
+        relay_state=relay_state,
         hchat_token=auth.get_shared_token(),
         **extra,
     )

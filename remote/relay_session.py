@@ -264,7 +264,7 @@ def observe_peer(
     peer: str,
     *,
     lan_state: Any,
-    relay_state: Any = "ok",
+    relay_state: Any = _UNSET,
     sessions: int = 0,
     frame_bytes: int = 0,
     queued: int = 0,
@@ -283,6 +283,11 @@ def observe_peer(
     caps = evidence.get("capabilities", ()) if capabilities is _UNSET else capabilities
     relay = evidence.get("relay_token") if relay_token is _UNSET else relay_token
     hchat = evidence.get("hchat_token") if hchat_token is _UNSET else hchat_token
+    # An absent relay sample is unknown, never healthy: capability and a
+    # credential prove the relay *could* be used, not that it is up now.
+    if relay_state is _UNSET or relay_state is None:
+        relay_state = "unknown"
+
     return coordinator_for(peer).observe(
         lan_state=lan_state,
         relay_state=relay_state,
