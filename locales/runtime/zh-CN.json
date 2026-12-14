@@ -1436,6 +1436,8 @@
     "status.every": "每 {interval}",
     "status.heartbeat_short": "心跳任务",
     "status.cron_short": "定时任务",
+    "status.last_transcription_failure": "上次转写失败",
+    "status.transcription_was_unavailable": "当时语音服务不可用。",
     "status.health": "健康状态",
     "status.last_activity": "最近活动",
     "status.success": "成功",

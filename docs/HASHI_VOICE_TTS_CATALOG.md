@@ -295,3 +295,12 @@ revision the form carries, once to write the revision document rather than the
 read-time projection. A write that lands between the two reads invalidates the
 validated revision, so the save fails `call_configuration_changed` (409) instead of
 overwriting the concurrent change.
+
+### Managed guest voice choices
+
+When the Hub sets HASHI_HUB_VOICE_ORIGIN, a loaded instance catalogue
+offers the guest's provisioned Kokoro service and voices only. The endpoint
+must match that origin before using the guest credential. Standalone
+catalogues still combine the shipped and configured services. A retained
+transcription service error in /status describes the earlier attempt. It
+does not measure current availability or trigger an inference.

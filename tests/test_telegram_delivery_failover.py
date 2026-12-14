@@ -880,6 +880,14 @@ def test_status_summary_reports_delivery_block_and_typing(tmp_path):
     assert "via <code>lin_yueru</code>" in text
     assert "<b>Typing</b> · <code>ON</code>" in text
     assert "<b>Preview</b>" not in text
+    runtime.last_error_summary = "[TRANSCRIPTION_SERVICE_UNAVAILABLE] earlier failure"
+    runtime._format_age = lambda _value: "3h ago"
+    status = runtime_status.build_status_text(runtime, detailed=True)
+    assert "<b>Last transcription failure</b>" in status
+    assert "3h ago" in status
+    assert "earlier failure" not in status
+    assert "TRANSCRIPTION_SERVICE_UNAVAILABLE" in runtime.last_error_summary
+
 
 
 @pytest.mark.asyncio

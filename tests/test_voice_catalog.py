@@ -1163,3 +1163,21 @@ def test_a_bootstrapped_declaration_marks_its_own_tts_slot(tmp_path):
     )
     served = _call_config(bridge_home, code_root).profile("owner", "agent")
     assert served["tts"]["target_id"] == "lan-kokoro"
+
+
+def test_managed_voice_catalog_only_displays_configured_gateway(tmp_path, monkeypatch):
+    path = tmp_path / "voice_catalog.json"
+    config = _openai_compatible_catalog()
+    service = config["services"][0]
+    service.update(id="compute-kokoro", fallbacks=[], credential_ref="secrets://deepseek-api_key")
+    config["voices"][0]["service"] = service["id"]
+    _write_catalog(path, config)
+    assert "edge" in VoiceCatalog.load(instance_path=path).service_ids
+    monkeypatch.setenv("HASHI_HUB_VOICE_ORIGIN", service["base_url"].removesuffix("/v1"))
+    catalog = VoiceCatalog.load(instance_path=path)
+    assert catalog.service_ids == ("compute-kokoro",)
+    assert catalog.voice_ids() == ("lan_amy",)
+    service["base_url"] = "http://192.168.10.23:19446/v1"
+    _write_catalog(path, config)
+    with pytest.raises(VoiceCatalogError):
+        VoiceCatalog.load(instance_path=path)

@@ -1436,6 +1436,8 @@
     "status.every": "every {interval}",
     "status.heartbeat_short": "hb",
     "status.cron_short": "cron",
+    "status.last_transcription_failure": "Last transcription failure",
+    "status.transcription_was_unavailable": "The service was unavailable for that recording.",
     "status.health": "Health",
     "status.last_activity": "Last activity",
     "status.success": "success",

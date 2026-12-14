@@ -159,11 +159,22 @@ def build_status_text(runtime, detailed: bool = False, *, update: Any | None = N
         if current
         else ui_language.tr("status.none")
     )
+    # A retained transcription error describes a single attempt. It says
+    # nothing about whether the service is reachable now.
+    voice_incident = (runtime.last_error_summary or "").startswith(
+        "[TRANSCRIPTION_SERVICE_UNAVAILABLE]"
+    )
+    health_label = ui_language.tr("status.last_transcription_failure" if voice_incident else "status.health")
     health_line = (
         f"⚠️ {runtime.last_error_summary} ({runtime._format_age(runtime.last_error_at)})"
         if runtime.last_error_summary
         else f"✅ {ui_language.tr('status.state.healthy')}"
     )
+    if voice_incident:
+        health_line = (
+            f"{ui_language.tr('status.transcription_was_unavailable')} "
+            f"({runtime._format_age(runtime.last_error_at)})"
+        )
     delivery = telegram_delivery_failover.delivery_status_summary(runtime)
     display_policy = telegram_stream_policy.get_display_policy(runtime)
     think_enabled = bool(getattr(runtime, "_think", False))
@@ -300,7 +311,7 @@ def build_status_text(runtime, detailed: bool = False, *, update: Any | None = N
             f"<code>{heartbeat_count}</code> · "
             f"{html.escape(ui_language.tr('status.cron_short'))} "
             f"<code>{cron_count}</code>",
-            f"<b>{html.escape(ui_language.tr('status.health'))}</b> · "
+            f"<b>{html.escape(health_label)}</b> · "
             f"{html.escape(health_line)}",
             f"<b>{html.escape(ui_language.tr('status.last_activity'))}</b> · "
             f"{html.escape(ui_language.tr('status.success'))} "
