@@ -439,7 +439,9 @@ def test_windows_remote_task_exits_for_a_new_core(tmp_path, monkeypatch, is_task
 
     app = HashiRemoteApplication(hashi_root=tmp_path, supervised=True)
     app._instance_id = "TEST"
-    listener = SimpleNamespace(should_exit=False)
+    listener = SimpleNamespace(
+        should_exit=False, config=SimpleNamespace(timeout_graceful_shutdown=None),
+    )
     app._uvicorn_server = listener
     monkeypatch.setattr(main_module, "os", SimpleNamespace(name="nt", getpid=main_module.os.getpid))
     monkeypatch.setattr(main_module, "HASHI_LIVENESS_PROBE_SECONDS", 0)
@@ -495,3 +497,55 @@ def test_windows_remote_task_exits_for_a_new_core(tmp_path, monkeypatch, is_task
     assert observed == list(observations)
     assert result == (75 if is_task else 0)
     assert listener.should_exit
+    assert listener.config.timeout_graceful_shutdown == (5 if is_task else None)
+
+
+def test_core_refresh_finishes_while_sse_client_stays_open(tmp_path):
+    import uvicorn
+    from starlette.applications import Starlette
+    from starlette.responses import StreamingResponse
+    from starlette.routing import Route
+
+    async def stream(request):
+        async def events():
+            while True:
+                yield b"data: alive\n\n"
+                await asyncio.sleep(0.1)
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    async def exercise():
+        app = HashiRemoteApplication(hashi_root=tmp_path, supervised=True)
+        app._watch_local_core = True
+        app._instance_id = "TEST"
+        server = uvicorn.Server(uvicorn.Config(
+            Starlette(routes=[Route("/events", stream)]),
+            host="127.0.0.1", port=0, log_config=None,
+        ))
+        app._uvicorn_server = server
+        serving = asyncio.create_task(server.serve())
+        writer = None
+        try:
+            await _wait_until(lambda: server.started)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            await writer.drain()
+            await asyncio.wait_for(reader.readuntil(b"data: alive"), timeout=3)
+            for pid in (101, 202):
+                app._observe_local_core({"health": {
+                    "ok": True, "instance_id": "TEST", "kernel_pid": pid,
+                }})
+            assert app._restart_for_core and server.should_exit
+            # The task runner cannot relaunch Remote until serve() returns.
+            # Keep the client open through the entire shutdown.
+            await asyncio.wait_for(asyncio.shield(serving), timeout=9)
+        finally:
+            server.should_exit = True
+            if writer is not None:
+                writer.close()
+                await writer.wait_closed()
+            await asyncio.wait_for(serving, timeout=3)
+
+    asyncio.run(exercise())
+# HASHI-Fingerprint: hfp_10d3d6980e9c46b3abf13debbc49c6a0

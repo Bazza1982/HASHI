@@ -83,6 +83,7 @@ logger = logging.getLogger(__name__)
 DISCOVERY_MAINTENANCE_SECONDS = 30.0
 HASHI_LIVENESS_PROBE_SECONDS = 5.0
 CORE_REPLACED_EXIT_CODE = 75  # Consumed by the Windows Remote task runner.
+CORE_REPLACEMENT_GRACE_SECONDS = 5
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 REMOTE_LOG_MAX_BYTES = 16 * 1024 * 1024
@@ -1291,6 +1292,10 @@ class HashiRemoteApplication:
         if self._uvicorn_server:
             # A stop that arrived before the server object existed must still
             # reach it once it does; otherwise the late listener runs on.
+            if self._restart_for_core:
+                # A live Workbench SSE stream can otherwise keep serve() open
+                # forever after the listener closes, blocking the runner's relaunch.
+                self._uvicorn_server.config.timeout_graceful_shutdown = CORE_REPLACEMENT_GRACE_SECONDS
             self._uvicorn_server.should_exit = True
         if self._shutdown_event.is_set():
             return

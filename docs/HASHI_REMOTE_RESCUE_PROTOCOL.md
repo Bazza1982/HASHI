@@ -370,6 +370,16 @@ isolated elevated launch boundary. Keeping the Core launch outside the short
 restart actuator lets the actuator finish successfully and accept every later
 `/restart` while Remote remains online.
 
+The Windows task runner refreshes Remote when a healthy local Core reports a
+new PID for the same instance and restart verification has finished. Only on
+this refresh, Remote gives in-flight requests five seconds to drain before
+Uvicorn cancels remaining tasks. An open Workbench SSE stream cannot then
+hold the closed listener indefinitely. Exit code 75 tells the runner to
+relaunch Remote. Clients reconnect to the replacement listener. Verify the
+new listener, authenticated Workbench probe and live events separately from
+the Core restart receipt. Normal streaming and service stops keep their
+existing timeout policy.
+
 Supervisor health checks use the explicit command port first, then the
 instance-owned `remote_port` from `instances.json` or `agents.json`, and only
 then the YAML compatibility default. A healthy endpoint for another instance
