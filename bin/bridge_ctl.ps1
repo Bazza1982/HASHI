@@ -338,9 +338,13 @@ function Invoke-GracefulShutdown {
         $response = Invoke-RestMethod -Uri $url -Method Post -Headers $headers -Body $body -TimeoutSec 5
         Write-Log "Shutdown API accepted. Waiting for process exit..."
         
-        # Wait for processes to exit
-        for ($i = 0; $i -lt $TimeoutSeconds; $i++) {
-            Start-Sleep -Seconds 1
+        # Include process enumeration in the grace period, even on busy hosts.
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $budgetMs = $TimeoutSeconds * 1000
+        while ($true) {
+            $remainingMs = $budgetMs - $clock.ElapsedMilliseconds
+            if ($remainingMs -le 0) { break }
+            Start-Sleep -Milliseconds ([Math]::Min(1000L, $remainingMs))
             $procs = Get-BridgeProcesses
             if ($procs.Count -eq 0) {
                 return $true
