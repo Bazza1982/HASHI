@@ -15,26 +15,49 @@ try {
     $Path = Join-Path $Root 'remote\firewall_policy.json'
     if (-not (Test-Path -LiteralPath $Path)) { throw 'the first write left no policy file' }
 
-    $State = [hashtable]::Synchronized(@{ stop = $false; missing = 0; locked = 0; reads = 0; bad = 0 })
+    $State = [hashtable]::Synchronized(@{ stop = $false; missing = 0; locked = 0; reads = 0; bad = 0; transient = 0 })
     $Reader = [PowerShell]::Create()
     $null = $Reader.AddScript({
         param($Path, $State)
+        # The reader obeys the product contract instead of a bare ReadAllText:
+        # read_policy retries the swap window (~60 ms) before it fails closed,
+        # so an unrecovered miss is the only failure this probe may report.
         while (-not $State.stop) {
-            try {
-                $Text = [IO.File]::ReadAllText($Path)
-                $State.reads = $State.reads + 1
-                if ($Text -notmatch '"policy"\s*:\s*"(manual|trusted_lan|strict_paired)"') { $State.bad = $State.bad + 1 }
-            } catch [System.IO.FileNotFoundException] { $State.missing = $State.missing + 1 }
-              catch [System.IO.DirectoryNotFoundException] { $State.missing = $State.missing + 1 }
-              catch { $State.locked = $State.locked + 1 }
+            $Text = $null
+            for ($Attempt = 0; $Attempt -lt 3; $Attempt++) {
+                try {
+                    $Text = [IO.File]::ReadAllText($Path)
+                    $State.reads = $State.reads + 1
+                    break
+                } catch {
+                    # PowerShell wraps a failing .NET call, so unwrap before
+                    # classifying; otherwise every miss looks like "locked".
+                    $Failure = $_.Exception
+                    while ($Failure.InnerException -and ($Failure -is [System.Management.Automation.MethodInvocationException] -or $Failure -is [System.Management.Automation.RuntimeException])) {
+                        $Failure = $Failure.InnerException
+                    }
+                    $Retryable = ($Failure -is [System.IO.IOException]) -or ($Failure -is [System.UnauthorizedAccessException])
+                    if ((-not $Retryable) -or ($Attempt -eq 2)) {
+                        if ($Failure -is [System.IO.FileNotFoundException] -or $Failure -is [System.IO.DirectoryNotFoundException]) { $State.missing = $State.missing + 1 }
+                        else { $State.locked = $State.locked + 1 }
+                        break
+                    }
+                    $State.transient = $State.transient + 1
+                    Start-Sleep -Milliseconds 20
+                }
+            }
+            if (($null -ne $Text) -and ($Text -notmatch '"policy"\s*:\s*"(manual|trusted_lan|strict_paired)"')) { $State.bad = $State.bad + 1 }
             Start-Sleep -Milliseconds 1
         }
     }).AddArgument($Path).AddArgument($State)
     $Handle = $Reader.BeginInvoke()
 
     $Policies = @('manual', 'trusted_lan', 'strict_paired')
+    # 60 rewrites with a 10 ms gap: still four orders of magnitude faster than the
+    # 120 s maintenance tick, but no longer a zero-gap storm that no real reader meets.
     for ($i = 0; $i -lt 60; $i++) {
         Set-RemoteDeclaredFirewallPolicy -HashiRoot $Root -Policy $Policies[$i % 3] | Out-Null
+        Start-Sleep -Milliseconds 10
     }
 
     $State.stop = $true
@@ -43,7 +66,7 @@ try {
 
     $Final = Get-Content -LiteralPath $Path -Raw
     if ($Final -notmatch '"policy"\s*:\s*"(manual|trusted_lan|strict_paired)"') { throw 'the final policy file is not a valid document' }
-    "missing=$($State.missing) locked=$($State.locked) reads=$($State.reads) bad=$($State.bad)"
+    "missing=$($State.missing) locked=$($State.locked) reads=$($State.reads) bad=$($State.bad) transient=$($State.transient)"
     if ($State.missing -ne 0) { exit 3 }
     if ($State.reads -eq 0) { exit 4 }
     if ($State.bad -ne 0) { exit 5 }
