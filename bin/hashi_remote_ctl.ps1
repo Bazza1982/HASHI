@@ -1688,7 +1688,7 @@ function Repair-HashiRemoteFirewallRules {
     $TcpRemote = @()
     if ($PolicyName -eq "strict_paired") {
         # Paired peers only; an empty list must never fall back to the subnet.
-        $TcpRemote = @($PairedAddress | Where-Object { ([string]$_).Trim() -ne "" } | ForEach-Object { ([string]$_).Trim() })
+        $TcpRemote = @($PairedAddress | ForEach-Object { ([string]$_).Trim() -split ',' } | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -ne "" })
     } else {
         $TcpRemote = @("LocalSubnet")
     }
@@ -1807,10 +1807,10 @@ function Invoke-RemoteFirewallRepair {
     Remove-Item -LiteralPath $ResultPath -Force -ErrorAction SilentlyContinue
     $PairedArguments = @()
     if ($PairedAddress) {
-        foreach ($Address in $PairedAddress) {
-            if (([string]$Address).Trim() -eq "") { continue }
-            $PairedArguments += @("-PairedAddress", ([string]$Address).Trim())
-        }
+        # One parameter occurrence only: repeating -PairedAddress makes PowerShell
+        # refuse the whole command line, so several peers travel as one comma list.
+        $JoinedAddresses = (@($PairedAddress | Where-Object { ([string]$_).Trim() -ne "" } | ForEach-Object { ([string]$_).Trim() }) -join ",")
+        if ($JoinedAddresses) { $PairedArguments = @("-PairedAddress", $JoinedAddresses) }
     }
     $ChildArgs = @(
         "-NoProfile", "-ExecutionPolicy", "Bypass",
