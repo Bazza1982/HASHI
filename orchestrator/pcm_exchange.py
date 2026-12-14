@@ -107,6 +107,59 @@ _TOP_LEVEL_FIELDS = frozenset(
     {"format", "version", "source", "exported_at", "messages", "message_metadata"}
 )
 _METADATA_FIELDS = frozenset({"kind", "block", "role", "message_id", "title"})
+
+
+_PROVENANCE_RE = re.compile(r"^\s*<!--\s*hashi-pcm-exchange(?::\s*(?P<body>.*?))?\s*-->\s*$")
+
+
+def _provenance_marker(payload: Mapping[str, Any]) -> str:
+    """One inert comment that carries exchange provenance inside the memory text."""
+    return (
+        "<!-- hashi-pcm-exchange: "
+        + json.dumps(dict(payload), ensure_ascii=False, sort_keys=True)
+        + " -->"
+    )
+
+
+def split_provenance(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Strip provenance markers from a block body and return them separately."""
+    kept: list[str] = []
+    markers: list[dict[str, Any]] = []
+    for line in str(text).splitlines():
+        match = _PROVENANCE_RE.match(line)
+        if match is None:
+            kept.append(line)
+            continue
+        raw = (match.group("body") or "").strip()
+        payload: Any = None
+        if raw:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = None
+        if isinstance(payload, dict):
+            markers.append(payload)
+        elif raw:
+            kept.append(line)
+    return "\n".join(kept).strip("\n"), markers
+
+
+def merge_provenance(markers: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Group markers into per-document records without inventing absent fields."""
+    records: list[dict[str, Any]] = []
+    for marker in markers:
+        payload = dict(marker)
+        source = payload.get("source")
+        if isinstance(source, Mapping):
+            records.append({"source": dict(source), "entries": []})
+            continue
+        entry = {key: payload[key] for key in ("message_id", "title") if payload.get(key)}
+        if not entry:
+            continue
+        if not records:
+            records.append({"source": {}, "entries": []})
+        records[-1]["entries"].append(entry)
+    return records
 _INSTRUCTION_KINDS = frozenset({"persona", "instructions"})
 _LABEL_RE = re.compile(
     r"^(user|human|assistant|ai|model|system|you|gemini|claude|chatgpt|"
@@ -165,11 +218,15 @@ def build_export(
 ) -> dict[str, Any]:
     """Build one exchange document from PCM block bodies (no file access)."""
     messages: list[dict[str, Any]] = []
+    imported: list[dict[str, Any]] = []
     metadata: list[dict[str, Any]] = []
     for block in _BLOCK_ORDER:
         body = str(blocks.get(block) or "").strip()
         if not body:
             continue
+        if block == "memory":
+            body, found = split_provenance(body)
+            imported.extend(found)
         messages.append({"role": _BLOCK_ROLE[block], "content": body})
         metadata.append({"kind": _BLOCK_KIND[block], "block": block})
     return {
@@ -181,6 +238,7 @@ def build_export(
             "instance": str(instance or ""),
             "generator": generator,
             "redactions": int(redactions),
+            **({"imported": merge_provenance(imported)} if imported else {}),
         },
         "exported_at": exported_at or _now(),
         "messages": messages,
@@ -712,6 +770,7 @@ def build_plan(
             "title": str(meta.get("title") or ""),
             "chars": len(text),
             "sha256": entry,
+            "message_id": str(meta.get("message_id") or ""),
         }
         if _is_instruction(message["role"], meta) and not accept_instructions:
             item["action"] = "blocked"
@@ -735,6 +794,8 @@ def build_plan(
                     "role": message["role"],
                     "kind": "instructions" if _is_instruction(message["role"], meta) else "memory",
                     "text": text,
+                    "message_id": str(meta.get("message_id") or ""),
+                    "title": str(meta.get("title") or ""),
                 }
             )
         items.append(item)
@@ -766,12 +827,23 @@ def build_plan(
     }
 
 
-def _render_additions(additions: Iterable[Mapping[str, Any]], *, origin: str) -> str:
+def _render_additions(
+    additions: Iterable[Mapping[str, Any]],
+    *,
+    origin: str,
+    source: Mapping[str, Any] | None = None,
+) -> str:
     block: list[str] = []
+    if source:
+        block.append(_provenance_marker({"source": dict(source)}))
     for add in additions:
         label = "imported instructions (not active)" if add["kind"] == "instructions" else f"imported from {origin or 'file'}"
-        block.append(f"### {label} #{int(add['index']) + 1:03d} ({add['role']})\n{str(add['text']).strip()}")
-    return "\n\n".join(block)
+        header = f"### {label} #{int(add['index']) + 1:03d} ({add['role']})"
+        carried = {key: add[key] for key in ("message_id", "title") if add.get(key)}
+        if carried:
+            header = header + chr(10) + _provenance_marker(carried)
+        block.append(header + chr(10) + str(add["text"]).strip())
+    return (chr(10) * 2).join(block)
 
 
 def apply_plan(
@@ -802,7 +874,7 @@ def apply_plan(
             "blocked": int((plan.get("counts") or {}).get("blocked") or 0),
             "revision": str(current.get("revision")),
         }
-    body = _render_additions(additions, origin=origin)
+    body = _render_additions(additions, origin=origin, source=plan.get("source") or {})
     text = str(current.get("content") or "")
     span = pcm_block_body_span(text, "memory")
     if span is None:

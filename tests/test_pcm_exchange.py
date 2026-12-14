@@ -589,3 +589,57 @@ def test_api_refuses_a_target_the_operator_may_not_manage():
 
     assert response.status == 404
     assert json.loads(response.text) == {"ok": False, "error": "agent not found"}
+
+def test_a_round_trip_keeps_the_source_title_and_message_id(tmp_path):
+    from pathlib import Path as _Path
+
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    src = make_workspace(tmp_path / "src")
+    doc = ex.export_agent(str(src), agent="kqs", instance="MSI")
+    for meta in doc["message_metadata"]:
+        meta["title"] = "Round trip entry"
+        meta["message_id"] = "msg-0001"
+
+    (tmp_path / "dst").mkdir(parents=True, exist_ok=True)
+    dst = make_workspace(tmp_path / "dst", memory="")
+    plan = ex.build_plan(doc, existing_memory="", origin="hashi-json")
+    ex.apply_plan(
+        plan,
+        workspace_dir=str(dst),
+        expected_revision=revision_of(dst),
+        origin="hashi-json",
+        plan_token=plan.get("plan_token"),
+    )
+
+    again = ex.export_agent(str(_Path(dst)), agent="kqs", instance="MSI")
+    imported = (again.get("source") or {}).get("imported") or []
+    assert imported, "an export must remember where its memory came from"
+    assert imported[0]["source"]["agent"] == "kqs"
+    assert imported[0]["source"]["instance"] == "MSI"
+    assert {"message_id": "msg-0001", "title": "Round trip entry"} in imported[0]["entries"]
+    assert "hashi-pcm-exchange" not in again["messages"][0]["content"]
+
+
+def test_imported_memory_answers_a_retrieval_query(tmp_path):
+    from orchestrator.memory_index import MemoryIndex
+
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    src = make_workspace(tmp_path / "src")
+    doc = ex.export_agent(str(src), agent="kqs")
+    (tmp_path / "dst").mkdir(parents=True, exist_ok=True)
+    dst = make_workspace(tmp_path / "dst", memory="")
+    plan = ex.build_plan(doc, existing_memory="", origin="hashi-json")
+    applied = ex.apply_plan(
+        plan,
+        workspace_dir=str(dst),
+        expected_revision=revision_of(dst),
+        origin="hashi-json",
+        plan_token=plan.get("plan_token"),
+    )
+    assert applied["applied"] == 1
+
+    index = MemoryIndex(tmp_path / "memory-index.sqlite3")
+    index.index_directory(dst)
+    hits = index.search("Budget review", limit=5)
+    assert hits, "memory that was just imported must be retrievable"
+    assert any("agent.md" in str(hit.get("file_path", "")) for hit in hits)
