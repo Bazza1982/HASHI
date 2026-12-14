@@ -40,7 +40,7 @@ compare-and-swap the manual editor uses.
   (`role`, `content`, optional `name`), so the array can be lifted straight into
   an OpenAI-compatible request.
 - `message_metadata[]` is the HASHI extension and is index-aligned with
-  `messages[]`. Known keys: `kind`, `block`, `role`, `message_id`, `message_ids`, `title`, `part`, `parts`.
+  `messages[]`. Known keys: `kind`, `block`, `role`, `message_id`, `message_ids`, `title`, `titles`, `part`, `parts`.
 - HASHI memory travels as a `system`-role message labelled `kind: "memory"` so
   that it keeps its position in an OpenAI request without pretending to be user
   speech. The label — not the role — decides whether it is an instruction.

@@ -91,3 +91,35 @@ def test_the_schema_rejects_a_metadata_key_nobody_published(tmp_path: Path) -> N
     assert any("Additional properties" in error for error in _errors(export)), (
         "the draft 7 check has to reject keys the schema does not publish"
     )
+
+
+
+def test_a_titled_note_survives_the_round_trip_and_the_schema(tmp_path: Path) -> None:
+    """A note imported with its own title has to come back out legally."""
+
+    source = _workspace(tmp_path, 'source', memory='- renewals live in the wiki')
+    document = _export(source)
+    document['message_metadata'][0]['title'] = 'Renewals'
+    document['message_metadata'][0]['message_id'] = 'note-1'
+
+    target = _workspace(tmp_path, 'target', memory='')
+    plan = exchange.build_plan(
+        document,
+        existing_memory=_memory(target),
+        origin='round-trip',
+        target='kqs',
+        revision=_revision(target),
+    )
+    exchange.apply_plan(
+        plan,
+        workspace_dir=str(target),
+        expected_revision=_revision(target),
+        origin='round-trip',
+        plan_token=plan['plan_token'],
+    )
+
+    again = _export(target)
+    metadata = again['message_metadata']
+    assert any(entry.get('message_ids') for entry in metadata), 'the imported id has to survive'
+    assert any(entry.get('titles') for entry in metadata), 'the imported title has to survive'
+    assert not _errors(again), _errors(again)
