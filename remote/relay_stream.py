@@ -118,6 +118,7 @@ class RelayStream:
         self._inbound: list[bytes] = []
         #: The sequence a backpressure refusal kept usable for a retry.
         self._refused_sequence: int | None = None
+        self._open_request_id: str | None = None
 
     # -- health ---------------------------------------------------------
 
@@ -150,6 +151,7 @@ class RelayStream:
         self._inbound.clear()
         self._refused_sequence = None
         self.stream_id = None
+        self._open_request_id = str(request_id)
         self.state = STATE_OPENING
         await self._send(
             {
@@ -233,6 +235,7 @@ class RelayStream:
         """Close the stream. Health drops to ``unavailable`` immediately."""
         was_open = self.state == STATE_OPEN and bool(self.stream_id)
         self.state = STATE_CLOSED
+        self._open_request_id = None
         if was_open:
             try:
                 await self._send(
@@ -258,9 +261,20 @@ class RelayStream:
         """
         kind = str(frame.get("type") or "")
         if kind == "relay_open":
+            request_id = str(frame.get("request_id") or "")
+            # Only the confirmation of the open we are still waiting for may
+            # start the stream. A reply that lands after close(), after a
+            # refusal or after a newer open belongs to a request we already
+            # gave up on: honouring it would revive a dead stream and put
+            # health back to ok.
+            if self.state != STATE_OPENING or (
+                request_id and request_id != (self._open_request_id or "")
+            ):
+                return {"action": "ignored", "stream_id": self.stream_id}
             self.stream_id = str(frame.get("stream_id") or "") or None
             self.window = frame.get("window")
             self.state = STATE_OPEN if self.stream_id else STATE_CLOSED
+            self._open_request_id = None
             self._notify()
             return {"action": "opened", "stream_id": self.stream_id}
         if kind == "relay_data":
