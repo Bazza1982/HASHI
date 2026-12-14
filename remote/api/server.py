@@ -44,7 +44,8 @@ from urllib import request as urllib_request
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
+from starlette.websockets import WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
@@ -4693,6 +4694,139 @@ def create_app(
             "workbench_online": health is not None,
             "workbench_health": health,
         })
+
+    @app.websocket("/workbench/v1/proxy/api/v1/translate/calls/{call_id}/media")
+    async def workbench_gateway_translate_media_ws(socket: WebSocket, call_id: str):
+        from types import SimpleNamespace
+        import aiohttp
+
+        req_adapter = SimpleNamespace(
+            headers=socket.headers,
+            method="GET",
+            url=socket.url,
+        )
+        ok, reason, _authenticated_instance = verify_protocol_request(
+            req_adapter,
+            body_bytes=b"",
+        )
+        if not ok:
+            await socket.send_denial_response(
+                JSONResponse(
+                    status_code=401,
+                    content={
+                        "ok": False,
+                        "error_code": "auth_required" if reason == "auth_required" else "auth_failed",
+                        "failure_layer": "remote_authentication",
+                    },
+                )
+            )
+            return
+
+        if not _workbench_port:
+            await socket.send_denial_response(
+                JSONResponse(
+                    status_code=503,
+                    content={"ok": False, "error_code": "local_workbench_unavailable"},
+                )
+            )
+            return
+
+        request_headers = {name.lower(): value for name, value in socket.headers.items()}
+        raw_upstream_headers = _workbench_gateway_upstream_headers(
+            request_headers,
+            preserve_caller_credential=False,
+        )
+        upstream_headers = {
+            k: v for k, v in raw_upstream_headers.items()
+            if k.lower() not in {"connection", "upgrade", "host"}
+            and not k.lower().startswith("sec-websocket-")
+        }
+        query = socket.url.query
+        upstream_path = f"/api/v1/translate/calls/{quote(call_id, safe='')}/media"
+        if query:
+            upstream_path = f"{upstream_path}?{query}"
+        upstream_url = f"ws://127.0.0.1:{int(_workbench_port)}{upstream_path}"
+
+        accepted = False
+        try:
+            async with aiohttp.ClientSession(trust_env=False) as http:
+                try:
+                    upstream_cm = http.ws_connect(
+                        upstream_url,
+                        headers=upstream_headers,
+                        heartbeat=20,
+                        max_msg_size=262144,
+                    )
+                    upstream = await upstream_cm.__aenter__()
+                except aiohttp.WSServerHandshakeError as exc:
+                    status = exc.status if exc.status in {400, 401, 403, 404, 409, 429, 503} else 502
+                    await socket.send_denial_response(
+                        JSONResponse(
+                            status_code=status,
+                            content={"ok": False, "error_code": "live_media_upstream_rejected"},
+                        )
+                    )
+                    return
+                try:
+                    await socket.accept()
+                    accepted = True
+
+                    async def _incoming():
+                        while True:
+                            frame = await socket.receive()
+                            if frame["type"] == "websocket.disconnect":
+                                return
+                            if frame.get("bytes") is not None:
+                                data = frame["bytes"]
+                                if len(data) > 262144:
+                                    raise ValueError("media_frame_limit")
+                                await upstream.send_bytes(data)
+                            elif frame.get("text") is not None:
+                                text = frame["text"]
+                                if len(text.encode()) > 262144:
+                                    raise ValueError("media_frame_limit")
+                                await upstream.send_str(text)
+
+                    async def _outgoing():
+                        async for message in upstream:
+                            if message.type == aiohttp.WSMsgType.BINARY:
+                                await socket.send_bytes(message.data)
+                            elif message.type == aiohttp.WSMsgType.TEXT:
+                                await socket.send_text(message.data)
+                            elif message.type in {aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE}:
+                                return
+
+                    tasks = [
+                        asyncio.create_task(_incoming()),
+                        asyncio.create_task(_outgoing()),
+                    ]
+                    try:
+                        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                        for task in done:
+                            task.result()
+                    finally:
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                finally:
+                    await upstream_cm.__aexit__(None, None, None)
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            pass
+        except Exception:
+            with __import__("contextlib").suppress(Exception):
+                if accepted:
+                    await socket.close(code=1011)
+                else:
+                    await socket.send_denial_response(
+                        JSONResponse(
+                            status_code=503,
+                            content={"ok": False, "error_code": "local_workbench_unavailable"},
+                        )
+                    )
+        finally:
+            if accepted:
+                with __import__("contextlib").suppress(Exception):
+                    await socket.close()
 
     @app.api_route(
         "/workbench/v1/proxy/api/{api_path:path}",
