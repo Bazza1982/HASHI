@@ -4068,22 +4068,21 @@ def plan_firewall_maintenance(
     plan is a no-op instead of a silent host mutation on upgrade.
     """
 
-    if not firewall_policy.is_configured(root):
+    configured, policy, problem = firewall_policy.read_policy(root)
+    if not configured:
         return {
             "action": "skip",
             "reason": "policy_unset",
-            "policy": firewall_policy.load_policy(root),
+            "policy": policy,
         }
-    problem = firewall_policy.policy_problem(root)
     if problem:
         # A configured policy that cannot be read must not be replaced by the
         # default: that would widen rules the operator had narrowed.
         return {
             "action": "skip",
             "reason": problem,
-            "policy": firewall_policy.load_policy(root),
+            "policy": policy,
         }
-    policy = firewall_policy.load_policy(root)
     scope = firewall_policy.rule_scope(policy, port=port, paired_addresses=paired_addresses)
     digest = firewall_policy.fingerprint(
         policy=policy, scope=scope, local_addresses=local_addresses

@@ -1666,7 +1666,9 @@ function Set-RemoteDeclaredFirewallPolicy {
     } | ConvertTo-Json
     # UTF-8 without a BOM: the server reads this file, and a BOM made it look
     # unreadable, which must never be mistaken for the default policy.
-    [IO.File]::WriteAllText($Path, $Json, (New-Object System.Text.UTF8Encoding($false)))
+    $TempPath = "$Path.tmp-$PID"
+    [IO.File]::WriteAllText($TempPath, $Json, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $TempPath -Destination $Path -Force
     return $Clean
 }
 
@@ -1788,15 +1790,17 @@ function Repair-HashiRemoteFirewallRules {
         # The new-port rule is live; retire this instance's rules for the
         # ports it no longer listens on so an old LocalSubnet allowance cannot
         # linger after a move.
+        $StaleFailures = 0
         foreach ($StaleRule in (Get-StaleRemoteTcpRuleNames -InstanceId $InstanceId -CurrentName $Names.Tcp)) {
             try {
                 Remove-NetFirewallRule -PolicyStore ActiveStore -Name $StaleRule -ErrorAction Stop
                 $Changes += "tcp_rule_stale_removed:$StaleRule"
             } catch {
+                $StaleFailures++
                 $ErrorList += "stale-remove:$($_.Exception.Message)"
             }
         }
-        $repaired = $true
+        $repaired = ($StaleFailures -eq 0)
     } catch {
         $repaired = $false
         $ErrorList += $_.Exception.Message

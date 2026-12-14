@@ -95,16 +95,41 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(name, path)
 
 
+def read_policy(root: Path | str) -> tuple[bool, str, str]:
+    """Read the policy file once and return ``(configured, policy, problem)``.
+
+    Validation and the mode decision have to come from the same bytes. A
+    second read can observe a concurrent write and fall back to the default,
+    which widens rules the operator had deliberately narrowed.
+    """
+
+    path = policy_path(root)
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return False, DEFAULT_POLICY, ""
+    except OSError:
+        return True, DEFAULT_POLICY, "policy_unreadable"
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return True, DEFAULT_POLICY, "policy_unreadable"
+    if isinstance(raw, dict):
+        declared = raw.get("policy")
+        # A file that exists but names no usable mode is not "unset": reading
+        # it as the default would widen rules the operator had narrowed.
+        if (
+            isinstance(declared, str)
+            and normalize_policy(declared) == declared.strip().lower()
+        ):
+            return True, normalize_policy(declared), ""
+    return True, DEFAULT_POLICY, "policy_invalid"
+
+
 def load_policy(root: Path | str) -> str:
     """Read the configured policy. A missing or unreadable file means the default."""
 
-    try:
-        raw = json.loads(policy_path(root).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return DEFAULT_POLICY
-    if isinstance(raw, dict):
-        return normalize_policy(raw.get("policy"))
-    return DEFAULT_POLICY
+    return read_policy(root)[1]
 
 
 def policy_problem(root: Path | str) -> str:
@@ -114,27 +139,7 @@ def policy_problem(root: Path | str) -> str:
     ``trusted_lan`` would widen rules an operator had deliberately narrowed.
     """
 
-    path = policy_path(root)
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return ""
-    except OSError:
-        return "policy_unreadable"
-    try:
-        raw = json.loads(text)
-    except ValueError:
-        return "policy_unreadable"
-    if isinstance(raw, dict):
-        declared = raw.get("policy")
-        # A file that exists but names no usable mode is not "unset": reading
-        # it as the default would widen rules the operator had narrowed.
-        if (
-            isinstance(declared, str)
-            and normalize_policy(declared) == declared.strip().lower()
-        ):
-            return ""
-    return "policy_invalid"
+    return read_policy(root)[2]
 
 
 def is_configured(root: Path | str) -> bool:
