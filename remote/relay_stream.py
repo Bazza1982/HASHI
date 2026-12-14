@@ -132,6 +132,7 @@ class RelayStream:
         #: transmission may still draw one late INVALID_RELAY_SEQUENCE: that
         #: answer belongs to the window already repaired, not to a new fault.
         self._stale_refusals: set[int] = set()
+        self._replaying = False
         self._open_request_id: str | None = None
 
     # -- health ---------------------------------------------------------
@@ -188,6 +189,10 @@ class RelayStream:
         """Send one Base64 data frame and return its sequence number."""
         if self.state != STATE_OPEN or not self.stream_id:
             raise RelayStreamError("relay_stream_not_open", retryable=True)
+        if self._replaying:
+            # A refused batch is being replayed in order; a fresh frame
+            # here would land between it and the frames on the wire.
+            raise RelayStreamError("relay_replay_in_progress", retryable=True)
         if self._refused_sequence is not None:
             # The peer refused the last frame for backpressure and kept its
             # sequence usable: retry that frame before claiming a new number,
@@ -229,6 +234,26 @@ class RelayStream:
         return sequence
 
     async def retry_refused(self) -> int:
+        # Replay the refused frames in order. _replaying is held for the
+        # whole batch so a concurrent send cannot slip a fresh frame
+        # between them, and a failed write leaves the stream unusable
+        # instead of reporting a healthy relay that can no longer send.
+        self._replaying = True
+        try:
+            return await self._retry_refused_impl()
+        except RelayStreamError:
+            raise
+        except Exception as error:
+            self._refused.clear()
+            self._refused_sequence = None
+            self._stale_refusals.clear()
+            self.state = STATE_CLOSED
+            self._notify()
+            raise RelayStreamError("relay_stream_unavailable", retryable=True) from error
+        finally:
+            self._replaying = False
+
+    async def _retry_refused_impl(self) -> int:
         """Re-send the frame a backpressure refusal kept, original sequence.
 
         The peer refused the frame without consuming its number, so the same
