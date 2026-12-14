@@ -80,6 +80,13 @@ run that instance's Remote inside WSL.
   The platform protection policy's `service_targets` is an allowlist for
   protection, **not** evidence of the live process's service owner. Remote must
   not select an NSSM/SCM restart from that list.
+- On Windows, Remote reserves up to 90 seconds for the fixed task to stop the
+  previous process and confirm Core launch, plus two seconds for the controller
+  to return its receipt. If that window no longer fits in the 300-second
+  transaction, Remote rejects the restart before stopping the running instance.
+  The 15-second graceful exit wait counts time spent scanning processes.
+  An in-flight scan can finish after the deadline. Readiness verification
+  uses the remaining transaction time and still requires independent evidence.
 - Linux/WSL uses its local `bridge-u.sh --resume-last --api-gateway --force`
   controller in an independent session. Both OS launch paths close stdin and
   bind `BRIDGE_HOME`/`BRIDGE_CODE_ROOT` to the controlled root, discarding
