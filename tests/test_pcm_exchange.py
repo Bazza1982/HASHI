@@ -11,7 +11,13 @@ from pathlib import Path
 import pytest
 
 from orchestrator import pcm_exchange as ex
-from orchestrator.pcm import PCMDocument, atomic_write_pcm, canonical_agent_md, render_pcm_document
+from orchestrator.pcm import (
+    PCMDocument,
+    atomic_write_pcm,
+    canonical_agent_md,
+    load_pcm_document,
+    render_pcm_document,
+)
 
 WORKSPACE_PERSONA = "You are Angie, a careful HASHI agent."
 WORKSPACE_SYSTEM = "Speak plainly and never invent evidence."
@@ -45,16 +51,23 @@ def revision_of(workspace: Path) -> str:
 
 
 def test_export_then_import_round_trips_every_block():
-    document = ex.export_agent(str(make_workspace(Path(_tmp()))), agent="angie", instance="msi", exported_at="2026-01-01T00:00:00Z")
+    document = ex.export_agent(
+        str(make_workspace(Path(_tmp()))),
+        agent="angie",
+        instance="msi",
+        exported_at="2026-01-01T00:00:00Z",
+        include=["memory", "persona", "system"],
+    )
     text = ex.render_export(document)
     parsed = ex.parse_import(text, filename="hashi-pcm-export.json")
     assert parsed.origin == "hashi-json"
     roles = [(m["role"], m["content"]) for m in parsed.document["messages"]]
     assert ("system", WORKSPACE_PERSONA) in roles
     assert ("system", WORKSPACE_SYSTEM) in roles
-    assert ("system", WORKSPACE_MEMORY) in roles
+    # Long-term memory travels as background data, never as an instruction.
+    assert ("user", WORKSPACE_MEMORY) in roles
     kinds = [m["kind"] for m in parsed.document["message_metadata"]]
-    assert kinds == ["persona", "instructions", "memory"]
+    assert kinds == ["memory", "persona", "instructions"]
     assert ex.render_export(parsed.document) == text
 
 
@@ -70,7 +83,7 @@ def test_export_omits_the_derived_context_cache_and_keeps_utf8():
         agent="lanlan",
         exported_at="2026-01-01T00:00:00Z",
     )
-    assert [m["content"] for m in document["messages"]] == ["你是小兰 🌸", "日本語のメモ・emoji 🚀"]
+    assert [m["content"] for m in document["messages"]] == ["日本語のメモ・emoji 🚀", "你是小兰 🌸"]
     assert "derived cache" not in ex.render_export(document)
     assert "你是小兰 🌸" in ex.render_export(document)
 
@@ -197,7 +210,7 @@ def test_plan_blocks_external_instructions_by_default():
     plan = ex.build_plan(document, existing_memory="", origin="hashi-json")
     assert plan["counts"] == {"add": 1, "duplicate": 0, "conflict": 0, "blocked": 1}
     assert [a["text"] for a in plan["additions"]] == ["new fact"]
-    assert plan["items"][0]["reason"] == "external_instructions_not_applied"
+    assert plan["items"][1]["reason"] == "external_instructions_not_applied"
 
 
 def test_accepting_instructions_parks_them_as_memory_never_as_system_text():
@@ -398,3 +411,181 @@ def test_api_requires_authentication_and_known_agent():
     unknown = asyncio.run(PcmExchangeApi(_FakeRowsApi(workspace)).export(_FakeRequest("ghost")))
     assert unknown.status == 404
     assert json.loads(unknown.text)["error_code"] == "agent_not_found"
+
+
+# ------------------------------------------------- round 2: scope, privacy, confirmation
+
+
+def test_default_export_carries_the_users_knowledge_only():
+    workspace = make_workspace(Path(_tmp()))
+    (workspace / "memory").mkdir(exist_ok=True)
+    (workspace / "memory" / "memory_plus_notepad.md").write_text("- Notebook: the audit owner is Priya.\n", encoding="utf-8")
+    wiki = workspace / "memory" / "memory_plus_wiki"
+    wiki.mkdir()
+    (wiki / "budget.md").write_text("# Budget\nThe review is due in March.\n", encoding="utf-8")
+
+    document = ex.export_agent(str(workspace), agent="angie", exported_at="2026-01-01T00:00:00Z")
+
+    roles = {m["role"] for m in document["messages"]}
+    assert roles == {"user"}, "exported knowledge must never travel as a system instruction"
+    kinds = [m["kind"] for m in document["message_metadata"]]
+    assert kinds == ["memory", "notebook", "wiki"]
+    rendered = ex.render_export(document)
+    assert WORKSPACE_PERSONA not in rendered
+    assert WORKSPACE_SYSTEM not in rendered
+    assert "audit owner is Priya" in rendered
+    assert document["source"]["include"] == ["memory", "memory_plus"]
+
+
+def test_export_redacts_secret_shaped_text():
+    workspace = make_workspace(
+        Path(_tmp()),
+        memory="- key sk-abcdefghijklmnopqrstuvwx\n- password: hunter2hunter2\n- plain note",
+    )
+
+    document = ex.export_agent(str(workspace), agent="angie", exported_at="2026-01-01T00:00:00Z")
+
+    body = document["messages"][0]["content"]
+    assert "sk-abcdefghijklmnopqrstuvwx" not in body
+    assert "hunter2hunter2" not in body
+    assert "[redacted]" in body
+    assert "plain note" in body
+    assert document["source"]["redactions"] >= 2
+
+
+def test_include_rejects_an_unknown_block():
+    workspace = make_workspace(Path(_tmp()))
+    with pytest.raises(ex.PcmExchangeError) as caught:
+        ex.export_agent(str(workspace), agent="angie", include=["secrets"])
+    assert caught.value.code == "exchange_include_invalid"
+
+
+def test_preview_names_the_revision_and_import_needs_the_confirmation():
+    from orchestrator.pcm_exchange_api import PcmExchangeApi
+
+    workspace = make_workspace(Path(_tmp()))
+    api = PcmExchangeApi(_FakeRowsApi(workspace))
+    incoming = ex.render_export(ex.build_export({"memory": "The audit owner is Priya."}, agent="x"))
+
+    preview = asyncio.run(api.preview(_FakeRequest("angie", body={"content": incoming})))
+    plan = json.loads(preview.text)
+    assert plan["revision"] == revision_of(workspace)
+    assert plan["plan_token"]
+
+    refused = asyncio.run(
+        api.import_(_FakeRequest("angie", body={"content": incoming, "plan_token": plan["plan_token"]}))
+    )
+    assert refused.status == 400
+    assert json.loads(refused.text)["error_code"] == "exchange_confirmation_required"
+
+
+def test_a_two_line_note_imports_once():
+    workspace = make_workspace(Path(_tmp()))
+    incoming = ex.render_export(
+        ex.build_export({"memory": "- alpha note\n- beta note"}, agent="x", exported_at="")
+    )
+
+    first = ex.build_plan(ex.parse_import(incoming).document, existing_memory="", origin="hashi-json")
+    assert first["counts"]["add"] == 1
+    ex.apply_plan(
+        first,
+        workspace_dir=str(workspace),
+        expected_revision=revision_of(workspace),
+        origin="hashi-json",
+        plan_token=first["plan_token"],
+    )
+
+    memory = load_pcm_document(canonical_agent_md(workspace), workspace_dir=str(workspace)).memory
+    again = ex.build_plan(ex.parse_import(incoming).document, existing_memory=memory, origin="hashi-json")
+    assert again["counts"]["duplicate"] == 1
+    assert again["counts"]["add"] == 0
+    assert ex.apply_plan(
+        again,
+        workspace_dir=str(workspace),
+        expected_revision=revision_of(workspace),
+        origin="hashi-json",
+        plan_token=again["plan_token"],
+    )["applied"] == 0
+    assert memory.count("alpha note") == 1
+
+
+def test_first_import_creates_the_memory_block():
+    workspace = Path(_tmp()) / "ws"
+    workspace.mkdir()
+    atomic_write_pcm(
+        canonical_agent_md(workspace),
+        render_pcm_document(persona=WORKSPACE_PERSONA, system=WORKSPACE_SYSTEM, memory=""),
+    )
+    incoming = ex.build_export({"memory": "- first memory line"}, agent="x")
+    plan = ex.build_plan(incoming, existing_memory="", origin="hashi-json")
+
+    result = ex.apply_plan(
+        plan,
+        workspace_dir=str(workspace),
+        expected_revision=revision_of(workspace),
+        origin="hashi-json",
+        plan_token=plan["plan_token"],
+    )
+
+    assert result["applied"] == 1
+    document = load_pcm_document(canonical_agent_md(workspace), workspace_dir=str(workspace))
+    assert "first memory line" in document.memory
+
+
+def test_responses_input_is_accepted():
+    payload = {
+        "instructions": "be brief",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "I live in Sydney."}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Noted."}]},
+        ],
+    }
+
+    parsed = ex.parse_import(json.dumps(payload), filename="responses.json")
+
+    assert parsed.origin == "openai-responses"
+    texts = [m["content"] for m in parsed.document["messages"]]
+    assert "I live in Sydney." in texts
+    assert "Noted." in texts
+
+
+def test_a_zip_with_two_conversation_files_merges_both():
+    first = {"conversations": [{"title": "a", "messages": [{"role": "user", "content": "first conversation"}]}]}
+    second = {"conversations": [{"title": "b", "messages": [{"role": "user", "content": "second conversation"}]}]}
+
+    parsed = ex.parse_upload(
+        _zip({"a/conversations.json": json.dumps(first).encode(), "b/conversations.json": json.dumps(second).encode()}),
+        "export.zip",
+    )
+
+    texts = [m["content"] for m in parsed.document["messages"]]
+    assert "first conversation" in texts and "second conversation" in texts
+    assert parsed.origin.endswith("+merged")
+
+
+def test_a_zip_entry_that_cannot_be_read_is_reported():
+    payload = _zip({"a/broken.json": b"{not json", "b/conversations.json": json.dumps(
+        {"conversations": [{"title": "b", "messages": [{"role": "user", "content": "kept"}]}]}
+    ).encode()})
+
+    parsed = ex.parse_upload(payload, "export.zip")
+
+    assert [m["content"] for m in parsed.document["messages"]] == ["kept"]
+    assert any("broken.json" in note for note in parsed.notes)
+
+
+def test_api_refuses_a_target_the_operator_may_not_manage():
+    from orchestrator.pcm_exchange_api import PcmExchangeApi
+    from aiohttp import web
+
+    class Denied(_FakeRowsApi):
+        def _guard_agent_management_access(self, request, agent):
+            return web.json_response({"ok": False, "error": "agent not found"}, status=404)
+
+    workspace = make_workspace(Path(_tmp()))
+    api = PcmExchangeApi(Denied(workspace))
+
+    response = asyncio.run(api.export(_FakeRequest("angie")))
+
+    assert response.status == 404
+    assert json.loads(response.text) == {"ok": False, "error": "agent not found"}

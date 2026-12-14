@@ -56,6 +56,13 @@ class PcmExchangeApi:
             raise exchange._fail("agent_workspace_missing", "agent has no workspace", status=409)
         return row, workspace
 
+    def _guard(self, request, agent: str):
+        """Reuse the Backend API gate the PCM document routes already apply."""
+        checker = getattr(self.api, "_guard_agent_management_access", None)
+        if not callable(checker):
+            return None
+        return checker(request, agent)
+
     def _instance(self, request, body: dict | None = None) -> str:
         value = ""
         if body is not None:
@@ -93,8 +100,14 @@ class PcmExchangeApi:
             if self._owner(request) is None:
                 return web.json_response({"ok": False, "error": "not authenticated"}, status=401, headers=_HEADERS)
             agent = str(request.match_info.get("agent") or "")
+            denied = self._guard(request, agent)
+            if denied is not None:
+                return denied
             _, workspace = self._workspace(agent)
-            document = exchange.export_agent(workspace, agent=agent, instance=self._instance(request))
+            include = self._query_list(request, "include")
+            document = exchange.export_agent(
+                workspace, agent=agent, instance=self._instance(request), include=include
+            )
             text = exchange.render_export(document)
             if str(request.query.get("download") or "") in {"1", "true"}:
                 return web.Response(
@@ -112,11 +125,13 @@ class PcmExchangeApi:
             if self._owner(request) is None:
                 return web.json_response({"ok": False, "error": "not authenticated"}, status=401, headers=_HEADERS)
             agent = str(request.match_info.get("agent") or "")
+            denied = self._guard(request, agent)
+            if denied is not None:
+                return denied
             body = await self._body(request)
             _, workspace = self._workspace(agent)
             payload, filename = self._upload_bytes(body)
-            data, name = exchange.read_upload(payload, filename)
-            parsed = exchange.parse_import(data, filename=name)
+            parsed = exchange.parse_upload(payload, filename)
             current = self._current_memory(workspace)
             plan = exchange.build_plan(
                 parsed.document,
@@ -125,7 +140,10 @@ class PcmExchangeApi:
                 origin=parsed.origin,
             )
             plan["origin_notes"] = list(parsed.notes)
-            plan["filename"] = name
+            plan["filename"] = parsed.origin
+            # The preview names the revision it was computed against, so the
+            # confirmation cannot land on a different document.
+            plan["revision"] = self._current_revision(workspace)
             return web.json_response(plan, headers=_HEADERS)
         except exchange.PcmExchangeError as exc:
             return _error(exc)
@@ -135,11 +153,13 @@ class PcmExchangeApi:
             if self._owner(request) is None:
                 return web.json_response({"ok": False, "error": "not authenticated"}, status=401, headers=_HEADERS)
             agent = str(request.match_info.get("agent") or "")
+            denied = self._guard(request, agent)
+            if denied is not None:
+                return denied
             body = await self._body(request)
             _, workspace = self._workspace(agent)
             payload, filename = self._upload_bytes(body)
-            data, name = exchange.read_upload(payload, filename)
-            parsed = exchange.parse_import(data, filename=name)
+            parsed = exchange.parse_upload(payload, filename)
             current = self._current_memory(workspace)
             plan = exchange.build_plan(
                 parsed.document,
@@ -147,17 +167,53 @@ class PcmExchangeApi:
                 accept_instructions=bool(body.get("accept_instructions")),
                 origin=parsed.origin,
             )
+            expected = str(body.get("expected_revision") or "").strip()
+            plan_token = str(body.get("plan_token") or "").strip()
+            if not expected or not plan_token:
+                raise exchange._fail(
+                    "exchange_confirmation_required",
+                    "expected_revision and plan_token are required; preview the import first",
+                )
             result = exchange.apply_plan(
                 plan,
                 workspace_dir=workspace,
-                expected_revision=str(body.get("expected_revision") or ""),
+                expected_revision=expected,
                 origin=parsed.origin,
-                plan_token=body.get("plan_token"),
+                plan_token=plan_token,
             )
             result["origin"] = parsed.origin
             return web.json_response(result, headers=_HEADERS)
         except exchange.PcmExchangeError as exc:
             return _error(exc)
+
+    @staticmethod
+    def _query_list(request, name: str) -> list[str] | None:
+        """Read a repeatable query parameter from an aiohttp or plain mapping."""
+        query = getattr(request, "query", None)
+        if query is None:
+            return None
+        getter = getattr(query, "getall", None)
+        if callable(getter):
+            try:
+                values = getter(name, None)
+            except TypeError:
+                values = getter(name) if name in query else None
+            return list(values) if values else None
+        raw = query.get(name) if hasattr(query, "get") else None
+        if isinstance(raw, str):
+            return [raw] if raw.strip() else None
+        if isinstance(raw, (list, tuple)) and raw:
+            return [str(item) for item in raw]
+        return None
+
+    @staticmethod
+    def _current_revision(workspace: str) -> str:
+        from orchestrator.agent_pcm_edit import read_agent_pcm
+
+        try:
+            return str(read_agent_pcm(workspace).get("revision") or "")
+        except Exception:
+            return ""
 
     @staticmethod
     def _current_memory(workspace: str) -> str:

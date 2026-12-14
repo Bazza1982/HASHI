@@ -28,6 +28,7 @@ import io
 import json
 import re
 import zipfile
+from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
@@ -39,6 +40,51 @@ SUPPORTED_MAJOR = 1
 #: Blocks carried by the exchange document. ``hcc`` is a derived context cache
 #: and is never exported.
 EXPORTABLE_BLOCKS = ("persona", "system", "memory")
+
+#: The PRD default: an ordinary export carries the user's own portable knowledge
+#: (long-term memory plus the Memory+ notebook and wiki).  Persona and system
+#: instructions are authority-bearing, so they travel only when a caller names
+#: them explicitly through ``include``.
+DEFAULT_EXPORT_BLOCKS = ("memory", "memory_plus")
+INCLUDE_ALIASES = {"persona": "persona", "sys": "system", "system": "system",
+                   "memory": "memory", "memory_plus": "memory_plus",
+                   "notebook": "memory_plus", "wiki": "memory_plus"}
+
+MEMORY_PLUS_NOTEBOOK = "memory/memory_plus_notepad.md"
+MEMORY_PLUS_WIKI = "memory/memory_plus_wiki"
+
+#: Long-term memory and the Memory+ pages travel as *background data*: they are
+#: user-role messages so that reading ``messages[]`` straight through an OpenAI
+#: client never turns them into system instructions.
+_BLOCK_ORDER = ("memory", "notebook", "wiki", "persona", "system")
+_BLOCK_ROLE = {"memory": "user", "notebook": "user", "wiki": "user",
+               "persona": "system", "system": "system"}
+_BLOCK_KIND = {"memory": "memory", "notebook": "notebook", "wiki": "wiki",
+               "persona": "persona", "system": "instructions"}
+
+#: Credential-shaped text never leaves the machine, even when an operator asks
+#: for a full export: an exchange file is meant to be copied around by hand.
+SENSITIVE_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}"),
+    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|secret|password)\b\s*[:=]\s*\S{8,}"),
+)
+REDACTION = "[redacted]"
+
+
+def redact_sensitive(text: str) -> tuple[str, int]:
+    """Drop credential-shaped strings and report how many were removed."""
+    if not text:
+        return "", 0
+    removed = 0
+    out = str(text)
+    for pattern in SENSITIVE_PATTERNS:
+        out, hits = pattern.subn(REDACTION, out)
+        removed += int(hits)
+    return out, removed
 
 ROLE_ALIASES = {
     "system": "system",
@@ -115,17 +161,17 @@ def build_export(
     source_kind: str = "hashi-pcm-agent",
     exported_at: str | None = None,
     generator: str = "HASHI PCM Exchange v1.0",
+    redactions: int = 0,
 ) -> dict[str, Any]:
     """Build one exchange document from PCM block bodies (no file access)."""
     messages: list[dict[str, Any]] = []
     metadata: list[dict[str, Any]] = []
-    kinds = {"persona": "persona", "system": "instructions", "memory": "memory"}
-    for block in EXPORTABLE_BLOCKS:
+    for block in _BLOCK_ORDER:
         body = str(blocks.get(block) or "").strip()
         if not body:
             continue
-        messages.append({"role": "system", "content": body})
-        metadata.append({"kind": kinds[block], "block": block})
+        messages.append({"role": _BLOCK_ROLE[block], "content": body})
+        metadata.append({"kind": _BLOCK_KIND[block], "block": block})
     return {
         "format": FORMAT,
         "version": VERSION,
@@ -134,11 +180,58 @@ def build_export(
             "agent": str(agent or ""),
             "instance": str(instance or ""),
             "generator": generator,
+            "redactions": int(redactions),
         },
         "exported_at": exported_at or _now(),
         "messages": messages,
         "message_metadata": metadata,
     }
+
+
+def normalise_include(include: Iterable[str] | None) -> tuple[str, ...]:
+    """Map a caller's ``include`` list onto the blocks an export may carry."""
+    if include is None:
+        return DEFAULT_EXPORT_BLOCKS
+    wanted: list[str] = []
+    for raw in include:
+        name = INCLUDE_ALIASES.get(str(raw or "").strip().lower())
+        if name is None:
+            raise _fail("exchange_include_invalid", f"include has an unknown block: {raw}")
+        if name not in wanted:
+            wanted.append(name)
+    return tuple(wanted)
+
+
+def _memory_plus_bodies(workspace_dir: str) -> dict[str, str]:
+    """Read the Memory+ notebook and wiki pages the PRD calls default knowledge."""
+    root = Path(workspace_dir)
+    out: dict[str, str] = {}
+    try:
+        if (root / MEMORY_PLUS_NOTEBOOK).is_file():
+            text = (root / MEMORY_PLUS_NOTEBOOK).read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                out["notebook"] = text
+    except OSError:
+        pass
+    pages: list[str] = []
+    try:
+        wiki = root / MEMORY_PLUS_WIKI
+        if wiki.is_dir():
+            for path in sorted(wiki.rglob("*.md")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(wiki).as_posix()
+                if relative.startswith("_forget_restored/"):
+                    # Forgotten pages are restored archives, never live memory.
+                    continue
+                body = path.read_text(encoding="utf-8", errors="replace").strip()
+                if body:
+                    pages.append(f"### {relative}\n{body}")
+    except OSError:
+        pass
+    if pages:
+        out["wiki"] = "\n\n".join(pages)
+    return out
 
 
 def export_agent(
@@ -147,19 +240,43 @@ def export_agent(
     agent: str,
     instance: str = "",
     exported_at: str | None = None,
+    include: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Read the canonical ``agent.md`` and return the exchange document."""
+    """Read the canonical ``agent.md`` and return the exchange document.
+
+    The default scope is the user's portable knowledge only.  ``persona`` or
+    ``system`` must be named explicitly, and every body is passed through
+    :func:`redact_sensitive` so credentials never reach the file.
+    """
     from orchestrator.pcm import canonical_agent_md, load_pcm_document
 
+    wanted = normalise_include(include)
     path = canonical_agent_md(workspace_dir)
     document = load_pcm_document(path, workspace_dir=workspace_dir)
-    blocks = {
-        "persona": document.persona,
-        "system": document.system,
-        "memory": document.memory,
-    }
-    export = build_export(blocks, agent=agent, instance=instance, exported_at=exported_at)
+    blocks: dict[str, str] = {}
+    redactions = 0
+    if "memory" in wanted:
+        body, hits = redact_sensitive(document.memory)
+        blocks["memory"] = body
+        redactions += hits
+    if "memory_plus" in wanted:
+        for block, body in _memory_plus_bodies(workspace_dir).items():
+            cleaned, hits = redact_sensitive(body)
+            blocks[block] = cleaned
+            redactions += hits
+    if "persona" in wanted:
+        body, hits = redact_sensitive(document.persona)
+        blocks["persona"] = body
+        redactions += hits
+    if "system" in wanted:
+        body, hits = redact_sensitive(document.system)
+        blocks["system"] = body
+        redactions += hits
+    export = build_export(
+        blocks, agent=agent, instance=instance, exported_at=exported_at, redactions=redactions
+    )
     export["source"]["pcm_sha256"] = document.content_sha256
+    export["source"]["include"] = list(wanted)
     return export
 
 
@@ -375,6 +492,45 @@ def _from_chatgpt(payload: Any) -> dict[str, Any]:
     )
 
 
+def _from_responses(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Flatten an OpenAI Responses ``input[]`` payload into chat messages."""
+    items = payload.get("input")
+    if not isinstance(items, list):
+        raise _fail("exchange_format_invalid", "input must be a list")
+    messages: list[dict[str, Any]] = []
+    instructions = payload.get("instructions")
+    if isinstance(instructions, str) and instructions.strip():
+        messages.append({"role": "system", "content": instructions})
+    for index, item in enumerate(items):
+        if isinstance(item, str):
+            messages.append({"role": "user", "content": item})
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        role = str(item.get("role") or "user").strip().lower()
+        role = ROLE_ALIASES.get(role, "user")
+        content = item.get("content")
+        if content is None and isinstance(item.get("text"), str):
+            content = item["text"]
+        if content is None:
+            continue
+        text = _message_text(content, index)
+        if text.strip():
+            messages.append({"role": role, "content": text})
+    if not messages:
+        raise _fail("exchange_format_invalid", "the Responses payload has no messages")
+    return validate_document(
+        {
+            "format": FORMAT,
+            "version": VERSION,
+            "source": {"kind": "openai-responses"},
+            "exported_at": "",
+            "messages": messages,
+            "message_metadata": [{"kind": "transcript"} for _ in messages],
+        }
+    )
+
+
 def _from_text(text: str, *, origin: str) -> dict[str, Any]:
     """Split a pasted transcript on role labels; anything else is one user turn."""
     messages: list[dict[str, Any]] = []
@@ -439,6 +595,12 @@ def parse_import(data: bytes | str, *, filename: str = "") -> ParsedImport:
             return ParsedImport("hashi-json", validate_document(payload), notes)
         if isinstance(payload, Mapping) and isinstance(payload.get("messages"), list):
             return ParsedImport("openai-messages", _from_openai(payload), ["imported as an OpenAI messages payload"])
+        if isinstance(payload, Mapping) and isinstance(payload.get("input"), list):
+            return ParsedImport(
+                "openai-responses",
+                _from_responses(payload),
+                ["imported as an OpenAI Responses input payload"],
+            )
         if isinstance(payload, list) or (isinstance(payload, Mapping) and "conversations" in payload):
             return ParsedImport("chatgpt-export", _from_chatgpt(payload), ["imported as a ChatGPT conversations export"])
         raise _fail("exchange_format_invalid", "JSON upload is not a HASHI, OpenAI, or ChatGPT export")
@@ -454,12 +616,12 @@ def parse_import(data: bytes | str, *, filename: str = "") -> ParsedImport:
 # ------------------------------------------------------------------- archive read
 
 
-def read_upload(data: bytes, filename: str = "") -> tuple[bytes, str]:
-    """Accept plain files and ZIP archives, rejecting traversal and zip bombs."""
+def read_upload_entries(data: bytes, filename: str = "") -> list[tuple[bytes, str]]:
+    """Return every importable payload in an upload (one, or many for a ZIP)."""
     if len(data) > MAX_UPLOAD_BYTES:
         raise _fail("exchange_upload_too_large", f"upload exceeds {MAX_UPLOAD_BYTES} bytes", status=413)
     if not (data[:2] == b"PK" or filename.lower().endswith(".zip")):
-        return data, filename
+        return [(data, filename)]
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
@@ -481,14 +643,19 @@ def read_upload(data: bytes, filename: str = "") -> tuple[bytes, str]:
             names.append(name)
         if sum(info.file_size for info in infos) > MAX_ARCHIVE_UNCOMPRESSED:
             raise _fail("exchange_archive_invalid", "the ZIP archive expands too far", status=413)
-        wanted = next((n for n in names if n.lower().endswith(("conversations.json", "export.json", ".json", ".md", ".txt"))), None)
-        if wanted is None:
+        wanted = [n for n in names if n.lower().endswith(("conversations.json", "export.json", ".json", ".md", ".txt"))]
+        if not wanted:
             raise _fail("exchange_archive_invalid", "the archive has no importable file")
-        with archive.open(wanted) as handle:
-            payload = handle.read(MAX_ARCHIVE_UNCOMPRESSED + 1)
-        if len(payload) > MAX_ARCHIVE_UNCOMPRESSED:
-            raise _fail("exchange_archive_invalid", "archive entry is too large", status=413)
-        return payload, wanted
+        entries: list[tuple[bytes, str]] = []
+        for name in wanted:
+            with archive.open(name) as handle:
+                payload = handle.read(MAX_ARCHIVE_UNCOMPRESSED + 1)
+            if len(payload) > MAX_ARCHIVE_UNCOMPRESSED:
+                raise _fail("exchange_archive_invalid", "archive entry is too large", status=413)
+            entries.append((payload, name))
+        # Hand every importable entry back so a multi-volume export is not
+        # silently reduced to its first file.
+        return entries
 
 
 # ------------------------------------------------------------------ plan and apply
@@ -535,6 +702,8 @@ def build_plan(
         meta = document["message_metadata"][index]
         text = message["content"]
         norm = normalise_text(text)
+        lines = [normalise_text(line.lstrip("-* \t")) for line in text.splitlines()]
+        lines = [line for line in lines if line]
         entry = _digest(text)
         item = {
             "index": index,
@@ -548,12 +717,15 @@ def build_plan(
             item["action"] = "blocked"
             item["reason"] = "external_instructions_not_applied"
             counts["blocked"] += 1
-        elif norm in seen:
+        elif norm in seen or (lines and all(line in seen for line in lines)):
+            # A note that already landed line by line is the same note: a second
+            # import of a multi-line paste must not append it again.
             item["action"] = "duplicate"
             item["reason"] = "already_in_memory"
             counts["duplicate"] += 1
         else:
             seen.add(norm)
+            seen.update(lines)
             item["action"] = "add"
             counts["add"] += 1
             additions.append(
@@ -634,11 +806,14 @@ def apply_plan(
     text = str(current.get("content") or "")
     span = pcm_block_body_span(text, "memory")
     if span is None:
-        raise _fail("pcm_block_missing", "agent.md has no memory block to import into", status=409)
-    start, end = span
-    existing_body = text[start:end].rstrip()
-    merged_body = (existing_body + "\n\n" + body).strip() + "\n"
-    merged = text[:start] + merged_body + text[end:]
+        # A legal agent.md may carry persona and sys only; the first import then
+        # creates the memory block instead of refusing to write anything.
+        merged = text.rstrip("\n") + "\n\n[memory]\n" + body.rstrip("\n") + "\n[memory_end]\n"
+    else:
+        start, end = span
+        existing_body = text[start:end].rstrip()
+        merged_body = (existing_body + "\n\n" + body).strip() + "\n"
+        merged = text[:start] + merged_body + text[end:]
     result = replace_agent_pcm(workspace_dir, str(current.get("revision")), merged)
     return {
         "ok": True,
@@ -647,3 +822,54 @@ def apply_plan(
         "blocked": int((plan.get("counts") or {}).get("blocked") or 0),
         "revision": str(result.get("revision")),
     }
+
+
+def read_upload(data: bytes, filename: str = "") -> tuple[bytes, str]:
+    """Return the single payload of an upload; the first entry of a ZIP."""
+    entries = read_upload_entries(data, filename)
+    return entries[0]
+
+
+def _merge_documents(documents: list[dict[str, Any]], *, origin: str) -> dict[str, Any]:
+    """Concatenate parsed payloads, keeping every message next to its metadata."""
+    messages: list[dict[str, Any]] = []
+    metadata: list[dict[str, Any]] = []
+    for document in documents:
+        messages.extend(document["messages"])
+        metadata.extend(document["message_metadata"])
+    return validate_document(
+        {
+            "format": FORMAT,
+            "version": VERSION,
+            "source": {"kind": "archive-merge", "origin": origin},
+            "exported_at": "",
+            "messages": messages,
+            "message_metadata": metadata,
+        }
+    )
+
+
+def parse_upload(data: bytes, filename: str = "") -> ParsedImport:
+    """Parse an upload, merging every importable entry of an archive."""
+    entries = read_upload_entries(data, filename)
+    notes: list[str] = []
+    documents: list[dict[str, Any]] = []
+    origins: list[str] = []
+    names: list[str] = []
+    for payload, name in entries:
+        try:
+            parsed = parse_import(payload, filename=name)
+        except PcmExchangeError as exc:
+            # A sub-file that cannot be read has to be named, not dropped.
+            notes.append(f"skipped archive entry {name}: {exc.code}")
+            continue
+        documents.append(parsed.document)
+        origins.append(parsed.origin)
+        names.append(name)
+        notes.extend(parsed.notes)
+    if not documents:
+        raise _fail("exchange_archive_invalid", "the archive has no importable file")
+    if len(documents) == 1:
+        return ParsedImport(origins[0], documents[0], notes)
+    notes.append("merged " + ", ".join(names))
+    return ParsedImport(origins[0] + "+merged", _merge_documents(documents, origin=origins[0]), notes)
