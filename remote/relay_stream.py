@@ -128,6 +128,10 @@ class RelayStream:
         #: acknowledged must never be replayed, or the peer reports an
         #: out-of-order sequence and drops the stream.
         self._refused: set[int] = set()
+        #: Frames replayed while a backpressure window was open. Their earlier
+        #: transmission may still draw one late INVALID_RELAY_SEQUENCE: that
+        #: answer belongs to the window already repaired, not to a new fault.
+        self._stale_refusals: set[int] = set()
         self._open_request_id: str | None = None
 
     # -- health ---------------------------------------------------------
@@ -143,6 +147,7 @@ class RelayStream:
     def _forget_refusal(self, sequence: int) -> None:
         """Drop a refused sequence once the peer has it, or never will."""
         self._refused.discard(sequence)
+        self._stale_refusals.discard(sequence)
         self._refused_sequence = min(self._refused) if self._refused else None
 
     def route_sample(self) -> str:
@@ -166,6 +171,7 @@ class RelayStream:
         self._inbound.clear()
         self._refused_sequence = None
         self._refused.clear()
+        self._stale_refusals.clear()
         self.stream_id = None
         self._open_request_id = str(request_id)
         self.state = STATE_OPENING
@@ -243,6 +249,10 @@ class RelayStream:
             raise RelayStreamError("relay_stream_nothing_refused", retryable=True)
         self._refused_sequence = None
         self._refused.clear()
+        # Every frame replayed behind the refused one may still draw one late
+        # INVALID_RELAY_SEQUENCE for the copy that was in flight before the
+        # window opened. Record them so that answer is consumed, not fatal.
+        self._stale_refusals.update(n for n in self._pending if n > sequence)
         # Hand the refused frame over first, then everything already in flight
         # behind it: the peer refuses out-of-order data, so a later frame only
         # lands after the one it is still waiting for has gone out.
@@ -268,6 +278,7 @@ class RelayStream:
         self._open_request_id = None
         self._refused_sequence = None
         self._refused.clear()
+        self._stale_refusals.clear()
         if was_open:
             try:
                 await self._send(
@@ -402,6 +413,20 @@ class RelayStream:
                 raise RelayStreamError(
                     relay_route.REASON_RELAY_BACKLOG, retryable=True
                 )
+            if (
+                code == CODE_INVALID_SEQUENCE
+                and isinstance(sequence, int)
+                and sequence in self._stale_refusals
+            ):
+                # Already replayed after the refusal that overtook it: the
+                # peer is answering the older copy. Swallow one report; a
+                # second one is a real fault.
+                self._stale_refusals.discard(sequence)
+                return {
+                    "action": "ignored",
+                    "code": code,
+                    "sequence": sequence,
+                }
             self.state = STATE_CLOSED
             self._notify()
             raise RelayStreamError(code)
