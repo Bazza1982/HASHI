@@ -126,7 +126,7 @@ def test_observe_carries_the_picture_the_open_page_took(tmp_path: Path):
     assert len(calls) == 1
     assert calls[0]["path"] == f"/api/v1/blackboards/{board['blackboard_id']}/capture"
     assert calls[0]["body"] == {"instance": BOARD_INSTANCE}
-    assert calls[0]["token"] == TOKEN
+    assert calls[0]["token"] is None  # the capture route is not token-gated
 
 
 def test_a_board_nobody_is_showing_answers_with_the_reason(tmp_path: Path):
@@ -436,11 +436,10 @@ def test_a_lan_front_end_address_never_receives_the_admin_token(tmp_path: Path):
 def test_a_redirect_never_carries_the_admin_token_off_the_loopback_endpoint(
     tmp_path: Path,
 ):
-    """urllib's default handler replays the headers at whatever a 3xx names.
+    """urllib's default handler replays the request at whatever a 3xx names.
 
-    The capture request carries the admin token, and the endpoint check only
-    vouches for the first hop. A loopback answer that redirects elsewhere must
-    therefore be refused outright, not followed with the credential.
+    The endpoint check only vouches for the first hop. A loopback answer that
+    redirects elsewhere must therefore be refused outright, not followed.
     """
     board = _board(tmp_path)
     sink_calls: list = []

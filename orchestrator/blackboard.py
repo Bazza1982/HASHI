@@ -1368,8 +1368,7 @@ def _is_loopback_frontend_url(base_url: str) -> bool:
     """True when ``base_url`` addresses this machine's loopback interface.
 
     The capture route is served by the local Workbench front-end: its origin
-    guard rejects LAN-addressed requests, and the admin token must never be
-    sent anywhere else.
+    guard rejects LAN-addressed requests, so nothing else is ever asked.
     """
     import urllib.parse
 
@@ -1380,8 +1379,8 @@ def _is_loopback_frontend_url(base_url: str) -> bool:
     return host in _LOOPBACK_FRONTEND_HOSTS
 
 
-def _workbench_endpoint(home: Path) -> tuple[str, str]:
-    """(base_url, admin_token) of the Workbench front-end serving this instance.
+def _workbench_endpoint(home: Path) -> str:
+    """base_url of the Workbench front-end serving this instance.
 
     The capture route lives on the Workbench Node service, not on this Backend
     API: the registry's ``workbench`` entry is the Backend API, so aiming a
@@ -1413,22 +1412,13 @@ def _workbench_endpoint(home: Path) -> tuple[str, str]:
             ).strip()
         except Exception:
             base_url = ""
-    token = ""
-    try:
-        secrets = json.loads(
-            (Path(home) / "secrets.json").read_text(encoding="utf-8-sig")
-        )
-        token = str(secrets.get("workbench_admin_token") or "").strip()
-    except Exception:
-        token = ""
     from orchestrator.config import normalize_workbench_frontend_url
 
     url = normalize_workbench_frontend_url(base_url)
     if not url or not _is_loopback_frontend_url(url):
-        # The Workbench origin guard refuses LAN-addressed requests, and
-        # the admin token must not travel to an address we did not expect.
-        return "", ""
-    return url, token
+        # The Workbench origin guard refuses LAN-addressed requests.
+        return ""
+    return url
 
 
 def _capture_picture(
@@ -1443,7 +1433,7 @@ def _capture_picture(
     import urllib.request
 
     class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
-        """A 3xx would replay the admin token at a host nobody verified."""
+        """A 3xx would replay the request at a host nobody verified."""
 
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
@@ -1451,13 +1441,13 @@ def _capture_picture(
     opener = urllib.request.build_opener(_RefuseRedirect)
 
     try:
-        base_url, token = _workbench_endpoint(home)
+        base_url = _workbench_endpoint(home)
         if not base_url:
             return None, "workbench_unavailable"
         body = json.dumps({"instance": str(record.get("instance") or "")}).encode("utf-8")
+        # The Workbench capture route is not gated on an admin token, so the
+        # request carries none: a redirect would have nothing to leak.
         headers = {"Content-Type": "application/json"}
-        if token:
-            headers["X-Workbench-Token"] = token
         request = urllib.request.Request(
             f"{base_url}/api/v1/blackboards/{record['blackboard_id']}/capture",
             data=body,
