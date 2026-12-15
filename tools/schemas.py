@@ -263,7 +263,7 @@ TOOL_SCHEMAS = [
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum lines to return (default 500).",
+                        "description": "Maximum lines to return (default 800).",
                     },
                     "char_offset": {
                         "type": "integer",
