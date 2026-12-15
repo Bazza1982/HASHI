@@ -2151,12 +2151,7 @@ DEFAULT_WORKING_CONTEXT_TARGET_TOKENS = 300_000
 # context in a responsive band while leaving cloud models untouched.
 DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS = 96_000
 LOCAL_MAX_TOOL_LOOPS = 150
-LOCAL_SHELL_STREAK_NUDGE_THRESHOLD = 6
-LOCAL_READ_STREAK_NUDGE_THRESHOLD = 15
-_LOCAL_EDIT_TOOL_NAMES = frozenset({"text_replace", "file_write", "file_manage"})
-_LOCAL_READ_TOOL_NAMES = frozenset(
-    {"file_read", "file_search", "code_search", "file_list", "log_query"}
-)
+LOCAL_PERIODIC_SELF_CHECK_INTERVAL = 30
 _DEFAULT_CLOUD_CONTEXT_WINDOW_TOKENS = 128_000
 _DEFAULT_LOCAL_CONTEXT_WINDOW_TOKENS = 32_768
 _HIGH_WATERMARK_RATIO = 0.85
@@ -5882,8 +5877,6 @@ class OpenRouterAdapter(BaseBackend):
                 else "none"
             )
             is_local_context_adapter = self._is_local_context_adapter()
-            local_shell_streak = 0
-            local_read_streak = 0
             local_loop_limit_reached = False
             for loop_idx in count():
                 provider_call_retry_count = 0
@@ -6845,24 +6838,8 @@ class OpenRouterAdapter(BaseBackend):
                     loop_idx=loop_idx,
                 )
                 if is_local_context_adapter:
-                    round_tool_names = {
-                        str((call.get("function") or {}).get("name") or "")
-                        for call in result.tool_calls
-                        if isinstance(call, Mapping)
-                    }
-                    if round_tool_names & _LOCAL_EDIT_TOOL_NAMES:
-                        local_shell_streak = 0
-                        local_read_streak = 0
-                    elif round_tool_names == {"shell"}:
-                        local_shell_streak += 1
-                        local_read_streak = 0
-                    elif round_tool_names and round_tool_names <= _LOCAL_READ_TOOL_NAMES:
-                        local_shell_streak = 0
-                        local_read_streak += 1
-                    else:
-                        local_shell_streak = 0
-                        local_read_streak = 0
-                    if loop_idx + 1 >= LOCAL_MAX_TOOL_LOOPS:
+                    completed_rounds = loop_idx + 1
+                    if completed_rounds >= LOCAL_MAX_TOOL_LOOPS:
                         local_loop_limit_reached = True
                         messages.append(
                             {
@@ -6877,35 +6854,22 @@ class OpenRouterAdapter(BaseBackend):
                         )
                         self.logger.warning(
                             "Local model tool-loop limit reached (%d rounds) for request_id=%s; closing tools for wrap-up.",
-                            loop_idx + 1,
+                            completed_rounds,
                             request_id,
                         )
-                    elif local_shell_streak >= LOCAL_SHELL_STREAK_NUDGE_THRESHOLD:
-                        local_shell_streak = 0
+                    elif (
+                        LOCAL_PERIODIC_SELF_CHECK_INTERVAL > 0
+                        and completed_rounds % LOCAL_PERIODIC_SELF_CHECK_INTERVAL == 0
+                    ):
                         messages.append(
                             {
                                 "role": "user",
                                 "content": (
-                                    "[Runtime guard] You have run "
-                                    f"{LOCAL_SHELL_STREAK_NUDGE_THRESHOLD} consecutive shell "
-                                    "commands without editing any file. Pause, re-read the "
-                                    "exact failing code lines, identify the root cause, and "
-                                    "make a targeted edit—or stop and report the exact blocker."
-                                ),
-                            }
-                        )
-                    elif local_read_streak >= LOCAL_READ_STREAK_NUDGE_THRESHOLD:
-                        local_read_streak = 0
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    "[Runtime guard] You have completed "
-                                    f"{LOCAL_READ_STREAK_NUDGE_THRESHOLD} consecutive "
-                                    "inspection rounds. Avoid redundant reads. If editing "
-                                    "is requested and authorized, proceed with the smallest "
-                                    "targeted change. Otherwise continue the necessary "
-                                    "review or report your findings."
+                                    f"[Runtime guard] {completed_rounds}/{LOCAL_MAX_TOOL_LOOPS} tool rounds used. "
+                                    "Pause. What new evidence have you obtained? If you are repeating "
+                                    "experiments without narrowing the cause, stop creating probes. "
+                                    "Re-read the original failing code and its surrounding control flow. "
+                                    "Choose the simplest next step consistent with the user's request."
                                 ),
                             }
                         )

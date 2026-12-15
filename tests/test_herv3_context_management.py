@@ -1423,13 +1423,13 @@ async def test_local_tool_loop_limit_refuses_tool_dispatch_on_wrapup_round(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_local_read_streak_nudge_and_150_turn_budget(tmp_path, monkeypatch):
+async def test_local_periodic_self_check_nudge_and_150_turn_budget(tmp_path, monkeypatch):
     import adapters.openrouter_api as or_mod
     from adapters.openrouter_api import _APIResult
 
     assert or_mod.LOCAL_MAX_TOOL_LOOPS == 150
-    assert or_mod.LOCAL_READ_STREAK_NUDGE_THRESHOLD == 15
-    monkeypatch.setattr(or_mod, "LOCAL_READ_STREAK_NUDGE_THRESHOLD", 2)
+    assert or_mod.LOCAL_PERIODIC_SELF_CHECK_INTERVAL == 30
+    monkeypatch.setattr(or_mod, "LOCAL_PERIODIC_SELF_CHECK_INTERVAL", 2)
 
     hli = HLIAdapter(
         AgentConfig(
@@ -1456,43 +1456,22 @@ async def test_local_read_streak_nudge_and_150_turn_budget(tmp_path, monkeypatch
     hli.tool_registry = _FakeTools()
     hli.client = object()
     seen_messages: list[list[dict]] = []
+    # Alternating tool types (file_read, shell, text_replace, shell) must NOT bypass
+    # the periodic self-check nudge.
+    round_tools = ("file_read", "shell", "text_replace", "shell")
 
     async def fake_call_api(payload, *args, **kwargs):
         seen_messages.append([dict(m) for m in payload.get("messages") or []])
         call_no = len(seen_messages)
-        if call_no == 1:
+        if call_no <= len(round_tools):
+            tool_name = round_tools[call_no - 1]
             return _APIResult(
                 text="",
                 tool_calls=[
                     {
-                        "id": "rd_1",
+                        "id": f"tc_{call_no}",
                         "type": "function",
-                        "function": {"name": "file_read", "arguments": "{}"},
-                    }
-                ],
-                finish_reason="tool_calls",
-            )
-        if call_no == 2:
-            # A shell round must reset local_read_streak (not trigger read nudge).
-            return _APIResult(
-                text="",
-                tool_calls=[
-                    {
-                        "id": "sh_2",
-                        "type": "function",
-                        "function": {"name": "shell", "arguments": "{}"},
-                    }
-                ],
-                finish_reason="tool_calls",
-            )
-        if call_no in (3, 4):
-            return _APIResult(
-                text="",
-                tool_calls=[
-                    {
-                        "id": f"rd_{call_no}",
-                        "type": "function",
-                        "function": {"name": "file_read", "arguments": "{}"},
+                        "function": {"name": tool_name, "arguments": "{}"},
                     }
                 ],
                 finish_reason="tool_calls",
@@ -1501,27 +1480,34 @@ async def test_local_read_streak_nudge_and_150_turn_budget(tmp_path, monkeypatch
 
     async def fake_run_tools(tool_calls, messages, on_stream_event=None, **kwargs):
         for tc in tool_calls:
-            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": "file content"})
+            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": "ok"})
         return []
 
     monkeypatch.setattr(hli, "_call_api_once", fake_call_api)
     monkeypatch.setattr(hli, "_run_tool_calls", fake_run_tools)
 
-    resp = await hli.generate_response(prompt="Inspect then edit", request_id="req-read-nudge")
+    resp = await hli.generate_response(prompt="Debug failing test", request_id="req-periodic-nudge")
     assert resp.is_success is True
     assert len(seen_messages) == 5
-    # After call 2 (file_read then shell), no read nudge should be present.
+    # After round 1: no self-check yet.
     assert not any(
-        m.get("role") == "user" and "consecutive inspection rounds" in str(m.get("content", ""))
-        for m in seen_messages[2]
+        m.get("role") == "user" and "What new evidence have you obtained?" in str(m.get("content", ""))
+        for m in seen_messages[1]
     )
-    # After calls 3 & 4 (two consecutive file_read rounds), read nudge is injected once.
-    nudge_msgs = [
-        m["content"] for m in seen_messages[4]
-        if m.get("role") == "user" and "consecutive inspection rounds" in str(m.get("content", ""))
+    # After round 2 (file_read + shell): first periodic self-check injected.
+    nudge_after_2 = [
+        m["content"] for m in seen_messages[2]
+        if m.get("role") == "user" and "What new evidence have you obtained?" in str(m.get("content", ""))
     ]
-    assert len(nudge_msgs) == 1
-    assert "If editing is requested and authorized" in nudge_msgs[0]
+    assert len(nudge_after_2) == 1
+    assert "2/150 tool rounds used." in nudge_after_2[0]
+    # After round 4 (text_replace + shell): second periodic self-check injected.
+    nudge_after_4 = [
+        m["content"] for m in seen_messages[4]
+        if m.get("role") == "user" and "What new evidence have you obtained?" in str(m.get("content", ""))
+    ]
+    assert len(nudge_after_4) == 2
+    assert "4/150 tool rounds used." in nudge_after_4[1]
 
 
 @pytest.mark.asyncio
