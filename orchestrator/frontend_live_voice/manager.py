@@ -3163,9 +3163,11 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                     raise
                 return client_ws
             finally:
-                if upstream is not None:
+                # attach_media() returns a WebSocket client, not an aiohttp
+                # ClientSession: use the documented .closed/.close() API.
+                if upstream is not None and not upstream.closed:
                     with suppress(Exception):
-                        await upstream.aclose()
+                        await upstream.close()
                 if prepared and not client_ws.closed:
                     with suppress(Exception):
                         await client_ws.close()

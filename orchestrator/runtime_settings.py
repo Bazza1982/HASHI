@@ -16,6 +16,7 @@ before anything touches disk.
 from __future__ import annotations
 
 import os
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ ERR_UNKNOWN_KEY = "settings_unknown_key"
 ERR_VALUE_INVALID = "settings_value_invalid"
 ERR_CONSTRAINT_VIOLATION = "settings_constraint_violation"
 ERR_REVISION_CONFLICT = "settings_revision_conflict"
+ERR_REVISION_INVALID = "settings_revision_invalid"
 
 
 @dataclass(frozen=True)
@@ -74,7 +76,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {spec.key: spec for spec in (
         "call.opening_timeout_s", float, 45.0, 5.0, 120.0, "s", "call",
         "Call opening timeout", "呼叫开场白超时",
         "Timeout for generating the audible call opening greeting.",
-        "生成呼叫开场白的超时。",
+        "生成呼叫开场白语音的超时。",
     ),
     SettingSpec(
         "call.vision_join_timeout_s", float, 2.5, 1.0, 30.0, "s", "call",
@@ -160,26 +162,30 @@ _CROSS_FIELD_RULES: tuple[tuple[str, str, float], ...] = (
 
 _DEFAULT_REVISION = ""  # Empty document == defaults; revision stays "".
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.match(value))
+
 
 def settings_path(root: Path | None = None) -> Path:
     """Resolve ``<bridge_home>/runtime_settings.json``.
 
-    Resolution order: explicit ``root`` argument first, then the
-    ``HASHI_BRIDGE_HOME`` / ``BRIDGE_HOME`` environment override, then the
-    project root (this repository).  This matches the process-wide instance
-    home convention so Supervisor, Worker, REST and ``/settings`` all read
-    and write the exact same file.
+    Resolution order: explicit ``root`` argument first, then
+    :func:`orchestrator.kernel_process.canonical_instance_home` (which
+    honours the ``BRIDGE_HOME`` environment override and falls back to the
+    project root).  This is deliberately the SAME precedence the kernel
+    process uses for its instance home, so Supervisor, Worker, REST and
+    ``/settings`` all read and write the exact same file.
     """
 
     if root is not None:
         return Path(root) / SETTINGS_FILE_NAME
-    env_home = (
-        os.environ.get("HASHI_BRIDGE_HOME", "").strip()
-        or os.environ.get("BRIDGE_HOME", "").strip()
-    )
-    if env_home:
-        return Path(os.path.expandvars(env_home)) / SETTINGS_FILE_NAME
-    return Path(__file__).resolve().parent.parent / SETTINGS_FILE_NAME
+    from orchestrator.kernel_process import canonical_instance_home
+
+    code_root = Path(__file__).resolve().parent.parent
+    return canonical_instance_home(code_root) / SETTINGS_FILE_NAME
 
 
 def _coerce(key: str, value: Any) -> Any:
@@ -227,6 +233,11 @@ def _check_constraints(overrides: dict[str, Any]) -> None:
             )
 
 
+def _constraint_pairs() -> list[tuple[str, str]]:
+    """The (left, right) key pairs involved in any cross-field constraint."""
+    return [(left, right) for left, right, _gap in _CROSS_FIELD_RULES]
+
+
 # Hot-read cache: (path, mtime_ns, size) -> (validated overrides, revision).
 # Values and revision are cached together from ONE document read so every
 # consumer sees them atomically consistent.  Any change of mtime or size
@@ -249,7 +260,9 @@ def _validated_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
     Unknown keys are ignored; bad types, out-of-range values and
     cross-field constraint violations fall back to the spec default so a
     hand-edited file can NEVER push an invalid value (e.g. -4.0) into a
-    consumer.
+    consumer.  On a constraint violation only the offending pair is reset,
+    so a healthy pair elsewhere in the document is never collaterally
+    dropped.
     """
 
     validated: dict[str, Any] = {}
@@ -260,16 +273,25 @@ def _validated_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
             validated[raw_key] = _check_bounds(raw_key, _coerce(raw_key, value))
         except SettingsError:
             continue
-    try:
-        _check_constraints(validated)
-    except SettingsError:
-        validated = {
-            key: value
-            for key, value in validated.items()
-            if key not in {"call.speak_rpc_timeout_s", "call.speak_worker_timeout_s",
-                           "live_voice.provider_http_total_timeout_s",
-                           "live_voice.provider_sock_read_timeout_s"}
-        }
+    while True:
+        try:
+            _check_constraints(validated)
+            break
+        except SettingsError:
+            remaining = set(validated)
+            dropped = False
+            for left, right in _constraint_pairs():
+                if {left, right} & remaining:
+                    validated = {
+                        key: value
+                        for key, value in validated.items()
+                        if key not in (left, right)
+                    }
+                    remaining -= {left, right}
+                    dropped = True
+                    break
+            if not dropped:
+                break
     return validated
 
 
@@ -420,6 +442,34 @@ def reset_settings(
 ) -> dict[str, Any]:
     """Reset one key, one group, or all overrides back to defaults."""
 
+    scope = str(scope or "all").lower()
+    if scope not in ("key", "group", "all"):
+        raise SettingsError(
+            ERR_VALUE_INVALID, f"reset scope must be key, group or all, got {scope}"
+        )
+    if scope == "all":
+        if target is not None:
+            raise SettingsError(
+                ERR_VALUE_INVALID,
+                f"reset scope 'all' takes no target, got {target!r}",
+            )
+        keys = list(SETTING_KEYS)
+    elif scope == "key":
+        if not target or target not in SETTING_KEYS:
+            raise SettingsError(ERR_UNKNOWN_KEY, f"unknown setting key: {target}")
+        keys = [target]
+    else:
+        if not target or target not in SETTING_GROUPS:
+            raise SettingsError(ERR_UNKNOWN_KEY, f"unknown settings group: {target}")
+        keys = [key for key, spec in SETTING_SPECS.items() if spec.group == target]
+    # Validate the expected_revision format BEFORE the file-missing shortcut:
+    # a malformed revision is a client bug and must be rejected even when
+    # there is no document to conflict with.
+    if expected_revision is not None and not _is_sha256_hex(expected_revision):
+        raise SettingsError(
+            ERR_REVISION_INVALID,
+            "expected_revision must be a 64-char hex SHA-256 revision or None",
+        )
     path = settings_path(root)
     if not path.exists():
         # Idempotent reset with no document: defaults are already in force.
@@ -439,21 +489,6 @@ def reset_settings(
                 ERR_REVISION_CONFLICT,
                 f"settings document unexpectedly exists at {path}",
             )
-    scope = str(scope or "all").lower()
-    if scope == "key":
-        if not target or target not in SETTING_KEYS:
-            raise SettingsError(ERR_UNKNOWN_KEY, f"unknown setting key: {target}")
-        keys = [target]
-    elif scope == "group":
-        if not target or target not in SETTING_GROUPS:
-            raise SettingsError(ERR_UNKNOWN_KEY, f"unknown settings group: {target}")
-        keys = [key for key, spec in SETTING_SPECS.items() if spec.group == target]
-    elif scope == "all":
-        keys = list(SETTING_KEYS)
-    else:
-        raise SettingsError(
-            ERR_VALUE_INVALID, f"reset scope must be key, group or all, got {scope}"
-        )
     for key in keys:
         payload.pop(key, None)
     _check_constraints(payload)

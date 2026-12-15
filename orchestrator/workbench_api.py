@@ -8817,13 +8817,14 @@ class WorkbenchApiServer:
             return self._v1_error(ValueError("not authenticated"), status=401)
         from orchestrator.runtime_settings import (
             ERR_REVISION_CONFLICT,
+            ERR_REVISION_INVALID,
             SettingsError,
             reset_settings,
         )
 
         try:
             payload = await request.json()
-        except Exception as exc:
+        except Exception:
             return self._v1_error(ValueError("invalid JSON body"), status=400)
         if not isinstance(payload, dict):
             return self._v1_error(ValueError("body must be a JSON object"), status=400)
@@ -8833,7 +8834,13 @@ class WorkbenchApiServer:
                 ValueError("'scope' must be one of 'key', 'group', 'all'"), status=400
             )
         target = payload.get("target")
-        if scope in ("key", "group") and (not isinstance(target, str) or not target.strip()):
+        if scope == "all":
+            if target is not None:
+                return self._v1_error(
+                    ValueError("'target' must be omitted or null for scope 'all'"), status=400
+                )
+            target = None
+        elif scope in ("key", "group") and (not isinstance(target, str) or not target.strip()):
             return self._v1_error(
                 ValueError("'target' must be a non-empty string for scope key/group"), status=400
             )
@@ -8846,8 +8853,17 @@ class WorkbenchApiServer:
             settings = reset_settings(scope, target, expected_revision=expected,
                                       root=self._settings_root())
         except SettingsError as exc:
-            status = 409 if exc.code == ERR_REVISION_CONFLICT else 422
-            return self._v1_error(ValueError(str(exc)), status=status)
+            # Every SettingsError code maps to a clean 4xx; a raw ValueError
+            # must never escape as a 500.  The stable code rides along on the
+            # error body so clients can branch on it.
+            status = {
+                ERR_REVISION_CONFLICT: 409,
+                ERR_REVISION_INVALID: 400,
+            }.get(exc.code, 422)
+            return web.json_response(
+                {"ok": False, "error": str(exc), "code": exc.code},
+                status=status,
+            )
         return web.json_response({"ok": True, "settings": settings})
 
     async def handle_v1_capabilities(self, request):
