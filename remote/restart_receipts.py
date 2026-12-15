@@ -15,6 +15,33 @@ from contextlib import contextmanager
 
 RESTART_ID_RE = re.compile(r"^rst_[0-9]{8}T[0-9]{6}Z_[a-f0-9]{12}$")
 
+def restart_completion_fields(record: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Only pass measured completion facts to the notice and status renderers."""
+    args: dict[str, Any] = {"instance": str(record.get("target_instance") or "HASHI")}
+    timing = record.get("lifecycle_timing") or {}
+    # Pending samples advance on every retry. Only publish the final measurement.
+    if timing.get("finished") is True and timing.get("total_ms") is not None:
+        args["duration_ms"] = timing["total_ms"]
+
+    degraded = record.get("degraded")
+    if isinstance(degraded, dict) and degraded.get("failed"):
+        args.update({key: degraded.get(key) for key in ("ready", "total", "failed")})
+        return "api.restart.completed_degraded", args
+
+    health = (record.get("status") or {}).get("workbench_health") or {}
+    startup = health.get("startup") or {}
+    # A healthy service alone doesn't prove the full roster is online.
+    if (
+        isinstance(startup, dict)
+        and startup.get("total")
+        and startup.get("ready_agents") == startup["total"]
+        and not startup.get("failed_agents")
+        and not startup.get("skipped_agents")
+    ):
+        args.update(ready=str(startup["ready_agents"]), total=str(startup["total"]))
+    return "api.restart.completed", args
+
+
 def verified_restart_receipt(
     payload: dict[str, Any], *, expected_target: str
 ) -> tuple[bool, str]:

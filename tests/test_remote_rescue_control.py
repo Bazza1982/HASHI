@@ -1177,6 +1177,7 @@ def test_terminal_restart_notice_recovers_after_caller_exit_without_restarting_a
     remote_server._recover_restart_notifications()
     assert remote_server._read_restart_record(record["restart_id"])["notification"]["state"] == "delivered"
     assert len(requests) == 2 and requests[0] == requests[1]
+    assert "duration_ms" not in requests[0]["message_args"]  # No final measurement in this record.
 
 
 def test_restart_notice_recovery_pages_past_512_completed_records(tmp_path, monkeypatch):
@@ -1695,6 +1696,7 @@ def test_degraded_restart_notice_names_the_agents_that_failed(monkeypatch):
         "target_instance": "HASHI6",
         "phase": "completed",
         "evidence": {"backend_health_ok": True, "new_pid": 6161},
+        "lifecycle_timing": {"total_ms": 73250.0, "finished": True},
         "status": {"workbench_health": {"startup": dict(DEGRADED_STARTUP)}},
     }
 
@@ -1704,6 +1706,7 @@ def test_degraded_restart_notice_names_the_agents_that_failed(monkeypatch):
     assert captured["message_key"] == "api.restart.completed_degraded"
     assert captured["message_args"] == {
         "instance": "HASHI6",
+        "duration_ms": 73250.0,
         "ready": "1",
         "total": "2",
         "failed": "hashiko",
@@ -1711,8 +1714,7 @@ def test_degraded_restart_notice_names_the_agents_that_failed(monkeypatch):
     text = remote_server._restart_notice_fallback_text(
         captured["message_key"], captured["message_args"]
     )
-    assert "degraded" in text and "hashiko" in text
-    assert "failed during" not in text
+    assert "1m 13s" in text and "1/2" in text and "hashiko" in text
     assert "degraded" not in record, "a notice must not rewrite the receipt"
 
 
@@ -1747,7 +1749,7 @@ def test_connector_warnings_without_a_failed_agent_keep_the_plain_success_notice
     remote_server._notify_restart_result(agent="haruka", record=record)
 
     assert captured["message_key"] == "api.restart.completed"
-    assert captured["message_args"] == {"instance": "HASHI6"}
+    assert captured["message_args"] == {"instance": "HASHI6", "ready": "2", "total": "2"}
 
 
 # The backend preflight can refuse an Agent before any Worker starts (missing
@@ -1854,6 +1856,7 @@ def test_cold_restart_reports_an_agent_skipped_by_the_backend_preflight(
     assert captured["message_key"] == "api.restart.completed_degraded"
     assert captured["message_args"] == {
         "instance": "HASHI_TEST",
+        "duration_ms": body["lifecycle_timing"]["total_ms"],
         "ready": "1",
         "total": "2",
         "failed": "hashiko",

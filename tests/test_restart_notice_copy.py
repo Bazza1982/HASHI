@@ -99,13 +99,48 @@ def test_cold_receipt_names_the_agents_that_stayed_down():
     projection = project_restart(record, instance_id="HASHI3", owner_id="user:7")
 
     assert projection["status"] == "succeeded"
-    assert "降级" in projection["notice"]
-    assert "hashiko" in projection["notice"]
-    assert projection["notice"] == ui_language.tr(
-        "api.restart.completed_degraded",
-        locale="zh-CN",
-        instance="HASHI3",
-        ready="1",
-        total="2",
-        failed="hashiko",
+    assert projection["notice"] == (
+        "✅ HASHI3 重启成功，1/2 位智能体在线。\n\n"
+        "⚠️ 以下智能体启动失败，需要关注：hashiko"
+    )
+
+
+@pytest.mark.parametrize(("locale", "expected"), [
+    ("zh-CN", "✅ HASHI3 重启成功，耗时 1 分 13 秒，6 位智能体全部在线。"),
+    ("zh-TW", "✅ HASHI3 重啟成功，耗時 1 分 13 秒，6 位智慧體全部上線。"),
+    ("en", "✅ HASHI3 restarted successfully in 1m 13s. All 6 agents are online."),
+])
+def test_completed_restart_shows_measured_time_and_all_online(locale, expected):
+    from orchestrator.commands.api_restart import _restart_completed_text
+
+    record = complete(cold_record())
+    record.update(
+        notify_locale=locale,
+        lifecycle_timing={"finished": True, "total_ms": 73250.0},
+        status={"workbench_health": {"startup": {
+            "ready_agents": 6, "total": 6, "failed_agents": 0,
+        }}},
+    )
+    assert project_restart(record, instance_id="HASHI3", owner_id="user:7")["notice"] == expected
+    assert _restart_completed_text(record) == expected
+
+
+def test_completed_restart_reports_time_without_guessing_unavailable_counts():
+    record = complete(cold_record())
+    record.update(notify_locale="zh-CN", lifecycle_timing={"finished": True, "total_ms": 59990})
+    assert project_restart(record, instance_id="HASHI3", owner_id="user:7")["notice"] == (
+        "✅ HASHI3 重启成功，耗时 1 分钟。"
+    )
+
+
+def test_completed_restart_shows_failed_ids_and_zero_ready():
+    record = complete(cold_record())
+    record.update(
+        notify_locale="zh-CN",
+        lifecycle_timing={"finished": True, "total_ms": 7460},
+        degraded={"ready": "0", "total": "2", "failed": "id1, id2"},
+    )
+    assert project_restart(record, instance_id="HASHI3", owner_id="user:7")["notice"] == (
+        "✅ HASHI3 重启成功，耗时 7 秒，0/2 位智能体在线。\n\n"
+        "⚠️ 以下智能体启动失败，需要关注：id1, id2"
     )

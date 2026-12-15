@@ -18156,33 +18156,22 @@ class WorkbenchApiServer:
                     {"ok": False, "error": "message_args must be an object"},
                     status=400,
                 )
-            instance = str(message_args.get("instance") or "HASHI").strip()
-            render_args = {"instance": instance}
-            if message_key == "api.restart.completed_degraded":
-                details = {
-                    field: str(message_args.get(field) or "").strip()
-                    for field in ("ready", "total", "failed")
-                }
-                if details["ready"] and details["total"] and details["failed"]:
-                    render_args.update(details)
-                else:
-                    # Older Remotes may still attach a startup connector
-                    # snapshot without an Agent count. Keep protocol
-                    # compatibility while reporting only the restart.
-                    message_key = "api.restart.completed"
-            if message_key == "api.restart.failed_detail":
-                render_args["stage"] = str(
-                    message_args.get("stage") or "unknown stage"
-                ).strip()[:100]
-                render_args["reason"] = str(
-                    message_args.get("reason")
-                    or "restart verification did not confirm the new process"
-                ).strip()[:500]
-            text = tr(
-                message_key,
-                locale=(normalize_locale(payload.get("ui_locale")) if origin else preferred_locale(runtime)),
-                **render_args,
-            )
+            locale = normalize_locale(payload.get("ui_locale")) if origin else preferred_locale(runtime)
+            if message_key in {"api.restart.completed", "api.restart.completed_degraded"}:
+                from orchestrator.reboot_ui import render_restart_completion
+
+                text = render_restart_completion(message_key, message_args, locale=locale)
+            else:
+                render_args = {"instance": str(message_args.get("instance") or "HASHI").strip()}
+                if message_key == "api.restart.failed_detail":
+                    render_args["stage"] = str(
+                        message_args.get("stage") or "unknown stage"
+                    ).strip()[:100]
+                    render_args["reason"] = str(
+                        message_args.get("reason")
+                        or "restart verification did not confirm the new process"
+                    ).strip()[:500]
+                text = tr(message_key, locale=locale, **render_args)
         # Workbench renders Markdown for agent replies by default; callers may
         # opt back into plain text explicitly. Rendered system notices
         # (message_key receipts) stay plain text so machine-formatted restart
