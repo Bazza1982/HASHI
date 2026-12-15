@@ -1460,7 +1460,32 @@ async def test_local_read_streak_nudge_and_150_turn_budget(tmp_path, monkeypatch
     async def fake_call_api(payload, *args, **kwargs):
         seen_messages.append([dict(m) for m in payload.get("messages") or []])
         call_no = len(seen_messages)
-        if call_no <= 2:
+        if call_no == 1:
+            return _APIResult(
+                text="",
+                tool_calls=[
+                    {
+                        "id": "rd_1",
+                        "type": "function",
+                        "function": {"name": "file_read", "arguments": "{}"},
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        if call_no == 2:
+            # A shell round must reset local_read_streak (not trigger read nudge).
+            return _APIResult(
+                text="",
+                tool_calls=[
+                    {
+                        "id": "sh_2",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": "{}"},
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        if call_no in (3, 4):
             return _APIResult(
                 text="",
                 tool_calls=[
@@ -1484,12 +1509,19 @@ async def test_local_read_streak_nudge_and_150_turn_budget(tmp_path, monkeypatch
 
     resp = await hli.generate_response(prompt="Inspect then edit", request_id="req-read-nudge")
     assert resp.is_success is True
-    assert len(seen_messages) == 3
+    assert len(seen_messages) == 5
+    # After call 2 (file_read then shell), no read nudge should be present.
+    assert not any(
+        m.get("role") == "user" and "consecutive inspection rounds" in str(m.get("content", ""))
+        for m in seen_messages[2]
+    )
+    # After calls 3 & 4 (two consecutive file_read rounds), read nudge is injected once.
     nudge_msgs = [
-        m["content"] for m in seen_messages[2]
-        if m.get("role") == "user" and "consecutive read/inspection rounds" in str(m.get("content", ""))
+        m["content"] for m in seen_messages[4]
+        if m.get("role") == "user" and "consecutive inspection rounds" in str(m.get("content", ""))
     ]
     assert len(nudge_msgs) == 1
+    assert "If editing is requested and authorized" in nudge_msgs[0]
 
 
 @pytest.mark.asyncio

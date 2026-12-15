@@ -6855,7 +6855,7 @@ class OpenRouterAdapter(BaseBackend):
                         local_read_streak = 0
                     elif round_tool_names == {"shell"}:
                         local_shell_streak += 1
-                        local_read_streak += 1
+                        local_read_streak = 0
                     elif round_tool_names and round_tool_names <= _LOCAL_READ_TOOL_NAMES:
                         local_shell_streak = 0
                         local_read_streak += 1
@@ -6900,11 +6900,12 @@ class OpenRouterAdapter(BaseBackend):
                             {
                                 "role": "user",
                                 "content": (
-                                    "[Runtime guard] You have run "
+                                    "[Runtime guard] You have completed "
                                     f"{LOCAL_READ_STREAK_NUDGE_THRESHOLD} consecutive "
-                                    "read/inspection rounds without editing any file. "
-                                    "Stop re-reading and apply your first targeted edit "
-                                    "now—or stop and report the exact blocker."
+                                    "inspection rounds. Avoid redundant reads. If editing "
+                                    "is requested and authorized, proceed with the smallest "
+                                    "targeted change. Otherwise continue the necessary "
+                                    "review or report your findings."
                                 ),
                             }
                         )
