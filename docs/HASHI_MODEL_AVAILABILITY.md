@@ -83,6 +83,10 @@ default Codex home. Only `visibility: list` choices and their reasoning levels
 are projected. Identity, credentials and hidden review models are not exposed.
 No CLI or model request is started for discovery.
 
+When the selected model offers `persistent`, the Codex adapter passes it as
+`-c model_reasoning_effort="persistent"` for that request. The configured
+default effort stays unchanged.
+
 The observation augments the qualified baseline rather than removing it. File
 revision changes refresh the view. Missing, unreadable, oversized or malformed
 cache data falls back to the baseline and explicit opt-ins; it never removes
