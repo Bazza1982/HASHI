@@ -1456,15 +1456,18 @@ async def test_local_periodic_self_check_nudge_and_150_turn_budget(tmp_path, mon
     hli.tool_registry = _FakeTools()
     hli.client = object()
     seen_messages: list[list[dict]] = []
-    # Alternating tool types (file_read, shell, text_replace, shell) must NOT bypass
-    # the periodic self-check nudge.
-    round_tools = ("file_read", "shell", "text_replace", "shell")
+    # Include a non-tool empty-response recovery round (call 2) so loop_idx diverges
+    # from tool_loop_count, and alternate tool types (file_read, shell, text_replace,
+    # shell) to prove neither recovery rounds nor tool alternation skip the nudge.
+    round_plan = ("file_read", None, "shell", "text_replace", "shell")
 
     async def fake_call_api(payload, *args, **kwargs):
         seen_messages.append([dict(m) for m in payload.get("messages") or []])
         call_no = len(seen_messages)
-        if call_no <= len(round_tools):
-            tool_name = round_tools[call_no - 1]
+        if call_no <= len(round_plan):
+            tool_name = round_plan[call_no - 1]
+            if tool_name is None:
+                return _APIResult(text="", tool_calls=[], finish_reason="stop")
             return _APIResult(
                 text="",
                 tool_calls=[
@@ -1486,28 +1489,28 @@ async def test_local_periodic_self_check_nudge_and_150_turn_budget(tmp_path, mon
     monkeypatch.setattr(hli, "_call_api_once", fake_call_api)
     monkeypatch.setattr(hli, "_run_tool_calls", fake_run_tools)
 
-    resp = await hli.generate_response(prompt="Debug failing test", request_id="req-periodic-nudge")
+    resp = await hli.generate_response(prompt="Investigate issue", request_id="req-periodic-nudge")
     assert resp.is_success is True
-    assert len(seen_messages) == 5
-    # After round 1: no self-check yet.
+    assert len(seen_messages) == 6
+    # After call 1 (tool_loop_count=1) and call 2 (non-tool recovery, tool_loop_count=1): no nudge yet.
     assert not any(
-        m.get("role") == "user" and "What new evidence have you obtained?" in str(m.get("content", ""))
-        for m in seen_messages[1]
+        m.get("role") == "user" and "tool rounds completed." in str(m.get("content", ""))
+        for m in seen_messages[2]
     )
-    # After round 2 (file_read + shell): first periodic self-check injected.
+    # After call 3 (loop_idx=2, tool_loop_count=2): first periodic self-check fires despite recovery round.
     nudge_after_2 = [
-        m["content"] for m in seen_messages[2]
-        if m.get("role") == "user" and "What new evidence have you obtained?" in str(m.get("content", ""))
+        m["content"] for m in seen_messages[3]
+        if m.get("role") == "user" and "tool rounds completed." in str(m.get("content", ""))
     ]
     assert len(nudge_after_2) == 1
-    assert "2/150 tool rounds used." in nudge_after_2[0]
-    # After round 4 (text_replace + shell): second periodic self-check injected.
+    assert "2 tool rounds completed." in nudge_after_2[0]
+    # After call 5 (loop_idx=4, tool_loop_count=4): second periodic self-check fires.
     nudge_after_4 = [
-        m["content"] for m in seen_messages[4]
-        if m.get("role") == "user" and "What new evidence have you obtained?" in str(m.get("content", ""))
+        m["content"] for m in seen_messages[5]
+        if m.get("role") == "user" and "tool rounds completed." in str(m.get("content", ""))
     ]
     assert len(nudge_after_4) == 2
-    assert "4/150 tool rounds used." in nudge_after_4[1]
+    assert "4 tool rounds completed." in nudge_after_4[1]
 
 
 @pytest.mark.asyncio

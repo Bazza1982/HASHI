@@ -6838,8 +6838,7 @@ class OpenRouterAdapter(BaseBackend):
                     loop_idx=loop_idx,
                 )
                 if is_local_context_adapter:
-                    completed_rounds = loop_idx + 1
-                    if completed_rounds >= LOCAL_MAX_TOOL_LOOPS:
+                    if loop_idx + 1 >= LOCAL_MAX_TOOL_LOOPS:
                         local_loop_limit_reached = True
                         messages.append(
                             {
@@ -6854,22 +6853,22 @@ class OpenRouterAdapter(BaseBackend):
                         )
                         self.logger.warning(
                             "Local model tool-loop limit reached (%d rounds) for request_id=%s; closing tools for wrap-up.",
-                            completed_rounds,
+                            loop_idx + 1,
                             request_id,
                         )
                     elif (
                         LOCAL_PERIODIC_SELF_CHECK_INTERVAL > 0
-                        and completed_rounds % LOCAL_PERIODIC_SELF_CHECK_INTERVAL == 0
+                        and tool_loop_count % LOCAL_PERIODIC_SELF_CHECK_INTERVAL == 0
                     ):
                         messages.append(
                             {
                                 "role": "user",
                                 "content": (
-                                    f"[Runtime guard] {completed_rounds}/{LOCAL_MAX_TOOL_LOOPS} tool rounds used. "
-                                    "Pause. What new evidence have you obtained? If you are repeating "
-                                    "experiments without narrowing the cause, stop creating probes. "
-                                    "Re-read the original failing code and its surrounding control flow. "
-                                    "Choose the simplest next step consistent with the user's request."
+                                    f"[Runtime guard] {tool_loop_count} tool rounds completed. "
+                                    "Pause and review what new evidence you have obtained. "
+                                    "If you are repeating similar steps without narrowing the problem, "
+                                    "step back, re-read the original facts or source material, and choose "
+                                    "the simplest next step consistent with the user's request."
                                 ),
                             }
                         )
