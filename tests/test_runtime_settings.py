@@ -379,41 +379,72 @@ async def test_rest_reset_bad_revision_and_missing_file(settings_app, tmp_path) 
 
 
 def test_reset_bad_revision_unit(tmp_path) -> None:
-    # Round 8a unit level: format validation happens before the file-missing
-    # shortcut, so 'bad' is rejected even with no document on disk.
+    # Empty string "" (returned by GET when no file exists) is accepted
+    # idempotently when file is absent, and conflicts (409) once file exists.
+    empty_snap = snapshot(root=tmp_path)
+    assert empty_snap["revision"] == ""
+    reset_snap = reset_settings("all", None, expected_revision="", root=tmp_path)
+    assert reset_snap["revision"] == ""
+
+    # Malformed revision is rejected even when no document exists on disk.
     with pytest.raises(SettingsError) as excinfo:
-        reset_settings(
-            "all",
-            None,
-            expected_revision="bad",
-            root=tmp_path,
-        )
+        reset_settings("all", None, expected_revision="bad", root=tmp_path)
     assert excinfo.value.code == ERR_REVISION_INVALID
+
+    # Once a document exists, expected_revision="" must conflict (409) on both PATCH and RESET.
+    apply_updates({"call.provider_http_timeout_s": 70}, expected_revision="", root=tmp_path)
+    with pytest.raises(SettingsError) as exc_reset:
+        reset_settings("all", None, expected_revision="", root=tmp_path)
+    assert exc_reset.value.code == ERR_REVISION_CONFLICT
+    with pytest.raises(SettingsError) as exc_patch:
+        apply_updates({"call.provider_http_timeout_s": 80}, expected_revision="", root=tmp_path)
+    assert exc_patch.value.code == ERR_REVISION_CONFLICT
 
 
 def test_cross_field_fallback_keeps_other_pairs(tmp_path, monkeypatch) -> None:
-    # Round 8d: per-pair fallback lives in the external-file validation
-    # path (_validated_overrides).  A violating pair in one group falls
-    # back to defaults while a valid pair in another group stays intact.
-    # The write path (apply_updates) keeps failing closed instead.
+    # Each cross-field constraint pair is checked independently using
+    # non-default healthy overrides in both directions.
     monkeypatch.setattr(rs, "settings_path", lambda root=None: tmp_path / rs.SETTINGS_FILE_NAME)
+
+    # Direction 1: call pair invalid, live_voice pair valid non-default
     (tmp_path / rs.SETTINGS_FILE_NAME).write_text(
         json.dumps(
             {
-                "call.speak_rpc_timeout_s": 15.0,  # within [10, 150], violates rpc >= worker + 5
+                "call.speak_rpc_timeout_s": 15.0,
                 "call.speak_worker_timeout_s": 50.0,
-                "live_voice.provider_http_total_timeout_s": 40.0,
-                "live_voice.provider_sock_read_timeout_s": 30.0,  # valid: gap 10 >= 5
+                "live_voice.provider_http_total_timeout_s": 75.0,
+                "live_voice.provider_sock_read_timeout_s": 55.0,
             }
         ),
         encoding="utf-8",
     )
+    rs._CACHE.clear()
     values = snapshot()["values"]
-    assert values["call.speak_rpc_timeout_s"] == 50.0  # spec default
-    assert values["call.speak_worker_timeout_s"] == 45.0  # spec default
-    assert values["live_voice.provider_http_total_timeout_s"] == 40.0
-    assert values["live_voice.provider_sock_read_timeout_s"] == 30.0
-    # Same payload through the write path still fails closed.
+    assert values["call.speak_rpc_timeout_s"] == 50.0
+    assert values["call.speak_worker_timeout_s"] == 45.0
+    assert values["live_voice.provider_http_total_timeout_s"] == 75.0
+    assert values["live_voice.provider_sock_read_timeout_s"] == 55.0
+
+    # Direction 2: call pair valid non-default, live_voice pair invalid
+    (tmp_path / rs.SETTINGS_FILE_NAME).write_text(
+        json.dumps(
+            {
+                "call.speak_rpc_timeout_s": 90.0,
+                "call.speak_worker_timeout_s": 70.0,
+                "live_voice.provider_http_total_timeout_s": 20.0,
+                "live_voice.provider_sock_read_timeout_s": 50.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rs._CACHE.clear()
+    values2 = snapshot()["values"]
+    assert values2["call.speak_rpc_timeout_s"] == 90.0
+    assert values2["call.speak_worker_timeout_s"] == 70.0
+    assert values2["live_voice.provider_http_total_timeout_s"] == 40.0
+    assert values2["live_voice.provider_sock_read_timeout_s"] == 30.0
+
+    # Same violating payload through the write path still fails closed.
     with pytest.raises(SettingsError) as excinfo:
         apply_updates(
             {

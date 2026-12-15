@@ -88,7 +88,6 @@ _SENTENCE_END_RE = re.compile(r"""[.!?。！？]["'”’)\]]*\s*$""")
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 _LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
 _INTERP_PAUSE_NEW_PARAGRAPH_MS = 5_000
-_INTERP_MID_SENTENCE_MAX_GAP_MS = 15_000  # Legacy default; runtime value is hot-reloaded.
 
 
 def _interp_mid_sentence_gap_ms() -> int:
@@ -392,7 +391,6 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
         self._control_timeout_seconds = max(0.05, float(control_timeout_seconds))
         self._close_timeout_seconds = max(0.05, float(close_timeout_seconds))
         self._opening_grace_seconds = max(0.0, float(opening_grace_seconds))
-        self._opening_output_timeout_seconds = 8.0  # Legacy fallback; reads hot-reload from settings.
         self._opening_audio: dict[tuple[str, int, str], OpeningAudioObservation] = {}
         configured_logs = getattr(global_config, "base_logs_dir", None)
         default_logs = Path(self.session_store.db_path).parent.parent / "logs"
@@ -651,7 +649,8 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
 
     async def _request_opening(self, binding: CallBinding, opening_id: str) -> None:
         audio_key = (binding.call_id, binding.call_epoch, binding.provider_session_id)
-        observation = OpeningAudioObservation(maximum_arrival_gap=min(1.0, self._opening_output_timeout() / 2))
+        opening_timeout = self._opening_output_timeout()
+        observation = OpeningAudioObservation(maximum_arrival_gap=min(1.0, opening_timeout / 2))
         self._opening_audio[audio_key] = observation
         try:
             for attempt in (1, 2):
@@ -665,7 +664,7 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                 state = self.opening.read(binding)
                 if row is None or row["phase"] != "active" or state.get("state") != "requested":
                     return
-                if attempt == 2 and observation.silence_proof(elapsed_seconds=self._opening_output_timeout()) is None:
+                if attempt == 2 and observation.silence_proof(elapsed_seconds=opening_timeout) is None:
                     self.opening.change(binding, "uncertain", reason="opening_silence_evidence_changed")
                     return
                 event_id = opening_id if attempt == 1 else opening_id + "-continuation"
@@ -699,13 +698,13 @@ class LiveVoiceManager(DurableVoicePort, AdmissionPort, LiveApplicationPort):
                     self._update_waiters.pop(identity, None)
                 if attempt == 1:
                     observation.acknowledge()
-                await _wait_for_monotonic_deadline(monotonic() + self._opening_output_timeout())
+                await _wait_for_monotonic_deadline(monotonic() + opening_timeout)
                 if not self._is_current_provider_binding(binding):
                     return
                 state = self.opening.read(binding)
                 if state.get("state") != "accepted" or state.get("output_observed") or state.get("user_started"):
                     return
-                proof = observation.silence_proof(elapsed_seconds=self._opening_output_timeout())
+                proof = observation.silence_proof(elapsed_seconds=opening_timeout)
                 self.audit.record(binding, "opening.output_window", opening_id=opening_id,
                     attempt=attempt, outcome="continuous_silence" if proof else "unconfirmed",
                     reason="non_silent_audio" if observation.non_silent else "audio_observation_unknown"

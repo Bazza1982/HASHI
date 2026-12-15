@@ -233,11 +233,6 @@ def _check_constraints(overrides: dict[str, Any]) -> None:
             )
 
 
-def _constraint_pairs() -> list[tuple[str, str]]:
-    """The (left, right) key pairs involved in any cross-field constraint."""
-    return [(left, right) for left, right, _gap in _CROSS_FIELD_RULES]
-
-
 # Hot-read cache: (path, mtime_ns, size) -> (validated overrides, revision).
 # Values and revision are cached together from ONE document read so every
 # consumer sees them atomically consistent.  Any change of mtime or size
@@ -260,9 +255,8 @@ def _validated_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
     Unknown keys are ignored; bad types, out-of-range values and
     cross-field constraint violations fall back to the spec default so a
     hand-edited file can NEVER push an invalid value (e.g. -4.0) into a
-    consumer.  On a constraint violation only the offending pair is reset,
-    so a healthy pair elsewhere in the document is never collaterally
-    dropped.
+    consumer.  Each constraint pair is checked independently so a healthy
+    pair elsewhere in the document is never collaterally dropped.
     """
 
     validated: dict[str, Any] = {}
@@ -273,25 +267,12 @@ def _validated_overrides(overrides: dict[str, Any]) -> dict[str, Any]:
             validated[raw_key] = _check_bounds(raw_key, _coerce(raw_key, value))
         except SettingsError:
             continue
-    while True:
-        try:
-            _check_constraints(validated)
-            break
-        except SettingsError:
-            remaining = set(validated)
-            dropped = False
-            for left, right in _constraint_pairs():
-                if {left, right} & remaining:
-                    validated = {
-                        key: value
-                        for key, value in validated.items()
-                        if key not in (left, right)
-                    }
-                    remaining -= {left, right}
-                    dropped = True
-                    break
-            if not dropped:
-                break
+    for left, right, gap in _CROSS_FIELD_RULES:
+        left_val = validated.get(left, SETTING_SPECS[left].default)
+        right_val = validated.get(right, SETTING_SPECS[right].default)
+        if left_val < right_val + gap:
+            validated.pop(left, None)
+            validated.pop(right, None)
     return validated
 
 
@@ -409,6 +390,11 @@ def apply_updates(
 ) -> dict[str, Any]:
     """Validate and atomically publish updates; return a fresh snapshot."""
 
+    if expected_revision is not None and expected_revision != "" and not _is_sha256_hex(expected_revision):
+        raise SettingsError(
+            ERR_REVISION_INVALID,
+            "expected_revision must be a 64-char hex SHA-256 revision, empty string, or None",
+        )
     path = settings_path(root)
     payload, revision = _read_payload(path)
     if expected_revision is None:
@@ -463,12 +449,12 @@ def reset_settings(
             raise SettingsError(ERR_UNKNOWN_KEY, f"unknown settings group: {target}")
         keys = [key for key, spec in SETTING_SPECS.items() if spec.group == target]
     # Validate the expected_revision format BEFORE the file-missing shortcut:
-    # a malformed revision is a client bug and must be rejected even when
-    # there is no document to conflict with.
-    if expected_revision is not None and not _is_sha256_hex(expected_revision):
+    # empty string "" matches GET when no file exists yet (same as PATCH);
+    # any other non-SHA-256 string is a malformed revision (400).
+    if expected_revision is not None and expected_revision != "" and not _is_sha256_hex(expected_revision):
         raise SettingsError(
             ERR_REVISION_INVALID,
-            "expected_revision must be a 64-char hex SHA-256 revision or None",
+            "expected_revision must be a 64-char hex SHA-256 revision, empty string, or None",
         )
     path = settings_path(root)
     if not path.exists():
