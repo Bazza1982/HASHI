@@ -41,6 +41,18 @@ live/offline metadata derive from `runtime_effort_options`. Direct Engine
 selection never expands this nested policy into an Engine grant. Reusing the
 created Agent as a template retains the sanitized policy.
 
+Codex is a standalone Engine. HERV3 excludes all Codex adapter names from
+Provider choices and rejects attempts to save them. On startup, a persisted
+active HERV3 selection with a Codex adapter is incompatible by construction.
+When the configured default Engine is selectable and allowed, the manager
+logs the repair, removes that selection, its preflight and stale model/Provider
+overrides, and restores the configured Engine and its normal default model.
+An HERV3 default uses its configured main target. Privacy checks, model limits
+and independent effort settings still apply. A valid saved selection, a
+missing Provider identity or an initialization failure (including credentials
+and network errors) never triggers this repair. A concurrent state change
+prevents publication and aborts stale startup.
+
 For HLI, live effort choices and the value saved during a Provider switch
 resolve through the configuration used to open that Provider's adapter.
 Discovered ladders belong to the endpoint that reported them. Explicit

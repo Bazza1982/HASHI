@@ -13,6 +13,7 @@ from orchestrator.flexible_backend_registry import (
     public_model_provider,
     get_backend_label,
     get_default_model,
+    is_codex_engine,
 )
 from orchestrator.runtime_effort_options import get_available_models, provider_backend_rows
 
@@ -461,6 +462,8 @@ def build_v3_provider_options(
     allowed = {canonical_model_provider(value) for value in allowed_providers} if allowed_providers is not None else None
     rendered: set[str] = set()
     for provider_id, engine, profile, configured in entries:
+        if is_codex_engine(engine):
+            continue
         if allowed is not None and engine not in allowed and provider_id not in allowed:
             continue
         if provider_id in rendered:

@@ -21,7 +21,7 @@ import httpx
 
 from adapters import her_persona
 from orchestrator import ui_language
-from orchestrator.flexible_backend_registry import canonical_model_provider
+from orchestrator.flexible_backend_registry import canonical_model_provider, is_codex_engine
 from adapters.base import BackendResponse, TokenUsage
 from adapters.openrouter_api import (
     ProviderCallObserverError,
@@ -4431,11 +4431,7 @@ class HashiStageProvider(StageProvider):
         connection and is cached for the lifetime of this Turn.
         """
 
-        if str(profile.engine or "").strip().casefold() in {
-            "codex",
-            "codex-cli",
-            "codex-app-server",
-        }:
+        if is_codex_engine(profile.engine):
             raise StageInvocationError(
                 "Codex is a separate HASHI backend, not an internal HER provider",
                 retryable=False,
@@ -5707,11 +5703,7 @@ class HashiStageProvider(StageProvider):
     async def invoke(
         self, profile: ProviderProfile, request: StageRequest
     ) -> StageResponse:
-        if str(profile.engine or "").strip().casefold() in {
-            "codex",
-            "codex-cli",
-            "codex-app-server",
-        }:
+        if is_codex_engine(profile.engine):
             raise StageInvocationError(
                 "Codex is a separate HASHI backend, not an internal HER provider",
                 retryable=False,

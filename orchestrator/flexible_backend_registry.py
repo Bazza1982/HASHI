@@ -380,6 +380,11 @@ def normalize_allowed_backends(backends: list) -> list[dict]:
     return normalized
 
 
+def is_codex_engine(engine: str | None) -> bool:
+    """Codex runs as a standalone backend, never as an internal HERV3 Provider."""
+    return str(engine or "").strip().casefold() in {"codex", "codex-cli", "codex-app-server"}
+
+
 def is_cli_backend(engine: str | None) -> bool:
     return canonical_backend_engine(engine) in CLI_ENGINES
 

@@ -46,6 +46,16 @@ class WorkspaceStateStore:
         write_config_json(self.path, snapshot, expected_revision=revision)
         return snapshot
 
+    def read_for_repair(self) -> tuple[dict, str | None]:
+        """Read strictly for a conditional startup repair that may need no write."""
+        with self._lock:
+            return self._read_for_update()
+
+    def publish_repair(self, payload: dict, *, revision: str | None) -> dict:
+        """Publish only against the revision returned by read_for_repair()."""
+        with self._lock:
+            return self._publish(payload, revision)
+
     def replace(self, payload: dict) -> dict:
         """Explicit whole-document replacement, checked from this call's read.
 

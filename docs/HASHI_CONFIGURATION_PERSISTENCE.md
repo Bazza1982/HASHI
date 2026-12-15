@@ -176,7 +176,11 @@ read/modify/write operations rather than `replace(read())`; do not treat the
 public read fallback as a recovery document. This batch does not claim to
 inventory or repair every external caller that constructs whole replacements.
 
-Both paths share private candidate publication, UTF-8/LF serialization and the
+Startup migrations use `read_for_repair()` and, only when a repair is needed,
+`publish_repair()` with the original revision. A concurrent edit aborts the
+stale startup without overwriting the new selection or replaying the repair.
+
+These paths share private candidate publication, UTF-8/LF serialization and the
 existing pre-publication/committed-durability distinction. Malformed JSON, invalid
 encoding or a non-object destination cannot be replaced with defaults. Mutator
 errors, invalid return values and serialization failures do not publish. A
