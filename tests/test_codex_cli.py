@@ -1623,11 +1623,11 @@ async def test_codex_fixed_generate_fails_before_launch_without_request_gateway(
     assert stale_output.read_text(encoding="utf-8") == "prior diagnostic"
 
 
-@pytest.mark.parametrize("reasoning_effort", ["max", "ultra"])
+@pytest.mark.parametrize("reasoning_effort", ["max", "ultra", "persistent"])
 def test_codex_command_reasoning_effort_is_request_scoped(
     tmp_path, reasoning_effort
 ):
-    adapter = _build_adapter(tmp_path)
+    adapter = _build_adapter(tmp_path, model="gpt-6.3-astra")
 
     cmd = adapter._build_cmd(
         "hello",
