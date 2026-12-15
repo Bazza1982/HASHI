@@ -30,6 +30,7 @@ from adapters.her_v2_provider import (
     _UnboundedToolRegistry,
 )
 from adapters.stream_events import StreamCallback
+from orchestrator.flexible_backend_registry import is_codex_engine
 from orchestrator.her_v2.audit import AuditPersistenceError, DurableAuditLog
 from orchestrator.her_v2.backend_session import (
     HER_FIXED_ENVELOPE_PREFIX,
@@ -90,7 +91,6 @@ from orchestrator.runtime_effort_options import configured_model_efforts
 
 HER_V2_DISPLAY_NAME = "HASHI Engine Runtime v2"
 HER_V2_VERSION = "2.0.0-alpha.1"
-_HER_INTERNAL_CODEX_ENGINES = frozenset({"codex", "codex-cli", "codex-app-server"})
 
 
 def _turn_tool_evidence(
@@ -1260,9 +1260,7 @@ class HERv2Adapter(BaseBackend):
             if injected is None:
                 manager = self._backend_manager()
                 for profile in self._v2_config.all_provider_profiles():
-                    if str(profile.engine or "").strip().casefold() in (
-                        _HER_INTERNAL_CODEX_ENGINES
-                    ):
+                    if is_codex_engine(profile.engine):
                         raise HERv2ConfigurationError(
                             "Codex is a separate HASHI backend and cannot be selected "
                             "as an internal HERV3 Provider; use hashi-api for GPT models"

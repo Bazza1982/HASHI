@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 from orchestrator.backend_switch_result import BackendSwitchResult
 from orchestrator.lifecycle_timing import span
-from orchestrator.config_json import ConfigDurabilityError
+from orchestrator.config_json import ConfigConflictError, ConfigDurabilityError
 from orchestrator.operation_failures import OperationFailed, OperationRejected, operation_failure
 
 from adapters.timeout_policy import (
@@ -52,6 +52,8 @@ from orchestrator.flexible_backend_registry import (
     get_backend_entry,
     get_default_model,
     get_secret_lookup_order,
+    is_codex_engine,
+    is_selectable_backend,
     public_backend_engine,
 )
 from orchestrator.her_v2.config import HERv2Config
@@ -195,7 +197,7 @@ class FlexibleBackendManager:
                 }.get(raw_effort.strip().casefold(), raw_effort.strip().casefold())
         if self.state_file.exists():
             try:
-                state = self.state_store.read()
+                state, revision = self.state_store.read_for_repair()
                 restore_backend_overrides = True
                 state_needs_repair = False
                 # A verified local connection change supersedes old persisted
@@ -212,6 +214,35 @@ class FlexibleBackendManager:
                     ):
                         state.pop(key, None)
                     state["connection_revision"] = connection_revision
+                    state_needs_repair = True
+                # Check the pair before accepting a saved Engine. Otherwise an
+                # allowed HERV3 Engine masks the Agent's standalone default.
+                saved_target = state.get(HER_V3_CONFIGURATION_STATE_KEY)
+                saved_engine = canonical_backend_engine(
+                    state.get("active_backend", configured_backend)
+                )
+                if (
+                    saved_engine == HER_V2_ENGINE
+                    and isinstance(saved_target, dict)
+                    and is_codex_engine(
+                        saved_target.get("provider") or saved_target.get("engine")
+                    )
+                    and configured_backend in allowed_engines
+                    and is_selectable_backend(configured_backend)
+                ):
+                    self.logger.warning(
+                        "Discarding incompatible HERV3 Codex selection; "
+                        "using configured backend %r and its default model.",
+                        configured_backend,
+                    )
+                    state["active_backend"] = configured_backend
+                    for key in (
+                        HER_V3_CONFIGURATION_STATE_KEY,
+                        "her_v3_last_model_preflight",
+                        "active_model",
+                        "active_provider",
+                    ):
+                        state.pop(key, None)
                     state_needs_repair = True
                 if "active_backend" in state:
                     persisted_backend = canonical_backend_engine(state["active_backend"])
@@ -413,7 +444,10 @@ class FlexibleBackendManager:
                                 backend_efforts.pop("her", None)
                                 state_needs_repair = True
                 if state_needs_repair:
-                    self.state_store.replace(state)
+                    self.state_store.publish_repair(state, revision=revision)
+            except ConfigConflictError:
+                # Never start with a stale selection or overwrite a newer one.
+                raise
             except Exception as e:
                 self.logger.error(f"Failed to load state.json: {e}")
 
