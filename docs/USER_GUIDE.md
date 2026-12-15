@@ -69,6 +69,10 @@ configured-owner restrictions still apply. See
 and [recovery commands](https://github.com/Bazza1982/HASHI/blob/main/docs/RETRY_RESEND_COMMANDS.md)
 for persistence and failure behavior.
 
+For owner-only Call, live-voice and Translate timing controls, see
+[Runtime settings](CONFIGURATION.md#runtime-settings). These settings do not
+require a HASHI restart.
+
 ## Projects and Workzones
 
 Use /workzone to attach projects to the current agent. The same revisioned
