@@ -14,6 +14,7 @@ import os
 import time
 import math
 import aiohttp
+from orchestrator.runtime_settings import get_setting
 from orchestrator.openai_compatible_speech import (
     SpeechProtocolError,
     build_speech_request,
@@ -121,7 +122,7 @@ class MediaAdapters:
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         try:
             async with self.session_factory(
-                timeout=aiohttp.ClientTimeout(total=25), trust_env=False
+                timeout=aiohttp.ClientTimeout(total=get_setting("call.provider_http_timeout_s")), trust_env=False
             ) as session:
                 async with session.post(
                     target["base_url"].rstrip("/") + path,

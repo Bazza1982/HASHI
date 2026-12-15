@@ -264,7 +264,7 @@ class TestPhoneProviderOpening:
         # Model continuous PCM independently of the caller task. Gate the first
         # ACK explicitly so slow SQLite/Windows scheduling cannot accidentally
         # make the test exercise a different protocol phase.
-        self.manager._opening_output_timeout_seconds = 0.6
+        self.manager._opening_output_timeout = lambda: 0.6
         self.manager._control_timeout_seconds = 1.0
         self.adapter.acknowledge = False
         await self.observe("client.media_ready", input_active=True, playback_unlocked=True)

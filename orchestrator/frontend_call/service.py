@@ -7,6 +7,8 @@ import time
 import hashlib
 import inspect
 from contextlib import suppress
+
+from orchestrator.runtime_settings import get_setting
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -616,7 +618,11 @@ class CallService:
         return (
             self.startup_video_timeout
             if self.startup_video_timeout is not None
-            else call.video_policy["startup_timeout_seconds"]
+            else (
+                get_setting("call.startup_video_timeout_s")
+                if int(call.video_policy.get("startup_timeout_seconds") or 8) == 8
+                else call.video_policy["startup_timeout_seconds"]
+            )
         )
 
     async def close(self):
@@ -893,7 +899,7 @@ class CallService:
         # A continuous observer may never finish while frames keep arriving.
         # Wake on a published result, preserving the existing bounded wait.
         try:
-            async with asyncio.timeout(2.5):
+            async with asyncio.timeout(get_setting("call.vision_join_timeout_s")):
                 while call.phase == "active" and call.camera_enabled:
                     call.observation_changed.clear()
                     if (
@@ -2409,7 +2415,7 @@ class CallService:
             emit("opening_started", **self._facts(call, turn), stage="opening")
             self.ports.validate(call.owner, call.binding)
             visual_context = await self._opening_visual_context(call)
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(get_setting("call.opening_timeout_s")):
                 with diagnostic_context(**self._facts(call, turn), stage="opening"):
                     answer = await self.ports.opening(
                         call.owner,

@@ -60,8 +60,9 @@ def test_every_retained_command_declares_one_authoritative_scope() -> None:
 
 
 def test_scope_split_matches_the_authoritative_command_list() -> None:
-    # Specs: 54 per-Agent, 13 instance-wide, 12 dual-scope.
-    assert _spec_counts() == {SCOPE_AGENT: 54, SCOPE_GLOBAL: 13, SCOPE_BOTH: 12}
+    # Specs: 54 per-Agent, 14 instance-wide, 12 dual-scope.
+    # ``/settings`` (Runtime Settings Phase 1) joins the instance-wide list.
+    assert _spec_counts() == {SCOPE_AGENT: 54, SCOPE_GLOBAL: 14, SCOPE_BOTH: 12}
     runtime = {
         SCOPE_AGENT: 0,
         SCOPE_GLOBAL: 0,
@@ -73,14 +74,15 @@ def test_scope_split_matches_the_authoritative_command_list() -> None:
     # ``/batch`` is the ninth per-Agent runtime command.
     # ``/hashibackup`` is the twelfth: one package covers every Agent.
     # ``/localmodelwarmup`` is the thirteenth: warm-up is instance-wide.
-    assert runtime == {SCOPE_AGENT: 9, SCOPE_GLOBAL: 13, SCOPE_BOTH: 2}
+    # ``/settings`` is the fourteenth (Runtime Settings Phase 1): instance-wide.
+    assert runtime == {SCOPE_AGENT: 9, SCOPE_GLOBAL: 14, SCOPE_BOTH: 2}
 
     catalog = build_command_catalog(runtime_commands=load_runtime_commands())
     assert catalog["counts"] == {
         SCOPE_AGENT: 63,
-        SCOPE_GLOBAL: 26,
+        SCOPE_GLOBAL: 27,
         SCOPE_BOTH: 14,
-        "total": 103,
+        "total": 104,
     }
 
 
@@ -242,7 +244,7 @@ async def test_catalog_endpoint_serves_both_panels(tmp_path) -> None:
         assert payload["contract"] == {"type": "hashi.command-catalog", "version": 1}
         names = {row["name"] for row in payload["commands"]}
         assert {"reboot", "askme", "telegram", "hibernate"} <= names
-        assert payload["counts"]["total"] == 103
+        assert payload["counts"]["total"] == 104
 
         response = await client.get(
             "/api/commands/catalog", params={"panel": "agent", "locale": "zh-CN"}

@@ -17,6 +17,7 @@ import math
 import sys
 from urllib.parse import quote
 from orchestrator.phone_catalog import OPENAI_LIVE_VOICES
+from orchestrator.runtime_settings import get_setting
 from .openai_limits import (
     MAX_LIVE_INPUT_MESSAGES,
     MAX_LIVE_INPUT_TOKENS,
@@ -400,7 +401,11 @@ async def provider_http_session():
     async def reject_redirect(_session, _context, _params):
         raise LiveVoiceError("live_provider_redirect", 502)
     trace.on_request_redirect.append(reject_redirect)
-    timeout = aiohttp.ClientTimeout(total=40, connect=10, sock_read=30)
+    timeout = aiohttp.ClientTimeout(
+        total=get_setting("live_voice.provider_http_total_timeout_s"),
+        connect=10,
+        sock_read=get_setting("live_voice.provider_sock_read_timeout_s"),
+    )
     async with aiohttp.ClientSession(timeout=timeout, trace_configs=[trace], trust_env=False) as session:
         yield session
 
@@ -434,7 +439,7 @@ async def attach_provider(http: Any, *, key: str, provider_session_id: str):
         raise LiveVoiceError("live_credential_unavailable", 503)
     target = f"{ATTACH_ROOT}/{quote(identifier(provider_session_id), safe='')}/attach"
     return await http.ws_connect(target, headers={"Authorization": f"Bearer {key}"},
-                                 heartbeat=20, max_msg_size=MAX_FRAME_BYTES)
+                                 heartbeat=get_setting("live_voice.ws_heartbeat_s"), max_msg_size=MAX_FRAME_BYTES)
 
 
 def safe_sideband_event(raw: str) -> dict[str, Any] | None:

@@ -756,6 +756,18 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         ),
     ),
     CommandSpec("wol", "cmd_wol", "Send Wake-on-LAN magic packet [pc_name]", "tools", menu_visible=False),
+    CommandSpec(
+        "settings",
+        "cmd_settings",
+        "View or change runtime timeouts [list|get|set|reset]",
+        "tools",
+        guide=CommandGuide(
+            "/settings [list [group] | get <key> | set <key> <value> | reset <key|group|all>]",
+            choices=("list", "get", "set", "reset"),
+            choice_source="settings_subcommands",
+            example="/settings get call.provider_http_timeout_s",
+        ),
+    ),
 )
 
 

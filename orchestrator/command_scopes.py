@@ -394,6 +394,28 @@ COMMAND_SCOPE_TABLE: dict[str, CommandScopeSpec] = {
     "wol": _simple(SCOPE_GLOBAL, "host"),
     "fallback": _simple(SCOPE_GLOBAL, "models"),
     "language": _simple(SCOPE_GLOBAL, "instance"),
+    # Runtime settings are instance-wide operational knobs (Phase 1), so the
+    # command belongs to the control panel, never to a per-Agent one.
+    "settings": CommandScopeSpec(
+        scope=SCOPE_GLOBAL,
+        panel_category="ops",
+        global_actions=(
+            _a("list", "/settings list", label="panel.action.settings.global_list"),
+            _a(
+                "get",
+                "/settings get",
+                label="panel.action.settings.global_get",
+                needs_input=True,
+            ),
+            _a(
+                "set",
+                "/settings set",
+                label="panel.action.settings.global_set",
+                needs_input=True,
+            ),
+            _a("reset", "/settings reset all", label="panel.action.settings.global_reset"),
+        ),
+    ),
     "terminal": _simple(SCOPE_GLOBAL, "instance"),
     "help": _simple(SCOPE_GLOBAL, "help"),
     "version": _simple(SCOPE_GLOBAL, "diagnostics"),
