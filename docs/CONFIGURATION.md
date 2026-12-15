@@ -139,6 +139,28 @@ the owner of its identity and ports. An existing Git registration reads those
 facts without rebuilding them. Use status/doctor and the configured service
 address to verify ownership.
 
+## Runtime settings
+
+On versions that include Runtime Settings Phase 1, use the owner-facing
+`/settings` command to inspect or tune Call and live-voice timeouts and the
+Translate sentence-merge gap. These are per-instance overrides stored in
+`<bridge_home>/runtime_settings.json`. Changes are picked up on subsequent
+reads without restarting HASHI; a timeout already in progress is not reset.
+
+- `/settings list [call|live_voice|translate]` lists effective values.
+- `/settings get <key>` shows one effective value.
+- `/settings set <key> <value>` sets one override in the setting's displayed unit.
+- `/settings reset <key|group|all>` clears overrides and restores defaults.
+
+Trusted owner clients can read `GET /api/v1/settings`, apply a batch with
+`PATCH /api/v1/settings` (the `updates` object), or restore defaults with
+`POST /api/v1/settings/reset` (`scope` is `key`, `group`, or `all`;
+`target` is the key or group where applicable). The API requires existing
+admin authentication and owner authority. Pass the revision returned by a
+read as `expected_revision` on writes to avoid overwriting concurrent edits;
+on a conflict, read again before retrying. Unknown keys, invalid values and
+inconsistent timeout combinations are rejected before anything is saved.
+
 ## Instructions, skills, and scheduled work
 
 Use /sys for personal or instance-global instruction slots. Use /skill for
