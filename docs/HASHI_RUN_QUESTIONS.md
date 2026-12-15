@@ -108,6 +108,14 @@ The effective policy is their conjunction. `/askme` shows and changes both;
 changes this instance. Re-enabling the instance preserves Agent preferences.
 Changes are immediate and independent of presentation clients.
 
+The Codex CLI adapter reads the effective PAO policy before each `turn/start`
+and sends it as `additionalContext.hashi_askme` of kind `application`.
+The latest setting supersedes older question-card settings, including those
+in threads created before this change. Codex can retain the original developer
+instructions across `thread/resume`, so thread instructions contain only stable
+rules. Switching either preference takes effect on the next turn without
+`/new`. PAO still checks the live policy when a card is requested mid-turn.
+
 HERV3 includes its question-card instruction only when both question tools
 are in the selected request's tool catalogue, the request permits them, and
 PAO's current Agent and instance preferences are enabled. Before composing a

@@ -91,6 +91,56 @@ class RPCProcess:
 
 
 @pytest.mark.asyncio
+async def test_askme_tracks_both_switches_on_the_same_codex_thread(tmp_path):
+    from orchestrator.run_questions import QUESTION_DISABLED_INSTRUCTION, RunQuestions
+    from orchestrator.session_store import SessionStore
+
+    service = RunQuestions(SessionStore(tmp_path / "policy.sqlite3", instance_id="test"))
+    adapter = SimpleNamespace(config=SimpleNamespace(name="zelda", model="fixture-model"),
+                              _session_mode=True, _session_id=None,
+                              effective_workdir=tmp_path, _touch_activity=lambda: None)
+
+    class NoQuestionProcess(RPCProcess):
+        def write(self, data):
+            msg = json.loads(data)
+            if msg.get("method") != "turn/start":
+                return super().write(data)
+            self.sent.append(msg)
+            self.emit({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+
+    for scope, enabled, expected in [
+        ("agent", False, False),
+        ("agent", True, True),
+        ("agent", False, False),
+        ("instance", False, False),
+        ("agent", True, False),
+        ("instance", True, True),
+    ]:
+        proc = NoQuestionProcess()
+        bridge = InteractiveTurn(adapter, service, "test", "original prompt", [])
+        events = bridge.lines(proc, "medium")
+        assert json.loads(await anext(events))["type"] == "thread.started"
+        # A switch made while the thread was opening must apply to this turn.
+        service.set_question_policy(scope=scope, agent_id="zelda", enabled=enabled)
+        remaining = [json.loads(line) async for line in events]
+        assert remaining[-1]["type"] == "turn.completed"
+        method = "thread/resume" if adapter._session_id else "thread/start"
+        thread = next(m["params"] for m in proc.sent if m.get("method") == method)
+        if adapter._session_id:
+            assert thread["threadId"] == adapter._session_id
+        adapter._session_id = bridge.thread_id
+        turn = next(m["params"] for m in proc.sent if m.get("method") == "turn/start")
+        assert turn["threadId"] == "thread-1"
+        assert turn["input"] == [{"type": "text", "text": "original prompt"}]
+        policy = turn["additionalContext"]["hashi_askme"]
+        assert policy["kind"] == "application"
+        assert ("request_user_input" in policy["value"]) is expected
+        assert (QUESTION_DISABLED_INSTRUCTION in policy["value"]) is not expected
+        assert QUESTION_DISABLED_INSTRUCTION not in thread["developerInstructions"]
+        assert "request_user_input" not in thread["developerInstructions"]
+
+
+@pytest.mark.asyncio
 async def test_rpc_roundtrip_same_turn_then_final_and_usage(tmp_path):
     service, session, run, initial = running(tmp_path)
     adapter = SimpleNamespace(config=SimpleNamespace(name='zelda', model='fixture-model'),

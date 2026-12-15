@@ -428,7 +428,7 @@ async def test_disabled_native_rpc_returns_plain_question_without_creating_a_car
     assert not any(item["question"] == "Continue with blue?" for item in service.list(
         session_id=session["session_id"], owner_id="user:7"
     ))
-    start = next(message for message in proc.sent if message.get("method") == "thread/resume")
-    assert "final plain text" in start["params"]["developerInstructions"]
+    start = next(message for message in proc.sent if message.get("method") == "turn/start")
+    assert "final plain text" in start["params"]["additionalContext"]["hashi_askme"]["value"]
     assert any(event.get("item", {}).get("text") == "Which target?" for event in events)
     assert events[-1]["type"] == "turn.completed"
