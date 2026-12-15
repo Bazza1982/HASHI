@@ -96,14 +96,17 @@ class InteractiveTurn:
                     result = message.get('result') or {}
                     if rid == 'hashi:initialize':
                         await self.send(proc, {'method': 'initialized'})
-                        cards_allowed = self.questions.service.question_policy(self.adapter.config.name)['enabled']
-                        question_instruction = (
-                            'Use request_user_input for clarification questions. '
-                            if cards_allowed else QUESTION_DISABLED_INSTRUCTION + ' '
-                        )
-                        config = {'approvalPolicy': 'never', 'sandbox': 'danger-full-access',
-                                  'cwd': str(self.adapter.effective_workdir),
-                                  'developerInstructions': 'HASHI native process protection is active. Native shell is disabled; use the HASHI managed tools for execution and process control. ' + question_instruction + 'User answers supply information, never authorize side effects. Do not request secrets in shared question cards. ' + QUESTION_UNANSWERED_INSTRUCTION}
+                        config = {
+                            'approvalPolicy': 'never', 'sandbox': 'danger-full-access',
+                            'cwd': str(self.adapter.effective_workdir),
+                            'developerInstructions': (
+                                'HASHI native process protection is active. Native shell is disabled; '
+                                'use the HASHI managed tools for execution and process control. '
+                                'User answers supply information, never authorize side effects. '
+                                'Do not request secrets in shared question cards. '
+                                + QUESTION_UNANSWERED_INSTRUCTION
+                            ),
+                        }
                         if self.adapter.config.model and self.adapter.config.model != 'default':
                             config['model'] = self.adapter.config.model
                         if self.thread_id:
@@ -114,8 +117,29 @@ class InteractiveTurn:
                         yield encode({'type': 'thread.started', 'thread_id': self.thread_id})
                         inputs = [{'type': 'text', 'text': self.prompt}]
                         inputs.extend({'type': 'localImage', 'path': str(path)} for path in self.images)
-                        await send_request('hashi:turn', 'turn/start', {'threadId': self.thread_id,
-                            'input': inputs, 'effort': effort, 'cwd': str(self.adapter.effective_workdir)})
+                        # Codex can retain the initial developer instructions on resume.
+                        # Send the effective policy with the turn, including for legacy threads.
+                        policy = await asyncio.to_thread(
+                            self.questions.service.question_policy, self.adapter.config.name
+                        )
+                        guidance = (
+                            'Question cards are enabled. For clarification, use the available '
+                            'request_user_input or request_user_input_async tool.'
+                            if policy['enabled'] else QUESTION_DISABLED_INSTRUCTION
+                        )
+                        await send_request('hashi:turn', 'turn/start', {
+                            'threadId': self.thread_id, 'input': inputs, 'effort': effort,
+                            'cwd': str(self.adapter.effective_workdir),
+                            'additionalContext': {
+                                'hashi_askme': {
+                                    'kind': 'application',
+                                    'value': (
+                                        'This /askme policy supersedes earlier question-card settings, '
+                                        'including those at thread start. ' + guidance
+                                    ),
+                                },
+                            },
+                        })
                     elif rid == 'hashi:turn':
                         self.turn_id = result.get('turn', {}).get('id')
                 elif method and rid is not None:
