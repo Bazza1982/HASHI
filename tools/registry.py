@@ -268,7 +268,7 @@ class ToolResult:
     details: dict[str, Any] | None = None
 
 
-MAX_TEXT_TOOL_OUTPUT_CHARS = 20_000
+MAX_TEXT_TOOL_OUTPUT_CHARS = 40_000
 _IMAGE_OUTPUT_TOOLS = frozenset(
     {"browser_screenshot", "desktop_screenshot", "windows_screenshot"}
 )

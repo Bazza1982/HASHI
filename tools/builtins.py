@@ -925,11 +925,11 @@ async def execute_file_read(
         return f"Error: path is not a file: {path}"
 
     offset = max(1, int(args.get("offset", 1)))
-    limit = max(1, min(500, int(args.get("limit", 500))))
-    # Leave room inside MAX_TEXT_TOOL_OUTPUT_CHARS (20,000) for the header and
+    limit = max(1, min(800, int(args.get("limit", 800))))
+    # Leave room inside MAX_TEXT_TOOL_OUTPUT_CHARS (40,000) for the header and
     # the continuation notice; otherwise the registry clips the tail and a
     # caller can never learn where to resume.
-    max_chars = 18_000
+    max_chars = 36_000
     raw_char_offset = args.get("char_offset")
     char_offset: int | None = None
     if raw_char_offset not in (None, ""):

@@ -1423,6 +1423,76 @@ async def test_local_tool_loop_limit_refuses_tool_dispatch_on_wrapup_round(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_local_read_streak_nudge_and_150_turn_budget(tmp_path, monkeypatch):
+    import adapters.openrouter_api as or_mod
+    from adapters.openrouter_api import _APIResult
+
+    assert or_mod.LOCAL_MAX_TOOL_LOOPS == 150
+    assert or_mod.LOCAL_READ_STREAK_NUDGE_THRESHOLD == 15
+    monkeypatch.setattr(or_mod, "LOCAL_READ_STREAK_NUDGE_THRESHOLD", 2)
+
+    hli = HLIAdapter(
+        AgentConfig(
+            name="spark_dev",
+            engine="hli-api",
+            workspace_dir=tmp_path,
+            system_md=tmp_path / "agent.md",
+            model="qwen4-35b-a3b-q8-0",
+            is_active=True,
+            extra={"hli_url": "http://127.0.0.1:19446"},
+        ),
+        GlobalConfig(authorized_id=1),
+    )
+
+    class _FakeTools:
+        def get_tool_definitions(self, *args, **kwargs):
+            return [
+                {
+                    "type": "function",
+                    "function": {"name": "file_read", "parameters": {"type": "object", "properties": {}}},
+                }
+            ]
+
+    hli.tool_registry = _FakeTools()
+    hli.client = object()
+    seen_messages: list[list[dict]] = []
+
+    async def fake_call_api(payload, *args, **kwargs):
+        seen_messages.append([dict(m) for m in payload.get("messages") or []])
+        call_no = len(seen_messages)
+        if call_no <= 2:
+            return _APIResult(
+                text="",
+                tool_calls=[
+                    {
+                        "id": f"rd_{call_no}",
+                        "type": "function",
+                        "function": {"name": "file_read", "arguments": "{}"},
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        return _APIResult(text="done", tool_calls=[], finish_reason="stop")
+
+    async def fake_run_tools(tool_calls, messages, on_stream_event=None, **kwargs):
+        for tc in tool_calls:
+            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": "file content"})
+        return []
+
+    monkeypatch.setattr(hli, "_call_api_once", fake_call_api)
+    monkeypatch.setattr(hli, "_run_tool_calls", fake_run_tools)
+
+    resp = await hli.generate_response(prompt="Inspect then edit", request_id="req-read-nudge")
+    assert resp.is_success is True
+    assert len(seen_messages) == 3
+    nudge_msgs = [
+        m["content"] for m in seen_messages[2]
+        if m.get("role") == "user" and "consecutive read/inspection rounds" in str(m.get("content", ""))
+    ]
+    assert len(nudge_msgs) == 1
+
+
+@pytest.mark.asyncio
 async def test_hli_prepare_payload_capacity_rebuilds_from_compacted_history_on_retry(tmp_path, monkeypatch):
     """PIT-10: After LLM Compact succeeds, retrying the same payload rebuilds from compacted history without re-running Compact."""
     from types import SimpleNamespace

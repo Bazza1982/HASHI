@@ -2150,9 +2150,13 @@ DEFAULT_WORKING_CONTEXT_TARGET_TOKENS = 300_000
 # latency well before their hard window limit. Keep their intra-turn working
 # context in a responsive band while leaving cloud models untouched.
 DEFAULT_LOCAL_WORKING_CONTEXT_TARGET_TOKENS = 96_000
-LOCAL_MAX_TOOL_LOOPS = 120
+LOCAL_MAX_TOOL_LOOPS = 150
 LOCAL_SHELL_STREAK_NUDGE_THRESHOLD = 6
+LOCAL_READ_STREAK_NUDGE_THRESHOLD = 15
 _LOCAL_EDIT_TOOL_NAMES = frozenset({"text_replace", "file_write", "file_manage"})
+_LOCAL_READ_TOOL_NAMES = frozenset(
+    {"file_read", "file_search", "code_search", "file_list", "log_query"}
+)
 _DEFAULT_CLOUD_CONTEXT_WINDOW_TOKENS = 128_000
 _DEFAULT_LOCAL_CONTEXT_WINDOW_TOKENS = 32_768
 _HIGH_WATERMARK_RATIO = 0.85
@@ -5879,6 +5883,7 @@ class OpenRouterAdapter(BaseBackend):
             )
             is_local_context_adapter = self._is_local_context_adapter()
             local_shell_streak = 0
+            local_read_streak = 0
             local_loop_limit_reached = False
             for loop_idx in count():
                 provider_call_retry_count = 0
@@ -6847,10 +6852,16 @@ class OpenRouterAdapter(BaseBackend):
                     }
                     if round_tool_names & _LOCAL_EDIT_TOOL_NAMES:
                         local_shell_streak = 0
+                        local_read_streak = 0
                     elif round_tool_names == {"shell"}:
                         local_shell_streak += 1
+                        local_read_streak += 1
+                    elif round_tool_names and round_tool_names <= _LOCAL_READ_TOOL_NAMES:
+                        local_shell_streak = 0
+                        local_read_streak += 1
                     else:
                         local_shell_streak = 0
+                        local_read_streak = 0
                     if loop_idx + 1 >= LOCAL_MAX_TOOL_LOOPS:
                         local_loop_limit_reached = True
                         messages.append(
@@ -6880,6 +6891,20 @@ class OpenRouterAdapter(BaseBackend):
                                     "commands without editing any file. Pause, re-read the "
                                     "exact failing code lines, identify the root cause, and "
                                     "make a targeted edit—or stop and report the exact blocker."
+                                ),
+                            }
+                        )
+                    elif local_read_streak >= LOCAL_READ_STREAK_NUDGE_THRESHOLD:
+                        local_read_streak = 0
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "[Runtime guard] You have run "
+                                    f"{LOCAL_READ_STREAK_NUDGE_THRESHOLD} consecutive "
+                                    "read/inspection rounds without editing any file. "
+                                    "Stop re-reading and apply your first targeted edit "
+                                    "now—or stop and report the exact blocker."
                                 ),
                             }
                         )
