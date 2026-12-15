@@ -283,15 +283,9 @@ def _verified_restart_receipt(payload: dict[str, Any], *, expected_target: str) 
 
 
 def _restart_completed_text(payload: dict[str, Any]) -> str:
-    evidence = payload.get("evidence") or {}
-    return ui_language.tr(
-        "api.restart.completed",
-        instance=str(payload.get("target_instance") or "HASHI"),
-        old_pid=str(evidence.get("old_pid") or "?"),
-        new_pid=str(evidence.get("new_pid") or "?"),
-        generation=str(evidence.get("generation_id") or "unknown"),
-        restart_id=str(payload.get("restart_id") or "unknown"),
-    )
+    from orchestrator.reboot_ui import restart_notice
+
+    return restart_notice(payload, status="succeeded")
 
 
 def _restart_remote_address(runtime: Any) -> str:

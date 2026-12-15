@@ -312,31 +312,54 @@ def operation_notice(record):
     )["text"]
 
 
+def render_restart_completion(message_key, args, *, locale=None):
+    """Use the same plain text for delivery, retries and the status view."""
+    instance = str(args.get("instance") or "HASHI").strip()
+    ms = args.get("duration_ms")
+    duration = ""
+    if type(ms) in (int, float) and 0 <= ms < float("inf"):
+        minutes, seconds = divmod(int(ms / 1000 + 0.5), 60)
+        if minutes and not seconds:
+            duration = ui_language.tr("api.restart.whole_minutes", locale=locale, minutes=minutes)
+        else:
+            duration = ui_language.tr(
+                "status.duration.minutes" if minutes else "status.duration.seconds",
+                locale=locale, minutes=minutes, seconds=seconds,
+            )
+    elapsed = ui_language.tr("api.restart.elapsed", locale=locale, duration=duration) if duration else ""
+    ready = str(args.get("ready", "")).strip()
+    total = str(args.get("total", "")).strip()
+    failed = str(args.get("failed") or "").strip()
+    if ready.isdecimal() and total.isdecimal() and total != "0":
+        if message_key == "api.restart.completed_degraded" and failed:
+            return ui_language.tr(
+                message_key, locale=locale, instance=instance, elapsed=elapsed,
+                ready=ready, total=total, failed=failed,
+            )
+        if message_key == "api.restart.completed" and ready == total:
+            return ui_language.tr(
+                "api.restart.completed_all", locale=locale, instance=instance,
+                elapsed=elapsed, total=total,
+            )
+    # Older Remotes may have neither roster details nor a final measurement.
+    return ui_language.tr(
+        "api.restart.completed_timed" if duration else "api.restart.completed",
+        locale=locale, instance=instance, duration=duration,
+    )
+
+
 def restart_notice(record, *, status):
     """Render an already verified Remote outcome without deriving new truth."""
     language = record.get("notify_locale")
+    if status == "succeeded":
+        from remote.restart_receipts import restart_completion_fields
+
+        return render_restart_completion(*restart_completion_fields(record), locale=language)
     key = {
         "running": "api.restart.requested",
-        "succeeded": "api.restart.completed",
         "unconfirmed": "api.restart.ack_unknown",
     }.get(status, "api.restart.failed_notice")
-    render_args = {"instance": str(record.get("target_instance") or "HASHI")}
-    degraded = record.get("degraded")
-    if (
-        status == "succeeded"
-        and isinstance(degraded, dict)
-        and degraded.get("ready")
-        and degraded.get("total")
-    ):
-        # The restart finished; name what did not come back instead of
-        # reporting a plain success.
-        key = "api.restart.completed_degraded"
-        render_args.update(
-            ready=str(degraded["ready"]),
-            total=str(degraded["total"]),
-            failed=str(degraded.get("failed") or "?"),
-        )
-    return ui_language.tr(key, locale=language, **render_args)
+    return ui_language.tr(key, locale=language, instance=str(record.get("target_instance") or "HASHI"))
 
 
 def render_status(record, *, locale=None):

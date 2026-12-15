@@ -3553,19 +3553,13 @@ def _restart_failure_notice(record: dict[str, Any]) -> tuple[str, str]:
 
 
 def _restart_notice_fallback_text(
-    message_key: str, message_args: dict[str, str]
+    message_key: str, message_args: dict[str, Any], *, locale: str | None = None
 ) -> str:
+    if message_key in {"api.restart.completed", "api.restart.completed_degraded"}:
+        from orchestrator.reboot_ui import render_restart_completion
+
+        return render_restart_completion(message_key, message_args, locale=locale or "en")
     instance = message_args.get("instance") or "HASHI"
-    if message_key == "api.restart.completed":
-        return f"✅ {instance} restarted and is back online."
-    if message_key == "api.restart.completed_degraded":
-        ready = message_args.get("ready") or "?"
-        total = message_args.get("total") or "?"
-        failed = message_args.get("failed") or "unknown"
-        return (
-            f"✅ {instance} restarted (degraded: {ready}/{total} agents ready; "
-            f"failed: {failed})."
-        )
     if message_key == "api.restart.qualification_failed":
         return f"❌ {instance} could not verify the installed runtime. Restart was cancelled."
     stage = message_args.get("stage") or "unknown stage"
@@ -3583,20 +3577,14 @@ def _notify_restart_result(
     normalized_agent = str(agent or "").strip()
     if not normalized_agent:
         return {"state": "not_requested"}
-    message_args = {
-        "instance": str(record.get("target_instance") or "HASHI"),
-    }
     if record.get("state") == "completed":
-        # Report the verified Core restart. Optional connector snapshots remain
-        # in the receipt and health diagnostics, not in the completion notice;
-        # failed Agents are named because they stay unavailable afterwards.
-        degraded = _restart_degraded_summary(record)
-        if degraded is None:
-            message_key = "api.restart.completed"
-        else:
-            message_key = "api.restart.completed_degraded"
-            message_args.update(degraded)
+        from remote.restart_receipts import restart_completion_fields
+
+        if "degraded" not in record:
+            record = {**record, "degraded": _restart_degraded_summary(record)}
+        message_key, message_args = restart_completion_fields(record)
     else:
+        message_args = {"instance": str(record.get("target_instance") or "HASHI")}
         message_key = "api.restart.failed_detail"
         stage, reason = _restart_failure_notice(record)
         if record.get("phase") == "runtime_qualification":
@@ -3651,7 +3639,7 @@ def _notify_restart_result(
                 {
                     "agent": normalized_agent,
                     "text": _restart_notice_fallback_text(
-                        message_key, message_args
+                        message_key, message_args, locale=record.get("notify_locale")
                     ),
                 },
                 separators=(",", ":"),

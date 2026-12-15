@@ -200,7 +200,12 @@ terminal startup - Backend API and local services serving, some configured
 Agents failed to start - also completes it instead of polling to the
 verification deadline, because those Agents cannot recover by waiting. Such a
 receipt carries `degraded: {ready, total, failed}` and the completion notice
-names the Agents that stayed down. Agents the backend preflight rejected
+shows the measured restart time and online count, with failed Agent IDs on
+a separate warning line. A fully available roster shows the total online.
+The duration ends at verified Core completion and excludes any subsequent
+Remote refresh. Use the same localized wording for chat delivery and the
+restart status view. Omit missing timing or roster data on older records.
+Agents the backend preflight rejected
 (`startup.skipped_agents`, for example a missing CLI or unusable provider
 credentials) never reach `agent_states`/`failed_agents`/`total`, so Remote
 counts them itself: they are named in `failed` and added to `total`, and a

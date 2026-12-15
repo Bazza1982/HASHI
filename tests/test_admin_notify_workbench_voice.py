@@ -279,6 +279,28 @@ class AdminNotifyWorkbenchVoiceTest(AioHTTPTestCase):
         self.assertEqual(blocks[0]["format"], "plain")
         self.assertEqual(blocks[0]["text"], plain_text)
 
+    async def test_restart_message_in_workbench_includes_elapsed_time_and_failed_ids(self):
+        from unittest.mock import patch
+
+        with patch("orchestrator.workbench_api.preferred_locale", return_value="zh-CN"):
+            resp = await self._post_notify({
+                "agent": "agent7", "workbench_only": True,
+                "publication_id": "wb-restart-agent-failures",
+                "message_key": "api.restart.completed_degraded",
+                "message_args": {
+                    "instance": "DEMO", "duration_ms": 73250.0,
+                    "ready": "5", "total": "6", "failed": "agent2",
+                },
+            })
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        ctx = self._stored_message_context(body["message_id"], body["session_id"])
+        self.assertEqual(ctx["content_format"], "plain-text")
+        self.assertEqual(ctx["frontend_presentation"]["content_blocks"][0]["text"], (
+            "✅ DEMO 重启成功，耗时 1 分 13 秒，5/6 位智能体在线。\n\n"
+            "⚠️ 以下智能体启动失败，需要关注：agent2"
+        ))
+
     async def test_system_notice_stays_plain_text_even_when_markdown_requested(self):
         resp = await self._post_notify(
             {
