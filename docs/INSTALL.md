@@ -2,7 +2,7 @@
 
 > This is the **single source of truth** for installing and running HASHI.
 >
-> Scope: current source-candidate installation, npm command packaging, and
+> Scope: source installation, npm command packaging, and
 > isolated instances. Published packages may lag behind this source.
 
 ---
@@ -20,8 +20,7 @@
 - [Nagare developer install](#nagare-core-developer-install)
 
 Check [release and package selection](RELEASES.md) before choosing an archive
-or npm version. The development checkout is the v6 Beta source, not an
-npm or installer publication. Read the [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md)
+or npm version. The [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) release provides source code only. Read the [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md)
 and [migration guide](MIGRATION_AND_RETIREMENTS.md) before replacing an existing
 installation.
 
@@ -50,7 +49,7 @@ hashi help
 
 Use Node.js 18+ and npm 9+ as declared in the package metadata, plus the
 approved CPython 3.12.13 interpreter in the same OS environment.
-For the unreleased source candidate, follow [Source install](#source-install).
+For the v6 Beta, follow [Source install](#source-install).
 
 Post-install prepares a versioned, user-scoped pair of independent Core and
 Functions environments using the approved CPython policies. It copies a fresh
@@ -202,11 +201,12 @@ silently restored.
 
 ## Source install
 
-Install Git and the approved CPython **3.12.13** interpreter first. Clone the
-repository; the directory name below matches Git's case-sensitive default:
+Install Git and the approved CPython **3.12.13** interpreter first. The following
+command checks out the published beta at a fixed tag. Omit `--branch v6.0.0-beta.1`
+to follow the default development branch instead.
 
 ```bash
-git clone https://github.com/Bazza1982/HASHI.git
+git clone --branch v6.0.0-beta.1 https://github.com/Bazza1982/HASHI.git
 cd HASHI
 python --version
 ```
@@ -215,7 +215,7 @@ python --version
 the Windows `py -3.12` launcher instead if needed, after verifying its exact
 patch version.
 
-The current source candidate uses the same canonical preparation as npm. Install
+The v6 Beta uses the same canonical preparation as npm. Install
 Node.js 18+ as well, keep the approved Python available, and run from the clean
 committed repository root:
 

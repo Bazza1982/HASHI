@@ -10,10 +10,13 @@ Core generation, functional generation, and maintenance revision.
 
 ## [Unreleased]
 
-Target source candidate: **v6.0.0-beta.1** (Python **6.0.0b1**).
-Local-first HASHI advances to Beta based on stable internal testing reported by
-its owner. This section describes prepared source, not a published tag or
-installer. See the [v6 Beta notes](docs/RELEASE_NOTES_v6.0.0-beta.1.md).
+[Changes since v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/compare/v6.0.0-beta.1...main)
+
+## [6.0.0-beta.1] - 2026-12-16
+
+Published [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) from [8584061d](https://github.com/Bazza1982/HASHI/commit/8584061d1ee778186acfaf83b023e6c4ac0067b4) as a source-only GitHub pre-release
+(Python `6.0.0b1`). See the [v6 Beta notes](docs/RELEASE_NOTES_v6.0.0-beta.1.md)
+and [migration guide](docs/MIGRATION_AND_RETIREMENTS.md) before upgrading.
 
 ### HERV3 OpenRouter batch path
 
