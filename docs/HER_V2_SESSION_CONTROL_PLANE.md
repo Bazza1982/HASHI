@@ -83,11 +83,16 @@ The existing fixed-session SQLite store now owns these durable projections:
 
 | Table | Authority |
 |---|---|
-| `her_session_events` | Append-only canonical event order |
+| `her_session_events` | Append-only canonical event order and digest of the logical facts |
+| `her_provider_context_items` | Ordered per-Turn checkpoint positions and item digests |
+| `her_session_bodies` | Session-local immutable bodies for new positions and request fragments |
 | `her_active_turn_recovery` | Materialised `ActiveTurnRecoveryState` |
 | `her_settled_checkpoints` | Latest settled, Provider-neutral Session checkpoint |
 | `her_provider_requests` | Immutable facts for each real Provider request |
 | `her_provider_request_valuations` | Price-versioned monetary valuation |
+
+For reading mixed inline and referenced records and for rollback constraints,
+see [Fixed Session storage](HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
 
 Each Strategy result, Plan, tool intent, tool receipt, side-effect boundary,
 remaining-work projection, transition, and Provider request is written through

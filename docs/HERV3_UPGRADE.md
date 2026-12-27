@@ -3,6 +3,44 @@
 For everyday engine, provider and display controls, see the [user guide](USER_GUIDE.md).
 [Migration and retirements](MIGRATION_AND_RETIREMENTS.md) covers older configurations.
 
+## Fixed Session storage for new writes
+
+HERV3 owns this layout in the Function's `HerSessionStore`. It changes how the
+store represents facts on disk. Prompt construction, context limits, Compact,
+receipt handling, permission checks and the messages sent to providers stay
+unchanged.
+
+- Each checkpoint keeps a position for every item, including repeats. New
+  positions reference exact, immutable content in `her_session_bodies` scoped
+  to one Session and one item kind. Reads verify scope, order, count, item
+  digests and the complete checkpoint digest. Replacing a checkpoint drops
+  only bodies whose last context position has gone away.
+- A large `runtime_request_received` event with rendered exchange history
+  stores an ordered list of local body IDs in the envelope's
+  `_request_parts_v1` field. The separator is only a storage hint. Reassembly
+  never re-renders or trims text. Event identity and digest still cover the
+  complete original facts. Use `_logical_event_json` for full request replay.
+  The event header remains available to bounded SQL projections.
+- The existing SQLite transaction covers the bodies, positions, event and
+  recovery changes together. Missing, damaged or foreign references fail
+  verification. Retries with changed facts still conflict.
+
+**Upgrade and rollback.** Opening an older database adds the new table and
+nullable reference column. Older inline items and events remain readable.
+There is no historical rewrite or automatic space reclamation. Future savings
+depend on repetition in new writes.
+
+Before adopting, quiesce writers and verify a consistent SQLite backup. Keep
+all workers sharing a database on the same compatible Function generation.
+Older readers cannot resolve shared positions or segmented events. For a
+rollback before new writes, restore the pre-upgrade snapshot. If there have
+been writes, retain the new database and use a compatible reader until an
+offline copy has been expanded to inline form and verified with the old reader.
+Restoring a stale snapshot alone would lose those writes. No live converter
+runs during startup.
+
+Focused regression coverage lives in `tests/test_herv3_session_storage.py`.
+
 ## 2026-12-01 Session statistics projection
 
 Low-cost status reads use a derived projection over the canonical HER tables:
