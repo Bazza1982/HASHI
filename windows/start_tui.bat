@@ -26,6 +26,10 @@ for /f "tokens=1-3 delims=/ " %%a in ("%DATE%") do set D=%%a-%%b-%%c
 for /f "tokens=1-3 delims=:." %%a in ("%TIME: =0%") do set T=%%a%%b%%c
 set LOG_FILE=%LOG_DIR%\tui_%D%_%T%.log
 
+:: ---- Instance home (honor caller BRIDGE_HOME, resolve relative paths before cd) ----
+if not defined BRIDGE_HOME set "BRIDGE_HOME=%ROOT%"
+for %%I in ("%BRIDGE_HOME%") do set "BRIDGE_HOME=%%~fI"
+
 :: ---- Bootstrap interpreter (may lack the TUI packages; stdlib only) ----
 set "BOOTSTRAP="
 if exist "%ROOT%\python\python.exe" set "BOOTSTRAP=%ROOT%\python\python.exe"
@@ -56,8 +60,8 @@ echo ==================================================== >> "%LOG_FILE%"
 
 set "PID_FILE="
 set "INSTANCE_ID=HASHI"
-for /f "delims=" %%P in ('""%PYTHON_EXE%" -B "%ROOT%\scripts\resolve_instance_runtime.py" --code-root "%ROOT%" --bridge-home "%ROOT%" --field pid-path" 2^>nul') do set "PID_FILE=%%P"
-for /f "delims=" %%P in ('""%PYTHON_EXE%" -B "%ROOT%\scripts\resolve_instance_runtime.py" --code-root "%ROOT%" --bridge-home "%ROOT%" --field instance-id" 2^>nul') do set "INSTANCE_ID=%%P"
+for /f "delims=" %%P in ('call "%BOOTSTRAP%" -B "%ROOT%\scripts\resolve_instance_runtime.py" --code-root "%ROOT%" --bridge-home "%BRIDGE_HOME%" --field pid-path 2^>nul') do set "PID_FILE=%%P"
+for /f "delims=" %%P in ('call "%BOOTSTRAP%" -B "%ROOT%\scripts\resolve_instance_runtime.py" --code-root "%ROOT%" --bridge-home "%BRIDGE_HOME%" --field instance-id 2^>nul') do set "INSTANCE_ID=%%P"
 
 :: Check if main bridge is running via PID file
 set BRIDGE_RUNNING=0
