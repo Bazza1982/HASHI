@@ -97,6 +97,25 @@ def _started_broker(tmp_path: Path) -> tuple[CapabilityBroker, str]:
     return broker, bootstrap["bootstrap_token"]
 
 
+@pytest.mark.parametrize("bind,hosts,expected", [
+    ("0.0.0.0", ("127.0.0.1",), "127.0.0.1"),
+    ("172.29.144.7", ("127.0.0.1",), "172.29.144.7"),
+    ("0.0.0.0", ("172.29.144.1", "127.0.0.1"), "172.29.144.7"),
+])
+def test_device_registration_survives_lan_address_change(tmp_path, monkeypatch, bind, hosts, expected):
+    monkeypatch.setattr("orchestrator.capability_broker.discover_worker_callback_hosts", lambda: hosts)
+    kernel = _kernel(tmp_path)
+    kernel.workbench_api = SimpleNamespace(bind_host=bind)
+    broker = CapabilityBroker(kernel)
+    endpoint = _workbench(port=24567)
+    broker.start(endpoint)
+    saved = json.loads(broker.bootstrap_path.read_text(encoding="utf-8"))
+    base = f"http://{expected}:24567/api/device-capabilities"
+    assert saved["registration_url"] == base + "/register"
+    assert saved["heartbeat_url"] == base + "/heartbeat"
+    assert endpoint.host == "172.29.144.7"
+
+
 def test_bootstrap_uses_actual_nondefault_workbench_endpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "orchestrator.capability_broker.discover_worker_callback_hosts",
