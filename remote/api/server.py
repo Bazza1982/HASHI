@@ -185,7 +185,24 @@ _WORKBENCH_GATEWAY_VERBOSE_SUCCESS_EVENTS = frozenset(
 _WORKBENCH_GATEWAY_SLOW_REQUEST_MS = 1000
 
 
-def _workbench_gateway_log_level(event: str, facts: dict[str, Any]) -> int:
+# The six per-request relay steps that used to flood INFO on every healthy
+# call.  They are dropped entirely unless the request was slow, failed, or
+# full diagnostics were requested with ``HASHI_VERBOSE_LOGS=1``.
+_WORKBENCH_GATEWAY_PROCESS_EVENTS = frozenset(
+    {
+        "asgi_response_started",
+        "local_response_headers",
+        "local_response_body_started",
+        "local_response_body_completed",
+        "proxy_response_ready",
+        "asgi_response_completed",
+    }
+)
+
+
+def _workbench_gateway_log_level(event: str, facts: dict[str, Any]) -> int | None:
+    """Level for one gateway lifecycle fact; ``None`` means emit nothing."""
+
     status = facts.get("status")
     failure_status = (
         isinstance(status, int) and not isinstance(status, bool) and status >= 400
@@ -206,7 +223,11 @@ def _workbench_gateway_log_level(event: str, facts: dict[str, Any]) -> int:
             and not isinstance(duration, bool)
             and duration >= _WORKBENCH_GATEWAY_SLOW_REQUEST_MS
         )
-        return logging.INFO if slow else logging.DEBUG
+        if slow:
+            return logging.INFO
+        if event in _WORKBENCH_GATEWAY_PROCESS_EVENTS:
+            return None
+        return logging.DEBUG
     return logging.INFO
 
 
@@ -214,7 +235,7 @@ def _workbench_gateway_log(event: str, **facts: Any) -> None:
     """Best-effort, content-free lifecycle evidence for the loopback relay."""
     try:
         level = _workbench_gateway_log_level(event, facts)
-        if not logger.isEnabledFor(level):
+        if level is None or not logger.isEnabledFor(level):
             return
         record = {"event": event, **{key: value for key, value in facts.items() if value is not None}}
         logger.log(

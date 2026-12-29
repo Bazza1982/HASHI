@@ -184,12 +184,11 @@ def test_gateway_proxy_authenticates_exact_body_and_forwards_api_request(
     assert response.headers["x-hashi-correlation-id"] == "call-request-1"
     assert response.headers["x-hashi-trace-id"] == "call-trace-1"
     names = [row["event"] for row in _gateway_events(caplog)]
-    assert (
-        names.index("proxy_received")
-        < names.index("proxy_authenticated")
-        < names.index("proxy_response_ready")
-    )
-    assert names.index("proxy_response_ready") < names.index("asgi_response_completed")
+    assert names.index("proxy_received") < names.index("proxy_authenticated")
+    # Healthy fast 2xx per-request process logs are dropped entirely unless
+    # HASHI_VERBOSE_LOGS=1 restores full diagnostics.
+    assert "proxy_response_ready" not in names
+    assert "asgi_response_completed" not in names
     info_names = [
         json.loads(record.getMessage().removeprefix("workbench gateway "))["event"]
         for record in caplog.records

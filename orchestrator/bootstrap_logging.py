@@ -403,11 +403,27 @@ def setup_console_logging() -> logging.StreamHandler:
     return handler
 
 
+_SESSION_DIR_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}$")
+
+
+def _path_in_use(path: Path) -> bool:
+    """True when another handle holds ``path`` open (Windows sharing probe)."""
+
+    if os.name != "nt":
+        return False
+    try:
+        # Windows refuses to rename a file whose handle lacks FILE_SHARE_DELETE.
+        os.rename(path, path)
+        return False
+    except OSError:
+        return True
+
+
 def _entry_is_active(path: Path, *, active: set[Path], now: float) -> bool:
     resolved = path.resolve()
-    if resolved in active:
-        return True
     if any(active_path == resolved or resolved in active_path.parents for active_path in active):
+        return True
+    if any(active_path in resolved.parents for active_path in active):
         return True
     try:
         newest = path.stat().st_mtime
@@ -421,8 +437,12 @@ def _entry_is_active(path: Path, *, active: set[Path], now: float) -> bool:
                     child_times.append(child.stat().st_mtime)
                 except OSError:
                     continue
+                if child.is_file() and _path_in_use(child):
+                    return True
         if child_times:
             newest = max(child_times)
+    elif _path_in_use(path):
+        return True
     return newest >= now - _ACTIVE_LOG_GRACE_SECONDS
 
 
@@ -433,7 +453,12 @@ def cleanup_old_logs(
     now: float | None = None,
     active_paths: tuple[str | Path, ...] = (),
 ) -> dict[str, int]:
-    """Remove expired worker logs and session directories, never active ones."""
+    """Remove expired worker logs and timestamped session directories.
+
+    Only ``logs/<agent>/YYYY-MM-DD_HHMMSS`` directories are candidates; any
+    directory that is explicitly active, recently written, or holds an open
+    file is skipped as a whole so no live session loses its evidence.
+    """
 
     root = Path(logs_dir)
     removed_files = 0
@@ -468,6 +493,8 @@ def cleanup_old_logs(
         for session_dir in agent_dir.iterdir():
             if not session_dir.is_dir():
                 continue
+            if not _SESSION_DIR_PATTERN.match(session_dir.name):
+                continue
             if _entry_is_active(session_dir, active=active, now=moment):
                 continue
             try:
@@ -490,7 +517,13 @@ def cleanup_old_logs(
     return {"files": removed_files, "dirs": removed_dirs}
 
 
-def setup_bridge_file_logging(global_cfg, bridge_logger: logging.Logger, scheduler_logger: logging.Logger | None = None):
+def setup_bridge_file_logging(
+    global_cfg,
+    bridge_logger: logging.Logger,
+    scheduler_logger: logging.Logger | None = None,
+    *,
+    active_paths: tuple[str | Path, ...] = (),
+):
     """Route bridge-level audit logs and scheduler logs to bridge.log."""
     bridge_log_path = global_cfg.base_logs_dir / "bridge.log"
     global_cfg.base_logs_dir.mkdir(parents=True, exist_ok=True)
@@ -505,16 +538,17 @@ def setup_bridge_file_logging(global_cfg, bridge_logger: logging.Logger, schedul
         datefmt="%Y-%m-%d %H:%M:%S",
     ))
     with suppress(Exception):
-        cleanup_old_logs(global_cfg.base_logs_dir)
+        cleanup_old_logs(global_cfg.base_logs_dir, active_paths=tuple(active_paths))
 
+    level = logging.DEBUG if verbose_logs_enabled() else logging.INFO
     bridge_logger.handlers.clear()
-    bridge_logger.setLevel(logging.DEBUG)
+    bridge_logger.setLevel(level)
     bridge_logger.propagate = False
     bridge_logger.addHandler(handler)
 
     if scheduler_logger is not None:
         scheduler_logger.handlers.clear()
-        scheduler_logger.setLevel(logging.DEBUG)
+        scheduler_logger.setLevel(level)
         scheduler_logger.propagate = False
         scheduler_logger.addHandler(handler)
 

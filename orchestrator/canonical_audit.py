@@ -69,8 +69,17 @@ TRUNCATABLE_TEXT_FIELDS: Final = frozenset(
         "tool_input",
         "raw_output",
         "response_text",
+        "raw_delta",
+        "summary",
+        "detail",
     }
 )
+
+# ``/forget`` retention evidence must stay byte-for-byte recoverable: these
+# event types are exempt from every generic text-volume bound.
+UNTRUNCATED_EVENT_TYPES: Final = frozenset({"pcm_forget.retained"})
+
+ANCHOR_FILE_NAME: Final = "events.anchor"
 
 
 class CanonicalAuditAccessError(PermissionError):
@@ -396,9 +405,15 @@ class CanonicalAuditStore:
             )
         else:
             artifact_metadata["storage_encoding"] = "raw"
-        if not target.exists():
+        if target.exists():
+            # Reuse refreshes recency so a deduplicated artifact is never aged
+            # out while it is still referenced by a current record.
+            try:
+                os.utime(target, None)
+            except OSError:
+                pass
+        else:
             _atomic_write_bytes(target, stored_content)
-        self._maybe_enforce_artifact_retention()
         return {"$artifact": artifact_metadata}
 
     @staticmethod
@@ -410,9 +425,9 @@ class CanonicalAuditStore:
             "sha256": hashlib.sha256(encoded).hexdigest(),
         }
 
-    def _externalize(self, value: Any, *, key: str = "") -> Any:
+    def _externalize(self, value: Any, *, key: str = "", truncate: bool = True) -> Any:
         if is_dataclass(value) and not isinstance(value, type):
-            return self._externalize(asdict(value))
+            return self._externalize(asdict(value), truncate=truncate)
         if isinstance(value, Path):
             return str(value)
         if isinstance(value, datetime):
@@ -422,7 +437,8 @@ class CanonicalAuditStore:
         if isinstance(value, str):
             encoded = value.encode("utf-8")
             if (
-                not verbose_logs_enabled()
+                truncate
+                and not verbose_logs_enabled()
                 and str(key).casefold() in TRUNCATABLE_TEXT_FIELDS
                 and len(encoded) > self.text_limit_bytes
             ):
@@ -432,22 +448,48 @@ class CanonicalAuditStore:
             return value
         if isinstance(value, dict):
             return {
-                str(item_key): self._externalize(item, key=str(item_key))
+                str(item_key): self._externalize(item, key=str(item_key), truncate=truncate)
                 for item_key, item in value.items()
             }
         if isinstance(value, (list, tuple)):
-            return [self._externalize(item) for item in value]
+            return [self._externalize(item, truncate=truncate) for item in value]
         if value is None or isinstance(value, (bool, int, float)):
             return value
         return repr(value)
+
+    def _referenced_artifact_paths(self) -> set[str]:
+        """Artifact paths referenced by any event still held in the segments."""
+
+        referenced: set[str] = set()
+        for segment in self._iter_segments_oldest_first():
+            try:
+                handle = segment.open("rb")
+            except OSError:
+                continue
+            with handle:
+                for raw_line in handle:
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        wrapper = json.loads(raw_line.decode("utf-8"))
+                        event = self._decode_record(wrapper)
+                    except Exception:
+                        continue
+                    referenced.update(self._artifact_paths(event))
+        return {self._normalise_artifact_path(item) for item in referenced}
+
+    @staticmethod
+    def _normalise_artifact_path(relative_path: str) -> str:
+        return str(relative_path).replace("\\", "/").casefold()
 
     def enforce_artifact_retention(
         self,
         *,
         max_bytes: int | None = None,
         max_age_seconds: int | None = None,
+        protected: Iterable[str] = (),
     ) -> int:
-        """Bound ``artifacts/sha256`` by total size and age (non-verbose only)."""
+        """Bound unreferenced ``artifacts/sha256`` by total size and age."""
 
         if verbose_logs_enabled():
             return 0
@@ -457,6 +499,10 @@ class CanonicalAuditStore:
             if max_age_seconds is None
             else max(0, int(max_age_seconds))
         )
+        # Evidence that a retained event still points at must never be pruned,
+        # even when it is old or the store is over its size budget.
+        keep = self._referenced_artifact_paths()
+        keep.update(self._normalise_artifact_path(item) for item in protected)
         now = time.time()
         candidates: list[tuple[float, int, Path]] = []
         total = 0
@@ -475,6 +521,12 @@ class CanonicalAuditStore:
         candidates.sort(key=lambda item: item[0])
         removed = 0
         for mtime, size, path in candidates:
+            try:
+                relative = self._normalise_artifact_path(str(path.relative_to(self.root)))
+            except ValueError:
+                relative = ""
+            if relative and relative in keep:
+                continue
             expired = age_cap > 0 and (now - mtime) > age_cap
             oversized = byte_cap > 0 and total > byte_cap
             if not (expired or oversized):
@@ -503,45 +555,142 @@ class CanonicalAuditStore:
         except Exception:
             pass
 
-    def _last_digest(self) -> str:
-        if not self.events_path.exists():
+    @property
+    def anchor_path(self) -> Path:
+        return self.root / ANCHOR_FILE_NAME
+
+    def _read_anchor(self) -> str:
+        """Digest the first retained record may legitimately link back to."""
+
+        try:
+            return self.anchor_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def _write_anchor(self, digest: str) -> None:
+        try:
+            if digest:
+                _atomic_write_bytes(self.anchor_path, digest.encode("utf-8"))
+            else:
+                self.anchor_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _existing_backup_indexes(self) -> list[int]:
+        """Backup segment numbers that exist, oldest (highest) first."""
+
+        events_path = self.events_path
+        if not isinstance(events_path, Path):
+            return []
+        prefix = events_path.name + "."
+        indexes: list[int] = []
+        try:
+            entries = list(events_path.parent.iterdir())
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.name.startswith(prefix):
+                continue
+            suffix = entry.name[len(prefix) :]
+            if suffix.isdigit() and entry.is_file():
+                indexes.append(int(suffix))
+        return sorted(indexes, reverse=True)
+
+    def _iter_segments_oldest_first(self) -> list[Path]:
+        """All retained ``events.jsonl`` segments in chain order."""
+
+        segments = [self._events_backup(index) for index in self._existing_backup_indexes()]
+        try:
+            if self.events_path.exists():
+                segments.append(self.events_path)
+        except (OSError, AttributeError, TypeError):
+            pass
+        return segments
+
+    @staticmethod
+    def _tail_line_from_handle(handle, *, message: str) -> bytes:
+        """Read only the final JSONL record; never load a whole segment."""
+
+        try:
+            handle.seek(0, os.SEEK_END)
+            position = handle.tell()
+            tail = b""
+            # A valid append always ends with a newline.  Walk backwards only
+            # far enough to load that final record; the chain lock keeps the
+            # tail stable while it is verified and extended.
+            while position > 0:
+                read_size = min(TAIL_READ_CHUNK_SIZE, position)
+                position -= read_size
+                handle.seek(position)
+                tail = handle.read(read_size) + tail
+                candidate = tail.rstrip()
+                if not candidate:
+                    continue
+                if b"\n" not in tail[len(candidate) :]:
+                    raise CanonicalAuditConfigurationError(message)
+                line_start = candidate.rfind(b"\n")
+                if line_start >= 0:
+                    tail = candidate[line_start + 1 :]
+                    break
+                if position == 0:
+                    tail = candidate
+                    break
+            else:
+                return b""
+        except CanonicalAuditConfigurationError:
+            raise
+        except OSError:
+            raise CanonicalAuditConfigurationError(message)
+        return tail
+
+    def _tail_digest_of_path(self, path: Any) -> str:
+        """Bounded tail digest of one segment; empty when absent or blank."""
+
+        message = "canonical audit chain tail is unreadable"
+        try:
+            if not path.exists():
+                return ""
+            with path.open("rb") as handle:
+                tail = self._tail_line_from_handle(handle, message=message)
+        except CanonicalAuditConfigurationError:
+            raise
+        except (OSError, UnicodeError):
+            raise CanonicalAuditConfigurationError(message)
+        if not tail:
             return ""
         try:
-            with self.events_path.open("rb") as handle:
-                handle.seek(0, os.SEEK_END)
-                position = handle.tell()
-                tail = b""
-                # A valid append always ends with a newline.  Walk backwards
-                # only far enough to load that final record; the chain lock
-                # keeps the tail stable while it is verified and extended.
-                while position > 0:
-                    read_size = min(TAIL_READ_CHUNK_SIZE, position)
-                    position -= read_size
-                    handle.seek(position)
-                    tail = handle.read(read_size) + tail
-                    candidate = tail.rstrip()
-                    if not candidate:
-                        continue
-                    if b"\n" not in tail[len(candidate) :]:
-                        raise CanonicalAuditConfigurationError(
-                            "canonical audit chain tail is unreadable"
-                        )
-                    line_start = candidate.rfind(b"\n")
-                    if line_start >= 0:
-                        tail = candidate[line_start + 1 :]
-                        break
-                    if position == 0:
-                        tail = candidate
-                        break
-                else:
-                    return ""
             wrapper = json.loads(tail.decode("utf-8"))
             self._decode_record(wrapper)
-            return str(wrapper.get("record_digest") or "")
+        except (UnicodeError, json.JSONDecodeError):
+            raise CanonicalAuditConfigurationError(message)
+        return str(wrapper.get("record_digest") or "")
+
+    def _last_digest(self) -> str:
+        try:
+            if self.events_path.exists():
+                with self.events_path.open("rb") as handle:
+                    tail = self._tail_line_from_handle(
+                        handle, message="canonical audit chain tail is unreadable"
+                    )
+                if tail:
+                    wrapper = json.loads(tail.decode("utf-8"))
+                    self._decode_record(wrapper)
+                    return str(wrapper.get("record_digest") or "")
+        except CanonicalAuditConfigurationError:
+            raise
         except (OSError, UnicodeError, json.JSONDecodeError):
             raise CanonicalAuditConfigurationError(
                 "canonical audit chain tail is unreadable"
             )
+        # The live segment is empty or missing: continue from the newest
+        # retained backup, then from the anchor of history already dropped.
+        for backup in reversed(self._iter_segments_oldest_first()):
+            if backup == self.events_path:
+                continue
+            digest = self._tail_digest_of_path(backup)
+            if digest:
+                return digest
+        return self._read_anchor()
 
     def _encode_record(self, event: dict[str, Any]) -> dict[str, Any]:
         clear = json.dumps(
@@ -625,10 +774,11 @@ class CanonicalAuditStore:
                 previous_digest = self._last_digest()
                 wrappers: list[dict[str, Any]] = []
                 for event_id, record in zip(event_ids, pending):
+                    event_type = str(record.get("event_type") or "")
                     event = {
                         "schema_version": AUDIT_SCHEMA_VERSION,
                         "event_id": event_id,
-                        "event_type": str(record.get("event_type") or ""),
+                        "event_type": event_type,
                         "recorded_at": str(
                             record.get("recorded_at")
                             or datetime.now(timezone.utc).isoformat()
@@ -638,14 +788,21 @@ class CanonicalAuditStore:
                         "request_id": str(record.get("request_id") or ""),
                         "previous_record_digest": previous_digest,
                         "provenance": self._externalize(
-                            dict(record.get("provenance") or {})
+                            dict(record.get("provenance") or {}),
+                            truncate=event_type not in UNTRUNCATED_EVENT_TYPES,
                         ),
-                        "payload": self._externalize(record.get("payload")),
+                        "payload": self._externalize(
+                            record.get("payload"),
+                            truncate=event_type not in UNTRUNCATED_EVENT_TYPES,
+                        ),
                     }
                     wrapper = self._encode_record(event)
                     wrappers.append(wrapper)
                     previous_digest = str(wrapper["record_digest"])
                 self._append_wrappers_unlocked(wrappers)
+        # Retention runs after commit so the just-written references are
+        # visible to the reference scan and cannot be pruned mid-record.
+        self._maybe_enforce_artifact_retention()
         # Projection follows commit. Losing it must not make a committed Tool retryable.
         try:
             from orchestrator.getfile_index import RecentFileIndex
@@ -721,7 +878,13 @@ class CanonicalAuditStore:
         return self.events_path.with_name(f"{self.events_path.name}.{index}")
 
     def _rotate_events_if_needed_unlocked(self, incoming_bytes: int) -> None:
-        """Keep ``events.jsonl`` bounded to the configured size and copies."""
+        """Keep ``events.jsonl`` bounded to the configured size and copies.
+
+        Rotation degrades safely: when a segment cannot be moved (a reader
+        still holds it open on Windows) the existing chain is left untouched
+        and the new record is appended to the live file so no evidence is
+        ever dropped or overwritten.
+        """
 
         try:
             current_size = self.events_path.stat().st_size
@@ -730,17 +893,51 @@ class CanonicalAuditStore:
         if not current_size or current_size + incoming_bytes <= self.events_max_bytes:
             return
         if self.events_backup_count <= 0:
-            self.events_path.unlink(missing_ok=True)
+            # No backups are kept, so the record that is about to be dropped
+            # becomes the anchor the new first record legitimately chains to.
+            dropped_digest = self._live_tail_digest_unlocked()
+            try:
+                self.events_path.unlink()
+            except OSError:
+                return
+            self._write_anchor(dropped_digest)
             return
-        self._events_backup(self.events_backup_count).unlink(missing_ok=True)
-        for index in range(self.events_backup_count - 1, 0, -1):
-            older = self._events_backup(index)
-            if older.exists():
-                os.replace(older, self._events_backup(index + 1))
-        os.replace(self.events_path, self._events_backup(1))
+        rotating = self.events_path.with_name(self.events_path.name + ".rotating")
+        try:
+            # Detach the live segment first: if a reader holds it open on
+            # Windows (WinError 32) nothing else has been touched yet and the
+            # record is appended to the existing live file instead.
+            os.replace(self.events_path, rotating)
+        except OSError:
+            return
+        try:
+            highest = self._events_backup(self.events_backup_count)
+            if highest.exists():
+                highest.unlink()
+            for index in range(self.events_backup_count - 1, 0, -1):
+                older = self._events_backup(index)
+                if older.exists():
+                    os.replace(older, self._events_backup(index + 1))
+            os.replace(rotating, self._events_backup(1))
+        except OSError:
+            # A backup segment could not be moved: put the live segment back
+            # so the chain stays readable and no record is lost.
+            try:
+                os.replace(rotating, self.events_path)
+            except OSError:
+                pass
+            return
+
+    def _live_tail_digest_unlocked(self) -> str:
+        """Bounded tail digest of the live segment (empty when unavailable)."""
+
+        try:
+            return self._tail_digest_of_path(self.events_path)
+        except CanonicalAuditConfigurationError:
+            return ""
 
     def _backup_tail_digest_unlocked(self) -> str:
-        """Digest linking the rotated live file to its most recent backup."""
+        """Bounded tail digest of the most recent backup segment."""
 
         if self.events_backup_count <= 0:
             return ""
@@ -748,33 +945,88 @@ class CanonicalAuditStore:
         if not backup.exists():
             return ""
         try:
-            data = backup.read_bytes().rstrip()
-            if not data:
-                return ""
-            last_line = data.rsplit(b"\n", 1)[-1]
-            wrapper = json.loads(last_line.decode("utf-8"))
-            return str(wrapper.get("record_digest") or "")
-        except (OSError, UnicodeError, json.JSONDecodeError):
+            return self._tail_digest_of_path(backup)
+        except CanonicalAuditConfigurationError:
             raise CanonicalAuditConfigurationError(
                 "canonical audit rotated tail is unreadable"
             )
 
     def _read_events_unlocked(self) -> list[dict[str, Any]]:
-        if not self.events_path.exists():
-            return []
-        events = []
-        previous_digest = self._backup_tail_digest_unlocked()
-        for line in self.events_path.read_bytes().splitlines():
-            if line.strip():
-                wrapper = json.loads(line.decode("utf-8"))
-                event = self._decode_record(wrapper)
-                if str(event.get("previous_record_digest") or "") != previous_digest:
-                    raise CanonicalAuditConfigurationError(
-                        "canonical audit chain linkage mismatch"
-                    )
-                events.append(event)
-                previous_digest = str(wrapper.get("record_digest") or "")
+        """Stream every retained segment (``.N`` … ``.1``, live) in chain order."""
+
+        segments = self._iter_segments_oldest_first()
+        events: list[dict[str, Any]] = []
+        previous_digest = ""
+        first_record = True
+        has_backups = any(segment != self.events_path for segment in segments)
+        for segment in segments:
+            try:
+                handle = segment.open("rb")
+            except OSError:
+                continue
+            with handle:
+                for raw_line in handle:
+                    if not raw_line.strip():
+                        continue
+                    wrapper = json.loads(raw_line.decode("utf-8"))
+                    event = self._decode_record(wrapper)
+                    linked = str(event.get("previous_record_digest") or "")
+                    if first_record:
+                        # When history was rotated away the oldest retained
+                        # record legitimately links to a dropped predecessor.
+                        expected = None if has_backups else self._read_anchor()
+                        if expected is not None and linked != expected:
+                            raise CanonicalAuditConfigurationError(
+                                "canonical audit chain linkage mismatch"
+                            )
+                        first_record = False
+                    elif linked != previous_digest:
+                        raise CanonicalAuditConfigurationError(
+                            "canonical audit chain linkage mismatch"
+                        )
+                    events.append(event)
+                    previous_digest = str(wrapper.get("record_digest") or "")
         return events
+
+    def _rewrite_all_segments_unlocked(
+        self, chained: list[tuple[str, Mapping[str, Any]]]
+    ) -> None:
+        """Replace every retained segment with one re-chained, bounded chain.
+
+        ``chained`` pairs each encoded wrapper with the ``previous`` digest it
+        was written with, so a truncated oldest chunk can be anchored later.
+        """
+
+        for index in self._existing_backup_indexes():
+            self._events_backup(index).unlink(missing_ok=True)
+        chunks: list[tuple[bytes, str]] = []
+        current = b""
+        first_previous = ""
+        for previous, wrapper in chained:
+            line = (
+                json.dumps(
+                    dict(wrapper),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                + b"\n"
+            )
+            if current and len(current) + len(line) > self.events_max_bytes:
+                chunks.append((current, first_previous))
+                current = b""
+            if not current:
+                first_previous = previous
+            current += line
+        if current:
+            chunks.append((current, first_previous))
+        keep = chunks[-(self.events_backup_count + 1) :] if chunks else []
+        truncated = len(keep) < len(chunks)
+        self._write_anchor(keep[0][1] if keep and truncated else "")
+        live = keep[-1][0] if keep else b""
+        for offset, (chunk, _first) in enumerate(reversed(keep[:-1]), start=1):
+            _atomic_write_bytes(self._events_backup(offset), chunk)
+        _atomic_write_bytes(self.events_path, live)
 
     def read_events(self, authorization: Any) -> list[dict[str, Any]]:
         AuditAuthorization.parse(authorization).require()
@@ -858,24 +1110,14 @@ class CanonicalAuditStore:
                 else:
                     removed, kept = events, []
 
-                wrappers = []
-                previous_digest = self._backup_tail_digest_unlocked()
+                chained: list[tuple[str, Mapping[str, Any]]] = []
+                previous_digest = ""
                 for event in kept:
                     event["previous_record_digest"] = previous_digest
                     wrapper = self._encode_record(event)
-                    wrappers.append(wrapper)
+                    chained.append((previous_digest, wrapper))
                     previous_digest = str(wrapper["record_digest"])
-                content = b"".join(
-                    json.dumps(
-                        wrapper,
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode("utf-8")
-                    + b"\n"
-                    for wrapper in wrappers
-                )
-                _atomic_write_bytes(self.events_path, content)
+                self._rewrite_all_segments_unlocked(chained)
 
                 removed_artifacts = set().union(
                     *(self._artifact_paths(event) for event in removed)

@@ -318,7 +318,16 @@ class UniversalOrchestrator:
             main_logger.critical(f"Failed to load configuration: {e}")
             return
 
-        setup_bridge_file_logging(global_cfg, bridge_logger, logging.getLogger("BridgeU.Scheduler"))
+        setup_bridge_file_logging(
+            global_cfg,
+            bridge_logger,
+            logging.getLogger("BridgeU.Scheduler"),
+            active_paths=tuple(
+                getattr(runtime, "session_dir", None)
+                for runtime in getattr(self, "runtimes", ()) or ()
+                if getattr(runtime, "session_dir", None)
+            ),
+        )
         self.global_cfg = global_cfg
         self.secrets = secrets
         self.lifecycle_state.state_path = global_cfg.base_logs_dir / "orchestrator_state.json"
