@@ -5,6 +5,11 @@
 
 ## Current development and published releases
 
+**Development candidate:** [v6.0.0-beta.2](RELEASE_NOTES_v6.0.0-beta.2.md)
+(Python `6.0.0b2`) targets a source-only pre-release. Check the
+[session storage rollback limits](HERV3_UPGRADE.md#fixed-session-storage-for-new-writes)
+before trying the candidate on existing data.
+
 HASHI [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) is a source-only beta published from [8584061d](https://github.com/Bazza1982/HASHI/commit/8584061d1ee778186acfaf83b023e6c4ac0067b4)
 on 16 December 2026. Its Python version is `6.0.0b1`. Follow the
 [source installation guide](INSTALL.md#source-install) and review the

@@ -1,0 +1,57 @@
+# HASHI v6.0.0-beta.2
+
+This second v6 beta is for local testing from source. It reduces repeated
+writes in long HERV3 sessions, improves Windows and local device startup, and
+adds an optional Exchange relay route for Workbench.
+
+## Before upgrading
+
+**Back up your session database before starting this version.** Stop writers,
+verify a consistent SQLite backup and upgrade all workers sharing that database
+together. HERV3 reads older inline records and adds storage for shared content.
+Earlier readers cannot resolve the new shared records.
+
+If no new writes have occurred, restore the pre-upgrade snapshot to roll back.
+After new writes, retain the current database and a compatible reader. An
+older reader needs an offline copy expanded to inline records and verified
+before use. Restoring just the old snapshot would lose new work. See
+[HERV3 storage and rollback](HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
+
+## Changes since Beta 1
+
+- **HERV3 sessions.** Repeated checkpoint items and long rendered histories
+  can reuse verified content within a session. New writes benefit according
+  to how much text repeats. Existing history is left in place.
+  [#469](https://github.com/Bazza1982/HASHI/pull/469)
+- **Windows startup.** The launchers handle quoted runtime paths and the TUI
+  honours the caller's `BRIDGE_HOME`.
+  [#467](https://github.com/Bazza1982/HASHI/pull/467)
+- **Local device workers.** Eligible same-machine HTTP configurations use
+  loopback for registration and heartbeats so a LAN address change no longer
+  strands the worker. Explicit bindings, HTTPS and cross-host routes retain
+  their existing behaviour.
+  [#470](https://github.com/Bazza1982/HASHI/pull/470)
+- **Workbench connections.** Direct LAN remains preferred. A compatible
+  Workbench can use a paired, authorised Exchange relay for bounded HTTP
+  requests to a peer's gateway. Streaming SSE and WebSocket tunnels are
+  outside this route. See [relay requirements](INTEGRATIONS.md#exchange-relay-for-workbench-connections).
+  [#474](https://github.com/Bazza1982/HASHI/pull/474) ·
+  [#475](https://github.com/Bazza1982/HASHI/pull/475)
+
+## Installation and scope
+
+Follow the [source installation guide](INSTALL.md#source-install) from the
+reviewed checkout. Prepare and qualify the versioned Core and Functions
+runtimes before switching an installation. A working Beta 1 registration
+alone does not establish that Beta 2 will start. Read the
+[migration guide](MIGRATION_AND_RETIREMENTS.md) if coming from an older release.
+
+Product and Node package metadata use `6.0.0-beta.2`. Python uses `6.0.0b2`.
+This candidate advances the beta counter for the v6 target while retaining
+Core generation 6 and its wire contracts. Workbench has its own release cycle.
+
+The proposed distribution is source only. There is no accompanying registry
+package, installer, image or Helm chart. Final source identity, runtime
+qualification and test evidence remain pending under the
+[release checklist](RELEASE_CHECKLIST.md). Live relay deployment and production
+acceptance have not been verified for this candidate.

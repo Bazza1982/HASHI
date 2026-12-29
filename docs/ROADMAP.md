@@ -12,7 +12,7 @@ provider-agnostic orchestration, the native HERV3 Engine, and Frontend
 Connectors. Personal/local operation is the primary path; team and enterprise
 governance remains available for environment-specific evaluation.
 
-The current [v6 Beta source](RELEASE_NOTES_v6.0.0-beta.1.md) carries forward the v6
+The current [v6 Beta source](RELEASE_NOTES_v6.0.0-beta.2.md) carries forward the v6
 startup and recovery work and advances to broader validation.
 The published v4 Beta was for small-scale public testing of installation and
 upgrade reliability, external-client integration, Windows/WSL deployment,
@@ -23,9 +23,9 @@ and wider production acceptance remain separate decisions under the
 
 Current version-line interpretation:
 
-- **HASHI `v6.0.0-beta.1` / Python `6.0.0b1`** is the current unified source Beta.
-- **HASHI `v4.0.0-beta.1`** remains the most recent published GitHub pre-release,
-  separate from current source.
+- **HASHI `v6.0.0-beta.2` / Python `6.0.0b2`** is the development candidate.
+- [Published releases and distribution options](RELEASES.md) include the
+  [Beta 1 source release](RELEASE_NOTES_v6.0.0-beta.1.md).
 - **Enterprise AAI `v0.1.0-alpha.1`** is a historical tagged milestone and no
   longer a parallel active package line.
 

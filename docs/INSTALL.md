@@ -203,7 +203,10 @@ silently restored.
 
 Install Git and the approved CPython **3.12.13** interpreter first. The following
 command checks out the published beta at a fixed tag. Omit `--branch v6.0.0-beta.1`
-to follow the default development branch instead.
+to follow the default development branch instead. The development candidate
+[v6.0.0-beta.2](RELEASE_NOTES_v6.0.0-beta.2.md) changes how HERV3 stores new
+session records. Before opening an existing database, stop writers, verify a
+consistent backup and read the [rollback limits](HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
 
 ```bash
 git clone --branch v6.0.0-beta.1 https://github.com/Bazza1982/HASHI.git

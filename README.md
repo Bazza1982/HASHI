@@ -14,7 +14,7 @@ adapts, and verifies in a continuous loop.
 
 [Get started](docs/INSTALL.md) · [User guide](docs/USER_GUIDE.md) ·
 [Integrations](docs/INTEGRATIONS.md) ·
-[v6 Beta release](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) · [Retired features](docs/MIGRATION_AND_RETIREMENTS.md) ·
+[v6 Beta releases](docs/RELEASES.md) · [Retired features](docs/MIGRATION_AND_RETIREMENTS.md) ·
 [Documentation](https://github.com/Bazza1982/HASHI/blob/main/docs/README.md) ·
 [Changelog](https://github.com/Bazza1982/HASHI/blob/main/CHANGELOG.md)
 
@@ -58,6 +58,11 @@ otherwise qualified installation, and connector failure is local. See
 
 ## Project Status
 
+**Development source:** [v6.0.0-beta.2](docs/RELEASE_NOTES_v6.0.0-beta.2.md)
+(Python `6.0.0b2`). Before testing it on an existing installation, read the
+[HERV3 backup and rollback requirements](docs/HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
+Older workers cannot read all new session records.
+
 HASHI [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) is available as a **source-only pre-release** (Python `6.0.0b1`).
 Use the [source installation guide](docs/INSTALL.md#source-install) to try it locally.
 The v4 installation package still installs v4. This release does not include
@@ -74,7 +79,7 @@ an npm package or installer. See [distribution options](docs/RELEASES.md).
 | Portable Windows | A verified USB installation bundle can carry HASHI to a new Windows PC and install it locally with its private runtime |
 | Device/browser control | Requires the relevant worker, browser, permissions, and per-platform validation |
 
-See the [v6 Beta notes](docs/RELEASE_NOTES_v6.0.0-beta.1.md)
+See the [Beta 1 notes](docs/RELEASE_NOTES_v6.0.0-beta.1.md)
 and [changes on main](CHANGELOG.md#unreleased). The
 [migration and retirements guide](docs/MIGRATION_AND_RETIREMENTS.md) explains
 which old commands and routes were removed and what existing installations
