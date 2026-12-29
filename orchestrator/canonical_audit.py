@@ -14,6 +14,7 @@ import hmac
 import json
 import os
 import queue
+import stat
 import tempfile
 import threading
 import time
@@ -672,15 +673,36 @@ class CanonicalAuditStore:
                     ) from exc
         return sorted(indexes, reverse=True)
 
+    @staticmethod
+    def _path_exists_strict(path: Path, *, message: str) -> bool:
+        """True when ``path`` exists; only ``FileNotFoundError`` means absent.
+
+        A permission or other ``OSError`` failure while inspecting the live
+        segment must never be mistaken for "no live segment": a wipe would
+        then drop the live records it did not select (and sweep their
+        attachments).  Every failure other than an absent path aborts.
+        """
+
+        try:
+            # ``Path.exists`` hides some ``OSError`` values (for example a bad
+            # file descriptor), so inspect with the raw ``stat()`` as well.
+            path.stat()
+            path.exists()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise CanonicalAuditConfigurationError(message) from exc
+        return True
+
     def _iter_segments_oldest_first(self) -> list[Path]:
         """All retained ``events.jsonl`` segments in chain order."""
 
         segments = [self._events_backup(index) for index in self._existing_backup_indexes()]
-        try:
-            if self.events_path.exists():
-                segments.append(self.events_path)
-        except (OSError, AttributeError, TypeError):
-            pass
+        if self._path_exists_strict(
+            self.events_path,
+            message="canonical audit live segment is unreadable",
+        ):
+            segments.append(self.events_path)
         return segments
 
     @staticmethod
@@ -1236,11 +1258,17 @@ class CanonicalAuditStore:
         # Enumerate the existing layout before staging anything: an unreadable
         # directory aborts the rewrite with the chain untouched.
         old_files: list[Path] = []
-        if self.events_path.exists():
+        if self._path_exists_strict(
+            self.events_path,
+            message="canonical audit live segment is unreadable",
+        ):
             old_files.append(self.events_path)
         for index in self._existing_backup_indexes():
             old_files.append(self._events_backup(index))
-        if self.anchor_path.exists():
+        if self._path_exists_strict(
+            self.anchor_path,
+            message="canonical audit anchor is unreadable",
+        ):
             old_files.append(self.anchor_path)
 
         new_paths: list[tuple[Path, Path]] = []
@@ -1411,7 +1439,10 @@ class CanonicalAuditStore:
         residue = self._staging_residue_unlocked()
         if not residue:
             return
-        if not self.events_path.exists():
+        if not self._path_exists_strict(
+            self.events_path,
+            message="canonical audit live segment is unreadable",
+        ):
             # Without a live segment these files may be the only remaining
             # copy of the chain: never delete them, fail loudly instead.
             raise CanonicalAuditConfigurationError(
@@ -1428,30 +1459,69 @@ class CanonicalAuditStore:
                 "canonical audit staging residue could not be removed"
             )
 
+    def _artifact_files_strict(self) -> list[Path]:
+        """Every file below the artifact directory, with errors propagated.
+
+        ``Path.rglob`` stops descending silently when a subdirectory cannot be
+        enumerated, and the previous sweep skipped every ``OSError`` while
+        inspecting a candidate (for example a ``.deleting`` staging file).
+        Either way a wipe could report success while deleted attachment bytes
+        still sat on disk, so the walk and the per-file check fail loudly.
+        """
+
+        errors: list[OSError] = []
+
+        def record(error: OSError) -> None:
+            if not isinstance(error, FileNotFoundError):
+                errors.append(error)
+
+        candidates: list[Path] = []
+        for directory, _dirnames, filenames in os.walk(
+            self.artifact_dir, onerror=record, followlinks=False
+        ):
+            base = Path(directory)
+            for name in filenames:
+                candidates.append(base / name)
+        if errors:
+            raise CanonicalAuditConfigurationError(
+                "canonical audit artifact directory is unreadable"
+            ) from errors[0]
+        return sorted(candidates)
+
     def _sweep_unreferenced_artifacts_unlocked(self, keep: Iterable[str]) -> None:
         """Delete every attachment no retained event references any more.
 
         Called under the exclusive chain lock right after a wipe commits, so
         staged deletions and residue from an earlier interrupted wipe are all
-        removed; any file that cannot be deleted raises instead of silently
-        reporting a completed wipe.
+        removed; any file that cannot be enumerated, inspected or deleted
+        raises instead of silently reporting a completed wipe.
         """
 
         referenced = {self._normalise_artifact_path(item) for item in keep}
         failures: list[Path] = []
-        try:
-            candidates = sorted(self.artifact_dir.rglob("*"))
-        except OSError as exc:
-            raise CanonicalAuditConfigurationError(
-                "canonical audit artifact directory is unreadable"
-            ) from exc
-        for path in candidates:
+        for path in self._artifact_files_strict():
             try:
-                if not path.is_file():
-                    continue
-                relative = self._normalise_artifact_path(str(path.relative_to(self.root)))
-            except (OSError, ValueError):
+                # ``Path.is_file`` is a thin wrapper over ``os.path.isfile``
+                # and swallows every ``OSError`` on this interpreter, so an
+                # explicit ``stat()`` decides — and any failure to inspect a
+                # candidate (for example a ``.deleting`` staging file) aborts
+                # rather than being skipped as if it were gone.
+                path.is_file()
+                info = path.stat()
+            except FileNotFoundError:
                 continue
+            except OSError as exc:
+                raise CanonicalAuditConfigurationError(
+                    "canonical audit artifact could not be inspected"
+                ) from exc
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            try:
+                relative = self._normalise_artifact_path(str(path.relative_to(self.root)))
+            except ValueError as exc:
+                raise CanonicalAuditConfigurationError(
+                    "canonical audit artifact lies outside the store"
+                ) from exc
             if relative in referenced:
                 continue
             try:
@@ -1541,7 +1611,10 @@ class CanonicalAuditStore:
                             candidate.relative_to(self.artifact_dir.resolve(strict=False))
                         except ValueError:
                             continue
-                        if not candidate.exists():
+                        if not self._path_exists_strict(
+                            candidate,
+                            message="canonical audit attachment could not be inspected",
+                        ):
                             continue
                         staged_path = candidate.with_name(
                             f".{candidate.name}.{token}.deleting"

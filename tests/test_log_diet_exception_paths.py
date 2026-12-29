@@ -596,3 +596,184 @@ def test_zero_backup_rotation_after_targeted_wipe_keeps_the_chain_valid(
     ]
     assert indexes[-1] == 29
     assert indexes == list(range(indexes[0], 30))
+
+
+def _live_stat_failure(monkeypatch, live: Path):
+    """Make ``stat()`` of the live segment fail like an unreadable file."""
+
+    real_stat = Path.stat
+
+    def failing_stat(self, *args, **kwargs):
+        if Path(self) == live:
+            raise PermissionError(13, "simulated live segment stat failure")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+    return real_stat
+
+
+def test_read_events_aborts_when_the_live_segment_stat_fails(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store, _ids = _rotated_store(tmp_path)
+    assert store._existing_backup_indexes()
+    before = store.read_events(RAW_AUTH)
+
+    real_stat = _live_stat_failure(monkeypatch, store.events_path)
+    try:
+        # An unreadable live segment must never be mistaken for "no live
+        # segment": that silently returned the backups without the live
+        # records.
+        with pytest.raises(CanonicalAuditConfigurationError):
+            store.read_events(RAW_AUTH)
+    finally:
+        monkeypatch.setattr(Path, "stat", real_stat)
+
+    after = store.read_events(RAW_AUTH)
+    assert [event["event_id"] for event in after] == [
+        event["event_id"] for event in before
+    ]
+
+
+def test_wipe_and_retention_abort_when_the_live_segment_stat_fails(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store = _store(
+        tmp_path,
+        events_max_bytes=900,
+        events_backup_count=8,
+        artifact_threshold_bytes=256,
+    )
+    target_id = store.record("chat_exchange", {"blob": "A" * 4096})
+    for index in range(6):
+        store.record("tool_call", {"index": index, "value": "x" * 120})
+    live_id = store.record("chat_exchange", {"blob": "B" * 4096})
+    assert store._existing_backup_indexes()
+    before = store.read_events(RAW_AUTH)
+    assert before[-1]["event_id"] == live_id
+    live_reference = before[-1]["payload"]["blob"]["$artifact"]
+    live_artifact = store.root / live_reference["relative_path"]
+    assert live_artifact.exists()
+    assert store.read_artifact(live_reference, RAW_AUTH) == b"B" * 4096
+
+    real_stat = _live_stat_failure(monkeypatch, store.events_path)
+    try:
+        with pytest.raises(CanonicalAuditConfigurationError):
+            store.audit_wipe(
+                authorization=RAW_AUTH,
+                confirmation=CONFIRMATION,
+                event_ids=[target_id],
+            )
+        # Retention reference discovery uses the same segment list: an
+        # unreadable live segment must abort instead of treating the live
+        # record's attachment as an unreferenced orphan.
+        with pytest.raises(CanonicalAuditConfigurationError):
+            store.enforce_artifact_retention(max_bytes=1)
+        assert live_artifact.exists()
+    finally:
+        monkeypatch.setattr(Path, "stat", real_stat)
+
+    after = store.read_events(RAW_AUTH)
+    assert [event["event_id"] for event in after] == [
+        event["event_id"] for event in before
+    ]
+    assert live_artifact.exists()
+    assert store.read_artifact(live_reference, RAW_AUTH) == b"B" * 4096
+
+
+def test_wipe_reports_failure_when_an_artifact_subdirectory_cannot_be_enumerated(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store = _store(tmp_path, artifact_threshold_bytes=1024)
+    event_id = store.record("chat_exchange", {"blob": "C" * 4096})
+    events = store.read_events(RAW_AUTH)
+    reference = events[-1]["payload"]["blob"]["$artifact"]
+    artifact_path = store.root / reference["relative_path"]
+    assert artifact_path.exists()
+    artifact_dir = artifact_path.parent
+    assert artifact_dir != store.artifact_dir
+
+    real_scandir = os.scandir
+
+    def failing_scandir(path="."):
+        if Path(os.fspath(path)) == artifact_dir:
+            raise PermissionError(13, "simulated unreadable artifact subdirectory")
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", failing_scandir)
+    try:
+        # ``Path.rglob`` swallows subdirectory enumeration errors, which let
+        # the sweep report a completed wipe while the staged attachment was
+        # still on disk.
+        with pytest.raises(CanonicalAuditConfigurationError):
+            store.audit_wipe(
+                authorization=RAW_AUTH,
+                confirmation=CONFIRMATION,
+                event_ids=[event_id],
+            )
+    finally:
+        monkeypatch.setattr(os, "scandir", real_scandir)
+
+    assert [path for path in artifact_dir.iterdir() if path.is_file()]
+    store.audit_wipe(
+        authorization=RAW_AUTH,
+        confirmation=CONFIRMATION,
+        event_ids=[event_id],
+    )
+    assert not [
+        path for path in store.artifact_dir.rglob("*") if path.is_file()
+    ]
+    assert event_id not in [
+        event["event_id"] for event in store.read_events(RAW_AUTH)
+    ]
+
+
+def test_wipe_reports_failure_when_a_staged_attachment_cannot_be_inspected(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store = _store(tmp_path, artifact_threshold_bytes=1024)
+    event_id = store.record("chat_exchange", {"blob": "D" * 4096})
+    events = store.read_events(RAW_AUTH)
+    reference = events[-1]["payload"]["blob"]["$artifact"]
+    artifact_path = store.root / reference["relative_path"]
+    assert artifact_path.exists()
+
+    real_stat = Path.stat
+
+    def failing_stat(self, *args, **kwargs):
+        if Path(self).name.endswith(".deleting"):
+            raise PermissionError(13, "simulated unreadable staging attachment")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+    try:
+        with pytest.raises(CanonicalAuditConfigurationError):
+            store.audit_wipe(
+                authorization=RAW_AUTH,
+                confirmation=CONFIRMATION,
+                event_ids=[event_id],
+            )
+    finally:
+        monkeypatch.setattr(Path, "stat", real_stat)
+
+    residue = [
+        path
+        for path in store.artifact_dir.rglob("*")
+        if path.name.endswith(".deleting")
+    ]
+    assert residue
+    store.audit_wipe(
+        authorization=RAW_AUTH,
+        confirmation=CONFIRMATION,
+        event_ids=[event_id],
+    )
+    assert not [
+        path
+        for path in store.artifact_dir.rglob("*")
+        if path.name.endswith(".deleting")
+    ]
+    assert not [path for path in store.artifact_dir.rglob("*") if path.is_file()]
