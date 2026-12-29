@@ -11,6 +11,7 @@ import pytest
 from orchestrator.exchange_config import ConnectivityPeer, ExchangeConfig, parse_exchange_config
 from remote.api.firewall_policy import maintenance_decision
 from remote import exchange_connectivity as connectivity
+from remote import relay_route
 from remote.exchange_protocol import CONNECTIVITY_CAPABILITY, SUBPROTOCOL, decode_server_frame, utc_timestamp
 from remote.exchange_transport import ExchangeTransport, ExchangeTransportError
 from remote.protocol_manager import ProtocolManager
@@ -290,3 +291,119 @@ async def test_coordination_status_requires_local_instance_and_stays_read_only(t
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app, client=("192.168.1.9", 44000)),
                                  base_url="http://local") as client:
         assert (await client.get(path)).status_code == 403
+
+
+def test_directory_exposes_the_relay_route_contract(owner):
+    coordinator, live = owner
+    state = coordinator.peers[PEER.registered_instance_id]
+    # A cross-network peer has no LAN evidence yet; a healthy relay still gives
+    # it a usable route so Workbench discovers and relays to it.
+    coordinator.relay_state = lambda peer: "ok"
+    peer_view = coordinator.status()["peers"][0]
+    assert peer_view["route"] == {
+        "schema_version": 1,
+        "route": relay_route.RELAY,
+        "relay_state": "ok",
+        "quality": "nominal",
+        "switch_back_pending": False,
+        "samples_remaining": 0,
+        "reason": relay_route.REASON_RELAY_FALLBACK,
+    }
+
+    # Fresh two-way LAN evidence prefers direct while the relay stays ready as
+    # the fallback path.
+    state.outcome = outcome()
+    state.outcome_expires_at = live.now + 60
+    direct = coordinator.status()["peers"][0]["route"]
+    assert direct["route"] == relay_route.DIRECT
+    assert direct["relay_state"] == "ok"
+    assert direct["quality"] == "nominal"
+
+    # Relay gone: the direct route remains. No LAN and no relay means no route.
+    coordinator.relay_state = lambda peer: "unavailable"
+    assert coordinator.status()["peers"][0]["route"]["route"] == relay_route.DIRECT
+    state.outcome = {}
+    state.outcome_expires_at = 0
+    none = coordinator.status()["peers"][0]["route"]
+    assert none["route"] == relay_route.NO_ROUTE
+    assert none["relay_state"] == "unavailable"
+    assert none["quality"] == "degraded"
+
+    # A failing relay probe degrades to unavailable instead of raising.
+    def broken(peer):
+        raise RuntimeError("relay unavailable")
+
+    coordinator.relay_state = broken
+    assert coordinator.status()["peers"][0]["route"]["relay_state"] == "unavailable"
+    coordinator.relay_state = None
+    assert coordinator.status()["peers"][0]["route"]["relay_state"] == "unavailable"
+
+
+def _relay_transport(now_box):
+    transport = object.__new__(ExchangeTransport)
+    transport._relay_supported = True
+    transport._ws = SimpleNamespace(closed=False)
+    transport._config = ExchangeConfig(
+        connectivity_peers=(
+            PEER,
+            ConnectivityPeer("second_registered", "second_actor", "SECOND"),
+        )
+    )
+    transport._relay_denied_peers = set()
+    transport._relay_peer_evidence = {}
+    transport.clock = lambda: now_box[0]
+    return transport
+
+
+def test_transport_relay_availability_needs_per_peer_evidence():
+    now = [1_800_000_000.0]
+    transport = _relay_transport(now)
+    # Local negotiation is not evidence that any peer is reachable.
+    assert transport.relay_state_for("PEER") == "unavailable"
+    assert transport.relay_state_for("SECOND") == "unavailable"
+
+    transport._relay_note_peer_evidence(PEER.registered_instance_id, "ok", "relay_open")
+    assert transport.relay_state_for("PEER") == "ok"
+    # Evidence belongs to that one peer, never to every configured peer.
+    assert transport.relay_state_for("SECOND") == "unavailable"
+    assert transport.relay_state_for("OTHER") == "unavailable"
+
+    # A refusal turns that peer's evidence negative again.
+    transport._relay_note_peer_evidence(
+        PEER.registered_instance_id, "unavailable", "RECIPIENT_UNAVAILABLE"
+    )
+    assert transport.relay_state_for("PEER") == "unavailable"
+
+    transport._relay_note_peer_evidence(PEER.registered_instance_id, "ok", "relay_open")
+    transport._relay_denied_peers.add(PEER.registered_instance_id)
+    assert transport.relay_state_for("PEER") == "unavailable"
+    transport._relay_denied_peers.clear()
+
+    # Evidence expires: a stale proof no longer advertises a path.
+    now[0] += 10_000
+    assert transport.relay_state_for("PEER") == "unavailable"
+
+    now[0] += 1
+    transport._relay_note_peer_evidence(PEER.registered_instance_id, "ok", "relay_open")
+    assert transport.relay_state_for("PEER") == "ok"
+    transport._ws.closed = True
+    assert transport.relay_state_for("PEER") == "unavailable"
+    transport._ws = SimpleNamespace(closed=False)
+    transport._relay_supported = False
+    assert transport.relay_state_for("PEER") == "unavailable"
+
+
+def test_directory_route_follows_transport_per_peer_evidence(owner):
+    coordinator, live = owner
+    now = [live.now]
+    transport = _relay_transport(now)
+    coordinator.relay_state = transport.relay_state_for
+    # Negotiated channel, no per-peer evidence: no relay route is advertised.
+    assert coordinator.status()["peers"][0]["route"]["relay_state"] == "unavailable"
+    assert coordinator.status()["peers"][0]["route"]["route"] == relay_route.NO_ROUTE
+
+    transport._relay_note_peer_evidence(PEER.registered_instance_id, "ok", "relay_open")
+    route = coordinator.status()["peers"][0]["route"]
+    assert route["relay_state"] == "ok"
+    assert route["route"] == relay_route.RELAY
+    assert route["quality"] == "nominal"

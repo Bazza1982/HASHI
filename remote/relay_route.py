@@ -53,11 +53,11 @@ REASON_RELAY_FRAME = "relay_frame_budget"
 REASON_RELAY_BACKLOG = "relay_backlog_budget"
 
 #: The capability the Exchange server actually advertises for opaque relay
-#: streams (hashi_exchange docs/RELAY_STREAM_V1.md). The pre-server spelling
-#: in relay_session.RELAY_PROTOCOL stays accepted as an alias, so a peer that
+#: streams (hashi_exchange protocol.py, encrypted_relay_v1). The pre-release
+#: spelling ``relay_stream_v1`` stays accepted as an alias, so a peer that
 #: negotiated it keeps working instead of silently losing relay support.
-RELAY_PROTOCOL_STREAM = "relay_stream_v1"
-RELAY_PROTOCOL_ALIASES = frozenset({"encrypted_relay_v1", RELAY_PROTOCOL_STREAM})
+RELAY_PROTOCOL_STREAM = "encrypted_relay_v1"
+RELAY_PROTOCOL_ALIASES = frozenset({RELAY_PROTOCOL_STREAM, "relay_stream_v1"})
 
 
 def _healthy(value: Any) -> bool:
