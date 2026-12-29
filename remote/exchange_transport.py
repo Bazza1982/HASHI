@@ -37,6 +37,7 @@ from remote.exchange_protocol import (
     CAPABILITIES,
     CONNECTIVITY_CAPABILITY,
     RELAY_CAPABILITY,
+    RELAY_CAPABILITY_ALIASES,
     REQUIRED_CAPABILITIES,
     MAX_FRAME_BYTES,
     SUBPROTOCOL,
@@ -402,9 +403,11 @@ class ExchangeTransport:
                     str(value) for value in welcome.get("capabilities") or []
                 }
                 self._negotiated_capabilities = negotiated
+                # The server may advertise either spelling of the relay
+                # capability; both negotiate the same channel.
                 self._relay_supported = bool(
-                    RELAY_CAPABILITY in negotiated and config.connectivity_peers
-                )
+                    RELAY_CAPABILITY_ALIASES & negotiated
+                ) and bool(config.connectivity_peers)
                 self._relay_denied_peers.clear()
                 if AUTHORIZED_ROUTES_CAPABILITY in negotiated:
                     self._routes_supported = True

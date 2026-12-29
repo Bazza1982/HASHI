@@ -59,6 +59,9 @@ class FakeExchange:
     """Minimal Exchange relay peer: opens streams and forwards their frames."""
 
     def __init__(self) -> None:
+        # The spelling this exchange advertises in WELCOME; the shipped server
+        # advertises encrypted_relay_v1, older builds relay_stream_v1.
+        self.relay_capability = RELAY_CAPABILITY
         self.tokens = {TOKEN_A: A_ID, TOKEN_B: B_ID}
         self.identities = {
             A_ID["registered_instance_id"]: A_ID,
@@ -104,7 +107,7 @@ class FakeExchange:
             "actor_id": identity["actor_id"],
             "registered_instance_id": identity["registered_instance_id"],
             "instance_address": identity["address"],
-            "capabilities": [*REQUIRED_CAPABILITIES, RELAY_CAPABILITY],
+            "capabilities": [*REQUIRED_CAPABILITIES, self.relay_capability],
             "limits": {"max_message_bytes": 65536, "max_published_agents": 10},
             "heartbeat_seconds": 25,
             "lease_expires_at": utc_timestamp(time.time() + 3600),
@@ -364,6 +367,38 @@ async def test_relay_stream_carries_a_chunked_request_and_returns_the_answer(tmp
     finally:
         await a.stop()
         await b.stop()
+        await exchange.stop()
+
+
+@pytest.mark.asyncio
+async def test_relay_negotiates_when_the_server_advertises_encrypted_relay_v1(tmp_path):
+    # The shipped Exchange server advertises the channel as encrypted_relay_v1.
+    # Matching only the local spelling left relay_state unavailable, and the
+    # connectivity directory then told Workbench the peer had no relay at all.
+    exchange = FakeExchange()
+    exchange.relay_capability = "encrypted_relay_v1"
+    await exchange.start()
+    a_root = tmp_path / "a"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    await a.start()
+    try:
+        await _wait_until(lambda: a._ready_event.is_set() and a._relay_supported)
+        # HELLO announces both accepted spellings, so whichever the server
+        # looks for is present.
+        hellos = [
+            frame for _, frame in exchange.received if frame.get("type") == "hello"
+        ]
+        assert hellos
+        assert {"relay_stream_v1", "encrypted_relay_v1"} <= set(
+            hellos[0]["capabilities"]
+        )
+        assert a.relay_state_for("PEERB") == "ok"
+        assert a.status()["relay_stream_supported"] is True
+    finally:
+        await a.stop()
         await exchange.stop()
 
 

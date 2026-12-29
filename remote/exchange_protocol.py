@@ -27,6 +27,11 @@ AUTHORIZED_ROUTES_CAPABILITY = "authorized_routes_v1"
 CONNECTIVITY_CAPABILITY = "connectivity_coordination_v1"
 #: Opaque duplex streams a paired peer relays through the Exchange (v1).
 RELAY_CAPABILITY = "relay_stream_v1"
+#: The shipped Exchange server advertises the same channel as
+#: ``encrypted_relay_v1``. Both spellings name one capability, so negotiation
+#: accepts either; matching only our preferred spelling left relay unsupported
+#: against the real server.
+RELAY_CAPABILITY_ALIASES = frozenset({RELAY_CAPABILITY, "encrypted_relay_v1"})
 REQUIRED_CAPABILITIES = (
     "hchat_v1",
     "receipt_v1",
@@ -578,7 +583,11 @@ def hello_frame(*, connectivity: bool = False, relay: bool = False) -> dict[str,
     if connectivity:
         capabilities.append(CONNECTIVITY_CAPABILITY)
     if relay:
-        capabilities.append(RELAY_CAPABILITY)
+        # Announce every accepted spelling: the server negotiates from the
+        # capability names it recognises in HELLO.
+        capabilities.extend(
+            sorted(RELAY_CAPABILITY_ALIASES - set(capabilities))
+        )
     return {
         "v": WIRE_VERSION,
         "type": "hello",
@@ -782,6 +791,7 @@ __all__ = [
     "AUTHORIZED_ROUTES_CAPABILITY",
     "CAPABILITIES",
     "RELAY_CAPABILITY",
+    "RELAY_CAPABILITY_ALIASES",
     "ExchangeProtocolError",
     "MAX_FRAME_BYTES",
     "MESSAGE_KINDS",
