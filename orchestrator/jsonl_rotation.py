@@ -105,18 +105,20 @@ def rotate_if_needed(
     prefix = target.name + "."
     try:
         entries = list(target.parent.iterdir())
-    except OSError:
-        entries = []
-    for entry in entries:
-        if not entry.name.startswith(prefix):
-            continue
-        suffix = entry.name[len(prefix) :]
-        if suffix.isdigit():
-            try:
-                if entry.is_file():
-                    existing.append((int(suffix), entry))
-            except OSError:
+        for entry in entries:
+            if not entry.name.startswith(prefix):
                 continue
+            suffix = entry.name[len(prefix) :]
+            if suffix.isdigit() and entry.is_file():
+                existing.append((int(suffix), entry))
+    except OSError:
+        # An unreadable directory must never look like "no backups": restore
+        # the live file untouched and abandon this rotation.
+        try:
+            os.replace(rotating, target)
+        except OSError:
+            pass
+        return False
     existing.sort(key=lambda item: item[0])
     staged: list[tuple[int, Path, Path]] = []
     try:

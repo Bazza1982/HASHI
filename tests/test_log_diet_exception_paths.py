@@ -347,3 +347,252 @@ def test_store_construction_never_scans_events_for_artifact_cleanup(
     # Explicit maintenance still reconciles references and removes orphans.
     reopened._maybe_enforce_artifact_retention(force=True)
     assert calls
+
+
+def _iterdir_failure(monkeypatch, root: Path):
+    real_iterdir = Path.iterdir
+
+    def failing_iterdir(self):
+        if Path(self) == root:
+            raise PermissionError(13, "simulated directory enumeration failure")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", failing_iterdir)
+    return real_iterdir
+
+
+def test_wipe_reports_failure_and_retry_cleans_locked_staging_residue(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store, _ids = _rotated_store(tmp_path)
+    before = store.read_events(RAW_AUTH)
+    target_id = before[-1]["event_id"]
+
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        path = Path(self)
+        if path.name.startswith(".events.jsonl.") and path.name.endswith(".old"):
+            raise PermissionError(13, "simulated locked staging file")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    with pytest.raises(CanonicalAuditConfigurationError):
+        store.audit_wipe(
+            authorization=RAW_AUTH,
+            confirmation=CONFIRMATION,
+            event_ids=[target_id],
+        )
+    residue = [path for path in store.root.iterdir() if path.name.endswith(".old")]
+    assert residue
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+
+    # Retrying the wipe cleans the leftover staging files and reports success.
+    store.audit_wipe(
+        authorization=RAW_AUTH,
+        confirmation=CONFIRMATION,
+        event_ids=[target_id],
+    )
+    assert not [path for path in store.root.iterdir() if path.name.endswith(".old")]
+    after = store.read_events(RAW_AUTH)
+    assert target_id not in [event["event_id"] for event in after]
+
+
+def test_wipe_never_reports_success_when_a_deleted_attachment_cannot_be_removed(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store = _store(tmp_path, artifact_threshold_bytes=1024)
+    event_id = store.record("chat_exchange", {"blob": "A" * 4096})
+    events = store.read_events(RAW_AUTH)
+    reference = events[-1]["payload"]["blob"]["$artifact"]
+    artifact_path = store.root / reference["relative_path"]
+    assert artifact_path.exists()
+
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        name = Path(self).name
+        if name == artifact_path.name or name.startswith(f".{artifact_path.name}."):
+            raise PermissionError(13, "simulated locked attachment")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    with pytest.raises(CanonicalAuditConfigurationError):
+        store.audit_wipe(
+            authorization=RAW_AUTH,
+            confirmation=CONFIRMATION,
+            event_ids=[event_id],
+        )
+    assert [path for path in store.artifact_dir.rglob("*") if path.is_file()]
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+
+    # Retrying after the lock is released sweeps the residual attachment.
+    store.audit_wipe(
+        authorization=RAW_AUTH,
+        confirmation=CONFIRMATION,
+        event_ids=[event_id],
+    )
+    assert not [path for path in store.artifact_dir.rglob("*") if path.is_file()]
+    assert event_id not in [
+        event["event_id"] for event in store.read_events(RAW_AUTH)
+    ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing-violation semantics")
+def test_wipe_aborts_before_commit_when_deleted_attachment_is_held_open(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store = _store(tmp_path, artifact_threshold_bytes=1024)
+    event_id = store.record("chat_exchange", {"blob": "B" * 4096})
+    events = store.read_events(RAW_AUTH)
+    reference = events[-1]["payload"]["blob"]["$artifact"]
+    artifact_path = store.root / reference["relative_path"]
+
+    handle = artifact_path.open("rb")
+    try:
+        with pytest.raises(CanonicalAuditConfigurationError):
+            store.audit_wipe(
+                authorization=RAW_AUTH,
+                confirmation=CONFIRMATION,
+                event_ids=[event_id],
+            )
+        # Nothing was committed: the selected record is still retained.
+        assert [event["event_id"] for event in store.read_events(RAW_AUTH)] == [
+            event_id
+        ]
+        assert artifact_path.exists()
+    finally:
+        handle.close()
+
+    removed = store.audit_wipe(
+        authorization=RAW_AUTH,
+        confirmation=CONFIRMATION,
+        event_ids=[event_id],
+    )
+    assert removed == 1
+    assert not artifact_path.exists()
+    assert event_id not in [
+        event["event_id"] for event in store.read_events(RAW_AUTH)
+    ]
+
+
+def test_backup_enumeration_failure_is_reported_not_treated_as_empty(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store = _store(
+        tmp_path,
+        events_max_bytes=1024,
+        events_backup_count=2,
+        artifact_max_bytes=1,
+    )
+    for index in range(40):
+        store.record("tool_call", {"index": index, "value": "x" * 120})
+    assert store._existing_backup_indexes()
+    orphan_dir = store.artifact_dir / "aa"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    orphan = orphan_dir / "orphan-artifact"
+    orphan.write_bytes(b"unreferenced")
+
+    real_iterdir = _iterdir_failure(monkeypatch, store.root)
+    with pytest.raises(CanonicalAuditConfigurationError):
+        store._existing_backup_indexes()
+    with pytest.raises(CanonicalAuditConfigurationError):
+        store.read_events(RAW_AUTH)
+    # Artifact retention aborts instead of deleting with an incomplete view.
+    with pytest.raises(CanonicalAuditConfigurationError):
+        store.enforce_artifact_retention()
+    assert orphan.exists()
+    monkeypatch.setattr(Path, "iterdir", real_iterdir)
+
+    assert store.enforce_artifact_retention() == 1
+    assert not orphan.exists()
+
+
+def test_rotation_abandons_when_backup_enumeration_fails(tmp_path, monkeypatch):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store, _ids = _rotated_store(tmp_path)
+    backup_one = store.events_path.with_name("events.jsonl.1")
+    backup_bytes = backup_one.read_bytes()
+    before = store.read_events(RAW_AUTH)
+
+    real_iterdir = _iterdir_failure(monkeypatch, store.root)
+    store.record("tool_call", {"index": 999, "value": "y" * 120})
+    monkeypatch.setattr(Path, "iterdir", real_iterdir)
+
+    # Rotation was abandoned: no backup was overwritten and the record was
+    # appended to the live segment with the chain intact.
+    assert backup_one.read_bytes() == backup_bytes
+    after = store.read_events(RAW_AUTH)
+    assert [event["event_id"] for event in after[: len(before)]] == [
+        event["event_id"] for event in before
+    ]
+    assert after[-1]["payload"]["index"] == 999
+
+
+def test_workspace_rotation_abandons_when_directory_enumeration_fails(
+    tmp_path, monkeypatch
+):
+    from orchestrator import jsonl_rotation
+
+    path = tmp_path / "audit.jsonl"
+    live_content = "live\n" * 20
+    path.write_text(live_content, encoding="utf-8")
+    backup_one = tmp_path / "audit.jsonl.1"
+    backup_one.write_text("b1\n", encoding="utf-8")
+
+    real_iterdir = _iterdir_failure(monkeypatch, tmp_path)
+    rotated = jsonl_rotation.rotate_if_needed(path, 50, max_bytes=100, backup_count=2)
+    monkeypatch.setattr(Path, "iterdir", real_iterdir)
+
+    assert rotated is False
+    assert path.read_text(encoding="utf-8") == live_content
+    assert backup_one.read_text(encoding="utf-8") == "b1\n"
+    assert not (tmp_path / "audit.jsonl.2").exists()
+
+
+def test_zero_backup_rotation_after_targeted_wipe_keeps_the_chain_valid(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    writer = _store(tmp_path, events_max_bytes=100_000, events_backup_count=0)
+    event_ids = [
+        writer.record("tool_call", {"index": index, "value": "q" * 120})
+        for index in range(12)
+    ]
+    assert not writer._existing_backup_indexes()
+    # Re-open with the bounded policy: the wipe splits the historic chain into
+    # extra segments even though the configured backup count is zero.
+    store = _store(tmp_path, events_max_bytes=1024, events_backup_count=0)
+
+    removed = store.audit_wipe(
+        authorization=RAW_AUTH,
+        confirmation=CONFIRMATION,
+        event_ids=[event_ids[5]],
+    )
+    assert removed == 1
+    # The targeted wipe retained unselected history in extra segments.
+    assert store._existing_backup_indexes()
+    retained = [
+        event["payload"]["index"]
+        for event in store.read_events(RAW_AUTH)
+        if event["event_type"] == "tool_call"
+    ]
+    assert retained == [index for index in range(12) if index != 5]
+
+    for index in range(12, 30):
+        store.record("tool_call", {"index": index, "value": "q" * 120})
+
+    # ``backup_count=0`` evicts history on rotation; whatever remains must
+    # still form one readable chain that includes the newest record.
+    events = store.read_events(RAW_AUTH)
+    indexes = [
+        event["payload"]["index"]
+        for event in events
+        if event["event_type"] == "tool_call"
+    ]
+    assert indexes[-1] == 29
+    assert indexes == list(range(indexes[0], 30))

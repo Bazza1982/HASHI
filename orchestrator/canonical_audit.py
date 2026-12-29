@@ -640,7 +640,12 @@ class CanonicalAuditStore:
             pass
 
     def _existing_backup_indexes(self) -> list[int]:
-        """Backup segment numbers that exist, oldest (highest) first."""
+        """Backup segment numbers that exist, oldest (highest) first.
+
+        A directory-enumeration failure must never masquerade as "no
+        backups": that would let rotation overwrite ``.1`` and let artifact
+        retention delete still-referenced evidence.  It raises instead.
+        """
 
         events_path = self.events_path
         if not isinstance(events_path, Path):
@@ -649,14 +654,22 @@ class CanonicalAuditStore:
         indexes: list[int] = []
         try:
             entries = list(events_path.parent.iterdir())
-        except OSError:
-            return []
+        except OSError as exc:
+            raise CanonicalAuditConfigurationError(
+                "canonical audit segment directory is unreadable"
+            ) from exc
         for entry in entries:
             if not entry.name.startswith(prefix):
                 continue
             suffix = entry.name[len(prefix) :]
-            if suffix.isdigit() and entry.is_file():
-                indexes.append(int(suffix))
+            if suffix.isdigit():
+                try:
+                    if entry.is_file():
+                        indexes.append(int(suffix))
+                except OSError as exc:
+                    raise CanonicalAuditConfigurationError(
+                        "canonical audit segment directory is unreadable"
+                    ) from exc
         return sorted(indexes, reverse=True)
 
     def _iter_segments_oldest_first(self) -> list[Path]:
@@ -958,6 +971,13 @@ class CanonicalAuditStore:
         if self.events_backup_count <= 0:
             self._rotate_without_backups_unlocked()
             return
+        # Enumerate the existing backups before detaching anything: an
+        # unreadable directory must abandon rotation (never overwrite ``.1``)
+        # and keep appending to the live segment so the chain stays intact.
+        try:
+            backup_indexes = self._existing_backup_indexes()
+        except CanonicalAuditConfigurationError:
+            return
         token = uuid4().hex
         rotating = self.events_path.with_name(self.events_path.name + ".rotating")
         try:
@@ -973,7 +993,7 @@ class CanonicalAuditStore:
         staged: list[tuple[Path, Path, int]] = []
         placed: list[tuple[Path, Path]] = []
         try:
-            for index in self._existing_backup_indexes():
+            for index in backup_indexes:
                 original = self._events_backup(index)
                 staged_path = original.with_name(f".{original.name}.{token}.old")
                 os.replace(original, staged_path)
@@ -1022,24 +1042,43 @@ class CanonicalAuditStore:
                     pass
 
     def _rotate_without_backups_unlocked(self) -> None:
-        """Drop the live segment only when the anchor is durably updated.
+        """Drop the live segment and any residual history under a new anchor.
 
-        If the anchor cannot be written (for example a reader holds it open on
-        Windows) the live segment is restored so the appended record still
-        chains to intact history.
+        ``backup_count == 0`` normally has no backups, but a targeted wipe
+        (``truncate=False``) can leave historical segments behind.  Those must
+        be evicted together with the live segment, otherwise the appended
+        record links to the anchor while older segments remain readable and
+        chain validation fails.  Every failure restores the old layout so the
+        record is still appended and the chain stays valid.
         """
 
         dropped_digest = self._live_tail_digest_unlocked()
         if not dropped_digest:
+            return
+        try:
+            backup_indexes = self._existing_backup_indexes()
+        except CanonicalAuditConfigurationError:
             return
         rotating = self.events_path.with_name(self.events_path.name + ".rotating")
         try:
             os.replace(self.events_path, rotating)
         except OSError:
             return
+        token = uuid4().hex
+        staged: list[tuple[Path, Path]] = []
         try:
+            for index in backup_indexes:
+                original = self._events_backup(index)
+                staged_path = original.with_name(f".{original.name}.{token}.old")
+                os.replace(original, staged_path)
+                staged.append((original, staged_path))
             _atomic_write_bytes(self.anchor_path, dropped_digest.encode("utf-8"))
-        except OSError:
+        except Exception:
+            for original, staged_path in reversed(staged):
+                try:
+                    os.replace(staged_path, original)
+                except OSError:
+                    pass
             try:
                 os.replace(rotating, self.events_path)
             except OSError:
@@ -1049,6 +1088,11 @@ class CanonicalAuditStore:
             rotating.unlink(missing_ok=True)
         except OSError:
             pass
+        for _original, staged_path in staged:
+            try:
+                staged_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _live_tail_digest_unlocked(self) -> str:
         """Bounded tail digest of the live segment (empty when unavailable)."""
@@ -1189,6 +1233,16 @@ class CanonicalAuditStore:
         """
 
         token = uuid4().hex
+        # Enumerate the existing layout before staging anything: an unreadable
+        # directory aborts the rewrite with the chain untouched.
+        old_files: list[Path] = []
+        if self.events_path.exists():
+            old_files.append(self.events_path)
+        for index in self._existing_backup_indexes():
+            old_files.append(self._events_backup(index))
+        if self.anchor_path.exists():
+            old_files.append(self.anchor_path)
+
         new_paths: list[tuple[Path, Path]] = []
         new_anchor: Path | None = None
         try:
@@ -1215,14 +1269,6 @@ class CanonicalAuditStore:
             raise CanonicalAuditConfigurationError(
                 f"canonical audit rewrite could not be staged: {exc}"
             ) from exc
-
-        old_files: list[Path] = []
-        if self.events_path.exists():
-            old_files.append(self.events_path)
-        for index in self._existing_backup_indexes():
-            old_files.append(self._events_backup(index))
-        if self.anchor_path.exists():
-            old_files.append(self.anchor_path)
 
         stashed: list[tuple[Path, Path]] = []
         placed: list[Path] = []
@@ -1262,11 +1308,19 @@ class CanonicalAuditStore:
             raise CanonicalAuditConfigurationError(
                 f"canonical audit rewrite failed and was rolled back: {exc}"
             ) from exc
+        residue: list[Path] = []
         for _old, stash in stashed:
             try:
                 stash.unlink(missing_ok=True)
             except OSError:
-                pass
+                residue.append(stash)
+        if residue:
+            # The new layout is already committed, but the old bytes (and any
+            # wiped record inside them) still sit in private staging files.
+            # Never report success; the next wipe sweeps this residue.
+            raise CanonicalAuditConfigurationError(
+                "canonical audit rewrite left staging files behind; retry to clean up"
+            )
 
     def read_events(self, authorization: Any) -> list[dict[str, Any]]:
         AuditAuthorization.parse(authorization).require()
@@ -1328,6 +1382,92 @@ class CanonicalAuditStore:
                 found.update(CanonicalAuditStore._artifact_paths(item))
         return found
 
+    def _staging_residue_unlocked(self) -> list[Path]:
+        """Private staging files left behind by an interrupted rewrite."""
+
+        residue: list[Path] = []
+        bases = (self.events_path.name, self.anchor_path.name)
+        try:
+            entries = list(self.root.iterdir())
+        except OSError as exc:
+            raise CanonicalAuditConfigurationError(
+                "canonical audit segment directory is unreadable"
+            ) from exc
+        for entry in entries:
+            name = entry.name
+            if not name.startswith("."):
+                continue
+            for base in bases:
+                if not name.startswith(f".{base}."):
+                    continue
+                if name.endswith((".old", ".new", ".tmp")):
+                    residue.append(entry)
+                break
+        return residue
+
+    def _sweep_staging_residue_unlocked(self) -> None:
+        """Remove staging residue from an earlier failed rewrite or rotation."""
+
+        residue = self._staging_residue_unlocked()
+        if not residue:
+            return
+        if not self.events_path.exists():
+            # Without a live segment these files may be the only remaining
+            # copy of the chain: never delete them, fail loudly instead.
+            raise CanonicalAuditConfigurationError(
+                "canonical audit staging residue exists without a live segment"
+            )
+        failures: list[Path] = []
+        for path in residue:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                failures.append(path)
+        if failures:
+            raise CanonicalAuditConfigurationError(
+                "canonical audit staging residue could not be removed"
+            )
+
+    def _sweep_unreferenced_artifacts_unlocked(self, keep: Iterable[str]) -> None:
+        """Delete every attachment no retained event references any more.
+
+        Called under the exclusive chain lock right after a wipe commits, so
+        staged deletions and residue from an earlier interrupted wipe are all
+        removed; any file that cannot be deleted raises instead of silently
+        reporting a completed wipe.
+        """
+
+        referenced = {self._normalise_artifact_path(item) for item in keep}
+        failures: list[Path] = []
+        try:
+            candidates = sorted(self.artifact_dir.rglob("*"))
+        except OSError as exc:
+            raise CanonicalAuditConfigurationError(
+                "canonical audit artifact directory is unreadable"
+            ) from exc
+        for path in candidates:
+            try:
+                if not path.is_file():
+                    continue
+                relative = self._normalise_artifact_path(str(path.relative_to(self.root)))
+            except (OSError, ValueError):
+                continue
+            if relative in referenced:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                failures.append(path)
+                continue
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+        if failures:
+            raise CanonicalAuditConfigurationError(
+                "canonical audit unreferenced attachments could not be removed"
+            )
+
     def audit_wipe(
         self,
         *,
@@ -1344,6 +1484,10 @@ class CanonicalAuditStore:
         with self._lock:
             with self._chain_guard(exclusive=True):
                 events = self._read_events_unlocked()
+                # A wipe whose final deletion step was interrupted leaves
+                # private staging files: retrying sweeps them first, and
+                # refuses to report success while they cannot be removed.
+                self._sweep_staging_residue_unlocked()
                 if selected:
                     removed = [event for event in events if event.get("event_id") in selected]
                     kept = [event for event in events if event.get("event_id") not in selected]
@@ -1377,27 +1521,51 @@ class CanonicalAuditStore:
                 wipe_wrapper = self._encode_record(wipe_event)
                 chained.append((previous_digest, wipe_wrapper))
                 previous_digest = str(wipe_wrapper["record_digest"])
-                # Targeted deletion must never double as capacity eviction:
-                # keep every unselected record regardless of backup_count.
-                self._rewrite_all_segments_unlocked(chained, truncate=False)
-
                 removed_artifacts = set().union(
                     *(self._artifact_paths(event) for event in removed)
                 ) if removed else set()
                 kept_artifacts = set().union(
                     *(self._artifact_paths(event) for event in kept)
                 ) if kept else set()
-                for relative_path in sorted(removed_artifacts - kept_artifacts):
-                    candidate = (self.root / relative_path).resolve(strict=False)
-                    try:
-                        candidate.relative_to(self.artifact_dir.resolve(strict=False))
-                    except ValueError:
-                        continue
-                    candidate.unlink(missing_ok=True)
-                    try:
-                        candidate.parent.rmdir()
-                    except OSError:
-                        pass
+                # Move the soon-to-be-orphaned attachments aside *before* the
+                # chain is rewritten: an attachment held open on Windows
+                # (WinError 32) aborts the wipe with the chain untouched and
+                # fully retryable, instead of committing a deletion record
+                # and leaving the file behind forever.
+                token = uuid4().hex
+                staged_artifacts: list[tuple[Path, Path]] = []
+                try:
+                    for relative_path in sorted(removed_artifacts - kept_artifacts):
+                        candidate = (self.root / relative_path).resolve(strict=False)
+                        try:
+                            candidate.relative_to(self.artifact_dir.resolve(strict=False))
+                        except ValueError:
+                            continue
+                        if not candidate.exists():
+                            continue
+                        staged_path = candidate.with_name(
+                            f".{candidate.name}.{token}.deleting"
+                        )
+                        os.replace(candidate, staged_path)
+                        staged_artifacts.append((candidate, staged_path))
+                    # Targeted deletion must never double as capacity eviction:
+                    # keep every unselected record regardless of backup_count.
+                    self._rewrite_all_segments_unlocked(chained, truncate=False)
+                except Exception as exc:
+                    for candidate, staged_path in reversed(staged_artifacts):
+                        try:
+                            os.replace(staged_path, candidate)
+                        except OSError:
+                            pass
+                    if isinstance(exc, CanonicalAuditConfigurationError):
+                        raise
+                    raise CanonicalAuditConfigurationError(
+                        f"canonical audit wipe could not remove deleted attachments: {exc}"
+                    ) from exc
+                # The rewritten chain no longer references the staged files:
+                # sweep them (and any residue from an earlier failed wipe) and
+                # never report success while a file is left behind.
+                self._sweep_unreferenced_artifacts_unlocked(kept_artifacts)
                 return len(removed)
 
 
