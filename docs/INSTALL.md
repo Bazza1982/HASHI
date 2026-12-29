@@ -49,7 +49,7 @@ hashi help
 ```
 
 Use Node.js 18+ and npm 9+ as declared in the package metadata, plus the
-approved CPython 3.12.13 interpreter in the same OS environment.
+approved CPython 3.12.16 interpreter in the same OS environment.
 For the unreleased source candidate, follow [Source install](#source-install).
 
 Post-install prepares a versioned, user-scoped pair of independent Core and
@@ -202,7 +202,7 @@ silently restored.
 
 ## Source install
 
-Install Git and the approved CPython **3.12.13** interpreter first. Clone the
+Install Git and the approved CPython **3.12.16** interpreter first. Clone the
 repository; the directory name below matches Git's case-sensitive default:
 
 ```bash
@@ -211,7 +211,7 @@ cd HASHI
 python --version
 ```
 
-`python --version` must report 3.12.13 before continuing. Use `python3.12` or
+`python --version` must report 3.12.16 before continuing. Use `python3.12` or
 the Windows `py -3.12` launcher instead if needed, after verifying its exact
 patch version.
 
@@ -253,7 +253,7 @@ steps after extraction; it is not a portable installation bundle.
 
 ### Prerequisites
 - Windows 10/11
-- CPython 3.12.13 (approved Core; source compatibility is 3.12)
+- CPython 3.12.16 (approved Core; source compatibility is 3.12)
 - Node.js + npm for the supported source/npm environment preparation or
   Nagare visual editor development; a prepared Core process does not itself
   require Node.js unless a selected engine or tool does
@@ -344,7 +344,7 @@ native dependencies.
 
 ### Prerequisites
 - Ubuntu 22.04+ recommended
-- CPython 3.12.13 + venv
+- CPython 3.12.16 + venv
 - Node.js + npm for the supported source/npm environment preparation or
   Nagare editor work
 
