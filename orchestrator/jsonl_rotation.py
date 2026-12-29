@@ -6,6 +6,7 @@ import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from orchestrator.log_controls import (
     workspace_audit_backups,
@@ -89,17 +90,83 @@ def rotate_if_needed(
         except OSError:
             return False
         return True
+    token = uuid4().hex
+    rotating = target.with_name(f".{target.name}.rotating")
     try:
-        highest = _backup_path(target, backups)
-        if highest.exists():
-            highest.unlink()
-        for index in range(backups - 1, 0, -1):
-            older = _backup_path(target, index)
-            if older.exists():
-                os.replace(older, _backup_path(target, index + 1))
-        os.replace(target, _backup_path(target, 1))
+        # Detach the live file first.  If it cannot be moved (Windows sharing
+        # violation) nothing else has been touched and the caller keeps
+        # appending to the existing live file.
+        os.replace(target, rotating)
     except OSError:
         return False
+    # Stage every existing backup before creating or removing any backup, so
+    # a failure on one segment never loses a different (evicted) segment.
+    existing: list[tuple[int, Path]] = []
+    prefix = target.name + "."
+    try:
+        entries = list(target.parent.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.name.startswith(prefix):
+            continue
+        suffix = entry.name[len(prefix) :]
+        if suffix.isdigit():
+            try:
+                if entry.is_file():
+                    existing.append((int(suffix), entry))
+            except OSError:
+                continue
+    existing.sort(key=lambda item: item[0])
+    staged: list[tuple[int, Path, Path]] = []
+    try:
+        for index, original in existing:
+            staged_path = original.with_name(f".{original.name}.{token}.old")
+            os.replace(original, staged_path)
+            staged.append((index, original, staged_path))
+    except OSError:
+        for _index, original, staged_path in reversed(staged):
+            try:
+                os.replace(staged_path, original)
+            except OSError:
+                pass
+        try:
+            os.replace(rotating, target)
+        except OSError:
+            pass
+        return False
+    placed: list[tuple[Path, Path]] = []
+    try:
+        for index, _original, staged_path in staged:
+            if index < backups:
+                destination = _backup_path(target, index + 1)
+                os.replace(staged_path, destination)
+                placed.append((destination, staged_path))
+        newest = _backup_path(target, 1)
+        os.replace(rotating, newest)
+        placed.append((newest, rotating))
+    except OSError:
+        for destination, source in reversed(placed):
+            try:
+                os.replace(destination, source)
+            except OSError:
+                pass
+        for _index, original, staged_path in reversed(staged):
+            try:
+                os.replace(staged_path, original)
+            except OSError:
+                pass
+        try:
+            os.replace(rotating, target)
+        except OSError:
+            pass
+        return False
+    for index, _original, staged_path in staged:
+        if index >= backups:
+            try:
+                staged_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return True
 
 

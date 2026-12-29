@@ -257,7 +257,10 @@ class CanonicalAuditStore:
         self.lock_path.touch(exist_ok=True)
         _tighten_permissions(self.lock_path, 0o600)
         self._validate_writable_store()
-        self._maybe_enforce_artifact_retention(force=True)
+        # Artifact retention is intentionally NOT run here: constructing a
+        # store must not walk and decode every retained segment (production
+        # audit files can be hundreds of GB).  It runs from throttled
+        # maintenance points instead (see ``_maybe_enforce_artifact_retention``).
 
     @staticmethod
     def _lock_file(handle, *, exclusive: bool) -> None:
@@ -464,23 +467,49 @@ class CanonicalAuditStore:
         for segment in self._iter_segments_oldest_first():
             try:
                 handle = segment.open("rb")
-            except OSError:
-                continue
-            with handle:
-                for raw_line in handle:
-                    if not raw_line.strip():
-                        continue
-                    try:
+            except OSError as exc:
+                raise CanonicalAuditConfigurationError(
+                    "canonical audit segment is unreadable"
+                ) from exc
+            try:
+                with handle:
+                    for raw_line in handle:
+                        if not raw_line.strip():
+                            continue
                         wrapper = json.loads(raw_line.decode("utf-8"))
                         event = self._decode_record(wrapper)
-                    except Exception:
-                        continue
-                    referenced.update(self._artifact_paths(event))
+                        referenced.update(self._artifact_paths(event))
+            except CanonicalAuditConfigurationError:
+                raise
+            except Exception as exc:
+                raise CanonicalAuditConfigurationError(
+                    "canonical audit segment is unreadable"
+                ) from exc
         return {self._normalise_artifact_path(item) for item in referenced}
 
     @staticmethod
     def _normalise_artifact_path(relative_path: str) -> str:
         return str(relative_path).replace("\\", "/").casefold()
+
+    def _artifact_usage(self) -> tuple[int, float | None]:
+        """Cheap total-bytes / oldest-mtime view of the artifact directory."""
+
+        total = 0
+        oldest: float | None = None
+        try:
+            for path in self.artifact_dir.rglob("*"):
+                if not path.is_file():
+                    continue
+                try:
+                    info = path.stat()
+                except OSError:
+                    continue
+                total += info.st_size
+                if oldest is None or info.st_mtime < oldest:
+                    oldest = info.st_mtime
+        except OSError:
+            pass
+        return total, oldest
 
     def enforce_artifact_retention(
         self,
@@ -489,10 +518,31 @@ class CanonicalAuditStore:
         max_age_seconds: int | None = None,
         protected: Iterable[str] = (),
     ) -> int:
-        """Bound unreferenced ``artifacts/sha256`` by total size and age."""
+        """Bound unreferenced ``artifacts/sha256`` by total size and age.
+
+        Reference discovery and deletion run under the same exclusive
+        cross-process chain lock writers hold while committing an artifact,
+        so an artifact committed by another writer can never be mistaken for
+        an unreferenced orphan and deleted mid-flight.
+        """
 
         if verbose_logs_enabled():
             return 0
+        with self._lock:
+            with self._chain_guard(exclusive=True):
+                return self._enforce_artifact_retention_locked(
+                    max_bytes=max_bytes,
+                    max_age_seconds=max_age_seconds,
+                    protected=protected,
+                )
+
+    def _enforce_artifact_retention_locked(
+        self,
+        *,
+        max_bytes: int | None = None,
+        max_age_seconds: int | None = None,
+        protected: Iterable[str] = (),
+    ) -> int:
         byte_cap = self.artifact_max_bytes if max_bytes is None else max(0, int(max_bytes))
         age_cap = (
             self.artifact_max_age_seconds
@@ -544,13 +594,26 @@ class CanonicalAuditStore:
         return removed
 
     def _maybe_enforce_artifact_retention(self, *, force: bool = False) -> None:
+        """Throttled maintenance point; never does an unbounded scan on open."""
+
         if verbose_logs_enabled():
             return
         now = time.monotonic()
         if not force and now - self._last_artifact_trim < ARTIFACT_RETENTION_INTERVAL_S:
             return
-        self._last_artifact_trim = now
         try:
+            total, oldest = self._artifact_usage()
+            if not force:
+                over_size = self.artifact_max_bytes > 0 and total > self.artifact_max_bytes
+                over_age = (
+                    self.artifact_max_age_seconds > 0
+                    and oldest is not None
+                    and (time.time() - oldest) > self.artifact_max_age_seconds
+                )
+                if not (over_size or over_age):
+                    self._last_artifact_trim = now
+                    return
+            self._last_artifact_trim = now
             self.enforce_artifact_retention()
         except Exception:
             pass
@@ -893,15 +956,9 @@ class CanonicalAuditStore:
         if not current_size or current_size + incoming_bytes <= self.events_max_bytes:
             return
         if self.events_backup_count <= 0:
-            # No backups are kept, so the record that is about to be dropped
-            # becomes the anchor the new first record legitimately chains to.
-            dropped_digest = self._live_tail_digest_unlocked()
-            try:
-                self.events_path.unlink()
-            except OSError:
-                return
-            self._write_anchor(dropped_digest)
+            self._rotate_without_backups_unlocked()
             return
+        token = uuid4().hex
         rotating = self.events_path.with_name(self.events_path.name + ".rotating")
         try:
             # Detach the live segment first: if a reader holds it open on
@@ -910,23 +967,88 @@ class CanonicalAuditStore:
             os.replace(self.events_path, rotating)
         except OSError:
             return
+        # Stage every existing backup before placing anything.  Deleting the
+        # evicted oldest backup happens only after the new layout is in place;
+        # any failure restores every original path exactly.
+        staged: list[tuple[Path, Path, int]] = []
+        placed: list[tuple[Path, Path]] = []
         try:
-            highest = self._events_backup(self.events_backup_count)
-            if highest.exists():
-                highest.unlink()
-            for index in range(self.events_backup_count - 1, 0, -1):
-                older = self._events_backup(index)
-                if older.exists():
-                    os.replace(older, self._events_backup(index + 1))
-            os.replace(rotating, self._events_backup(1))
+            for index in self._existing_backup_indexes():
+                original = self._events_backup(index)
+                staged_path = original.with_name(f".{original.name}.{token}.old")
+                os.replace(original, staged_path)
+                staged.append((original, staged_path, index))
         except OSError:
-            # A backup segment could not be moved: put the live segment back
-            # so the chain stays readable and no record is lost.
+            for original, staged_path, _index in reversed(staged):
+                try:
+                    os.replace(staged_path, original)
+                except OSError:
+                    pass
             try:
                 os.replace(rotating, self.events_path)
             except OSError:
                 pass
             return
+        try:
+            for original, staged_path, index in staged:
+                if index < self.events_backup_count:
+                    destination = self._events_backup(index + 1)
+                    os.replace(staged_path, destination)
+                    placed.append((destination, staged_path))
+            newest = self._events_backup(1)
+            os.replace(rotating, newest)
+            placed.append((newest, rotating))
+        except OSError:
+            for destination, source in reversed(placed):
+                try:
+                    os.replace(destination, source)
+                except OSError:
+                    pass
+            for original, staged_path, _index in reversed(staged):
+                try:
+                    os.replace(staged_path, original)
+                except OSError:
+                    pass
+            try:
+                os.replace(rotating, self.events_path)
+            except OSError:
+                pass
+            return
+        for _original, staged_path, index in staged:
+            if index >= self.events_backup_count:
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _rotate_without_backups_unlocked(self) -> None:
+        """Drop the live segment only when the anchor is durably updated.
+
+        If the anchor cannot be written (for example a reader holds it open on
+        Windows) the live segment is restored so the appended record still
+        chains to intact history.
+        """
+
+        dropped_digest = self._live_tail_digest_unlocked()
+        if not dropped_digest:
+            return
+        rotating = self.events_path.with_name(self.events_path.name + ".rotating")
+        try:
+            os.replace(self.events_path, rotating)
+        except OSError:
+            return
+        try:
+            _atomic_write_bytes(self.anchor_path, dropped_digest.encode("utf-8"))
+        except OSError:
+            try:
+                os.replace(rotating, self.events_path)
+            except OSError:
+                pass
+            return
+        try:
+            rotating.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _live_tail_digest_unlocked(self) -> str:
         """Bounded tail digest of the live segment (empty when unavailable)."""
@@ -962,43 +1084,59 @@ class CanonicalAuditStore:
         for segment in segments:
             try:
                 handle = segment.open("rb")
-            except OSError:
-                continue
-            with handle:
-                for raw_line in handle:
-                    if not raw_line.strip():
-                        continue
-                    wrapper = json.loads(raw_line.decode("utf-8"))
-                    event = self._decode_record(wrapper)
-                    linked = str(event.get("previous_record_digest") or "")
-                    if first_record:
-                        # When history was rotated away the oldest retained
-                        # record legitimately links to a dropped predecessor.
-                        expected = None if has_backups else self._read_anchor()
-                        if expected is not None and linked != expected:
+            except OSError as exc:
+                # Never silently skip a retained segment: ignoring the oldest
+                # segment would make a later rewrite drop unselected history.
+                raise CanonicalAuditConfigurationError(
+                    "canonical audit segment is unreadable"
+                ) from exc
+            try:
+                with handle:
+                    for raw_line in handle:
+                        if not raw_line.strip():
+                            continue
+                        wrapper = json.loads(raw_line.decode("utf-8"))
+                        event = self._decode_record(wrapper)
+                        linked = str(event.get("previous_record_digest") or "")
+                        if first_record:
+                            # When history was rotated away the oldest retained
+                            # record legitimately links to a dropped predecessor.
+                            expected = None if has_backups else self._read_anchor()
+                            if expected is not None and linked != expected:
+                                raise CanonicalAuditConfigurationError(
+                                    "canonical audit chain linkage mismatch"
+                                )
+                            first_record = False
+                        elif linked != previous_digest:
                             raise CanonicalAuditConfigurationError(
                                 "canonical audit chain linkage mismatch"
                             )
-                        first_record = False
-                    elif linked != previous_digest:
-                        raise CanonicalAuditConfigurationError(
-                            "canonical audit chain linkage mismatch"
-                        )
-                    events.append(event)
-                    previous_digest = str(wrapper.get("record_digest") or "")
+                        events.append(event)
+                        previous_digest = str(wrapper.get("record_digest") or "")
+            except CanonicalAuditConfigurationError:
+                raise
+            except Exception as exc:
+                raise CanonicalAuditConfigurationError(
+                    "canonical audit segment is unreadable"
+                ) from exc
         return events
 
     def _rewrite_all_segments_unlocked(
-        self, chained: list[tuple[str, Mapping[str, Any]]]
+        self,
+        chained: list[tuple[str, Mapping[str, Any]]],
+        *,
+        truncate: bool = True,
     ) -> None:
         """Replace every retained segment with one re-chained, bounded chain.
 
         ``chained`` pairs each encoded wrapper with the ``previous`` digest it
         was written with, so a truncated oldest chunk can be anchored later.
+
+        Targeted wipes pass ``truncate=False``: capacity eviction (``backup_count``)
+        and operator-selected deletion are fully decoupled, so unselected
+        history is never dropped while removing a specific record.
         """
 
-        for index in self._existing_backup_indexes():
-            self._events_backup(index).unlink(missing_ok=True)
         chunks: list[tuple[bytes, str]] = []
         current = b""
         first_previous = ""
@@ -1020,13 +1158,115 @@ class CanonicalAuditStore:
             current += line
         if current:
             chunks.append((current, first_previous))
-        keep = chunks[-(self.events_backup_count + 1) :] if chunks else []
-        truncated = len(keep) < len(chunks)
-        self._write_anchor(keep[0][1] if keep and truncated else "")
+        if truncate:
+            keep = chunks[-(self.events_backup_count + 1) :] if chunks else []
+            truncated = len(keep) < len(chunks)
+        else:
+            keep = chunks
+            truncated = False
+        anchor_value = keep[0][1] if keep and truncated else ""
         live = keep[-1][0] if keep else b""
-        for offset, (chunk, _first) in enumerate(reversed(keep[:-1]), start=1):
-            _atomic_write_bytes(self._events_backup(offset), chunk)
-        _atomic_write_bytes(self.events_path, live)
+        new_segments: list[tuple[Path, bytes]] = [
+            (self._events_backup(offset), chunk)
+            for offset, (chunk, _first) in enumerate(reversed(keep[:-1]), start=1)
+        ]
+        new_segments.append((self.events_path, live))
+        self._replace_layout_unlocked(new_segments, anchor_value)
+
+    def _replace_layout_unlocked(
+        self,
+        new_segments: list[tuple[Path, bytes]],
+        anchor_value: str,
+    ) -> None:
+        """Two-phase, rollback-safe replacement of every retained segment.
+
+        Phase 1 writes every new segment (and anchor) to private temporary
+        paths without touching the live chain.  Phase 2 stashes the existing
+        segments aside, moves the staged files into place, and only then
+        deletes the stash.  A failure at any point (for example WinError 32
+        because a reader holds a segment open on Windows) restores the old
+        layout byte-for-byte and raises.
+        """
+
+        token = uuid4().hex
+        new_paths: list[tuple[Path, Path]] = []
+        new_anchor: Path | None = None
+        try:
+            for final, content in new_segments:
+                staged = final.with_name(f".{final.name}.{token}.new")
+                _atomic_write_bytes(staged, content)
+                new_paths.append((final, staged))
+            if anchor_value:
+                new_anchor = self.anchor_path.with_name(
+                    f".{self.anchor_path.name}.{token}.new"
+                )
+                _atomic_write_bytes(new_anchor, anchor_value.encode("utf-8"))
+        except Exception as exc:
+            for _final, staged in new_paths:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if new_anchor is not None:
+                try:
+                    new_anchor.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise CanonicalAuditConfigurationError(
+                f"canonical audit rewrite could not be staged: {exc}"
+            ) from exc
+
+        old_files: list[Path] = []
+        if self.events_path.exists():
+            old_files.append(self.events_path)
+        for index in self._existing_backup_indexes():
+            old_files.append(self._events_backup(index))
+        if self.anchor_path.exists():
+            old_files.append(self.anchor_path)
+
+        stashed: list[tuple[Path, Path]] = []
+        placed: list[Path] = []
+        try:
+            for old in old_files:
+                stash = old.with_name(f".{old.name}.{token}.old")
+                os.replace(old, stash)
+                stashed.append((old, stash))
+            for final, staged in new_paths:
+                os.replace(staged, final)
+                placed.append(final)
+            if new_anchor is not None:
+                os.replace(new_anchor, self.anchor_path)
+                placed.append(self.anchor_path)
+                new_anchor = None
+        except Exception as exc:
+            for final in reversed(placed):
+                try:
+                    final.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for old, stash in reversed(stashed):
+                try:
+                    os.replace(stash, old)
+                except OSError:
+                    pass
+            for _final, staged in new_paths:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if new_anchor is not None:
+                try:
+                    new_anchor.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise CanonicalAuditConfigurationError(
+                f"canonical audit rewrite failed and was rolled back: {exc}"
+            ) from exc
+        for _old, stash in stashed:
+            try:
+                stash.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def read_events(self, authorization: Any) -> list[dict[str, Any]]:
         AuditAuthorization.parse(authorization).require()
@@ -1117,7 +1357,29 @@ class CanonicalAuditStore:
                     wrapper = self._encode_record(event)
                     chained.append((previous_digest, wrapper))
                     previous_digest = str(wrapper["record_digest"])
-                self._rewrite_all_segments_unlocked(chained)
+                wipe_event = {
+                    "schema_version": AUDIT_SCHEMA_VERSION,
+                    "event_id": str(uuid4()),
+                    "event_type": "audit_wipe",
+                    "recorded_at": datetime.now(timezone.utc).isoformat(),
+                    "instance_id": self.instance_id,
+                    "agent_id": self.agent_id,
+                    "request_id": "",
+                    "previous_record_digest": previous_digest,
+                    "provenance": {"explicit_confirmation": True},
+                    "payload": {
+                        "deleted_event_ids": [event.get("event_id") for event in removed],
+                        "deleted_count": len(removed),
+                        "actor": auth.actor,
+                        "purpose": auth.purpose,
+                    },
+                }
+                wipe_wrapper = self._encode_record(wipe_event)
+                chained.append((previous_digest, wipe_wrapper))
+                previous_digest = str(wipe_wrapper["record_digest"])
+                # Targeted deletion must never double as capacity eviction:
+                # keep every unselected record regardless of backup_count.
+                self._rewrite_all_segments_unlocked(chained, truncate=False)
 
                 removed_artifacts = set().union(
                     *(self._artifact_paths(event) for event in removed)
@@ -1136,25 +1398,6 @@ class CanonicalAuditStore:
                         candidate.parent.rmdir()
                     except OSError:
                         pass
-
-                wipe_event = {
-                    "schema_version": AUDIT_SCHEMA_VERSION,
-                    "event_id": str(uuid4()),
-                    "event_type": "audit_wipe",
-                    "recorded_at": datetime.now(timezone.utc).isoformat(),
-                    "instance_id": self.instance_id,
-                    "agent_id": self.agent_id,
-                    "request_id": "",
-                    "previous_record_digest": previous_digest,
-                    "provenance": {"explicit_confirmation": True},
-                    "payload": {
-                        "deleted_event_ids": [event.get("event_id") for event in removed],
-                        "deleted_count": len(removed),
-                        "actor": auth.actor,
-                        "purpose": auth.purpose,
-                    },
-                }
-                self._append_event_unlocked(wipe_event)
                 return len(removed)
 
 
