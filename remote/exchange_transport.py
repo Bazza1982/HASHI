@@ -176,6 +176,7 @@ class ExchangeTransport:
         self._relay_open_requests: dict[str, Any] = {}
         self._relay_locks: dict[str, asyncio.Lock] = {}
         self._relay_tasks: set = set()
+        self._relay_denied_peers: set[str] = set()
 
     @property
     def enabled(self) -> bool:
@@ -404,6 +405,7 @@ class ExchangeTransport:
                 self._relay_supported = bool(
                     RELAY_CAPABILITY in negotiated and config.connectivity_peers
                 )
+                self._relay_denied_peers.clear()
                 if AUTHORIZED_ROUTES_CAPABILITY in negotiated:
                     self._routes_supported = True
                     self._routes_stale = True
@@ -1369,6 +1371,25 @@ class ExchangeTransport:
                 return peer
         return None
 
+    def relay_state_for(self, peer_instance_id: str) -> str:
+        """Whether the Exchange relay channel can carry this peer right now.
+
+        The connectivity directory exposes this to Workbench as ``peer.route``.
+        Positive evidence only: an open Exchange socket, the negotiated relay
+        capability, a configured peer and no observed grant refusal.
+        """
+        if not self._relay_supported:
+            return "unavailable"
+        ws = self._ws
+        if ws is None or ws.closed:
+            return "unavailable"
+        peer = self._relay_peer(peer_instance_id)
+        if peer is None:
+            return "unavailable"
+        if peer.registered_instance_id in self._relay_denied_peers:
+            return "unavailable"
+        return "ok"
+
     @staticmethod
     def _relay_wire_frame(frame: Mapping[str, Any]) -> dict[str, Any]:
         # Exchange v1 validates relay_close strictly as {stream_id}; the local
@@ -1404,14 +1425,22 @@ class ExchangeTransport:
         if ws is None or ws.closed:
             raise ExchangeTransportError("EXCHANGE_UNAVAILABLE", retryable=True)
         lock = self._relay_locks.setdefault(peer.registered_instance_id, asyncio.Lock())
-        async with lock:
-            try:
-                async with asyncio.timeout(max(1.0, float(timeout))):
-                    return await self._relay_round_trip(
-                        peer.registered_instance_id, request_bytes
-                    )
-            except TimeoutError as exc:
-                raise ExchangeTransportError("RELAY_TIMEOUT", retryable=True) from exc
+        try:
+            async with lock:
+                try:
+                    async with asyncio.timeout(max(1.0, float(timeout))):
+                        return await self._relay_round_trip(
+                            peer.registered_instance_id, request_bytes
+                        )
+                except TimeoutError as exc:
+                    raise ExchangeTransportError("RELAY_TIMEOUT", retryable=True) from exc
+        except ExchangeTransportError as exc:
+            code = str(exc.code or "").upper()
+            if any(marker in code for marker in (
+                "PERMISSION_DENIED", "FORBIDDEN", "NOT_AUTHORIZED", "GRANT_REQUIRED", "REVOKED",
+            )):
+                self._relay_denied_peers.add(peer.registered_instance_id)
+            raise
 
     async def _relay_round_trip(self, peer: str, request_bytes: bytes) -> bytes:
         loop = asyncio.get_running_loop()
@@ -1619,6 +1648,9 @@ class ExchangeTransport:
         # ``stop()`` may run on a partially built instance in tests, so every
         # relay map is optional here.
         self._relay_supported = False
+        denied = getattr(self, "_relay_denied_peers", None)
+        if denied is not None:
+            denied.clear()
         states = getattr(self, "_relay_stream_state", {})
         for state in list(states.values()):
             future = state.get("response")

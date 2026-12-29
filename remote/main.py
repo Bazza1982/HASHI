@@ -933,8 +933,19 @@ class HashiRemoteApplication:
                         return {"action": "skip", "reason": "local_coordination_not_authorized"}
                     return await _remote_api_server.maintain_exchange_peer_firewall()
 
+                def relay_state(peer):
+                    transport = self._exchange_transport
+                    checker = getattr(transport, "relay_state_for", None)
+                    if not callable(checker):
+                        return "unavailable"
+                    try:
+                        return checker(peer)
+                    except Exception:  # noqa: BLE001 - unknown is never available
+                        return "unavailable"
+
                 coordination = ExchangeConnectivity(
                     local_id=instance_id, endpoint=local_endpoint, diagnose=diagnose, maintain=maintain,
+                    relay_state=relay_state,
                 )
                 self._protocol_manager.exchange_connectivity_routes = coordination.routes_for
                 self._exchange_transport = ExchangeTransport(

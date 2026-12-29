@@ -9,6 +9,7 @@ from typing import Any
 
 from orchestrator.exchange_config import ConnectivityPeer
 from remote.api.peer_connectivity import lan_host
+from remote import relay_route
 from remote.exchange_protocol import (
     ExchangeProtocolError, _identifier, _keys, _require, _text, parse_timestamp,
 )
@@ -107,12 +108,15 @@ class PeerState:
 class ExchangeConnectivity:
     """Consume only the dedicated channel and keep scoped, expiring LAN hints."""
 
-    def __init__(self, *, local_id, endpoint, diagnose, maintain, clock=time.time):
+    def __init__(self, *, local_id, endpoint, diagnose, maintain, clock=time.time, relay_state=None):
         self.local_id = str(local_id).upper()
         self.endpoint = endpoint
         self.diagnose = diagnose
         self.maintain = maintain
         self.clock = clock
+        # The transport owns the relay channel; the directory only asks it
+        # whether the channel can carry this peer right now.
+        self.relay_state = relay_state if callable(relay_state) else None
         self.connected = False
         self.peers: dict[str, PeerState] = {}
         self.seen: dict[tuple[str, str], float] = {}
@@ -151,6 +155,33 @@ class ExchangeConnectivity:
                 return tuple((host, port, tls) for host in hosts)
         return ()
 
+    def _relay_ok(self, peer_id):
+        if not self.connected or self.relay_state is None:
+            return False
+        try:
+            return str(self.relay_state(peer_id) or "") == "ok"
+        except Exception:  # noqa: BLE001 - a failed check is never "available"
+            return False
+
+    def _route_for(self, state, evidence):
+        """The Workbench-facing per-peer route contract (route, relay_state, quality)."""
+        lan_ok = bool(evidence) and evidence.get("status") == "connected"
+        relay_ok = self._relay_ok(state.peer.remote_instance_id)
+        decision = relay_route.select_route(
+            direct_state="ok" if lan_ok else "unavailable",
+            relay_state="ok" if relay_ok else "unavailable",
+        )
+        route = str(decision.get("route") or relay_route.NO_ROUTE)
+        return {
+            "schema_version": 1,
+            "route": route,
+            "relay_state": "ok" if relay_ok else "unavailable",
+            "quality": "nominal" if route != relay_route.NO_ROUTE else "degraded",
+            "switch_back_pending": bool(decision.get("switch_back_pending")),
+            "samples_remaining": int(decision.get("samples_remaining") or 0),
+            "reason": str(decision.get("reason") or ""),
+        }
+
     def status(self):
         now = self.clock()
         peers = []
@@ -165,6 +196,7 @@ class ExchangeConnectivity:
                 "local_recovery": state.local_recovery,
                 "forward": evidence.get("forward"),
                 "reverse": evidence.get("reverse"),
+                "route": self._route_for(state, evidence),
             })
         return {"schema_version": 1, "available": self.connected, "peers": peers}
 
