@@ -25,11 +25,52 @@ from typing import Any, Final, Iterable, Mapping
 from uuid import uuid4
 
 from orchestrator.file_permissions import tighten_fd_permissions
+from orchestrator.log_controls import (
+    artifact_max_age_seconds,
+    artifact_max_bytes,
+    audit_text_limit_bytes,
+    canonical_audit_backups,
+    canonical_audit_max_bytes,
+    verbose_logs_enabled,
+)
 
 
 AUDIT_SCHEMA_VERSION: Final = 1
 DEFAULT_ARTIFACT_THRESHOLD: Final = 64 * 1024
 TAIL_READ_CHUNK_SIZE: Final = 64 * 1024
+ARTIFACT_RETENTION_INTERVAL_S: Final = 3600.0
+
+# Large free-text fields that dominate audit volume.  In non-verbose mode they
+# are bounded to ``audit_text_limit_bytes`` with an ``original_bytes``/``sha256``
+# receipt instead of being stored verbatim or externalized to artifacts.
+TRUNCATABLE_TEXT_FIELDS: Final = frozenset(
+    {
+        "final_prompt",
+        "effective_user_prompt",
+        "tool_result",
+        "tool_output",
+        "output",
+        "stdout",
+        "stderr",
+        "content",
+        "text",
+        "result",
+        "prompt",
+        "user",
+        "assistant_provider_text",
+        "assistant_delivered_text",
+        "message",
+        "body",
+        "diff",
+        "patch",
+        "command",
+        "code",
+        "query",
+        "tool_input",
+        "raw_output",
+        "response_text",
+    }
+)
 
 
 class CanonicalAuditAccessError(PermissionError):
@@ -142,6 +183,49 @@ class CanonicalAuditStore:
             1024,
             int(self.config.get("artifact_threshold_bytes") or DEFAULT_ARTIFACT_THRESHOLD),
         )
+        self.events_max_bytes = max(
+            1024,
+            int(
+                self.config.get("events_max_bytes")
+                or self.config.get("max_bytes")
+                or canonical_audit_max_bytes()
+            ),
+        )
+        configured_backups = (
+            self.config.get("events_backup_count")
+            if self.config.get("events_backup_count") is not None
+            else self.config.get("backup_count")
+        )
+        self.events_backup_count = max(
+            0,
+            int(
+                configured_backups
+                if configured_backups is not None
+                else canonical_audit_backups()
+            ),
+        )
+        self.text_limit_bytes = max(
+            256,
+            int(
+                self.config["text_limit_bytes"]
+                if self.config.get("text_limit_bytes") is not None
+                else audit_text_limit_bytes()
+            ),
+        )
+        self.artifact_max_bytes = max(
+            0,
+            int(
+                self.config["artifact_max_bytes"]
+                if self.config.get("artifact_max_bytes") is not None
+                else artifact_max_bytes()
+            ),
+        )
+        self.artifact_max_age_seconds = (
+            max(0, int(self.config["artifact_max_age_days"])) * 24 * 60 * 60
+            if self.config.get("artifact_max_age_days") is not None
+            else artifact_max_age_seconds()
+        )
+        self._last_artifact_trim = 0.0
         self._lock = threading.RLock()
         self._key = self._load_encryption_key()
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -164,6 +248,7 @@ class CanonicalAuditStore:
         self.lock_path.touch(exist_ok=True)
         _tighten_permissions(self.lock_path, 0o600)
         self._validate_writable_store()
+        self._maybe_enforce_artifact_retention(force=True)
 
     @staticmethod
     def _lock_file(handle, *, exclusive: bool) -> None:
@@ -313,9 +398,19 @@ class CanonicalAuditStore:
             artifact_metadata["storage_encoding"] = "raw"
         if not target.exists():
             _atomic_write_bytes(target, stored_content)
+        self._maybe_enforce_artifact_retention()
         return {"$artifact": artifact_metadata}
 
-    def _externalize(self, value: Any) -> Any:
+    @staticmethod
+    def _truncated_text_receipt(encoded: bytes, limit: int) -> dict[str, Any]:
+        return {
+            "$truncated": True,
+            "preview": encoded[:limit].decode("utf-8", errors="ignore"),
+            "original_bytes": len(encoded),
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+        }
+
+    def _externalize(self, value: Any, *, key: str = "") -> Any:
         if is_dataclass(value) and not isinstance(value, type):
             return self._externalize(asdict(value))
         if isinstance(value, Path):
@@ -326,16 +421,87 @@ class CanonicalAuditStore:
             return self._store_artifact(value, media_type="application/octet-stream")
         if isinstance(value, str):
             encoded = value.encode("utf-8")
+            if (
+                not verbose_logs_enabled()
+                and str(key).casefold() in TRUNCATABLE_TEXT_FIELDS
+                and len(encoded) > self.text_limit_bytes
+            ):
+                return self._truncated_text_receipt(encoded, self.text_limit_bytes)
             if len(encoded) > self.artifact_threshold:
                 return self._store_artifact(encoded, media_type="text/plain; charset=utf-8")
             return value
         if isinstance(value, dict):
-            return {str(key): self._externalize(item) for key, item in value.items()}
+            return {
+                str(item_key): self._externalize(item, key=str(item_key))
+                for item_key, item in value.items()
+            }
         if isinstance(value, (list, tuple)):
             return [self._externalize(item) for item in value]
         if value is None or isinstance(value, (bool, int, float)):
             return value
         return repr(value)
+
+    def enforce_artifact_retention(
+        self,
+        *,
+        max_bytes: int | None = None,
+        max_age_seconds: int | None = None,
+    ) -> int:
+        """Bound ``artifacts/sha256`` by total size and age (non-verbose only)."""
+
+        if verbose_logs_enabled():
+            return 0
+        byte_cap = self.artifact_max_bytes if max_bytes is None else max(0, int(max_bytes))
+        age_cap = (
+            self.artifact_max_age_seconds
+            if max_age_seconds is None
+            else max(0, int(max_age_seconds))
+        )
+        now = time.time()
+        candidates: list[tuple[float, int, Path]] = []
+        total = 0
+        try:
+            for path in self.artifact_dir.rglob("*"):
+                if not path.is_file():
+                    continue
+                try:
+                    info = path.stat()
+                except OSError:
+                    continue
+                candidates.append((info.st_mtime, info.st_size, path))
+                total += info.st_size
+        except OSError:
+            return 0
+        candidates.sort(key=lambda item: item[0])
+        removed = 0
+        for mtime, size, path in candidates:
+            expired = age_cap > 0 and (now - mtime) > age_cap
+            oversized = byte_cap > 0 and total > byte_cap
+            if not (expired or oversized):
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            total -= size
+            removed += 1
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+        return removed
+
+    def _maybe_enforce_artifact_retention(self, *, force: bool = False) -> None:
+        if verbose_logs_enabled():
+            return
+        now = time.monotonic()
+        if not force and now - self._last_artifact_trim < ARTIFACT_RETENTION_INTERVAL_S:
+            return
+        self._last_artifact_trim = now
+        try:
+            self.enforce_artifact_retention()
+        except Exception:
+            pass
 
     def _last_digest(self) -> str:
         if not self.events_path.exists():
@@ -545,16 +711,59 @@ class CanonicalAuditStore:
         )
         if not content:
             return
+        self._rotate_events_if_needed_unlocked(len(content))
         with self.events_path.open("ab") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
 
+    def _events_backup(self, index: int) -> Path:
+        return self.events_path.with_name(f"{self.events_path.name}.{index}")
+
+    def _rotate_events_if_needed_unlocked(self, incoming_bytes: int) -> None:
+        """Keep ``events.jsonl`` bounded to the configured size and copies."""
+
+        try:
+            current_size = self.events_path.stat().st_size
+        except OSError:
+            return
+        if not current_size or current_size + incoming_bytes <= self.events_max_bytes:
+            return
+        if self.events_backup_count <= 0:
+            self.events_path.unlink(missing_ok=True)
+            return
+        self._events_backup(self.events_backup_count).unlink(missing_ok=True)
+        for index in range(self.events_backup_count - 1, 0, -1):
+            older = self._events_backup(index)
+            if older.exists():
+                os.replace(older, self._events_backup(index + 1))
+        os.replace(self.events_path, self._events_backup(1))
+
+    def _backup_tail_digest_unlocked(self) -> str:
+        """Digest linking the rotated live file to its most recent backup."""
+
+        if self.events_backup_count <= 0:
+            return ""
+        backup = self._events_backup(1)
+        if not backup.exists():
+            return ""
+        try:
+            data = backup.read_bytes().rstrip()
+            if not data:
+                return ""
+            last_line = data.rsplit(b"\n", 1)[-1]
+            wrapper = json.loads(last_line.decode("utf-8"))
+            return str(wrapper.get("record_digest") or "")
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise CanonicalAuditConfigurationError(
+                "canonical audit rotated tail is unreadable"
+            )
+
     def _read_events_unlocked(self) -> list[dict[str, Any]]:
         if not self.events_path.exists():
             return []
         events = []
-        previous_digest = ""
+        previous_digest = self._backup_tail_digest_unlocked()
         for line in self.events_path.read_bytes().splitlines():
             if line.strip():
                 wrapper = json.loads(line.decode("utf-8"))
@@ -650,7 +859,7 @@ class CanonicalAuditStore:
                     removed, kept = events, []
 
                 wrappers = []
-                previous_digest = ""
+                previous_digest = self._backup_tail_digest_unlocked()
                 for event in kept:
                     event["previous_record_digest"] = previous_digest
                     wrapper = self._encode_record(event)
@@ -694,7 +903,7 @@ class CanonicalAuditStore:
                     "instance_id": self.instance_id,
                     "agent_id": self.agent_id,
                     "request_id": "",
-                    "previous_record_digest": self._last_digest(),
+                    "previous_record_digest": previous_digest,
                     "provenance": {"explicit_confirmation": True},
                     "payload": {
                         "deleted_event_ids": [event.get("event_id") for event in removed],

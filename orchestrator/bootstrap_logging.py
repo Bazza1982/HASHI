@@ -4,14 +4,25 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import sys
 import threading
+import time
 from contextlib import suppress
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from orchestrator import terminal_console
+from orchestrator.log_controls import (
+    bridge_log_backups,
+    bridge_log_max_bytes,
+    log_retention_days,
+    verbose_logs_enabled,
+)
 from orchestrator.pathing import BridgePaths
+
+_ACTIVE_LOG_GRACE_SECONDS = 300.0
 
 C_RESET = "\033[0m"
 C_MUTED = "\033[38;5;242m"
@@ -123,7 +134,11 @@ def setup_worker_logging(
         CredentialRedactingFormatter("%(asctime)s [%(name)s] %(levelname)s %(message)s")
     )
     relay = WorkerLogRelay(peer, enabled=relay_enabled)
-    logging.basicConfig(level=logging.INFO, handlers=[handler, relay], force=True)
+    logging.basicConfig(
+        level=logging.DEBUG if verbose_logs_enabled() else logging.INFO,
+        handlers=[handler, relay],
+        force=True,
+    )
     logging.captureWarnings(True)
     return relay
 
@@ -372,7 +387,11 @@ def setup_console_logging() -> logging.StreamHandler:
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(ColorFormatter())
     handler.addFilter(ConsoleOutputFilter())
-    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    logging.basicConfig(
+        level=logging.DEBUG if verbose_logs_enabled() else logging.INFO,
+        handlers=[handler],
+        force=True,
+    )
 
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -384,15 +403,109 @@ def setup_console_logging() -> logging.StreamHandler:
     return handler
 
 
+def _entry_is_active(path: Path, *, active: set[Path], now: float) -> bool:
+    resolved = path.resolve()
+    if resolved in active:
+        return True
+    if any(active_path == resolved or resolved in active_path.parents for active_path in active):
+        return True
+    try:
+        newest = path.stat().st_mtime
+    except OSError:
+        return True
+    if path.is_dir():
+        child_times: list[float] = []
+        with suppress(OSError):
+            for child in path.rglob("*"):
+                try:
+                    child_times.append(child.stat().st_mtime)
+                except OSError:
+                    continue
+        if child_times:
+            newest = max(child_times)
+    return newest >= now - _ACTIVE_LOG_GRACE_SECONDS
+
+
+def cleanup_old_logs(
+    logs_dir: str | Path,
+    *,
+    max_age_days: int | None = None,
+    now: float | None = None,
+    active_paths: tuple[str | Path, ...] = (),
+) -> dict[str, int]:
+    """Remove expired worker logs and session directories, never active ones."""
+
+    root = Path(logs_dir)
+    removed_files = 0
+    removed_dirs = 0
+    if not root.is_dir():
+        return {"files": 0, "dirs": 0}
+    moment = time.time() if now is None else float(now)
+    days = log_retention_days() if max_age_days is None else max(1, int(max_age_days))
+    cutoff = moment - days * 24 * 60 * 60
+    active = {Path(item).resolve() for item in active_paths}
+    active.add((root / "function-workers" / f"worker-{os.getpid()}.log").resolve())
+
+    workers = root / "function-workers"
+    if workers.is_dir():
+        for candidate in workers.glob("worker-*.log*"):
+            if not candidate.is_file():
+                continue
+            if _entry_is_active(candidate, active=active, now=moment):
+                continue
+            try:
+                if candidate.stat().st_mtime > cutoff:
+                    continue
+            except OSError:
+                continue
+            with suppress(OSError):
+                candidate.unlink()
+                removed_files += 1
+
+    for agent_dir in root.iterdir():
+        if not agent_dir.is_dir() or agent_dir.name == "function-workers":
+            continue
+        for session_dir in agent_dir.iterdir():
+            if not session_dir.is_dir():
+                continue
+            if _entry_is_active(session_dir, active=active, now=moment):
+                continue
+            try:
+                newest = max(
+                    [session_dir.stat().st_mtime]
+                    + [
+                        child.stat().st_mtime
+                        for child in session_dir.rglob("*")
+                        if child.is_file()
+                    ]
+                )
+            except OSError:
+                continue
+            if newest > cutoff:
+                continue
+            with suppress(OSError):
+                shutil.rmtree(session_dir)
+                removed_dirs += 1
+
+    return {"files": removed_files, "dirs": removed_dirs}
+
+
 def setup_bridge_file_logging(global_cfg, bridge_logger: logging.Logger, scheduler_logger: logging.Logger | None = None):
     """Route bridge-level audit logs and scheduler logs to bridge.log."""
     bridge_log_path = global_cfg.base_logs_dir / "bridge.log"
     global_cfg.base_logs_dir.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(bridge_log_path, encoding="utf-8")
+    handler = RotatingFileHandler(
+        bridge_log_path,
+        maxBytes=bridge_log_max_bytes(),
+        backupCount=bridge_log_backups(),
+        encoding="utf-8",
+    )
     handler.setFormatter(logging.Formatter(
         "%(asctime)s [%(name)s] %(levelname)s  %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     ))
+    with suppress(Exception):
+        cleanup_old_logs(global_cfg.base_logs_dir)
 
     bridge_logger.handlers.clear()
     bridge_logger.setLevel(logging.DEBUG)

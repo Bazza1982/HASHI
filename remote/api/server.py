@@ -97,6 +97,7 @@ from orchestrator.frontend_delivery import (
     TUI_MUTATING_PROXY_OPERATIONS,
     normalize_tui_run_delivery_policy,
 )
+from orchestrator.log_controls import verbose_logs_enabled
 from orchestrator.pathing import instance_runtime_dir
 from orchestrator.process_execution import process_is_alive
 from orchestrator.runtime_defaults import DEFAULT_WORKBENCH_PORT
@@ -181,6 +182,9 @@ _WORKBENCH_GATEWAY_VERBOSE_SUCCESS_EVENTS = frozenset(
 )
 
 
+_WORKBENCH_GATEWAY_SLOW_REQUEST_MS = 1000
+
+
 def _workbench_gateway_log_level(event: str, facts: dict[str, Any]) -> int:
     status = facts.get("status")
     failure_status = (
@@ -194,7 +198,15 @@ def _workbench_gateway_log_level(event: str, facts: dict[str, Any]) -> int:
         and not failure_status
         and not failure_fact
     ):
-        return logging.DEBUG
+        if verbose_logs_enabled():
+            return logging.INFO
+        duration = facts.get("duration_ms")
+        slow = (
+            isinstance(duration, (int, float))
+            and not isinstance(duration, bool)
+            and duration >= _WORKBENCH_GATEWAY_SLOW_REQUEST_MS
+        )
+        return logging.INFO if slow else logging.DEBUG
     return logging.INFO
 
 
@@ -3396,6 +3408,7 @@ def _forward_workbench_gateway_request(
                     api_path=_workbench_gateway_token(route_path),
                     attempt=attempt,
                     status=response.status,
+                    duration_ms=int((time.monotonic() - attempt_started) * 1000),
                 )
                 content = response.read()
                 _workbench_gateway_log(
@@ -3435,6 +3448,7 @@ def _forward_workbench_gateway_request(
                 api_path=_workbench_gateway_token(route_path),
                 attempt=attempt,
                 status=exc.code,
+                duration_ms=int((time.monotonic() - attempt_started) * 1000),
             )
             try:
                 content = exc.read()

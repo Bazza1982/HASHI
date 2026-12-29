@@ -82,8 +82,9 @@ def append_tool_audit_record(path: Path, record: dict[str, Any]) -> Path:
     audit_path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(sanitize_value(record), ensure_ascii=False)
     with process_path_lock(audit_path):
-        with audit_path.open("a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
+        from orchestrator.jsonl_rotation import append_jsonl_line
+
+        append_jsonl_line(audit_path, line)
     return audit_path
 
 

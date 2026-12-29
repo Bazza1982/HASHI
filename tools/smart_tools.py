@@ -1198,12 +1198,15 @@ class SmartToolRuntime:
         """Best-effort append; tool execution must not fail because logging did."""
 
         try:
+            from orchestrator.jsonl_rotation import append_jsonl_line
+            from orchestrator.process_resources import path_lock as process_path_lock
+
             self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
             line = json.dumps(
                 dict(record), ensure_ascii=False, sort_keys=True, separators=(",", ":")
             )
-            with self.ledger_path.open("a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
+            with process_path_lock(self.ledger_path):
+                append_jsonl_line(self.ledger_path, line)
         except Exception as exc:
             _LOGGER.error("Failed to append Smart Tool ledger row: %s", exc)
 
