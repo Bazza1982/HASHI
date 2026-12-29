@@ -665,12 +665,20 @@ class CanonicalAuditStore:
             suffix = entry.name[len(prefix) :]
             if suffix.isdigit():
                 try:
-                    if entry.is_file():
-                        indexes.append(int(suffix))
+                    # ``Path.is_file`` turns some ``OSError`` values into
+                    # ``False`` on older interpreters, which would hide a
+                    # backup segment and let a wipe drop the records (and
+                    # attachments) it still holds.  Only an absent entry is
+                    # skipped; every other inspection failure raises.
+                    info = entry.stat()
+                except FileNotFoundError:
+                    continue
                 except OSError as exc:
                     raise CanonicalAuditConfigurationError(
                         "canonical audit segment directory is unreadable"
                     ) from exc
+                if stat.S_ISREG(info.st_mode):
+                    indexes.append(int(suffix))
         return sorted(indexes, reverse=True)
 
     @staticmethod

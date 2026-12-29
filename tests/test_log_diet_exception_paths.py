@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from pathlib import Path
@@ -777,3 +778,145 @@ def test_wipe_reports_failure_when_a_staged_attachment_cannot_be_inspected(
         if path.name.endswith(".deleting")
     ]
     assert not [path for path in store.artifact_dir.rglob("*") if path.is_file()]
+
+
+def _segment_event_ids(path: Path) -> list[str]:
+    """Event ids stored in one segment file, read straight from disk."""
+
+    identifiers = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            identifiers.append(json.loads(line)["event"]["event_id"])
+    return identifiers
+
+
+def _segment_holding(store, event_id: str) -> Path:
+    """The segment file that holds ``event_id``, oldest backups included."""
+
+    candidates = [
+        store._events_backup(index) for index in store._existing_backup_indexes()
+    ]
+    candidates.append(store.events_path)
+    for path in candidates:
+        if event_id in _segment_event_ids(path):
+            return path
+    raise AssertionError(f"event {event_id} not found in any segment")
+
+
+def _disk_event_ids(store) -> list[str]:
+    """Chain event ids straight from disk, bypassing the store API."""
+
+    prefix = store.events_path.name + "."
+    backups = sorted(
+        (
+            path
+            for path in store.events_path.parent.iterdir()
+            if path.name.startswith(prefix)
+            and path.name[len(prefix) :].isdigit()
+        ),
+        key=lambda path: int(path.name[len(prefix) :]),
+        reverse=True,
+    )
+    identifiers: list[str] = []
+    for path in [*backups, store.events_path]:
+        identifiers.extend(_segment_event_ids(path))
+    return identifiers
+
+
+def _backup_stat_failure(monkeypatch, target: Path):
+    """Make ``stat()`` of one backup segment fail with Windows error 21.
+
+    ``Path.is_file`` reports that particular ``OSError`` as ``False`` on
+    Python 3.12, so the backup silently vanished from every segment scan.
+    """
+
+    real_stat = Path.stat
+
+    def failing_stat(self, *args, **kwargs):
+        if Path(self) == target:
+            raise OSError(0, "simulated WinError 21 on a backup segment", None, 21)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+    return real_stat
+
+
+def test_backup_segment_stat_failure_aborts_targeted_wipe(tmp_path, monkeypatch):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store, _ids = _rotated_store(tmp_path)
+    oldest = store.events_path.with_name("events.jsonl.2")
+    assert oldest.exists()
+    target_id = _segment_event_ids(oldest)[0]
+    assert _segment_holding(store, target_id) == oldest
+    before = [event["event_id"] for event in store.read_events(RAW_AUTH)]
+    assert target_id in before
+
+    real_stat = _backup_stat_failure(monkeypatch, oldest)
+    try:
+        # A backup whose stat fails must never be treated as absent: that
+        # rewrote the chain without it and dropped the unselected records it
+        # still held.
+        with pytest.raises(CanonicalAuditConfigurationError):
+            store.audit_wipe(
+                authorization=RAW_AUTH,
+                confirmation=CONFIRMATION,
+                event_ids=[target_id],
+            )
+        assert _disk_event_ids(store) == before
+    finally:
+        monkeypatch.setattr(Path, "stat", real_stat)
+
+    assert [event["event_id"] for event in store.read_events(RAW_AUTH)] == before
+    assert (
+        store.audit_wipe(
+            authorization=RAW_AUTH,
+            confirmation=CONFIRMATION,
+            event_ids=[target_id],
+        )
+        == 1
+    )
+    remaining = [event["event_id"] for event in store.read_events(RAW_AUTH)]
+    assert target_id not in remaining
+    assert remaining[: len(before) - 1] == [
+        identifier for identifier in before if identifier != target_id
+    ]
+
+
+def test_backup_segment_stat_failure_aborts_artifact_retention(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store = _store(
+        tmp_path,
+        events_max_bytes=900,
+        events_backup_count=8,
+        artifact_threshold_bytes=256,
+    )
+    oldest_id = store.record("chat_exchange", {"blob": "G" * 4096})
+    for index in range(6):
+        store.record("tool_call", {"index": index, "value": "w" * 120})
+    events = store.read_events(RAW_AUTH)
+    reference = next(
+        event for event in events if event["event_id"] == oldest_id
+    )["payload"]["blob"]["$artifact"]
+    artifact = store.root / reference["relative_path"]
+    assert artifact.exists()
+    assert store.read_artifact(reference, RAW_AUTH) == b"G" * 4096
+    oldest = _segment_holding(store, oldest_id)
+    assert oldest != store.events_path
+
+    real_stat = _backup_stat_failure(monkeypatch, oldest)
+    try:
+        # Reference discovery shares the segment scan: an uninspectable
+        # backup must abort retention instead of freeing its attachments.
+        with pytest.raises(CanonicalAuditConfigurationError):
+            store.enforce_artifact_retention(max_bytes=1)
+        assert artifact.exists()
+    finally:
+        monkeypatch.setattr(Path, "stat", real_stat)
+
+    assert artifact.exists()
+    assert store.read_artifact(reference, RAW_AUTH) == b"G" * 4096
+    assert [event["event_id"] for event in store.read_events(RAW_AUTH)] == [
+        event["event_id"] for event in events
+    ]
