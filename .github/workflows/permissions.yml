@@ -167,7 +167,7 @@ jobs:
     - name: Prepare Python
       shell: bash
       run: |
-        uv venv --seed --python "3.12.13" .venv
+        uv venv --seed --python "3.12.16" .venv
         if [ "$RUNNER_OS" = "Windows" ]; then
           echo "$GITHUB_WORKSPACE/.venv/Scripts" >> "$GITHUB_PATH"
         else

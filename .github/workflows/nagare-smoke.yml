@@ -84,7 +84,7 @@ jobs:
         fetch-depth: 0
     - uses: actions/setup-python@v5
       with:
-        python-version: 3.12.13
+        python-version: 3.12.16
     - uses: astral-sh/setup-uv@v6
       with:
         enable-cache: true

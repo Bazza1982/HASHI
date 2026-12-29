@@ -139,7 +139,7 @@ function run(argv = process.argv.slice(2)) {
   }
   const python = selectManagementPython();
   if (!python) {
-    const error = { code: 'RUNTIME_INCOMPLETE', message: 'Approved CPython 3.12.13 is unavailable.', next_step: 'Install the required runtime and prepare HASHI dependencies.' };
+    const error = { code: 'RUNTIME_INCOMPLETE', message: 'Approved CPython 3.12.16 is unavailable.', next_step: 'Install the required runtime and prepare HASHI dependencies.' };
     if (argv.includes('--json')) {
       process.stdout.write(JSON.stringify({schema_version:1,ok:false,command:argv.find(x => !x.startsWith('-')) || 'tui',instance:null,exit_code:78,data:null,warnings:[],error,effects:{steps:[],unknown:[]}}) + '\n');
     } else {

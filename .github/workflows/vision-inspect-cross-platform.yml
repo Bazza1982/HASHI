@@ -27,7 +27,7 @@ jobs:
         - ubuntu-latest
         - windows-latest
         python-version:
-        - 3.12.13
+        - 3.12.16
     runs-on: ${{ matrix.os }}
     steps:
     - uses: actions/checkout@v4
