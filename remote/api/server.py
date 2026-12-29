@@ -3006,7 +3006,9 @@ def _workbench_gateway_failure_payload(error: WorkbenchGatewayError, *, method: 
     }
 
 
-def _desktop_workbench_host(instance_id: str, port: int) -> str:
+def _desktop_workbench_host(
+    instance_id: str, port: int, *, loopback_only: bool = False
+) -> str:
     """Authenticate a bounded identity projection before non-replayable input.
 
     The verified host is tried first, then a bounded set of fallbacks under a
@@ -3015,9 +3017,12 @@ def _desktop_workbench_host(instance_id: str, port: int) -> str:
     token = _workbench_admin_token()
     if not token:
         raise WorkbenchGatewayError("local_workbench_identity_unverified", accepted=False, retryable=True, status=503)
-    candidates = list(_ordered_local_workbench_hosts(max_fallbacks=2))
-    visited = set(candidates)
-    candidates.extend(host for host in local_http_hosts() if host not in visited)
+    if loopback_only:
+        candidates = list(_relay_loopback_hosts())
+    else:
+        candidates = list(_ordered_local_workbench_hosts(max_fallbacks=2))
+        visited = set(candidates)
+        candidates.extend(host for host in local_http_hosts() if host not in visited)
     deadline = time.monotonic() + 3.0
     for host in candidates[: len(candidates) if len(candidates) <= 9 else 9]:
         remaining = deadline - time.monotonic()
@@ -3261,8 +3266,14 @@ def _forward_workbench_gateway_request(
     body_bytes: bytes,
     request_headers: dict[str, str],
     timeout: float | None = None,
+    loopback_only: bool = False,
 ) -> tuple[int, bytes, dict[str, str]]:
-    """Relay one authenticated request to this instance's loopback Workbench API."""
+    """Relay one authenticated request to this instance's loopback Workbench API.
+
+    ``loopback_only`` keeps a relay-served request on 127.0.0.1/::1 only: the
+    LAN interface candidates the ordinary local hop may fall back to are not
+    this instance's loopback gateway.
+    """
     from http.client import HTTPException as HTTPClientError
 
     normalized_method = str(method or "").upper()
@@ -3304,11 +3315,18 @@ def _forward_workbench_gateway_request(
         )
         raise fast_error
 
-    hosts = (
-        (_desktop_workbench_host(str(_instance_info.get("instance_id") or ""), _workbench_port),)
-        if desktop_request
-        else _ordered_local_workbench_hosts(max_fallbacks=2)
-    )
+    if desktop_request:
+        hosts = (
+            _desktop_workbench_host(
+                str(_instance_info.get("instance_id") or ""),
+                _workbench_port,
+                loopback_only=loopback_only,
+            ),
+        )
+    elif loopback_only:
+        hosts = _relay_loopback_hosts()
+    else:
+        hosts = _ordered_local_workbench_hosts(max_fallbacks=2)
     eff_timeout = _workbench_gateway_timeout() if timeout is None else timeout
     # One shared deadline bounds the whole operation: per-address timeouts must
     # not stack into a multiplied wait, while a single healthy address may
@@ -3331,7 +3349,11 @@ def _forward_workbench_gateway_request(
     # candidate failed, and capped so ordinary requests never re-walk all
     # interface aliases. This finds an API bound to the 4th..Nth address
     # without making each request traverse all of them.
-    extended_cap = 0 if desktop_request or normalized_method not in {"GET", "HEAD"} else 6
+    extended_cap = (
+        0
+        if desktop_request or loopback_only or normalized_method not in {"GET", "HEAD"}
+        else 6
+    )
 
     def _host_candidates():
         for host in hosts:
@@ -4343,6 +4365,27 @@ async def firewall_maintenance_loop(
 EXCHANGE_RELAY_ENVELOPE_MAX_BYTES = 16 * 1024 * 1024 + 65_536
 
 
+def _relay_config_peer(peer_registered_instance_id: str):
+    """The configured Exchange peer for a registered instance id, or None."""
+    if not _hashi_root:
+        return None
+    peer = str(peer_registered_instance_id or "").strip()
+    if not peer:
+        return None
+    try:
+        from orchestrator.exchange_config import load_exchange_config
+
+        config = load_exchange_config(_hashi_root)
+    except (OSError, ValueError):
+        return None
+    if not config.enabled:
+        return None
+    for item in config.connectivity_peers:
+        if item.registered_instance_id == peer:
+            return item
+    return None
+
+
 def _relay_peer_allowed(peer_registered_instance_id: str) -> bool:
     """True only for a configured Exchange coordination peer of this instance.
 
@@ -4350,20 +4393,41 @@ def _relay_peer_allowed(peer_registered_instance_id: str) -> bool:
     checks its own configuration too so a mis-scoped grant can never turn this
     instance into a gateway for an instance it was never paired with.
     """
-    if not _hashi_root:
-        return False
-    peer = str(peer_registered_instance_id or "").strip()
-    if not peer:
-        return False
-    try:
-        from orchestrator.exchange_config import load_exchange_config
+    return _relay_config_peer(peer_registered_instance_id) is not None
 
-        config = load_exchange_config(_hashi_root)
-    except (OSError, ValueError):
+
+def _relay_peer_public_instance_id(peer_registered_instance_id: str) -> str:
+    """The peer's public instance id (what sessions and HAL name), else its registered id."""
+    registered = str(peer_registered_instance_id or "").strip()
+    peer = _relay_config_peer(registered)
+    public = str(getattr(peer, "remote_instance_id", "") or "").strip().upper()
+    return public or registered.upper()
+
+
+def _relay_loopback_hosts() -> tuple[str, ...]:
+    """Loopback-only host candidates for a relay-served target request.
+
+    A paired peer's request is authenticated by Exchange and must be answered
+    by this machine's local Workbench only: reusing the LAN interface
+    candidates of the ordinary local hop would let a relayed call reach a
+    different listener than the loopback gateway.
+    """
+    hosts = tuple(host for host in local_http_hosts() if _is_loopback_host(host))
+    return hosts or ("127.0.0.1",)
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    value = str(host or "").strip().strip("[]").lower()
+    if not value:
         return False
-    if not config.enabled:
+    if value == "localhost":
+        return True
+    try:
+        import ipaddress
+
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
         return False
-    return any(item.registered_instance_id == peer for item in config.connectivity_peers)
 
 
 async def _workbench_gateway_status_payload(
@@ -4413,6 +4477,7 @@ async def serve_exchange_relay_request(
     request_id = str(request["request_id"])
     if not _relay_peer_allowed(peer_registered_instance_id):
         return encode_relay_error(request_id=request_id, code="relay_peer_not_allowed")
+    peer_instance_id = _relay_peer_public_instance_id(peer_registered_instance_id)
     path = request["path"]
     if not relay_path_allowed(path):
         return encode_relay_error(request_id=request_id, code="relay_path_not_allowed")
@@ -4421,9 +4486,7 @@ async def serve_exchange_relay_request(
     body = request["body"]
     if path == RELAY_STATUS_PATH:
         try:
-            content = await _workbench_gateway_status_payload(
-                str(peer_registered_instance_id or "").strip().upper()
-            )
+            content = await _workbench_gateway_status_payload(peer_instance_id)
         except Exception:  # noqa: BLE001 - a failure is a code, never this trace
             return encode_relay_error(request_id=request_id, code="relay_gateway_failed")
         return encode_relay_response(
@@ -4435,6 +4498,52 @@ async def serve_exchange_relay_request(
     parsed = urlsplit(path)
     api_path = parsed.path[len(RELAY_PROXY_PREFIX) :]
     query = parsed.query
+    normalized_api_path = str(api_path or "").strip().strip("/")
+    # The direct gateway route enforces these two rules for every caller; a
+    # relayed caller is no exception. Reuse the exact same rules instead of
+    # silently accepting a route the direct path would refuse.
+    if normalized_api_path == "v1/hal/peer":
+        try:
+            hal_body = json.loads(body.decode("utf-8")) if body else {}
+        except (UnicodeDecodeError, ValueError):
+            hal_body = None
+        if not isinstance(hal_body, dict):
+            return encode_relay_response(
+                request_id=request_id,
+                status=400,
+                headers={"content-type": "application/json"},
+                body=json.dumps(
+                    {"ok": False, "error_code": "hal_peer_invalid"}, ensure_ascii=False
+                ).encode("utf-8"),
+            )
+        hal_source = str(hal_body.get("source_instance") or "").strip().upper()
+        hal_target = str(hal_body.get("target_instance") or "").strip().upper()
+        local_instance = str(_instance_info.get("instance_id") or "").strip().upper()
+        if (
+            not hal_source
+            or hal_source != peer_instance_id
+            or not local_instance
+            or hal_target != local_instance
+            or hal_source == local_instance
+        ):
+            return encode_relay_response(
+                request_id=request_id,
+                status=403,
+                headers={"content-type": "application/json"},
+                body=json.dumps(
+                    {"ok": False, "error_code": "hal_peer_identity_mismatch"},
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+            )
+    # Seal the network origin before the local Workbench hop sees a session
+    # run, exactly as the direct gateway path does: the API must be able to
+    # tell a relay-arrived request from a purely local one.
+    upstream_body = _with_remote_workbench_ingress_evidence(
+        method=method,
+        api_path=api_path,
+        body_bytes=body,
+        authenticated_instance=peer_instance_id,
+    )
     try:
         timeout = _workbench_gateway_route_timeout(
             method=method, api_path=api_path, request_headers=headers
@@ -4444,9 +4553,10 @@ async def serve_exchange_relay_request(
             method=method,
             api_path=api_path,
             query=query,
-            body_bytes=body,
+            body_bytes=upstream_body,
             request_headers=headers,
             timeout=timeout,
+            loopback_only=True,
         )
     except ValueError:
         return encode_relay_error(
@@ -5585,6 +5695,15 @@ def create_app(
         caller = _require_local_exchange_caller(request, body_bytes=b"")
         if caller.upper() != str(instance_info.get("instance_id") or "").upper():
             raise HTTPException(status_code=403, detail="Local instance proof required")
+        # Reading the directory is also the natural moment to refresh each
+        # peer's relay evidence. The refresh only schedules bounded probes and
+        # returns immediately, so the directory answer stays fast.
+        refresh_evidence = getattr(_exchange_transport, "refresh_relay_evidence", None)
+        if callable(refresh_evidence):
+            try:
+                await refresh_evidence()
+            except Exception:  # noqa: BLE001 - a directory read never fails on this
+                logger.warning("Exchange relay evidence refresh failed", exc_info=True)
         coordinator = getattr(_exchange_transport, "connectivity", None)
         return _shared_token_response(request, coordinator.status() if coordinator else {
             "schema_version": 1, "available": False, "peers": [],
@@ -5592,6 +5711,10 @@ def create_app(
 
     @app.post("/exchange/relay/forward")
     async def exchange_relay_forward(request: Request):
+        # Equal to the status route: only the loopback caller, never a local
+        # LAN interface that happens to resolve as a "local alias".
+        if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(status_code=403, detail="Local caller required")
         try:
             body_bytes = await _bounded_request_body(
                 request, limit=EXCHANGE_RELAY_ENVELOPE_MAX_BYTES
@@ -5649,6 +5772,12 @@ def create_app(
             return JSONResponse(status_code=exc.status, content={
                 "ok": False, "code": exc.code,
             })
+        # Correlation first: an answer that belongs to a different request is
+        # invalid whatever it says, including its error branch.
+        if result.get("request_id") != request_id:
+            return JSONResponse(status_code=502, content={
+                "ok": False, "code": "relay_response_invalid",
+            })
         if result.get("error"):
             code = str(result["error"])
             status = 403 if code in {
@@ -5657,10 +5786,6 @@ def create_app(
                 "relay_method_not_allowed",
             } else 502
             return JSONResponse(status_code=status, content={"ok": False, "code": code})
-        if result.get("request_id") != request_id:
-            return JSONResponse(status_code=502, content={
-                "ok": False, "code": "relay_response_invalid",
-            })
         return _shared_token_response(request, {
             "v": 1,
             "status": result["status"],

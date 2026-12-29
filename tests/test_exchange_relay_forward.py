@@ -292,9 +292,90 @@ def test_target_forwards_an_allowed_gateway_request(tmp_path, monkeypatch):
     assert captured["method"] == "POST"
     assert captured["api_path"] == "v1/sessions/ses-1/runs"
     assert captured["query"] == "x=1"
-    assert captured["body_bytes"] == b'{"text":"hi"}'
+    # The target mirrors the direct gateway: a relayed session run carries the
+    # sealed network-origin evidence bound to the peer instance.
+    forwarded_body = captured["body_bytes"]
+    payload = json.loads(forwarded_body.decode("utf-8"))
+    assert payload["text"] == "hi"
+    evidence = payload["request_metadata"]["_connector_evidence"]
+    assert evidence["claims"]["_origin_instance_evidence"]["id"] == "PEERB"
+    # The relay hop answers only its own loopback Workbench, never a LAN alias.
+    assert captured["loopback_only"] is True
     # Authorization from the peer never reaches the local Workbench hop.
     assert "authorization" not in captured["request_headers"]
+
+
+def test_target_forwards_a_plain_body_unchanged(tmp_path, monkeypatch):
+    _app(tmp_path, None, monkeypatch)
+    captured = {}
+
+    def fake_forward(**kwargs):
+        captured.update(kwargs)
+        return 200, b'{"ok":true}', {"content-type": "application/json"}
+
+    monkeypatch.setattr(server, "_forward_workbench_gateway_request", fake_forward)
+
+    import asyncio
+
+    answer = asyncio.run(
+        server.serve_exchange_relay_request(
+            "PEER_REG",
+            _request_message(
+                method="POST",
+                path="/workbench/v1/proxy/api/v1/echo",
+                headers={"content-type": "application/json"},
+                body_b64=base64.b64encode(b'{"text":"hi"}').decode("ascii"),
+            ),
+        )
+    )
+    assert exchange_relay.decode_relay_response(answer)["status"] == 200
+    assert captured["body_bytes"] == b'{"text":"hi"}'
+
+
+def _hal_peer_message(source: str, target: str) -> bytes:
+    return _request_message(
+        method="POST",
+        path="/workbench/v1/proxy/api/v1/hal/peer",
+        headers={"content-type": "application/json"},
+        body_b64=base64.b64encode(
+            json.dumps({"source_instance": source, "target_instance": target}).encode("utf-8")
+        ).decode("ascii"),
+    )
+
+
+def test_target_enforces_the_direct_hal_peer_identity_rule(tmp_path, monkeypatch):
+    _app(tmp_path, None, monkeypatch)
+    seen = []
+
+    def fake_forward(**kwargs):
+        seen.append(kwargs)
+        return 200, b'{"ok":true}', {"content-type": "application/json"}
+
+    monkeypatch.setattr(server, "_forward_workbench_gateway_request", fake_forward)
+
+    import asyncio
+
+    # The authenticated peer is PEERB, the local instance is LOCAL.
+    good = asyncio.run(
+        server.serve_exchange_relay_request("PEER_REG", _hal_peer_message("PEERB", "LOCAL"))
+    )
+    assert exchange_relay.decode_relay_response(good)["status"] == 200
+
+    for source, target in (
+        ("OTHER", "LOCAL"),
+        ("PEERB", "PEERB"),
+        ("LOCAL", "LOCAL"),
+        ("PEERB", "OTHER"),
+    ):
+        bad = asyncio.run(
+            server.serve_exchange_relay_request(
+                "PEER_REG", _hal_peer_message(source, target)
+            )
+        )
+        decoded = exchange_relay.decode_relay_response(bad)
+        assert decoded["status"] == 403
+        assert json.loads(decoded["body"])["error_code"] == "hal_peer_identity_mismatch"
+    assert len(seen) == 1
 
 
 def test_target_answers_the_status_path_locally(tmp_path, monkeypatch):
@@ -508,3 +589,101 @@ def test_route_requires_an_exchange_transport(tmp_path, monkeypatch):
 def test_hello_advertises_the_relay_capability_only_when_asked():
     assert RELAY_CAPABILITY not in hello_frame()["capabilities"]
     assert RELAY_CAPABILITY in hello_frame(relay=True)["capabilities"]
+
+
+def test_route_refuses_a_local_lan_alias_even_with_a_valid_signature(tmp_path, monkeypatch):
+    """A locally-owned LAN address is not a loopback caller.
+
+    remote/local_http.py lists this machine's interface addresses as local
+    aliases; the status route already refuses them, and the relay egress must
+    answer the same way even when the shared-token proof is valid.
+    """
+    transport = FakeTransport(
+        result=exchange_relay.encode_relay_response(
+            request_id="x", status=200, headers={}, body=b"{}"
+        )
+    )
+    app = _app(tmp_path, transport, monkeypatch)
+    body = _envelope()
+    headers = _signed(TOKEN, "/exchange/relay/forward", body)
+    monkeypatch.setattr(
+        "remote.security.auth.is_local_http_host",
+        lambda host: str(host) in {"127.0.0.1", "192.168.1.9"},
+    )
+
+    import asyncio
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app, client=("192.168.1.9", 44000)),
+            base_url="http://local",
+        ) as client:
+            return await client.post(
+                "/exchange/relay/forward", content=body, headers=headers
+            )
+
+    response = asyncio.run(run())
+    assert response.status_code == 403
+    assert transport.calls == []
+
+
+class UncorrelatedErrorTransport(FakeTransport):
+    async def relay_forward(self, *, target_instance, request_bytes, timeout=30.0):
+        request = exchange_relay.decode_relay_request(request_bytes)
+        assert request["request_id"]
+        # An error answer that belongs to a different request id.
+        return exchange_relay.encode_relay_error(
+            request_id="other_request", code="relay_path_not_allowed"
+        )
+
+
+def test_route_rejects_an_uncorrelated_answer_before_reading_its_error(tmp_path, monkeypatch):
+    transport = UncorrelatedErrorTransport()
+    app = _app(tmp_path, transport, monkeypatch)
+    body = _envelope()
+    headers = _signed(TOKEN, "/exchange/relay/forward", body)
+
+    import asyncio
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app, client=("127.0.0.1", 44000)),
+            base_url="http://local",
+        ) as client:
+            return await client.post(
+                "/exchange/relay/forward", content=body, headers=headers
+            )
+
+    response = asyncio.run(run())
+    assert response.status_code == 502
+    assert response.json()["code"] == "relay_response_invalid"
+
+
+def test_forward_loopback_only_never_tries_a_lan_interface(monkeypatch):
+    attempts = []
+
+    monkeypatch.setattr(
+        server, "local_http_hosts", lambda: ("192.168.1.9", "127.0.0.1")
+    )
+    monkeypatch.setattr(server, "_should_fast_fail_inactive_hashi", lambda **_: False)
+
+    def fail(request, **_kwargs):
+        attempts.append(request.full_url)
+        raise OSError("refused")
+
+    monkeypatch.setattr(server, "_open_local_workbench_request", fail)
+    try:
+        server._forward_workbench_gateway_request(
+            method="GET",
+            api_path="v1/status",
+            query="",
+            body_bytes=b"",
+            request_headers={"accept": "application/json"},
+            timeout=0.3,
+            loopback_only=True,
+        )
+    except Exception:
+        pass
+    assert attempts
+    assert all("127.0.0.1" in url for url in attempts)
+    assert not any("192.168.1.9" in url for url in attempts)

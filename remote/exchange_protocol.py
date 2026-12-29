@@ -26,12 +26,13 @@ REMOTE_PROTOCOL_VERSION = "2.0"
 AUTHORIZED_ROUTES_CAPABILITY = "authorized_routes_v1"
 CONNECTIVITY_CAPABILITY = "connectivity_coordination_v1"
 #: Opaque duplex streams a paired peer relays through the Exchange (v1).
-RELAY_CAPABILITY = "relay_stream_v1"
-#: The shipped Exchange server advertises the same channel as
-#: ``encrypted_relay_v1``. Both spellings name one capability, so negotiation
-#: accepts either; matching only our preferred spelling left relay unsupported
-#: against the real server.
-RELAY_CAPABILITY_ALIASES = frozenset({RELAY_CAPABILITY, "encrypted_relay_v1"})
+#: The shipped Exchange server (hashi_exchange protocol.py) advertises this
+#: channel as ``encrypted_relay_v1``; HELLO announces that exact name.
+RELAY_CAPABILITY = "encrypted_relay_v1"
+#: An earlier pre-server spelling of the same channel. WELCOME negotiation
+#: still accepts it so a server that names only the old spelling is not read
+#: as relay-incapable.
+RELAY_CAPABILITY_ALIASES = frozenset({RELAY_CAPABILITY, "relay_stream_v1"})
 REQUIRED_CAPABILITIES = (
     "hchat_v1",
     "receipt_v1",
@@ -583,11 +584,9 @@ def hello_frame(*, connectivity: bool = False, relay: bool = False) -> dict[str,
     if connectivity:
         capabilities.append(CONNECTIVITY_CAPABILITY)
     if relay:
-        # Announce every accepted spelling: the server negotiates from the
-        # capability names it recognises in HELLO.
-        capabilities.extend(
-            sorted(RELAY_CAPABILITY_ALIASES - set(capabilities))
-        )
+        # Announce the capability under the name the shipped Exchange server
+        # recognises in HELLO.
+        capabilities.append(RELAY_CAPABILITY)
     return {
         "v": WIRE_VERSION,
         "type": "hello",

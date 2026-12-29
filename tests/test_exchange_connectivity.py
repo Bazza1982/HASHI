@@ -339,19 +339,71 @@ def test_directory_exposes_the_relay_route_contract(owner):
     assert coordinator.status()["peers"][0]["route"]["relay_state"] == "unavailable"
 
 
-def test_transport_reports_relay_availability_only_for_an_open_negotiated_peer():
+def _relay_transport(now_box):
     transport = object.__new__(ExchangeTransport)
     transport._relay_supported = True
     transport._ws = SimpleNamespace(closed=False)
-    transport._config = ExchangeConfig(connectivity_peers=(PEER,))
+    transport._config = ExchangeConfig(
+        connectivity_peers=(
+            PEER,
+            ConnectivityPeer("second_registered", "second_actor", "SECOND"),
+        )
+    )
     transport._relay_denied_peers = set()
+    transport._relay_peer_evidence = {}
+    transport.clock = lambda: now_box[0]
+    return transport
+
+
+def test_transport_relay_availability_needs_per_peer_evidence():
+    now = [1_800_000_000.0]
+    transport = _relay_transport(now)
+    # Local negotiation is not evidence that any peer is reachable.
+    assert transport.relay_state_for("PEER") == "unavailable"
+    assert transport.relay_state_for("SECOND") == "unavailable"
+
+    transport._relay_note_peer_evidence(PEER.registered_instance_id, "ok", "relay_open")
     assert transport.relay_state_for("PEER") == "ok"
+    # Evidence belongs to that one peer, never to every configured peer.
+    assert transport.relay_state_for("SECOND") == "unavailable"
     assert transport.relay_state_for("OTHER") == "unavailable"
+
+    # A refusal turns that peer's evidence negative again.
+    transport._relay_note_peer_evidence(
+        PEER.registered_instance_id, "unavailable", "RECIPIENT_UNAVAILABLE"
+    )
+    assert transport.relay_state_for("PEER") == "unavailable"
+
+    transport._relay_note_peer_evidence(PEER.registered_instance_id, "ok", "relay_open")
     transport._relay_denied_peers.add(PEER.registered_instance_id)
     assert transport.relay_state_for("PEER") == "unavailable"
     transport._relay_denied_peers.clear()
+
+    # Evidence expires: a stale proof no longer advertises a path.
+    now[0] += 10_000
+    assert transport.relay_state_for("PEER") == "unavailable"
+
+    now[0] += 1
+    transport._relay_note_peer_evidence(PEER.registered_instance_id, "ok", "relay_open")
+    assert transport.relay_state_for("PEER") == "ok"
     transport._ws.closed = True
     assert transport.relay_state_for("PEER") == "unavailable"
     transport._ws = SimpleNamespace(closed=False)
     transport._relay_supported = False
     assert transport.relay_state_for("PEER") == "unavailable"
+
+
+def test_directory_route_follows_transport_per_peer_evidence(owner):
+    coordinator, live = owner
+    now = [live.now]
+    transport = _relay_transport(now)
+    coordinator.relay_state = transport.relay_state_for
+    # Negotiated channel, no per-peer evidence: no relay route is advertised.
+    assert coordinator.status()["peers"][0]["route"]["relay_state"] == "unavailable"
+    assert coordinator.status()["peers"][0]["route"]["route"] == relay_route.NO_ROUTE
+
+    transport._relay_note_peer_evidence(PEER.registered_instance_id, "ok", "relay_open")
+    route = coordinator.status()["peers"][0]["route"]
+    assert route["relay_state"] == "ok"
+    assert route["route"] == relay_route.RELAY
+    assert route["quality"] == "nominal"

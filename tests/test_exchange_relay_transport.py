@@ -15,13 +15,21 @@ from aiohttp import web
 from orchestrator.exchange_config import ConnectivityPeer, ExchangeConfig
 from remote import exchange_relay
 from remote.exchange_protocol import (
-    RELAY_CAPABILITY,
     REQUIRED_CAPABILITIES,
     ExchangeProtocolError,
     decode_server_frame,
     utc_timestamp,
 )
-from remote.exchange_transport import ExchangeTransport, ExchangeTransportError
+from remote.exchange_transport import (
+    RELAY_BACKPRESSURE_RETRY_LIMIT,
+    ExchangeTransport,
+    ExchangeTransportError,
+)
+
+# Contract sample copied from the shipped Exchange server (hashi_exchange
+# protocol.py RELAY_CAPABILITY). Deliberately a literal, not the client
+# constant: a client that only matches its own spelling must fail here.
+EXCHANGE_SERVER_RELAY_CAPABILITY = "encrypted_relay_v1"
 
 SHARED_TOKEN = "relay-shared-token-123456"
 TOKEN_A = "credential-aaa-111111111111"
@@ -59,9 +67,15 @@ class FakeExchange:
     """Minimal Exchange relay peer: opens streams and forwards their frames."""
 
     def __init__(self) -> None:
-        # The spelling this exchange advertises in WELCOME; the shipped server
-        # advertises encrypted_relay_v1, older builds relay_stream_v1.
-        self.relay_capability = RELAY_CAPABILITY
+        # The shipped Exchange server advertises encrypted_relay_v1 in WELCOME.
+        self.relay_capability = EXCHANGE_SERVER_RELAY_CAPABILITY
+        # Relay data frames the Exchange answers with RELAY_BACKPRESSURE once,
+        # keyed by the sender's registered instance id; the sequence stays
+        # usable so the sender must retry it unchanged.
+        self.backpressure_once: dict[str, set[int]] = {}
+        self.backpressure_sent: set[tuple[str, str, int]] = set()
+        # Registered senders whose every relay_data is refused (never drains).
+        self.backpressure_always: set[str] = set()
         self.tokens = {TOKEN_A: A_ID, TOKEN_B: B_ID}
         self.identities = {
             A_ID["registered_instance_id"]: A_ID,
@@ -176,7 +190,41 @@ class FakeExchange:
         stream = self.streams.get(stream_id)
         if stream is None:
             return
-        if kind in {"relay_data", "relay_ack"}:
+        if kind == "relay_data":
+            sequence = frame.get("sequence")
+            if registered in self.backpressure_always:
+                await self._send_to(registered, {
+                    "v": 1,
+                    "type": "error",
+                    "code": "RELAY_BACKPRESSURE",
+                    "retryable": True,
+                    "request_id": None,
+                    "message_id": None,
+                    "stream_id": stream_id,
+                    "sequence": sequence,
+                })
+                return
+            wanted = self.backpressure_once.get(registered)
+            key = (registered, stream_id, int(sequence or 0))
+            if wanted and sequence in wanted and key not in self.backpressure_sent:
+                # Exchange v1: a retryable RELAY_BACKPRESSURE refusal leaves the
+                # rejected sequence available for resending and forwards nothing.
+                self.backpressure_sent.add(key)
+                await self._send_to(registered, {
+                    "v": 1,
+                    "type": "error",
+                    "code": "RELAY_BACKPRESSURE",
+                    "retryable": True,
+                    "request_id": None,
+                    "message_id": None,
+                    "stream_id": stream_id,
+                    "sequence": sequence,
+                })
+                return
+            other = stream["peer"] if registered == stream["opener"] else stream["opener"]
+            await self._send_to(other, frame)
+            return
+        if kind == "relay_ack":
             other = stream["peer"] if registered == stream["opener"] else stream["opener"]
             await self._send_to(other, frame)
             return
@@ -371,12 +419,11 @@ async def test_relay_stream_carries_a_chunked_request_and_returns_the_answer(tmp
 
 
 @pytest.mark.asyncio
-async def test_relay_negotiates_when_the_server_advertises_encrypted_relay_v1(tmp_path):
+async def test_relay_negotiates_against_the_shipped_server_capability(tmp_path):
     # The shipped Exchange server advertises the channel as encrypted_relay_v1.
-    # Matching only the local spelling left relay_state unavailable, and the
-    # connectivity directory then told Workbench the peer had no relay at all.
+    # HELLO has to name that exact capability.
     exchange = FakeExchange()
-    exchange.relay_capability = "encrypted_relay_v1"
+    exchange.relay_capability = EXCHANGE_SERVER_RELAY_CAPABILITY
     await exchange.start()
     a_root = tmp_path / "a"
     _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
@@ -386,19 +433,202 @@ async def test_relay_negotiates_when_the_server_advertises_encrypted_relay_v1(tm
     await a.start()
     try:
         await _wait_until(lambda: a._ready_event.is_set() and a._relay_supported)
-        # HELLO announces both accepted spellings, so whichever the server
-        # looks for is present.
         hellos = [
             frame for _, frame in exchange.received if frame.get("type") == "hello"
         ]
         assert hellos
-        assert {"relay_stream_v1", "encrypted_relay_v1"} <= set(
-            hellos[0]["capabilities"]
-        )
-        assert a.relay_state_for("PEERB") == "ok"
+        assert "encrypted_relay_v1" in hellos[0]["capabilities"]
         assert a.status()["relay_stream_supported"] is True
     finally:
         await a.stop()
+        await exchange.stop()
+
+
+@pytest.mark.asyncio
+async def test_relay_also_accepts_the_legacy_server_spelling(tmp_path):
+    exchange = FakeExchange()
+    exchange.relay_capability = "relay_stream_v1"
+    await exchange.start()
+    a_root = tmp_path / "a"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    await a.start()
+    try:
+        await _wait_until(lambda: a._ready_event.is_set() and a._relay_supported)
+        assert a.status()["relay_stream_supported"] is True
+    finally:
+        await a.stop()
+        await exchange.stop()
+
+
+@pytest.mark.asyncio
+async def test_per_peer_relay_evidence_comes_from_exchange_not_negotiation(tmp_path):
+    """Negotiation is local; availability has to be proven per peer.
+
+    With the peer not connected, Exchange refuses the probe and the directory
+    must not advertise the relay. Once the peer is online the probe is
+    confirmed and only that peer's route turns ok.
+    """
+    exchange = FakeExchange()
+    await exchange.start()
+    a_root = tmp_path / "a"
+    b_root = tmp_path / "b"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    _write_config(b_root, identity=B_ID, credential=TOKEN_B, port=exchange.port, peer=A_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    b = ExchangeTransport(
+        hashi_root=b_root, instance_info={"instance_id": "PEERB"}, workbench_port=18802
+    )
+    await a.start()
+    try:
+        await _wait_until(lambda: a._ready_event.is_set() and a._relay_supported)
+        # Local negotiation succeeded, but no evidence for the peer exists.
+        assert a.relay_state_for("PEERB") == "unavailable"
+
+        await a.refresh_relay_evidence()
+        await _wait_until(
+            lambda: a._relay_peer_evidence.get("reg_b", {}).get("state") == "unavailable"
+        )
+        assert a.relay_state_for("PEERB") == "unavailable"
+
+        await b.start()
+        try:
+            await _wait_until(lambda: b._ready_event.is_set() and b._relay_supported)
+            a._relay_probe_attempts.clear()
+            await a.refresh_relay_evidence()
+            await _wait_until(lambda: a.relay_state_for("PEERB") == "ok")
+            # An unconfigured peer is never assumed reachable.
+            assert a.relay_state_for("OHTER") == "unavailable"
+
+            # The evidence expires: a stale proof stops advertising the path.
+            a.clock = lambda: time.time() + 10_000
+            assert a.relay_state_for("PEERB") == "unavailable"
+        finally:
+            await b.stop()
+    finally:
+        await a.stop()
+        await exchange.stop()
+
+
+@pytest.mark.asyncio
+async def test_backpressured_last_request_frame_is_retried_at_the_same_sequence(tmp_path):
+    exchange = FakeExchange()
+    await exchange.start()
+    a_root = tmp_path / "a"
+    b_root = tmp_path / "b"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    _write_config(b_root, identity=B_ID, credential=TOKEN_B, port=exchange.port, peer=A_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    b = ExchangeTransport(
+        hashi_root=b_root, instance_info={"instance_id": "PEERB"}, workbench_port=18802
+    )
+    calls: list[bytes] = []
+
+    async def handler(peer: str, payload: bytes) -> bytes:
+        request = exchange_relay.decode_relay_request(payload)
+        calls.append(payload)
+        return exchange_relay.encode_relay_response(
+            request_id=request["request_id"], status=200, headers={}, body=b"ok"
+        )
+
+    b.set_relay_request_handler(handler)
+    await a.start()
+    await b.start()
+    try:
+        await _wait_until(
+            lambda: a._ready_event.is_set()
+            and b._ready_event.is_set()
+            and a._relay_supported
+            and b._relay_supported
+        )
+        # The only (last) request frame from A is refused once for backpressure.
+        exchange.backpressure_once["reg_a"] = {1}
+        request = exchange_relay.encode_relay_request(
+            request_id="relay_req_bp", method="GET", path="/workbench/v1/status"
+        )
+        answer = exchange_relay.decode_relay_response(
+            await a.relay_forward(target_instance="peerb", request_bytes=request, timeout=10)
+        )
+        assert answer["status"] == 200
+        assert answer["body"] == b"ok"
+        # One business request reached the handler; only the refused frame went
+        # out again, under its original sequence.
+        assert len(calls) == 1
+        data_sequences = [
+            frame["sequence"]
+            for registered, frame in exchange.received
+            if registered == "reg_a" and frame.get("type") == "relay_data"
+        ]
+        assert data_sequences == [1, 1]
+        assert sum(
+            1 for registered, frame in exchange.received
+            if registered == "reg_a" and frame.get("type") == "relay_open"
+        ) == 1
+    finally:
+        await a.stop()
+        await b.stop()
+        await exchange.stop()
+
+
+@pytest.mark.asyncio
+async def test_backpressured_last_response_frame_is_retried_by_the_target(tmp_path):
+    exchange = FakeExchange()
+    await exchange.start()
+    a_root = tmp_path / "a"
+    b_root = tmp_path / "b"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    _write_config(b_root, identity=B_ID, credential=TOKEN_B, port=exchange.port, peer=A_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    b = ExchangeTransport(
+        hashi_root=b_root, instance_info={"instance_id": "PEERB"}, workbench_port=18802
+    )
+    calls: list[bytes] = []
+
+    async def handler(peer: str, payload: bytes) -> bytes:
+        request = exchange_relay.decode_relay_request(payload)
+        calls.append(payload)
+        return exchange_relay.encode_relay_response(
+            request_id=request["request_id"], status=200, headers={}, body=b"answer"
+        )
+
+    b.set_relay_request_handler(handler)
+    await a.start()
+    await b.start()
+    try:
+        await _wait_until(
+            lambda: a._ready_event.is_set()
+            and b._ready_event.is_set()
+            and a._relay_supported
+            and b._relay_supported
+        )
+        # The only (last) response frame from B is refused once.
+        exchange.backpressure_once["reg_b"] = {1}
+        request = exchange_relay.encode_relay_request(
+            request_id="relay_req_bp2", method="GET", path="/workbench/v1/status"
+        )
+        answer = exchange_relay.decode_relay_response(
+            await a.relay_forward(target_instance="peerb", request_bytes=request, timeout=10)
+        )
+        assert answer["status"] == 200
+        assert answer["body"] == b"answer"
+        assert len(calls) == 1
+        response_sequences = [
+            frame["sequence"]
+            for registered, frame in exchange.received
+            if registered == "reg_b" and frame.get("type") == "relay_data"
+        ]
+        assert response_sequences == [1, 1]
+    finally:
+        await a.stop()
+        await b.stop()
         await exchange.stop()
 
 
@@ -570,3 +800,146 @@ def test_decode_server_frame_accepts_every_relay_frame():
 def test_decode_server_frame_rejects_malformed_relay_frames(frame):
     with pytest.raises(ExchangeProtocolError):
         decode_server_frame(json.dumps(frame))
+
+
+@pytest.mark.asyncio
+async def test_a_queued_relay_request_times_out_including_the_lock_wait(tmp_path):
+    """The deadline covers queueing, not just the work after the lock."""
+    exchange = FakeExchange()
+    await exchange.start()
+    a_root = tmp_path / "a"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    await a.start()
+    lock = a._relay_locks.setdefault(B_ID["registered_instance_id"], asyncio.Lock())
+    try:
+        await _wait_until(lambda: a._ready_event.is_set() and a._relay_supported)
+        await lock.acquire()
+        started = time.monotonic()
+        with pytest.raises(ExchangeTransportError) as caught:
+            await a.relay_forward(
+                target_instance="peerb", request_bytes=b"queued", timeout=1.0
+            )
+        elapsed = time.monotonic() - started
+        assert caught.value.code == "RELAY_TIMEOUT"
+        assert elapsed < 2.5
+        # Waiting on the lock sends nothing to Exchange.
+        assert not any(
+            frame.get("type") in {"relay_open", "relay_data"}
+            for _, frame in exchange.received
+        )
+    finally:
+        if lock.locked():
+            lock.release()
+        await a.stop()
+        await exchange.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_ends_a_queued_relay_request_instead_of_reusing_a_new_connection(tmp_path):
+    exchange = FakeExchange()
+    await exchange.start()
+    a_root = tmp_path / "a"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    await a.start()
+    lock = a._relay_locks.setdefault(B_ID["registered_instance_id"], asyncio.Lock())
+    try:
+        await _wait_until(lambda: a._ready_event.is_set() and a._relay_supported)
+        await lock.acquire()
+        queued = asyncio.create_task(
+            a.relay_forward(target_instance="peerb", request_bytes=b"queued", timeout=10)
+        )
+        await asyncio.sleep(0.05)
+        # The connection drops while this request waits for the peer lock.
+        a._relay_reset()
+        with pytest.raises(ExchangeTransportError) as caught:
+            await asyncio.wait_for(queued, timeout=2)
+        assert caught.value.code == "EXCHANGE_RECONNECTING"
+        # Even after the lock frees, the old request never reaches a new
+        # connection: it already failed with the one it queued under.
+        lock.release()
+        await asyncio.sleep(0.05)
+        assert not any(
+            frame.get("type") in {"relay_open", "relay_data"}
+            for _, frame in exchange.received
+        )
+    finally:
+        if lock.locked():
+            lock.release()
+        await a.stop()
+        await exchange.stop()
+
+
+@pytest.mark.asyncio
+async def test_persistent_backpressure_retries_the_last_frame_bounded_and_never_replays(tmp_path):
+    exchange = FakeExchange()
+    await exchange.start()
+    a_root = tmp_path / "a"
+    b_root = tmp_path / "b"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    _write_config(b_root, identity=B_ID, credential=TOKEN_B, port=exchange.port, peer=A_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    b = ExchangeTransport(
+        hashi_root=b_root, instance_info={"instance_id": "PEERB"}, workbench_port=18802
+    )
+    calls: list[bytes] = []
+
+    async def handler(peer: str, payload: bytes) -> bytes:
+        request = exchange_relay.decode_relay_request(payload)
+        calls.append(payload)
+        return exchange_relay.encode_relay_response(
+            request_id=request["request_id"], status=200, headers={}, body=b"never"
+        )
+
+    b.set_relay_request_handler(handler)
+    await a.start()
+    await b.start()
+    try:
+        await _wait_until(
+            lambda: a._ready_event.is_set()
+            and b._ready_event.is_set()
+            and a._relay_supported
+            and b._relay_supported
+        )
+        # The responder answer frame is refused forever.
+        exchange.backpressure_always.add("reg_b")
+        request = exchange_relay.encode_relay_request(
+            request_id="relay_req_bp3", method="GET", path="/workbench/v1/status"
+        )
+        with pytest.raises(ExchangeTransportError):
+            await a.relay_forward(
+                target_instance="peerb", request_bytes=request, timeout=1.5
+            )
+        response_frames = [
+            frame for registered, frame in exchange.received
+            if registered == "reg_b" and frame.get("type") == "relay_data"
+        ]
+        await _wait_until(
+            lambda: len([
+                frame for registered, frame in exchange.received
+                if registered == "reg_b" and frame.get("type") == "relay_data"
+            ]) >= 1 + RELAY_BACKPRESSURE_RETRY_LIMIT,
+            timeout=5.0,
+        )
+        await asyncio.sleep(0.2)
+        final = [
+            frame for registered, frame in exchange.received
+            if registered == "reg_b" and frame.get("type") == "relay_data"
+        ]
+        # Bounded, every retry under the same sequence, and the business
+        # request was handled exactly once.
+        assert len(final) == 1 + RELAY_BACKPRESSURE_RETRY_LIMIT
+        assert all(frame["sequence"] == 1 for frame in final)
+        assert len(calls) == 1
+        assert len(response_frames) <= len(final)
+    finally:
+        await a.stop()
+        await b.stop()
+        await exchange.stop()
