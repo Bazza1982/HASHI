@@ -1028,3 +1028,92 @@ async def test_persistent_backpressure_retries_the_last_frame_bounded_and_never_
         await a.stop()
         await b.stop()
         await exchange.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_lock_freed_at_the_deadline_leaves_the_peer_usable(tmp_path):
+    """Freeing the peer lock on the deadline turn must not lock the peer out.
+
+    Holding the peer lock, freeing it from ``loop.call_later(1.0, ...)`` and
+    calling ``relay_forward(timeout=1)`` normally puts the grant and the
+    deadline in the same loop turn; blocking the loop briefly makes that
+    certain so both timers fire in one batch. The first call still times out,
+    but the lock it was granted has to come back: otherwise every later
+    request to that peer times out without sending a frame, and
+    ``_relay_reset()`` never clears it.
+    """
+    exchange = FakeExchange()
+    await exchange.start()
+    a_root = tmp_path / "a"
+    b_root = tmp_path / "b"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    _write_config(b_root, identity=B_ID, credential=TOKEN_B, port=exchange.port, peer=A_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    b = ExchangeTransport(
+        hashi_root=b_root, instance_info={"instance_id": "PEERB"}, workbench_port=18802
+    )
+    seen: list[str] = []
+
+    async def handler(peer: str, payload: bytes) -> bytes:
+        request = exchange_relay.decode_relay_request(payload)
+        seen.append(request["request_id"])
+        return exchange_relay.encode_relay_response(
+            request_id=request["request_id"], status=200, body=b"ok"
+        )
+
+    b.set_relay_request_handler(handler)
+    await a.start()
+    await b.start()
+    lock = a._relay_locks.setdefault(B_ID["registered_instance_id"], asyncio.Lock())
+    loop = asyncio.get_running_loop()
+    try:
+        await _wait_until(
+            lambda: a._ready_event.is_set()
+            and b._ready_event.is_set()
+            and a._relay_supported
+            and b._relay_supported
+        )
+        await lock.acquire()
+        # Free the lock exactly when this request's deadline expires, and hold
+        # the loop past both timers so the release and the deadline are handled
+        # in one batch.
+        loop.call_later(0.05, lambda: time.sleep(1.2))
+        loop.call_later(1.0, lambda: lock.locked() and lock.release())
+        with pytest.raises(ExchangeTransportError) as caught:
+            await a.relay_forward(
+                target_instance="peerb",
+                request_bytes=exchange_relay.encode_relay_request(
+                    request_id="relay_deadline", method="GET", path="/workbench/v1/status"
+                ),
+                timeout=1.0,
+            )
+        assert caught.value.code == "RELAY_TIMEOUT"
+        assert not lock.locked(), "the granted lock was not released at the deadline"
+        opens_before = sum(
+            1 for _, frame in exchange.received if frame.get("type") == "relay_open"
+        )
+        # The same peer is usable again, and the next request runs once.
+        response = exchange_relay.decode_relay_response(
+            await a.relay_forward(
+                target_instance="peerb",
+                request_bytes=exchange_relay.encode_relay_request(
+                    request_id="relay_next", method="GET", path="/workbench/v1/status"
+                ),
+                timeout=10,
+            )
+        )
+        assert response["status"] == 200
+        assert response["body"] == b"ok"
+        assert seen == ["relay_next"]
+        assert (
+            sum(1 for _, frame in exchange.received if frame.get("type") == "relay_open")
+            == opens_before + 1
+        )
+    finally:
+        if lock.locked():
+            lock.release()
+        await a.stop()
+        await b.stop()
+        await exchange.stop()
