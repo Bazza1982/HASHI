@@ -876,6 +876,91 @@ async def test_a_disconnect_ends_a_queued_relay_request_instead_of_reusing_a_new
 
 
 @pytest.mark.asyncio
+async def test_a_lock_granted_as_the_wait_is_cancelled_is_released(tmp_path):
+    """A lock won in the same loop turn as the cancellation must not leak.
+
+    Holding the peer lock, then granting it and cancelling the queued request
+    in one loop turn, used to leave the per-peer lock held forever: every
+    later request raised RELAY_TIMEOUT and sent no frame at all.
+    """
+    exchange = FakeExchange()
+    await exchange.start()
+    a_root = tmp_path / "a"
+    b_root = tmp_path / "b"
+    _write_config(a_root, identity=A_ID, credential=TOKEN_A, port=exchange.port, peer=B_ID)
+    _write_config(b_root, identity=B_ID, credential=TOKEN_B, port=exchange.port, peer=A_ID)
+    a = ExchangeTransport(
+        hashi_root=a_root, instance_info={"instance_id": "PEERA"}, workbench_port=18801
+    )
+    b = ExchangeTransport(
+        hashi_root=b_root, instance_info={"instance_id": "PEERB"}, workbench_port=18802
+    )
+    seen: list[str] = []
+
+    async def handler(peer: str, payload: bytes) -> bytes:
+        request = exchange_relay.decode_relay_request(payload)
+        seen.append(request["request_id"])
+        return exchange_relay.encode_relay_response(
+            request_id=request["request_id"], status=200, body=b"ok"
+        )
+
+    b.set_relay_request_handler(handler)
+    await a.start()
+    await b.start()
+    lock = a._relay_locks.setdefault(B_ID["registered_instance_id"], asyncio.Lock())
+    try:
+        await _wait_until(
+            lambda: a._ready_event.is_set()
+            and b._ready_event.is_set()
+            and a._relay_supported
+            and b._relay_supported
+        )
+        await lock.acquire()
+        queued = asyncio.create_task(
+            a.relay_forward(
+                target_instance="peerb",
+                request_bytes=exchange_relay.encode_relay_request(
+                    request_id="relay_queued", method="GET", path="/workbench/v1/status"
+                ),
+                timeout=10,
+            )
+        )
+        await asyncio.sleep(0.05)
+        # The grant and the cancellation land in the same loop turn.
+        lock.release()
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert not lock.locked(), "the granted lock was not released on cancellation"
+        # The peer is usable again, and the next request is sent exactly once.
+        opens_before = sum(
+            1 for _, frame in exchange.received if frame.get("type") == "relay_open"
+        )
+        response = exchange_relay.decode_relay_response(
+            await a.relay_forward(
+                target_instance="peerb",
+                request_bytes=exchange_relay.encode_relay_request(
+                    request_id="relay_next", method="GET", path="/workbench/v1/status"
+                ),
+                timeout=10,
+            )
+        )
+        assert response["status"] == 200
+        assert response["body"] == b"ok"
+        assert seen == ["relay_next"]
+        assert (
+            sum(1 for _, frame in exchange.received if frame.get("type") == "relay_open")
+            == opens_before + 1
+        )
+    finally:
+        if lock.locked():
+            lock.release()
+        await a.stop()
+        await b.stop()
+        await exchange.stop()
+
+
+@pytest.mark.asyncio
 async def test_persistent_backpressure_retries_the_last_frame_bounded_and_never_replays(tmp_path):
     exchange = FakeExchange()
     await exchange.start()

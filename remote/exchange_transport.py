@@ -126,6 +126,15 @@ def _consume_future_result(future: asyncio.Future) -> None:
             future.exception()
 
 
+def _relay_lock_acquired(acquire: asyncio.Task) -> bool:
+    """True only when this acquire task really took the lock."""
+    if not acquire.done() or acquire.cancelled():
+        return False
+    with contextlib.suppress(Exception):
+        return bool(acquire.result())
+    return False
+
+
 def _schedule_slots() -> asyncio.Semaphore:
     """Bounded gate for background PAO scheduling, created once."""
 
@@ -1532,8 +1541,14 @@ class ExchangeTransport:
                 {acquire, abort}, return_when=asyncio.FIRST_COMPLETED
             )
         except asyncio.CancelledError:
+            # A deadline (or the caller) can cancel this wait in the very loop
+            # turn the lock is granted, so the acquire task already owns it.
+            # Give that lock back, or the next request is locked out forever.
             acquire.cancel()
             await asyncio.gather(acquire, return_exceptions=True)
+            if _relay_lock_acquired(acquire):
+                with contextlib.suppress(RuntimeError):
+                    lock.release()
             raise
         if acquire in done and not acquire.cancelled():
             if abort.done():
@@ -1542,7 +1557,7 @@ class ExchangeTransport:
             return True
         acquire.cancel()
         await asyncio.gather(acquire, return_exceptions=True)
-        if acquire.done() and not acquire.cancelled():
+        if _relay_lock_acquired(acquire):
             # The lock was granted just as the wait was cancelled; release it.
             with contextlib.suppress(RuntimeError):
                 lock.release()
