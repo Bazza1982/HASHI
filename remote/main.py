@@ -945,6 +945,9 @@ class HashiRemoteApplication:
                 )
                 await self._exchange_transport.start()
                 _remote_api_server._exchange_transport = self._exchange_transport
+                self._exchange_transport.set_relay_request_handler(
+                    _remote_api_server.serve_exchange_relay_request
+                )
                 logger.info("Exchange transport: enabled (outbound WSS)")
             else:
                 logger.info("Exchange transport: disabled")

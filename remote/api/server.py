@@ -102,6 +102,18 @@ from orchestrator.process_execution import process_is_alive
 from orchestrator.runtime_defaults import DEFAULT_WORKBENCH_PORT
 
 from ..attachments import AttachmentStore, STREAM_ATTACHMENT_CHUNK_BYTES
+from ..exchange_relay import (
+    RELAY_PROXY_PREFIX,
+    RELAY_STATUS_PATH,
+    RelayForwardError,
+    decode_forward_envelope,
+    decode_relay_request,
+    decode_relay_response,
+    encode_relay_error,
+    encode_relay_request,
+    encode_relay_response,
+    relay_path_allowed,
+)
 from ..audit.logger import get_audit_logger
 from ..local_http import local_http_hosts, local_http_url
 from .diag_logs import DiagLogsGate, build_diag_log_roots, install_diag_logs_routes
@@ -4326,6 +4338,149 @@ async def firewall_maintenance_loop(
         await asyncio.sleep(max(5.0, float(interval)))
 
 
+# ── Exchange relay gateway forwarding ────────────────────────────────
+
+EXCHANGE_RELAY_ENVELOPE_MAX_BYTES = 16 * 1024 * 1024 + 65_536
+
+
+def _relay_peer_allowed(peer_registered_instance_id: str) -> bool:
+    """True only for a configured Exchange coordination peer of this instance.
+
+    The Exchange already enforces the per-direction relay grant; the target
+    checks its own configuration too so a mis-scoped grant can never turn this
+    instance into a gateway for an instance it was never paired with.
+    """
+    if not _hashi_root:
+        return False
+    peer = str(peer_registered_instance_id or "").strip()
+    if not peer:
+        return False
+    try:
+        from orchestrator.exchange_config import load_exchange_config
+
+        config = load_exchange_config(_hashi_root)
+    except (OSError, ValueError):
+        return False
+    if not config.enabled:
+        return False
+    return any(item.registered_instance_id == peer for item in config.connectivity_peers)
+
+
+async def _workbench_gateway_status_payload(
+    authenticated_instance: str,
+) -> dict[str, Any]:
+    """The body ``GET /workbench/v1/status`` answers with, signed or relayed."""
+    health = await asyncio.to_thread(_fetch_workbench_health, 1.0)
+    hashi_status = _derive_hashi_state(health)
+    record_hashi_liveness(hashi_state=hashi_status, health=health)
+    return {
+        "ok": True,
+        "gateway": "workbench_v1",
+        "authenticated_instance": authenticated_instance,
+        "remote_status": "ready",
+        "hashi_status": hashi_status,
+        "hashi_running": hashi_status == "active",
+        "can_start_hashi": bool(_control_hashi_root),
+        "instance": {
+            "instance_id": _instance_info.get("instance_id"),
+            "display_name": _instance_info.get("display_name"),
+            "hashi_version": _instance_info.get("hashi_version"),
+            "platform": _instance_info.get("platform"),
+            "remote_port": _instance_info.get("remote_port"),
+            "workbench_port": _instance_info.get("workbench_port", _workbench_port),
+            "hashi_status": hashi_status,
+            "hashi_running": hashi_status == "active",
+            "can_start_hashi": bool(_control_hashi_root),
+        },
+        "workbench_online": health is not None,
+        "workbench_health": health,
+    }
+
+
+async def serve_exchange_relay_request(
+    peer_registered_instance_id: str, payload: bytes
+) -> bytes:
+    """Answer one gateway request a paired peer sent over the Exchange relay.
+
+    The path allow-list is enforced here again: the initiator already checked
+    it, but the target is the side that would run the request, so it never
+    trusts the envelope it received.
+    """
+    try:
+        request = decode_relay_request(payload)
+    except RelayForwardError as exc:
+        return encode_relay_error(request_id="", code=exc.code)
+    request_id = str(request["request_id"])
+    if not _relay_peer_allowed(peer_registered_instance_id):
+        return encode_relay_error(request_id=request_id, code="relay_peer_not_allowed")
+    path = request["path"]
+    if not relay_path_allowed(path):
+        return encode_relay_error(request_id=request_id, code="relay_path_not_allowed")
+    method = request["method"]
+    headers = request["headers"]
+    body = request["body"]
+    if path == RELAY_STATUS_PATH:
+        try:
+            content = await _workbench_gateway_status_payload(
+                str(peer_registered_instance_id or "").strip().upper()
+            )
+        except Exception:  # noqa: BLE001 - a failure is a code, never this trace
+            return encode_relay_error(request_id=request_id, code="relay_gateway_failed")
+        return encode_relay_response(
+            request_id=request_id,
+            status=200,
+            headers={"content-type": "application/json"},
+            body=json.dumps(content, ensure_ascii=False).encode("utf-8"),
+        )
+    parsed = urlsplit(path)
+    api_path = parsed.path[len(RELAY_PROXY_PREFIX) :]
+    query = parsed.query
+    try:
+        timeout = _workbench_gateway_route_timeout(
+            method=method, api_path=api_path, request_headers=headers
+        )
+        status, content, response_headers = await asyncio.to_thread(
+            _forward_workbench_gateway_request,
+            method=method,
+            api_path=api_path,
+            query=query,
+            body_bytes=body,
+            request_headers=headers,
+            timeout=timeout,
+        )
+    except ValueError:
+        return encode_relay_error(
+            request_id=request_id, code="relay_gateway_invalid_request"
+        )
+    except WorkbenchGatewayError as exc:
+        failure = _workbench_gateway_failure_payload(exc, method=method)
+        return encode_relay_response(
+            request_id=request_id,
+            status=int(getattr(exc, "status", 502) or 502),
+            headers={"content-type": "application/json", "cache-control": "no-store"},
+            body=json.dumps(failure, ensure_ascii=False).encode("utf-8"),
+        )
+    except ConnectionError as exc:
+        failure = _workbench_upstream_failure(exc, method=method, phase="request")
+        return encode_relay_response(
+            request_id=request_id,
+            status=503,
+            headers={"content-type": "application/json", "cache-control": "no-store"},
+            body=json.dumps(
+                _workbench_gateway_failure_payload(failure, method=method),
+                ensure_ascii=False,
+            ).encode("utf-8"),
+        )
+    except Exception:  # noqa: BLE001 - a refusal the peer can act on, no trace
+        return encode_relay_error(request_id=request_id, code="relay_gateway_failed")
+    return encode_relay_response(
+        request_id=request_id,
+        status=int(status),
+        headers=dict(response_headers or {}),
+        body=content,
+    )
+
+
 def create_app(
     instance_info: dict,
     pairing_manager: PairingManager,
@@ -4352,6 +4507,10 @@ def create_app(
     _terminal_executor = terminal_executor
     _protocol_manager = protocol_manager
     _exchange_transport = exchange_transport
+    if _exchange_transport is not None and hasattr(
+        _exchange_transport, "set_relay_request_handler"
+    ):
+        _exchange_transport.set_relay_request_handler(serve_exchange_relay_request)
     _lan_readiness_cache = lan_readiness_cache
     _workbench_port = workbench_port
     _hashi_root = hashi_root
@@ -4667,31 +4826,10 @@ def create_app(
                 "detail": "Shared request credentials are required." if reason == "auth_required"
                     else "Remote authentication failed. Check the connection credential, clock and signed request.",
             })
-        health = await asyncio.to_thread(_fetch_workbench_health, 1.0)
-        hashi_status = _derive_hashi_state(health)
-        record_hashi_liveness(hashi_state=hashi_status, health=health)
-        return _shared_token_response(request, {
-            "ok": True,
-            "gateway": "workbench_v1",
-            "authenticated_instance": authenticated_instance,
-            "remote_status": "ready",
-            "hashi_status": hashi_status,
-            "hashi_running": hashi_status == "active",
-            "can_start_hashi": bool(_control_hashi_root),
-            "instance": {
-                "instance_id": _instance_info.get("instance_id"),
-                "display_name": _instance_info.get("display_name"),
-                "hashi_version": _instance_info.get("hashi_version"),
-                "platform": _instance_info.get("platform"),
-                "remote_port": _instance_info.get("remote_port"),
-                "workbench_port": _instance_info.get("workbench_port", _workbench_port),
-                "hashi_status": hashi_status,
-                "hashi_running": hashi_status == "active",
-                "can_start_hashi": bool(_control_hashi_root),
-            },
-            "workbench_online": health is not None,
-            "workbench_health": health,
-        })
+        return _shared_token_response(
+            request,
+            await _workbench_gateway_status_payload(str(authenticated_instance or "")),
+        )
 
     @app.websocket("/workbench/v1/proxy/api/v1/translate/calls/{call_id}/media")
     async def workbench_gateway_translate_media_ws(socket: WebSocket, call_id: str):
@@ -5450,6 +5588,84 @@ def create_app(
         coordinator = getattr(_exchange_transport, "connectivity", None)
         return _shared_token_response(request, coordinator.status() if coordinator else {
             "schema_version": 1, "available": False, "peers": [],
+        })
+
+    @app.post("/exchange/relay/forward")
+    async def exchange_relay_forward(request: Request):
+        try:
+            body_bytes = await _bounded_request_body(
+                request, limit=EXCHANGE_RELAY_ENVELOPE_MAX_BYTES
+            )
+        except ValueError:
+            return JSONResponse(status_code=413, content={
+                "ok": False, "code": "relay_envelope_too_large",
+            })
+        caller = _require_local_exchange_caller(request, body_bytes=body_bytes)
+        if caller.upper() != str(_instance_info.get("instance_id") or "").upper():
+            raise HTTPException(status_code=403, detail="Local instance proof required")
+        if _exchange_transport is None:
+            return JSONResponse(status_code=503, content={
+                "ok": False, "code": "EXCHANGE_DISABLED",
+            })
+        try:
+            envelope = decode_forward_envelope(body_bytes)
+        except RelayForwardError as exc:
+            return JSONResponse(status_code=exc.status, content={
+                "ok": False, "code": exc.code,
+            })
+        if envelope["target_instance"].upper() == str(
+            _instance_info.get("instance_id") or ""
+        ).strip().upper():
+            return JSONResponse(status_code=400, content={
+                "ok": False, "code": "relay_target_invalid",
+            })
+        request_id = f"relay_{uuid.uuid4().hex}"
+        request_bytes = encode_relay_request(
+            request_id=request_id,
+            method=envelope["method"],
+            path=envelope["path"],
+            headers=envelope["headers"],
+            body=envelope["body"],
+        )
+        try:
+            response_payload = await _exchange_transport.relay_forward(
+                target_instance=envelope["target_instance"],
+                request_bytes=request_bytes,
+                timeout=_workbench_gateway_timeout(),
+            )
+        except Exception as exc:  # noqa: BLE001 - mapped to a stable status/code
+            code = str(getattr(exc, "code", "") or "RELAY_FORWARD_FAILED")
+            status = {
+                "RELAY_NOT_SUPPORTED": 501,
+                "RELAY_TARGET_UNKNOWN": 403,
+                "RELAY_TIMEOUT": 504,
+                "EXCHANGE_UNAVAILABLE": 503,
+                "EXCHANGE_DISABLED": 503,
+            }.get(code, 502)
+            return JSONResponse(status_code=status, content={"ok": False, "code": code})
+        try:
+            result = decode_relay_response(response_payload)
+        except RelayForwardError as exc:
+            return JSONResponse(status_code=exc.status, content={
+                "ok": False, "code": exc.code,
+            })
+        if result.get("error"):
+            code = str(result["error"])
+            status = 403 if code in {
+                "relay_path_not_allowed",
+                "relay_peer_not_allowed",
+                "relay_method_not_allowed",
+            } else 502
+            return JSONResponse(status_code=status, content={"ok": False, "code": code})
+        if result.get("request_id") != request_id:
+            return JSONResponse(status_code=502, content={
+                "ok": False, "code": "relay_response_invalid",
+            })
+        return _shared_token_response(request, {
+            "v": 1,
+            "status": result["status"],
+            "headers": result["headers"],
+            "body_b64": base64.b64encode(result["body"]).decode("ascii"),
         })
 
     @app.get("/exchange/status")

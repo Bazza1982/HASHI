@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import random
@@ -30,10 +31,12 @@ from remote.exchange_outbox import (
     ExchangeOutboxConflict,
     OutboxRecord,
 )
+from remote import exchange_relay, relay_stream
 from remote.exchange_protocol import (
     AUTHORIZED_ROUTES_CAPABILITY,
     CAPABILITIES,
     CONNECTIVITY_CAPABILITY,
+    RELAY_CAPABILITY,
     REQUIRED_CAPABILITIES,
     MAX_FRAME_BYTES,
     SUBPROTOCOL,
@@ -72,10 +75,21 @@ SCHEDULE_CONCURRENCY = 4
 LOCAL_INGRESS_TIMEOUT_SECONDS = 10.0
 SCHEDULE_INGRESS_TIMEOUT_SECONDS = 30.0
 
+# One relay data frame carries this many raw bytes: Base64 plus the JSON
+# envelope stays well inside the 64 KiB Exchange wire limit.
+RELAY_FRAME_CHUNK_BYTES = 32 * 1024
+
 # Detached schedule tasks are kept referenced until they finish; otherwise the
 # event loop may garbage-collect a task mid-flight.
 _SCHEDULE_TASKS: set = set()
 _SCHEDULE_SLOTS: asyncio.Semaphore | None = None
+
+
+def _consume_future_result(future: asyncio.Future) -> None:
+    """Mark a finished relay waiter's exception as observed."""
+    if not future.cancelled():
+        with contextlib.suppress(Exception):
+            future.exception()
 
 
 def _schedule_slots() -> asyncio.Semaphore:
@@ -152,6 +166,16 @@ class ExchangeTransport:
         self._routes_observed_at: float | None = None
         self._routes_stale = False
         self._routes_supported: bool | None = None
+        # Exchange relay streams: what we open to a peer, and the passive
+        # streams a peer opens to us. One outbound stream per peer is reused
+        # through a lock, never shared concurrently.
+        self._relay_supported = False
+        self._relay_request_handler = None
+        self._relay_stream_state: dict[Any, dict[str, Any]] = {}
+        self._relay_by_stream_id: dict[str, Any] = {}
+        self._relay_open_requests: dict[str, Any] = {}
+        self._relay_locks: dict[str, asyncio.Lock] = {}
+        self._relay_tasks: set = set()
 
     @property
     def enabled(self) -> bool:
@@ -199,6 +223,7 @@ class ExchangeTransport:
             await asyncio.gather(self._task, return_exceptions=True)
             self._task = None
         self._fail_waiters("EXCHANGE_STOPPED")
+        self._relay_reset()
         if self._routes_supported:
             self._routes_stale = True
 
@@ -246,6 +271,7 @@ class ExchangeTransport:
             "routes_stale": bool(self._routes_stale or (
                 not connected and self._authorized_routes
             )),
+            "relay_stream_supported": bool(self._relay_supported),
         }
 
     async def _run_forever(self) -> None:
@@ -276,6 +302,7 @@ class ExchangeTransport:
                 self._connected_at = None
                 self._published_agents.clear()
                 self._negotiated_capabilities.clear()
+                self._relay_reset()
                 if self.connectivity is not None:
                     self.connectivity.disconnect()
                 for waiter in self._coordination_waiters.values():
@@ -359,7 +386,13 @@ class ExchangeTransport:
                 if ws.protocol != SUBPROTOCOL:
                     raise ExchangeTransportError("SUBPROTOCOL_REJECTED")
                 self._ws = ws
-                await self._send_frame(ws, hello_frame(connectivity=wants_coordination))
+                await self._send_frame(
+                    ws,
+                    hello_frame(
+                        connectivity=wants_coordination,
+                        relay=bool(config.connectivity_peers),
+                    ),
+                )
                 welcome = await asyncio.wait_for(self._receive_frame(ws), timeout=5)
                 if welcome.get("type") != "welcome":
                     raise ExchangeTransportError("WELCOME_REQUIRED")
@@ -368,6 +401,9 @@ class ExchangeTransport:
                     str(value) for value in welcome.get("capabilities") or []
                 }
                 self._negotiated_capabilities = negotiated
+                self._relay_supported = bool(
+                    RELAY_CAPABILITY in negotiated and config.connectivity_peers
+                )
                 if AUTHORIZED_ROUTES_CAPABILITY in negotiated:
                     self._routes_supported = True
                     self._routes_stale = True
@@ -559,6 +595,15 @@ class ExchangeTransport:
         while not ws.closed:
             frame = await self._receive_frame(ws)
             kind = frame["type"]
+            if kind.startswith("relay_") or (
+                kind == "error"
+                and (
+                    str(frame.get("stream_id") or "")
+                    or str(frame.get("request_id") or "") in self._relay_open_requests
+                )
+            ):
+                await self._handle_relay_frame(frame)
+                continue
             if kind == "connectivity_delivery":
                 if connectivity_queue is None:
                     raise ExchangeTransportError("UNEXPECTED_SERVER_FRAME")
@@ -1307,6 +1352,290 @@ class ExchangeTransport:
                     exc.code,
                 )
         await asyncio.to_thread(self.outbox.purge, now=self.clock())
+
+    # -- Exchange relay streams -----------------------------------------
+
+    def set_relay_request_handler(self, handler) -> None:
+        """Register what answers an inbound relayed gateway request."""
+        self._relay_request_handler = handler if callable(handler) else None
+
+    def _relay_peer(self, target_instance: str):
+        config = self._config
+        if config is None:
+            return None
+        wanted = str(target_instance or "").strip().upper()
+        for peer in config.connectivity_peers:
+            if peer.remote_instance_id.upper() == wanted:
+                return peer
+        return None
+
+    @staticmethod
+    def _relay_wire_frame(frame: Mapping[str, Any]) -> dict[str, Any]:
+        # Exchange v1 validates relay_close strictly as {stream_id}; the local
+        # diagnostic reason must not make the server reject the close frame.
+        if frame.get("type") == "relay_close":
+            return {key: value for key, value in frame.items() if key != "reason"}
+        return dict(frame)
+
+    async def _relay_send_frame(self, frame: Mapping[str, Any]) -> None:
+        ws = self._ws
+        if ws is None or ws.closed or not self._relay_supported:
+            raise ExchangeTransportError("STALE_CONNECTION", retryable=True)
+        await self._send_frame(ws, self._relay_wire_frame(frame))
+
+    async def relay_forward(
+        self,
+        *,
+        target_instance: str,
+        request_bytes: bytes,
+        timeout: float = 30.0,
+    ) -> bytes:
+        """Carry one encoded request to a paired instance and return its answer.
+
+        Only a configured connectivity peer with a negotiated relay capability
+        is reachable; everything else is refused before any frame is sent.
+        """
+        if not self._relay_supported:
+            raise ExchangeTransportError("RELAY_NOT_SUPPORTED")
+        peer = self._relay_peer(target_instance)
+        if peer is None:
+            raise ExchangeTransportError("RELAY_TARGET_UNKNOWN")
+        ws = self._ws
+        if ws is None or ws.closed:
+            raise ExchangeTransportError("EXCHANGE_UNAVAILABLE", retryable=True)
+        lock = self._relay_locks.setdefault(peer.registered_instance_id, asyncio.Lock())
+        async with lock:
+            try:
+                async with asyncio.timeout(max(1.0, float(timeout))):
+                    return await self._relay_round_trip(
+                        peer.registered_instance_id, request_bytes
+                    )
+            except TimeoutError as exc:
+                raise ExchangeTransportError("RELAY_TIMEOUT", retryable=True) from exc
+
+    async def _relay_round_trip(self, peer: str, request_bytes: bytes) -> bytes:
+        loop = asyncio.get_running_loop()
+        opened = asyncio.Event()
+        stream = relay_stream.RelayStream(
+            peer=peer,
+            send_frame=self._relay_send_frame,
+            on_health=lambda state: opened.set()
+            if state == relay_stream.HEALTH_OK
+            else None,
+        )
+        response: asyncio.Future = loop.create_future()
+        response.add_done_callback(_consume_future_result)
+        self._relay_stream_state[stream] = {
+            "peer": peer,
+            "incoming": False,
+            "assembler": exchange_relay.MessageAssembler(),
+            "response": response,
+        }
+        request_id = self._new_id("relay")
+        self._relay_open_requests[request_id] = stream
+        try:
+            await stream.open(request_id)
+            opened_wait = asyncio.create_task(opened.wait())
+            try:
+                # A refusal of the open lands on ``response`` before any stream
+                # exists, so wait for either: waiting only for health would
+                # turn an immediate PERMISSION_DENIED into a five-second stall.
+                await asyncio.wait(
+                    {opened_wait, response},
+                    timeout=5.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                opened_wait.cancel()
+            if response.done():
+                return await response
+            if (
+                not opened.is_set()
+                or stream.state != relay_stream.STATE_OPEN
+                or not stream.stream_id
+            ):
+                raise ExchangeTransportError("RELAY_OPEN_REFUSED")
+            self._relay_by_stream_id[stream.stream_id] = stream
+            await self._relay_send_payload(stream, request_bytes)
+            return await response
+        except relay_stream.RelayStreamError as exc:
+            raise ExchangeTransportError(str(exc.code), retryable=exc.retryable) from exc
+        finally:
+            self._relay_open_requests.pop(request_id, None)
+            self._relay_drop(stream)
+            with contextlib.suppress(Exception):
+                await stream.close("done")
+
+    async def _handle_relay_frame(self, frame: Mapping[str, Any]) -> None:
+        kind = str(frame.get("type") or "")
+        if kind == "relay_open":
+            request_id = str(frame.get("request_id") or "")
+            if frame.get("incoming"):
+                peer = str((frame.get("peer") or {}).get("registered_instance_id") or "")
+                stream = relay_stream.RelayStream(
+                    peer=peer, send_frame=self._relay_send_frame
+                )
+                self._relay_stream_state[stream] = {
+                    "peer": peer,
+                    "incoming": True,
+                    "assembler": exchange_relay.MessageAssembler(),
+                    "response": None,
+                }
+                try:
+                    await stream.handle_frame(frame)
+                except relay_stream.RelayStreamError:
+                    self._relay_drop(stream)
+                    return
+                if stream.stream_id:
+                    self._relay_by_stream_id[stream.stream_id] = stream
+                return
+            stream = self._relay_open_requests.get(request_id)
+            if stream is None:
+                return
+            try:
+                await stream.handle_frame(frame)
+            except relay_stream.RelayStreamError as exc:
+                self._relay_fail(stream, str(exc.code))
+                return
+            if stream.stream_id:
+                self._relay_by_stream_id[stream.stream_id] = stream
+            return
+        stream_id = str(frame.get("stream_id") or "")
+        stream = self._relay_by_stream_id.get(stream_id)
+        if stream is None:
+            request_id = str(frame.get("request_id") or "")
+            stream = self._relay_open_requests.get(request_id)
+        if stream is None:
+            return
+        try:
+            await stream.handle_frame(frame)
+        except relay_stream.RelayStreamError as exc:
+            self._relay_fail(stream, str(exc.code))
+            if stream.state == relay_stream.STATE_CLOSED:
+                self._relay_drop(stream)
+            return
+        if kind == "relay_data":
+            self._relay_consume_inbound(stream)
+        elif kind == "relay_close":
+            self._relay_drop(stream)
+
+    def _relay_consume_inbound(self, stream) -> None:
+        state = self._relay_stream_state.get(stream)
+        if state is None:
+            stream.drain_inbound()
+            return
+        try:
+            messages: list[bytes] = []
+            for chunk in stream.drain_inbound():
+                messages.extend(state["assembler"].feed(chunk))
+        except exchange_relay.RelayForwardError as exc:
+            self._relay_fail(stream, exc.code)
+            return
+        for message in messages:
+            if state["incoming"]:
+                task = asyncio.create_task(
+                    self._relay_serve(stream, str(state["peer"]), message)
+                )
+                self._relay_tasks.add(task)
+                task.add_done_callback(self._relay_tasks.discard)
+            else:
+                future = state.get("response")
+                if future is not None and not future.done():
+                    future.set_result(message)
+
+    async def _relay_serve(self, stream, peer: str, payload: bytes) -> None:
+        handler = self._relay_request_handler
+        if handler is None:
+            response = exchange_relay.encode_relay_error(
+                request_id="", code="relay_forward_unsupported"
+            )
+        else:
+            try:
+                response = await handler(peer, payload)
+            except Exception:  # noqa: BLE001 - a refused answer must still reach the peer
+                response = exchange_relay.encode_relay_error(
+                    request_id="", code="relay_forward_failed"
+                )
+        with contextlib.suppress(ExchangeTransportError, relay_stream.RelayStreamError):
+            await self._relay_send_payload(stream, bytes(response or b""))
+
+    async def _relay_send_payload(self, stream, payload: bytes) -> None:
+        framed = exchange_relay.frame_relay_message(payload)
+        for offset in range(0, len(framed), RELAY_FRAME_CHUNK_BYTES):
+            await self._relay_send_chunk(
+                stream, framed[offset : offset + RELAY_FRAME_CHUNK_BYTES]
+            )
+
+    async def _relay_send_chunk(self, stream, chunk: bytes) -> None:
+        while True:
+            if stream.state != relay_stream.STATE_OPEN:
+                raise ExchangeTransportError("RELAY_STREAM_CLOSED", retryable=True)
+            if getattr(stream, "_refused_sequence", None) is not None:
+                try:
+                    await stream.retry_refused()
+                except relay_stream.RelayStreamError as exc:
+                    raise ExchangeTransportError(
+                        str(exc.code), retryable=True
+                    ) from exc
+                continue
+            try:
+                await stream.send(chunk)
+                return
+            except relay_stream.RelayStreamError as exc:
+                if exc.retryable and stream.state == relay_stream.STATE_OPEN:
+                    # The Exchange window is full (or a refusal is being
+                    # repaired): wait for acknowledgements instead of skipping
+                    # the chunk, which would break the peer's ordering.
+                    await asyncio.sleep(0.02)
+                    continue
+                raise ExchangeTransportError(
+                    str(exc.code), retryable=exc.retryable
+                ) from exc
+
+    def _relay_fail(self, stream, code: str) -> None:
+        state = self._relay_stream_state.get(stream)
+        if state is None:
+            return
+        future = state.get("response")
+        if future is not None and not future.done():
+            future.set_exception(
+                ExchangeTransportError(str(code or "RELAY_FORWARD_FAILED"))
+            )
+
+    def _relay_drop(self, stream) -> None:
+        state = self._relay_stream_state.pop(stream, None)
+        if state is not None:
+            future = state.get("response")
+            if future is not None and not future.done():
+                future.set_exception(ExchangeTransportError("RELAY_STREAM_CLOSED"))
+        stream_id = getattr(stream, "stream_id", None) or ""
+        if stream_id and self._relay_by_stream_id.get(stream_id) is stream:
+            self._relay_by_stream_id.pop(stream_id, None)
+        for key, value in list(self._relay_open_requests.items()):
+            if value is stream:
+                self._relay_open_requests.pop(key, None)
+
+    def _relay_reset(self) -> None:
+        # ``stop()`` may run on a partially built instance in tests, so every
+        # relay map is optional here.
+        self._relay_supported = False
+        states = getattr(self, "_relay_stream_state", {})
+        for state in list(states.values()):
+            future = state.get("response")
+            if future is not None and not future.done():
+                future.set_exception(
+                    ExchangeTransportError("EXCHANGE_RECONNECTING", retryable=True)
+                )
+        states.clear()
+        for name in ("_relay_by_stream_id", "_relay_open_requests"):
+            mapping = getattr(self, name, None)
+            if mapping is not None:
+                mapping.clear()
+        tasks = getattr(self, "_relay_tasks", None)
+        if tasks is not None:
+            for task in list(tasks):
+                task.cancel()
+            tasks.clear()
 
     def _fail_waiters(self, code: str) -> None:
         error = ExchangeTransportError(code, retryable=True)
