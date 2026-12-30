@@ -101,7 +101,7 @@ acceptance requirements.
 - [FIXED_FLEX_WORKING_MODES.md](FIXED_FLEX_WORKING_MODES.md) — authoritative Fixed-by-default/Flex working-mode, configuration, transition, retirement-migration, and regression contract
 - [AGENT_FYI.md](AGENT_FYI.md) — Bridge environment FYI (operational reference)
 - [AGENT_PERSONA_SPEC.md](AGENT_PERSONA_SPEC.md) — persona block format and authoring guidance for new agents
-- [STEER_COMMAND.md](STEER_COMMAND.md) — Telegram `/steer` mid-task course correction (busy wrapper vs idle plain text, error suppression)
+- [STEER_COMMAND.md](STEER_COMMAND.md) — typed `/steer` across Workbench, Telegram and Session API; native vs linked continuation, direction limits and file attachments
 - [FOCUS_RECALL_COMMANDS.md](FOCUS_RECALL_COMMANDS.md) — Telegram `/focus` scope correction and `/recall [count]` queued-request withdrawal
 - [DELAY_COMMAND.md](DELAY_COMMAND.md) — persistent `/delay` messages, timing semantics, queue interaction, cancellation, and lifecycle safety
 - [HASHI_HERV3_PRIVACY_PILOT_2026-10-02.md](HASHI_HERV3_PRIVACY_PILOT_2026-10-02.md) — current HERV3-only Level 2 trial decision, residual risk, implementation evidence, and adoption boundary

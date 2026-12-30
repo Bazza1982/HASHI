@@ -1,7 +1,7 @@
 # Typed `/steer` — mid-task course correction
 
 **Status:** Implemented; source, runtime adoption, and live acceptance are recorded separately
-**Updated:** 2026-10-18
+**Updated:** 2026-12-30
 
 ## Ownership
 
@@ -38,8 +38,8 @@ or on the 16384-character command-line default. Its own direction ceiling is
 65536 characters; an oversized or control-character body is a typed rejection
 (413/400), never an unknown execution outcome.
 
-`/steer` accepts screenshot and file attachments through the same Workbench
-`/api/chat` upload entry as an ordinary message: `/steer <direction>` plus a
+`/steer` accepts screenshot and file attachments through the Backend API's
+`/api/chat` upload entry: `/steer <direction>` plus a
 screenshot and a bare `/steer` plus a screenshot both stay the command. The
 uploads are admitted into the Session attachment store and carried by the new
 Turn; the direction sentence becomes the first attachment's caption. Native
@@ -54,6 +54,13 @@ already committed, and the usual acceptance receipt reports the new Run. A
 rejected body (413 oversized, 400 control characters) is reported as itself on
 the `/api/chat` entries and the Session API entry alike, and an upload staged
 for a rejected command is removed instead of being left behind.
+
+For a Session API steer with committed attachments, an unconfirmed Session
+transfer or stale `session_context_generation` is rejected with HTTP 409.
+A repeated `Idempotency-Key` for an already admitted Run returns that Run
+rather than interrupting again. Context-generation and idempotency checks
+run again under the command lock, including when a Function Worker owns it.
+These are source contracts; verify runtime adoption separately.
 
 ## Codex App Server mapping
 

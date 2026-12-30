@@ -26,7 +26,9 @@ does not make all engines share one native conversation thread.
 targets. Warm-up is off by default. `/localmodelwarmup on` schedules a
 background warm-up and enables it for subsequent instance starts;
 `/localmodelwarmup off` disables it. Only active local HLI targets are warmed,
-not standby models or remote providers.
+not standby models or remote providers. Named HLI Providers are skipped if
+their endpoint cannot be resolved or conflicts with the inference endpoint.
+See [HERV3 Provider administration](API_GUIDE.md#herv3-provider-administration).
 
 ### When a provider connection drops
 
@@ -52,13 +54,22 @@ turn it off.
 | Inspect the agent | /status | Show the selected engine/model and current state |
 | Discover commands | /help | Show the current registered command surface |
 | Cancel work | /stop | Cancel the active request |
-| Change direction | /steer | Interrupt and continue with added direction |
+| Change direction | /steer | Add a course correction to active work |
 | Restore task focus | /focus | Refocus work on the original request |
 | Withdraw queued work | /recall or /queue | Inspect or remove waiting requests |
 | Send a message later | /delay | Persist a delayed message for the normal queue |
 | Start a conversation | /new [title] | Create/select a new HASHI conversation session; an optional multi-word title is retained |
 | Replay a delivered result | /resend | Repeat output without new model work |
 | Retry a request | /retry | Reset the execution context and rerun the last retryable prompt |
+
+On current main, use `/steer <direction>` to send a course correction without
+starting the task from scratch. Multi-line directions are supported up to
+65,536 characters. A Workbench message can include a screenshot or file with
+`/steer <direction>`, or use bare `/steer` with an attachment. An empty `/steer`
+without attachments shows usage. A live Codex App Server turn can continue in
+place for text-only steer; other busy turns (including a steer with an
+attachment) use a linked successor. When idle, steer submits a new request.
+See [typed steer behavior](STEER_COMMAND.md) for details.
 
 Menus provide exact syntax, scope, and confirmation where needed. In an
 authenticated Workbench connection, ordinary menus such as `/help` and `/status`
