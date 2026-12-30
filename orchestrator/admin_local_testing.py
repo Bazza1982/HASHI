@@ -38,6 +38,7 @@ from orchestrator.slash_command_audit import (
 )
 from orchestrator.steer_command_contract import (
     SteerCommandContractError,
+    admit_session_steer,
     normalize_steer_arguments,
 )
 from orchestrator.sys_command_contract import normalize_sys_arguments
@@ -329,6 +330,43 @@ def _trusted_command_session_metadata(
         metadata["_hashi_owner_id"] = trusted_owner
         metadata["owner_id"] = trusted_owner
     return metadata
+
+
+def _proxied_command_admission_guard(runtime, session_metadata):
+    """Rebuild the caller's Session admission re-check on the Worker.
+
+    A Function Worker owns the command lock, so the generation and
+    Idempotency-Key facts the Session API judged before the RPC travel in the
+    Session metadata and are judged again here, under that lock.
+    """
+
+    metadata = session_metadata or {}
+    if (
+        "_hashi_expected_context_generation" not in metadata
+        and "_hashi_command_idempotency_key" not in metadata
+    ):
+        return None
+    session_id = str(metadata.get("session_id") or "").strip()
+    if not session_id:
+        return None
+    owner_id = str(
+        metadata.get("owner_id") or metadata.get("_hashi_owner_id") or ""
+    ).strip()
+    expected_generation = metadata.get("_hashi_expected_context_generation")
+    idempotency_key = str(metadata.get("_hashi_command_idempotency_key") or "")
+
+    def guard() -> dict[str, Any] | None:
+        from orchestrator import runtime_session
+
+        return admit_session_steer(
+            runtime_session.ensure_store(runtime),
+            session_id=session_id,
+            owner_id=owner_id,
+            expected_context_generation=expected_generation,
+            idempotency_key=idempotency_key,
+        )
+
+    return guard
 
 
 def _local_command_session_metadata(
@@ -903,6 +941,13 @@ async def execute_local_command(
         if lock is None:
             lock = asyncio.Lock()
             setattr(runtime, "_local_admin_lock", lock)
+        if admission_guard is None:
+            # A proxied command carries its admission facts in the Session
+            # metadata; this process owns the command lock, so it judges them
+            # again here, exactly as the caller judged them before the RPC.
+            admission_guard = _proxied_command_admission_guard(
+                runtime, local_session_metadata
+            )
 
         async with lock:
             if admission_guard is not None:

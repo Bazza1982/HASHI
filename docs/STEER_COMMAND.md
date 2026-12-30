@@ -290,3 +290,12 @@ delivered unchanged without a mid-task wrapper.
   replays the one Run it admitted instead of interrupting twice, and a
   generation switch that landed while the request waited for the lock is still
   a 409. Focused offline tests cover both overlaps.
+- Correction (review round 4): when the Agent runs in a Function Worker the
+  command lock lives in the Worker, so the Workbench's own re-check cannot run
+  under it. The admission facts (`_hashi_expected_context_generation` and the
+  `Idempotency-Key` besides the Session id and owner) now travel in the
+  command's Session metadata, and the Worker judges them again with the same
+  `admit_session_steer` rule once it owns the lock; its `SessionConflict`
+  crosses the RPC as the 409 it is. Focused offline tests cover the same-key
+  retry and the generation switch across a real `AgentRuntimeHandle` and
+  `FunctionWorkerHost`.

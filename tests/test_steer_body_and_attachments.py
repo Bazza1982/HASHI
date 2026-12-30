@@ -997,3 +997,156 @@ async def test_a_steer_waiting_for_the_command_lock_refuses_a_new_generation(
     assert (
         server.session_store.recent_session_runs(session_id, owner_id="user:7") == []
     )
+
+
+def _proxied_session_steer_runtime(tmp_path):
+    """A Session API whose Agent runs commands in a real Function Worker.
+
+    The Workbench holds a real ``AgentRuntimeHandle``: ``runtime.slash`` crosses
+    a JSON-only RPC frame into a real ``FunctionWorkerHost`` that runs the
+    command on the Worker runtime -- the process that owns the command lock.
+    """
+
+    from orchestrator.function_worker_host import FunctionWorkerHost
+    from orchestrator.function_worker_protocol import (
+        FunctionWorkerRemoteError,
+        json_value,
+    )
+    from tests.test_function_worker_supervisor import _Client, _Kernel, _handle
+
+    server, worker, steered = _session_steer_runtime(tmp_path)
+    host = FunctionWorkerHost.__new__(FunctionWorkerHost)
+    host.agent_name = "lily"
+    host.runtime = worker
+    host.phase = "ACTIVE"
+    host.accepting = True
+
+    async def emit_metadata():
+        return None
+
+    host.emit_metadata = emit_metadata
+
+    async def responder(method, params):
+        # Only JSON crosses the private pipe, in both directions.
+        frame = json.loads(json.dumps(json_value(params)))
+        try:
+            result = await host.handle_request(method, frame)
+        except Exception as exc:
+            raise FunctionWorkerRemoteError(
+                method, {"type": type(exc).__name__, "message": str(exc)}
+            ) from exc
+        return json.loads(json.dumps(json_value(result)))
+
+    kernel = _Kernel()
+    kernel.global_cfg = server.global_config
+    handle = _handle(kernel, _Client("lily", 101, responder=responder))
+    server.runtimes = [handle]
+    return server, worker, steered
+
+
+@pytest.mark.asyncio
+async def test_proxied_steer_retries_admit_one_run_behind_the_worker_lock(
+    tmp_path, monkeypatch
+):
+    server, worker, steered = _proxied_session_steer_runtime(tmp_path)
+    session_id, attachment_id = await _session_with_a_committed_screenshot(server)
+    worker.current_request_meta = {
+        "request_id": "req-active",
+        "session_id": session_id,
+        "prompt": "original task",
+    }
+    events = _record_steer_interrupts(monkeypatch)
+    in_interrupt = asyncio.Event()
+    release_interrupt = asyncio.Event()
+
+    async def interrupt_holding_the_lock(runtime_, *, reason):
+        events.append(f"interrupt:{reason}")
+        in_interrupt.set()
+        await release_interrupt.wait()
+        return reason
+
+    monkeypatch.setattr(
+        runtime_control, "_interrupt_active_backend", interrupt_holding_the_lock
+    )
+
+    first = asyncio.create_task(
+        server.handle_v1_session_runs_create(
+            _session_steer_run_request(
+                session_id, "/steer focus on the header", attachment_id
+            )
+        )
+    )
+    await asyncio.wait_for(in_interrupt.wait(), timeout=5)
+    # The retry crosses the same Worker RPC and waits for the Worker's command
+    # lock; no Run exists yet when it left the Workbench.
+    retry = asyncio.create_task(
+        server.handle_v1_session_runs_create(
+            _session_steer_run_request(
+                session_id, "/steer focus on the header", attachment_id
+            )
+        )
+    )
+    await asyncio.sleep(0.1)
+    assert not retry.done()
+    release_interrupt.set()
+    first_response, retry_response = await asyncio.gather(first, retry)
+    first_payload = json.loads(first_response.text)
+    retry_payload = json.loads(retry_response.text)
+
+    assert first_response.status == 202, first_payload
+    assert retry_response.status == 202, retry_payload
+    assert retry_payload["run_id"] == first_payload["run_id"]
+    assert retry_payload["request_id"] == first_payload["request_id"]
+    # The Worker judged admission under its own lock: the retry replays the Run
+    # the first request admitted instead of interrupting a second time.
+    assert events.count("interrupt:STEERED") == 1
+    assert len(steered) == 1
+    assert (
+        len(server.session_store.recent_session_runs(session_id, owner_id="user:7"))
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_proxied_steer_waiting_for_the_worker_lock_refuses_a_new_generation(
+    tmp_path, monkeypatch
+):
+    server, worker, steered = _proxied_session_steer_runtime(tmp_path)
+    session_id, attachment_id = await _session_with_a_committed_screenshot(server)
+    worker.current_request_meta = {
+        "request_id": "req-active",
+        "session_id": session_id,
+        "prompt": "original task",
+    }
+    events = _record_steer_interrupts(monkeypatch)
+    # Another command owns the Worker's lock while this request arrives in
+    # generation 1.
+    lock = asyncio.Lock()
+    await lock.acquire()
+    worker._local_admin_lock = lock
+    pending = asyncio.create_task(
+        server.handle_v1_session_runs_create(
+            _session_steer_run_request(
+                session_id,
+                "/steer focus on the header",
+                attachment_id,
+                context_generation=1,
+            )
+        )
+    )
+    await asyncio.sleep(0.1)
+    assert not pending.done()
+    # The Session moves to its next generation while the request waits.
+    server.session_store.start_fresh_generation(session_id, reason="test")
+    lock.release()
+    response = await pending
+    payload = json.loads(response.text)
+
+    assert response.status == 409, payload
+    assert payload["ok"] is False
+    assert payload["error"] == "session_context_generation_changed"
+    assert events == []
+    assert steered == []
+    assert (
+        server.session_store.recent_session_runs(session_id, owner_id="user:7") == []
+    )

@@ -83,10 +83,53 @@ def parse_steer_command_arguments(remainder: str) -> list[str]:
     return normalize_steer_arguments([str(remainder or "")])
 
 
+def admit_session_steer(
+    store: Any,
+    *,
+    session_id: str,
+    owner_id: str,
+    expected_context_generation: Any = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any] | None:
+    """Judge a ``/steer`` against the Session as it stands right now.
+
+    Returns the receipt of the Run this ``Idempotency-Key`` already admitted,
+    or ``None`` when this request still owns admission.  A stale context
+    generation is refused with ``SessionConflict``.  Both the local command
+    path and the Function Worker path judge with this one rule, so the answer
+    never depends on which process happens to hold the command lock.
+    """
+
+    from orchestrator.session_store import SessionConflict
+
+    current = store.get_session(session_id, owner_id=owner_id, include_deleted=False)
+    if expected_context_generation is not None and int(
+        expected_context_generation
+    ) != int(current.get("context_generation") or 1):
+        raise SessionConflict("session_context_generation_changed")
+    key = str(idempotency_key or "").strip()
+    if not key:
+        return None
+    existing = store.find_run_by_idempotency(
+        session_id=session_id,
+        owner_id=owner_id,
+        idempotency_key=key,
+    )
+    if existing is None:
+        return None
+    return {
+        "run_id": existing["run_id"],
+        "message_id": existing["user_message_id"],
+        "request_id": existing["request_id"],
+        "state": existing["state"],
+    }
+
+
 __all__ = [
     "MAX_STEER_COMMAND_CHARS",
     "MAX_STEER_DIRECTION_CHARS",
     "SteerCommandContractError",
+    "admit_session_steer",
     "is_steer_command_line",
     "normalize_steer_arguments",
     "parse_steer_command_arguments",

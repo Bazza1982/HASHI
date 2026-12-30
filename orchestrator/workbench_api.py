@@ -46,6 +46,7 @@ from orchestrator.admin_local_testing import (
 )
 from orchestrator.steer_command_contract import (
     SteerCommandContractError,
+    admit_session_steer,
     is_steer_command_line,
     normalize_steer_arguments,
 )
@@ -10775,50 +10776,62 @@ class WorkbenchApiServer:
             snapshot taken when it arrived.
             """
 
-            current = self.session_store.get_session(
-                session_id, owner_id=owner, include_deleted=False
-            )
-            if expected_context_generation is not None and int(
-                expected_context_generation
-            ) != int(current.get("context_generation") or 1):
-                raise SessionConflict("session_context_generation_changed")
-            if not idempotency_key:
-                return None
-            existing = self.session_store.find_run_by_idempotency(
+            return admit_session_steer(
+                self.session_store,
                 session_id=session_id,
                 owner_id=owner,
-                idempotency_key=str(idempotency_key),
+                expected_context_generation=expected_context_generation,
+                idempotency_key=idempotency_key,
             )
-            if existing is None:
-                return None
-            return {
-                "run_id": existing["run_id"],
-                "message_id": existing["user_message_id"],
-                "request_id": existing["request_id"],
-                "state": existing["state"],
-            }
 
         replay = admitted_run()
         if replay is not None:
             return {"session_id": session_id, **replay}
         tui = surface == "tui"
-        slash_result = await try_execute_slash_command_text(
-            runtime,
-            text,
-            source_channel="tui_session_command" if tui else "session_api_command",
-            session_metadata={
-                "session_id": session_id,
-                "owner_id": owner,
-                # The command surface is the Session API connector, exactly as
-                # for a text-only Session command invocation.
-                "connector_id": "tui" if tui else "session_api",
-                "session_surface": "tui" if tui else "session-api",
-                "session_channel_key": client_id,
-                "_hashi_command_media": self._steer_command_media(canonical_content),
-                "_hashi_command_idempotency_key": str(idempotency_key),
-            },
-            admission_guard=admitted_run,
-        )
+        try:
+            slash_result = await try_execute_slash_command_text(
+                runtime,
+                text,
+                source_channel="tui_session_command" if tui else "session_api_command",
+                session_metadata={
+                    "session_id": session_id,
+                    "owner_id": owner,
+                    # The command surface is the Session API connector, exactly as
+                    # for a text-only Session command invocation.
+                    "connector_id": "tui" if tui else "session_api",
+                    "session_surface": "tui" if tui else "session-api",
+                    "session_channel_key": client_id,
+                    "_hashi_command_media": self._steer_command_media(
+                        canonical_content
+                    ),
+                    "_hashi_command_idempotency_key": str(idempotency_key),
+                    # A Function Worker owns the command lock, so the admission
+                    # facts travel with the command and are judged again there.
+                    "_hashi_expected_context_generation": (
+                        expected_context_generation
+                    ),
+                },
+                admission_guard=admitted_run,
+            )
+        except Exception as exc:
+            # A Worker judges the same admission under its own command lock;
+            # its typed refusal must reach the caller as the Session conflict
+            # it is, not as an unrelated server failure.
+            from orchestrator.function_worker_protocol import (
+                FunctionWorkerRemoteError,
+            )
+
+            remote = (
+                exc.error
+                if isinstance(exc, FunctionWorkerRemoteError)
+                and isinstance(exc.error, Mapping)
+                else {}
+            )
+            if remote.get("type") == "SessionConflict":
+                raise SessionConflict(
+                    str(remote.get("message") or "session_conflict")
+                ) from exc
+            raise
         if slash_result is None:
             raise SteerCommandContractError(
                 "steer_unavailable", "steer command is unavailable", status=400
