@@ -10764,34 +10764,50 @@ class WorkbenchApiServer:
         interrupting the active turn a second time.
         """
 
-        if expected_context_generation is not None and int(
-            expected_context_generation
-        ) != int(session.get("context_generation") or 1):
-            raise SessionConflict("session_context_generation_changed")
-        existing = (
-            self.session_store.find_run_by_idempotency(
-                session_id=session["session_id"],
+        session_id = session["session_id"]
+
+        def admitted_run() -> dict[str, Any] | None:
+            """Judge this request against the Session as it stands right now.
+
+            Read fresh, so the same check can run again once the command owns
+            its lock: a generation switch or a concurrent retry that landed
+            while this request waited is what decides the request, not the
+            snapshot taken when it arrived.
+            """
+
+            current = self.session_store.get_session(
+                session_id, owner_id=owner, include_deleted=False
+            )
+            if expected_context_generation is not None and int(
+                expected_context_generation
+            ) != int(current.get("context_generation") or 1):
+                raise SessionConflict("session_context_generation_changed")
+            if not idempotency_key:
+                return None
+            existing = self.session_store.find_run_by_idempotency(
+                session_id=session_id,
                 owner_id=owner,
                 idempotency_key=str(idempotency_key),
             )
-            if idempotency_key
-            else None
-        )
-        if existing is not None:
+            if existing is None:
+                return None
             return {
-                "session_id": session["session_id"],
                 "run_id": existing["run_id"],
                 "message_id": existing["user_message_id"],
                 "request_id": existing["request_id"],
                 "state": existing["state"],
             }
+
+        replay = admitted_run()
+        if replay is not None:
+            return {"session_id": session_id, **replay}
         tui = surface == "tui"
         slash_result = await try_execute_slash_command_text(
             runtime,
             text,
             source_channel="tui_session_command" if tui else "session_api_command",
             session_metadata={
-                "session_id": session["session_id"],
+                "session_id": session_id,
                 "owner_id": owner,
                 # The command surface is the Session API connector, exactly as
                 # for a text-only Session command invocation.
@@ -10801,6 +10817,7 @@ class WorkbenchApiServer:
                 "_hashi_command_media": self._steer_command_media(canonical_content),
                 "_hashi_command_idempotency_key": str(idempotency_key),
             },
+            admission_guard=admitted_run,
         )
         if slash_result is None:
             raise SteerCommandContractError(

@@ -1,6 +1,7 @@
 """``/steer`` carries any sentence AND its attachments into the steered turn."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -889,3 +890,110 @@ async def test_api_chat_text_only_steer_oversize_is_413(tmp_path):
     assert payload["ok"] is False
     assert payload["error_code"] == "steer_direction_too_large"
     assert enqueued == []
+
+
+@pytest.mark.asyncio
+async def test_overlapping_steer_retries_admit_one_run_behind_the_command_lock(
+    tmp_path, monkeypatch
+):
+    server, runtime, steered = _session_steer_runtime(tmp_path)
+    session_id, attachment_id = await _session_with_a_committed_screenshot(server)
+    runtime.current_request_meta = {
+        "request_id": "req-active",
+        "session_id": session_id,
+        "prompt": "original task",
+    }
+    events = _record_steer_interrupts(monkeypatch)
+    in_interrupt = asyncio.Event()
+    release_interrupt = asyncio.Event()
+
+    async def interrupt_holding_the_lock(runtime_, *, reason):
+        events.append(f"interrupt:{reason}")
+        in_interrupt.set()
+        await release_interrupt.wait()
+        return reason
+
+    monkeypatch.setattr(
+        runtime_control, "_interrupt_active_backend", interrupt_holding_the_lock
+    )
+
+    first = asyncio.create_task(
+        server.handle_v1_session_runs_create(
+            _session_steer_run_request(
+                session_id, "/steer focus on the header", attachment_id
+            )
+        )
+    )
+    await asyncio.wait_for(in_interrupt.wait(), timeout=5)
+    # The retry carries the same Idempotency-Key and passes the admission check
+    # before the lock (no Run exists yet), then waits for the command lock.
+    retry = asyncio.create_task(
+        server.handle_v1_session_runs_create(
+            _session_steer_run_request(
+                session_id, "/steer focus on the header", attachment_id
+            )
+        )
+    )
+    await asyncio.sleep(0.1)
+    assert not retry.done()
+    release_interrupt.set()
+    first_response, retry_response = await asyncio.gather(first, retry)
+    first_payload = json.loads(first_response.text)
+    retry_payload = json.loads(retry_response.text)
+
+    assert first_response.status == 202, first_payload
+    assert retry_response.status == 202, retry_payload
+    assert retry_payload["run_id"] == first_payload["run_id"]
+    assert retry_payload["request_id"] == first_payload["request_id"]
+    # Re-checked under the command lock: the retry replays the Run the first
+    # request admitted instead of interrupting and queueing a second time.
+    assert events.count("interrupt:STEERED") == 1
+    assert len(steered) == 1
+    assert (
+        len(server.session_store.recent_session_runs(session_id, owner_id="user:7"))
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_steer_waiting_for_the_command_lock_refuses_a_new_generation(
+    tmp_path, monkeypatch
+):
+    server, runtime, steered = _session_steer_runtime(tmp_path)
+    session_id, attachment_id = await _session_with_a_committed_screenshot(server)
+    runtime.current_request_meta = {
+        "request_id": "req-active",
+        "session_id": session_id,
+        "prompt": "original task",
+    }
+    events = _record_steer_interrupts(monkeypatch)
+    # Another command owns the lock while this request arrives in generation 1.
+    lock = asyncio.Lock()
+    await lock.acquire()
+    runtime._local_admin_lock = lock
+    pending = asyncio.create_task(
+        server.handle_v1_session_runs_create(
+            _session_steer_run_request(
+                session_id,
+                "/steer focus on the header",
+                attachment_id,
+                context_generation=1,
+            )
+        )
+    )
+    await asyncio.sleep(0.1)
+    assert not pending.done()
+    # The Session moves to its next generation while the request waits.
+    server.session_store.start_fresh_generation(session_id, reason="test")
+    lock.release()
+    response = await pending
+    payload = json.loads(response.text)
+
+    assert response.status == 409, payload
+    assert payload["ok"] is False
+    assert payload["error"] == "session_context_generation_changed"
+    assert events == []
+    assert steered == []
+    assert (
+        server.session_store.recent_session_runs(session_id, owner_id="user:7") == []
+    )

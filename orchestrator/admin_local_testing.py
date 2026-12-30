@@ -508,6 +508,7 @@ async def try_execute_slash_command_text(
     source_channel: str = "api_chat",
     chat_id: int | str | None = None,
     session_metadata: Mapping[str, Any] | None = None,
+    admission_guard: Any | None = None,
 ) -> dict[str, Any] | None:
     from orchestrator.agent_presence_controls import try_dispatch as dispatch_ap_controls
     controls = await dispatch_ap_controls(runtime, text, source_channel=source_channel)
@@ -593,6 +594,7 @@ async def try_execute_slash_command_text(
         chat_id=chat_id,
         source_channel=source_channel,
         session_metadata=session_metadata,
+        admission_guard=admission_guard,
     )
 
 
@@ -731,6 +733,7 @@ async def execute_local_command(
     session_metadata: Mapping[str, Any] | None = None,
     *,
     capture_store: Any | None = None,
+    admission_guard: Any | None = None,
 ) -> dict[str, Any]:
     session_metadata = _trusted_command_session_metadata(session_metadata)
     command_name, args = _split_command(command_line)
@@ -902,6 +905,24 @@ async def execute_local_command(
             setattr(runtime, "_local_admin_lock", lock)
 
         async with lock:
+            if admission_guard is not None:
+                # The caller checked admission before this command owned the
+                # lock.  A concurrent retry or a generation switch may have
+                # won while the request waited, so the check runs again here,
+                # before the handler can interrupt or queue anything.
+                try:
+                    admitted = admission_guard()
+                except Exception as error:
+                    session.fail(error)
+                    raise
+                if admitted is not None:
+                    return {
+                        "ok": True,
+                        "command": command_name,
+                        "args": args,
+                        "messages": store.messages,
+                        "result": _json_safe(admitted),
+                    }
             original_send_text = getattr(runtime, "_send_text", None)
             if original_send_text is not None:
                 runtime._send_text = publishing_capture.capture_send

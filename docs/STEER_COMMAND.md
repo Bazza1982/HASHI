@@ -284,3 +284,9 @@ delivered unchanged without a mid-task wrapper.
   continuation is queued under the caller's key so a retry resolves to it.
   Focused offline tests cover the retried key, the previous generation, and the
   unconfirmed transfer.
+- Correction (review round 3): those two checks are judged again inside the
+  command lock, before the handler can interrupt or queue anything. The Session
+  is re-read there, so a same-key retry that overlapped the first request
+  replays the one Run it admitted instead of interrupting twice, and a
+  generation switch that landed while the request waited for the lock is still
+  a 409. Focused offline tests cover both overlaps.
