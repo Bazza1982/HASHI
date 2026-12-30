@@ -248,6 +248,209 @@ def extract_steer_direction(update: Any, context: Any) -> str:
     return " ".join(str(a) for a in args if str(a).strip()).strip()
 
 
+def _steer_media_items(update: Any, context: Any) -> list[dict[str, Any]]:
+    """Read upload descriptors carried by the Workbench /steer command."""
+    for candidate in (
+        getattr(context, "steer_media", None),
+        getattr(update, "_hashi_command_media", None),
+    ):
+        if not isinstance(candidate, (list, tuple)):
+            continue
+        items: list[dict[str, Any]] = []
+        for entry in candidate:
+            if not isinstance(entry, dict):
+                continue
+            local_path = str(entry.get("local_path") or "").strip()
+            # The Session API hands over attachments it has already committed,
+            # so an entry may name its attachment instead of a local file.
+            attachment_id = str(entry.get("attachment_id") or "").strip()
+            if not local_path and not attachment_id:
+                continue
+            items.append(
+                {
+                    "local_path": local_path,
+                    "attachment_id": attachment_id,
+                    "media_kind": (
+                        str(entry.get("media_kind") or "document").strip().casefold()
+                        or "document"
+                    ),
+                    "filename": str(
+                        entry.get("filename")
+                        or (Path(local_path).name if local_path else "")
+                        or "attachment"
+                    ),
+                    "mime_type": str(
+                        entry.get("mime_type") or entry.get("content_type") or ""
+                    ),
+                }
+            )
+        if items:
+            return items
+    return []
+
+
+def _compose_steer_direction(
+    direction: str, media_items: list[dict[str, Any]]
+) -> str:
+    """Keep the user's sentence and the attachment instructions together."""
+    if not media_items:
+        return direction
+    from orchestrator import runtime_media
+
+    prompts: list[str] = []
+    for index, item in enumerate(media_items):
+        prompt_text, _summary = runtime_media.build_media_prompt(
+            str(item.get("media_kind") or "document"),
+            str(item.get("filename") or "attachment"),
+            caption=direction if index == 0 else "",
+        )
+        prompts.append(
+            prompt_text.replace("{local_path}", str(item.get("local_path") or ""))
+        )
+    return "\n\n".join(part for part in prompts if part).strip()
+
+
+async def _prepare_command_media(
+    runtime: Any,
+    *,
+    chat_id: Any,
+    prompt: str,
+    source: str,
+    request_metadata: dict[str, Any],
+    media_items: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any], dict[str, Any] | None, tuple[str, ...]]:
+    """Bind /steer attachments to the new request through the media store."""
+    from orchestrator.multimodal_contract import (
+        attachment_manifest,
+        canonical_request_content,
+    )
+    from orchestrator.runtime_media import _single_attachment_request
+
+    store = getattr(runtime, "session_store", None)
+    session_id = str(request_metadata.get("session_id") or "").strip()
+    owner_id = str(request_metadata.get("owner_id") or "").strip()
+    local_items: list[dict[str, Any]] = []
+    committed_items: list[dict[str, Any]] = []
+    for item in media_items:
+        if (
+            str(item.get("attachment_id") or "").strip()
+            and store is not None
+            and session_id
+            and owner_id
+        ):
+            # The authenticated Session API already committed these bytes: the
+            # steered turn references them instead of writing a second copy.
+            committed_items.append(item)
+        else:
+            local_items.append(item)
+
+    parts: list[dict[str, Any]] = []
+    next_index = 1
+    if str(prompt or "").strip():
+        parts.append({"type": "text", "item_index": next_index, "text": str(prompt)})
+        next_index += 1
+    for item in local_items:
+        local_path = Path(str(item.get("local_path") or ""))
+        if not local_path.is_file():
+            continue
+        content, _manifest = _single_attachment_request(
+            "",
+            media_kind=str(item.get("media_kind") or "document"),
+            filename=str(item.get("filename") or local_path.name or "attachment"),
+            local_path=local_path,
+            transport={
+                "mime_type": str(item.get("mime_type") or ""),
+                "caption": "",
+            },
+        )
+        for part in content["parts"]:
+            normalized = dict(part)
+            normalized["item_index"] = next_index
+            next_index += 1
+            parts.append(normalized)
+    staged: tuple[str, ...] = ()
+    request_content: dict[str, Any] | None = None
+    if any(part.get("type") == "media" for part in parts):
+        request_content = canonical_request_content(parts)
+        from orchestrator.telegram_media_admission import admit_session_media
+
+        prompt, request_content, request_metadata, staged = await asyncio.to_thread(
+            admit_session_media,
+            runtime,
+            source=source,
+            chat_id=chat_id,
+            prompt=prompt,
+            request_content=request_content,
+            request_metadata=dict(request_metadata),
+            idempotency_key=None,
+        )
+        parts = [dict(part) for part in request_content["parts"]]
+        next_index = (
+            max((int(part.get("item_index") or 0) for part in parts), default=0) + 1
+        )
+        request_metadata = dict(request_metadata)
+    if not committed_items:
+        return prompt, request_metadata, request_content, tuple(staged)
+
+    for item in committed_items:
+        canonical = store.attachment_canonical_part(
+            session_id=session_id,
+            owner_id=owner_id,
+            attachment_id=str(item["attachment_id"]).strip(),
+            item_index=next_index,
+        )
+        media_kind = str(item.get("media_kind") or "").strip().casefold()
+        if media_kind:
+            canonical["kind"] = media_kind
+        parts.append(canonical)
+        next_index += 1
+    request_content = canonical_request_content(parts)
+    request_metadata = dict(request_metadata)
+    request_metadata["canonical_content_version"] = request_content["version"]
+    request_metadata["attachment_manifest"] = [
+        dict(item) for item in attachment_manifest(request_content)
+    ]
+    request_metadata["session_message_content"] = [
+        {"type": "text", "text": part["text"]}
+        if part["type"] == "text"
+        else {
+            "type": "attachment",
+            "attachment_id": part["attachment_id"],
+            "caption": str(part.get("caption") or ""),
+            **(
+                {"semantic_role": part["semantic_role"]}
+                if part.get("semantic_role")
+                else {}
+            ),
+        }
+        for part in request_content["parts"]
+    ]
+    return prompt, request_metadata, request_content, tuple(staged)
+
+
+async def _discard_staged_command_media(
+    runtime: Any,
+    request_metadata: dict[str, Any],
+    attachment_ids: tuple[str, ...],
+) -> None:
+    if not attachment_ids:
+        return
+    store = getattr(runtime, "session_store", None)
+    session_id = str(request_metadata.get("session_id") or "")
+    owner_id = str(request_metadata.get("owner_id") or "")
+    if store is None or not session_id or not owner_id:
+        return
+    try:
+        await asyncio.to_thread(
+            store.discard_unbound_attachments,
+            session_id=session_id,
+            owner_id=owner_id,
+            attachment_ids=attachment_ids,
+        )
+    except Exception:
+        pass
+
+
 def build_steer_prompt(*, direction: str, original_prompt: str = "", backend: str = "") -> str:
     """Compose a mid-task course-correction prompt that keeps progress/artefacts."""
     direction = str(direction or "").strip()
@@ -629,9 +832,11 @@ async def _enqueue_command_request(
     summary: str,
     request_metadata_updates: dict[str, Any] | None = None,
     continuation_parent_meta: dict[str, Any] | None = None,
+    media_items: list[dict[str, Any]] | None = None,
     **options: Any,
 ) -> Any:
     route = _command_request_route(runtime, update)
+    merged_request_metadata: dict[str, Any] | None = None
     if route is not None:
         from orchestrator.frontend_delivery import (
             RUN_DELIVERY_ROUTE_METADATA_KEY,
@@ -662,21 +867,52 @@ async def _enqueue_command_request(
                     chat_id = candidate_chat_id
         merged_request_metadata = dict(request_metadata)
         merged_request_metadata.update(dict(request_metadata_updates or {}))
-        options.setdefault("request_metadata", merged_request_metadata)
         options.setdefault("deliver_to_telegram", deliver_to_telegram)
     else:
         chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
         if request_metadata_updates:
-            options.setdefault(
-                "request_metadata", dict(request_metadata_updates)
-            )
-    return await runtime.enqueue_request(
-        chat_id,
-        prompt,
-        source,
-        summary,
-        **options,
-    )
+            merged_request_metadata = dict(request_metadata_updates)
+
+    staged_attachment_ids: tuple[str, ...] = ()
+    if media_items:
+        if merged_request_metadata is None:
+            merged_request_metadata = {}
+        (
+            prompt,
+            merged_request_metadata,
+            request_content,
+            staged_attachment_ids,
+        ) = await _prepare_command_media(
+            runtime,
+            chat_id=chat_id,
+            prompt=prompt,
+            source=source,
+            request_metadata=merged_request_metadata,
+            media_items=media_items,
+        )
+        if request_content is not None:
+            options["request_content"] = request_content
+    if merged_request_metadata is not None:
+        options["request_metadata"] = merged_request_metadata
+
+    try:
+        request_id = await runtime.enqueue_request(
+            chat_id,
+            prompt,
+            source,
+            summary,
+            **options,
+        )
+    except BaseException:
+        await _discard_staged_command_media(
+            runtime, merged_request_metadata or {}, staged_attachment_ids
+        )
+        raise
+    if not request_id and staged_attachment_ids:
+        await _discard_staged_command_media(
+            runtime, merged_request_metadata or {}, staged_attachment_ids
+        )
+    return request_id
 
 
 async def _notify_interrupted(
@@ -1148,6 +1384,20 @@ async def cmd_steer(
 
     focus_mode = command_name == "focus"
     direction = _FOCUS_DIRECTION if focus_mode else extract_steer_direction(update, context)
+    media_items = [] if focus_mode else _steer_media_items(update, context)
+    if media_items:
+        direction = _compose_steer_direction(direction, media_items)
+    # A frontend command owns the Idempotency-Key of the Run it queues, so
+    # resending that command resolves to the same Run instead of steering twice.
+    command_idempotency_key = (
+        str(getattr(update, "_hashi_command_idempotency_key", "") or "").strip()
+        or None
+    )
+    enqueue_key_options = (
+        {"idempotency_key": command_idempotency_key}
+        if command_idempotency_key
+        else {}
+    )
     if not direction:
         await _reply(
             runtime,
@@ -1243,6 +1493,8 @@ async def cmd_steer(
             direction,
             "text",
             direction[:80],
+            media_items=media_items or None,
+            **enqueue_key_options,
         )
         request_id_str = str(request_id or "").strip() or None
         if not request_id_str:
@@ -1337,7 +1589,9 @@ async def cmd_steer(
         }
 
     native_evidence = None
-    if not focus_mode:
+    if not focus_mode and not media_items:
+        # Native turn/steer only carries text; attachments need the interrupt
+        # path so they can be admitted into the new turn.
         native_evidence = await _native_steer_active(
             runtime,
             direction,
@@ -1490,6 +1744,8 @@ async def cmd_steer(
         "focus" if focus_mode else "steer",
         summary,
         continuation_parent_meta=active_meta,
+        media_items=media_items or None,
+        **enqueue_key_options,
         request_metadata_updates={
             **({"parent_run_id": active_run_id} if active_run_id else {}),
             "steer_parent_request_id": active_request_id,

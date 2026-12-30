@@ -29,6 +29,32 @@ Native steer is used only when the Codex adapter can prove that a real App Serve
 Turn is still active. An absent, stale, rejected, or timed-out native operation
 falls back to the durable successor path.
 
+## Body and attachments
+
+`/steer` is one opaque sentence, never a word list. The whole body travels as a
+single argument, so its length, punctuation, newlines and spacing do not depend
+on the tokenized-command ceilings (64 arguments, 4096 characters per argument)
+or on the 16384-character command-line default. Its own direction ceiling is
+65536 characters; an oversized or control-character body is a typed rejection
+(413/400), never an unknown execution outcome.
+
+`/steer` accepts screenshot and file attachments through the same Workbench
+`/api/chat` upload entry as an ordinary message: `/steer <direction>` plus a
+screenshot and a bare `/steer` plus a screenshot both stay the command. The
+uploads are admitted into the Session attachment store and carried by the new
+Turn; the direction sentence becomes the first attachment's caption. Native
+`turn/steer` carries text only, so an attachment always uses the interrupt and
+linked-successor path. A bare `/steer` with an attachment is not a usage error.
+
+The authenticated Session API is the inbound path the Workbench actually uses
+for messages that carry files. A `/api/v1/sessions/{id}/runs` request whose
+content holds `/steer` or `/steer <direction>` plus committed attachments runs
+the same command: the new Turn keeps the very attachments the Session has
+already committed, and the usual acceptance receipt reports the new Run. A
+rejected body (413 oversized, 400 control characters) is reported as itself on
+the `/api/chat` entries and the Session API entry alike, and an upload staged
+for a rejected command is removed instead of being left behind.
+
 ## Codex App Server mapping
 
 The adapter sends the documented App Server operation:
@@ -115,8 +141,8 @@ shows the Old Run, New Run, and continuation evidence reference. A reconstructed
 steer acknowledgement shows the distinct old and new Run identities and the
 evidence linking them.
 
-An empty `/steer` shows usage. When idle, the direction is delivered unchanged
-without a mid-task wrapper.
+An empty `/steer` without attachments shows usage. When idle, the direction is
+delivered unchanged without a mid-task wrapper.
 
 ## Implementation map
 
@@ -128,7 +154,8 @@ without a mid-task wrapper.
 | HERV3 private checkpoint and successor handoff | `orchestrator/her_v2/session_store.py`, `adapters/her_v2.py` |
 | Provider boundary capture and replay | `adapters/openrouter_api.py`, `adapters/her_v2_provider.py` |
 | Frontend command binding | `orchestrator/runtime_command_binding.py` |
-| Tests | `tests/test_steer_command.py`, `tests/test_codex_api_tool_bridge.py`, HERV3 Provider/control tests |
+| Opaque body contract | `orchestrator/steer_command_contract.py` |
+| Tests | `tests/test_steer_body_and_attachments.py`, `tests/test_codex_api_tool_bridge.py`, HERV3 Provider/control tests |
 
 ## Acceptance
 
@@ -223,3 +250,52 @@ without a mid-task wrapper.
   conditional skip.
 - Runtime adoption and live frontend acceptance remain separate from this
   source/offline correction and are not claimed here.
+
+## 2026-12-30 body and attachment contract
+
+- Approval: the owner required that `/steer` mean nothing more than steering,
+  independent of body length, and that it carry attachments such as
+  screenshots; Workbench PR #103 already removed the frontend ceiling and sends
+  `/steer` through the `/api/chat` multipart path.
+- Implementation: `/steer` is parsed as one opaque argument with a 65536
+  character direction ceiling and typed rejections; the 64-argument and
+  4096-character command-argument ceilings no longer apply to it. The
+  `/api/chat` multipart and JSON attachment entries route a `/steer` command
+  with uploads to the command instead of a media caption. `cmd_steer` admits
+  those uploads into the Session attachment store and carries them into the new
+  Turn; native `turn/steer` is skipped when an attachment is present.
+- Verification: focused offline tests cover long bodies, typed rejections,
+  sentence plus screenshot, bare `/steer` plus screenshot, the busy interrupt
+  path, and both `/api/chat` upload entries. Runtime adoption and external
+  frontend acceptance are not claimed here.
+- Correction (review round 1): the Workbench sends a message with files through
+  the authenticated Session API (`/api/v1/sessions/{id}/runs`), not `/api/chat`,
+  so the command now also runs there, reusing the attachments that Session has
+  already committed. Oversized and control-character bodies coming through
+  `/api/chat` are typed 413/400 responses instead of a server error, and a
+  rejected command no longer leaves its upload behind. Focused offline tests
+  cover both Session API variants (bare and with a sentence), the busy
+  interrupt through that entry, and the typed rejections with upload cleanup.
+- Correction (review round 2): that Session API `/steer` sits behind the same
+  admission protection as an ordinary message before anything is interrupted.
+  The transfer fence is read first (an unconfirmed transfer is a 409), then a
+  stale `session_context_generation` is a 409, and an `Idempotency-Key` that
+  already admitted a Run returns that Run instead of steering twice; the steer
+  continuation is queued under the caller's key so a retry resolves to it.
+  Focused offline tests cover the retried key, the previous generation, and the
+  unconfirmed transfer.
+- Correction (review round 3): those two checks are judged again inside the
+  command lock, before the handler can interrupt or queue anything. The Session
+  is re-read there, so a same-key retry that overlapped the first request
+  replays the one Run it admitted instead of interrupting twice, and a
+  generation switch that landed while the request waited for the lock is still
+  a 409. Focused offline tests cover both overlaps.
+- Correction (review round 4): when the Agent runs in a Function Worker the
+  command lock lives in the Worker, so the Workbench's own re-check cannot run
+  under it. The admission facts (`_hashi_expected_context_generation` and the
+  `Idempotency-Key` besides the Session id and owner) now travel in the
+  command's Session metadata, and the Worker judges them again with the same
+  `admit_session_steer` rule once it owns the lock; its `SessionConflict`
+  crosses the RPC as the 409 it is. Focused offline tests cover the same-key
+  retry and the generation switch across a real `AgentRuntimeHandle` and
+  `FunctionWorkerHost`.

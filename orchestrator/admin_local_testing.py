@@ -36,6 +36,11 @@ from orchestrator.slash_command_audit import (
     parse_slash_command_text,
     resolve_handler_kind,
 )
+from orchestrator.steer_command_contract import (
+    SteerCommandContractError,
+    admit_session_steer,
+    normalize_steer_arguments,
+)
 from orchestrator.sys_command_contract import normalize_sys_arguments
 from orchestrator.sys_command_contract import SysCommandContractError
 
@@ -284,6 +289,17 @@ class _FakeUpdate:
         # Set only by the Backend API after strict owner/Agent authentication.
         self._hashi_forget_authenticated = metadata.get("_hashi_forget_authenticated") is True
         self._hashi_ephemeral_command_ui = metadata.get("_hashi_ephemeral_command_ui") is True
+        raw_media = metadata.get("_hashi_command_media")
+        self._hashi_command_media = (
+            [dict(item) for item in raw_media if isinstance(item, Mapping)]
+            if isinstance(raw_media, (list, tuple))
+            else []
+        )
+        # A frontend command that already owns an Idempotency-Key hands it to
+        # the request the command queues, so a retry resolves to that Run.
+        self._hashi_command_idempotency_key = (
+            str(metadata.get("_hashi_command_idempotency_key") or "").strip() or None
+        )
         # Local command projections have no Telegram update number.  Preserve
         # the typed frontend invocation identity so each command response gets
         # its own stable Session presentation idempotency key.
@@ -314,6 +330,43 @@ def _trusted_command_session_metadata(
         metadata["_hashi_owner_id"] = trusted_owner
         metadata["owner_id"] = trusted_owner
     return metadata
+
+
+def _proxied_command_admission_guard(runtime, session_metadata):
+    """Rebuild the caller's Session admission re-check on the Worker.
+
+    A Function Worker owns the command lock, so the generation and
+    Idempotency-Key facts the Session API judged before the RPC travel in the
+    Session metadata and are judged again here, under that lock.
+    """
+
+    metadata = session_metadata or {}
+    if (
+        "_hashi_expected_context_generation" not in metadata
+        and "_hashi_command_idempotency_key" not in metadata
+    ):
+        return None
+    session_id = str(metadata.get("session_id") or "").strip()
+    if not session_id:
+        return None
+    owner_id = str(
+        metadata.get("owner_id") or metadata.get("_hashi_owner_id") or ""
+    ).strip()
+    expected_generation = metadata.get("_hashi_expected_context_generation")
+    idempotency_key = str(metadata.get("_hashi_command_idempotency_key") or "")
+
+    def guard() -> dict[str, Any] | None:
+        from orchestrator import runtime_session
+
+        return admit_session_steer(
+            runtime_session.ensure_store(runtime),
+            session_id=session_id,
+            owner_id=owner_id,
+            expected_context_generation=expected_generation,
+            idempotency_key=idempotency_key,
+        )
+
+    return guard
 
 
 def _local_command_session_metadata(
@@ -356,6 +409,10 @@ def _format_slash_command_line(command_name: str, args: list[str]) -> str:
         if str(command_name).casefold() == "sys":
             canonical = normalize_sys_arguments(args)
             line += " " + " ".join(canonical)
+        elif str(command_name).casefold() == "steer":
+            canonical = normalize_steer_arguments(args)
+            if canonical:
+                line += " " + canonical[0]
         else:
             import shlex
 
@@ -489,6 +546,7 @@ async def try_execute_slash_command_text(
     source_channel: str = "api_chat",
     chat_id: int | str | None = None,
     session_metadata: Mapping[str, Any] | None = None,
+    admission_guard: Any | None = None,
 ) -> dict[str, Any] | None:
     from orchestrator.agent_presence_controls import try_dispatch as dispatch_ap_controls
     controls = await dispatch_ap_controls(runtime, text, source_channel=source_channel)
@@ -574,6 +632,7 @@ async def try_execute_slash_command_text(
         chat_id=chat_id,
         source_channel=source_channel,
         session_metadata=session_metadata,
+        admission_guard=admission_guard,
     )
 
 
@@ -712,6 +771,7 @@ async def execute_local_command(
     session_metadata: Mapping[str, Any] | None = None,
     *,
     capture_store: Any | None = None,
+    admission_guard: Any | None = None,
 ) -> dict[str, Any]:
     session_metadata = _trusted_command_session_metadata(session_metadata)
     command_name, args = _split_command(command_line)
@@ -794,7 +854,7 @@ async def execute_local_command(
                 "error_code": "connector_local_command",
                 "error": str(exc),
             }
-        except SysCommandContractError as exc:
+        except (SysCommandContractError, SteerCommandContractError) as exc:
             session.block(exc.error_code)
             return {
                 "ok": False,
@@ -874,14 +934,40 @@ async def execute_local_command(
             _hashi_reboot_operation_id=local_session_metadata.get(
                 "_hashi_reboot_operation_id"
             ),
+            steer_media=list(getattr(update, "_hashi_command_media", []) or []),
         )
 
         lock = getattr(runtime, "_local_admin_lock", None)
         if lock is None:
             lock = asyncio.Lock()
             setattr(runtime, "_local_admin_lock", lock)
+        if admission_guard is None:
+            # A proxied command carries its admission facts in the Session
+            # metadata; this process owns the command lock, so it judges them
+            # again here, exactly as the caller judged them before the RPC.
+            admission_guard = _proxied_command_admission_guard(
+                runtime, local_session_metadata
+            )
 
         async with lock:
+            if admission_guard is not None:
+                # The caller checked admission before this command owned the
+                # lock.  A concurrent retry or a generation switch may have
+                # won while the request waited, so the check runs again here,
+                # before the handler can interrupt or queue anything.
+                try:
+                    admitted = admission_guard()
+                except Exception as error:
+                    session.fail(error)
+                    raise
+                if admitted is not None:
+                    return {
+                        "ok": True,
+                        "command": command_name,
+                        "args": args,
+                        "messages": store.messages,
+                        "result": _json_safe(admitted),
+                    }
             original_send_text = getattr(runtime, "_send_text", None)
             if original_send_text is not None:
                 runtime._send_text = publishing_capture.capture_send

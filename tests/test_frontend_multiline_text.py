@@ -106,10 +106,17 @@ def test_non_text_arguments_and_routing_names_remain_single_line(command, args):
 
 
 def test_new_multiline_fields_keep_their_original_size_and_label_limits():
+    # /steer carries one opaque sentence: word counts and short-argument
+    # ceilings no longer apply, only its own direction ceiling.
+    assert normalize_frontend_operation(
+        {"kind": "command", "name": "steer", "arguments": ["x" * 4097]}
+    )["arguments"] == ["x" * 4097]
+    assert normalize_frontend_operation(
+        {"kind": "command", "name": "steer", "arguments": ["x"] * 65}
+    )["arguments"] == [" ".join(["x"] * 65)]
     for operation in [
         {"kind": "control", "action": "steer", "text": "x" * 65537},
-        {"kind": "command", "name": "steer", "arguments": ["x" * 4097]},
-        {"kind": "command", "name": "steer", "arguments": ["x"] * 65},
+        {"kind": "command", "name": "steer", "arguments": ["x" * 65537]},
     ]:
         with pytest.raises(ValueError):
             normalize_frontend_operation(operation)
