@@ -202,6 +202,17 @@ def _serving_rows(
     return rows
 
 
+def provider_declares_no_efforts(
+    engine: str, model: str, *, allowed_backends, provider_id: str = "",
+) -> bool:
+    """Only an explicit empty list on the serving Provider suppresses reasoning."""
+    rows = _serving_rows(
+        provider_backend_rows(allowed_backends), canonical_model_provider(engine),
+        provider_id=provider_id,
+    )
+    return any(configured_model_efforts(row, model) == [] for row in rows)
+
+
 def get_available_efforts(
     engine,
     model=None,

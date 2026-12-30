@@ -87,7 +87,7 @@ from orchestrator.multimodal_contract import (
     request_content_is_voice_origin,
     resolve_input_capability,
 )
-from orchestrator.runtime_effort_options import configured_model_efforts
+from orchestrator.runtime_effort_options import provider_declares_no_efforts
 
 HER_V2_DISPLAY_NAME = "HASHI Engine Runtime v2"
 HER_V2_VERSION = "2.0.0-alpha.1"
@@ -2161,10 +2161,9 @@ class HERv2Adapter(BaseBackend):
         direct_profile = turn_config.profile_for_route(Route.DIRECT)
         manager_config = getattr(self._backend_manager(), "config", None)
         allowed_backends = getattr(manager_config, "allowed_backends", ()) or ()
-        explicitly_without_reasoning = any(
-            row.get("engine") == direct_profile.engine
-            and configured_model_efforts(row, direct_profile.model) == []
-            for row in allowed_backends
+        explicitly_without_reasoning = provider_declares_no_efforts(
+            direct_profile.engine, direct_profile.model,
+            allowed_backends=allowed_backends, provider_id=direct_profile.provider_id or "",
         )
         if not explicitly_without_reasoning:
             # Zero remains the wire value for the user-facing `none` level.

@@ -10,6 +10,8 @@ backend configuration of the selected Provider.
 import unittest
 from collections.abc import Mapping
 
+import pytest
+
 from orchestrator import runtime_effort_options
 from orchestrator.endpoint_identity import endpoint_scope
 from orchestrator.runtime_effort_options import get_available_efforts
@@ -141,7 +143,7 @@ class ProviderSwitchEfforts(unittest.TestCase):
         self.assertNotEqual(endpoint_scope(URL_A), endpoint_scope(URL_B))
 
 
-def test_herv3_switch_uses_the_serving_adapter_profile_and_persists_a_valid_effort(tmp_path, monkeypatch):
+def _switched_hli_runtime(tmp_path, monkeypatch):
     from orchestrator.config import FlexibleAgentConfig, GlobalConfig
     from orchestrator.flexible_agent_runtime import FlexibleAgentRuntime
     from orchestrator.flexible_backend_manager import FlexibleBackendManager
@@ -175,12 +177,62 @@ def test_herv3_switch_uses_the_serving_adapter_profile_and_persists_a_valid_effo
     target = manager.prepare_her_v3_provider("compute-b")
     manager.apply_her_v3_target(target)
 
-    assert manager.get_her_v3_target().provider_id == "compute-b"
+    return runtime
+
+
+def test_herv3_switch_uses_the_serving_adapter_profile_and_persists_a_valid_effort(tmp_path, monkeypatch):
+    runtime = _switched_hli_runtime(tmp_path, monkeypatch)
+    manager = runtime.backend_manager
+    allowed = manager.config.allowed_backends
+    target = manager.get_her_v3_target()
+    assert target.provider_id == "compute-b"
     assert runtime._get_available_efforts_for("her-v2") == LADDER_B
     assert allowed[0]["effort"] in LADDER_B
     assert manager.state_store.read()["backend_efforts"]["her-v2"] == allowed[0]["effort"]
     adapter = manager.create_herv3_provider_backend("hli-api", MODEL, provider_id=target.provider_id)
     assert adapter._endpoint == URL_B
+
+
+@pytest.mark.parametrize("via_proxy", [False, True])
+def test_named_hli_warmup_follows_selection_and_skips_missing_endpoint(tmp_path, monkeypatch, via_proxy):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from orchestrator import local_model_warmup
+
+    runtime = _switched_hli_runtime(tmp_path, monkeypatch)
+    manager = runtime.backend_manager
+    proxy = SimpleNamespace(
+        global_config=manager.global_config,
+        metadata={"active_backend": "her-v3", "allowed_backends": [
+            {"engine": "her-v3", "provider": "hli", "provider_id": "compute-b", "model": MODEL},
+            {"engine": "hli-api", "base_url": URL_A, "model": MODEL},
+        ]},
+    )
+    calls = []
+
+    def capture(request, **kwargs):
+        calls.append(request.full_url)
+        return MagicMock()
+
+    monkeypatch.setattr(local_model_warmup.urllib.request, "urlopen", capture)
+    view = proxy if via_proxy else runtime
+    targets = local_model_warmup.collect_warmup_targets([view])
+    for target in targets:
+        local_model_warmup.warm_one(target)
+    assert calls == [URL_B]
+
+    providers = manager.global_config.her_providers["providers"]
+    providers["compute-b"].pop("hli_url")
+    assert local_model_warmup.collect_warmup_targets([view]) == []
+    providers["compute-b"]["base_url"] = "https://compute-b.lan/v1"
+    if not via_proxy:
+        monkeypatch.setattr(manager.config, "extra", {"hli_url": URL_A})
+        assert local_model_warmup.collect_warmup_targets([view]) == []
+        monkeypatch.setattr(manager.config, "extra", {})
+    assert local_model_warmup.collect_warmup_targets([view]) == targets
+    del providers["compute-b"]
+    assert local_model_warmup.collect_warmup_targets([view]) == []
 
 
 def test_unprobed_twin_does_not_inherit_the_only_discovered_ladder(monkeypatch):

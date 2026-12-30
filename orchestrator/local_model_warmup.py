@@ -146,6 +146,34 @@ def _agent_backends(runtime: Any) -> list[Any]:
     return entries if isinstance(entries, list) else []
 
 
+def _named_hli_url(runtime: Any, provider_id: str, model: str) -> str:
+    """Use the selected Provider only. A Worker proxy has no adapter manager."""
+    from orchestrator.agent_creation import _provider_profiles
+    from orchestrator.endpoint_identity import chat_completions_url, endpoint_scope
+    from orchestrator.her_v2.v3_config import HERv3ModelTarget
+
+    manager = getattr(runtime, "backend_manager", None)
+    config = getattr(manager, "global_config", None) or getattr(runtime, "global_config", None)
+    profile = _provider_profiles(config).get(provider_id)
+    if not profile or profile.get("engine") != "hli-api" or profile.get("status") == "disabled":
+        return ""
+
+    try:
+        # Require an explicit address even if inference would use a default.
+        url = chat_completions_url(
+            profile.get("hli_url") or profile.get("chat_completions_url") or profile.get("base_url")
+        )
+        expected = endpoint_scope(url)
+        resolve = getattr(manager, "get_her_v3_hli_endpoint", None)
+        if callable(resolve):
+            target = HERv3ModelTarget("hli-api", model, provider_id=provider_id)
+            if resolve(target) != expected:
+                return ""  # Do not warm a conflicting inherited Agent address.
+        return _normalize_base_url(url)
+    except (TypeError, ValueError):
+        return ""
+
+
 def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
     """De-duplicated active local HLI targets from live Agents' configurations.
 
@@ -153,7 +181,8 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
     HERV3 using HLI (live target or legacy ``her-v2`` main), or when no
     ``active_backend`` is set and only HLI entries exist.  If an Agent's active
     backend is a remote engine (e.g. ``openrouter-api``), standby HLI entries
-    are never preloaded.  When a local HLI backend omits ``base_url``, it falls
+    are never preloaded. A named Provider requires its own endpoint.
+    When an unnamed local HLI backend omits ``base_url``, it falls
     back to the adapter default (``DEFAULT_HLI_BASE_URL``), and full
     ``.../chat/completions`` URLs are normalized so paths are never doubled.
     """
@@ -172,7 +201,7 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
 
         hli_base_url = ""
         hli_primary_model = ""
-        her_target: tuple[str, str] | None = None
+        her_target: tuple[str, str, str] | None = None
         for entry in entry_list:
             engine = str(entry.get("engine") or "").strip().casefold()
             raw_url = str(entry.get("base_url") or "").strip()
@@ -191,7 +220,14 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
                             hli_primary_model = model
                             break
             elif engine in {"her-v2", "her-v3"}:
-                if engine == "her-v3":
+                current = getattr(getattr(runtime, "backend_manager", None), "get_her_v3_target", None)
+                if active_backend in {"her-v2", "her-v3"} and callable(current):
+                    # A local runtime can have switched since the startup row was read.
+                    try:
+                        main = current().to_dict()
+                    except (TypeError, ValueError):
+                        continue
+                elif engine == "her-v3":
                     main = entry
                 else:
                     # Older Workers paired a public engine with a startup row.
@@ -202,40 +238,33 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
                     main = her_v2.get("main") if isinstance(her_v2, dict) else None
                 if not isinstance(main, dict):
                     continue
-                if str(main.get("provider") or "").strip().casefold() != "hli":
+                provider = str(main.get("provider") or main.get("engine") or "").strip().casefold()
+                if provider not in {"hli", "hli-api"}:
                     continue
                 model = _clean_model(main.get("model"))
+                provider_id = str(main.get("provider_id") or "").strip()
                 if model:
-                    her_target = (base_url, model)
+                    her_target = (base_url, model, provider_id)
 
-        if active_backend in {"her-v2", "her-v3"}:
-            if her_target is not None:
-                resolved_url = her_target[0] or hli_base_url or DEFAULT_HLI_BASE_URL
-                targets.setdefault(
-                    (resolved_url, her_target[1]),
-                    {"base_url": resolved_url, "model": her_target[1], "engine": "her-v2"},
-                )
-        elif active_backend == "hli-api":
-            if hli_primary_model:
-                resolved_url = hli_base_url or DEFAULT_HLI_BASE_URL
-                targets.setdefault(
-                    (resolved_url, hli_primary_model),
-                    {"base_url": resolved_url, "model": hli_primary_model, "engine": "hli-api"},
-                )
+        if active_backend != "hli-api" and her_target is not None:
+            url, model, provider_id = her_target
+            if provider_id:
+                resolved_url = _named_hli_url(runtime, provider_id, model)
+                if not resolved_url:
+                    continue
+            else:
+                resolved_url = url or hli_base_url or DEFAULT_HLI_BASE_URL
+            engine = "her-v2"
+        elif active_backend in {"", "hli-api"} and hli_primary_model:
+            resolved_url = hli_base_url or DEFAULT_HLI_BASE_URL
+            model = hli_primary_model
+            engine = "hli-api"
         else:
-            # No explicit active_backend declared on the runtime/metadata.
-            if her_target is not None:
-                resolved_url = her_target[0] or hli_base_url or DEFAULT_HLI_BASE_URL
-                targets.setdefault(
-                    (resolved_url, her_target[1]),
-                    {"base_url": resolved_url, "model": her_target[1], "engine": "her-v2"},
-                )
-            elif hli_primary_model:
-                resolved_url = hli_base_url or DEFAULT_HLI_BASE_URL
-                targets.setdefault(
-                    (resolved_url, hli_primary_model),
-                    {"base_url": resolved_url, "model": hli_primary_model, "engine": "hli-api"},
-                )
+            continue
+        targets.setdefault(
+            (resolved_url, model),
+            {"base_url": resolved_url, "model": model, "engine": engine},
+        )
     return [targets[key] for key in sorted(targets)]
 
 
