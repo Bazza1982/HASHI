@@ -87,6 +87,36 @@ def test_openai_compatible_payload_uses_provider_options_without_openrouter_fiel
     assert "X-Title" not in headers
 
 
+@pytest.mark.parametrize("selected,wire", [
+    ("off", "none"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh"),
+    ("enabled", None), ("default", None),
+])
+def test_explicit_openai_effort_translates_selection(tmp_path, selected, wire):
+    adapter = _adapter(
+        tmp_path, reasoning_style="openai_effort", provider_reasoning=selected,
+    )
+    payload = adapter._build_payload(
+        [{"role": "user", "content": "hello"}], use_streaming=True,
+    )
+    assert "reasoning" not in payload
+    if wire is None:
+        assert "reasoning_effort" not in payload
+    else:
+        assert payload["reasoning_effort"] == wire
+
+
+def test_compatible_effort_preserves_provider_overrides_and_opt_out(tmp_path):
+    settings = {"provider_reasoning": "high"}
+    for style in (None, "model_native", "none"):
+        adapter = _adapter(tmp_path, reasoning_style=style, **settings)
+        assert "reasoning_effort" not in adapter._build_payload([])
+    adapter = _adapter(
+        tmp_path, reasoning_style="openai_effort",
+        request_options={"reasoning_effort": "low"}, **settings,
+    )
+    assert adapter._build_payload([])["reasoning_effort"] == "low"
+
+
 @pytest.mark.asyncio
 async def test_openai_compatible_calls_configured_endpoint(tmp_path):
     adapter = _adapter(tmp_path)

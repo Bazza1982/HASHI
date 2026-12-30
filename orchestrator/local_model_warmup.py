@@ -150,8 +150,8 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
     """De-duplicated active local HLI targets from live Agents' configurations.
 
     Only warms an Agent whose currently active backend is ``hli-api`` or
-    ``her-v2`` with ``main.provider == "hli"`` (or when no explicit
-    ``active_backend`` is set and only HLI entries exist).  If an Agent's active
+    HERV3 using HLI (live target or legacy ``her-v2`` main), or when no
+    ``active_backend`` is set and only HLI entries exist.  If an Agent's active
     backend is a remote engine (e.g. ``openrouter-api``), standby HLI entries
     are never preloaded.  When a local HLI backend omits ``base_url``, it falls
     back to the adapter default (``DEFAULT_HLI_BASE_URL``), and full
@@ -167,7 +167,7 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
             continue
         entry_list = [e for e in entries if isinstance(e, dict)]
         active_backend = _active_backend_name(runtime)
-        if active_backend and active_backend not in {"hli-api", "her-v2"}:
+        if active_backend and active_backend not in {"hli-api", "her-v2", "her-v3"}:
             continue
 
         hli_base_url = ""
@@ -190,9 +190,16 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
                         if model:
                             hli_primary_model = model
                             break
-            elif engine == "her-v2":
-                her_v2 = entry.get("her_v2")
-                main = her_v2.get("main") if isinstance(her_v2, dict) else None
+            elif engine in {"her-v2", "her-v3"}:
+                if engine == "her-v3":
+                    main = entry
+                else:
+                    # Older Workers paired a public engine with a startup row.
+                    # That row cannot identify the currently selected Provider.
+                    if active_backend == "her-v3":
+                        continue
+                    her_v2 = entry.get("her_v2")
+                    main = her_v2.get("main") if isinstance(her_v2, dict) else None
                 if not isinstance(main, dict):
                     continue
                 if str(main.get("provider") or "").strip().casefold() != "hli":
@@ -201,7 +208,7 @@ def collect_warmup_targets(runtimes: Iterable[Any]) -> list[dict[str, str]]:
                 if model:
                     her_target = (base_url, model)
 
-        if active_backend == "her-v2":
+        if active_backend in {"her-v2", "her-v3"}:
             if her_target is not None:
                 resolved_url = her_target[0] or hli_base_url or DEFAULT_HLI_BASE_URL
                 targets.setdefault(

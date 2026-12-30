@@ -222,6 +222,24 @@ _HLI_BACKENDS = [
 ]
 
 
+def test_collect_targets_uses_live_herv3_provider_in_worker_metadata():
+    active = {"engine": "her-v3", "provider": "hli", "model": "live"}
+    runtime = SimpleNamespace(metadata={
+        "active_backend": "her-v3",
+        "allowed_backends": [
+            active,
+            {"engine": "hli-api", "base_url": "http://127.0.0.1:5555/v1", "model": "standby"},
+        ],
+    })
+    assert local_model_warmup.collect_warmup_targets([runtime]) == [
+        {"engine": "her-v2", "model": "live", "base_url": "http://127.0.0.1:5555/v1"}
+    ]
+    active["provider"] = "openai-compatible"
+    assert local_model_warmup.collect_warmup_targets([runtime]) == []
+    runtime.metadata["allowed_backends"] = list(_HLI_BACKENDS)
+    assert local_model_warmup.collect_warmup_targets([runtime]) == []
+
+
 def test_collect_targets_deduplicates_and_ignores_remote():
     runtime_a = SimpleNamespace(
         metadata={"allowed_backends": list(_HLI_BACKENDS)}
