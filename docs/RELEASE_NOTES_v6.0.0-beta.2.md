@@ -37,6 +37,11 @@ before use. Restoring just the old snapshot would lose new work. See
   outside this route. See [relay requirements](INTEGRATIONS.md#exchange-relay-for-workbench-connections).
   [#474](https://github.com/Bazza1982/HASHI/pull/474) ·
   [#475](https://github.com/Bazza1982/HASHI/pull/475)
+- **Workbench and HChat tasks.** The model now sees clearer guidance that
+  ordinary owner requests in Workbench and trusted internal HChat commands
+  can proceed without extra disclosure permissions. Empty permission fields
+  are omitted from the prompt. Stored message context stays intact.
+  [#479](https://github.com/Bazza1982/HASHI/pull/479)
 
 ## Installation and scope
 

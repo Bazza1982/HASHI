@@ -18,6 +18,8 @@ Core generation, functional generation, and maintenance revision.
 - Preserve quoted Windows launcher paths and the TUI's `BRIDGE_HOME`.
 - Keep eligible local device workers registered across DHCP changes.
 - Allow paired peers to relay bounded Workbench gateway requests over Exchange.
+- Clarify when Workbench and trusted HChat tasks need extra disclosure
+  permissions to reduce unnecessary refusals.
 
 [Beta 2 notes](docs/RELEASE_NOTES_v6.0.0-beta.2.md) · [Changes since v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/compare/v6.0.0-beta.1...main)
 
