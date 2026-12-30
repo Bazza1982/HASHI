@@ -153,7 +153,7 @@ def test_core_python_build_update_cannot_change_the_functions_policy_identity(tm
     policy_file.write_text(source, encoding="utf-8")
     core = load_runtime_policy(tmp_path, role=CORE_HOST_ROLE)
     functions = load_runtime_policy(tmp_path, role=FUNCTIONS_ROLE)
-    assert core.python_text == "3.12.14"
+    assert core.python_text == "3.12.17"
     assert core.portable_build_date == "20260401"
     assert functions.python_text == "3.12.16"
     assert functions.portable_build_date == "20261026"
