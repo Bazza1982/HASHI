@@ -67,10 +67,15 @@ class OpenAICompatibleAdapter(OpenRouterAdapter):
 
     def _build_payload(self, *args, **kwargs) -> dict:
         payload = super()._build_payload(*args, **kwargs)
-        # OpenRouter's `reasoning` envelope is aggregator-specific. Compatible
-        # services can opt into their own fields through request_options.
-        payload.pop("reasoning", None)
+        # Reuse the resolved effort without forwarding OpenRouter's envelope.
+        # Only explicitly opted-in Providers use the Chat Completions field.
+        reasoning = payload.pop("reasoning", None)
         extra = dict(getattr(self.config, "extra", None) or {})
+        if extra.get("reasoning_style") == "openai_effort" and reasoning:
+            if reasoning.get("enabled") is False:
+                payload["reasoning_effort"] = "none"
+            elif reasoning.get("effort"):
+                payload["reasoning_effort"] = reasoning["effort"]
         options = extra.get("request_options")
         if options is not None and not isinstance(options, Mapping):
             raise ValueError("openai-compatible-api request_options must be an object")

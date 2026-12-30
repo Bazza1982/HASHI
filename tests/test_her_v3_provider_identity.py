@@ -109,6 +109,71 @@ def _payload(raw: dict) -> dict:
     }
 
 
+@pytest.mark.asyncio
+async def test_nested_empty_efforts_clear_inherited_reasoning_on_model_switch(tmp_path, monkeypatch):
+    import json
+
+    import httpx
+
+    from adapters.her_v2 import HERv2Adapter
+
+    other = "plain-chat"
+    manager = _manager(tmp_path, main_provider_id="lab", providers={
+        "lab": {
+            "engine": ENGINE, "models": [MODEL, other],
+            "base_url": "https://lab.invalid/v1",
+            "reasoning_style": "openai_effort", "api_key_required": False,
+        },
+    })
+    row = manager.config.allowed_backends[0]
+    row["her_v2"]["provider_policies"] = [
+        {"engine": ENGINE, "provider_id": "twin", "model_efforts": {MODEL: []}},
+        {"engine": ENGINE, "provider_id": "lab",
+         "model_efforts": {MODEL: ["high"], other: []}},
+    ]
+    config = manager._build_adapter_config("her-v2", row)
+    config._hashi_runtime = SimpleNamespace(backend_manager=manager)
+    adapter = HERv2Adapter(config, manager.global_config)
+    manager.current_backend = adapter
+    requests = []
+
+    async def capture(client, request, **kwargs):
+        assert request.url.host == "lab.invalid"
+        body = json.loads(request.content)
+        requests.append(body)
+        if body.get("stream"):
+            return httpx.Response(
+                200, request=request, headers={"Content-Type": "text/event-stream"},
+                content=(
+                    b'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\n'
+                    b'data: [DONE]\n\n'
+                ),
+            )
+        return httpx.Response(200, request=request, json={
+            "choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+        })
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
+    assert await adapter.initialize()
+    try:
+        assert (await adapter.generate_response("Say OK", "first")).is_success
+        manager.apply_her_v3_target(manager.prepare_her_v3_model(other))
+        assert (await adapter.generate_response("Say OK", "second")).is_success
+        # An explicit wire override still belongs to the Provider.
+        manager.global_config.her_providers["providers"]["lab"]["request_options"] = {
+            "reasoning_effort": "low",
+        }
+        assert (await adapter.generate_response("Say OK", "override")).is_success
+    finally:
+        await adapter.shutdown()
+
+    assert [body["model"] for body in requests] == [MODEL, other, other]
+    assert requests[0]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in requests[1]
+    assert "reasoning" not in requests[1]
+    assert requests[2]["reasoning_effort"] == "low"
+
+
 def test_same_engine_providers_resolve_to_distinct_targets(tmp_path):
     manager = _manager(tmp_path)
 

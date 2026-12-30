@@ -918,13 +918,7 @@ class WorkerKernelFacade:
 
 
 def _json_safe_backends(config: Any) -> list[dict[str, Any]]:
-    """JSON-safe copy of the configured backends for instance services.
-
-    The public metadata catalogue rewrites her-v2 rows for display; this raw
-    view exists only so Core-side services (local model warm-up) can see the
-    configured hli ``base_url``/``model`` pairs.  Anything not JSON-safe is
-    dropped instead of breaking the metadata publication.
-    """
+    """JSON-safe fallback for runtimes without a public backend catalogue."""
 
     entries = getattr(config, "allowed_backends", None)
     if not isinstance(entries, (list, tuple)):
@@ -1570,12 +1564,12 @@ class FunctionWorkerHost:
                 "telegram_token_key": str(
                     getattr(runtime.config, "telegram_token_key", runtime.name)
                 ),
-                # Raw configured backends: the public catalogue above hides
-                # her-v2 provider details, but instance-wide services (local
-                # model warm-up) need the configured hli base_url/model pairs.
-                "allowed_backends": _json_safe_backends(runtime.config),
             }
         )
+        # The runtime projects the *live* selection, including a named Provider
+        # and its effort choices. Even an empty public list is authoritative.
+        if "allowed_backends" not in result:
+            result["allowed_backends"] = _json_safe_backends(runtime.config)
         return json_value(result)
 
     @staticmethod

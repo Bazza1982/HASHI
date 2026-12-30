@@ -388,6 +388,39 @@ async def _close_stack(stack, process_task: asyncio.Task | None = None) -> None:
 
 
 @pytest.mark.asyncio
+async def test_agent_list_preserves_live_provider_on_shared_adapter(tmp_path):
+    stack = await _build_stack(tmp_path, outcome="success")
+    try:
+        runtime = stack.runtime
+        runtime.config.active_backend = "her-v2"
+        runtime.config.allowed_backends = [{
+            "engine": "her-v2",
+            "her_v2": {"main": {"provider": "hli", "model": "startup-model"}},
+        }]
+        base = runtime.get_runtime_metadata()
+        assert stack.host.metadata()["allowed_backends"] == runtime.config.allowed_backends
+        runtime.get_runtime_metadata = lambda: {**base, "allowed_backends": []}
+        assert stack.host.metadata()["allowed_backends"] == []
+        for selected in ("relay", "lab"):
+            live = {
+                "engine": "her-v3", "provider": "openai-compatible",
+                "provider_id": selected, "model": "shared-model",
+                "effort": "high", "efforts": ["off", "high"],
+            }
+            runtime.get_runtime_metadata = lambda row=live: {
+                **base, "engine": "her-v3", "active_backend": "her-v3",
+                "provider": row["provider"], "model": row["model"],
+                "allowed_backends": [row],
+            }
+            stack.handle.update_metadata(stack.client, stack.host.metadata())
+            agent = await _agent_projection(stack)
+            assert agent["allowed_backends"] == [live]
+            assert agent["model"] == live["model"]
+    finally:
+        await _close_stack(stack)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outbound,inbound,app_running,current_saved_bot,ready", [
     (False, True, False, True, False),
     (False, True, True, True, False),
