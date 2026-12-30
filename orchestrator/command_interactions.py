@@ -18,6 +18,10 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Mapping
 from urllib.parse import urlsplit
 
+from orchestrator.steer_command_contract import (
+    SteerCommandContractError,
+    is_steer_command_line,
+)
 from orchestrator.sys_command_contract import (
     MAX_SYS_COMMAND_CHARS,
     SysCommandContractError,
@@ -37,7 +41,9 @@ def _request_text_size(payload: Mapping, encoded: str) -> int:
     """Measure /sys command text logically, without JSON escape inflation."""
 
     command = payload.get("command")
-    if not isinstance(command, str) or not is_sys_command_line(command):
+    if not isinstance(command, str) or not (
+        is_sys_command_line(command) or is_steer_command_line(command)
+    ):
         return len(encoded)
     encoded_command = json.dumps(command, ensure_ascii=False, allow_nan=False)
     return len(encoded) - len(encoded_command) + len(command) + 2
@@ -111,6 +117,10 @@ def validate_operation(payload: Any) -> None:
         except SysCommandContractError as exc:
             raise InteractionError(
                 exc.error_code, 413, exc.error_message
+            ) from None
+        except SteerCommandContractError as exc:
+            raise InteractionError(
+                exc.error_code, exc.status, exc.error_message
             ) from None
         except ValueError:
             raise InteractionError("command_menu_command_invalid", 400) from None

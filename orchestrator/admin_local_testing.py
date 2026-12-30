@@ -36,6 +36,10 @@ from orchestrator.slash_command_audit import (
     parse_slash_command_text,
     resolve_handler_kind,
 )
+from orchestrator.steer_command_contract import (
+    SteerCommandContractError,
+    normalize_steer_arguments,
+)
 from orchestrator.sys_command_contract import normalize_sys_arguments
 from orchestrator.sys_command_contract import SysCommandContractError
 
@@ -284,6 +288,12 @@ class _FakeUpdate:
         # Set only by the Backend API after strict owner/Agent authentication.
         self._hashi_forget_authenticated = metadata.get("_hashi_forget_authenticated") is True
         self._hashi_ephemeral_command_ui = metadata.get("_hashi_ephemeral_command_ui") is True
+        raw_media = metadata.get("_hashi_command_media")
+        self._hashi_command_media = (
+            [dict(item) for item in raw_media if isinstance(item, Mapping)]
+            if isinstance(raw_media, (list, tuple))
+            else []
+        )
         # Local command projections have no Telegram update number.  Preserve
         # the typed frontend invocation identity so each command response gets
         # its own stable Session presentation idempotency key.
@@ -356,6 +366,10 @@ def _format_slash_command_line(command_name: str, args: list[str]) -> str:
         if str(command_name).casefold() == "sys":
             canonical = normalize_sys_arguments(args)
             line += " " + " ".join(canonical)
+        elif str(command_name).casefold() == "steer":
+            canonical = normalize_steer_arguments(args)
+            if canonical:
+                line += " " + canonical[0]
         else:
             import shlex
 
@@ -794,7 +808,7 @@ async def execute_local_command(
                 "error_code": "connector_local_command",
                 "error": str(exc),
             }
-        except SysCommandContractError as exc:
+        except (SysCommandContractError, SteerCommandContractError) as exc:
             session.block(exc.error_code)
             return {
                 "ok": False,
@@ -874,6 +888,7 @@ async def execute_local_command(
             _hashi_reboot_operation_id=local_session_metadata.get(
                 "_hashi_reboot_operation_id"
             ),
+            steer_media=list(getattr(update, "_hashi_command_media", []) or []),
         )
 
         lock = getattr(runtime, "_local_admin_lock", None)

@@ -44,6 +44,11 @@ from orchestrator.admin_local_testing import (
     supported_commands,
     try_execute_slash_command_text,
 )
+from orchestrator.steer_command_contract import (
+    SteerCommandContractError,
+    is_steer_command_line,
+    normalize_steer_arguments,
+)
 from orchestrator.sys_command_contract import (
     SysCommandContractError,
     config_transfer_target_agent,
@@ -8738,6 +8743,8 @@ class WorkbenchApiServer:
                 resolved_status = (
                     413 if error.error_code == "sys_prompt_too_large" else 400
                 )
+            elif isinstance(error, SteerCommandContractError):
+                resolved_status = error.status
             elif isinstance(error, (ValueError, TypeError)):
                 resolved_status = 400
             else:
@@ -11380,7 +11387,11 @@ class WorkbenchApiServer:
             evidence_arguments = list(arguments)
             if command == "sys":
                 arguments = normalize_sys_arguments(arguments)
-            if command != "sys" and (
+            elif command == "steer":
+                # One opaque sentence: the word-count and short-argument
+                # ceilings belong to tokenized commands, not to /steer.
+                arguments = normalize_steer_arguments(arguments)
+            if command not in {"sys", "steer"} and (
                 len(arguments) > 64
                 or any(len(argument) > 4096 for argument in arguments)
             ):
@@ -13753,6 +13764,54 @@ class WorkbenchApiServer:
                 if transfer_response is not None:
                     return transfer_response
 
+            if uploads and is_steer_command_line(text):
+                # /steer carries an optional sentence AND attachments into the
+                # steered turn; it is still the command, never a media caption.
+                steer_media = []
+                steer_paths = []
+                for upload in uploads:
+                    local_path, original_name = self._save_upload(
+                        runtime,
+                        filename=upload["filename"],
+                        payload=upload["payload"],
+                    )
+                    steer_paths.append(local_path)
+                    steer_media.append(
+                        {
+                            "local_path": str(local_path),
+                            "media_kind": str(upload["media_kind"]),
+                            "filename": original_name,
+                            "mime_type": str(upload["content_type"] or ""),
+                        }
+                    )
+                slash_result = await try_execute_slash_command_text(
+                    runtime,
+                    text,
+                    source_channel="api_chat",
+                    session_metadata={
+                        **session_metadata,
+                        "_hashi_command_media": steer_media,
+                    },
+                )
+                if slash_result is not None:
+                    slash_result["agent"] = agent_name
+                    slash_result["slash_command"] = True
+                    if not slash_result.get("ok"):
+                        for path in steer_paths:
+                            path.unlink(missing_ok=True)
+                    status = 200 if slash_result.get("ok") else 400
+                    return web.json_response(slash_result, status=status)
+                for path in steer_paths:
+                    path.unlink(missing_ok=True)
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "steer command is unavailable",
+                        "error_code": "steer_unavailable",
+                    },
+                    status=400,
+                )
+
             request_ids = []
             if text and not uploads:
                 if re.match(r"^/forget(?:@[A-Za-z0-9_]+)?(?:\s|$)", text, re.IGNORECASE):
@@ -14909,6 +14968,41 @@ class WorkbenchApiServer:
                     declared_media_type="",
                     content_type=declared_type,
                 )
+                if is_steer_command_line(text):
+                    slash_result = await try_execute_slash_command_text(
+                        runtime,
+                        text,
+                        source_channel=(
+                            "tui" if source.casefold() == "tui" else "api_chat"
+                        ),
+                        session_metadata={
+                            **session_metadata,
+                            "_hashi_command_media": [
+                                {
+                                    "local_path": str(local_path),
+                                    "media_kind": media_kind,
+                                    "filename": original_name,
+                                    "mime_type": str(declared_type or ""),
+                                }
+                            ],
+                        },
+                    )
+                    if slash_result is not None:
+                        slash_result["agent"] = agent_name
+                        slash_result["slash_command"] = True
+                        if not slash_result.get("ok"):
+                            local_path.unlink(missing_ok=True)
+                        status = 200 if slash_result.get("ok") else 400
+                        return web.json_response(slash_result, status=status)
+                    local_path.unlink(missing_ok=True)
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error": "steer command is unavailable",
+                            "error_code": "steer_unavailable",
+                        },
+                        status=400,
+                    )
                 admission_started = True
                 request_id = await runtime.enqueue_api_media(
                     local_path=local_path,
@@ -16059,7 +16153,7 @@ class WorkbenchApiServer:
         command = payload.get("command") or ""
         if not isinstance(command, str):
             command = ""
-        elif not is_sys_command_line(command):
+        elif not is_sys_command_line(command) and not is_steer_command_line(command):
             command = command.strip()
         chat_id = payload.get("chat_id")
         try:
@@ -16139,7 +16233,7 @@ class WorkbenchApiServer:
         command = payload.get("command") or ""
         if not isinstance(command, str):
             command = ""
-        elif not is_sys_command_line(command):
+        elif not is_sys_command_line(command) and not is_steer_command_line(command):
             command = command.strip()
         owner_id = self._v1_owner_id(request)
         if owner_id is None:

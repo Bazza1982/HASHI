@@ -13,6 +13,7 @@ from typing import Any
 
 from orchestrator.command_specs import SENSITIVE_COMMAND_NAMES
 from orchestrator.process_resources import path_lock as process_path_lock
+from orchestrator.steer_command_contract import parse_steer_command_arguments
 from orchestrator.sys_command_contract import parse_sys_command_arguments
 
 # `pswd` is provided by an optional local command extension rather than the
@@ -278,6 +279,9 @@ def parse_slash_command_text(text: str) -> tuple[str, list[str]]:
     remainder = match.group(2)
     if command == "sys":
         return command, parse_sys_command_arguments(remainder)
+    if command == "steer":
+        # /steer is a sentence, never a word list: keep the body whole.
+        return command, parse_steer_command_arguments(remainder)
     return command, split_slash_command_words(remainder)
 
 

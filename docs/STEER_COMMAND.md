@@ -29,6 +29,23 @@ Native steer is used only when the Codex adapter can prove that a real App Serve
 Turn is still active. An absent, stale, rejected, or timed-out native operation
 falls back to the durable successor path.
 
+## Body and attachments
+
+`/steer` is one opaque sentence, never a word list. The whole body travels as a
+single argument, so its length, punctuation, newlines and spacing do not depend
+on the tokenized-command ceilings (64 arguments, 4096 characters per argument)
+or on the 16384-character command-line default. Its own direction ceiling is
+65536 characters; an oversized or control-character body is a typed rejection
+(413/400), never an unknown execution outcome.
+
+`/steer` accepts screenshot and file attachments through the same Workbench
+`/api/chat` upload entry as an ordinary message: `/steer <direction>` plus a
+screenshot and a bare `/steer` plus a screenshot both stay the command. The
+uploads are admitted into the Session attachment store and carried by the new
+Turn; the direction sentence becomes the first attachment's caption. Native
+`turn/steer` carries text only, so an attachment always uses the interrupt and
+linked-successor path. A bare `/steer` with an attachment is not a usage error.
+
 ## Codex App Server mapping
 
 The adapter sends the documented App Server operation:
@@ -115,8 +132,8 @@ shows the Old Run, New Run, and continuation evidence reference. A reconstructed
 steer acknowledgement shows the distinct old and new Run identities and the
 evidence linking them.
 
-An empty `/steer` shows usage. When idle, the direction is delivered unchanged
-without a mid-task wrapper.
+An empty `/steer` without attachments shows usage. When idle, the direction is
+delivered unchanged without a mid-task wrapper.
 
 ## Implementation map
 
@@ -128,7 +145,8 @@ without a mid-task wrapper.
 | HERV3 private checkpoint and successor handoff | `orchestrator/her_v2/session_store.py`, `adapters/her_v2.py` |
 | Provider boundary capture and replay | `adapters/openrouter_api.py`, `adapters/her_v2_provider.py` |
 | Frontend command binding | `orchestrator/runtime_command_binding.py` |
-| Tests | `tests/test_steer_command.py`, `tests/test_codex_api_tool_bridge.py`, HERV3 Provider/control tests |
+| Opaque body contract | `orchestrator/steer_command_contract.py` |
+| Tests | `tests/test_steer_body_and_attachments.py`, `tests/test_codex_api_tool_bridge.py`, HERV3 Provider/control tests |
 
 ## Acceptance
 
@@ -223,3 +241,21 @@ without a mid-task wrapper.
   conditional skip.
 - Runtime adoption and live frontend acceptance remain separate from this
   source/offline correction and are not claimed here.
+
+## 2026-12-30 body and attachment contract
+
+- Approval: the owner required that `/steer` mean nothing more than steering,
+  independent of body length, and that it carry attachments such as
+  screenshots; Workbench PR #103 already removed the frontend ceiling and sends
+  `/steer` through the `/api/chat` multipart path.
+- Implementation: `/steer` is parsed as one opaque argument with a 65536
+  character direction ceiling and typed rejections; the 64-argument and
+  4096-character command-argument ceilings no longer apply to it. The
+  `/api/chat` multipart and JSON attachment entries route a `/steer` command
+  with uploads to the command instead of a media caption. `cmd_steer` admits
+  those uploads into the Session attachment store and carries them into the new
+  Turn; native `turn/steer` is skipped when an attachment is present.
+- Verification: focused offline tests cover long bodies, typed rejections,
+  sentence plus screenshot, bare `/steer` plus screenshot, the busy interrupt
+  path, and both `/api/chat` upload entries. Runtime adoption and external
+  frontend acceptance are not claimed here.
