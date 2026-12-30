@@ -276,3 +276,11 @@ delivered unchanged without a mid-task wrapper.
   rejected command no longer leaves its upload behind. Focused offline tests
   cover both Session API variants (bare and with a sentence), the busy
   interrupt through that entry, and the typed rejections with upload cleanup.
+- Correction (review round 2): that Session API `/steer` sits behind the same
+  admission protection as an ordinary message before anything is interrupted.
+  The transfer fence is read first (an unconfirmed transfer is a 409), then a
+  stale `session_context_generation` is a 409, and an `Idempotency-Key` that
+  already admitted a Run returns that Run instead of steering twice; the steer
+  continuation is queued under the caller's key so a retry resolves to it.
+  Focused offline tests cover the retried key, the previous generation, and the
+  unconfirmed transfer.

@@ -10563,19 +10563,6 @@ class WorkbenchApiServer:
                 "idempotency_key": idempotency_key,
                 "canonical_content": canonical_content,
             }
-        if attachment_blocks and is_steer_command_line(text):
-            # The Workbench sends files through this authenticated Session API:
-            # a /steer that carries attachments stays the command and keeps the
-            # attachments it has already committed.
-            return await self._execute_session_steer_command(
-                runtime=runtime,
-                session=session,
-                owner=owner,
-                text=text,
-                surface=surface,
-                client_id=client_id,
-                canonical_content=canonical_content,
-            )
         from orchestrator import runtime_transfer
 
         transfer_session_metadata = {
@@ -10612,6 +10599,25 @@ class WorkbenchApiServer:
                 )
                 if transfer_response is not None:
                     return transfer_response
+        if attachment_blocks and is_steer_command_line(text):
+            # The Workbench sends files through this authenticated Session API:
+            # a /steer that carries attachments stays the command and keeps the
+            # attachments it has already committed.  It sits behind the same
+            # transfer fence and admits through the Session's idempotency and
+            # context-generation protection before anything interrupts a turn.
+            return await self._execute_session_steer_command(
+                runtime=runtime,
+                session=session,
+                owner=owner,
+                text=text,
+                surface=surface,
+                client_id=client_id,
+                canonical_content=canonical_content,
+                idempotency_key=idempotency_key,
+                expected_context_generation=payload.get(
+                    "session_context_generation"
+                ),
+            )
         transcript_state = self._begin_session_voice_transcription(
             runtime=runtime,
             canonical_content=canonical_content,
@@ -10747,9 +10753,38 @@ class WorkbenchApiServer:
         surface: str,
         client_id: str,
         canonical_content: Mapping[str, Any],
+        idempotency_key: str = "",
+        expected_context_generation: Any = None,
     ) -> dict[str, Any]:
-        """Run a Session API ``/steer`` that carries committed attachments."""
+        """Run a Session API ``/steer`` that carries committed attachments.
 
+        The Session admission protection that guards an ordinary message guards
+        this command first: a stale context generation is refused, and an
+        Idempotency-Key that already admitted a Run returns that Run instead of
+        interrupting the active turn a second time.
+        """
+
+        if expected_context_generation is not None and int(
+            expected_context_generation
+        ) != int(session.get("context_generation") or 1):
+            raise SessionConflict("session_context_generation_changed")
+        existing = (
+            self.session_store.find_run_by_idempotency(
+                session_id=session["session_id"],
+                owner_id=owner,
+                idempotency_key=str(idempotency_key),
+            )
+            if idempotency_key
+            else None
+        )
+        if existing is not None:
+            return {
+                "session_id": session["session_id"],
+                "run_id": existing["run_id"],
+                "message_id": existing["user_message_id"],
+                "request_id": existing["request_id"],
+                "state": existing["state"],
+            }
         tui = surface == "tui"
         slash_result = await try_execute_slash_command_text(
             runtime,
@@ -10764,6 +10799,7 @@ class WorkbenchApiServer:
                 "session_surface": "tui" if tui else "session-api",
                 "session_channel_key": client_id,
                 "_hashi_command_media": self._steer_command_media(canonical_content),
+                "_hashi_command_idempotency_key": str(idempotency_key),
             },
         )
         if slash_result is None:

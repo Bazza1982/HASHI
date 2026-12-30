@@ -1387,6 +1387,17 @@ async def cmd_steer(
     media_items = [] if focus_mode else _steer_media_items(update, context)
     if media_items:
         direction = _compose_steer_direction(direction, media_items)
+    # A frontend command owns the Idempotency-Key of the Run it queues, so
+    # resending that command resolves to the same Run instead of steering twice.
+    command_idempotency_key = (
+        str(getattr(update, "_hashi_command_idempotency_key", "") or "").strip()
+        or None
+    )
+    enqueue_key_options = (
+        {"idempotency_key": command_idempotency_key}
+        if command_idempotency_key
+        else {}
+    )
     if not direction:
         await _reply(
             runtime,
@@ -1483,6 +1494,7 @@ async def cmd_steer(
             "text",
             direction[:80],
             media_items=media_items or None,
+            **enqueue_key_options,
         )
         request_id_str = str(request_id or "").strip() or None
         if not request_id_str:
@@ -1733,6 +1745,7 @@ async def cmd_steer(
         summary,
         continuation_parent_meta=active_meta,
         media_items=media_items or None,
+        **enqueue_key_options,
         request_metadata_updates={
             **({"parent_run_id": active_run_id} if active_run_id else {}),
             "steer_parent_request_id": active_request_id,

@@ -294,6 +294,11 @@ class _FakeUpdate:
             if isinstance(raw_media, (list, tuple))
             else []
         )
+        # A frontend command that already owns an Idempotency-Key hands it to
+        # the request the command queues, so a retry resolves to that Run.
+        self._hashi_command_idempotency_key = (
+            str(metadata.get("_hashi_command_idempotency_key") or "").strip() or None
+        )
         # Local command projections have no Telegram update number.  Preserve
         # the typed frontend invocation identity so each command response gets
         # its own stable Session presentation idempotency key.

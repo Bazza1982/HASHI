@@ -517,20 +517,30 @@ async def _session_with_a_committed_screenshot(server):
     return session_id, attachment_id
 
 
-def _session_steer_run_request(session_id, command_text, attachment_id):
+def _session_steer_run_request(
+    session_id,
+    command_text,
+    attachment_id,
+    *,
+    idempotency_key="session-steer-with-screenshot",
+    context_generation=None,
+):
     from tests.test_session_api import _Request
 
-    return _Request(
-        {
-            "idempotency_key": "session-steer-with-screenshot",
-            "surface": "hashi-workbench-v2",
-            "message": {
-                "content": [
-                    {"type": "text", "text": command_text},
-                    {"type": "attachment", "attachment_id": attachment_id},
-                ]
-            },
+    payload = {
+        "idempotency_key": idempotency_key,
+        "surface": "hashi-workbench-v2",
+        "message": {
+            "content": [
+                {"type": "text", "text": command_text},
+                {"type": "attachment", "attachment_id": attachment_id},
+            ]
         },
+    }
+    if context_generation is not None:
+        payload["session_context_generation"] = context_generation
+    return _Request(
+        payload,
         match_info={"session_id": session_id},
         headers={"X-Client-Id": "workbench-steer"},
     )
@@ -628,6 +638,165 @@ async def test_session_api_busy_steer_interrupts_the_turn_and_forwards_the_scree
     assert runtime.current_request_meta.get("session_id") == session_id
     assert _media_part(steered[0]["request_content"])["attachment_id"] == attachment_id
     assert "focus on the header instead" in steered[0]["prompt"]
+
+
+def _record_steer_interrupts(monkeypatch):
+    """Record the interrupt path without a real backend to stop."""
+
+    events: list[str] = []
+
+    async def interrupt_active_backend(runtime_, *, reason):
+        events.append(f"interrupt:{reason}")
+        return reason
+
+    async def continuation_evidence(runtime_, request_id):
+        return {"evidence_ref": "steer-evidence"}
+
+    async def clear_request_queue(runtime_, *, session_id=None):
+        events.append("clear_queue")
+        return 0
+
+    async def delayed_count(runtime_, *, session_id=None):
+        return 0
+
+    monkeypatch.setattr(
+        runtime_control, "_interrupt_active_backend", interrupt_active_backend
+    )
+    monkeypatch.setattr(
+        runtime_control, "_steer_continuation_evidence", continuation_evidence
+    )
+    monkeypatch.setattr(runtime_control, "_clear_request_queue", clear_request_queue)
+    monkeypatch.setattr(runtime_control.runtime_pending, "delayed_count", delayed_count)
+    return events
+
+
+@pytest.mark.asyncio
+async def test_session_api_steer_retry_reuses_the_run_and_interrupts_once(
+    tmp_path, monkeypatch
+):
+    server, runtime, steered = _session_steer_runtime(tmp_path)
+    session_id, attachment_id = await _session_with_a_committed_screenshot(server)
+    runtime.current_request_meta = {
+        "request_id": "req-active",
+        "session_id": session_id,
+        "prompt": "original task",
+    }
+    events = _record_steer_interrupts(monkeypatch)
+
+    first = await server.handle_v1_session_runs_create(
+        _session_steer_run_request(
+            session_id, "/steer focus on the header", attachment_id
+        )
+    )
+    retry = await server.handle_v1_session_runs_create(
+        _session_steer_run_request(
+            session_id, "/steer focus on the header", attachment_id
+        )
+    )
+    first_payload = json.loads(first.text)
+    retry_payload = json.loads(retry.text)
+
+    assert first.status == 202, first_payload
+    assert retry.status == 202, retry_payload
+    # The same Idempotency-Key returns the Run it already admitted: no second
+    # Run, no second interrupt of the active turn.
+    assert retry_payload["run_id"] == first_payload["run_id"]
+    assert retry_payload["request_id"] == first_payload["request_id"]
+    assert retry_payload["message_id"] == first_payload["message_id"]
+    assert events.count("interrupt:STEERED") == 1
+    assert len(steered) == 1
+    assert (
+        len(
+            server.session_store.recent_session_runs(
+                session_id, owner_id="user:7"
+            )
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_api_steer_from_a_previous_generation_is_409_without_steering(
+    tmp_path, monkeypatch
+):
+    server, runtime, steered = _session_steer_runtime(tmp_path)
+    session_id, attachment_id = await _session_with_a_committed_screenshot(server)
+    runtime.current_request_meta = {
+        "request_id": "req-active",
+        "session_id": session_id,
+        "prompt": "original task",
+    }
+    events = _record_steer_interrupts(monkeypatch)
+    server.session_store.start_fresh_generation(session_id, reason="test")
+
+    response = await server.handle_v1_session_runs_create(
+        _session_steer_run_request(
+            session_id,
+            "/steer focus on the header",
+            attachment_id,
+            context_generation=1,
+        )
+    )
+    payload = json.loads(response.text)
+
+    # The Session has moved to its next generation, so the old request is
+    # refused exactly like an ordinary message instead of steering the new one.
+    assert response.status == 409, payload
+    assert payload["ok"] is False
+    assert payload["error"] == "session_context_generation_changed"
+    assert events == []
+    assert steered == []
+    assert (
+        server.session_store.recent_session_runs(session_id, owner_id="user:7") == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_api_steer_waits_behind_an_unconfirmed_session_transfer(
+    tmp_path, monkeypatch
+):
+    server, runtime, steered = _session_steer_runtime(tmp_path)
+    session_id, attachment_id = await _session_with_a_committed_screenshot(server)
+    runtime.current_request_meta = {
+        "request_id": "req-active",
+        "session_id": session_id,
+        "prompt": "original task",
+    }
+    events = _record_steer_interrupts(monkeypatch)
+    workspace = tmp_path / "lily"
+    workspace.mkdir()
+    runtime.workspace_dir = workspace
+    (workspace / "active_transfer.json").write_text(
+        json.dumps(
+            {
+                "status": "pending",
+                "outcome_unknown": True,
+                "transfer_id": "trf-steer-unknown",
+                "target_agent": "akane",
+                "target_instance": "HASHI2",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    response = await server.handle_v1_session_runs_create(
+        _session_steer_run_request(
+            session_id, "/steer focus on the header", attachment_id
+        )
+    )
+    payload = json.loads(response.text)
+
+    # The Session's transfer outcome is unconfirmed: refuse the command before
+    # it can interrupt the turn or mint a Run on this instance.
+    assert response.status == 409, payload
+    assert payload["accepted"] is False
+    assert payload["error_code"] == "session_transfer_outcome_unknown"
+    assert payload["transfer_id"] == "trf-steer-unknown"
+    assert events == []
+    assert steered == []
+    assert (
+        server.session_store.recent_session_runs(session_id, owner_id="user:7") == []
+    )
 
 
 @pytest.mark.asyncio
