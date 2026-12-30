@@ -280,8 +280,8 @@ if defined HASHI_PYTHON set "PYTHON_EXE=!HASHI_PYTHON!"
 if not defined HASHI_PYTHON if exist "!BRIDGE_CODE_ROOT!\.venv\Scripts\python.exe" set "PYTHON_EXE=!BRIDGE_CODE_ROOT!\.venv\Scripts\python.exe"
 set "CORE_PYTHON_EXE="
 set "FUNCTIONS_PYTHON_EXE="
-for /f "delims=" %%P in ('"!PYTHON_EXE!" -B "!BRIDGE_CODE_ROOT!\scripts\resolve_launch_runtime.py" --code-root "!BRIDGE_CODE_ROOT!" --field core-executable') do set "CORE_PYTHON_EXE=%%P"
-for /f "delims=" %%P in ('"!PYTHON_EXE!" -B "!BRIDGE_CODE_ROOT!\scripts\resolve_launch_runtime.py" --code-root "!BRIDGE_CODE_ROOT!" --field functions-executable') do set "FUNCTIONS_PYTHON_EXE=%%P"
+for /f "delims=" %%P in ('call "!PYTHON_EXE!" -B "!BRIDGE_CODE_ROOT!\scripts\resolve_launch_runtime.py" --code-root "!BRIDGE_CODE_ROOT!" --field core-executable 2^>nul') do set "CORE_PYTHON_EXE=%%P"
+for /f "delims=" %%P in ('call "!PYTHON_EXE!" -B "!BRIDGE_CODE_ROOT!\scripts\resolve_launch_runtime.py" --code-root "!BRIDGE_CODE_ROOT!" --field functions-executable 2^>nul') do set "FUNCTIONS_PYTHON_EXE=%%P"
 if not defined CORE_PYTHON_EXE (
     echo Runtime setup is incomplete. Install the verified HASHI package before starting.
     exit /b 78
@@ -380,8 +380,8 @@ rem Resolve the PID path from this configured instance_id. Other HASHI
 rem instances on the same computer are deliberately outside this scope.
 set "INSTANCE_PID_FILE="
 set "INSTANCE_ID=HASHI"
-for /f "delims=" %%P in ('"!PYTHON_EXE!" -B "!BRIDGE_CODE_ROOT!\scripts\resolve_instance_runtime.py" --code-root "!BRIDGE_CODE_ROOT!" --bridge-home "!BRIDGE_HOME!" --field pid-path') do set "INSTANCE_PID_FILE=%%P"
-for /f "delims=" %%P in ('"!PYTHON_EXE!" -B "!BRIDGE_CODE_ROOT!\scripts\resolve_instance_runtime.py" --code-root "!BRIDGE_CODE_ROOT!" --bridge-home "!BRIDGE_HOME!" --field instance-id') do set "INSTANCE_ID=%%P"
+for /f "delims=" %%P in ('call "!PYTHON_EXE!" -B "!BRIDGE_CODE_ROOT!\scripts\resolve_instance_runtime.py" --code-root "!BRIDGE_CODE_ROOT!" --bridge-home "!BRIDGE_HOME!" --field pid-path 2^>nul') do set "INSTANCE_PID_FILE=%%P"
+for /f "delims=" %%P in ('call "!PYTHON_EXE!" -B "!BRIDGE_CODE_ROOT!\scripts\resolve_instance_runtime.py" --code-root "!BRIDGE_CODE_ROOT!" --bridge-home "!BRIDGE_HOME!" --field instance-id 2^>nul') do set "INSTANCE_ID=%%P"
 if not defined INSTANCE_PID_FILE (
     echo !C_WARN!Could not resolve the instance-scoped PID path.!C_RESET!
     exit /b 1

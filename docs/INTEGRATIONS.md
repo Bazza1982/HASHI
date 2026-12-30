@@ -151,6 +151,32 @@ See [Remote installation](INSTALL.md#hashi-remote),
 [Remote protocol](https://github.com/Bazza1982/HASHI/blob/main/docs/HASHI_REMOTE_RESCUE_PROTOCOL.md),
 and [file transfer](https://github.com/Bazza1982/HASHI/blob/main/docs/HASHI_REMOTE_FILE_TRANSFER_AND_ATTACHMENTS_PLAN.md).
 
+### Exchange relay for Workbench connections
+
+Current Remote source can forward a bounded Workbench gateway HTTP request
+to a configured connectivity peer through the independent HASHI Exchange
+service when the paired relay is available. Direct LAN remains preferred;
+a connected Exchange socket by itself is not evidence that a particular
+peer can relay. The peer route status distinguishes `local_direct`,
+`exchange_relay`, and `none` using measured availability.
+
+The local Workbench uses `POST /exchange/relay/forward` on its own Remote.
+This endpoint requires a loopback caller, a valid shared-token signature and
+local instance identity. Both ends require a configured connectivity peer
+and the Exchange relay grant/capability. The target revalidates the peer,
+permits only `/workbench/v1/status` and `/workbench/v1/proxy/api/...` gateway
+paths, and executes against its own loopback gateway. Caller authorization
+headers do not cross the relay; this is not an arbitrary HTTP proxy.
+
+The relay carries one finite request and response, not a live SSE or
+WebSocket tunnel. Requests to the same peer are serialized; the timeout
+includes waiting for that peer, and a disconnect or deadline returns an
+error rather than proving the target did not execute the request. Do not
+blindly retry a state-changing operation after an uncertain result.
+Both peers and a compatible Exchange service must be configured and
+running. The merged implementation was exercised with local relay
+harnesses, not a live cross-network Exchange deployment.
+
 WatchTower is a separately deployed external rescue service. HASHI can call
 it through configured client controls; it is not the in-repository Remote
 runtime. Restart/rescue controls have broader operational scope than a normal

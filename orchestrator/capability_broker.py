@@ -307,8 +307,19 @@ class CapabilityBroker(ManualDesktopBroker):
                 "capability bootstrap rejected a cross-instance Workbench endpoint"
             )
         self._bootstrap_token = secrets.token_urlsafe(48)
+        callback_hosts = discover_worker_callback_hosts()
+        base_url = workbench_endpoint.base_url
+        # Local Workers must not send registration credentials to a former
+        # DHCP address. Preserve explicit binds and cross-host WSL routes.
+        api = getattr(self.kernel, "workbench_api", None)
+        if (
+            tuple(callback_hosts) == ("127.0.0.1",)
+            and getattr(api, "bind_host", None) == "0.0.0.0"
+            and workbench_endpoint.scheme == "http"
+        ):
+            base_url = f"http://127.0.0.1:{workbench_endpoint.port}"
         self._registration_url = (
-            workbench_endpoint.base_url + "/api/device-capabilities/register"
+            base_url + "/api/device-capabilities/register"
         )
         payload = {
             "schema_version": CAPABILITY_REGISTRATION_SCHEMA_VERSION,
@@ -316,9 +327,9 @@ class CapabilityBroker(ManualDesktopBroker):
             "instance_id": self.instance_id,
             "registration_url": self._registration_url,
             "heartbeat_url": (
-                workbench_endpoint.base_url + "/api/device-capabilities/heartbeat"
+                base_url + "/api/device-capabilities/heartbeat"
             ),
-            "worker_callback_hosts": list(discover_worker_callback_hosts()),
+            "worker_callback_hosts": list(callback_hosts),
             "kernel_pid": getattr(self.kernel, "kernel_pid", None),
             "bootstrap_token": self._bootstrap_token,
             "issued_at": time.time(),

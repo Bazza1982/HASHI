@@ -164,6 +164,14 @@ existing Windows Scheduled Task restart policy can launch a fresh interpreter.
 With the standard task settings, Task Scheduler waits one minute before
 retrying. A hot Function reboot retains the Core PID.
 
+For a local Worker whose callback hosts are exactly `127.0.0.1`, when the
+Workbench API binds to `0.0.0.0` over HTTP, the instance bootstrap uses
+`http://127.0.0.1:<actual Workbench port>` for both registration and heartbeat.
+This avoids losing the local capability lease merely because the advertised
+LAN address changed via DHCP. The published Workbench endpoint, explicitly
+bound addresses, HTTPS, cross-host WSL routes and authentication are unchanged.
+This is a source behavior, not proof that a running instance has adopted it.
+
 The target UI determines worker placement; the OS hosting HASHI Core does not.
 
 | Core location | Target | Required execution placement |

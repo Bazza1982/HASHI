@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -23,6 +25,14 @@ WIRE_VERSION = 1
 REMOTE_PROTOCOL_VERSION = "2.0"
 AUTHORIZED_ROUTES_CAPABILITY = "authorized_routes_v1"
 CONNECTIVITY_CAPABILITY = "connectivity_coordination_v1"
+#: Opaque duplex streams a paired peer relays through the Exchange (v1).
+#: The shipped Exchange server (hashi_exchange protocol.py) advertises this
+#: channel as ``encrypted_relay_v1``; HELLO announces that exact name.
+RELAY_CAPABILITY = "encrypted_relay_v1"
+#: An earlier pre-server spelling of the same channel. WELCOME negotiation
+#: still accepts it so a server that names only the old spelling is not read
+#: as relay-incapable.
+RELAY_CAPABILITY_ALIASES = frozenset({RELAY_CAPABILITY, "relay_stream_v1"})
 REQUIRED_CAPABILITIES = (
     "hchat_v1",
     "receipt_v1",
@@ -191,6 +201,105 @@ def _content(value: Any) -> dict[str, Any]:
     }
 
 
+def _relay_peer_identity(value: Any) -> dict[str, str]:
+    identity = _keys(
+        value,
+        required={
+            "authority_id",
+            "actor_id",
+            "registered_instance_id",
+            "instance_address",
+        },
+    )
+    for key in ("authority_id", "actor_id", "registered_instance_id"):
+        identity[key] = _identifier(identity[key], field=key)
+    try:
+        parsed = PublicAddress.parse("x@" + _text(identity["instance_address"]))
+    except AddressError as exc:
+        raise ExchangeProtocolError("INVALID_ADDRESS") from exc
+    _require(parsed.instance_address == identity["instance_address"], "INVALID_ADDRESS")
+    return identity
+
+
+def _relay_stats(value: Any) -> dict[str, Any]:
+    _require(isinstance(value, dict) and len(value) <= 32)
+    stats: dict[str, Any] = {}
+    for key, item in value.items():
+        _require(isinstance(key, str) and 0 < len(key) <= 64)
+        _require(type(item) is int and item >= 0)
+        stats[key] = item
+    return stats
+
+
+def _decode_relay_server_frame(kind: str, frame: dict[str, Any]) -> dict[str, Any]:
+    """Validate one server relay frame from the Exchange relay stream v1."""
+    if kind == "relay_open":
+        _keys(
+            frame,
+            required={"v", "type", "stream_id", "peer", "incoming", "window"},
+            optional={"request_id"},
+        )
+        frame["stream_id"] = _identifier(frame["stream_id"], field="stream_id")
+        frame["peer"] = _relay_peer_identity(frame["peer"])
+        _require(isinstance(frame["incoming"], bool))
+        _require(type(frame["window"]) is int and 0 < frame["window"] <= 1024)
+        if "request_id" in frame:
+            frame["request_id"] = _identifier(frame["request_id"], field="request_id")
+        return frame
+    if kind == "relay_data":
+        _keys(
+            frame,
+            required={"v", "type", "stream_id", "sequence", "data"},
+        )
+        frame["stream_id"] = _identifier(frame["stream_id"], field="stream_id")
+        _require(
+            type(frame["sequence"]) is int
+            and 1 <= frame["sequence"] <= 2**53 - 1
+        )
+        data = _text(frame["data"], limit=MAX_FRAME_BYTES)
+        try:
+            decoded = base64.b64decode(data.encode("ascii"), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ExchangeProtocolError("INVALID_MESSAGE") from exc
+        _require(
+            bool(decoded) and base64.b64encode(decoded).decode("ascii") == data,
+            "INVALID_MESSAGE",
+        )
+        return frame
+    if kind == "relay_ack":
+        _keys(frame, required={"v", "type", "stream_id", "sequence"})
+        frame["stream_id"] = _identifier(frame["stream_id"], field="stream_id")
+        _require(
+            type(frame["sequence"]) is int
+            and 1 <= frame["sequence"] <= 2**53 - 1
+        )
+        return frame
+    if kind == "relay_close":
+        _keys(
+            frame,
+            required={"v", "type", "stream_id"},
+            optional={"reason", "stats"},
+        )
+        frame["stream_id"] = _identifier(frame["stream_id"], field="stream_id")
+        if "reason" in frame:
+            frame["reason"] = _text(frame["reason"], limit=128)
+        if "stats" in frame:
+            frame["stats"] = _relay_stats(frame["stats"])
+        return frame
+    if kind == "relay_status":
+        _keys(
+            frame,
+            required={"v", "type", "stream_id", "stats"},
+            optional={"request_id"},
+        )
+        frame["stream_id"] = _identifier(frame["stream_id"], field="stream_id")
+        frame["stats"] = _relay_stats(frame["stats"])
+        if "request_id" in frame:
+            frame["request_id"] = _identifier(frame["request_id"], field="request_id")
+        return frame
+    raise ExchangeProtocolError("UNSUPPORTED_CAPABILITY")
+
+
 def decode_server_frame(raw: Any, *, allow_coordination_only: bool = False) -> dict[str, Any]:
     frame = strict_json(raw)
     _require(isinstance(frame, dict))
@@ -207,6 +316,11 @@ def decode_server_frame(raw: Any, *, allow_coordination_only: bool = False) -> d
             "authorized_routes",
             "connectivity_delivery",
             "connectivity_receipt",
+            "relay_open",
+            "relay_data",
+            "relay_ack",
+            "relay_close",
+            "relay_status",
             "error",
         },
         "UNSUPPORTED_CAPABILITY",
@@ -367,17 +481,24 @@ def decode_server_frame(raw: Any, *, allow_coordination_only: bool = False) -> d
     elif kind == "connectivity_delivery":
         from remote.exchange_connectivity import validate_delivery
         validate_delivery(frame)
+    elif kind in {"relay_open", "relay_data", "relay_ack", "relay_close", "relay_status"}:
+        frame = _decode_relay_server_frame(kind, frame)
     else:
         _keys(
             frame,
             required={"v", "type", "code", "retryable"},
-            optional={"request_id", "message_id"},
+            optional={"request_id", "message_id", "stream_id", "sequence"},
         )
         frame["code"] = _identifier(frame["code"], field="code")
         _require(type(frame["retryable"]) is bool)
-        for key in ("request_id", "message_id"):
+        for key in ("request_id", "message_id", "stream_id"):
             if frame.get(key) is not None:
                 frame[key] = _identifier(frame[key], field=key)
+        if frame.get("sequence") is not None:
+            _require(
+                type(frame["sequence"]) is int
+                and 1 <= frame["sequence"] <= 2**53 - 1
+            )
     return frame
 
 
@@ -458,11 +579,18 @@ def validate_delivery_deadline(
     _require(now < authorization_expires, "MESSAGE_EXPIRED")
 
 
-def hello_frame(*, connectivity: bool = False) -> dict[str, Any]:
+def hello_frame(*, connectivity: bool = False, relay: bool = False) -> dict[str, Any]:
+    capabilities = list(CAPABILITIES)
+    if connectivity:
+        capabilities.append(CONNECTIVITY_CAPABILITY)
+    if relay:
+        # Announce the capability under the name the shipped Exchange server
+        # recognises in HELLO.
+        capabilities.append(RELAY_CAPABILITY)
     return {
         "v": WIRE_VERSION,
         "type": "hello",
-        "capabilities": [*CAPABILITIES, CONNECTIVITY_CAPABILITY] if connectivity else list(CAPABILITIES),
+        "capabilities": capabilities,
         "remote_protocol_version": REMOTE_PROTOCOL_VERSION,
     }
 
@@ -661,6 +789,8 @@ def delivery_payload_digest(delivery: Mapping[str, Any]) -> str:
 __all__ = [
     "AUTHORIZED_ROUTES_CAPABILITY",
     "CAPABILITIES",
+    "RELAY_CAPABILITY",
+    "RELAY_CAPABILITY_ALIASES",
     "ExchangeProtocolError",
     "MAX_FRAME_BYTES",
     "MESSAGE_KINDS",

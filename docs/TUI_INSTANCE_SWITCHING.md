@@ -34,8 +34,12 @@ Architecture: [HASHI Frontend Connector Architecture](HASHI_FRONTEND_CONNECTOR_A
 ## Purpose and boundary
 
 `/instance` lets one running TUI move between HASHI instances without depending
-on the directory from which the command was launched. The repository containing
-`tui.py` remains the launch instance and is always the default.
+on the directory from which the command was launched. The launch instance is
+selected by `BRIDGE_HOME` when set; otherwise the repository containing `tui.py`
+is the default instance home. On Windows, `windows\start_tui.bat` resolves a
+caller-supplied relative `BRIDGE_HOME` against the caller's working directory
+before changing to the repository. Its PID and instance-ID lookup and automatic
+bridge startup use that same selected home.
 
 Supported targets are:
 
@@ -125,7 +129,7 @@ during a switch. The chat and rendered log panels are cleared at commit. In
 `current` mode the log follower changes to the newly committed instance through
 the authenticated, bounded `log_tail` operation; a response from the previous
 connection generation is discarded. `/log local` is the explicit opt-in for
-following the launch repository instead.
+following the launch instance instead.
 
 ## Commands
 

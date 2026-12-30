@@ -1,6 +1,6 @@
 """Client side of the Exchange relay stream (protocol v1).
 
-The Exchange server advertises ``relay_stream_v1`` in HELLO, forwards opaque
+The Exchange server advertises ``encrypted_relay_v1`` in HELLO, forwards opaque
 bytes between two opted-in instances over their existing authenticated
 WebSocket, and does nothing else: it never dials, listens, or runs a command.
 End-to-end protection therefore belongs to the endpoints, and this module is the
@@ -22,7 +22,7 @@ from typing import Any, Awaitable, Callable, Mapping
 from . import relay_route
 
 #: The capability the Exchange server advertises for opaque relay streams.
-EXCHANGE_RELAY_PROTOCOL = "relay_stream_v1"
+EXCHANGE_RELAY_PROTOCOL = "encrypted_relay_v1"
 
 #: One JSON envelope plus its Base64 body has to fit inside the wire limit.
 ENVELOPE_OVERHEAD_BYTES = 256
@@ -58,9 +58,9 @@ class RelayStreamError(RuntimeError):
 def protocol_advertised(capabilities: Any) -> bool:
     """True when the peer advertises a relay stream capability we understand.
 
-    Both the Exchange spelling (``relay_stream_v1``) and the name HASHI used
-    before the server stream landed (``encrypted_relay_v1``) are accepted, so a
-    peer that negotiated the older name keeps working.
+    The Exchange spelling (``encrypted_relay_v1``) and the pre-release spelling
+    (``relay_stream_v1``) are both accepted, so a peer that negotiated the
+    older name keeps working.
     """
     if isinstance(capabilities, str):
         candidates = [capabilities]

@@ -5,25 +5,20 @@
 
 ## Current development and published releases
 
-The current development source is **v6.0.0-beta.1**, encoded as **6.0.0b1** in
-Python metadata. See [the v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md)
-for the validation scope and remaining gates. This is not a stable production
-release. Merging the candidate to `main` makes the source available. See the
-[Unreleased changelog](../CHANGELOG.md#unreleased) for changes added since the
-initial recovery notes and [migration and retirements](MIGRATION_AND_RETIREMENTS.md)
-for the effects of upgrading from an older build.
+HASHI [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) is a source-only beta published from [8584061d](https://github.com/Bazza1982/HASHI/commit/8584061d1ee778186acfaf83b023e6c4ac0067b4)
+on 16 December 2026. Its Python version is `6.0.0b1`. Follow the
+[source installation guide](INSTALL.md#source-install) and review the
+[migration guide](MIGRATION_AND_RETIREMENTS.md) before upgrading.
+See the [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md) for verification scope.
 
-Publication snapshot checked on **2026-11-15**:
-
-| Surface | Observed state |
+| Surface | Status on 16 December 2026 |
 |---|---|
-| GitHub newest published pre-release | [v4.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v4.0.0-beta.1) |
-| GitHub Beta installation package | [hashi-bridge-4.0.0-beta.1.tgz](https://github.com/Bazza1982/HASHI/releases/download/v4.0.0-beta.1/hashi-bridge-4.0.0-beta.1.tgz) |
+| GitHub newest published pre-release | [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) (source only) |
+| Historical v4 installation package | [hashi-bridge-4.0.0-beta.1.tgz](https://github.com/Bazza1982/HASHI/releases/download/v4.0.0-beta.1/hashi-bridge-4.0.0-beta.1.tgz) |
 | GitHub stable Latest | v2.0.0, a historical release |
-| npm latest | hashi-bridge 1.0.1, a legacy package |
+| npm | No npm package was published as part of this GitHub release. |
 
-This is a dated observation, not a permanent registry catalogue. Query the
-registries for today's state:
+Check each distribution channel before installing:
 
 ~~~bash
 gh release list --repo Bazza1982/HASHI
@@ -31,12 +26,7 @@ npm view hashi-bridge dist-tags --json
 npm view hashi-bridge versions --json
 ~~~
 
-The published **v4 Beta** installation package remains available below. It
-contains v4. The v5 and v6 source candidates are separate from that package:
-
-~~~bash
-npm install --global https://github.com/Bazza1982/HASHI/releases/download/v4.0.0-beta.1/hashi-bridge-4.0.0-beta.1.tgz
-~~~
+The v4 package in the table installs **v4 only**. Use the v6 tag for this beta.
 
 ## What Latest means
 
@@ -50,9 +40,8 @@ notes. Their tags and original historical notes remain intact. Use the
 [Releases list](https://github.com/Bazza1982/HASHI/releases), rather than
 assuming releases/latest contains current development.
 
-Neither the published v4 Beta nor the v6 source candidate is declared stable
-to obtain a Latest badge. A release must identify its exact reviewed source
-commit and actual maturity.
+The v4 and v6 Betas are both pre-releases. Each release must identify
+its exact reviewed source commit and actual maturity.
 
 ## Choose an npm version
 
@@ -99,8 +88,8 @@ Full release history lives in
 Milestone descriptions record what existed then; older Workbench, Claw,
 wrapper-mode, model, and hot-reload descriptions are not current instructions.
 
-The [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md) describe the current source
-candidate and its limits. The [v6 Alpha recovery notes](RELEASE_NOTES_v6.0.0-alpha.1.md)
+The [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md) describe the source
+pre-release and its limits. The [v6 Alpha recovery notes](RELEASE_NOTES_v6.0.0-alpha.1.md)
 record the startup-recovery changes that began the v6 line. The [v5 notes](RELEASE_NOTES_v5.0.0-alpha.1.md)
 describe the preceding Core/Functions separation candidate. The historical
 [v4 Beta notes](https://github.com/Bazza1982/HASHI/blob/main/docs/RELEASE_NOTES_v4.0.0-beta.1.md)

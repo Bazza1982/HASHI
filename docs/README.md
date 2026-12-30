@@ -6,7 +6,7 @@ The Level 0 authority is [HASHI System Architecture](../ARCHITECTURE.md). It
 defines the two orthogonal dimensions—four functional modules and four
 engineering layers—and governs every lower-level design in this directory.
 
-> **Development source:** HASHI `v6.0.0-beta.1` (Python `6.0.0b1`) retains
+> **Source pre-release:** HASHI [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) (Python `6.0.0b1`) retains
 > protected Core/Functions separation while simplifying startup admission and
 > recovery. See [the v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md) for
 > the migration, operational evidence and remaining gates.
@@ -17,7 +17,7 @@ engineering layers—and governs every lower-level design in this directory.
 > parallel current version. Its production-validation limits still apply to
 > claims inherited from that alpha.
 >
-> **Recent user-visible changes:** see the [Unreleased changelog](../CHANGELOG.md#unreleased)
+> **Recent user-visible changes:** see the [v6 Beta release notes](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1)
 > and [migration and retirements](MIGRATION_AND_RETIREMENTS.md).
 >
 > **Changelog:** see [`../CHANGELOG.md`](../CHANGELOG.md) · **Roadmap:** see [ROADMAP.md](ROADMAP.md).
@@ -89,7 +89,7 @@ acceptance requirements.
 - [HASHI1_RELEASE_PREFLIGHT_2026-09-08.md](HASHI1_RELEASE_PREFLIGHT_2026-09-08.md) — HASHI1 unified-candidate delta, Core/ABI decision, local-config preservation, Codex READY and `/move` no-staging evidence, plus cold-adoption and rollback runbook
 - [HASHI3_RUNTIME_CLOSEOUT_2026-09-05.md](HASHI3_RUNTIME_CLOSEOUT_2026-09-05.md) — current HASHI3 live runtime/device-control receipts, completed gates, installed Browser/Computer components, and remaining operator-dependent canaries
 - [HASHI3_FUNCTION_WORKER_PAUSE_CHECKPOINT_2026-09-04.md](HASHI3_FUNCTION_WORKER_PAUSE_CHECKPOINT_2026-09-04.md) — superseded historical safe-pause snapshot retained for audit continuity
-- [HASHI_PYTHON_RUNTIME_COMPATIBILITY.md](HASHI_PYTHON_RUNTIME_COMPATIBILITY.md) — normative CPython 3.12.13 Core, per-Agent Function Worker, immutable generation, JSON IPC, rollback, recovery, test and migration contract
+- [HASHI_PYTHON_RUNTIME_COMPATIBILITY.md](HASHI_PYTHON_RUNTIME_COMPATIBILITY.md) — normative CPython 3.12.16 Core, per-Agent Function Worker, immutable generation, JSON IPC, rollback, recovery, test and migration contract
 - [HASHI_NATIVE_AUDIO_CHAT_DESIGN.md](HASHI_NATIVE_AUDIO_CHAT_DESIGN.md) — implemented and qualified provider- and terminal-neutral native audio input/output, HER routing, Safe Voice, fallback, retention, and generic frontend Events
 - [PCM Exchange v1.0](PCM_EXCHANGE_V1.md) — the implemented per-agent memory export, import preview, supported formats, and owner API
 - [HASHI_PCM_SYSTEM_DESIGN.md](HASHI_PCM_SYSTEM_DESIGN.md) — authoritative target design for backend-neutral HASHI Persona-Context-Memory ownership, assembly, retrieval and migration

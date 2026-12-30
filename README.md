@@ -14,7 +14,7 @@ adapts, and verifies in a continuous loop.
 
 [Get started](docs/INSTALL.md) · [User guide](docs/USER_GUIDE.md) ·
 [Integrations](docs/INTEGRATIONS.md) ·
-[Recent changes](CHANGELOG.md#unreleased) · [Retired features](docs/MIGRATION_AND_RETIREMENTS.md) ·
+[v6 Beta release](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) · [Retired features](docs/MIGRATION_AND_RETIREMENTS.md) ·
 [Documentation](https://github.com/Bazza1982/HASHI/blob/main/docs/README.md) ·
 [Changelog](https://github.com/Bazza1982/HASHI/blob/main/CHANGELOG.md)
 
@@ -58,15 +58,10 @@ otherwise qualified installation, and connector failure is local. See
 
 ## Project Status
 
-Current development source metadata is **v6.0.0-beta.1** (Python:
-**6.0.0b1**). The local-first product is in Beta after stable internal use; this is
-not a stable production release. The most recent published GitHub pre-release remains
-v4.0.0-beta.1 until a separate v6 publication is completed.
-
-The repository, npm registry, and GitHub Releases can be at different points.
-A source version does not prove that a matching npm package or installer has
-been published. Check the [release and distribution guide](docs/RELEASES.md)
-before downloading.
+HASHI [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) is available as a **source-only pre-release** (Python `6.0.0b1`).
+Use the [source installation guide](docs/INSTALL.md#source-install) to try it locally.
+The v4 installation package still installs v4. This release does not include
+an npm package or installer. See [distribution options](docs/RELEASES.md).
 
 | Area | Current boundary |
 |---|---|
@@ -102,8 +97,8 @@ Choose an actually published version using the guide. An unqualified npm
 install uses its registry's latest tag, which may still point to a legacy
 release until a matching candidate package is actually published.
 
-Source and npm preparation require the approved **CPython 3.12.16** runtime,
-Node.js and npm. The supported preparation creates separate qualified Core and
+The `v6.0.0-beta.1` source tag requires **CPython 3.12.13**. For `main`,
+use **CPython 3.12.16**. Both require Node.js and npm. The supported preparation creates separate qualified Core and
 Functions environments with locked dependencies; the npm tarball does not
 bundle a base Python interpreter.
 CLI engines, API credentials, and optional tool dependencies are configured

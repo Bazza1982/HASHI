@@ -2,7 +2,7 @@
 
 > This is the **single source of truth** for installing and running HASHI.
 >
-> Scope: current source-candidate installation, npm command packaging, and
+> Scope: source installation, npm command packaging, and
 > isolated instances. Published packages may lag behind this source.
 
 ---
@@ -20,8 +20,7 @@
 - [Nagare developer install](#nagare-core-developer-install)
 
 Check [release and package selection](RELEASES.md) before choosing an archive
-or npm version. The development checkout is the v6 Beta source, not an
-npm or installer publication. Read the [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md)
+or npm version. The [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) release provides source code only. Read the [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md)
 and [migration guide](MIGRATION_AND_RETIREMENTS.md) before replacing an existing
 installation.
 
@@ -49,8 +48,9 @@ hashi help
 ```
 
 Use Node.js 18+ and npm 9+ as declared in the package metadata, plus the
-approved CPython 3.12.16 interpreter in the same OS environment.
-For the unreleased source candidate, follow [Source install](#source-install).
+CPython version required by the selected package in the same OS environment.
+The current development checkout requires CPython 3.12.16.
+For the v6 Beta, follow [Source install](#source-install).
 
 Post-install prepares a versioned, user-scoped pair of independent Core and
 Functions environments using the approved CPython policies. It copies a fresh
@@ -202,20 +202,21 @@ silently restored.
 
 ## Source install
 
-Install Git and the approved CPython **3.12.16** interpreter first. Clone the
-repository; the directory name below matches Git's case-sensitive default:
+Install Git and the exact CPython version for your checkout. The command below
+selects **v6.0.0-beta.1**, which requires **CPython 3.12.13**. To use `main`,
+omit `--branch v6.0.0-beta.1` and install **CPython 3.12.16**.
 
 ```bash
-git clone https://github.com/Bazza1982/HASHI.git
+git clone --branch v6.0.0-beta.1 https://github.com/Bazza1982/HASHI.git
 cd HASHI
 python --version
 ```
 
-`python --version` must report 3.12.16 before continuing. Use `python3.12` or
+Verify the exact version above before continuing. Use `python3.12` or
 the Windows `py -3.12` launcher instead if needed, after verifying its exact
 patch version.
 
-The current source candidate uses the same canonical preparation as npm. Install
+The v6 Beta uses the same canonical preparation as npm. Install
 Node.js 18+ as well, keep the approved Python available, and run from the clean
 committed repository root:
 
@@ -253,7 +254,7 @@ steps after extraction; it is not a portable installation bundle.
 
 ### Prerequisites
 - Windows 10/11
-- CPython 3.12.16 (approved Core; source compatibility is 3.12)
+- CPython 3.12.13 for `v6.0.0-beta.1` or 3.12.16 for `main`
 - Node.js + npm for the supported source/npm environment preparation or
   Nagare visual editor development; a prepared Core process does not itself
   require Node.js unless a selected engine or tool does
@@ -344,7 +345,7 @@ native dependencies.
 
 ### Prerequisites
 - Ubuntu 22.04+ recommended
-- CPython 3.12.16 + venv
+- CPython 3.12.13 for `v6.0.0-beta.1` or 3.12.16 for `main`, with venv
 - Node.js + npm for the supported source/npm environment preparation or
   Nagare editor work
 

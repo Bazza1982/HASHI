@@ -173,6 +173,170 @@ class HerSessionStoreError(RuntimeError):
         self.code = str(code)
 
 
+# Keep the lookup below SQLite's traditional 999 bind parameter limit.
+_BODY_LOOKUP_BATCH = 400
+_REQUEST_PARTS = "_request_parts_v1"
+_EXCHANGE = "\n\nExchange sequence="
+_MIN_REQUEST_CHARS = 1024
+_MIN_HISTORY_CHARS = 256
+
+
+def _body_digest(body: str) -> str:
+    return "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _intern_bodies(
+    connection: sqlite3.Connection,
+    session_id: str,
+    item_kind: str,
+    bodies: Sequence[str],
+    digests: Sequence[str],
+) -> list[int]:
+    """Resolve exact matches in the caller's write transaction, preserving repeats."""
+    unique: dict[str, str] = {}
+    for digest, body in zip(digests, bodies, strict=True):
+        if unique.setdefault(digest, body) != body:
+            raise HerSessionStoreError(
+                "body_conflict", "Session body digest collision."
+            )
+
+    ids: dict[str, int] = {}
+    keys = list(unique)
+    for offset in range(0, len(keys), _BODY_LOOKUP_BATCH):
+        batch = keys[offset : offset + _BODY_LOOKUP_BATCH]
+        placeholders = ",".join("?" for _ in batch)
+        rows = connection.execute(
+            "SELECT body_id, payload_digest, body FROM her_session_bodies "
+            "WHERE session_id = ? AND item_kind = ? "
+            f"AND payload_digest IN ({placeholders})",
+            (session_id, item_kind, *batch),
+        )
+        for row in rows:
+            digest = row["payload_digest"]
+            if row["body"] != unique[digest]:
+                raise HerSessionStoreError(
+                    "body_conflict", "Session body failed verification."
+                )
+            ids[digest] = row["body_id"]
+        for digest in batch:
+            if digest not in ids:
+                cursor = connection.execute(
+                    "INSERT INTO her_session_bodies(session_id, item_kind, payload_digest, body) "
+                    "VALUES (?, ?, ?, ?)",
+                    (session_id, item_kind, digest, unique[digest]),
+                )
+                ids[digest] = int(cursor.lastrowid)
+    return [ids[digest] for digest in digests]
+
+
+def _stored_event_json(
+    connection: sqlite3.Connection, session_id: str, kind: str, payload: dict[str, Any]
+) -> str:
+    """Segment only the rendered history in a coordinator-owned event envelope."""
+    facts = payload.get("facts")
+    if kind != "runtime_request_received" or not isinstance(facts, dict):
+        return _json(payload)
+    request = facts.get("request")
+    if not isinstance(request, str) or len(request) < _MIN_REQUEST_CHARS:
+        return _json(payload)
+
+    # Bound overhead for separator-heavy input. A boundary is only a storage
+    # hint, even when it occurs inside quoted user text. Never parse or trim it.
+    start = request.find(_EXCHANGE, 1)
+    if start < 0:
+        return _json(payload)
+    parts = [request[:start]]
+    while (end := request.find(_EXCHANGE, start + _MIN_HISTORY_CHARS)) != -1:
+        parts.append(request[start:end])
+        start = end
+    parts.append(request[start:])
+    ids = _intern_bodies(
+        connection, session_id, "request", parts, [_body_digest(part) for part in parts]
+    )
+    remaining = dict(facts)
+    del remaining["request"]
+    return _json({**payload, "facts": remaining, _REQUEST_PARTS: ids})
+
+
+def _logical_event_json(connection: sqlite3.Connection, row: sqlite3.Row) -> str:
+    """Load immutable facts, including the original request, for exact replay."""
+    encoded = row["payload_json"]
+    if row["kind"] != "runtime_request_received":
+        return encoded
+    payload = _object(encoded)
+    if _REQUEST_PARTS not in payload:
+        return encoded
+    ids = payload.pop(_REQUEST_PARTS)
+    facts = payload.get("facts")
+    if (
+        not isinstance(ids, list)
+        or len(ids) < 2
+        or any(not isinstance(i, int) or isinstance(i, bool) or i <= 0 for i in ids)
+        or not isinstance(facts, dict)
+        or "request" in facts
+    ):
+        raise HerSessionStoreError(
+            "event_digest_conflict", "Invalid request references."
+        )
+    parts: dict[int, str] = {}
+    for part in connection.execute(
+        "SELECT body_id, payload_digest, body FROM her_session_bodies "
+        "WHERE session_id = ? AND item_kind = 'request' "
+        "AND body_id IN (SELECT value FROM json_each(?))",
+        (row["session_id"], _json(ids)),
+    ):
+        if (
+            not isinstance(part["body"], str)
+            or _body_digest(part["body"]) != part["payload_digest"]
+        ):
+            raise HerSessionStoreError("event_digest_conflict", "Invalid request body.")
+        parts[part["body_id"]] = part["body"]
+    if any(i not in parts for i in ids):
+        raise HerSessionStoreError("event_digest_conflict", "Missing request body.")
+    facts["request"] = "".join(parts[i] for i in ids)
+    identity = {
+        k: row[k]
+        for k in (
+            "session_id",
+            "canonical_sequence",
+            "event_id",
+            "kind",
+            "state_version",
+        )
+    }
+    if _digest({**identity, "payload": payload}) != row["payload_digest"]:
+        raise HerSessionStoreError(
+            "event_digest_conflict", "Reassembled request failed verification."
+        )
+    return _json(payload)
+
+
+def _existing_event_sequence(
+    connection: sqlite3.Connection,
+    session_id: str,
+    kind: str,
+    event_id: str,
+    payload: Mapping[str, Any],
+) -> int | None:
+    existing = connection.execute(
+        "SELECT session_id, canonical_sequence, event_id, kind, state_version, "
+        "payload_json, payload_digest FROM her_session_events WHERE event_id = ?",
+        (str(event_id),),
+    ).fetchone()
+    if existing is None:
+        return None
+    if (
+        existing["session_id"] != str(session_id)
+        or existing["kind"] != str(kind)
+        or _logical_event_json(connection, existing) != _json(dict(payload))
+    ):
+        raise HerSessionStoreError(
+            "event_id_conflict",
+            "Canonical event ID was reused with different immutable facts.",
+        )
+    return int(existing["canonical_sequence"])
+
+
 class HerSessionStore:
     """SQLite-backed materialised session state plus an append-only event log."""
 
@@ -322,6 +486,16 @@ class HerSessionStore:
                         REFERENCES her_turns(session_id, turn_id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS her_session_bodies (
+                    body_id INTEGER PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES her_sessions(session_id)
+                        ON DELETE CASCADE,
+                    item_kind TEXT NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    UNIQUE(session_id, item_kind, payload_digest)
+                );
+
                 CREATE TABLE IF NOT EXISTS her_provider_context_items (
                     session_id TEXT NOT NULL,
                     turn_id TEXT NOT NULL,
@@ -329,6 +503,7 @@ class HerSessionStore:
                     ordinal INTEGER NOT NULL,
                     payload_json TEXT NOT NULL,
                     payload_digest TEXT NOT NULL,
+                    body_id INTEGER REFERENCES her_session_bodies(body_id),
                     PRIMARY KEY(session_id, turn_id, item_kind, ordinal),
                     CHECK(item_kind IN ('message', 'reasoning', 'deferred_followup')),
                     FOREIGN KEY(session_id, turn_id)
@@ -598,14 +773,18 @@ class HerSessionStore:
             # Lift databases created before deferred tool follow-ups were
             # durably segmented.  her_provider_context_items has no inbound
             # foreign keys, so a rename/copy/drop rebuild is safe and atomic.
-            item_table_row = connection.execute(
+            item_schema = (
                 "SELECT sql FROM sqlite_master "
                 "WHERE type = 'table' AND name = 'her_provider_context_items'"
-            ).fetchone()
-            item_table_sql = str(item_table_row["sql"] or "") if item_table_row else ""
-            if "deferred_followup" not in item_table_sql:
-                connection.execute("BEGIN IMMEDIATE")
-                try:
+            )
+            item_table_sql = connection.execute(item_schema).fetchone()["sql"]
+            if "body_id" not in item_table_sql or "deferred_followup" not in item_table_sql:
+                # Recheck under the writer lock. A concurrent worker may already
+                # have upgraded the table and started writing shared positions.
+                if not connection.in_transaction:
+                    connection.execute("BEGIN IMMEDIATE")
+                item_table_sql = connection.execute(item_schema).fetchone()["sql"]
+                if "deferred_followup" not in item_table_sql:
                     connection.execute(
                         "ALTER TABLE her_provider_context_items "
                         "RENAME TO _her_provider_context_items_legacy"
@@ -619,6 +798,7 @@ class HerSessionStore:
                             ordinal INTEGER NOT NULL,
                             payload_json TEXT NOT NULL,
                             payload_digest TEXT NOT NULL,
+                            body_id INTEGER REFERENCES her_session_bodies(body_id),
                             PRIMARY KEY(session_id, turn_id, item_kind, ordinal),
                             CHECK(item_kind IN ('message', 'reasoning', 'deferred_followup')),
                             FOREIGN KEY(session_id, turn_id)
@@ -641,10 +821,32 @@ class HerSessionStore:
                     connection.execute(
                         "DROP TABLE _her_provider_context_items_legacy"
                     )
-                    connection.commit()
-                except Exception:
-                    connection.rollback()
-                    raise
+                elif "body_id" not in item_table_sql:
+                    # Existing rows retain their inline payload, with no backfill.
+                    connection.execute(
+                        "ALTER TABLE her_provider_context_items ADD COLUMN "
+                        "body_id INTEGER REFERENCES her_session_bodies(body_id)"
+                    )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS her_context_body_refs "
+                "ON her_provider_context_items(body_id) WHERE body_id IS NOT NULL"
+            )
+            # Replacing a divergent checkpoint must also discard its unshared
+            # private bodies. Request fragments live with the append-only log.
+            connection.execute(
+                """
+                CREATE TRIGGER IF NOT EXISTS her_context_release_body
+                AFTER DELETE ON her_provider_context_items WHEN OLD.body_id IS NOT NULL
+                BEGIN
+                    DELETE FROM her_session_bodies
+                    WHERE body_id = OLD.body_id AND session_id = OLD.session_id
+                      AND item_kind = OLD.item_kind
+                      AND NOT EXISTS (
+                          SELECT 1 FROM her_provider_context_items WHERE body_id = OLD.body_id
+                      );
+                END
+                """
+            )
 
             # One-time compatibility lift for databases created while costs
             # still lived beside immutable request facts.  All subsequent
@@ -940,27 +1142,9 @@ class HerSessionStore:
         event_id: str,
         payload: Mapping[str, Any],
     ) -> int:
-        existing = connection.execute(
-            """
-            SELECT session_id, canonical_sequence, kind, payload_json
-            FROM her_session_events WHERE event_id = ?
-            """,
-            (str(event_id),),
-        ).fetchone()
+        existing = _existing_event_sequence(connection, session_id, kind, event_id, payload)
         if existing is not None:
-            if str(existing["session_id"]) != str(session_id):
-                raise HerSessionStoreError(
-                    "event_id_conflict", "Canonical event ID belongs to another Session."
-                )
-            if (
-                str(existing["kind"]) != str(kind)
-                or str(existing["payload_json"]) != _json(dict(payload))
-            ):
-                raise HerSessionStoreError(
-                    "event_id_conflict",
-                    "Canonical event ID was reused with different immutable facts.",
-                )
-            return int(existing["canonical_sequence"])
+            return existing
         row = connection.execute(
             "SELECT canonical_sequence, state_version FROM her_sessions WHERE session_id = ?",
             (session_id,),
@@ -991,7 +1175,7 @@ class HerSessionStore:
                 event_id,
                 kind,
                 state_version,
-                _json(event_payload),
+                _stored_event_json(connection, session_id, kind, event_payload),
                 event_digest,
                 _utc_now(),
             ),
@@ -1333,9 +1517,7 @@ class HerSessionStore:
                 )
             values.append(dict(value))
             encoded_rows.append(encoded)
-            digests.append(
-                "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-            )
+            digests.append(_body_digest(encoded))
         return values, encoded_rows, digests
 
     @staticmethod
@@ -1376,24 +1558,20 @@ class HerSessionStore:
         else:
             start = len(existing)
         if start < len(encoded_rows):
+            body_ids = _intern_bodies(
+                connection, session_id, item_kind, encoded_rows[start:], digests[start:]
+            )
             connection.executemany(
                 """
                 INSERT INTO her_provider_context_items(
                     session_id, turn_id, item_kind, ordinal,
-                    payload_json, payload_digest
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    payload_json, payload_digest, body_id
+                ) VALUES (?, ?, ?, ?, '', ?, ?)
                 """,
-                [
-                    (
-                        session_id,
-                        turn_id,
-                        item_kind,
-                        index,
-                        encoded_rows[index],
-                        digests[index],
-                    )
-                    for index in range(start, len(encoded_rows))
-                ],
+                (
+                    (session_id, turn_id, item_kind, index, digests[index], body_id)
+                    for index, body_id in enumerate(body_ids, start)
+                ),
             )
         if len(existing) > len(encoded_rows):
             connection.execute(
@@ -1423,10 +1601,15 @@ class HerSessionStore:
         ):
             rows = connection.execute(
                 """
-                SELECT ordinal, payload_json, payload_digest
-                FROM her_provider_context_items
-                WHERE session_id = ? AND turn_id = ? AND item_kind = ?
-                ORDER BY ordinal
+                SELECT i.ordinal, i.payload_digest,
+                       CASE WHEN i.body_id IS NULL THEN i.payload_json
+                            WHEN i.payload_json = '' THEN b.body END AS payload_json
+                FROM her_provider_context_items i
+                LEFT JOIN her_session_bodies b
+                  ON b.body_id = i.body_id AND b.session_id = i.session_id
+                 AND b.item_kind = i.item_kind AND b.payload_digest = i.payload_digest
+                WHERE i.session_id = ? AND i.turn_id = ? AND i.item_kind = ?
+                ORDER BY i.ordinal
                 """,
                 (session_id, turn_id, item_kind),
             ).fetchall()
@@ -1443,9 +1626,7 @@ class HerSessionStore:
             for row in rows:
                 encoded = str(row["payload_json"] or "")
                 digest = str(row["payload_digest"] or "")
-                observed = (
-                    "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-                )
+                observed = _body_digest(encoded)
                 try:
                     value = json.loads(encoded)
                 except (TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -2717,10 +2898,10 @@ class HerSessionStore:
                         """
                         INSERT INTO her_provider_context_items(
                             session_id, turn_id, item_kind, ordinal,
-                            payload_json, payload_digest
+                            payload_json, payload_digest, body_id
                         )
                         SELECT session_id, ?, item_kind, ordinal,
-                               payload_json, payload_digest
+                               payload_json, payload_digest, body_id
                         FROM her_provider_context_items
                         WHERE session_id = ? AND turn_id = ?
                         """,
@@ -3208,23 +3389,11 @@ class HerSessionStore:
             if turn is None:
                 raise HerSessionStoreError("unknown_turn", "HER turn is unknown.")
             self._assert_execution_owner(dict(turn), execution_owner_id)
-            existing = connection.execute(
-                """
-                SELECT canonical_sequence, kind, payload_json
-                FROM her_session_events
-                WHERE event_id = ?
-                """,
-                (f"runtime:{external_event_id}",),
-            ).fetchone()
+            existing = _existing_event_sequence(
+                connection, session_id, f"runtime_{event}",
+                f"runtime:{external_event_id}", canonical_payload,
+            )
             if existing is not None:
-                if (
-                    str(existing["kind"]) != f"runtime_{event}"
-                    or str(existing["payload_json"]) != _json(canonical_payload)
-                ):
-                    raise HerSessionStoreError(
-                        "event_id_conflict",
-                        "Runtime event ID was reused with different immutable facts.",
-                    )
                 if execution_owner_id:
                     connection.execute(
                         """
@@ -3234,7 +3403,7 @@ class HerSessionStore:
                         """,
                         (now, session_id, turn_id, execution_owner_id),
                     )
-                return int(existing["canonical_sequence"])
+                return existing
             recovery = connection.execute(
                 """
                 SELECT * FROM her_active_turn_recovery
