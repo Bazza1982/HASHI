@@ -48,7 +48,8 @@ hashi help
 ```
 
 Use Node.js 18+ and npm 9+ as declared in the package metadata, plus the
-approved CPython 3.12.13 interpreter in the same OS environment.
+CPython version required by the selected package in the same OS environment.
+The current development checkout requires CPython 3.12.16.
 For the v6 Beta, follow [Source install](#source-install).
 
 Post-install prepares a versioned, user-scoped pair of independent Core and
@@ -201,9 +202,9 @@ silently restored.
 
 ## Source install
 
-Install Git and the approved CPython **3.12.13** interpreter first. The following
-command checks out the published beta at a fixed tag. Omit `--branch v6.0.0-beta.1`
-to follow the default development branch instead.
+Install Git and the exact CPython version for your checkout. The command below
+selects **v6.0.0-beta.1**, which requires **CPython 3.12.13**. To use `main`,
+omit `--branch v6.0.0-beta.1` and install **CPython 3.12.16**.
 
 ```bash
 git clone --branch v6.0.0-beta.1 https://github.com/Bazza1982/HASHI.git
@@ -211,7 +212,7 @@ cd HASHI
 python --version
 ```
 
-`python --version` must report 3.12.13 before continuing. Use `python3.12` or
+Verify the exact version above before continuing. Use `python3.12` or
 the Windows `py -3.12` launcher instead if needed, after verifying its exact
 patch version.
 
@@ -253,7 +254,7 @@ steps after extraction; it is not a portable installation bundle.
 
 ### Prerequisites
 - Windows 10/11
-- CPython 3.12.13 (approved Core; source compatibility is 3.12)
+- CPython 3.12.13 for `v6.0.0-beta.1` or 3.12.16 for `main`
 - Node.js + npm for the supported source/npm environment preparation or
   Nagare visual editor development; a prepared Core process does not itself
   require Node.js unless a selected engine or tool does
@@ -344,7 +345,7 @@ native dependencies.
 
 ### Prerequisites
 - Ubuntu 22.04+ recommended
-- CPython 3.12.13 + venv
+- CPython 3.12.13 for `v6.0.0-beta.1` or 3.12.16 for `main`, with venv
 - Node.js + npm for the supported source/npm environment preparation or
   Nagare editor work
 

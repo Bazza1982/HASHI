@@ -5,9 +5,9 @@
 set -euo pipefail
 
 SOURCE_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PYTHON_VERSION="3.12.13"
-PBS_DATE="20260303"
-PYTHON_SHA256_AARCH64="377234f346fce41b6d3112b5ead89cb6af2d5596244f9edc1a739065770dde1f"
+PYTHON_VERSION="3.12.16"
+PBS_DATE="20261026"
+PYTHON_SHA256_AARCH64="353d5f1b4fd2715e7053f12f068435d5bbad16b91e057006b5d01e0925709a7e"
 
 BUILD_ROOT=""
 DOWNLOAD_ROOT=""
@@ -137,7 +137,7 @@ tar -xzf "$python_archive" -C "$BUILD_ROOT"
 PYTHON_EXE="$BUILD_ROOT/python/bin/python3"
 [ -x "$PYTHON_EXE" ] || fail "The verified archive did not contain python/bin/python3"
 "$PYTHON_EXE" -B -c \
-    "import sys; raise SystemExit(0 if sys.version_info[:3] == (3, 12, 13) and sys.platform == 'darwin' else 1)" || \
+    "import platform, sys; sys.exit(platform.python_version() != sys.argv[1] or sys.platform != 'darwin')" "$PYTHON_VERSION" || \
     fail "The extracted interpreter does not match the approved macOS runtime."
 
 echo "[4/5] Installing the pinned standard dependency generation..."

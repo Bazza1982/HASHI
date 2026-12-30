@@ -284,7 +284,7 @@ function main() {
     try { return checkRuntime(candidate, false); } catch (_) { return false; }
   });
   if (!base) {
-    incomplete('Approved CPython 3.12.13 was not found.');
+    incomplete('Approved CPython 3.12.16 was not found.');
     return 1;
   }
 

@@ -23,7 +23,7 @@ from orchestrator.config_json import (  # noqa: E402 -- standalone checkout root
 from scripts import provision_paddle_ocr_models as models  # noqa: E402
 
 LOCK = ROOT / "constraints" / "ocr-py312.lock"
-APPROVED_PYTHON = "3.12.13"
+APPROVED_PYTHON = "3.12.16"
 
 
 class OCRRuntimeError(RuntimeError):

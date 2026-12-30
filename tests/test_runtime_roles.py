@@ -148,15 +148,15 @@ def test_core_python_build_update_cannot_change_the_functions_policy_identity(tm
         lock.write_bytes((ROOT / policy.standard_lock).read_bytes())
     old_core = runtime_policy_digest(tmp_path, core)
     old_functions = runtime_policy_digest(tmp_path, functions)
-    source = source.replace('python = "3.12.13"', 'python = "3.12.14"', 1)
-    source = source.replace('portable-build-date = "20260303"', 'portable-build-date = "20260401"', 1)
+    source = source.replace('python = "3.12.16"', 'python = "3.12.17"', 1)
+    source = source.replace('portable-build-date = "20261026"', 'portable-build-date = "20260401"', 1)
     policy_file.write_text(source, encoding="utf-8")
     core = load_runtime_policy(tmp_path, role=CORE_HOST_ROLE)
     functions = load_runtime_policy(tmp_path, role=FUNCTIONS_ROLE)
-    assert core.python_text == "3.12.14"
+    assert core.python_text == "3.12.17"
     assert core.portable_build_date == "20260401"
-    assert functions.python_text == "3.12.13"
-    assert functions.portable_build_date == "20260303"
+    assert functions.python_text == "3.12.16"
+    assert functions.portable_build_date == "20261026"
     assert runtime_policy_digest(tmp_path, core) != old_core
     assert runtime_policy_digest(tmp_path, functions) == old_functions
 

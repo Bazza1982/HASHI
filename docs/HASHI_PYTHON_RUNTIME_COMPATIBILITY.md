@@ -173,7 +173,7 @@ The machine-readable authority is `[tool.hashi.runtime]` in `pyproject.toml`:
 
 ```text
 implementation:    CPython
-approved Python:   3.12.13
+approved Python:   3.12.16
 source range:      >=3.12,<3.13
 standard lock:     constraints/standard-py312.lock
 Core API:          3
@@ -443,7 +443,7 @@ HASHI3 may be promoted to HASHI1/HASHI2 only after:
   reboot suites pass;
 - the curated Core gate and explicit offline product suite pass;
 - protected-Core and runtime-authority checks pass;
-- a real HASHI3 cold start reports CPython 3.12.13 and Worker protocol 1;
+- a real HASHI3 cold start reports CPython 3.12.16 and Worker protocol 1;
 - targeted and repeated live reboots preserve the Core PID and shared services for Agent-only updates;
 - an injected candidate failure is shown to leave the active generation live;
 - launchers, CI, containers and portable builders agree with
