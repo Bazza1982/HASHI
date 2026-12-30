@@ -46,6 +46,15 @@ Turn; the direction sentence becomes the first attachment's caption. Native
 `turn/steer` carries text only, so an attachment always uses the interrupt and
 linked-successor path. A bare `/steer` with an attachment is not a usage error.
 
+The authenticated Session API is the inbound path the Workbench actually uses
+for messages that carry files. A `/api/v1/sessions/{id}/runs` request whose
+content holds `/steer` or `/steer <direction>` plus committed attachments runs
+the same command: the new Turn keeps the very attachments the Session has
+already committed, and the usual acceptance receipt reports the new Run. A
+rejected body (413 oversized, 400 control characters) is reported as itself on
+the `/api/chat` entries and the Session API entry alike, and an upload staged
+for a rejected command is removed instead of being left behind.
+
 ## Codex App Server mapping
 
 The adapter sends the documented App Server operation:
@@ -259,3 +268,11 @@ delivered unchanged without a mid-task wrapper.
   sentence plus screenshot, bare `/steer` plus screenshot, the busy interrupt
   path, and both `/api/chat` upload entries. Runtime adoption and external
   frontend acceptance are not claimed here.
+- Correction (review round 1): the Workbench sends a message with files through
+  the authenticated Session API (`/api/v1/sessions/{id}/runs`), not `/api/chat`,
+  so the command now also runs there, reusing the attachments that Session has
+  already committed. Oversized and control-character bodies coming through
+  `/api/chat` are typed 413/400 responses instead of a server error, and a
+  rejected command no longer leaves its upload behind. Focused offline tests
+  cover both Session API variants (bare and with a sentence), the busy
+  interrupt through that entry, and the typed rejections with upload cleanup.

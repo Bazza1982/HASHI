@@ -7450,6 +7450,10 @@ class WorkbenchApiServer:
         raw = str(text or "").lstrip()
         if not raw.startswith("/"):
             return None
+        if is_steer_command_line(raw):
+            # /steer never transfers Agent configuration, and its body is not
+            # word-split by this gate's parser.
+            return None
         command, arguments = parse_slash_command_text(raw)
         if not command:
             return None
@@ -10559,6 +10563,19 @@ class WorkbenchApiServer:
                 "idempotency_key": idempotency_key,
                 "canonical_content": canonical_content,
             }
+        if attachment_blocks and is_steer_command_line(text):
+            # The Workbench sends files through this authenticated Session API:
+            # a /steer that carries attachments stays the command and keeps the
+            # attachments it has already committed.
+            return await self._execute_session_steer_command(
+                runtime=runtime,
+                session=session,
+                owner=owner,
+                text=text,
+                surface=surface,
+                client_id=client_id,
+                canonical_content=canonical_content,
+            )
         from orchestrator import runtime_transfer
 
         transfer_session_metadata = {
@@ -10670,6 +10687,104 @@ class WorkbenchApiServer:
             state=transcript_state,
             request_id=str(request_id),
         )
+        run = self.session_store.get_run_by_request(request_id)
+        return {
+            "session_id": session["session_id"],
+            "run_id": run["run_id"],
+            "message_id": run["user_message_id"],
+            "request_id": request_id,
+            "state": run["state"],
+        }
+
+    @staticmethod
+    def _steer_command_media(
+        canonical_content: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Describe already committed Session attachments for ``/steer``."""
+
+        media: list[dict[str, Any]] = []
+        for part in canonical_content.get("parts") or ():
+            if not isinstance(part, Mapping) or part.get("type") != "media":
+                continue
+            kind = (
+                str(part.get("kind") or part.get("modality") or "document")
+                .strip()
+                .casefold()
+            )
+            media.append(
+                {
+                    "attachment_id": str(part.get("attachment_id") or ""),
+                    "local_path": str(part.get("local_ref") or ""),
+                    "media_kind": "photo" if kind == "image" else (kind or "document"),
+                    "filename": str(part.get("filename") or "attachment"),
+                    "mime_type": str(part.get("mime_type") or ""),
+                }
+            )
+        return media
+
+    @staticmethod
+    def _steer_command_request_id(slash_result: Mapping[str, Any]) -> str:
+        request_id = str(slash_result.get("derived_request_id") or "").strip()
+        if request_id:
+            return request_id
+        result = slash_result.get("result")
+        if isinstance(result, Mapping):
+            request_id = str(result.get("request_id") or "").strip()
+            if request_id:
+                return request_id
+            new_run = result.get("new_run")
+            if isinstance(new_run, Mapping):
+                return str(new_run.get("request_id") or "").strip()
+        return ""
+
+    async def _execute_session_steer_command(
+        self,
+        *,
+        runtime: Any,
+        session: Mapping[str, Any],
+        owner: str,
+        text: str,
+        surface: str,
+        client_id: str,
+        canonical_content: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Run a Session API ``/steer`` that carries committed attachments."""
+
+        tui = surface == "tui"
+        slash_result = await try_execute_slash_command_text(
+            runtime,
+            text,
+            source_channel="tui_session_command" if tui else "session_api_command",
+            session_metadata={
+                "session_id": session["session_id"],
+                "owner_id": owner,
+                # The command surface is the Session API connector, exactly as
+                # for a text-only Session command invocation.
+                "connector_id": "tui" if tui else "session_api",
+                "session_surface": "tui" if tui else "session-api",
+                "session_channel_key": client_id,
+                "_hashi_command_media": self._steer_command_media(canonical_content),
+            },
+        )
+        if slash_result is None:
+            raise SteerCommandContractError(
+                "steer_unavailable", "steer command is unavailable", status=400
+            )
+        if slash_result.get("ok") is not True:
+            error_code = str(
+                slash_result.get("error_code")
+                or slash_result.get("error")
+                or "steer_failed"
+            )
+            error_message = str(
+                slash_result.get("error_message")
+                or slash_result.get("error")
+                or error_code
+            )
+            raise SteerCommandContractError(error_code, error_message, status=409)
+        request_id = self._steer_command_request_id(slash_result)
+        if not request_id:
+            raise SessionConflict("steer command did not queue a request")
         run = self.session_store.get_run_by_request(request_id)
         return {
             "session_id": session["session_id"],
@@ -13625,6 +13740,20 @@ class WorkbenchApiServer:
             )
         return await self.handle_chat(request)
 
+    @staticmethod
+    def _command_contract_rejection(exc: SteerCommandContractError):
+        """Report a /steer contract rejection as itself, never a server error."""
+        return web.json_response(
+            {
+                "ok": False,
+                "accepted": False,
+                "error": exc.error_message,
+                "error_code": exc.error_code,
+                "request_outcome": exc.request_outcome,
+            },
+            status=exc.status,
+        )
+
     async def handle_chat(self, request):
         runtime_map = self._runtime_map()
 
@@ -13784,15 +13913,20 @@ class WorkbenchApiServer:
                             "mime_type": str(upload["content_type"] or ""),
                         }
                     )
-                slash_result = await try_execute_slash_command_text(
-                    runtime,
-                    text,
-                    source_channel="api_chat",
-                    session_metadata={
-                        **session_metadata,
-                        "_hashi_command_media": steer_media,
-                    },
-                )
+                try:
+                    slash_result = await try_execute_slash_command_text(
+                        runtime,
+                        text,
+                        source_channel="api_chat",
+                        session_metadata={
+                            **session_metadata,
+                            "_hashi_command_media": steer_media,
+                        },
+                    )
+                except SteerCommandContractError as exc:
+                    for path in steer_paths:
+                        path.unlink(missing_ok=True)
+                    return self._command_contract_rejection(exc)
                 if slash_result is not None:
                     slash_result["agent"] = agent_name
                     slash_result["slash_command"] = True
@@ -13824,12 +13958,15 @@ class WorkbenchApiServer:
                 )
                 if denied is not None:
                     return denied
-                slash_result = await try_execute_slash_command_text(
-                    runtime,
-                    text,
-                    source_channel="api_chat",
-                    session_metadata=session_metadata,
-                )
+                try:
+                    slash_result = await try_execute_slash_command_text(
+                        runtime,
+                        text,
+                        source_channel="api_chat",
+                        session_metadata=session_metadata,
+                    )
+                except SteerCommandContractError as exc:
+                    return self._command_contract_rejection(exc)
                 if slash_result is not None:
                     slash_result["agent"] = agent_name
                     slash_result["slash_command"] = True
@@ -14969,24 +15106,28 @@ class WorkbenchApiServer:
                     content_type=declared_type,
                 )
                 if is_steer_command_line(text):
-                    slash_result = await try_execute_slash_command_text(
-                        runtime,
-                        text,
-                        source_channel=(
-                            "tui" if source.casefold() == "tui" else "api_chat"
-                        ),
-                        session_metadata={
-                            **session_metadata,
-                            "_hashi_command_media": [
-                                {
-                                    "local_path": str(local_path),
-                                    "media_kind": media_kind,
-                                    "filename": original_name,
-                                    "mime_type": str(declared_type or ""),
-                                }
-                            ],
-                        },
-                    )
+                    try:
+                        slash_result = await try_execute_slash_command_text(
+                            runtime,
+                            text,
+                            source_channel=(
+                                "tui" if source.casefold() == "tui" else "api_chat"
+                            ),
+                            session_metadata={
+                                **session_metadata,
+                                "_hashi_command_media": [
+                                    {
+                                        "local_path": str(local_path),
+                                        "media_kind": media_kind,
+                                        "filename": original_name,
+                                        "mime_type": str(declared_type or ""),
+                                    }
+                                ],
+                            },
+                        )
+                    except SteerCommandContractError as exc:
+                        local_path.unlink(missing_ok=True)
+                        return self._command_contract_rejection(exc)
                     if slash_result is not None:
                         slash_result["agent"] = agent_name
                         slash_result["slash_command"] = True
@@ -15038,12 +15179,15 @@ class WorkbenchApiServer:
         denied = self._guard_config_transfer_text(request, str(agent_name), text)
         if denied is not None:
             return denied
-        slash_result = await try_execute_slash_command_text(
-            runtime,
-            text,
-            source_channel="tui" if source.casefold() == "tui" else "api_chat",
-            session_metadata=session_metadata,
-        )
+        try:
+            slash_result = await try_execute_slash_command_text(
+                runtime,
+                text,
+                source_channel="tui" if source.casefold() == "tui" else "api_chat",
+                session_metadata=session_metadata,
+            )
+        except SteerCommandContractError as exc:
+            return self._command_contract_rejection(exc)
         if slash_result is not None:
             slash_result["agent"] = agent_name
             slash_result["slash_command"] = True

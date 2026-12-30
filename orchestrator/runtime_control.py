@@ -261,18 +261,22 @@ def _steer_media_items(update: Any, context: Any) -> list[dict[str, Any]]:
             if not isinstance(entry, dict):
                 continue
             local_path = str(entry.get("local_path") or "").strip()
-            if not local_path:
+            # The Session API hands over attachments it has already committed,
+            # so an entry may name its attachment instead of a local file.
+            attachment_id = str(entry.get("attachment_id") or "").strip()
+            if not local_path and not attachment_id:
                 continue
             items.append(
                 {
                     "local_path": local_path,
+                    "attachment_id": attachment_id,
                     "media_kind": (
                         str(entry.get("media_kind") or "document").strip().casefold()
                         or "document"
                     ),
                     "filename": str(
                         entry.get("filename")
-                        or Path(local_path).name
+                        or (Path(local_path).name if local_path else "")
                         or "attachment"
                     ),
                     "mime_type": str(
@@ -316,15 +320,36 @@ async def _prepare_command_media(
     media_items: list[dict[str, Any]],
 ) -> tuple[str, dict[str, Any], dict[str, Any] | None, tuple[str, ...]]:
     """Bind /steer attachments to the new request through the media store."""
-    from orchestrator.multimodal_contract import canonical_request_content
+    from orchestrator.multimodal_contract import (
+        attachment_manifest,
+        canonical_request_content,
+    )
     from orchestrator.runtime_media import _single_attachment_request
+
+    store = getattr(runtime, "session_store", None)
+    session_id = str(request_metadata.get("session_id") or "").strip()
+    owner_id = str(request_metadata.get("owner_id") or "").strip()
+    local_items: list[dict[str, Any]] = []
+    committed_items: list[dict[str, Any]] = []
+    for item in media_items:
+        if (
+            str(item.get("attachment_id") or "").strip()
+            and store is not None
+            and session_id
+            and owner_id
+        ):
+            # The authenticated Session API already committed these bytes: the
+            # steered turn references them instead of writing a second copy.
+            committed_items.append(item)
+        else:
+            local_items.append(item)
 
     parts: list[dict[str, Any]] = []
     next_index = 1
     if str(prompt or "").strip():
         parts.append({"type": "text", "item_index": next_index, "text": str(prompt)})
         next_index += 1
-    for item in media_items:
+    for item in local_items:
         local_path = Path(str(item.get("local_path") or ""))
         if not local_path.is_file():
             continue
@@ -343,21 +368,63 @@ async def _prepare_command_media(
             normalized["item_index"] = next_index
             next_index += 1
             parts.append(normalized)
-    if not any(part.get("type") == "media" for part in parts):
-        return prompt, request_metadata, None, ()
-    request_content = canonical_request_content(parts)
-    from orchestrator.telegram_media_admission import admit_session_media
+    staged: tuple[str, ...] = ()
+    request_content: dict[str, Any] | None = None
+    if any(part.get("type") == "media" for part in parts):
+        request_content = canonical_request_content(parts)
+        from orchestrator.telegram_media_admission import admit_session_media
 
-    prompt, request_content, request_metadata, staged = await asyncio.to_thread(
-        admit_session_media,
-        runtime,
-        source=source,
-        chat_id=chat_id,
-        prompt=prompt,
-        request_content=request_content,
-        request_metadata=dict(request_metadata),
-        idempotency_key=None,
-    )
+        prompt, request_content, request_metadata, staged = await asyncio.to_thread(
+            admit_session_media,
+            runtime,
+            source=source,
+            chat_id=chat_id,
+            prompt=prompt,
+            request_content=request_content,
+            request_metadata=dict(request_metadata),
+            idempotency_key=None,
+        )
+        parts = [dict(part) for part in request_content["parts"]]
+        next_index = (
+            max((int(part.get("item_index") or 0) for part in parts), default=0) + 1
+        )
+        request_metadata = dict(request_metadata)
+    if not committed_items:
+        return prompt, request_metadata, request_content, tuple(staged)
+
+    for item in committed_items:
+        canonical = store.attachment_canonical_part(
+            session_id=session_id,
+            owner_id=owner_id,
+            attachment_id=str(item["attachment_id"]).strip(),
+            item_index=next_index,
+        )
+        media_kind = str(item.get("media_kind") or "").strip().casefold()
+        if media_kind:
+            canonical["kind"] = media_kind
+        parts.append(canonical)
+        next_index += 1
+    request_content = canonical_request_content(parts)
+    request_metadata = dict(request_metadata)
+    request_metadata["canonical_content_version"] = request_content["version"]
+    request_metadata["attachment_manifest"] = [
+        dict(item) for item in attachment_manifest(request_content)
+    ]
+    request_metadata["session_message_content"] = [
+        {"type": "text", "text": part["text"]}
+        if part["type"] == "text"
+        else {
+            "type": "attachment",
+            "attachment_id": part["attachment_id"],
+            "caption": str(part.get("caption") or ""),
+            **(
+                {"semantic_role": part["semantic_role"]}
+                if part.get("semantic_role")
+                else {}
+            ),
+        }
+        for part in request_content["parts"]
+    ]
     return prompt, request_metadata, request_content, tuple(staged)
 
 

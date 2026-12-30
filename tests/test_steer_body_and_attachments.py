@@ -423,3 +423,300 @@ async def test_api_chat_multipart_steer_with_a_screenshot_delivers_the_upload(tm
     assert part["filename"] == "screenshot.png"
     assert part["modality"] == "image"
     assert "fix the header with this screenshot" in enqueued[0]["prompt"]
+
+
+def _session_steer_runtime(tmp_path):
+    """A Session API server whose runtime runs the real ``cmd_steer``."""
+
+    server, runtime = _server(tmp_path)
+    runtime.cmd_steer = lambda update, context: runtime_control.cmd_steer(
+        runtime, update, context
+    )
+    runtime.config = SimpleNamespace(active_backend="her-v2")
+    runtime.global_config = server.global_config
+    runtime.logger = logging.getLogger("test.steer.session")
+    runtime._is_authorized_user = lambda user_id: True
+    runtime.queue = SimpleNamespace(empty=lambda: True, qsize=lambda: 0)
+    runtime.current_request_meta = None
+    runtime.session_store = server.session_store
+    steered: list[dict] = []
+
+    async def enqueue_request(chat_id, prompt, source, summary, **options):
+        steered.append(
+            {
+                "chat_id": chat_id,
+                "prompt": prompt,
+                "source": source,
+                "summary": summary,
+                **options,
+            }
+        )
+        request_metadata = dict(options.get("request_metadata") or {})
+        request_id = f"req-steer-{len(steered)}"
+        server.session_store.accept_run(
+            session_id=request_metadata["session_id"],
+            owner_id=request_metadata["owner_id"],
+            agent_id=runtime.name,
+            request_id=request_id,
+            text=str(request_metadata.get("session_message_text", prompt)),
+            source=source,
+            idempotency_key=str(options.get("idempotency_key") or request_id),
+            content=request_metadata.get("session_message_content"),
+        )
+        return request_id
+
+    runtime.enqueue_request = enqueue_request
+    return server, runtime, steered
+
+
+async def _session_with_a_committed_screenshot(server):
+    """The real Workbench intake: stage, upload, then commit a screenshot."""
+
+    import hashlib
+
+    from tests.test_session_api import _Request
+
+    created = json.loads(
+        (
+            await server.handle_v1_sessions_create(
+                _Request({"agent_id": "lily", "title": "Steer"})
+            )
+        ).text
+    )
+    session_id = created["session"]["session_id"]
+    staged = json.loads(
+        (
+            await server.handle_v1_attachment_stage(
+                _Request(
+                    {
+                        "filename": "screenshot.png",
+                        "media_type": "image/png",
+                        "size_bytes": len(PNG_BYTES),
+                        "sha256": hashlib.sha256(PNG_BYTES).hexdigest(),
+                    },
+                    match_info={"session_id": session_id},
+                )
+            )
+        ).text
+    )["attachment"]
+    attachment_id = staged["attachment_id"]
+    uploaded = await server.handle_v1_attachment_upload(
+        _Request(
+            match_info={"session_id": session_id, "attachment_id": attachment_id},
+            headers={"Content-Type": "image/png"},
+            body=PNG_BYTES,
+        )
+    )
+    assert uploaded.status == 200
+    committed = await server.handle_v1_attachment_commit(
+        _Request(
+            match_info={"session_id": session_id, "attachment_id": attachment_id}
+        )
+    )
+    assert committed.status == 200
+    return session_id, attachment_id
+
+
+def _session_steer_run_request(session_id, command_text, attachment_id):
+    from tests.test_session_api import _Request
+
+    return _Request(
+        {
+            "idempotency_key": "session-steer-with-screenshot",
+            "surface": "hashi-workbench-v2",
+            "message": {
+                "content": [
+                    {"type": "text", "text": command_text},
+                    {"type": "attachment", "attachment_id": attachment_id},
+                ]
+            },
+        },
+        match_info={"session_id": session_id},
+        headers={"X-Client-Id": "workbench-steer"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command_text", ["/steer", "/steer fix the header with this screenshot"]
+)
+async def test_session_api_steer_with_a_committed_screenshot_runs_the_steer_command(
+    tmp_path, command_text
+):
+    server, runtime, steered = _session_steer_runtime(tmp_path)
+    session_id, attachment_id = await _session_with_a_committed_screenshot(server)
+
+    response = await server.handle_v1_session_runs_create(
+        _session_steer_run_request(session_id, command_text, attachment_id)
+    )
+    payload = json.loads(response.text)
+
+    assert response.status == 202, payload
+    assert payload["ok"] is True and payload["state"] == "queued"
+    assert runtime.api_media_calls == []
+    assert len(steered) == 1
+    assert steered[0]["source"] == "text"
+    part = _media_part(steered[0]["request_content"])
+    # The committed Session attachment rides into the steered turn unchanged.
+    assert part["attachment_id"] == attachment_id
+    assert part["filename"] == "screenshot.png"
+    assert part["modality"] == "image"
+    user_messages = [
+        message
+        for message in server.session_store.messages(session_id, owner_id="user:7")
+        if message["role"] == "user"
+    ]
+    assert len(user_messages) == 1
+    content = user_messages[0]["content"]
+    assert [block["type"] for block in content] == ["text", "attachment"]
+    assert content[1]["attachment_id"] == attachment_id
+
+
+@pytest.mark.asyncio
+async def test_session_api_busy_steer_interrupts_the_turn_and_forwards_the_screenshot(
+    tmp_path, monkeypatch
+):
+    server, runtime, steered = _session_steer_runtime(tmp_path)
+    session_id, attachment_id = await _session_with_a_committed_screenshot(server)
+    runtime.current_request_meta = {
+        "request_id": "req-active",
+        "session_id": session_id,
+        "prompt": "original task",
+    }
+    events: list[str] = []
+
+    async def native_steer_active(*args, **kwargs):
+        events.append("native_steer")
+        return {"status": "accepted", "method": "turn/steer"}
+
+    async def interrupt_active_backend(runtime_, *, reason):
+        events.append(f"interrupt:{reason}")
+        return reason
+
+    async def continuation_evidence(runtime_, request_id):
+        return {"evidence_ref": "steer-evidence"}
+
+    async def clear_request_queue(runtime_, *, session_id=None):
+        events.append("clear_queue")
+        return 0
+
+    async def delayed_count(runtime_, *, session_id=None):
+        return 0
+
+    monkeypatch.setattr(runtime_control, "_native_steer_active", native_steer_active)
+    monkeypatch.setattr(
+        runtime_control, "_interrupt_active_backend", interrupt_active_backend
+    )
+    monkeypatch.setattr(
+        runtime_control, "_steer_continuation_evidence", continuation_evidence
+    )
+    monkeypatch.setattr(runtime_control, "_clear_request_queue", clear_request_queue)
+    monkeypatch.setattr(runtime_control.runtime_pending, "delayed_count", delayed_count)
+
+    response = await server.handle_v1_session_runs_create(
+        _session_steer_run_request(
+            session_id, "/steer focus on the header instead", attachment_id
+        )
+    )
+    payload = json.loads(response.text)
+
+    assert response.status == 202, payload
+    # Native turn/steer carries text only, so the attachment interrupts first.
+    assert "native_steer" not in events
+    assert "interrupt:STEERED" in events
+    assert len(steered) == 1 and steered[0]["source"] == "steer"
+    assert runtime.current_request_meta.get("session_id") == session_id
+    assert _media_part(steered[0]["request_content"])["attachment_id"] == attachment_id
+    assert "focus on the header instead" in steered[0]["prompt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command_text, expected_status, expected_code",
+    [
+        (
+            "/steer " + "x" * (MAX_STEER_DIRECTION_CHARS + 1),
+            413,
+            "steer_direction_too_large",
+        ),
+        ("/steer fix\x00the header", 400, "steer_direction_invalid"),
+    ],
+)
+async def test_api_chat_multipart_steer_rejections_are_typed_and_leave_no_upload(
+    tmp_path, command_text, expected_status, expected_code
+):
+    from aiohttp import FormData
+    from aiohttp.test_utils import TestClient, TestServer
+
+    server, runtime, enqueued = _steer_api_runtime(tmp_path)
+    async with TestClient(TestServer(server.app)) as client:
+        form = FormData()
+        form.add_field("agent", "lily")
+        form.add_field("text", command_text)
+        form.add_field(
+            "files", PNG_BYTES, filename="screenshot.png", content_type="image/png"
+        )
+        response = await client.post("/api/chat", data=form)
+        payload = await response.json()
+
+    assert response.status == expected_status, payload
+    assert payload["ok"] is False and payload["error_code"] == expected_code
+    assert enqueued == []
+    assert [path for path in runtime.media_dir.rglob("*") if path.is_file()] == []
+
+
+@pytest.mark.asyncio
+async def test_api_chat_json_attachment_steer_oversize_is_413_and_keeps_no_upload(
+    tmp_path,
+):
+    import base64
+    import hashlib
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    server, runtime, enqueued = _steer_api_runtime(tmp_path)
+    async with TestClient(TestServer(server.app)) as client:
+        response = await client.post(
+            "/api/chat",
+            json={
+                "agent": "lily",
+                "source": "api",
+                "text": "/steer " + "x" * (MAX_STEER_DIRECTION_CHARS + 1),
+                "attachment": {
+                    "filename": "image.png",
+                    "media_type": "image/png",
+                    "content_b64": base64.b64encode(PNG_BYTES).decode("ascii"),
+                    "size_bytes": len(PNG_BYTES),
+                    "sha256": hashlib.sha256(PNG_BYTES).hexdigest(),
+                },
+            },
+        )
+        payload = await response.json()
+
+    assert response.status == 413, payload
+    assert payload["ok"] is False
+    assert payload["error_code"] == "steer_direction_too_large"
+    assert enqueued == []
+    assert [path for path in runtime.media_dir.rglob("*") if path.is_file()] == []
+
+
+@pytest.mark.asyncio
+async def test_api_chat_text_only_steer_oversize_is_413(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    server, runtime, enqueued = _steer_api_runtime(tmp_path)
+    async with TestClient(TestServer(server.app)) as client:
+        response = await client.post(
+            "/api/chat",
+            json={
+                "agent": "lily",
+                "source": "api",
+                "text": "/steer " + "x" * (MAX_STEER_DIRECTION_CHARS + 1),
+            },
+        )
+        payload = await response.json()
+
+    assert response.status == 413, payload
+    assert payload["ok"] is False
+    assert payload["error_code"] == "steer_direction_too_large"
+    assert enqueued == []
