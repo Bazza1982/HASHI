@@ -9,6 +9,13 @@ import re
 import shlex
 from collections.abc import Iterable
 
+from orchestrator.steer_command_contract import (
+    MAX_STEER_COMMAND_CHARS,
+    SteerCommandContractError,
+    is_steer_command_line,
+    parse_steer_command_arguments,
+)
+
 MAX_SYS_PROMPT_CHARS = 65_536
 MAX_SYS_COMMAND_CHARS = MAX_SYS_PROMPT_CHARS + 256
 SYS_TEXT_ACTIONS = frozenset({"save", "replace"})
@@ -185,7 +192,11 @@ def is_sys_command_line(command_line: str) -> bool:
 
 
 def command_line_limit(command_line: str, *, default: int = 16_384) -> int:
-    return MAX_SYS_COMMAND_CHARS if is_sys_command_line(command_line) else default
+    if is_sys_command_line(command_line):
+        return MAX_SYS_COMMAND_CHARS
+    if is_steer_command_line(command_line):
+        return MAX_STEER_COMMAND_CHARS
+    return default
 
 
 def validate_command_line_length(command_line: str, *, default: int = 16_384) -> None:
@@ -195,6 +206,10 @@ def validate_command_line_length(command_line: str, *, default: int = 16_384) ->
         normalize_sys_arguments(
             parse_sys_command_arguments(match.group(1) if match else "")
         )
+    if is_steer_command_line(command_line):
+        raw = str(command_line or "").lstrip()
+        match = re.match(r"/[^\s]+([\s\S]*)$", raw)
+        parse_steer_command_arguments(match.group(1) if match else "")
     limit = command_line_limit(command_line, default=default)
     if len(str(command_line or "")) <= limit:
         return
@@ -203,6 +218,13 @@ def validate_command_line_length(command_line: str, *, default: int = 16_384) ->
             "sys_prompt_too_large",
             f"System prompt command is too long. The prompt text maximum is "
             f"{MAX_SYS_PROMPT_CHARS} characters.",
+        )
+    if is_steer_command_line(command_line):
+        raise SteerCommandContractError(
+            "steer_direction_too_large",
+            "Steer direction is too long. The direction text maximum is "
+            f"{MAX_STEER_COMMAND_CHARS - 256} characters.",
+            status=413,
         )
     raise ValueError("command is too long")
 

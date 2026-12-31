@@ -124,7 +124,7 @@ def _select_runtime(code_root: Path, *, full: bool = True) -> list[str]:
             return _without_bytecode(command)
     kind = "runtime and dependency lock" if full else "runtime"
     raise InstanceRegistryError(
-        f"No approved CPython 3.12.13 {kind} is available for {code_root}."
+        f"No approved CPython 3.12.16 {kind} is available for {code_root}."
     )
 
 

@@ -44,6 +44,12 @@ from orchestrator.admin_local_testing import (
     supported_commands,
     try_execute_slash_command_text,
 )
+from orchestrator.steer_command_contract import (
+    SteerCommandContractError,
+    admit_session_steer,
+    is_steer_command_line,
+    normalize_steer_arguments,
+)
 from orchestrator.sys_command_contract import (
     SysCommandContractError,
     config_transfer_target_agent,
@@ -7445,6 +7451,10 @@ class WorkbenchApiServer:
         raw = str(text or "").lstrip()
         if not raw.startswith("/"):
             return None
+        if is_steer_command_line(raw):
+            # /steer never transfers Agent configuration, and its body is not
+            # word-split by this gate's parser.
+            return None
         command, arguments = parse_slash_command_text(raw)
         if not command:
             return None
@@ -8738,6 +8748,8 @@ class WorkbenchApiServer:
                 resolved_status = (
                     413 if error.error_code == "sys_prompt_too_large" else 400
                 )
+            elif isinstance(error, SteerCommandContractError):
+                resolved_status = error.status
             elif isinstance(error, (ValueError, TypeError)):
                 resolved_status = 400
             else:
@@ -10588,6 +10600,25 @@ class WorkbenchApiServer:
                 )
                 if transfer_response is not None:
                     return transfer_response
+        if attachment_blocks and is_steer_command_line(text):
+            # The Workbench sends files through this authenticated Session API:
+            # a /steer that carries attachments stays the command and keeps the
+            # attachments it has already committed.  It sits behind the same
+            # transfer fence and admits through the Session's idempotency and
+            # context-generation protection before anything interrupts a turn.
+            return await self._execute_session_steer_command(
+                runtime=runtime,
+                session=session,
+                owner=owner,
+                text=text,
+                surface=surface,
+                client_id=client_id,
+                canonical_content=canonical_content,
+                idempotency_key=idempotency_key,
+                expected_context_generation=payload.get(
+                    "session_context_generation"
+                ),
+            )
         transcript_state = self._begin_session_voice_transcription(
             runtime=runtime,
             canonical_content=canonical_content,
@@ -10663,6 +10694,163 @@ class WorkbenchApiServer:
             state=transcript_state,
             request_id=str(request_id),
         )
+        run = self.session_store.get_run_by_request(request_id)
+        return {
+            "session_id": session["session_id"],
+            "run_id": run["run_id"],
+            "message_id": run["user_message_id"],
+            "request_id": request_id,
+            "state": run["state"],
+        }
+
+    @staticmethod
+    def _steer_command_media(
+        canonical_content: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Describe already committed Session attachments for ``/steer``."""
+
+        media: list[dict[str, Any]] = []
+        for part in canonical_content.get("parts") or ():
+            if not isinstance(part, Mapping) or part.get("type") != "media":
+                continue
+            kind = (
+                str(part.get("kind") or part.get("modality") or "document")
+                .strip()
+                .casefold()
+            )
+            media.append(
+                {
+                    "attachment_id": str(part.get("attachment_id") or ""),
+                    "local_path": str(part.get("local_ref") or ""),
+                    "media_kind": "photo" if kind == "image" else (kind or "document"),
+                    "filename": str(part.get("filename") or "attachment"),
+                    "mime_type": str(part.get("mime_type") or ""),
+                }
+            )
+        return media
+
+    @staticmethod
+    def _steer_command_request_id(slash_result: Mapping[str, Any]) -> str:
+        request_id = str(slash_result.get("derived_request_id") or "").strip()
+        if request_id:
+            return request_id
+        result = slash_result.get("result")
+        if isinstance(result, Mapping):
+            request_id = str(result.get("request_id") or "").strip()
+            if request_id:
+                return request_id
+            new_run = result.get("new_run")
+            if isinstance(new_run, Mapping):
+                return str(new_run.get("request_id") or "").strip()
+        return ""
+
+    async def _execute_session_steer_command(
+        self,
+        *,
+        runtime: Any,
+        session: Mapping[str, Any],
+        owner: str,
+        text: str,
+        surface: str,
+        client_id: str,
+        canonical_content: Mapping[str, Any],
+        idempotency_key: str = "",
+        expected_context_generation: Any = None,
+    ) -> dict[str, Any]:
+        """Run a Session API ``/steer`` that carries committed attachments.
+
+        The Session admission protection that guards an ordinary message guards
+        this command first: a stale context generation is refused, and an
+        Idempotency-Key that already admitted a Run returns that Run instead of
+        interrupting the active turn a second time.
+        """
+
+        session_id = session["session_id"]
+
+        def admitted_run() -> dict[str, Any] | None:
+            """Judge this request against the Session as it stands right now.
+
+            Read fresh, so the same check can run again once the command owns
+            its lock: a generation switch or a concurrent retry that landed
+            while this request waited is what decides the request, not the
+            snapshot taken when it arrived.
+            """
+
+            return admit_session_steer(
+                self.session_store,
+                session_id=session_id,
+                owner_id=owner,
+                expected_context_generation=expected_context_generation,
+                idempotency_key=idempotency_key,
+            )
+
+        replay = admitted_run()
+        if replay is not None:
+            return {"session_id": session_id, **replay}
+        tui = surface == "tui"
+        try:
+            slash_result = await try_execute_slash_command_text(
+                runtime,
+                text,
+                source_channel="tui_session_command" if tui else "session_api_command",
+                session_metadata={
+                    "session_id": session_id,
+                    "owner_id": owner,
+                    # The command surface is the Session API connector, exactly as
+                    # for a text-only Session command invocation.
+                    "connector_id": "tui" if tui else "session_api",
+                    "session_surface": "tui" if tui else "session-api",
+                    "session_channel_key": client_id,
+                    "_hashi_command_media": self._steer_command_media(
+                        canonical_content
+                    ),
+                    "_hashi_command_idempotency_key": str(idempotency_key),
+                    # A Function Worker owns the command lock, so the admission
+                    # facts travel with the command and are judged again there.
+                    "_hashi_expected_context_generation": (
+                        expected_context_generation
+                    ),
+                },
+                admission_guard=admitted_run,
+            )
+        except Exception as exc:
+            # A Worker judges the same admission under its own command lock;
+            # its typed refusal must reach the caller as the Session conflict
+            # it is, not as an unrelated server failure.
+            from orchestrator.function_worker_protocol import (
+                FunctionWorkerRemoteError,
+            )
+
+            remote = (
+                exc.error
+                if isinstance(exc, FunctionWorkerRemoteError)
+                and isinstance(exc.error, Mapping)
+                else {}
+            )
+            if remote.get("type") == "SessionConflict":
+                raise SessionConflict(
+                    str(remote.get("message") or "session_conflict")
+                ) from exc
+            raise
+        if slash_result is None:
+            raise SteerCommandContractError(
+                "steer_unavailable", "steer command is unavailable", status=400
+            )
+        if slash_result.get("ok") is not True:
+            error_code = str(
+                slash_result.get("error_code")
+                or slash_result.get("error")
+                or "steer_failed"
+            )
+            error_message = str(
+                slash_result.get("error_message")
+                or slash_result.get("error")
+                or error_code
+            )
+            raise SteerCommandContractError(error_code, error_message, status=409)
+        request_id = self._steer_command_request_id(slash_result)
+        if not request_id:
+            raise SessionConflict("steer command did not queue a request")
         run = self.session_store.get_run_by_request(request_id)
         return {
             "session_id": session["session_id"],
@@ -11380,7 +11568,11 @@ class WorkbenchApiServer:
             evidence_arguments = list(arguments)
             if command == "sys":
                 arguments = normalize_sys_arguments(arguments)
-            if command != "sys" and (
+            elif command == "steer":
+                # One opaque sentence: the word-count and short-argument
+                # ceilings belong to tokenized commands, not to /steer.
+                arguments = normalize_steer_arguments(arguments)
+            if command not in {"sys", "steer"} and (
                 len(arguments) > 64
                 or any(len(argument) > 4096 for argument in arguments)
             ):
@@ -13614,6 +13806,20 @@ class WorkbenchApiServer:
             )
         return await self.handle_chat(request)
 
+    @staticmethod
+    def _command_contract_rejection(exc: SteerCommandContractError):
+        """Report a /steer contract rejection as itself, never a server error."""
+        return web.json_response(
+            {
+                "ok": False,
+                "accepted": False,
+                "error": exc.error_message,
+                "error_code": exc.error_code,
+                "request_outcome": exc.request_outcome,
+            },
+            status=exc.status,
+        )
+
     async def handle_chat(self, request):
         runtime_map = self._runtime_map()
 
@@ -13753,6 +13959,59 @@ class WorkbenchApiServer:
                 if transfer_response is not None:
                     return transfer_response
 
+            if uploads and is_steer_command_line(text):
+                # /steer carries an optional sentence AND attachments into the
+                # steered turn; it is still the command, never a media caption.
+                steer_media = []
+                steer_paths = []
+                for upload in uploads:
+                    local_path, original_name = self._save_upload(
+                        runtime,
+                        filename=upload["filename"],
+                        payload=upload["payload"],
+                    )
+                    steer_paths.append(local_path)
+                    steer_media.append(
+                        {
+                            "local_path": str(local_path),
+                            "media_kind": str(upload["media_kind"]),
+                            "filename": original_name,
+                            "mime_type": str(upload["content_type"] or ""),
+                        }
+                    )
+                try:
+                    slash_result = await try_execute_slash_command_text(
+                        runtime,
+                        text,
+                        source_channel="api_chat",
+                        session_metadata={
+                            **session_metadata,
+                            "_hashi_command_media": steer_media,
+                        },
+                    )
+                except SteerCommandContractError as exc:
+                    for path in steer_paths:
+                        path.unlink(missing_ok=True)
+                    return self._command_contract_rejection(exc)
+                if slash_result is not None:
+                    slash_result["agent"] = agent_name
+                    slash_result["slash_command"] = True
+                    if not slash_result.get("ok"):
+                        for path in steer_paths:
+                            path.unlink(missing_ok=True)
+                    status = 200 if slash_result.get("ok") else 400
+                    return web.json_response(slash_result, status=status)
+                for path in steer_paths:
+                    path.unlink(missing_ok=True)
+                return web.json_response(
+                    {
+                        "ok": False,
+                        "error": "steer command is unavailable",
+                        "error_code": "steer_unavailable",
+                    },
+                    status=400,
+                )
+
             request_ids = []
             if text and not uploads:
                 if re.match(r"^/forget(?:@[A-Za-z0-9_]+)?(?:\s|$)", text, re.IGNORECASE):
@@ -13765,12 +14024,15 @@ class WorkbenchApiServer:
                 )
                 if denied is not None:
                     return denied
-                slash_result = await try_execute_slash_command_text(
-                    runtime,
-                    text,
-                    source_channel="api_chat",
-                    session_metadata=session_metadata,
-                )
+                try:
+                    slash_result = await try_execute_slash_command_text(
+                        runtime,
+                        text,
+                        source_channel="api_chat",
+                        session_metadata=session_metadata,
+                    )
+                except SteerCommandContractError as exc:
+                    return self._command_contract_rejection(exc)
                 if slash_result is not None:
                     slash_result["agent"] = agent_name
                     slash_result["slash_command"] = True
@@ -14909,6 +15171,45 @@ class WorkbenchApiServer:
                     declared_media_type="",
                     content_type=declared_type,
                 )
+                if is_steer_command_line(text):
+                    try:
+                        slash_result = await try_execute_slash_command_text(
+                            runtime,
+                            text,
+                            source_channel=(
+                                "tui" if source.casefold() == "tui" else "api_chat"
+                            ),
+                            session_metadata={
+                                **session_metadata,
+                                "_hashi_command_media": [
+                                    {
+                                        "local_path": str(local_path),
+                                        "media_kind": media_kind,
+                                        "filename": original_name,
+                                        "mime_type": str(declared_type or ""),
+                                    }
+                                ],
+                            },
+                        )
+                    except SteerCommandContractError as exc:
+                        local_path.unlink(missing_ok=True)
+                        return self._command_contract_rejection(exc)
+                    if slash_result is not None:
+                        slash_result["agent"] = agent_name
+                        slash_result["slash_command"] = True
+                        if not slash_result.get("ok"):
+                            local_path.unlink(missing_ok=True)
+                        status = 200 if slash_result.get("ok") else 400
+                        return web.json_response(slash_result, status=status)
+                    local_path.unlink(missing_ok=True)
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error": "steer command is unavailable",
+                            "error_code": "steer_unavailable",
+                        },
+                        status=400,
+                    )
                 admission_started = True
                 request_id = await runtime.enqueue_api_media(
                     local_path=local_path,
@@ -14944,12 +15245,15 @@ class WorkbenchApiServer:
         denied = self._guard_config_transfer_text(request, str(agent_name), text)
         if denied is not None:
             return denied
-        slash_result = await try_execute_slash_command_text(
-            runtime,
-            text,
-            source_channel="tui" if source.casefold() == "tui" else "api_chat",
-            session_metadata=session_metadata,
-        )
+        try:
+            slash_result = await try_execute_slash_command_text(
+                runtime,
+                text,
+                source_channel="tui" if source.casefold() == "tui" else "api_chat",
+                session_metadata=session_metadata,
+            )
+        except SteerCommandContractError as exc:
+            return self._command_contract_rejection(exc)
         if slash_result is not None:
             slash_result["agent"] = agent_name
             slash_result["slash_command"] = True
@@ -16059,7 +16363,7 @@ class WorkbenchApiServer:
         command = payload.get("command") or ""
         if not isinstance(command, str):
             command = ""
-        elif not is_sys_command_line(command):
+        elif not is_sys_command_line(command) and not is_steer_command_line(command):
             command = command.strip()
         chat_id = payload.get("chat_id")
         try:
@@ -16139,7 +16443,7 @@ class WorkbenchApiServer:
         command = payload.get("command") or ""
         if not isinstance(command, str):
             command = ""
-        elif not is_sys_command_line(command):
+        elif not is_sys_command_line(command) and not is_steer_command_line(command):
             command = command.strip()
         owner_id = self._v1_owner_id(request)
         if owner_id is None:

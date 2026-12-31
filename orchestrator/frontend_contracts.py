@@ -11,6 +11,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from orchestrator.steer_command_contract import normalize_steer_arguments
 from orchestrator.sys_command_contract import (
     SYS_SCOPE_ALIASES,
     SYS_TEXT_ACTIONS,
@@ -138,6 +139,10 @@ def _token(value: Any, name: str, *, maximum: int = 256) -> str:
 def _command_arguments(command: str, value: Any) -> list[str]:
     if not isinstance(value, (list, tuple)):
         raise ValueError("command arguments must be a list")
+    if command == "steer":
+        # /steer is one opaque sentence: its length and word count are never
+        # command-argument limits.
+        return normalize_steer_arguments(value)
     if command != "sys":
         if len(value) > 64:
             raise ValueError("command arguments must be a list of at most 64 values")

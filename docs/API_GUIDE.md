@@ -178,6 +178,25 @@ models.
 
 ### HERV3 Provider administration
 
+A live Agent's `allowed_backends` row for `her-v3` reports the selected
+`provider` (adapter), `provider_id` when named, `model`, `effort` and
+`efforts`. Match a named Provider by ID even when two Providers serve the
+same model. Local HLI warm-up follows the active target. A named HLI
+Provider requires its own resolvable endpoint. If it is missing or conflicts
+with the inference endpoint, warm-up skips that target. Unnamed local
+configurations keep their existing endpoint defaults.
+
+For compatible endpoints that support Chat Completions reasoning controls,
+set `reasoning_style` to `openai_effort` on the Provider. Declare selectable
+`model_efforts` in the Agent's HERV3 `provider_policies`. Graded selections
+send `reasoning_effort` with the chosen level. An explicit empty list for the
+selected Provider and model suppresses automatic reasoning fields, even
+after switching from a graded model. Omitting the entry keeps the existing
+Provider behavior. The `off` selection sends
+`none`. A binary `enabled` selection uses the service default, so offer this
+pair only on services with thinking on by default. Explicit `request_options`
+take precedence. Other styles retain their existing wire format.
+
 HERV3 Providers are configured through one authority — the Workbench admin API
 and the `/config her` command both use it, so there is no second config path.
 

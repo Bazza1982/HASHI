@@ -24,7 +24,7 @@ from orchestrator.agent_config_json import write_agent_config_json  # noqa: E402
 from orchestrator.config_json import new_config_json, read_config_json  # noqa: E402
 
 CONFIG_SCHEMA_VERSION = 1
-APPROVED_PYTHON = "3.12.13"
+APPROVED_PYTHON = "3.12.16"
 DEFAULT_LOCK = PROJECT_ROOT / "constraints" / "transcription-py312.lock"
 WORKER_PATH = PROJECT_ROOT / "orchestrator" / "voice_transcription_worker.py"
 

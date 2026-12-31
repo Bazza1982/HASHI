@@ -256,6 +256,9 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
         typed_invocations: list[dict] = []
         command_line = payload.get("command", "")
         if op == "open":
+            from orchestrator.steer_command_contract import (
+                SteerCommandContractError,
+            )
             from orchestrator.sys_command_contract import (
                 SysCommandContractError,
                 validate_command_line_length,
@@ -269,6 +272,10 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
                 raise InteractionError(
                     exc.error_code, 413, exc.error_message
                 ) from None
+            except SteerCommandContractError as exc:
+                raise InteractionError(
+                    exc.error_code, exc.status, exc.error_message
+                ) from None
             except ValueError:
                 raise InteractionError("command_menu_command_invalid", 400) from None
             from orchestrator.admin_local_testing import _split_command
@@ -281,9 +288,16 @@ async def dispatch_command_interaction(runtime, payload: Mapping, metadata: Mapp
                 )
             if not command_line.lstrip().startswith("/") or not _allowed(runtime, command):
                 raise InteractionError("command_menu_forbidden", 403)
-            typed_invocations.append(
-                command_invocation(command, command_args, decision="allowed")
-            )
+            try:
+                typed_invocations.append(
+                    command_invocation(command, command_args, decision="allowed")
+                )
+            except ValueError as exc:
+                # A malformed command is a rejected request, never an unknown
+                # execution outcome (which callers would surface as 502).
+                raise InteractionError(
+                    "command_menu_command_invalid", 400, str(exc)
+                ) from None
         ephemeral = payload.get("ephemeral") is True
 
         def persist_menu(menu):

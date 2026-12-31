@@ -140,13 +140,13 @@ nagare = "nagare.cli:main"
 # checked against it; ordinary function generations cannot override it.
 implementation = "cpython"
 # Core host and Function Python patches are qualified independently.
-python = "3.12.13"
-functions-python = "3.12.13"
+python = "3.12.16"
+functions-python = "3.12.16"
 # The existing standard lock belongs to Functions; Core's role lock is empty.
 standard-lock = "constraints/standard-py312.lock"
 core-host-lock = "constraints/core-host-py312.lock"
-portable-build-date = "20260303"
-functions-build-date = "20260303"
+portable-build-date = "20261026"
+functions-build-date = "20261026"
 core-api = 3
 function-api = 3
 worker-model = "per-agent-process"

@@ -890,6 +890,19 @@ class FlexibleBackendManager:
         self._validate_her_v3_target(target)
         return target
 
+    def get_her_v3_hli_endpoint(self, target: HERv3ModelTarget) -> str:
+        """Resolve the inference endpoint without constructing a Provider or reading its key."""
+        if target.provider != "hli-api":
+            raise ValueError("Expected an HLI Provider")
+        raw, _ = self._provider_call_config(
+            target.provider, target_model=target.model, provider_id=target.provider_id,
+        )
+        config = self._build_adapter_config(
+            target.provider, raw, target_model=target.model, apply_persisted_timeout=False,
+            _permission_provider=True,
+        )
+        return scope_from_config({"extra": config.extra}, engine=target.provider)
+
     def get_her_v3_available_efforts(self, target: HERv3ModelTarget) -> list[str]:
         """Resolve settings and requests against the same serving Provider."""
         engine = canonical_backend_engine(target.provider)
@@ -897,17 +910,9 @@ class FlexibleBackendManager:
         endpoint = ""
         if engine == "hli-api":
             try:
-                raw, _ = self._provider_call_config(
-                    engine, target_model=target.model, provider_id=provider_id
-                )
-                config = self._build_adapter_config(
-                    engine, raw, target_model=target.model, apply_persisted_timeout=False,
-                    _permission_provider=True,
-                )
+                endpoint = self.get_her_v3_hli_endpoint(target)
             except ValueError:
                 pass  # The target validator owns details for unavailable Providers.
-            else:
-                endpoint = scope_from_config({"extra": config.extra}, engine=engine)
         return runtime_available_efforts(
             engine, target.model, allowed_backends=self.config.allowed_backends,
             provider=True, provider_id=provider_id, endpoint=endpoint,

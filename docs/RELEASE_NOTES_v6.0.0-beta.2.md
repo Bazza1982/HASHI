@@ -19,6 +19,9 @@ before use. Restoring just the old snapshot would lose new work. See
 
 ## Changes since Beta 1
 
+- **Python runtime.** Use CPython 3.12.16 for Beta 2. The published Beta 1 still requires 3.12.13.
+- **Steering.** Send longer instructions and attachments with `/steer`.
+- **Local providers.** HERV3 now reads back named providers and supports opt-in reasoning effort.
 - **HERV3 sessions.** Repeated checkpoint items and long rendered histories
   can reuse verified content within a session. New writes benefit according
   to how much text repeats. Existing history is left in place.

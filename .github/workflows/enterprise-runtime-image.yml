@@ -34,7 +34,7 @@ jobs:
         persist-credentials: 'false'
     - uses: actions/setup-python@v5
       with:
-        python-version: 3.12.13
+        python-version: 3.12.16
     - name: Build a committed-source image with independently sealed roles
       run: python -B scripts/build_enterprise_image.py --tag hashi-core5-qualification --extras "${{ matrix.extras
         }}"

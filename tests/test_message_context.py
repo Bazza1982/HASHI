@@ -91,6 +91,9 @@ def test_message_context_is_current_message_scoped_and_separates_output(tmp_path
     assert "CURRENT MESSAGE CONTEXT" in text
     assert "example_frontend" in text
     assert "current_message" in text
+    assert "private_authorization_state" not in text
+    assert "private_authorizations" not in text
+    assert "follow your agent.md instructions" in text
 
 
 def test_server_ingress_envelope_is_persisted_but_caller_copy_is_discarded(tmp_path):

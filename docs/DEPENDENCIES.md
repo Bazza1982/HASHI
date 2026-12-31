@@ -56,7 +56,7 @@ must still be installed or supplied when their selected feature requires them.
 `requirements-privacy.txt` pins Presidio 2.2.364 and spaCy 3.8.16; its
 English `en_core_web_sm` 3.8.0 wheel has a SHA-256 fragment. Transitive Python
 packages are resolved during installation, so this profile is not a fully
-hash-locked offline bundle. Run it with the approved Python 3.12.13 interpreter
+hash-locked offline bundle. Run it with the approved Python 3.12.16 interpreter
 from a source checkout:
 
 ```bash
@@ -98,7 +98,7 @@ python .\scripts\provision_transcription_runtime.py --bridge-home C:\path\to\ins
 python .\scripts\provision_transcription_runtime.py --bridge-home C:\path\to\instance --check
 ```
 
-The provisioner creates a separate Python 3.12.13 environment from
+The provisioner creates a separate Python 3.12.16 environment from
 `constraints/transcription-py312.lock`, verifies `faster-whisper`,
 `ctranslate2`, and `av`, then atomically writes
 `state/platform/transcription.json`. It refuses any target overlapping the

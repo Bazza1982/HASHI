@@ -102,8 +102,8 @@ Choose an actually published version using the guide. An unqualified npm
 install uses its registry's latest tag, which may still point to a legacy
 release until a matching candidate package is actually published.
 
-Source and npm preparation require the approved **CPython 3.12.13** runtime,
-Node.js and npm. The supported preparation creates separate qualified Core and
+The `v6.0.0-beta.1` source tag requires **CPython 3.12.13**. For `main`,
+use **CPython 3.12.16**. Both require Node.js and npm. The supported preparation creates separate qualified Core and
 Functions environments with locked dependencies; the npm tarball does not
 bundle a base Python interpreter.
 CLI engines, API credentials, and optional tool dependencies are configured

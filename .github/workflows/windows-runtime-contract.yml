@@ -57,7 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         python-version:
-        - 3.12.13
+        - 3.12.16
     runs-on: windows-latest
     steps:
     - uses: actions/checkout@v4
@@ -151,7 +151,7 @@ jobs:
     - name: Prepare the declared Linux Python runtime
       shell: bash
       run: |
-        uv venv --seed --python "3.12.13" .venv
+        uv venv --seed --python "3.12.16" .venv
         echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
     - name: Install original runtime and test dependencies
       run: uv pip install --python .venv -r constraints/standard-py312.lock ".[test]"
@@ -191,7 +191,7 @@ jobs:
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: linux-runtime-roles-3.12.13
+        name: linux-runtime-roles-3.12.16
         if-no-files-found: warn
         path: |
           ${{ runner.temp }}/hashi-linux-runtime-roles.xml
@@ -217,7 +217,7 @@ jobs:
     - name: Prepare the declared Python runtime
       shell: pwsh
       run: |
-        uv venv --seed --python "3.12.13" .venv
+        uv venv --seed --python "3.12.16" .venv
         "$env:GITHUB_WORKSPACE/.venv/Scripts" >> $env:GITHUB_PATH
     - name: Install the same locked runtime and test dependencies
       run: uv pip install --python .venv -r constraints/standard-py312.lock ".[test]"
