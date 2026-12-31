@@ -20,6 +20,8 @@ Core generation, functional generation, and maintenance revision.
 - Allow paired peers to relay bounded Workbench gateway requests over Exchange.
 - Clarify when Workbench and trusted HChat tasks need extra disclosure
   permissions to reduce unnecessary refusals.
+- Preserve Grok CLI reasoning fragments and improve sentence boundaries in
+  displayed thinking; do not delay Grok completion for background work.
 
 [Beta 2 notes](docs/RELEASE_NOTES_v6.0.0-beta.2.md) · [Changes since v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/compare/v6.0.0-beta.1...main)
 
