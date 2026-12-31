@@ -236,6 +236,63 @@ async def _await_owned_completion(task: asyncio.Task):
 PARK_SUMMARY_TIMEOUT_SECONDS = 8.0
 
 
+_THINKING_ABBREVIATIONS = frozenset(
+    {
+        "etc", "vs", "al", "mr", "mrs", "ms", "dr", "prof", "fig", "no",
+        "inc", "ltd", "jr", "sr", "st",
+    }
+)
+
+
+def _closes_abbreviation(text: str, index: int) -> bool:
+    """True when the period at ``index`` closes a plain abbreviation (``etc.``)."""
+    start = index
+    while start > 0 and text[start - 1].isascii() and text[start - 1].isalpha():
+        start -= 1
+    return start < index and text[start:index].lower() in _THINKING_ABBREVIATIONS
+
+
+def _thinking_sentence_boundary(text: str) -> int:
+    """Index of the last sentence boundary in ``text``, or -1.
+
+    A period inside a word (``server.py``, ``v1.23``), closing an initialism
+    (``e.g.``, ``U.S.``) or closing an abbreviation (``etc.``) never ends a
+    sentence: a periodic flush stops before it so the rest of the text keeps
+    accumulating instead of being published as a broken half.
+    """
+    for index in range(len(text) - 1, -1, -1):
+        mark = text[index]
+        if mark not in ("。", "！", "？", ".", "!", "?", "\n"):
+            continue
+        if mark == ".":
+            following = text[index + 1] if index + 1 < len(text) else ""
+            before = text[index - 1] if index else ""
+            if (
+                before.isascii()
+                and before.isalnum()
+                and following.isascii()
+                and following.isalnum()
+            ):
+                continue
+            # The periodic flush can land right after the dot of a word a later
+            # fragment still completes ("Read server." + "py next."): with no
+            # right neighbour yet the dot cannot be told apart from a word dot,
+            # so the flush waits for the next fragment instead of cutting there.
+            if not following and before.isascii() and before.isalnum():
+                continue
+            if (
+                index >= 2
+                and before.isascii()
+                and before.isalpha()
+                and text[index - 2] == "."
+            ):
+                continue
+            if _closes_abbreviation(text, index):
+                continue
+        return index
+    return -1
+
+
 class FlexibleAgentRuntime:
 
     def __getattribute__(self, name):
@@ -12334,8 +12391,12 @@ class FlexibleAgentRuntime:
                 and event.kind == KIND_THINKING
                 and _engine != "openrouter-api"
             ):
-                raw = event.summary or ""
-                if raw and raw not in ("Thinking...",):
+                raw_delta = getattr(event, "raw_delta", "") or ""
+                raw = raw_delta or event.summary or ""
+                # "Thinking..." is a placeholder an adapter invents in its
+                # summary; a provider that really streamed those characters
+                # sent them as a delta and they are counted like any other.
+                if raw and (raw_delta or raw not in ("Thinking...",)):
                     self._thinking_chars_this_req += len(raw)
                 detail = event.detail or ""
                 if detail.startswith("thinking_chars="):
@@ -12413,6 +12474,7 @@ class FlexibleAgentRuntime:
         chat_id: int,
         *,
         request_id: str | None = None,
+        final: bool = True,
     ):
         """Send accumulated thinking events to Telegram, console, and transcript."""
         if not bool(getattr(self, "_think", True)):
@@ -12421,13 +12483,25 @@ class FlexibleAgentRuntime:
             self._last_openrouter_think_snippet = None
             return
         if self._openrouter_think_chunk:
-            self._think_buffer.append(self._openrouter_think_chunk)
-            self._openrouter_think_chunk = ""
+            pending = self._openrouter_think_chunk
+            if final or len(pending) >= 400:
+                self._openrouter_think_chunk = ""
+                self._think_buffer.append(pending)
+            else:
+                # A periodic flush stops at the last sentence boundary: the
+                # half-written tail stays buffered so the next delta joins it
+                # verbatim instead of publishing one sentence as two bubbles.
+                cut = _thinking_sentence_boundary(pending)
+                if cut >= 0:
+                    self._think_buffer.append(pending[: cut + 1])
+                    self._openrouter_think_chunk = pending[cut + 1:]
         if not self._think_buffer:
             return
         lines = self._think_buffer[:]
         self._think_buffer.clear()
-        text = "\n".join(lines)
+        text = "\n".join(lines).lstrip("\r\n")
+        if not text.strip():
+            return
         # Console
         _print_thinking(self.name, text)
         # Transcript (for external-client polling) — always write, even if Telegram disconnected
@@ -12503,7 +12577,7 @@ class FlexibleAgentRuntime:
                 break  # stop_event was set
             except asyncio.TimeoutError:
                 pass  # 6s elapsed — flush
-            await self._flush_thinking(chat_id, request_id=request_id)
+            await self._flush_thinking(chat_id, request_id=request_id, final=False)
             await self._flush_commentary(chat_id, request_id=request_id)
 
     def _append_core_transcript(

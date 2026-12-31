@@ -293,3 +293,63 @@ def test_a_failing_display_settings_read_never_stages_an_over_capacity_ring(
     assert after["earliest_available_sequence"] == before["earliest_available_sequence"]
     assert after["latest_sequence"] == before["latest_sequence"]
     assert after["replay_complete"] == before["replay_complete"]
+
+
+def _grok_adapter(tmp_path):
+    from adapters.grok_cli import GrokCLIAdapter
+
+    return GrokCLIAdapter(
+        SimpleNamespace(
+            name="test",
+            model="grok-4.5",
+            workspace_dir=tmp_path,
+            system_md=None,
+            extra={},
+            resolve_access_root=lambda: tmp_path,
+        ),
+        SimpleNamespace(grok_cmd="grok"),
+    )
+
+
+def test_a_grok_thought_block_never_opens_on_blank_lines_across_polls(tmp_path) -> None:
+    """The block's lead-in ``\\n\\n`` must not render as an empty "💭" bubble.
+
+    Grok's provider delta is forwarded verbatim, so the blank lines reach the
+    Workbench-facing projection.  The first poll after them carries no thinking
+    event at all; the next delta opens the block without them, and a paragraph
+    break inside the block stays exactly as it arrived.
+    """
+
+    adapter = _grok_adapter(tmp_path)
+    store = _store()
+    store.start("req-grok", source="api", created_at=1.0)
+
+    def deliver(payload: dict) -> None:
+        event = adapter._stream_event_from_grok_event(payload)
+        assert event is not None
+        store.publish_stream("req-grok", event)
+
+    deliver({"type": "thought", "data": "\n\n"})
+    first = store.poll("req-grok")
+    assert _thinking_events(first) == [], "blank lines alone must not open a bubble"
+    cursor = first["latest_sequence"]
+
+    deliver({"type": "thought", "data": "Check part one."})
+    second = store.poll("req-grok", after_sequence=cursor)
+    assert [event["raw_delta"] for event in _thinking_events(second)] == ["Check part one."]
+    cursor = second["latest_sequence"]
+
+    deliver({"type": "thought", "data": "\n\nSecond paragraph."})
+    third = store.poll("req-grok", after_sequence=cursor)
+    assert [event["raw_delta"] for event in _thinking_events(third)] == ["\n\nSecond paragraph."]
+    assert _thinking_events(third)[0]["block_id"] == _thinking_events(second)[0]["block_id"]
+    cursor = third["latest_sequence"]
+
+    # A later block opens the same way: only its own lead-in blank lines go.
+    store.publish_stream(
+        "req-grok", SimpleNamespace(kind="progress", summary="working", raw_delta="")
+    )
+    cursor = store.poll("req-grok")["latest_sequence"]
+    deliver({"type": "thought", "data": "\r\n\r\nCheck part two."})
+    fourth = store.poll("req-grok", after_sequence=cursor)
+    assert [event["raw_delta"] for event in _thinking_events(fourth)] == ["Check part two."]

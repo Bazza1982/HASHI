@@ -430,6 +430,24 @@ class RequestActivityStore:
                     )
                 if channel == "commentary" and bool(getattr(event, "required", False)):
                     enabled = True
+                # Reasoning deltas are forwarded verbatim so a provider's own
+                # word boundaries survive, which also means a block that opens
+                # on blank lines would reach the Workbench as an empty "💭"
+                # bubble ahead of its first sentence.  Only the lead-in CR/LF of
+                # each block are dropped, and only once: a first fragment that
+                # carries nothing else is not published at all, so the next
+                # delta opens the block.  Interior newlines and every later
+                # delta of the same block arrive exactly as they came.
+                thinking_delta = ""
+                if enabled and channel == "thinking":
+                    raw_delta = str(getattr(event, "raw_delta", "") or "")
+                    if raw_delta:
+                        if self._thinking_block_started_unlocked(record):
+                            thinking_delta = raw_delta
+                        else:
+                            thinking_delta = raw_delta.lstrip("\r\n")
+                            if not thinking_delta:
+                                return False
                 # A delta destined for the previous event never grows the ring, so the
                 # trim must follow the fold decision: evicting first would drop the
                 # oldest event for text that was never appended.  The trim itself
@@ -478,9 +496,9 @@ class RequestActivityStore:
                             answer_authoritative=owner == DELIVERY_FINAL,
                             answer_ephemeral=owner != DELIVERY_FINAL,
                         )
-                    if enabled and channel == "thinking" and getattr(event, "raw_delta", ""):
-                        projected["raw_delta"] = _safe_text(event.raw_delta, limit=8_000)
-                        projected["body_truncated"] = len(str(event.raw_delta)) > 8_000
+                    if thinking_delta:
+                        projected["raw_delta"] = _safe_text(thinking_delta, limit=8_000)
+                        projected["body_truncated"] = len(thinking_delta) > 8_000
                     elif enabled:
                         body = str(getattr(event, "summary", "") or getattr(event, "detail", "") or "")
                         projected["body_truncated"] = len(body) > (2_000 if getattr(event, "summary", "") else 8_000)
@@ -518,6 +536,23 @@ class RequestActivityStore:
     # deltas of the same reasoning block are folded together instead, so the
     # ring holds text rather than tokens.
     THINKING_COALESCE_LIMIT = 8_000
+
+    @staticmethod
+    def _thinking_block_started_unlocked(record: dict[str, Any]) -> bool:
+        """True when the ring already carries visible text for the open block.
+
+        A reasoning block is a contiguous run of thinking events, the same rule
+        ``block_id`` follows, so the last event answers this.  A block whose
+        first fragment was only blank lines was never published, and the delta
+        after it still opens the block.
+        """
+        events = record.get("events") or ()
+        if not events:
+            return False
+        last = events[-1]
+        return last.get("presentation_channel") == "thinking" and bool(
+            str(last.get("raw_delta") or "")
+        )
 
     def _fold_thinking_unlocked(
         self,
