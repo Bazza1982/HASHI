@@ -87,6 +87,71 @@ async def test_a_word_internal_dot_never_ends_a_sentence(text):
 
 
 @pytest.mark.asyncio
+async def test_a_trailing_dot_at_the_flush_boundary_waits_for_the_next_fragment():
+    """A periodic flush can land between "server." and the "py" that follows."""
+
+    runtime = _runtime("Done. Read server.")
+
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123, final=False)
+
+    assert [row["text"] for row in runtime.sent] == ["💭 Done."]
+    assert runtime._openrouter_think_chunk == " Read server."
+
+    runtime._openrouter_think_chunk += "py next."
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123)
+
+    assert len(runtime.sent) == 2
+    assert runtime.sent[-1]["text"].endswith("Read server.py next.")
+    assert sum(row["text"].count("server.py") for row in runtime.sent) == 1
+    assert runtime._openrouter_think_chunk == ""
+
+
+@pytest.mark.asyncio
+async def test_a_decimal_split_across_flushes_stays_whole():
+    runtime = _runtime("Use 3.")
+
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123, final=False)
+
+    assert runtime.sent == []
+    assert runtime._openrouter_think_chunk == "Use 3."
+
+    runtime._openrouter_think_chunk += "14 here."
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123)
+
+    assert [row["text"] for row in runtime.sent] == ["💭 Use 3.14 here."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Bring the notes, etc. Then continue",
+        "Compare v1 vs. v2 here",
+        "Ask Dr. Chen about it",
+    ],
+)
+async def test_an_abbreviation_dot_never_ends_a_sentence(text):
+    runtime = _runtime(text)
+
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123, final=False)
+
+    assert runtime.sent == [], f"{text} must stay in one piece"
+    assert runtime._openrouter_think_chunk == text
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_end_after_an_abbreviation_still_flushes():
+    runtime = _runtime("Bring the notes, etc. Then read server.py next. Ready now")
+
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123, final=False)
+
+    assert [row["text"] for row in runtime.sent] == [
+        "💭 Bring the notes, etc. Then read server.py next."
+    ]
+    assert runtime._openrouter_think_chunk == " Ready now"
+
+
+@pytest.mark.asyncio
 async def test_a_real_sentence_end_before_a_word_internal_dot_still_flushes():
     runtime = _runtime("滑块位移很小。Read server.py next")
 

@@ -236,13 +236,29 @@ async def _await_owned_completion(task: asyncio.Task):
 PARK_SUMMARY_TIMEOUT_SECONDS = 8.0
 
 
+_THINKING_ABBREVIATIONS = frozenset(
+    {
+        "etc", "vs", "al", "mr", "mrs", "ms", "dr", "prof", "fig", "no",
+        "inc", "ltd", "jr", "sr", "st",
+    }
+)
+
+
+def _closes_abbreviation(text: str, index: int) -> bool:
+    """True when the period at ``index`` closes a plain abbreviation (``etc.``)."""
+    start = index
+    while start > 0 and text[start - 1].isascii() and text[start - 1].isalpha():
+        start -= 1
+    return start < index and text[start:index].lower() in _THINKING_ABBREVIATIONS
+
+
 def _thinking_sentence_boundary(text: str) -> int:
     """Index of the last sentence boundary in ``text``, or -1.
 
-    A period inside a word (``server.py``, ``v1.23``) or closing an initialism
-    (``e.g.``, ``U.S.``) never ends a sentence: a periodic flush stops before
-    it so the rest of the text keeps accumulating instead of being published
-    as a broken half.
+    A period inside a word (``server.py``, ``v1.23``), closing an initialism
+    (``e.g.``, ``U.S.``) or closing an abbreviation (``etc.``) never ends a
+    sentence: a periodic flush stops before it so the rest of the text keeps
+    accumulating instead of being published as a broken half.
     """
     for index in range(len(text) - 1, -1, -1):
         mark = text[index]
@@ -258,12 +274,20 @@ def _thinking_sentence_boundary(text: str) -> int:
                 and following.isalnum()
             ):
                 continue
+            # The periodic flush can land right after the dot of a word a later
+            # fragment still completes ("Read server." + "py next."): with no
+            # right neighbour yet the dot cannot be told apart from a word dot,
+            # so the flush waits for the next fragment instead of cutting there.
+            if not following and before.isascii() and before.isalnum():
+                continue
             if (
                 index >= 2
                 and before.isascii()
                 and before.isalpha()
                 and text[index - 2] == "."
             ):
+                continue
+            if _closes_abbreviation(text, index):
                 continue
         return index
     return -1
