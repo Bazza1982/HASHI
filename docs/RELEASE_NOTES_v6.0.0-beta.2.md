@@ -46,6 +46,13 @@ before use. Restoring just the old snapshot would lose new work. See
   are omitted from the prompt. Stored message context stays intact.
   [#479](https://github.com/Bazza1982/HASHI/pull/479)
 
+- **Grok CLI and thinking display.** Grok runs with `--no-wait-for-background`
+  and forwards the provider's reasoning text without rejoining truncated
+  summaries. Workbench suppresses leading blank lines in new thinking blocks.
+  Periodic thinking output prefers complete sentence boundaries, preserving
+  unfinished text where possible until the next fragment or final flush.
+  [#483](https://github.com/Bazza1982/HASHI/pull/483)
+
 ## Installation and scope
 
 Follow the [source installation guide](INSTALL.md#source-install) from the
