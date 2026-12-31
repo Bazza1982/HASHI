@@ -6,7 +6,10 @@ The Level 0 authority is [HASHI System Architecture](../ARCHITECTURE.md). It
 defines the two orthogonal dimensions—four functional modules and four
 engineering layers—and governs every lower-level design in this directory.
 
-> **Source pre-release:** HASHI [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) (Python `6.0.0b1`) retains
+> **Development source:** [v6.0.0-beta.2](RELEASE_NOTES_v6.0.0-beta.2.md)
+> (Python `6.0.0b2`). Review the [session storage changes](HERV3_UPGRADE.md#fixed-session-storage-for-new-writes) before upgrading.
+>
+> **Published source pre-release:** HASHI [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) (Python `6.0.0b1`) retains
 > protected Core/Functions separation while simplifying startup admission and
 > recovery. See [the v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md) for
 > the migration, operational evidence and remaining gates.
@@ -17,7 +20,7 @@ engineering layers—and governs every lower-level design in this directory.
 > parallel current version. Its production-validation limits still apply to
 > claims inherited from that alpha.
 >
-> **Recent user-visible changes:** see the [v6 Beta release notes](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1)
+> **Recent user-visible changes:** see the [Beta 2 changes](RELEASE_NOTES_v6.0.0-beta.2.md)
 > and [migration and retirements](MIGRATION_AND_RETIREMENTS.md).
 >
 > **Changelog:** see [`../CHANGELOG.md`](../CHANGELOG.md) · **Roadmap:** see [ROADMAP.md](ROADMAP.md).

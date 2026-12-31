@@ -122,9 +122,11 @@
   - `docs/HASHI_CORE_SLIMMING_PLAN.md` reflects latest implementation and validation status
   - `CHANGELOG.md` records structural changes and residual notes
 - HERV3 gates:
-  - release scope uses HASHI `v5.0.0-alpha.1` as the single source candidate,
-    Python package (`5.0.0a1`), root Node package, and Helm application line;
-    Enterprise AAI `v0.1.0-alpha.1` is labelled only as historical provenance
+  - verify the [source candidate](RELEASES.md) against `pyproject.toml`,
+    `package.json` and the Helm application version. Keep Enterprise AAI
+    `v0.1.0-alpha.1` labelled as historical provenance.
+  - check [session storage compatibility and rollback](HERV3_UPGRADE.md#fixed-session-storage-for-new-writes)
+    before adopting a candidate that changes the persisted format.
   - HERV3 changes run the touched compatibility module plus its direct adapter/runtime
     consumers; no active path imports the retired HER v1 implementation
   - public Engine projections resolve to `her-v3`; internal `her-v2` adapter
@@ -264,7 +266,7 @@ rollout.
 
 - Version provenance:
   - annotated tag `v0.1.0-alpha.1` remains immutable
-  - current root package metadata uses the unified v4 release line
+  - root package metadata follows the [unified product line](RELEASES.md)
 - Scope docs:
   - `docs/HASHI_ENTERPRISE_AAI_IMPLEMENTATION_ROADMAP.md` includes the
     `HASHI AAI Enterprise 0.1 Alpha` cut line

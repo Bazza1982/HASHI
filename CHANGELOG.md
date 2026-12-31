@@ -10,7 +10,18 @@ Core generation, functional generation, and maintenance revision.
 
 ## [Unreleased]
 
-[Changes since v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/compare/v6.0.0-beta.1...main)
+### 6.0.0-beta.2 candidate
+
+- Reduce repeated writes within HERV3 sessions. **Back up before upgrading.**
+  Older workers cannot resolve all new records. See
+  [storage and rollback](docs/HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
+- Preserve quoted Windows launcher paths and the TUI's `BRIDGE_HOME`.
+- Keep eligible local device workers registered across DHCP changes.
+- Allow paired peers to relay bounded Workbench gateway requests over Exchange.
+- Clarify when Workbench and trusted HChat tasks need extra disclosure
+  permissions to reduce unnecessary refusals.
+
+[Beta 2 notes](docs/RELEASE_NOTES_v6.0.0-beta.2.md) · [Changes since v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/compare/v6.0.0-beta.1...main)
 
 ## [6.0.0-beta.1] - 2026-12-16
 

@@ -247,7 +247,9 @@ during that restart. Checks and updates require their own operational scope.
   HASHI1 `main`; the Beta promotion is recorded through the repository release
   metadata, documentation index, release notes, roadmap, and checklist. Each
   checkout still requires separate synchronization evidence.
-- **Current development source:** the authorized Core/environment separation
+- **Development source:** see [Releases and Distributions](RELEASES.md) for
+  the candidate and published versions.
+- **Historical v5 milestone:** the authorized Core/environment separation
   migration uses `v5.0.0-alpha.1`, with Python metadata `5.0.0a1`; see the
   [v5 upgrade notes](RELEASE_NOTES_v5.0.0-alpha.1.md). Its Core generation
   increases from 4 to 5 and resets minor/patch to zero. This source candidate

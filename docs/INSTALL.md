@@ -206,6 +206,11 @@ Install Git and the exact CPython version for your checkout. The command below
 selects **v6.0.0-beta.1**, which requires **CPython 3.12.13**. To use `main`,
 omit `--branch v6.0.0-beta.1` and install **CPython 3.12.16**.
 
+The development candidate
+[v6.0.0-beta.2](RELEASE_NOTES_v6.0.0-beta.2.md) changes how HERV3 stores new
+session records. Before opening an existing database, stop writers, verify a
+consistent backup and read the [rollback limits](HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
+
 ```bash
 git clone --branch v6.0.0-beta.1 https://github.com/Bazza1982/HASHI.git
 cd HASHI
