@@ -239,22 +239,30 @@ PARK_SUMMARY_TIMEOUT_SECONDS = 8.0
 def _thinking_sentence_boundary(text: str) -> int:
     """Index of the last sentence boundary in ``text``, or -1.
 
-    A period between two ASCII letters or digits is a word-internal dot
-    (``server.py``, ``v1.23``) and never ends a sentence: a periodic flush
-    stops before it so the rest of the word keeps accumulating instead of
-    being published as a broken half.
+    A period inside a word (``server.py``, ``v1.23``) or closing an initialism
+    (``e.g.``, ``U.S.``) never ends a sentence: a periodic flush stops before
+    it so the rest of the text keeps accumulating instead of being published
+    as a broken half.
     """
     for index in range(len(text) - 1, -1, -1):
         mark = text[index]
         if mark not in ("。", "！", "？", ".", "!", "?", "\n"):
             continue
-        if mark == "." and 0 < index < len(text) - 1:
-            before, after = text[index - 1], text[index + 1]
+        if mark == ".":
+            following = text[index + 1] if index + 1 < len(text) else ""
+            before = text[index - 1] if index else ""
             if (
                 before.isascii()
                 and before.isalnum()
-                and after.isascii()
-                and after.isalnum()
+                and following.isascii()
+                and following.isalnum()
+            ):
+                continue
+            if (
+                index >= 2
+                and before.isascii()
+                and before.isalpha()
+                and text[index - 2] == "."
             ):
                 continue
         return index
@@ -12359,8 +12367,12 @@ class FlexibleAgentRuntime:
                 and event.kind == KIND_THINKING
                 and _engine != "openrouter-api"
             ):
-                raw = getattr(event, "raw_delta", "") or event.summary or ""
-                if raw and raw not in ("Thinking...",):
+                raw_delta = getattr(event, "raw_delta", "") or ""
+                raw = raw_delta or event.summary or ""
+                # "Thinking..." is a placeholder an adapter invents in its
+                # summary; a provider that really streamed those characters
+                # sent them as a delta and they are counted like any other.
+                if raw and (raw_delta or raw not in ("Thinking...",)):
                     self._thinking_chars_this_req += len(raw)
                 detail = event.detail or ""
                 if detail.startswith("thinking_chars="):

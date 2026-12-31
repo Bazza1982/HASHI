@@ -177,16 +177,29 @@ class GrokCLIAdapter(BaseBackend):
         if isinstance(value, list):
             parts = []
             for item in value:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict):
-                    parts.append(self._extract_content_text(item.get("text") or item.get("content")))
+                parts.append(self._extract_content_text(item))
             return "".join(parts)
         if isinstance(value, dict):
             for key in ("text", "content", "data", "value", "message"):
                 text = self._extract_content_text(value.get(key))
                 if text:
                     return text
+        return ""
+
+    _THINKING_TEXT_FIELDS = ("content", "text", "data", "message", "input", "args", "summary")
+
+    def _extract_thinking_text(self, event: dict[str, Any]) -> str:
+        """Reasoning body of a thought event, from whichever field carries it.
+
+        Real content wins over ``summary`` so a present-but-unusable summary
+        (an empty string, a number) cannot hide the delta that came with it.
+        Only empty strings are skipped: blank lines belong to the provider's
+        own text.
+        """
+        for key in self._THINKING_TEXT_FIELDS:
+            text = self._extract_content_text(event.get(key))
+            if text:
+                return text
         return ""
 
     def _extract_delta_text(self, event: dict[str, Any]) -> str:
@@ -268,7 +281,7 @@ class GrokCLIAdapter(BaseBackend):
         if "error" in etype and summary:
             return StreamEvent(kind=KIND_ERROR, summary=summary[:300], detail=detail)
         if etype == "thought" or "thinking" in etype or "reasoning" in etype:
-            raw_thought = summary
+            raw_thought = self._extract_thinking_text(event)
             if not raw_thought:
                 return None
             # Pass the exact provider delta through: the runtime concatenates

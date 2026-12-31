@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 import logging
@@ -459,3 +460,25 @@ def test_grok_build_cmd_does_not_wait_for_background_work(tmp_path):
     cmd = adapter._build_cmd("do work")
 
     assert "--no-wait-for-background" in cmd
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("etype", ["thought", "thinking", "reasoning"])
+async def test_grok_thought_body_is_found_in_content_and_nested_data(tmp_path, etype):
+    """A thought body is read field by field; an unusable summary cannot hide it."""
+
+    adapter = GrokCLIAdapter(_agent_config(tmp_path), SimpleNamespace(grok_cmd="grok"))
+    events = []
+
+    async def collect(event):
+        events.append(event)
+
+    lines = [
+        {"type": etype, "content": "from content"},
+        {"type": etype, "data": [{"text": "A"}, {"data": "B"}, "C"]},
+        {"type": etype, "summary": 42, "data": "ok"},
+    ]
+    for line in lines:
+        await adapter._handle_stream_json_line(json.dumps(line), collect, [])
+
+    assert [event.raw_delta for event in events] == ["from content", "ABC", "ok"]

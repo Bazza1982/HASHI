@@ -68,14 +68,21 @@ async def test_periodic_flush_waits_when_no_sentence_boundary_exists():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "text",
-    ["Read server.py next", "Check v1.23 before release"],
+    [
+        "Read server.py next",
+        "Check v1.23 before release",
+        "Use 3.14 now",
+        "Tag v1.0 today",
+        "Open file.py now",
+        "See e.g. example",
+    ],
 )
 async def test_a_word_internal_dot_never_ends_a_sentence(text):
     runtime = _runtime(text)
 
     await FlexibleAgentRuntime._flush_thinking(runtime, 123, final=False)
 
-    assert runtime.sent == [], "server.py / v1.23 must stay in one piece"
+    assert runtime.sent == [], f"{text} must stay in one piece"
     assert runtime._openrouter_think_chunk == text
 
 
@@ -164,3 +171,24 @@ async def test_thinking_volume_counts_the_exact_delta_not_the_clipped_summary():
 
     assert runtime._thinking_chars_this_req == 420
     assert runtime._openrouter_think_chunk == "y" * 420
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_really_streams_the_placeholder_is_still_counted():
+    """Only the invented summary placeholder is skipped, not a real delta."""
+
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(active_backend="grok-cli"),
+        logger=SimpleNamespace(debug=lambda *_args, **_kwargs: None),
+        _verbose=False,
+        _think=True,
+        _think_buffer=[],
+        _openrouter_think_chunk="",
+        _last_openrouter_think_snippet=None,
+        _thinking_chars_this_req=0,
+    )
+    callback = FlexibleAgentRuntime._make_stream_callback(runtime, None, think_buffer=[])
+
+    await callback(StreamEvent(kind=KIND_THINKING, summary="Thinking...", raw_delta="Thinking..."))
+
+    assert runtime._thinking_chars_this_req == len("Thinking...")
