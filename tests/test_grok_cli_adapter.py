@@ -424,3 +424,38 @@ async def test_grok_empty_answer_does_not_retry_after_side_effect_events(tmp_pat
     assert "after one retry" not in response.error
     assert response.stream_metadata["grok_empty_answer_pattern"] == "side_effect_events_no_text"
     assert "grok_empty_answer_retry_attempted" not in response.stream_metadata
+
+
+def test_grok_thought_event_passes_the_exact_provider_delta(tmp_path):
+    adapter = GrokCLIAdapter(_agent_config(tmp_path), SimpleNamespace(grok_cmd="grok"))
+    thought = "滑块位移幅度很小，近景特写难以辨识。我将如实说明这一局限，并附上五帧宽"
+
+    event = adapter._stream_event_from_grok_event({"type": "thought", "data": thought})
+
+    assert event.kind == KIND_THINKING
+    assert event.raw_delta == thought
+    assert event.summary == thought[:300]
+
+
+@pytest.mark.parametrize("payload", [{"type": "thought", "data": ""}, {"type": "thinking"}])
+def test_grok_empty_thought_event_emits_nothing_instead_of_a_placeholder(tmp_path, payload):
+    adapter = GrokCLIAdapter(_agent_config(tmp_path), SimpleNamespace(grok_cmd="grok"))
+
+    assert adapter._stream_event_from_grok_event(payload) is None
+
+
+def test_grok_blank_thought_keeps_its_paragraph_break(tmp_path):
+    adapter = GrokCLIAdapter(_agent_config(tmp_path), SimpleNamespace(grok_cmd="grok"))
+
+    event = adapter._stream_event_from_grok_event({"type": "thought", "data": "\n\n"})
+
+    assert event.kind == KIND_THINKING
+    assert event.raw_delta == "\n\n"
+
+
+def test_grok_build_cmd_does_not_wait_for_background_work(tmp_path):
+    adapter = GrokCLIAdapter(_agent_config(tmp_path), SimpleNamespace(grok_cmd="grok"))
+
+    cmd = adapter._build_cmd("do work")
+
+    assert "--no-wait-for-background" in cmd

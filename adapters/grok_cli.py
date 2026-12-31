@@ -136,6 +136,7 @@ class GrokCLIAdapter(BaseBackend):
             self.config.model,
             "--output-format",
             "streaming-json",
+            "--no-wait-for-background",
             "--reasoning-effort",
             self.effort,
         ]
@@ -267,7 +268,18 @@ class GrokCLIAdapter(BaseBackend):
         if "error" in etype and summary:
             return StreamEvent(kind=KIND_ERROR, summary=summary[:300], detail=detail)
         if etype == "thought" or "thinking" in etype or "reasoning" in etype:
-            return StreamEvent(kind=KIND_THINKING, summary=summary[:300] or "Grok thinking", detail=detail)
+            raw_thought = summary
+            if not raw_thought:
+                return None
+            # Pass the exact provider delta through: the runtime concatenates
+            # raw_delta verbatim, so Grok's streamed reasoning is never split
+            # and re-joined by the legacy 200-char summary fallback.
+            return StreamEvent(
+                kind=KIND_THINKING,
+                summary=raw_thought[:300],
+                raw_delta=raw_thought,
+                detail=detail,
+            )
 
         action_markers = ("tool", "shell", "exec", "command", "file", "edit", "write", "patch", "read", "glob", "grep")
         is_action = any(marker in etype for marker in action_markers) or bool(tool_name)
