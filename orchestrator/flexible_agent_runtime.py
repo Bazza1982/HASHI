@@ -236,6 +236,31 @@ async def _await_owned_completion(task: asyncio.Task):
 PARK_SUMMARY_TIMEOUT_SECONDS = 8.0
 
 
+def _thinking_sentence_boundary(text: str) -> int:
+    """Index of the last sentence boundary in ``text``, or -1.
+
+    A period between two ASCII letters or digits is a word-internal dot
+    (``server.py``, ``v1.23``) and never ends a sentence: a periodic flush
+    stops before it so the rest of the word keeps accumulating instead of
+    being published as a broken half.
+    """
+    for index in range(len(text) - 1, -1, -1):
+        mark = text[index]
+        if mark not in ("。", "！", "？", ".", "!", "?", "\n"):
+            continue
+        if mark == "." and 0 < index < len(text) - 1:
+            before, after = text[index - 1], text[index + 1]
+            if (
+                before.isascii()
+                and before.isalnum()
+                and after.isascii()
+                and after.isalnum()
+            ):
+                continue
+        return index
+    return -1
+
+
 class FlexibleAgentRuntime:
 
     def __getattribute__(self, name):
@@ -12430,10 +12455,7 @@ class FlexibleAgentRuntime:
                 # A periodic flush stops at the last sentence boundary: the
                 # half-written tail stays buffered so the next delta joins it
                 # verbatim instead of publishing one sentence as two bubbles.
-                cut = max(
-                    pending.rfind(mark)
-                    for mark in ("。", "！", "？", ".", "!", "?", "\n")
-                )
+                cut = _thinking_sentence_boundary(pending)
                 if cut >= 0:
                     self._think_buffer.append(pending[: cut + 1])
                     self._openrouter_think_chunk = pending[cut + 1:]

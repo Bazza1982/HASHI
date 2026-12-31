@@ -66,6 +66,50 @@ async def test_periodic_flush_waits_when_no_sentence_boundary_exists():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    ["Read server.py next", "Check v1.23 before release"],
+)
+async def test_a_word_internal_dot_never_ends_a_sentence(text):
+    runtime = _runtime(text)
+
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123, final=False)
+
+    assert runtime.sent == [], "server.py / v1.23 must stay in one piece"
+    assert runtime._openrouter_think_chunk == text
+
+
+@pytest.mark.asyncio
+async def test_a_real_sentence_end_before_a_word_internal_dot_still_flushes():
+    runtime = _runtime("滑块位移很小。Read server.py next")
+
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123, final=False)
+
+    assert [row["text"] for row in runtime.sent] == ["💭 滑块位移很小。"]
+    assert runtime._openrouter_think_chunk == "Read server.py next"
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_end_after_a_word_internal_dot_flushes_at_that_sentence():
+    runtime = _runtime("Read server.py next. Then stop")
+
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123, final=False)
+
+    assert [row["text"] for row in runtime.sent] == ["💭 Read server.py next."]
+    assert runtime._openrouter_think_chunk == " Then stop"
+
+
+@pytest.mark.asyncio
+async def test_final_flush_still_sends_a_tail_that_ends_in_a_word_internal_dot():
+    runtime = _runtime("Read server.py next")
+
+    await FlexibleAgentRuntime._flush_thinking(runtime, 123)
+
+    assert [row["text"] for row in runtime.sent] == ["💭 Read server.py next"]
+    assert runtime._openrouter_think_chunk == ""
+
+
+@pytest.mark.asyncio
 async def test_periodic_flush_has_a_safety_limit_for_an_unterminated_tail():
     runtime = _runtime("长" * 420)
 
