@@ -37,7 +37,7 @@ before use. Restoring just the old snapshot would lose new work. See
 - **Workbench connections.** Direct LAN remains preferred. A compatible
   Workbench can use a paired, authorised Exchange relay for bounded HTTP
   requests to a peer's gateway. Streaming SSE and WebSocket tunnels are
-  outside this route. See [relay requirements](INTEGRATIONS.md#exchange-relay-for-workbench-connections).
+  outside this route. See [relay requirements](https://github.com/Bazza1982/HASHI/blob/v6.0.0-beta.2/docs/INTEGRATIONS.md#exchange-relay-for-workbench-connections).
   [#474](https://github.com/Bazza1982/HASHI/pull/474) ·
   [#475](https://github.com/Bazza1982/HASHI/pull/475)
 - **Workbench and HChat tasks.** The model now sees clearer guidance that
@@ -55,18 +55,23 @@ before use. Restoring just the old snapshot would lose new work. See
 
 ## Installation and scope
 
-Follow the [source installation guide](INSTALL.md#source-install) from the
-reviewed checkout. Prepare and qualify the versioned Core and Functions
+With Git, Node.js, npm and CPython 3.12.16 installed, check out Beta 2.
+
+```sh
+git clone --branch v6.0.0-beta.2 https://github.com/Bazza1982/HASHI.git
+cd HASHI
+```
+
+Follow the [source installation guide](https://github.com/Bazza1982/HASHI/blob/main/docs/INSTALL.md#source-install) for Beta 2. Prepare and qualify the versioned Core and Functions
 runtimes before switching an installation. A working Beta 1 registration
 alone does not establish that Beta 2 will start. Read the
-[migration guide](MIGRATION_AND_RETIREMENTS.md) if coming from an older release.
+[migration guide](https://github.com/Bazza1982/HASHI/blob/v6.0.0-beta.2/docs/MIGRATION_AND_RETIREMENTS.md) if coming from an older release.
 
 Product and Node package metadata use `6.0.0-beta.2`. Python uses `6.0.0b2`.
-This candidate advances the beta counter for the v6 target while retaining
+This pre-release advances the beta counter for the v6 target while retaining
 Core generation 6 and its wire contracts. Workbench has its own release cycle.
 
-The proposed distribution is source only. There is no accompanying registry
-package, installer, image or Helm chart. Final source identity, runtime
-qualification and test evidence remain pending under the
-[release checklist](RELEASE_CHECKLIST.md). Live relay deployment and production
-acceptance have not been verified for this candidate.
+This source-only pre-release has no accompanying registry package, installer,
+image or Helm chart. See the [release checklist](https://github.com/Bazza1982/HASHI/blob/v6.0.0-beta.2/docs/RELEASE_CHECKLIST.md) for
+runtime qualification steps. Live relay deployment and production acceptance
+have not been verified for this beta.

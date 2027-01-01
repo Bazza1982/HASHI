@@ -20,7 +20,7 @@
 - [Nagare developer install](#nagare-core-developer-install)
 
 Check [release and package selection](RELEASES.md) before choosing an archive
-or npm version. The [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) release provides source code only. Read the [v6 Beta notes](RELEASE_NOTES_v6.0.0-beta.1.md)
+or npm version. The [v6.0.0-beta.2](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.2) release provides source code only. Read the [Beta 2 notes](RELEASE_NOTES_v6.0.0-beta.2.md)
 and [migration guide](MIGRATION_AND_RETIREMENTS.md) before replacing an existing
 installation.
 
@@ -203,16 +203,15 @@ silently restored.
 ## Source install
 
 Install Git and the exact CPython version for your checkout. The command below
-selects **v6.0.0-beta.1**, which requires **CPython 3.12.13**. To use `main`,
-omit `--branch v6.0.0-beta.1` and install **CPython 3.12.16**.
+selects **v6.0.0-beta.2**. Use **CPython 3.12.16** for this tag and `main`.
+Only the earlier `v6.0.0-beta.1` requires CPython 3.12.13.
 
-The development candidate
 [v6.0.0-beta.2](RELEASE_NOTES_v6.0.0-beta.2.md) changes how HERV3 stores new
 session records. Before opening an existing database, stop writers, verify a
 consistent backup and read the [rollback limits](HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
 
 ```bash
-git clone --branch v6.0.0-beta.1 https://github.com/Bazza1982/HASHI.git
+git clone --branch v6.0.0-beta.2 https://github.com/Bazza1982/HASHI.git
 cd HASHI
 python --version
 ```
@@ -259,7 +258,7 @@ steps after extraction; it is not a portable installation bundle.
 
 ### Prerequisites
 - Windows 10/11
-- CPython 3.12.13 for `v6.0.0-beta.1` or 3.12.16 for `main`
+- CPython 3.12.16 for `v6.0.0-beta.2` or `main`
 - Node.js + npm for the supported source/npm environment preparation or
   Nagare visual editor development; a prepared Core process does not itself
   require Node.js unless a selected engine or tool does
@@ -350,7 +349,7 @@ native dependencies.
 
 ### Prerequisites
 - Ubuntu 22.04+ recommended
-- CPython 3.12.13 for `v6.0.0-beta.1` or 3.12.16 for `main`, with venv
+- CPython 3.12.16 for `v6.0.0-beta.2` or `main`, with venv
 - Node.js + npm for the supported source/npm environment preparation or
   Nagare editor work
 
