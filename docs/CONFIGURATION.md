@@ -211,6 +211,37 @@ The refusals stay distinguishable: a missing marker returns
 `explicit_confirmation_required` (403), a blocked owner decision returns
 `approval_required` (403), and a stale snapshot `revision_mismatch` (409).
 
+## Local logs and canonical audit
+
+Main after [#472](https://github.com/Bazza1982/HASHI/pull/472) uses bounded
+diagnostic logs and canonical audit storage by default. These changes are
+newer than the published Beta 2 tag. Set environment variables for the
+processes that own the logs, rather than changing source files.
+
+| Environment variable | Default |
+|---|---|
+| `HASHI_VERBOSE_LOGS` | Off; set to `1` for verbose diagnostics |
+| `HASHI_AUDIT_TEXT_LIMIT_BYTES` | 2 KiB per selected audit text field |
+| `HASHI_CANONICAL_AUDIT_MAX_BYTES` / `HASHI_CANONICAL_AUDIT_BACKUPS` | 10 MiB per event segment / 2 backups |
+| `HASHI_CANONICAL_AUDIT_ARTIFACT_MAX_BYTES` / `HASHI_CANONICAL_AUDIT_ARTIFACT_MAX_AGE_DAYS` | 512 MiB / 14 days for artifact retention |
+| `HASHI_WORKSPACE_AUDIT_MAX_BYTES` / `HASHI_WORKSPACE_AUDIT_BACKUPS` | 10 MiB / 2 backups |
+| `HASHI_BRIDGE_LOG_MAX_BYTES` / `HASHI_BRIDGE_LOG_BACKUPS` | 10 MiB / 3 backups |
+| `HASHI_LOG_RETENTION_DAYS` | 14 days for expired worker logs and timestamped session log directories |
+
+These are defaults, not hard disk quotas. In normal mode, selected long
+audit fields store a UTF-8 preview, original byte count and SHA-256 rather
+than the entire text; retained `/forget` evidence is exempt. Verbose mode
+disables that truncation and automatic artifact pruning, but not event-log
+rotation or ordinary log cleanup. It cannot reconstruct previously truncated
+or retired evidence. Audit segments retain the verified chain across
+rotation; if a segment cannot be moved, rotation is deferred. Retention
+preserves artifacts referenced by retained events, and automatic pruning
+may defer oversized historical scans until rotation reduces the footprint.
+Worker/session log cleanup skips active or recent files and does not follow
+links or junctions. Back up evidence that must be retained before upgrading
+or changing retention. The chat `/verbose` display command is separate from
+this process logging switch.
+
 ## Backups and upgrades
 
 Back up the complete selected bridge home, including credentials and
