@@ -10,7 +10,15 @@ Core generation, functional generation, and maintenance revision.
 
 ## [Unreleased]
 
-### 6.0.0-beta.2 candidate
+- Bound local audit and log growth, preserve retained audit-chain verification,
+  and quiet routine gateway logging. See [logging and retention controls](docs/CONFIGURATION.md#local-logs-and-canonical-audit).
+  [#472](https://github.com/Bazza1982/HASHI/pull/472)
+
+## [6.0.0-beta.2] - 2027-01-01
+
+Published [v6.0.0-beta.2](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.2)
+from [e04e26d8](https://github.com/Bazza1982/HASHI/commit/e04e26d899d7e442d4f43f88f3eb77fee351f156)
+as a source-only GitHub pre-release (Python `6.0.0b2`).
 
 - Reduce repeated writes within HERV3 sessions. **Back up before upgrading.**
   Older workers cannot resolve all new records. See
@@ -23,7 +31,7 @@ Core generation, functional generation, and maintenance revision.
 - Preserve Grok CLI reasoning fragments and improve sentence boundaries in
   displayed thinking; do not delay Grok completion for background work.
 
-[Beta 2 notes](docs/RELEASE_NOTES_v6.0.0-beta.2.md) · [Changes since v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/compare/v6.0.0-beta.1...main)
+[Beta 2 notes](docs/RELEASE_NOTES_v6.0.0-beta.2.md) · [Changes in Beta 2](https://github.com/Bazza1982/HASHI/compare/v6.0.0-beta.1...v6.0.0-beta.2)
 
 ## [6.0.0-beta.1] - 2026-12-16
 
