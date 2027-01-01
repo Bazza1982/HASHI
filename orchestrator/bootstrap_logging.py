@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 import re
-import shutil
+import stat as stat_module
 import sys
 import threading
 import time
@@ -419,7 +419,59 @@ def _path_in_use(path: Path) -> bool:
         return True
 
 
+def _is_reparse_or_link(path: Path) -> bool:
+    """True for symlinks, Windows junctions and any reparse point."""
+
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return True
+    if stat_module.S_ISLNK(info.st_mode):
+        return True
+    if os.name == "nt":
+        attributes = int(getattr(info, "st_file_attributes", 0) or 0)
+        if attributes & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            return True
+    return False
+
+
+def _resolved_within(path: Path, root_resolved: Path) -> bool:
+    """True only when ``path`` really resolves inside the cleanup root."""
+
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved == root_resolved or root_resolved in resolved.parents
+
+
+def _walk_entries_without_links(directory: Path):
+    """Yield ``(path, is_dir)`` below ``directory`` without following links."""
+
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as iterator:
+                entries = list(iterator)
+        except OSError:
+            continue
+        for entry in entries:
+            child = Path(entry.path)
+            if _is_reparse_or_link(child):
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            yield child, is_dir
+            if is_dir:
+                stack.append(child)
+
+
 def _entry_is_active(path: Path, *, active: set[Path], now: float) -> bool:
+    if _is_reparse_or_link(path):
+        return True
     resolved = path.resolve()
     if any(active_path == resolved or resolved in active_path.parents for active_path in active):
         return True
@@ -431,19 +483,63 @@ def _entry_is_active(path: Path, *, active: set[Path], now: float) -> bool:
         return True
     if path.is_dir():
         child_times: list[float] = []
-        with suppress(OSError):
-            for child in path.rglob("*"):
-                try:
-                    child_times.append(child.stat().st_mtime)
-                except OSError:
-                    continue
-                if child.is_file() and _path_in_use(child):
-                    return True
+        for child, is_dir in _walk_entries_without_links(path):
+            if is_dir:
+                continue
+            try:
+                child_times.append(child.stat().st_mtime)
+            except OSError:
+                return True
+            if _path_in_use(child):
+                return True
         if child_times:
             newest = max(child_times)
     elif _path_in_use(path):
         return True
     return newest >= now - _ACTIVE_LOG_GRACE_SECONDS
+
+
+def _remove_tree_inside_root(directory: Path, root_resolved: Path) -> bool:
+    """Delete a log tree only when every entry stays under the cleanup root.
+
+    Links, junctions and reparse points are never followed or removed; a tree
+    that contains one is left in place rather than deleting outside the logs
+    directory.
+    """
+
+    if _is_reparse_or_link(directory) or not _resolved_within(directory, root_resolved):
+        return False
+    try:
+        with os.scandir(directory) as iterator:
+            entries = list(iterator)
+    except OSError:
+        return False
+    complete = True
+    for entry in entries:
+        child = Path(entry.path)
+        if _is_reparse_or_link(child) or not _resolved_within(child, root_resolved):
+            complete = False
+            continue
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            complete = False
+            continue
+        if is_dir:
+            if not _remove_tree_inside_root(child, root_resolved):
+                complete = False
+        else:
+            try:
+                child.unlink()
+            except OSError:
+                complete = False
+    if not complete:
+        return False
+    try:
+        directory.rmdir()
+    except OSError:
+        return False
+    return True
 
 
 def cleanup_old_logs(
@@ -463,8 +559,9 @@ def cleanup_old_logs(
     root = Path(logs_dir)
     removed_files = 0
     removed_dirs = 0
-    if not root.is_dir():
+    if not root.is_dir() or _is_reparse_or_link(root):
         return {"files": 0, "dirs": 0}
+    root_resolved = root.resolve()
     moment = time.time() if now is None else float(now)
     days = log_retention_days() if max_age_days is None else max(1, int(max_age_days))
     cutoff = moment - days * 24 * 60 * 60
@@ -472,9 +569,15 @@ def cleanup_old_logs(
     active.add((root / "function-workers" / f"worker-{os.getpid()}.log").resolve())
 
     workers = root / "function-workers"
-    if workers.is_dir():
+    if (
+        workers.is_dir()
+        and not _is_reparse_or_link(workers)
+        and _resolved_within(workers, root_resolved)
+    ):
         for candidate in workers.glob("worker-*.log*"):
-            if not candidate.is_file():
+            if _is_reparse_or_link(candidate) or not candidate.is_file():
+                continue
+            if not _resolved_within(candidate, root_resolved):
                 continue
             if _entry_is_active(candidate, active=active, now=moment):
                 continue
@@ -483,35 +586,41 @@ def cleanup_old_logs(
                     continue
             except OSError:
                 continue
+            if _is_reparse_or_link(candidate) or not _resolved_within(
+                candidate, root_resolved
+            ):
+                continue
             with suppress(OSError):
                 candidate.unlink()
                 removed_files += 1
 
     for agent_dir in root.iterdir():
-        if not agent_dir.is_dir() or agent_dir.name == "function-workers":
+        if _is_reparse_or_link(agent_dir) or not agent_dir.is_dir():
+            continue
+        if agent_dir.name == "function-workers":
+            continue
+        if not _resolved_within(agent_dir, root_resolved):
             continue
         for session_dir in agent_dir.iterdir():
-            if not session_dir.is_dir():
+            if _is_reparse_or_link(session_dir) or not session_dir.is_dir():
                 continue
             if not _SESSION_DIR_PATTERN.match(session_dir.name):
+                continue
+            if not _resolved_within(session_dir, root_resolved):
                 continue
             if _entry_is_active(session_dir, active=active, now=moment):
                 continue
             try:
-                newest = max(
-                    [session_dir.stat().st_mtime]
-                    + [
-                        child.stat().st_mtime
-                        for child in session_dir.rglob("*")
-                        if child.is_file()
-                    ]
-                )
+                newest = session_dir.stat().st_mtime
+                for child, is_dir in _walk_entries_without_links(session_dir):
+                    if is_dir:
+                        continue
+                    newest = max(newest, child.stat().st_mtime)
             except OSError:
                 continue
             if newest > cutoff:
                 continue
-            with suppress(OSError):
-                shutil.rmtree(session_dir)
+            if _remove_tree_inside_root(session_dir, root_resolved):
                 removed_dirs += 1
 
     return {"files": removed_files, "dirs": removed_dirs}

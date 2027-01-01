@@ -40,6 +40,10 @@ AUDIT_SCHEMA_VERSION: Final = 1
 DEFAULT_ARTIFACT_THRESHOLD: Final = 64 * 1024
 TAIL_READ_CHUNK_SIZE: Final = 64 * 1024
 ARTIFACT_RETENTION_INTERVAL_S: Final = 3600.0
+# Automatic artifact retention must never walk an oversized historical audit
+# under the exclusive chain lock.  Anything larger than the configured
+# rotation footprint (with slack) is deferred until rotation retires it.
+ARTIFACT_RETENTION_SCAN_MIN_BYTES: Final = 256 * 1024
 
 # Large free-text fields that dominate audit volume.  In non-verbose mode they
 # are bounded to ``audit_text_limit_bytes`` with an ``original_bytes``/``sha256``
@@ -235,7 +239,9 @@ class CanonicalAuditStore:
             if self.config.get("artifact_max_age_days") is not None
             else artifact_max_age_seconds()
         )
+        self.retention_stamp_path = self.root / ".artifact-retention.json"
         self._last_artifact_trim = 0.0
+        self._deferred_retention_bytes = 0
         self._lock = threading.RLock()
         self._key = self._load_encryption_key()
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -257,6 +263,9 @@ class CanonicalAuditStore:
             _tighten_permissions(self.events_path, 0o600)
         self.lock_path.touch(exist_ok=True)
         _tighten_permissions(self.lock_path, 0o600)
+        self._last_artifact_trim, self._deferred_retention_bytes = (
+            self._load_retention_stamp()
+        )
         self._validate_writable_store()
         # Artifact retention is intentionally NOT run here: constructing a
         # store must not walk and decode every retained segment (production
@@ -594,6 +603,65 @@ class CanonicalAuditStore:
                 pass
         return removed
 
+    def _load_retention_stamp(self) -> tuple[float, int]:
+        """Restore the throttled-maintenance clock across Store instances."""
+
+        try:
+            state = json.loads(self.retention_stamp_path.read_text(encoding="utf-8"))
+        except Exception:
+            return float("-inf"), 0
+        if not isinstance(state, dict):
+            return float("-inf"), 0
+        checked = state.get("checked_epoch")
+        try:
+            deferred = max(0, int(state.get("deferred_bytes") or 0))
+        except (TypeError, ValueError):
+            deferred = 0
+        if not isinstance(checked, (int, float)) or checked <= 0:
+            return float("-inf"), deferred
+        age = max(0.0, time.time() - float(checked))
+        return max(0.0, time.monotonic() - age), deferred
+
+    def _write_retention_stamp(self, *, deferred_bytes: int) -> None:
+        state = {
+            "checked_epoch": time.time(),
+            "deferred_bytes": max(0, int(deferred_bytes)),
+        }
+        try:
+            _atomic_write_bytes(
+                self.retention_stamp_path,
+                json.dumps(state, ensure_ascii=False).encode("utf-8"),
+            )
+            _tighten_permissions(self.retention_stamp_path, 0o600)
+        except Exception:
+            pass
+
+    def _artifact_retention_scan_budget(self) -> int:
+        normal_footprint = self.events_max_bytes * (self.events_backup_count + 1) * 2
+        return max(ARTIFACT_RETENTION_SCAN_MIN_BYTES, normal_footprint)
+
+    def _retained_segment_bytes(self) -> int | None:
+        """Cheap byte footprint of all retained segments (never reads bodies)."""
+
+        try:
+            segments = self._iter_segments_oldest_first()
+        except CanonicalAuditConfigurationError:
+            return None
+        total = 0
+        for segment in segments:
+            try:
+                total += segment.stat().st_size
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+        return total
+
+    def _defer_oversized_retention(self, footprint: int, now: float) -> None:
+        self._last_artifact_trim = now
+        self._deferred_retention_bytes = footprint
+        self._write_retention_stamp(deferred_bytes=footprint)
+
     def _maybe_enforce_artifact_retention(self, *, force: bool = False) -> None:
         """Throttled maintenance point; never does an unbounded scan on open."""
 
@@ -601,7 +669,16 @@ class CanonicalAuditStore:
             return
         now = time.monotonic()
         if not force and now - self._last_artifact_trim < ARTIFACT_RETENTION_INTERVAL_S:
-            return
+            if not self._deferred_retention_bytes:
+                return
+            # A previously deferred clean-up becomes eligible as soon as
+            # natural rotation retires enough oversized history.
+            footprint = self._retained_segment_bytes()
+            if footprint is None:
+                return
+            if footprint > self._artifact_retention_scan_budget():
+                self._defer_oversized_retention(footprint, now)
+                return
         try:
             total, oldest = self._artifact_usage()
             if not force:
@@ -613,8 +690,20 @@ class CanonicalAuditStore:
                 )
                 if not (over_size or over_age):
                     self._last_artifact_trim = now
+                    self._deferred_retention_bytes = 0
+                    self._write_retention_stamp(deferred_bytes=0)
+                    return
+                footprint = self._retained_segment_bytes()
+                if footprint is None:
+                    return
+                if footprint > self._artifact_retention_scan_budget():
+                    # Defer rather than holding the exclusive chain lock for
+                    # a full scan of history retention has not yet retired.
+                    self._defer_oversized_retention(footprint, now)
                     return
             self._last_artifact_trim = now
+            self._deferred_retention_bytes = 0
+            self._write_retention_stamp(deferred_bytes=0)
             self.enforce_artifact_retention()
         except Exception:
             pass
@@ -928,27 +1017,53 @@ class CanonicalAuditStore:
         return event_ids
 
     def recent_projection_events(self, *, authorization: Any, max_bytes: int, limit: int) -> list[dict[str, Any]]:
-        """Bounded internal derived-index recovery, never a full audit export."""
+        """Bounded internal derived-index recovery across rotated segments."""
         AuditAuthorization.parse(authorization).require()
         if not 1 <= max_bytes <= 4 * 1024 * 1024 or not 1 <= limit <= 2000:
             raise ValueError("projection recovery budget invalid")
         with self._lock, self._chain_guard(exclusive=False):
-            if not self.events_path.exists():
-                return []
-            with self.events_path.open("rb") as handle:
-                size = handle.seek(0, os.SEEK_END)
-                start = max(0, size - max_bytes)
-                handle.seek(start)
-                data = handle.read(max_bytes)
-            lines = data.splitlines()
-            if start:
-                lines = lines[1:]
-            result = []
-            for line in lines[-limit:]:
-                event = self._decode_record(json.loads(line))
-                if event.get("event_type") in {"tool_call", "provider_stream_event"}:
-                    result.append(event)
-            return result
+            newest_first: list[dict[str, Any]] = []
+            remaining = max_bytes
+            for segment in reversed(self._iter_segments_oldest_first()):
+                if remaining <= 0 or len(newest_first) >= limit:
+                    break
+                try:
+                    size = segment.stat().st_size
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise CanonicalAuditConfigurationError(
+                        "canonical audit segment is unreadable"
+                    ) from exc
+                if size <= 0:
+                    continue
+                read_size = min(remaining, size)
+                try:
+                    with segment.open("rb") as handle:
+                        start = size - read_size
+                        handle.seek(start)
+                        data = handle.read(read_size)
+                except OSError as exc:
+                    raise CanonicalAuditConfigurationError(
+                        "canonical audit segment is unreadable"
+                    ) from exc
+                remaining -= len(data)
+                lines = data.splitlines()
+                if start:
+                    lines = lines[1:]
+                for raw in reversed(lines):
+                    if len(newest_first) >= limit:
+                        break
+                    if not raw.strip():
+                        continue
+                    event = self._decode_record(json.loads(raw))
+                    if event.get("event_type") in {
+                        "tool_call",
+                        "provider_stream_event",
+                    }:
+                        newest_first.append(event)
+            newest_first.reverse()
+            return newest_first
 
     def record_batch(self, records: Iterable[Mapping[str, Any]]) -> list[str]:
         """Compatibility alias for callers created before ``record_many``."""

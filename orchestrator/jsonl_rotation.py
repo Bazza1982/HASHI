@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat as stat_module
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +19,35 @@ _LOCK_TIMEOUT_SECONDS = 10.0
 
 def _backup_path(path: Path, index: int) -> Path:
     return path.with_name(f"{path.name}.{index}")
+
+
+def _existing_backup_entries(target: Path) -> list[tuple[int, Path]]:
+    """Existing numbered backups using the canonical audit strict stat rule.
+
+    ``Path.is_file()`` turns some ``OSError`` values (for example Windows
+    ``WinError 21``) into ``False``, which would hide ``.1`` and let the next
+    rotation overwrite it.  Only an absent entry is skipped; any other stat or
+    enumeration failure raises so the caller can restore the live file and
+    degrade to appending.
+    """
+
+    prefix = target.name + "."
+    entries = list(target.parent.iterdir())
+    existing: list[tuple[int, Path]] = []
+    for entry in entries:
+        if not entry.name.startswith(prefix):
+            continue
+        suffix = entry.name[len(prefix) :]
+        if not suffix.isdigit():
+            continue
+        try:
+            info = entry.stat()
+        except FileNotFoundError:
+            continue
+        if not stat_module.S_ISREG(info.st_mode):
+            continue
+        existing.append((int(suffix), entry))
+    return existing
 
 
 @contextmanager
@@ -101,19 +131,12 @@ def rotate_if_needed(
         return False
     # Stage every existing backup before creating or removing any backup, so
     # a failure on one segment never loses a different (evicted) segment.
-    existing: list[tuple[int, Path]] = []
-    prefix = target.name + "."
     try:
-        entries = list(target.parent.iterdir())
-        for entry in entries:
-            if not entry.name.startswith(prefix):
-                continue
-            suffix = entry.name[len(prefix) :]
-            if suffix.isdigit() and entry.is_file():
-                existing.append((int(suffix), entry))
+        existing = _existing_backup_entries(target)
     except OSError:
-        # An unreadable directory must never look like "no backups": restore
-        # the live file untouched and abandon this rotation.
+        # An unreadable directory or backup stat must never look like "no
+        # backups": restore the live file untouched and abandon this rotation
+        # (the caller degrades to appending in place).
         try:
             os.replace(rotating, target)
         except OSError:
