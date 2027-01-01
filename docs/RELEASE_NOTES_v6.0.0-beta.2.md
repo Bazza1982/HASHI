@@ -15,7 +15,7 @@ If no new writes have occurred, restore the pre-upgrade snapshot to roll back.
 After new writes, retain the current database and a compatible reader. An
 older reader needs an offline copy expanded to inline records and verified
 before use. Restoring just the old snapshot would lose new work. See
-[HERV3 storage and rollback](HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
+[HERV3 storage and rollback](https://github.com/Bazza1982/HASHI/blob/v6.0.0-beta.2/docs/HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
 
 ## Changes since Beta 1
 
