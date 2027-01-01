@@ -40,6 +40,7 @@ from orchestrator.agent_move.package import (
     AGENT_MOVE_CAPABILITY,
     AGENT_TRANSFER_LIFECYCLE_CAPABILITY,
 )
+from orchestrator.log_controls import verbose_logs_enabled
 from orchestrator.remote_endpoint_config import as_bool, resolve_remote_endpoint
 from orchestrator.remote_lifecycle import read_disabled_state
 from orchestrator.runtime_defaults import DEFAULT_WORKBENCH_PORT
@@ -654,7 +655,13 @@ class HashiRemoteApplication:
         return peer
 
     def _setup_logging(self) -> None:
-        level = logging.DEBUG if self._verbose else logging.INFO
+        # ``HASHI_VERBOSE_LOGS=1`` is the single full-diagnostics switch; the
+        # Remote ``--verbose`` flag keeps working as an explicit opt-in too.
+        level = (
+            logging.DEBUG
+            if (self._verbose or verbose_logs_enabled())
+            else logging.INFO
+        )
         handlers: list[logging.Handler]
         trimmed: list[Path] = []
         log_error: OSError | None = None

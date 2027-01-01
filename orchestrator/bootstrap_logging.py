@@ -4,14 +4,25 @@ import asyncio
 import logging
 import os
 import re
+import stat as stat_module
 import sys
 import threading
+import time
 from contextlib import suppress
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from orchestrator import terminal_console
+from orchestrator.log_controls import (
+    bridge_log_backups,
+    bridge_log_max_bytes,
+    log_retention_days,
+    verbose_logs_enabled,
+)
 from orchestrator.pathing import BridgePaths
+
+_ACTIVE_LOG_GRACE_SECONDS = 300.0
 
 C_RESET = "\033[0m"
 C_MUTED = "\033[38;5;242m"
@@ -123,7 +134,11 @@ def setup_worker_logging(
         CredentialRedactingFormatter("%(asctime)s [%(name)s] %(levelname)s %(message)s")
     )
     relay = WorkerLogRelay(peer, enabled=relay_enabled)
-    logging.basicConfig(level=logging.INFO, handlers=[handler, relay], force=True)
+    logging.basicConfig(
+        level=logging.DEBUG if verbose_logs_enabled() else logging.INFO,
+        handlers=[handler, relay],
+        force=True,
+    )
     logging.captureWarnings(True)
     return relay
 
@@ -372,7 +387,11 @@ def setup_console_logging() -> logging.StreamHandler:
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(ColorFormatter())
     handler.addFilter(ConsoleOutputFilter())
-    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    logging.basicConfig(
+        level=logging.DEBUG if verbose_logs_enabled() else logging.INFO,
+        handlers=[handler],
+        force=True,
+    )
 
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -384,24 +403,261 @@ def setup_console_logging() -> logging.StreamHandler:
     return handler
 
 
-def setup_bridge_file_logging(global_cfg, bridge_logger: logging.Logger, scheduler_logger: logging.Logger | None = None):
+_SESSION_DIR_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{6}$")
+
+
+def _path_in_use(path: Path) -> bool:
+    """True when another handle holds ``path`` open (Windows sharing probe)."""
+
+    if os.name != "nt":
+        return False
+    try:
+        # Windows refuses to rename a file whose handle lacks FILE_SHARE_DELETE.
+        os.rename(path, path)
+        return False
+    except OSError:
+        return True
+
+
+def _is_reparse_or_link(path: Path) -> bool:
+    """True for symlinks, Windows junctions and any reparse point."""
+
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return True
+    if stat_module.S_ISLNK(info.st_mode):
+        return True
+    if os.name == "nt":
+        attributes = int(getattr(info, "st_file_attributes", 0) or 0)
+        if attributes & getattr(stat_module, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            return True
+    return False
+
+
+def _resolved_within(path: Path, root_resolved: Path) -> bool:
+    """True only when ``path`` really resolves inside the cleanup root."""
+
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved == root_resolved or root_resolved in resolved.parents
+
+
+def _walk_entries_without_links(directory: Path):
+    """Yield ``(path, is_dir)`` below ``directory`` without following links."""
+
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as iterator:
+                entries = list(iterator)
+        except OSError:
+            continue
+        for entry in entries:
+            child = Path(entry.path)
+            if _is_reparse_or_link(child):
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            yield child, is_dir
+            if is_dir:
+                stack.append(child)
+
+
+def _entry_is_active(path: Path, *, active: set[Path], now: float) -> bool:
+    if _is_reparse_or_link(path):
+        return True
+    resolved = path.resolve()
+    if any(active_path == resolved or resolved in active_path.parents for active_path in active):
+        return True
+    if any(active_path in resolved.parents for active_path in active):
+        return True
+    try:
+        newest = path.stat().st_mtime
+    except OSError:
+        return True
+    if path.is_dir():
+        child_times: list[float] = []
+        for child, is_dir in _walk_entries_without_links(path):
+            if is_dir:
+                continue
+            try:
+                child_times.append(child.stat().st_mtime)
+            except OSError:
+                return True
+            if _path_in_use(child):
+                return True
+        if child_times:
+            newest = max(child_times)
+    elif _path_in_use(path):
+        return True
+    return newest >= now - _ACTIVE_LOG_GRACE_SECONDS
+
+
+def _remove_tree_inside_root(directory: Path, root_resolved: Path) -> bool:
+    """Delete a log tree only when every entry stays under the cleanup root.
+
+    Links, junctions and reparse points are never followed or removed; a tree
+    that contains one is left in place rather than deleting outside the logs
+    directory.
+    """
+
+    if _is_reparse_or_link(directory) or not _resolved_within(directory, root_resolved):
+        return False
+    try:
+        with os.scandir(directory) as iterator:
+            entries = list(iterator)
+    except OSError:
+        return False
+    complete = True
+    for entry in entries:
+        child = Path(entry.path)
+        if _is_reparse_or_link(child) or not _resolved_within(child, root_resolved):
+            complete = False
+            continue
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            complete = False
+            continue
+        if is_dir:
+            if not _remove_tree_inside_root(child, root_resolved):
+                complete = False
+        else:
+            try:
+                child.unlink()
+            except OSError:
+                complete = False
+    if not complete:
+        return False
+    try:
+        directory.rmdir()
+    except OSError:
+        return False
+    return True
+
+
+def cleanup_old_logs(
+    logs_dir: str | Path,
+    *,
+    max_age_days: int | None = None,
+    now: float | None = None,
+    active_paths: tuple[str | Path, ...] = (),
+) -> dict[str, int]:
+    """Remove expired worker logs and timestamped session directories.
+
+    Only ``logs/<agent>/YYYY-MM-DD_HHMMSS`` directories are candidates; any
+    directory that is explicitly active, recently written, or holds an open
+    file is skipped as a whole so no live session loses its evidence.
+    """
+
+    root = Path(logs_dir)
+    removed_files = 0
+    removed_dirs = 0
+    if not root.is_dir() or _is_reparse_or_link(root):
+        return {"files": 0, "dirs": 0}
+    root_resolved = root.resolve()
+    moment = time.time() if now is None else float(now)
+    days = log_retention_days() if max_age_days is None else max(1, int(max_age_days))
+    cutoff = moment - days * 24 * 60 * 60
+    active = {Path(item).resolve() for item in active_paths}
+    active.add((root / "function-workers" / f"worker-{os.getpid()}.log").resolve())
+
+    workers = root / "function-workers"
+    if (
+        workers.is_dir()
+        and not _is_reparse_or_link(workers)
+        and _resolved_within(workers, root_resolved)
+    ):
+        for candidate in workers.glob("worker-*.log*"):
+            if _is_reparse_or_link(candidate) or not candidate.is_file():
+                continue
+            if not _resolved_within(candidate, root_resolved):
+                continue
+            if _entry_is_active(candidate, active=active, now=moment):
+                continue
+            try:
+                if candidate.stat().st_mtime > cutoff:
+                    continue
+            except OSError:
+                continue
+            if _is_reparse_or_link(candidate) or not _resolved_within(
+                candidate, root_resolved
+            ):
+                continue
+            with suppress(OSError):
+                candidate.unlink()
+                removed_files += 1
+
+    for agent_dir in root.iterdir():
+        if _is_reparse_or_link(agent_dir) or not agent_dir.is_dir():
+            continue
+        if agent_dir.name == "function-workers":
+            continue
+        if not _resolved_within(agent_dir, root_resolved):
+            continue
+        for session_dir in agent_dir.iterdir():
+            if _is_reparse_or_link(session_dir) or not session_dir.is_dir():
+                continue
+            if not _SESSION_DIR_PATTERN.match(session_dir.name):
+                continue
+            if not _resolved_within(session_dir, root_resolved):
+                continue
+            if _entry_is_active(session_dir, active=active, now=moment):
+                continue
+            try:
+                newest = session_dir.stat().st_mtime
+                for child, is_dir in _walk_entries_without_links(session_dir):
+                    if is_dir:
+                        continue
+                    newest = max(newest, child.stat().st_mtime)
+            except OSError:
+                continue
+            if newest > cutoff:
+                continue
+            if _remove_tree_inside_root(session_dir, root_resolved):
+                removed_dirs += 1
+
+    return {"files": removed_files, "dirs": removed_dirs}
+
+
+def setup_bridge_file_logging(
+    global_cfg,
+    bridge_logger: logging.Logger,
+    scheduler_logger: logging.Logger | None = None,
+    *,
+    active_paths: tuple[str | Path, ...] = (),
+):
     """Route bridge-level audit logs and scheduler logs to bridge.log."""
     bridge_log_path = global_cfg.base_logs_dir / "bridge.log"
     global_cfg.base_logs_dir.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(bridge_log_path, encoding="utf-8")
+    handler = RotatingFileHandler(
+        bridge_log_path,
+        maxBytes=bridge_log_max_bytes(),
+        backupCount=bridge_log_backups(),
+        encoding="utf-8",
+    )
     handler.setFormatter(logging.Formatter(
         "%(asctime)s [%(name)s] %(levelname)s  %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     ))
+    with suppress(Exception):
+        cleanup_old_logs(global_cfg.base_logs_dir, active_paths=tuple(active_paths))
 
+    level = logging.DEBUG if verbose_logs_enabled() else logging.INFO
     bridge_logger.handlers.clear()
-    bridge_logger.setLevel(logging.DEBUG)
+    bridge_logger.setLevel(level)
     bridge_logger.propagate = False
     bridge_logger.addHandler(handler)
 
     if scheduler_logger is not None:
         scheduler_logger.handlers.clear()
-        scheduler_logger.setLevel(logging.DEBUG)
+        scheduler_logger.setLevel(level)
         scheduler_logger.propagate = False
         scheduler_logger.addHandler(handler)
 
