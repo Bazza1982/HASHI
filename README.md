@@ -58,12 +58,11 @@ otherwise qualified installation, and connector failure is local. See
 
 ## Project Status
 
-**Development source:** [v6.0.0-beta.2](docs/RELEASE_NOTES_v6.0.0-beta.2.md)
+**Source pre-release:** [v6.0.0-beta.2](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.2)
 (Python `6.0.0b2`). Before testing it on an existing installation, read the
 [HERV3 backup and rollback requirements](docs/HERV3_UPGRADE.md#fixed-session-storage-for-new-writes).
 Older workers cannot read all new session records.
 
-HASHI [v6.0.0-beta.1](https://github.com/Bazza1982/HASHI/releases/tag/v6.0.0-beta.1) is available as a **source-only pre-release** (Python `6.0.0b1`).
 Use the [source installation guide](docs/INSTALL.md#source-install) to try it locally.
 The v4 installation package still installs v4. This release does not include
 an npm package or installer. See [distribution options](docs/RELEASES.md).
@@ -79,7 +78,7 @@ an npm package or installer. See [distribution options](docs/RELEASES.md).
 | Portable Windows | A verified USB installation bundle can carry HASHI to a new Windows PC and install it locally with its private runtime |
 | Device/browser control | Requires the relevant worker, browser, permissions, and per-platform validation |
 
-See the [Beta 1 notes](docs/RELEASE_NOTES_v6.0.0-beta.1.md)
+See the [Beta 2 notes](docs/RELEASE_NOTES_v6.0.0-beta.2.md)
 and [changes on main](CHANGELOG.md#unreleased). The
 [migration and retirements guide](docs/MIGRATION_AND_RETIREMENTS.md) explains
 which old commands and routes were removed and what existing installations
@@ -102,8 +101,7 @@ Choose an actually published version using the guide. An unqualified npm
 install uses its registry's latest tag, which may still point to a legacy
 release until a matching candidate package is actually published.
 
-The `v6.0.0-beta.1` source tag requires **CPython 3.12.13**. For `main`,
-use **CPython 3.12.16**. Both require Node.js and npm. The supported preparation creates separate qualified Core and
+Use **CPython 3.12.16** for `v6.0.0-beta.2` and `main`. Both require Node.js and npm. The supported preparation creates separate qualified Core and
 Functions environments with locked dependencies; the npm tarball does not
 bundle a base Python interpreter.
 CLI engines, API credentials, and optional tool dependencies are configured
