@@ -232,3 +232,79 @@ def test_recent_projection_recovery_spans_rotated_segments(tmp_path, monkeypatch
     bounded_indexes = [event["payload"]["index"] for event in bounded]
     assert bounded_indexes == expected[-len(bounded_indexes) :]
     assert bounded_indexes and bounded_indexes[-1] == 39
+
+
+def _track_fsync(monkeypatch) -> list[int]:
+    real_fsync = os.fsync
+    fsync_calls: list[int] = []
+
+    def tracked_fsync(fd: int) -> None:
+        fsync_calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr("orchestrator.canonical_audit.os.fsync", tracked_fsync)
+    return fsync_calls
+
+
+def test_audit_batch_keeps_a_single_fsync_when_retention_maintenance_runs(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    store = _store(tmp_path, artifact_threshold_bytes=512, artifact_max_bytes=1)
+    fsync_calls = _track_fsync(monkeypatch)
+
+    event_ids = store.record_many(
+        {
+            "event_type": "provider_stream_event",
+            "payload": {"raw_delta": f"chunk-{index}"},
+            "request_id": "req-batch",
+        }
+        for index in range(50)
+    )
+
+    # Maintenance bookkeeping must never add a second fsync to the batch.
+    assert len(event_ids) == 50
+    assert len(fsync_calls) == 1
+
+
+def test_consecutive_deferred_batches_write_the_stamp_once_and_keep_one_fsync(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("HASHI_VERBOSE_LOGS", raising=False)
+    config = {
+        "events_max_bytes": 4096,
+        "events_backup_count": 2,
+        "artifact_threshold_bytes": 512,
+        "artifact_max_bytes": 1,
+    }
+    store = _store(tmp_path, **config)
+    store.record("chat_exchange", {"blob": "A" * 4096})
+    store.events_path.with_name("events.jsonl.1").write_bytes(b"\n" * (300 * 1024))
+    store.retention_stamp_path.unlink(missing_ok=True)
+
+    reopened = _store(tmp_path, **config)
+    from orchestrator import canonical_audit
+
+    stamp_writes: list[Path] = []
+    real_replace = os.replace
+
+    def recording_replace(source, target, *args, **kwargs):
+        stamp_writes.append(Path(target))
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(canonical_audit.os, "replace", recording_replace)
+    fsync_calls = _track_fsync(monkeypatch)
+
+    per_batch_fsync: list[int] = []
+    for index in range(4):
+        fsync_calls.clear()
+        reopened.record("chat_exchange", {"blob": f"B{index}" * 30})
+        per_batch_fsync.append(len(fsync_calls))
+
+    # An unchanged deferral must not rewrite the stamp on every append.
+    rewrites = [p for p in stamp_writes if p == reopened.retention_stamp_path]
+    assert len(rewrites) == 1
+    # ... and each batch keeps exactly the single fsync of its audit body.
+    assert per_batch_fsync == [1, 1, 1, 1]
+    stamp = json.loads(reopened.retention_stamp_path.read_text(encoding="utf-8"))
+    assert stamp["deferred_bytes"] > reopened._artifact_retention_scan_budget()

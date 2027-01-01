@@ -115,7 +115,14 @@ def _tighten_fd_permissions(fd: int, mode: int) -> None:
     tighten_fd_permissions(fd, mode)
 
 
-def _atomic_write_bytes(path: Path, content: bytes) -> None:
+def _replace_bytes(path: Path, content: bytes, *, durable: bool) -> None:
+    """Atomically replace ``path``, optionally without a durability fsync.
+
+    Evidence-bearing files keep their fsync through ``_atomic_write_bytes``.
+    Rebuildable bookkeeping passes ``durable=False`` so maintenance never adds
+    a second fsync to an audit batch.
+    """
+
     path.parent.mkdir(parents=True, exist_ok=True)
     _tighten_permissions(path.parent, 0o700)
     fd, temporary_name = tempfile.mkstemp(
@@ -127,7 +134,8 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)
             handle.flush()
-            os.fsync(handle.fileno())
+            if durable:
+                os.fsync(handle.fileno())
         os.replace(temporary, path)
         _tighten_permissions(path, 0o600)
     except Exception:
@@ -137,6 +145,10 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
             pass
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _atomic_write_bytes(path: Path, content: bytes) -> None:
+    _replace_bytes(path, content, durable=True)
 
 
 @dataclass(frozen=True)
@@ -266,6 +278,9 @@ class CanonicalAuditStore:
         self._last_artifact_trim, self._deferred_retention_bytes = (
             self._load_retention_stamp()
         )
+        # What the on-disk stamp currently says; used to skip rewrites.
+        self._stamp_written_at = self._last_artifact_trim
+        self._stamp_deferred_bytes = self._deferred_retention_bytes
         self._validate_writable_store()
         # Artifact retention is intentionally NOT run here: constructing a
         # store must not walk and decode every retained segment (production
@@ -623,16 +638,37 @@ class CanonicalAuditStore:
         return max(0.0, time.monotonic() - age), deferred
 
     def _write_retention_stamp(self, *, deferred_bytes: int) -> None:
+        """Persist the rebuildable maintenance state without extra durability.
+
+        The audit body keeps its single fsync per batch; this disposable stamp
+        is replaced atomically without one.  It is also skipped while neither
+        the deferred state nor the throttling clock moved, so consecutive
+        deferred batches do not rewrite it.
+        """
+
+        deferred = max(0, int(deferred_bytes))
+        now = time.monotonic()
+        # The deferred state is a decision (defer or not), not the exact byte
+        # footprint: the live segment grows with every batch, so comparing the
+        # raw numbers would rewrite the stamp on each append again.
+        if (
+            (deferred > 0) == (self._stamp_deferred_bytes > 0)
+            and (now - self._stamp_written_at) < ARTIFACT_RETENTION_INTERVAL_S
+        ):
+            return
         state = {
             "checked_epoch": time.time(),
-            "deferred_bytes": max(0, int(deferred_bytes)),
+            "deferred_bytes": deferred,
         }
         try:
-            _atomic_write_bytes(
+            _replace_bytes(
                 self.retention_stamp_path,
                 json.dumps(state, ensure_ascii=False).encode("utf-8"),
+                durable=False,
             )
             _tighten_permissions(self.retention_stamp_path, 0o600)
+            self._stamp_written_at = now
+            self._stamp_deferred_bytes = deferred
         except Exception:
             pass
 
